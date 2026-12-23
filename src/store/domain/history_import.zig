@@ -163,6 +163,7 @@ const insert = rsql.Write(.{
 });
 
 pub const Begin = struct {
+    pub const client_operation = .import_begin;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
@@ -253,15 +254,16 @@ const seal = rsql.Write(.{
 });
 
 pub const Seal = struct {
+    pub const client_operation = .import_seal;
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{});
+    pub const rounds = transition.rounds(.{ .refresh = .{.branch} });
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Seal) transition.Owner {
         return .{ .session = t.input.facts.session.ref };
     }
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { import_id: u64, items: u64, facts: seal_facts.Row };
+    pub const Input = struct { import_id: u64, items: u64, facts: seal_facts.Row, refresh: bool = false };
     pub const Result = SealAnswer;
     pub const Ordinary = error{};
     pub const Guards = Declined;
@@ -269,9 +271,15 @@ pub const Seal = struct {
 
     input: Input,
 
+    current: seal_facts.Result = null,
+
     pub fn step(t: *Seal, r: *transition.Round(Seal), ran: ?rounds.At) !transition.Next(Seal) {
-        std.debug.assert(ran == null);
-        const found = t.input.facts;
+        if (ran == null and t.input.refresh) {
+            r.read(seal_facts, .{ .import_id = t.input.import_id }, &t.current);
+            return .{ .round = .refresh };
+        }
+        const found = if (ran == null) t.input.facts else t.current orelse return .{ .done = .import_not_found };
+        if (!std.mem.eql(u8, &found.session.ref, &t.input.facts.session.ref)) return error.CorruptStore;
         if (found.sealed) return .{ .done = .sealed };
         if (found.next_ordinal != t.input.items) return .{ .done = .{ .count_mismatch = .{ .landed = found.next_ordinal } } };
         if (found.item_unfinished) return .{ .done = .item_unfinished };

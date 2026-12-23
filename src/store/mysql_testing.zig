@@ -454,7 +454,7 @@ pub fn planRows(arena: std.mem.Allocator, text: []const u8) !testing.TableRows {
         var name: [40]u8 = @splat(0);
         const fresh = try std.fmt.bufPrint(name[0..39], "rui_plan_{x:0>16}", .{std.hash.Wyhash.hash(0, std.mem.asBytes(&std.c.getpid()))});
         try run(try std.fmt.bufPrint(&buffer, "DROP DATABASE IF EXISTS {s};CREATE DATABASE {s};USE {s}", .{ fresh, fresh, fresh }));
-        for (comptime schema.objects(.mysql)) |object| try run(object.sql);
+        for (comptime schema.plainObjects(.mysql)) |object| try run(object.sql);
         planning = name;
     }
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{std.mem.sliceTo(&planning.?, 0)}));
@@ -1725,7 +1725,7 @@ test "store.mysql live admission checks the index plan domain without pinning un
 
     inline for (.{
         .{ "content", "digest" },
-        .{ "session_revision", "instructions_content_id" },
+        .{ "tool_set_member", "tool_record_id" },
         .{ "model_call", "model_call_context_history" },
     }) |key| {
         try Alter.refuses(name, &tmp, key[0], "ALTER INDEX " ++ key[1] ++ " INVISIBLE", "ALTER INDEX " ++ key[1] ++ " VISIBLE", &epoch);
@@ -3530,7 +3530,11 @@ fn proveIndependent(comptime fast: u8) !void {
         try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
         try std.testing.expect(!unit.advance());
         try finishIndependent(&unit);
-        const action = (try unit.completion().bash).?.permit.binding;
+        const saved_action = (try unit.completion().bash).?;
+        const action = saved_action.permit.binding;
+        var bash_race: LaunchRace = .{ .permit = .{ .action = saved_action }, .ticket = try storage.durableTicketFor(&action.session, false) };
+        try bash_race.start(&storage);
+        try std.testing.expectEqual(@as(usize, 1), bash_race.starts);
         try std.testing.expectEqualSlices(u8, queued.slice(), &action.session);
         try std.testing.expect(unit.lane.authorized(action));
         var wrong = action;
@@ -3594,6 +3598,25 @@ fn proveIndependent(comptime fast: u8) !void {
             _ = try page.page.nextEntryStep(0, &bytes, &items);
             try std.testing.expectEqual(answer.session, page.page.binding.session);
         }
+        unit.promote(action);
+        while (unit.phase == .running) try std.testing.expect(!unit.advance());
+        try std.testing.expect(unit.lane.authorized(action));
+        try finishIndependent(&unit);
+        try std.testing.expectEqual(.background, (try unit.completion().promote).accepted.selection.kind);
+        try std.testing.expect(unit.lane.authorized(action));
+        if (!unit.lane.current()) try surveyIndependent(&unit);
+        try std.testing.expect(try unit.admit(.tool_continuation, &prep, 1, null, .{}));
+        try finishIndependent(&unit);
+        const continuation = unit.completion().admission;
+        try std.testing.expectEqual(1, try continuation.result);
+        const resumed = continuation.saved[0].permit.binding;
+        try std.testing.expectEqual(action.session, resumed.session);
+        try unit.settleAction(settleLaneItem(action, "late background result"));
+        try finishIndependent(&unit);
+        _ = try unit.completion().action.result;
+        try std.testing.expect(!unit.lane.authorized(action));
+        try std.testing.expect(unit.lane.authorized(resumed));
+        try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(unanswered));
         try unit.settleAction(settleLaneItem(pair.actions[fast], "saved first"));
         const ticket: store_core.Ticket = .{ .lane = fast, .serial = unit.lane.syncer.askHeld() };
         while (unit.phase == .running) try std.testing.expect(!unit.advance());
@@ -5232,6 +5255,22 @@ fn proveClientLoans(loss: ClientLoss) !void {
     try driveClient(&unit, &replay.loan);
     try std.testing.expect(reply == .accepted and reply.accepted.replayed);
     try std.testing.expectEqualStrings(session.slice(), reply.accepted.session.slice());
+
+    inline for (.{ .session_pin, .session_retry }) |kind| {
+        const Save = commands.SaveSessionControl(kind);
+        var control: if (kind == .session_pin) input.SessionPinCommand else input.SessionRetryCommand = .{};
+        try control.key.set(@tagName(kind));
+        try control.session.set(session.slice());
+        if (kind == .session_retry) control.retry_offer = 1;
+        for ([_]bool{ false, true }) |replayed| {
+            var change: store_core.Mutation(Save) = .{ .input = .{ .command = &control }, .faults = .{} };
+            try std.testing.expect(try unit.lane.enqueue(&change.loan, session.slice(), .fixture));
+            try driveClient(&unit, &change.loan);
+            if (kind == .session_pin) {
+                try std.testing.expect(change.reply == .accepted and change.reply.accepted.replayed == replayed);
+            } else try std.testing.expect(change.reply == .rejected and change.reply.rejected.replayed == replayed);
+        }
+    }
 
     var stop: input.SessionStopCommand = .{};
     try stop.key.set("client-stop");

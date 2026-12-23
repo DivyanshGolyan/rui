@@ -161,6 +161,320 @@ test "readServerTasks returns a task handed on lane 1 inside an open group and a
     }.run);
 }
 
+test "client app loans claim across homes, replay publication and settle only once" {
+    try store_testing.forEachEngine(struct {
+        const Request = @import("../client_request.zig");
+        const Unit = @import("../lane_unit.zig").Unit;
+
+        fn notify(_: *anyopaque) void {}
+
+        fn receive(request: *Request, units: []Unit) !Request.Result {
+            while (true) {
+                for (units) |*unit| {
+                    if (!unit.receive()) continue;
+                    while (!unit.advance()) {
+                        try std.testing.expect(request.state() == .waiting);
+                        unit.awaitForTesting();
+                    }
+                    break;
+                } else return error.TestUnexpectedResult;
+                try std.testing.expect(request.state() == .returned);
+                const result = try request.collect();
+                if (result != .redirected) return result;
+            }
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun or case.engine != .mysql) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &tool_defs.built_in_tool_set);
+            defer storage.close() catch unreachable;
+            const session = try sessionHomedOn(&storage, if (storage.lanes().len > 1) 1 else 0, "client-app", true);
+            try settleAppCalls(&storage, &tmp, try startAppTurn(&storage, &tmp, session));
+            const due = try appCallDue(&storage);
+            const handle = storage.appClaimant(1).handle(1);
+            const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+            var wake = try @import("../../DispatchWake.zig").init();
+            defer wake.deinit();
+            const units = try std.testing.allocator.alloc(Unit, storage.lanes().len);
+            defer std.testing.allocator.free(units);
+            for (storage.lanes(), units) |*lane, *unit| {
+                unit.* = .{ .lane = lane };
+                unit.attach(wake.sender());
+            }
+            defer for (units) |*unit| {
+                unit.stop();
+                unit.detach();
+            };
+            var request: Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
+            defer request.deinit();
+            try request.submit(.{ .claim = .{ .input = .{ .lane = session.slice(), .served = &served, .handle = &handle, .clock = .{ .at = due - 1 } }, .faults = .{} } });
+            const call = (try receive(&request, units)).app_claim orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(session.slice(), &call.binding.session);
+            var background: @import("../../command_input.zig").ActionBackgroundCommand = .{ .action_id = call.binding.action_id };
+            try background.key.set("client-background");
+            try background.session.set(session.slice());
+            try request.write(.action_background, &background, {}, .{});
+            try std.testing.expect((try receive(&request, units)).action_background == .accepted);
+            for ([_]bool{ false, true }) |replayed| {
+                try request.submit(.{ .publish = .{ .handle = &handle, .key = "value-key", .bytes = "value" } });
+                const published = (try receive(&request, units)).action_publish;
+                try std.testing.expect(published == .accepted and published.accepted.replayed == replayed);
+            }
+            try request.submit(.{ .held = &handle });
+            try std.testing.expectEqualDeep(call.binding, (try receive(&request, units)).held_call.?.binding);
+            try request.submit(.{ .settle = .{ .binding = call.binding, .code = .succeeded, .result = .{ .value = .{ .text = "answer" }, .claimant = &handle, .evidence = .{ .primary = .{ .effect = .answered } } }, .faults = .{} } });
+            try std.testing.expect((try receive(&request, units)) == .app_settle);
+            try request.submit(.{ .held = &handle });
+            try std.testing.expect((try receive(&request, units)).held_call == null);
+            var stop: @import("../../command_input.zig").ActionStopCommand = .{ .action_id = call.binding.action_id };
+            try stop.key.set("client-action-stop");
+            try stop.session.set(session.slice());
+            try request.write(.action_stop, &stop, {}, .{});
+            const stopped = (try receive(&request, units)).action_stop;
+            try std.testing.expect(stopped == .accepted and stopped.accepted.resolution != null);
+        }
+    }.run);
+}
+
+test "a client app claim waits its chat's turn and reads the time when it scans" {
+    try store_testing.forEachEngine(struct {
+        const Request = @import("../client_request.zig");
+        const Unit = @import("../lane_unit.zig").Unit;
+        const commands = @import("../../command_input.zig");
+
+        var clock_ms: u64 = 0;
+
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = @as(i96, clock_ms) * std.time.ns_per_ms };
+        }
+
+        fn notify(_: *anyopaque) void {}
+
+        fn step(unit: *Unit) bool {
+            if (!unit.receive()) return false;
+            while (!unit.advance()) unit.awaitForTesting();
+            return true;
+        }
+
+        fn finish(request: *Request, units: []Unit) !Request.Result {
+            while (true) {
+                while (request.state() == .waiting) {
+                    var moved = false;
+                    for (units) |*unit| moved = step(unit) or moved;
+                    if (!moved) return error.TestUnexpectedResult;
+                }
+                const result = try request.collect();
+                if (result != .redirected) return result;
+            }
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun or case.engine != .mysql) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &tool_defs.built_in_tool_set);
+            defer storage.close() catch unreachable;
+            const session = try sessionHomedOn(&storage, 0, "ordered-claim", true);
+            const last = storage.lanes().len - 1;
+            const other = try sessionHomedOn(&storage, @intCast(last), "ordered-claim-other", true);
+            try settleAppCalls(&storage, &tmp, try startAppTurn(&storage, &tmp, session));
+            const due = try appCallDue(&storage);
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = now;
+            const clock: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+            const handle = storage.appClaimant(1).handle(1);
+            const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+            var wake = try @import("../../DispatchWake.zig").init();
+            defer wake.deinit();
+            const units = try std.testing.allocator.alloc(Unit, storage.lanes().len);
+            defer std.testing.allocator.free(units);
+            for (storage.lanes(), units) |*lane, *unit| {
+                unit.* = .{ .lane = lane };
+                unit.attach(wake.sender());
+            }
+            defer for (units) |*unit| {
+                unit.stop();
+                unit.detach();
+            };
+            var request: Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
+            defer request.deinit();
+            const claiming = &request;
+            const claim: Request.Action = .{ .claim = .{ .input = .{ .lane = session.slice(), .served = &served, .handle = &handle, .clock = .{ .real = clock } }, .faults = .{} } };
+
+            clock_ms = due - 1;
+            try claiming.submit(claim);
+            try std.testing.expect(step(&units[0]));
+            try std.testing.expect(try claiming.collect() == .redirected);
+            clock_ms = due;
+            try std.testing.expect((try finish(claiming, units)).app_claim == null);
+
+            if (storage.lanes().len < 2) return;
+            clock_ms = due - 1;
+            var stops: [3]commands.SessionStopCommand = @splat(.{});
+            for (&stops, [_][]const u8{ "held-key", "held-key", "ordered-claim-stop" }, [_]Session{ other, session, session }) |*stop, key, target| {
+                try stop.key.set(key);
+                try stop.session.set(target.slice());
+            }
+            var queued: [3]Request = undefined;
+            for (&queued) |*other_request| other_request.* = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
+            defer for (&queued) |*other_request| other_request.deinit();
+            try queued[0].write(.session_stop, &stops[0], {}, .{});
+            try std.testing.expect(units[last].receive());
+            try queued[1].write(.session_stop, &stops[1], {}, .{});
+            try queued[2].write(.session_stop, &stops[2], {}, .{});
+            try claiming.submit(claim);
+            try std.testing.expect(step(&units[0]));
+            try std.testing.expect(try claiming.collect() == .redirected);
+            try std.testing.expect(!step(&units[0]));
+            while (!units[last].advance()) units[last].awaitForTesting();
+            _ = try finish(&queued[0], units);
+            _ = try finish(&queued[1], units);
+            try std.testing.expect((try finish(&queued[2], units)).session_stop == .accepted);
+            try std.testing.expect((try finish(claiming, units)).app_claim == null);
+        }
+    }.run);
+}
+
+test "a client app cut-off reuses its page and mutation across scans" {
+    try store_testing.forEachEngine(struct {
+        const Request = @import("../client_request.zig");
+        const Unit = @import("../lane_unit.zig").Unit;
+
+        fn notify(_: *anyopaque) void {}
+        fn closed(_: *const anyopaque, _: u64) bool {
+            return false;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun or case.engine != .mysql) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &tool_defs.built_in_tool_set);
+            defer storage.close() catch unreachable;
+            var wake = try @import("../../DispatchWake.zig").init();
+            defer wake.deinit();
+            const units = try std.testing.allocator.alloc(Unit, storage.lanes().len);
+            defer std.testing.allocator.free(units);
+            for (storage.lanes(), units) |*lane, *unit| {
+                unit.* = .{ .lane = lane };
+                unit.attach(wake.sender());
+            }
+            defer for (units) |*unit| {
+                unit.stop();
+                unit.detach();
+            };
+            var request: Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
+            defer request.deinit();
+            var held: usize = 0;
+            for (0..32) |scan| {
+                try request.submit(.{ .cut_off = .{ .context = &wake, .contains = closed } });
+                while (request.state() == .waiting) for (units) |*unit| {
+                    if (unit.receive()) while (!unit.advance()) unit.awaitForTesting();
+                };
+                try std.testing.expect(!(try request.collect()).app_cutoff);
+                if (scan == 0) held = request.memory.queryCapacity();
+            }
+            try std.testing.expectEqual(held, request.memory.queryCapacity());
+        }
+    }.run);
+}
+
+test "concurrent client imports take separate ids, one per source, and share one tool set" {
+    try store_testing.forEachEngine(struct {
+        const Request = @import("../client_request.zig");
+        const Unit = @import("../lane_unit.zig").Unit;
+        const history = @import("../domain/history_import.zig");
+
+        fn notify(_: *anyopaque) void {}
+
+        fn finish(request: *Request, units: []Unit) !Request.Result {
+            while (true) {
+                while (request.state() == .waiting) {
+                    var moved = false;
+                    for (units) |*unit| {
+                        if (!unit.receive()) continue;
+                        while (!unit.advance()) unit.awaitForTesting();
+                        moved = true;
+                    }
+                    if (!moved) return error.TestUnexpectedResult;
+                }
+                const result = try request.collect();
+                if (result != .redirected) return result;
+            }
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun or case.engine != .mysql) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &tool_defs.built_in_tool_set);
+            defer storage.close() catch unreachable;
+            const last: u8 = @intCast(storage.lanes().len - 1);
+            var homed: [2][2]Session = undefined;
+            for (&homed, [_][]const u8{ "apart", "shared" }) |*pair, prefix| for (pair, [_]u8{ 0, last }, 0..) |*session, home, index| {
+                var name: [32]u8 = undefined;
+                session.* = try sessionHomedOn(&storage, home, try std.fmt.bufPrint(&name, "{s}-{d}", .{ prefix, index }), true);
+            };
+            var wake = try @import("../../DispatchWake.zig").init();
+            defer wake.deinit();
+            const units = try std.testing.allocator.alloc(Unit, storage.lanes().len);
+            defer std.testing.allocator.free(units);
+            for (storage.lanes(), units) |*lane, *unit| {
+                unit.* = .{ .lane = lane };
+                unit.attach(wake.sender());
+            }
+            defer for (units) |*unit| {
+                unit.stop();
+                unit.detach();
+            };
+            var requests: [2]Request = undefined;
+            for (&requests) |*request| request.* = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
+            defer for (&requests) |*request| request.deinit();
+
+            for ([_]bool{ false, true }, [_][]const u8{ "apart", "shared" }, &homed) |shared_source, prefix, *sessions| {
+                var sources: [2]history.Source = undefined;
+                for (&sources, 0..) |*source, index| source.* = .{ .system = "pi-durable", .version = "1", .id = if (shared_source) prefix else if (index == 0) "apart/one" else "apart/two" };
+                for (&requests, sessions, sources) |*request, *session, source| try request.importWrite(.import_begin, session.slice(), .{ .source = source, .transcript_version = @as(u32, 1) }, .{});
+                try std.testing.expect(units[0].receive());
+                if (units.len > 1) try std.testing.expect(!units[last].receive());
+                while (!units[0].advance()) units[0].awaitForTesting();
+                const first = (try finish(&requests[0], units)).import_begin.begun;
+                const second = (try finish(&requests[1], units)).import_begin;
+                if (shared_source) {
+                    try std.testing.expectEqual(history.Refusal.source_in_other_session, second.refused);
+                } else try std.testing.expect(second.begun.import_id != first.import_id);
+            }
+
+            const record: tool_defs.Record = .{ .name = "read_file", .owner = .imported };
+            const sets = [_]tool_defs.HostToolSet{
+                .{ .records = &.{record}, .digests = &.{tool_defs.recordDigest(&record)} },
+                .{ .records = &.{}, .digests = &.{} },
+            };
+            for (&sets) |*offered| {
+                for (&requests) |*request| try request.importWrite(.import_tools, "", offered, .{});
+                var ids: [2]?u64 = @splat(null);
+                while (ids[0] == null or ids[1] == null) for (&requests, &ids) |*request, *id| {
+                    if (id.* != null) continue;
+                    if (request.state() == .waiting) {
+                        try std.testing.expect(units[0].receive());
+                        while (!units[0].advance()) units[0].awaitForTesting();
+                    } else {
+                        const result = try request.collect();
+                        if (result != .redirected) id.* = result.import_tools;
+                    }
+                };
+                try std.testing.expectEqual(ids[0].?, ids[1].?);
+            }
+        }
+    }.run);
+}
+
 test "heldAppCall returns a claim made on lane 1 inside an open group and after commit" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
