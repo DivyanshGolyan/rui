@@ -1964,7 +1964,7 @@ test "Store failure diagnostics retain stage and error without changing replies 
         }
     };
     for ([_]bool{ false, true }) |suppressed| {
-        for ([_]enum { configure, batch }{ .configure, .batch }) |stage| {
+        for ([_]enum { configure, rollback, batch }{ .configure, .rollback, .batch }) |stage| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1986,6 +1986,7 @@ test "Store failure diagnostics retain stage and error without changing replies 
 
             const reply = switch (stage) {
                 .configure => try storage.configure(&command, .{ .before_commit = true }),
+                .rollback => try storage.configure(&command, .{ .before_commit = true, .rollback_failure = true }),
                 .batch => storage.queue().write(FailedBatch.run, storage.testingLane(), .{accepted.?}),
             };
             try std.testing.expect(reply == .infrastructure_failure);
@@ -1993,11 +1994,12 @@ test "Store failure diagnostics retain stage and error without changing replies 
             try std.testing.expect(storage.testingLane().shard.batch == .none);
             try std.testing.expectEqual(@as(usize, 0), storage.testingLane().shard.transaction.admitted_len);
             try std.testing.expectEqual(@as(u64, 0), storage.testingLane().shard.transaction.second);
-            try std.testing.expect(!store_testing.engineOf(storage.testingLane()).inTransaction());
+            try std.testing.expectEqual(stage == .rollback, store_testing.engineOf(storage.testingLane()).inTransaction());
             var bytes: [256]u8 = undefined;
             const count = try output.readPositional(std.testing.io, &.{&bytes}, 0);
             const expected = if (suppressed) "" else switch (stage) {
                 .configure => "rui: Store configure transition failed: InjectedCommitFailure\n",
+                .rollback => "rui: Store rollback failed: CanonicalRollbackFailed after InjectedCommitFailure\nrui: Store configure transition failed: CanonicalRollbackFailed\n",
                 .batch => "rui: Store batch commit failed: CanonicalRollbackFailed\n",
             };
             try std.testing.expectEqualStrings(expected, bytes[0..count]);
