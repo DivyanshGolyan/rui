@@ -27,7 +27,7 @@ pub fn httpStatus(result: anytype) u16 {
     return switch (result) {
         .accepted, .rejected => 200,
         .conflict => 409,
-        else => 500,
+        .session_damaged, .infrastructure_failure => 500,
     };
 }
 
