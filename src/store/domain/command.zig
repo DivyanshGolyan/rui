@@ -1165,7 +1165,7 @@ pub const MessageDelivery = struct {
             if (head.gone) return self.reply(r, batch, address.id, .unknown_session, null);
             self.key = try std.fmt.bufPrint(&self.key_buf, idempotency_key.reserved_prefix ++ "message_agent/{d}", .{self.request.binding.action_id});
             r.read(occupied_key, .{ .key = self.key }, &self.existing);
-            r.read(target_session, .{ .session = &target.ref, .birth = target.id }, &self.parent);
+            r.read(target_session, .{ .session = &target.ref, .birth = target.id, .headed = true }, &self.parent);
             self.supersession = try Supersession.lookup(r, &target.ref);
             try self.selection.lookup(r, &target.ref);
             self.content = .{ .length = self.request.length, .digest = self.request.digest, .private = false };
@@ -2942,8 +2942,8 @@ const selected_model = rsql.Read(.{
 const target_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
-        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2)",
-    .Args = struct { session: []const u8, birth: ?u64 = null },
+        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2) AND (?3=0 OR session_state.session_ref IS NOT NULL)",
+    .Args = struct { session: []const u8, birth: ?u64 = null, headed: bool = false },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,
 });
