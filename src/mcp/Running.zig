@@ -16,8 +16,7 @@ const AnswerCapture = @import("AnswerCapture.zig");
 pub const window_bytes = @import("http").read_buffer_bytes;
 const request_margin = 32 * 1024;
 
-pub const HttpTarget = struct { server: Transport.Server, auth: ?Authorization = null };
-pub const Target = union(enum) { http: HttpTarget, stdio: *Connection };
+pub const Target = union(enum) { http: Transport.Authorized, stdio: *Connection };
 
 pub const Request = union(enum) {
     call: struct {
@@ -548,6 +547,52 @@ fn pollFailure(case: PollCase) !void {
 
 test "Running poll failure preserves delivery, cancellation and collected sibling replies" {
     for (std.enums.values(PollCase)) |case| try pollFailure(case);
+}
+
+test "Running stop reports a challenge that a sibling's drive received" {
+    const Refused = struct {
+        scope: [16]u8 = undefined,
+        len: usize = 0,
+        fn take(sign_in: *anyopaque, generation: u64, refusal: @import("auth_machine.zig").Refusal) void {
+            const self: *@This() = @ptrCast(@alignCast(sign_in));
+            std.debug.assert(generation == 5);
+            const scope = refusal.insufficient_scope.?;
+            @memcpy(self.scope[0..scope.len], scope);
+            self.len = scope.len;
+        }
+    };
+    const Collect = struct {
+        running: *Running,
+        stalled: *Running,
+        fn check(self: *@This()) !bool {
+            try std.testing.expectEqual(null, self.running.poll(1));
+            return self.stalled.channel.http.current.exchange.status != 0;
+        }
+    };
+    const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    var refusing: Script = .{ .reply = "", .gate_request = 1 };
+    try refusing.start();
+    defer refusing.stop();
+    var refused: Refused = .{};
+    var input = testInput(transport, refusing.port);
+    input.target.http.auth = .{ .sign_in = &refused, .generation = 5, .refused = Refused.take };
+    var stalled: Running = undefined;
+    try stalled.start(gpa, input, 0);
+    defer stalled.deinit();
+    try waitForSend(&stalled, &refusing);
+    var peer: Script = .{ .reply = "", .hold_reply = true };
+    try peer.start();
+    defer peer.stop();
+    var running: Running = undefined;
+    try running.start(gpa, testInput(transport, peer.port), 0);
+    defer running.deinit();
+    try std.testing.expect(refusing.sendGated("HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=insufficient_scope, scope=write\r\nContent-Length: 99\r\n\r\n"));
+    var collect: Collect = .{ .running = &running, .stalled = &stalled };
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &collect, Collect.check);
+    try std.testing.expect(stalled.step(1, .stop).ended.stopped);
+    try std.testing.expectEqualStrings("write", refused.scope[0..refused.len]);
 }
 
 test "Running deadline cancels a sent call and the holding peer observes close" {

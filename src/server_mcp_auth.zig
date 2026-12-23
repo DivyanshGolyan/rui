@@ -15,13 +15,47 @@ pub const Bearer = union(enum) {
 
 pub const Refusal = auth_machine.Refusal;
 
+/// The scopes refused requests of one sign-in asked for. Every connection to
+/// the same server URL shares it, and the next sign-in asks for them.
+pub const Requested = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    scope: auth_machine.Scope = .{},
+    since: ?u64 = null,
+
+    fn loaded(self: *Requested, generation: u64) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.since == null) self.since = generation;
+    }
+
+    fn add(self: *Requested, generation: u64, scope: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (generation < self.since orelse return) return;
+        self.scope = auth_machine.mergeScopes(&.{ self.scope.slice(), scope }) catch auth_machine.mergeScopes(&.{scope}) catch return;
+    }
+
+    pub fn clear(self: *Requested) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.scope.len = 0;
+        self.since = null;
+    }
+
+    pub fn read(self: *Requested) auth_machine.Scope {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.scope;
+    }
+};
+
 pub const SignIn = struct {
     path: Bounded(max_path_bytes) = .{},
     slot: auth_machine.Slot = .{},
     token: Bounded(auth_record.max_token_bytes) = .{},
     refresh: ?u64 = null,
-    requested_scope: auth_machine.Scope = .{},
-    scope_guard: ?struct { mutex: *std.Io.Mutex, io: std.Io } = null,
+    requested: ?*Requested = null,
 
     pub fn init(self: *SignIn, directory: []const u8, url: []const u8) error{NoSpaceLeft}!void {
         self.* = .{};
@@ -46,6 +80,7 @@ pub const SignIn = struct {
             if (found.state != .signed_out) try self.token.set(found.access_token.slice());
         }
         self.apply(.{ .loaded = if (record) |found| auth_machine.Loaded.of(found) else null }, now_seconds);
+        if (self.requested) |requested| if (self.token.len != 0) requested.loaded(self.slot.generation);
         return self.bearer(now_seconds);
     }
 
@@ -67,9 +102,7 @@ pub const SignIn = struct {
         if (refusal != .insufficient_scope or self.token.len == 0) return;
         const scope = refusal.insufficient_scope orelse return;
         if (scope.len > auth_record.max_scope_bytes or std.mem.indexOfAny(u8, scope, "\"\\") != null) return;
-        if (self.scope_guard) |guard| guard.mutex.lockUncancelable(guard.io);
-        defer if (self.scope_guard) |guard| guard.mutex.unlock(guard.io);
-        self.requested_scope = auth_machine.mergeScopes(&.{ self.requested_scope.slice(), scope }) catch return;
+        if (self.requested) |requested| requested.add(generation, scope);
     }
 
     pub fn refreshEnded(self: *SignIn, scratch: *auth_file.Scratch, ended: auth_machine.Ended, now_seconds: i64) !void {
@@ -137,6 +170,8 @@ test "MCP scope requests from before refresh survive claim, completion and rollb
         var sign_in: SignIn = undefined;
         try initTestSignIn(&sign_in, &tmp);
         defer sign_in.deinit();
+        var requested: Requested = .{ .io = io };
+        sign_in.requested = &requested;
         const path = sign_in.path.slice();
         _ = try auth_file.signIn(path, scratch, &fresh);
         const generation = (try sign_in.load(scratch, 0)).token.generation;
@@ -147,8 +182,28 @@ test "MCP scope requests from before refresh survive claim, completion and rollb
         const loaded = auth_machine.Loaded.of((try auth_file.read(path, scratch)).?);
         try sign_in.refreshEnded(scratch, @import("mcp/refresh_outcome.zig").ended(event, loaded), 0);
         try sign_in.refused(scratch, generation, .{ .insufficient_scope = "read write" }, 0);
-        try std.testing.expectEqualStrings("write read", sign_in.requested_scope.slice());
+        try std.testing.expectEqualStrings("write read", requested.read().slice());
+
+        _ = try auth_file.signIn(path, scratch, &fresh);
+        requested.clear();
+        try sign_in.refused(scratch, generation + 1, .{ .insufficient_scope = "late" }, 0);
+        try std.testing.expectEqual(0, requested.read().len);
+        const replacement = (try sign_in.load(scratch, 0)).token.generation;
+        try sign_in.refused(scratch, replacement, .{ .insufficient_scope = "admin" }, 0);
+        try std.testing.expectEqualStrings("admin", requested.read().slice());
     }
+}
+
+test "MCP requested scopes that no longer fit give way to the newest request" {
+    var requested: Requested = .{ .io = io, .since = 1 };
+    const first: [auth_record.max_scope_bytes - 2]u8 = @splat('a');
+    requested.add(1, &first);
+    requested.add(1, "b");
+    try std.testing.expectEqual(auth_record.max_scope_bytes, requested.read().len);
+    requested.add(1, "b");
+    try std.testing.expectEqual(auth_record.max_scope_bytes, requested.read().len);
+    requested.add(1, "c");
+    try std.testing.expectEqualStrings("c", requested.read().slice());
 }
 
 test "a server's sign-in follows its record file: token, refusal, refresh and sign-out" {

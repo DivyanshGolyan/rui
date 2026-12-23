@@ -95,7 +95,7 @@ pub fn signIn(self: *Auth, allocator: std.mem.Allocator, name: []const u8, serve
     job.* = .{ .url = server.url, .host = self.host, .capacity = self.capacity };
     work.listener = loopback.listen(self.init.io, &registration.redirect_ports) orelse return error.NoAnswerSource;
     errdefer work.listener.deinit(self.init.io);
-    const requested = self.host.relist.requestedScope(name, target.endpoint());
+    const requested = self.host.relist.requestedScope(target.endpoint());
     const link = try flow.prepare(self.init.io, target.endpoint(), target.client(), target.stepUp(requested.slice()), work.listener.socket.address.getPort(), target.net(), &work.rooms);
     const owned = try allocator.dupe(u8, link);
     errdefer allocator.free(owned);

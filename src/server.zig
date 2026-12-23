@@ -1097,10 +1097,10 @@ pub noinline fn serve(
     var instance: protocol.InstanceId = undefined;
     try std.Io.randomSecure(io, &instance);
     mcp_relist.* = try server_mcp_relist.Relist.init(allocator, mcp_servers, std.mem.readInt(u64, instance[0..8], .little));
-    mcp_relist.enableLive(io, &connections);
+    defer mcp_relist.deinit();
+    try mcp_relist.enableLive(io, &connections);
     mcp_relist.capacity = &mcp_capacity;
     mcp_relist.catalog_storage = .{ .io = io, .directory = lease.paths.scratch.slice(), .action = 1, .catalog = true, .budget = .{ .used = &scratch_charge, .limit = scratch_limit_bytes } };
-    defer mcp_relist.deinit();
     const storage = &serving.storage;
     openStoreForHost(io, storage, lease, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
         if (err == error.StoreIdentityMismatch) startup_failure = "store_identity_mismatch";

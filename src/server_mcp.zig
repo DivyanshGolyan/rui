@@ -566,6 +566,8 @@ fn checkRefusals(kind: union(enum) { call, poll, ordinary, stalled: Exit }) !voi
     var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try signed.state.init(try std.fmt.bufPrint(&directory, "{s}/mcp", .{root[0..root_len]}), "https://mcp.example.test/mcp");
     defer signed.state.deinit();
+    var requested: @import("server_mcp_auth.zig").Requested = .{ .io = std.testing.io };
+    signed.state.requested = &requested;
     var record = try auth_record.testing("access.one", "", 0, "https://auth.example.test/token");
     if (kind == .ordinary) {
         _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
@@ -584,7 +586,7 @@ fn checkRefusals(kind: union(enum) { call, poll, ordinary, stalled: Exit }) !voi
         var buffer: [4096]u8 = undefined;
         _ = try runDocsCallForTesting(kind.stalled, &.{"fetch_page"}, "fetch_page", if (kind.stalled == .expire) &.{ held, response } else &.{response}, "", &signed, &buffer);
         try std.testing.expectEqual(@import("server_mcp_auth.zig").Bearer{ .refused = .more_scope }, try signed.state.load(scratch, 0));
-        try std.testing.expectEqualStrings("write", signed.state.requested_scope.slice());
+        try std.testing.expectEqualStrings("write", requested.read().slice());
         return;
     }
     const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
@@ -603,7 +605,7 @@ fn checkRefusals(kind: union(enum) { call, poll, ordinary, stalled: Exit }) !voi
             try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer access.one") != null);
             const expected: @import("server_mcp_auth.zig").Bearer = .{ .refused = if (status == 401) .refused else .more_scope };
             try std.testing.expectEqual(expected, try signed.state.load(scratch, 0));
-            if (status == 403) try std.testing.expectEqualStrings("write", signed.state.requested_scope.slice());
+            if (status == 403) try std.testing.expectEqualStrings("write", requested.read().slice());
         }
     }
 }

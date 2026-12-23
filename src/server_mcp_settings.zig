@@ -12,7 +12,6 @@ const reconnect = @import("mcp/reconnect.zig");
 const stderr = @import("stderr.zig");
 const auth_file = @import("mcp/auth_file.zig");
 const auth_machine = @import("mcp/auth_machine.zig");
-const Running = @import("mcp/Running.zig");
 const server_mcp_auth = @import("server_mcp_auth.zig");
 
 pub const Client = post.Client;
@@ -223,7 +222,7 @@ pub const Server = struct {
     };
 
     pub const HttpTarget = union(enum) {
-        ready: Running.HttpTarget,
+        ready: Transport.Authorized,
         hold,
         sign_in: auth_machine.Reason,
         load_failed: anyerror,

@@ -130,7 +130,7 @@ pub fn httpClient(self: *const Listing) ?*Transport {
     return if (self.page_open and self.current == .http) self.current.http.server.transport else null;
 }
 
-pub fn authRefusal(self: *const Listing) ?@import("auth_machine.zig").Refusal {
+pub fn authRefusal(self: *Listing) ?@import("auth_machine.zig").Refusal {
     if (!self.page_open or self.current != .http) return null;
     return self.current.http.request.authRefusal();
 }

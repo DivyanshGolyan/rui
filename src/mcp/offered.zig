@@ -247,6 +247,10 @@ pub const Pending = struct {
         return self.listing.httpClient();
     }
 
+    pub fn authRefusal(self: *Pending) ?@import("auth_machine.zig").Refusal {
+        return self.listing.authRefusal();
+    }
+
     pub fn expired(self: *const Pending, now_ms: u64) bool {
         if (now_ms -| self.last_progress_ms < list_idle_ms) return false;
         const frame = self.listing.partialReply() orelse return true;

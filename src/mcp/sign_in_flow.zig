@@ -778,7 +778,7 @@ test "Host sign-in requests the signed-in call's extra scopes, stores the callba
     var connections: calls.Servers = .{ .servers = &servers };
     const directory = std.fs.path.dirname(try fixture.recordPath()).?;
     try signed.state.init(directory, url);
-    owner.enableLive(std.testing.io, &connections);
+    try owner.enableLive(std.testing.io, &connections);
     const path = signed.state.path.slice();
     var record = try auth_record.testing("old", "", 0, url);
     try record.resource.set(url);
@@ -813,11 +813,11 @@ test "Host sign-in requests the signed-in call's extra scopes, stores the callba
     lifecycle.resetDispatchWake();
     const saved = (try auth_file.read(path, signed.scratch)).?;
     try std.testing.expectEqualStrings("files:read profile files:write", saved.scope.slice());
-    try std.testing.expectEqual(0, owner.requestedScope("local", url).len);
+    try std.testing.expectEqual(0, owner.requestedScope(url).len);
     signed.refused(saved.generation, .{ .insufficient_scope = "extra" });
-    try std.testing.expectEqualStrings("extra", owner.requestedScope("local", url).slice());
+    try std.testing.expectEqualStrings("extra", owner.requestedScope(url).slice());
     try std.testing.expectEqual(SignedOut.revoked, try auth.signOut(&server, null));
-    try std.testing.expectEqual(0, owner.requestedScope("local", url).len);
+    try std.testing.expectEqual(0, owner.requestedScope(url).len);
     try std.testing.expectEqual(Auth.Status.idle, auth.status(url));
     const denied = try auth.signIn(gpa, "local", &server, null);
     defer gpa.free(denied);

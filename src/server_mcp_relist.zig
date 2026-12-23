@@ -14,6 +14,7 @@ const Connections = server_mcp_settings.Connections;
 const Name = @FieldType(Server, "label");
 const Listen = @import("server_mcp_listen.zig").Listen;
 const listen_core = @import("mcp/listen.zig");
+const Requested = @import("server_mcp_auth.zig").Requested;
 
 pub const Relist = struct {
     const Result = enum { listed, failed, authentication_required, sign_in_load };
@@ -38,6 +39,7 @@ pub const Relist = struct {
     edits: std.ArrayList(Edit) = .empty,
     growth: Growth = .{},
     capacity: ?*@import("McpCapacity.zig") = null,
+    requested: std.ArrayList(struct { url: @import("bounded.zig").Bounded(hs.Url.max_bytes), scopes: *Requested }) = .empty,
 
     const Row = struct {
         slot: relist.Slot = .{},
@@ -69,16 +71,28 @@ pub const Relist = struct {
         failure: ?[]const u8 = null,
     };
 
-    pub fn enableLive(self: *Relist, io: std.Io, connections: *Connections) void {
+    pub fn enableLive(self: *Relist, io: std.Io, connections: *Connections) !void {
         self.io = io;
         self.live = .init(self.allocator, io, connections, &self.servers);
-        for (self.servers.slice()) |server| self.guardSignIn(server);
+        for (self.servers.slice()) |server| try self.shareRequested(server);
     }
 
-    fn guardSignIn(self: *Relist, server: *Server) void {
+    fn shareRequested(self: *Relist, server: *Server) !void {
         if (server.transport != .http) return;
         const signed = server.transport.http.sign_in orelse return;
-        signed.state.scope_guard = .{ .mutex = &self.mutex, .io = self.io.? };
+        const url = &server.transport.http.url;
+        signed.state.requested = self.requestedFor(url.slice()) orelse shared: {
+            try self.requested.ensureUnusedCapacity(self.allocator, 1);
+            const scopes = try self.allocator.create(Requested);
+            scopes.* = .{ .io = self.io.? };
+            self.requested.appendAssumeCapacity(.{ .url = url.*, .scopes = scopes });
+            break :shared scopes;
+        };
+    }
+
+    fn requestedFor(self: *const Relist, url: []const u8) ?*Requested {
+        for (self.requested.items) |*entry| if (entry.url.eql(url)) return entry.scopes;
+        return null;
     }
 
     pub fn lock(self: *Relist) void {
@@ -124,12 +138,12 @@ pub const Relist = struct {
             if (self.capacity) |budget| try budget.acquire(use);
             errdefer if (self.capacity) |budget| budget.release(use);
             edit.target = try self.live.prepare(settings, index);
-            self.guardSignIn(edit.target.?);
             break;
         }
         errdefer if (edit.target) |server| self.dispose(server);
         self.lock();
         defer self.unlock();
+        if (edit.target) |server| try self.shareRequested(server);
         const exists = self.servers.indexOf(name) != null;
         const pending = for (self.edits.items, 0..) |*prior, i| {
             if (prior.label.eql(name)) break i;
@@ -318,6 +332,8 @@ pub const Relist = struct {
         if (self.current) |*publication| publication.deinit();
         self.current = null;
         self.closeLive();
+        for (self.requested.items) |entry| self.allocator.destroy(entry.scopes);
+        self.requested.deinit(self.allocator);
         self.edits.deinit(self.allocator);
         self.growth.deinit(self.allocator);
         self.allocator.free(self.rows);
@@ -330,25 +346,20 @@ pub const Relist = struct {
 
     pub const Asked = struct { server: Name, generation: u64 };
 
-    pub fn requestedScope(self: *Relist, name: []const u8, url: []const u8) @import("mcp/auth_machine.zig").Scope {
+    pub fn requestedScope(self: *Relist, url: []const u8) @import("mcp/auth_machine.zig").Scope {
         self.lock();
         defer self.unlock();
-        const server = self.servers.entries[self.servers.indexOf(name) orelse return .{}];
-        if (server.transport != .http or !server.transport.http.url.eql(url)) return .{};
-        const signed = server.transport.http.sign_in orelse return .{};
-        return signed.state.requested_scope;
+        return if (self.requestedFor(url)) |requested| requested.read() else .{};
     }
 
     pub fn signInChanged(self: *Relist, url: []const u8, change: enum { signed_in, signed_out }) void {
         self.lock();
         defer self.unlock();
+        if (self.requestedFor(url)) |requested| requested.clear();
+        if (change == .signed_out) return;
         for (self.servers.slice(), 0..) |server, index| {
-            if (server.transport != .http) continue;
-            const target = &server.transport.http;
-            const signed = target.sign_in orelse continue;
-            if (!target.url.eql(url)) continue;
-            signed.state.requested_scope.len = 0;
-            if (change == .signed_in) _ = self.ask(index);
+            if (server.transport != .http or server.transport.http.sign_in == null) continue;
+            if (server.transport.http.url.eql(url)) _ = self.ask(index);
         }
     }
 
@@ -572,7 +583,7 @@ pub const Relist = struct {
     fn settle(self: *Relist, index: usize, result: Result, now_ms: u64) void {
         const server = self.servers.entries[index];
         const pending = self.rows[index].pending;
-        const refusal = if (pending) |list| list.listing.authRefusal() else null;
+        const refusal = if (pending) |list| list.authRefusal() else null;
         const outcome: relist.Outcome = switch (result) {
             .listed => listed: {
                 if (self.rows[index].slot.last == .failed) self.rows[index].listen.reset(self.allocator, .reprobe);
@@ -875,7 +886,7 @@ test "MCP threaded status reads keep wide counts paired across catalog publicati
     try servers[0].label.set("docs");
     var connections: Connections = .{ .host_directory = "/" };
     var owner = try Relist.init(std.testing.allocator, &servers, 1);
-    owner.enableLive(std.testing.io, &connections);
+    try owner.enableLive(std.testing.io, &connections);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -996,6 +1007,54 @@ test "a failed sign-in file read explains a disconnected relist until repair" {
     const restored = owner.inspectServer("docs").?;
     try std.testing.expectEqual(.connected, restored.status);
     try std.testing.expect(restored.failure == null);
+}
+
+test "connections to one MCP address share the scopes its refusals ask for" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const auth_file = @import("mcp/auth_file.zig");
+    var client: Transport = undefined;
+    try client.init(gpa, io, .{});
+    defer client.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(io, "mcp", .{ .permissions = .fromMode(0o700) });
+    defer private.close(io);
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try private.realPath(io, &directory);
+    const scratch = try gpa.create(auth_file.Scratch);
+    defer gpa.destroy(scratch);
+    const ports = [_]u16{ 1, 1, 2, 1 };
+    var servers: [ports.len]Server = undefined;
+    var signed: [ports.len]Server.SignedIn = undefined;
+    for (&servers, &signed, ports, [_][]const u8{ "docs", "alias", "other", "docs" }) |*server, *sign_in, port, name| {
+        server.* = try oneServer(&client, name, port);
+        server.transport.http.token.wipe();
+        sign_in.* = .{ .state = undefined, .scratch = scratch, .io = io };
+        try sign_in.state.init(directory[0..len], server.transport.http.url.slice());
+        server.transport.http.sign_in = sign_in;
+    }
+    defer for (&signed) |*sign_in| sign_in.state.deinit();
+    var connections: Connections = .{ .servers = servers[0..3] };
+    var owner = try Relist.init(gpa, servers[0..3], 1);
+    defer owner.deinit();
+    defer for (&servers) |*server| {
+        server.transport.http.sign_in = null;
+    };
+    try owner.enableLive(io, &connections);
+    const url = servers[0].transport.http.url.slice();
+    var record = try @import("mcp/auth_record.zig").testing("access", "", 0, url);
+    _ = try auth_file.signIn(signed[0].state.path.slice(), scratch, &record);
+    const generation = (try signed[0].state.load(scratch, 0)).token.generation;
+
+    signed[1].refused(generation, .{ .insufficient_scope = "read" });
+    try owner.shareRequested(&servers[3]);
+    signed[3].refused(generation, .{ .insufficient_scope = "write" });
+    signed[0].refused(generation, .{ .insufficient_scope = "admin" });
+    try std.testing.expectEqualStrings("read write admin", owner.requestedScope(url).slice());
+    try std.testing.expectEqual(0, owner.requestedScope(servers[2].transport.http.url.slice()).len);
+    owner.signInChanged(url, .signed_out);
+    try std.testing.expectEqual(0, owner.requestedScope(url).len);
 }
 
 fn serviceUntilFinishedQuietly(owner: *Relist, storage: *store_module.Store, generation: u64) !void {
@@ -1516,7 +1575,7 @@ test "live MCP from empty startup keeps a working target on failed replacement a
     defer connections.deinit(gpa);
     try std.testing.expectEqual(0, connections.servers.len);
     var owner = try Relist.init(gpa, connections.servers, 1);
-    owner.enableLive(io, &connections);
+    try owner.enableLive(io, &connections);
     var needs: @import("descriptor_capacity.zig").Needs = .{ .inherited = 3, .line_capacity = 32, .ordinary_exchanges = 100, .control_exchanges = 3, .transport = .{ .listings = 0 }, .authentication_configured = false, .os_tag = @import("os").tag };
     var records: [26]@import("execution.zig").CustodyRecord = @splat(.{});
     const limit = (try needs.requirement(records.len)).total;
@@ -1588,7 +1647,7 @@ test "live MCP stdio removal retires the child and preserves a second server's l
     var connections = try Connections.init(gpa, io, settings, "/", null);
     defer connections.deinit(gpa);
     var owner = try Relist.init(gpa, connections.servers, 1);
-    owner.enableLive(io, &connections);
+    try owner.enableLive(io, &connections);
     var budget: @import("McpCapacity.zig") = .{ .io = io, .room = try @import("descriptor_capacity.zig").callDescriptors(27), .startup_wakes = 0 };
     var records: [27]@import("execution.zig").CustodyRecord = @splat(.{});
     var custody = @import("execution.zig").CustodyPool.initialize(&records);
@@ -1669,7 +1728,7 @@ test "live MCP growth refuses an unreservable edit without losing a queued addit
     try servers[0].label.set("original");
     var connections: Connections = .{ .host_directory = "/" };
     var owner = try Relist.init(gpa, &servers, 1);
-    owner.enableLive(io, &connections);
+    try owner.enableLive(io, &connections);
     defer owner.deinit();
     const pinned = connections.find("original").?.pin();
     defer pinned.release();

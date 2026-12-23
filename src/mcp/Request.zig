@@ -69,7 +69,8 @@ pub fn requestSent(self: *const Request) bool {
     return self.exchange.requestSent();
 }
 
-pub fn authRefusal(self: *const Request) ?@import("auth_machine.zig").Refusal {
+pub fn authRefusal(self: *Request) ?@import("auth_machine.zig").Refusal {
+    if (self.exchange.takeHead()) |head| self.takeHead(head);
     if (self.reading != .failed) return null;
     if (self.reading.failed == 401) return .unauthorized;
     if (self.reading.failed != 403) return null;
