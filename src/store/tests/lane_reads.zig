@@ -234,7 +234,8 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
             try openLanes(case, &storage, &tmp, &tool_defs.built_in_tool_set);
             defer storage.close() catch unreachable;
             const session = try sessionHomedOn(&storage, 0, "ordered-claim", true);
-            const other = try sessionHomedOn(&storage, @intCast(storage.lanes().len - 1), "ordered-claim-other", true);
+            const last = storage.lanes().len - 1;
+            const other = try sessionHomedOn(&storage, @intCast(last), "ordered-claim-other", true);
             try settleAppCalls(&storage, &tmp, try startAppTurn(&storage, &tmp, session));
             const due = try appCallDue(&storage);
             var vtable = std.testing.io.vtable.*;
@@ -277,14 +278,14 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
             for (&queued) |*other_request| other_request.* = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
             defer for (&queued) |*other_request| other_request.deinit();
             try queued[0].write(.session_stop, &stops[0], {}, .{});
-            try std.testing.expect(units[1].receive());
+            try std.testing.expect(units[last].receive());
             try queued[1].write(.session_stop, &stops[1], {}, .{});
             try queued[2].write(.session_stop, &stops[2], {}, .{});
             try claiming.submit(claim);
             try std.testing.expect(step(&units[0]));
             try std.testing.expect(try claiming.collect() == .redirected);
             try std.testing.expect(!step(&units[0]));
-            while (!units[1].advance()) units[1].awaitForTesting();
+            while (!units[last].advance()) units[last].awaitForTesting();
             _ = try finish(&queued[0], units);
             _ = try finish(&queued[1], units);
             try std.testing.expect((try finish(&queued[2], units)).session_stop == .accepted);

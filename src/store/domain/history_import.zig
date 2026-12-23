@@ -278,8 +278,8 @@ pub const Seal = struct {
         const found = if (ran == null) t.input.facts else t.current orelse return .{ .done = .import_not_found };
         if (!std.mem.eql(u8, &found.session.ref, &t.input.facts.session.ref)) return error.CorruptStore;
         if (found.sealed) return .{ .done = .sealed };
-        if (found.item_unfinished) return .{ .done = .item_unfinished };
         if (found.next_ordinal != t.input.items) return .{ .done = .{ .count_mismatch = .{ .landed = found.next_ordinal } } };
+        if (found.item_unfinished) return .{ .done = .item_unfinished };
         r.write(seal, .{ .import_id = t.input.import_id, .session = found.session, .items = t.input.items });
         return .commit;
     }
