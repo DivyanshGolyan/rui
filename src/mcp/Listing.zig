@@ -79,7 +79,6 @@ current: union(enum) {
     stdio: struct { connection: *Connection, ticket: Connection.Ticket = undefined },
 },
 page_open: bool,
-auth_refusal: ?enum { unauthorized, insufficient_scope } = null,
 cursors: std.StringHashMapUnmanaged(void) = .empty,
 left_out: u64,
 stale_at_ms: u64 = std.math.maxInt(u64),
@@ -128,6 +127,10 @@ fn closePage(self: *Listing, now_ms: u64) void {
 
 pub fn httpClient(self: *const Listing) ?*Transport {
     return if (self.page_open and self.current == .http) self.current.http.server.transport else null;
+}
+
+pub fn needsAuthentication(self: *Listing) bool {
+    return self.page_open and self.current == .http and self.current.http.request.authRefusal() != null;
 }
 
 pub fn entries(self: *const Listing) []const Entry {
@@ -182,14 +185,7 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
         const result = switch (self.current) {
             .http => |*http| switch (try http.request.advance()) {
                 .waiting => return .waiting,
-                inline .failed, .interrupted => |failure| {
-                    self.auth_refusal = switch (failure.status) {
-                        401 => .unauthorized,
-                        403 => .insufficient_scope,
-                        else => null,
-                    };
-                    return .unavailable;
-                },
+                .failed, .interrupted => return .unavailable,
                 .answered => |message| reply.ListPage.result(message),
             },
             .stdio => |*stdio| found: {

@@ -6,6 +6,7 @@ listener: std.posix.fd_t = -1,
 port: u16 = 0,
 thread: ?std.Thread = null,
 reply: []const u8,
+route: ?*const fn (*Script) ?[]const u8 = null,
 more: []const []const u8 = &.{},
 hold_reply: bool = false,
 gate_request: usize = 0,
@@ -111,12 +112,11 @@ fn serveAll(self: *Script) void {
     var answered: usize = 0;
     while (answered <= self.more.len) {
         if (answered > 0 and self.stopping.load(.acquire)) return;
-        const reply = if (answered == 0) self.reply else self.more[answered - 1];
-        if (self.serve(reply)) answered += 1;
+        if (self.serve(answered)) answered += 1;
     }
 }
 
-fn serve(self: *Script, reply: []const u8) bool {
+fn serve(self: *Script, answered: usize) bool {
     const fd_ = std.c.accept(self.listener, null, null);
     if (fd_ < 0) return true;
     var held = false;
@@ -154,7 +154,11 @@ fn serve(self: *Script, reply: []const u8) bool {
         }
         return true;
     }
-    _ = sendAll(fd_, reply);
+    if (self.route) |route| if (route(self)) |response| {
+        _ = sendAll(fd_, response);
+        return false;
+    };
+    _ = sendAll(fd_, if (answered == 0) self.reply else self.more[answered - 1]);
     return true;
 }
 
