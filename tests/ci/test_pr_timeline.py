@@ -154,7 +154,10 @@ class TimelineTest(unittest.TestCase):
 
     def test_malformed_marker_is_dropped_with_a_warning_and_the_report_carries_on(self):
         bad_interim = ('<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":<true|false>} -->',
-                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd"} -->')
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd"} -->',
+                       '<!-- interim-review-state:v1 ["commit_sha","has_unresolved_findings"] -->',
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":true,'
+                       '"answered":true,"no_race":true} -->\n### Reasons\nwhy\n---\n')
         bad_summary = ("<!-- codex-review-state:v1 not-json -->",
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed"}} -->',
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed",'
@@ -468,21 +471,29 @@ class TimelineTest(unittest.TestCase):
 
         first = review(1, "P1 `src/a.zig:274\u2013285` leaks")
         again = review(2, "`src/a.zig:9,12-14` still", "new")
-        broken = dict(review(2, "", "new"), body="<!-- interim-review-state:v1 {} -->\n`src/a.zig`")
+        def broken(marker):
+            return dict(review(2, "", "new"), body=f"<!-- interim-review-state:v1 {marker} -->\n`src/a.zig`")
+
+        answered = review(2, "### Reasons\n`src/a.zig` is intended\n---\n", "new", answered=True, no_race=True)
+        roots = "`build.zig:42` `README.md` `CODING_STANDARDS.md` `Request.deinit` `tools/list`"
         cases = (
             ("later head", [first, again], [], [pair("src/a.zig")]),
             ("same head", [first, review(2, "`src/a.zig`")], [], []),
             ("fixed", [first, review(2, "`src/a.zig`", "new", False, fixed=True)], [], []),
-            ("answered", [first, review(2, "`src/a.zig`", "new", False, answered=True)], [], []),
+            ("answered", [first, review(2, "### Reasons\n`src/a.zig`\n---\n", "new", False, answered=True, no_race=True)], [], []),
             ("clean", [first, review(2, "`src/a.zig`", "new", False)], [], []),
             ("not a maintainer", [first, review(2, "`src/a.zig`", "new", association="NONE")], [], []),
             ("quoted marker", [first, review(2, "`src/a.zig`", "new", prefix="> ")], [], []),
             ("several paths", [review(1, "`src/a.zig:1,3 docs/b.md:2-4` `Request.deinit` `tools/list` `c.zig`"),
                                review(2, "`src/a.zig, docs/b.md` `Request.deinit` `tools/list` `c.zig`", "new")], [],
-             [pair("src/a.zig"), pair("docs/b.md")]),
+             [pair("src/a.zig"), pair("docs/b.md"), pair("c.zig")]),
+            ("root files", [review(1, roots), review(2, roots, "new")], [],
+             [pair("build.zig"), pair("README.md"), pair("CODING_STANDARDS.md")]),
             ("inline then posted", [again], [inline(1, "src/a.zig", "old")], [pair("src/a.zig", "i1")]),
             ("posted then inline", [first], [inline(2, "src/a.zig", "new")], [pair("src/a.zig", second="i2")]),
-            ("malformed", [first, broken], [], []),
+            ("malformed", [first, broken("{}")], [], []),
+            ("malformed array", [first, broken('["commit_sha","has_unresolved_findings"]')], [], []),
+            ("malformed answer", [first, answered], [], []),
         )
         for name, posted, threads, expected in cases:
             with self.subTest(name):
@@ -493,7 +504,7 @@ class TimelineTest(unittest.TestCase):
                         contextlib.redirect_stderr(io.StringIO()) as errors:
                     self.assertEqual(timeline.main(["--repeat-findings", "42"], api), 0)
                 self.assertEqual(json.loads(output.getvalue()), expected)
-                if name == "malformed":
+                if name.startswith("malformed"):
                     self.assertIn("PR #42: ignoring malformed interim marker in r2", errors.getvalue())
                 else:
                     self.assertEqual(errors.getvalue(), "")

@@ -70,7 +70,7 @@ SUMMARY = re.compile(r"<!--\s*codex-review-state:v1\s+(.*?)\s*-->", re.S)
 INTERIM = re.compile(r"\A<!--\s*interim-review-state:v1\s+(.*?)\s*-->", re.S)
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
 CODE_SPAN = re.compile(r"`([^`\n]+)`")
-FILE_PATH = re.compile(r"(?:[\w.-]+/)+[\w.-]+\.[A-Za-z]\w*")
+FILE_PATH = re.compile(r"(?:[\w.-]+/)*[\w.-]+\.(?:zig|zon|py|md|json|yml|sh|ts|mjs|go|c|sql|tla|cfg|txt)")
 
 
 def instant(value):
@@ -137,6 +137,8 @@ def marker_state(pattern, row, path, fields):
         state = json.loads(html.unescape(match[1]))
         for key in path:
             state = state[key]
+        if not isinstance(state, dict):
+            raise TypeError("not an object")
         missing = [field for field in fields if field not in state]
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f"unparsable state ({error})") from error
@@ -150,6 +152,15 @@ REASONS = "### Reasons"
 
 def answer_reasons(body):
     return body.partition(REASONS)[2].rpartition("\n---\n")[0].strip()
+
+
+def interim_state(row):
+    state = marker_state(INTERIM, row, (), ("commit_sha", "has_unresolved_findings"))
+    if state and state.get("answered"):
+        if (state["answered"] is not True or state.get("no_race") is not True or state.get("fixed")
+                or state["has_unresolved_findings"] is not False or not answer_reasons(row["body"])):
+            raise ValueError("an answer needs written reasons and the --no-race statement")
+    return state
 
 
 def warning(message):
@@ -170,17 +181,13 @@ def review_outcomes(comments, reviews, number, warn=warning):
                                "clean": True, "source": "receipt"})
         markers = []
         if row["user"]["login"] == CODEX:
-            markers.append(("summary", SUMMARY, ("code_review",), lambda: utc(code_review_time(row))))
+            markers.append(("summary", lambda: marker_state(SUMMARY, row, ("code_review",),
+                            ("commit_sha", "has_unresolved_findings", "status")), lambda: utc(code_review_time(row))))
         if row.get("author_association") in MAINTAINERS:
-            markers.append(("interim", INTERIM, (), lambda: utc(row["created_at"])))
-        for source, pattern, path, time_of in markers:
+            markers.append(("interim", lambda: interim_state(row), lambda: utc(row["created_at"])))
+        for source, read, time_of in markers:
             try:
-                state = marker_state(pattern, row, path, ("commit_sha", "has_unresolved_findings")
-                                     + (("status",) if source == "summary" else ()))
-                if source == "interim" and state and state.get("answered"):
-                    if (state["answered"] is not True or state.get("no_race") is not True
-                            or state.get("fixed") or state["has_unresolved_findings"] is not False or not answer_reasons(body)):
-                        raise ValueError("an answer needs written reasons and the --no-race statement")
+                state = read()
                 when = state and time_of()
             except ValueError as error:
                 warn(f"PR #{number}: ignoring malformed {source} marker in {row.get('html_url') or 'a comment'}: {error}")
@@ -263,7 +270,7 @@ def posted_findings(comments, number):
         if row.get("author_association") not in MAINTAINERS:
             continue
         try:
-            state = marker_state(INTERIM, row, (), ("commit_sha", "has_unresolved_findings"))
+            state = interim_state(row)
         except ValueError as error:
             warning(f"PR #{number}: ignoring malformed interim marker in {row.get('html_url') or 'a comment'}: {error}")
             continue
