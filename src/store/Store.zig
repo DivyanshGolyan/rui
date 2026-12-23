@@ -179,8 +179,24 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).served;
     }
 
-    pub fn connectionPauses(self: *Store) *connection_pause.Pauses {
+    pub fn connectionPauses(self: *Store) *const connection_pause.Pauses {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).pauses;
+    }
+
+    pub fn changePauses(self: *Store, change: union(enum) { pause: struct { name: []const u8, until_ms: i64 }, lift: []const u8, release: i64 }) void {
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        var next = owned.pauses;
+        switch (change) {
+            .pause => |p| next.pause(p.name, p.until_ms),
+            .lift => |name| next.lift(name),
+            .release => |now| next.release(now),
+        }
+        if (next.pacing == owned.pauses.pacing) return;
+        const serial = self.lanes().len == 1;
+        if (serial) self.queue().hold();
+        defer if (serial) self.queue().release();
+        owned.pauses = next;
+        if (serial) self.bind().survey.kept = .none;
     }
 
     pub fn modelTimingSource(self: *Store) *@import("../model_timing.zig").Source {
@@ -2085,9 +2101,7 @@ pub const Store = struct {
         defer access.deinit();
         var crossings: session_list_read.RetryCrossings = .{};
         const next = try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
-        if (crossings.touchedSessions()) |touched| {
-            _ = Store.recordCommit(lane, &touched, null);
-        }
+        try lane.publishCrossings(&crossings);
         return .{ .generation = self.commitGeneration(), .next = next };
     }
 
@@ -2212,6 +2226,8 @@ pub const Store = struct {
         const T = model_admission_domain.AdmitModel;
         const Group = T.Group;
         pub const limit = @min(4, transition.cohort_max);
+        pauses: connection_pause.Pauses,
+        prep: *model_admission_domain.AdmissionPreparation,
         timing: ?*Faults.AdmissionTiming,
         run: Group.Resumable,
         entry: Entry,
@@ -2229,7 +2245,7 @@ pub const Store = struct {
         pub fn begin(slot: *AdmissionUnit, lane: *Lane, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize, start: ?historical_domain.RequestStart, faults: Faults) bool {
             std.debug.assert(width > 0 and width <= limit);
             if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(lane.host.io);
-            slot.* = .{ .timing = faults.admission_timing, .run = undefined, .entry = undefined, .inputs = undefined, .contexts = undefined, .picks = undefined, .answers = undefined, .admitted = undefined };
+            slot.* = .{ .prep = preparation, .pauses = undefined, .timing = faults.admission_timing, .run = undefined, .entry = undefined, .inputs = undefined, .contexts = undefined, .picks = undefined, .answers = undefined, .admitted = undefined };
             slot.entry = enter(lane, .none) catch |err| {
                 slot.result = err;
                 return false;
@@ -2245,6 +2261,8 @@ pub const Store = struct {
                 slot.entry.release();
                 return false;
             }
+            slot.pauses = lane.host.connectionPauses().*;
+            T.Input.usePauses(members, &slot.pauses);
             for (slot.picks[0..members.len], 0..) |*pick, i| {
                 std.debug.assert(lane.homes(&pick.session));
                 for (slot.picks[0..i]) |*previous| std.debug.assert(!std.mem.eql(u8, &pick.session, &previous.session));
@@ -2291,6 +2309,12 @@ pub const Store = struct {
         }
 
         pub fn resolve(slot: *AdmissionUnit, lane: *Lane, lost: bool) void {
+            if (!lost and slot.fallback and slot.width != 0 and slot.answers[0].verdict == .deferred) {
+                _ = slot.prep.deferPick(&slot.inputs[0], &slot.answers[0], null) catch |err| blk: {
+                    slot.result = err;
+                    break :blk null;
+                };
+            } else slot.prep.deinit();
             if (lost) {
                 closeStartedRequest(slot.items(), if (slot.starting) |*starting| starting.start else null);
                 slot.n = 0;
@@ -2455,14 +2479,7 @@ pub const Store = struct {
         const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, batch, work);
         return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
-            if (preparation.floor) |mapped| {
-                mapped.value.deinit();
-                mapped.value.init(preparation.floor_operation);
-            } else {
-                const mapped = try @import("../os/pages.zig").Mapped(@import("domain/history_floor.zig").Preparation).map();
-                mapped.value.init(preparation.floor_operation);
-                preparation.floor = mapped;
-            }
+            try preparation.prepareFloor(preparation.floor_operation);
             preparation.kind = admission_kind;
             return .{ .done = 0 };
         };
@@ -3405,15 +3422,25 @@ pub const Store = struct {
         return self.routeScan(cutOffAppCallHeld, .{open});
     }
 
+    fn recoverPaged(lane: *Lane, comptime T: type, input: T.Input) !transition.Routed(bool) {
+        var page: action_domain.RecoveryPage = .{};
+        var job = input;
+        job.page = &page;
+        while (true) {
+            const result = try transition.apply(lane, T, job, .{});
+            if (result == .routed or result.done or !page.advance()) return result;
+        }
+    }
+
     fn cutOffAppCallHeld(lane: *Lane, open: app_call_domain.OpenLine) !transition.Routed(bool) {
         const self = lane.host;
         const instance = app_call_domain.Claimant.instanceRange(self.instance);
-        return transition.apply(lane, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } }, .{});
+        return recoverPaged(lane, action_domain.RecoverUncertain, .{ .page = undefined, .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } });
     }
 
     fn recoverOneUncertainActionHeld(lane: *Lane, active: ActiveOperationFilter) !transition.Routed(bool) {
         const self = lane.host;
-        return transition.apply(lane, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } }, .{});
+        return recoverPaged(lane, action_domain.RecoverUncertain, .{ .page = undefined, .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } });
     }
 
     pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
@@ -3852,7 +3879,7 @@ pub const Store = struct {
         lane: *Lane,
         active: ActiveOperationFilter,
     ) !transition.Routed(bool) {
-        return transition.apply(lane, model_settlement_domain.RecoverExhausted, .{ .active = active }, .{});
+        return recoverPaged(lane, model_settlement_domain.RecoverExhausted, .{ .page = undefined, .active = active });
     }
 
     pub fn recordPrefixSeal(self: *Store, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
@@ -4428,6 +4455,7 @@ pub const LaneLoan = struct {
     wake: ?Wake = null,
     kind: Operation,
     order: Order = undefined,
+    sequence: u64 = 0,
     done: std.Io.Event = .unset,
     result: anyerror!void = error.StoreFenced,
     command_key: ?*const fn (*const LaneLoan) []const u8 = null,
@@ -4456,8 +4484,8 @@ pub const LaneLoan = struct {
         }
     };
 
-    fn mutatesSession(client: *const LaneLoan, session: change_ring.Id) bool {
-        return client.kind.mutates() and client.order.same(.{ .session = session });
+    fn precedes(client: *const LaneLoan, session: change_ring.Id, through: ?u64) bool {
+        return (if (through) |cut| client.sequence <= cut else client.kind.mutates()) and client.order.same(.{ .session = session });
     }
 
     fn followsEarlier(client: *const LaneLoan) bool {
@@ -4501,9 +4529,28 @@ const Inbox = struct {
     wake: ?DispatchWake.Sender = null,
     stopping: bool = false,
     jobs: std.DoublyLinkedList = .{},
+    sequence: u64 = 0,
+    recovery: ready_set.RecoveryOrder = .{},
     active: ?*LaneLoan = null,
     checked: ?struct { generation: u64, staged: u64 } = null,
     protected: std.AutoHashMapUnmanaged(Authority, ?Launch) = .empty,
+
+    fn eligible(inbox: *const Inbox, client: *const LaneLoan) bool {
+        if (client.followsEarlier()) return false;
+        if (client.order != .session) return true;
+        const cut = inbox.recovery.through(client.order.session) orelse return true;
+        return client.sequence <= cut;
+    }
+
+    fn pendingHeld(inbox: *const Inbox, session: change_ring.Id, through: ?u64) bool {
+        var next = inbox.jobs.first;
+        while (next) |node| : (next = node.next) {
+            const client: *const LaneLoan = @fieldParentPtr("node", node);
+            if (client.precedes(session, through)) return true;
+        }
+        if (inbox.active) |job| return job.precedes(session, through);
+        return false;
+    }
 };
 
 pub const Lane = struct {
@@ -4531,6 +4578,7 @@ pub const Lane = struct {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         const head: *LaneLoan = @fieldParentPtr("node", lane.inbox.jobs.first orelse return .none);
+        if (!lane.inbox.eligible(head)) return .observer;
         return switch (head.kind) {
             .message => if (head.order == .session) .{ .mutation = head.order.session } else .observer,
             else => .observer,
@@ -4558,11 +4606,10 @@ pub const Lane = struct {
         var next = lane.inbox.jobs.first;
         while (next) |node| : (next = node.next) {
             const client: *LaneLoan = @fieldParentPtr("node", node);
-            if (client.followsEarlier()) continue;
-            if (client.command_key) |commandKey| if (!lane.claimCommand(commandKey(client))) {
+            if (!lane.inbox.eligible(client) or (if (client.command_key) |key| !lane.claimCommand(key(client)) else false)) {
                 if (lane.unit.?.* == .held) return null;
                 continue;
-            };
+            }
             lane.inbox.jobs.remove(node);
             lane.inbox.active = client;
             return client;
@@ -4588,13 +4635,23 @@ pub const Lane = struct {
     }
 
     pub fn pendingMutationHeld(lane: *const Lane, session: change_ring.Id) bool {
-        var next = lane.inbox.jobs.first;
-        while (next) |node| : (next = node.next) {
-            const client: *const LaneLoan = @fieldParentPtr("node", node);
-            if (client.mutatesSession(session)) return true;
-        }
-        if (lane.inbox.active) |job| return job.mutatesSession(session);
-        return false;
+        return lane.inbox.pendingHeld(session, null);
+    }
+
+    pub fn orderRecovery(lane: *Lane, session: change_ring.Id) !void {
+        lane.inbox.mutex.lockUncancelable(lane.host.io);
+        defer lane.inbox.mutex.unlock(lane.host.io);
+        try lane.inbox.recovery.order(std.heap.page_allocator, session, lane.inbox.sequence);
+    }
+
+    pub fn recovered(lane: *Lane, session: change_ring.Id) void {
+        lane.inbox.recovery.recovered(std.heap.page_allocator, session);
+    }
+
+    pub fn recoveryTurn(lane: *Lane, session: change_ring.Id) bool {
+        lane.inbox.mutex.lockUncancelable(lane.host.io);
+        defer lane.inbox.mutex.unlock(lane.host.io);
+        return !lane.inbox.pendingHeld(session, lane.inbox.recovery.through(session).?);
     }
 
     pub fn beginAdmission(lane: *Lane, width: usize) !bool {
@@ -4608,6 +4665,46 @@ pub const Lane = struct {
         return true;
     }
 
+    pub fn rejectRetry(lane: *Lane, session: change_ring.Id) void {
+        lane.releaseSession(session);
+        lane.ready.distrust();
+    }
+
+    pub fn reserved(lane: *const Lane, session: change_ring.Id) bool {
+        return lane.inbox.protected.contains(.{ .session = session });
+    }
+
+    pub fn publishCrossings(lane: *Lane, crossings: *const session_list_read.RetryCrossings) !void {
+        if (crossings.corrupt) return error.CorruptStore;
+        if (crossings.touchedSessions()) |touched| _ = Store.recordCommit(lane, &touched, null);
+    }
+
+    pub fn nextAdmittedRetry(lane: *Lane, now_ms: u64) ?u64 {
+        return lane.ready.set.nextRetryDue(now_ms, readiness_domain.admitted(lane.admissionGate()));
+    }
+
+    const RetrySelection = struct {
+        inbox: *Inbox,
+        active: ActiveOperationFilter,
+
+        pub fn excludes(selection: RetrySelection, id: *const change_ring.Id, operation: u64) bool {
+            const inbox = selection.inbox;
+            return selection.active.contains(operation) or inbox.protected.contains(.{ .session = id.* }) or
+                inbox.recovery.through(id.*) != null or inbox.pendingHeld(id.*, null);
+        }
+    };
+
+    pub fn reserveRetry(lane: *Lane, now_ms: u64, active: ActiveOperationFilter) !?ready_set.DueRetry {
+        if (!try lane.beginAdmission(1)) return null;
+        defer lane.endAdmission();
+        const selection = RetrySelection{ .inbox = &lane.inbox, .active = active };
+        var picks: [1]ready_set.DueRetry = undefined;
+        const providers = readiness_domain.admitted(lane.admissionGate());
+        if (lane.ready.set.pickDueRetries(now_ms, providers, selection, &picks).len == 0) return null;
+        lane.selectSession(picks[0].session);
+        return picks[0];
+    }
+
     pub fn noteContentRead(lane: *Lane, bytes: usize) void {
         if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(bytes, .monotonic);
     }
@@ -4615,14 +4712,6 @@ pub const Lane = struct {
     pub fn pendingTicketForTesting(lane: *Lane) Ticket {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
         return Store.ticketOf(lane, lane.syncer.askHeld());
-    }
-
-    pub fn needsRetryRecovery(lane: *Lane) bool {
-        for (lane.ready.set.retrySessions()) |session| {
-            const launch = lane.sessionLaunch(session) orelse return true;
-            if (launch.binding != .model) return true;
-        }
-        return false;
     }
 
     pub fn selectSession(lane: *Lane, session: change_ring.Id) void {
@@ -4731,6 +4820,8 @@ pub const Lane = struct {
         if (origin == .fixture) std.debug.assert(@import("builtin").is_test) else if (inbox.owner == std.Thread.getCurrentId()) return error.RecursiveLaneRequest;
         client.order = try LaneLoan.Order.of(client, session);
         if (client.order == .session) std.debug.assert(lane.homes(&client.order.session));
+        inbox.sequence += 1;
+        client.sequence = inbox.sequence;
         inbox.jobs.append(&client.node);
         wake.signal();
         return true;
@@ -4746,6 +4837,7 @@ pub const Lane = struct {
         std.debug.assert(lane.unit == null and phase.* == .idle);
         lane.engine.mysql.state.independent = &lane.host.fenced;
         lane.unit = phase;
+        lane.ready.orderAdmissions(&inbox.recovery);
         inbox.owner = std.Thread.getCurrentId();
         inbox.wake = wake;
         inbox.stopping = false;
@@ -4764,6 +4856,8 @@ pub const Lane = struct {
         inbox.protected.deinit(std.heap.page_allocator);
         inbox.protected = .empty;
         inbox.checked = null;
+        lane.ready.orderAdmissions(null);
+        inbox.recovery.deinit(std.heap.page_allocator);
         lane.engine.mysql.state.independent = null;
         lane.unit = null;
     }

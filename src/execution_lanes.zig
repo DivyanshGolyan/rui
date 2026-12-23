@@ -19,6 +19,14 @@ pub const Rotation = struct {
     }
 };
 
+pub const CreditRotation = struct {
+    first: usize = 0,
+
+    pub fn spent(self: *CreditRotation, index: usize, count: usize, before: usize, after: usize) void {
+        if (after < before) self.first = (index + 1) % count;
+    }
+};
+
 pub const Sweep = struct {
     progress: bool = false,
     waiting: [store.max_lanes]*store.Store.WaitingLane = undefined,

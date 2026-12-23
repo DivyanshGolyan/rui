@@ -1051,14 +1051,15 @@ const Home = struct {
     loans: [store_module.LaneUnit.Group.capacity]SettlementLoan = undefined,
     scratch: *LaneScratch,
     round: ?LaneRound = null,
-    prep: store_module.ModelAdmissionPreparation = .{},
+    messages: store_module.ModelAdmissionPreparation = .{},
+    continuations: store_module.ModelAdmissionPreparation = .{},
     tokens: AdmissionLanes = undefined,
-    rotation: independent.Rotation = .{},
-    prefer_message: bool = true,
+    turns: execution_turn.HomeTurns = .{},
 
-    pub fn start(home: *Home, native: *NativeTurn) !bool {
+    pub fn start(home: *Home, native: *NativeTurn, now: ?u64) !bool {
         if (try home.link.unit.startFailure()) return true;
         if (home.link.unit.reconcile()) return true;
+        if (now) |ms| if (try home.link.unit.publishDue(&native.crossings, ms)) return true;
         {
             var walk = native.run.slots.each(.bash_preparing);
             while (walk.next()) |slot| {
@@ -1066,40 +1067,54 @@ const Home = struct {
                 if (active.stage == .preparing and home.link.unit.lane.homes(&active.attempt.binding.session)) return false;
             }
         }
-        if (home.round != null) return home.prepare(native);
-        if (!home.link.unit.lane.current()) return home.link.unit.submit(.{ .survey = .{ .paused = native.turnsPaused(), .capacity = native.dispatchCapacity() } });
-        for (0..5) |_| {
-            const started = switch (home.rotation.next(5)) {
-                0 => try home.link.unit.submit(.client),
-                1 => try home.complete(native),
-                2 => try home.prepare(native),
-                3 => try home.admit(native),
-                4 => try home.pickBash(native),
-                else => unreachable,
-            };
-            if (started) return true;
-        }
-        return false;
+        return home.turns.start(home, native, now);
     }
 
-    fn admit(home: *Home, native: *NativeTurn) !bool {
+    pub fn startClass(home: *Home, native: *NativeTurn, class: execution_turn.HomeTurns.Class) !bool {
+        const unit = &home.link.unit;
+        switch (class) {
+            .client => return unit.submit(.client),
+            .completion => return home.complete(native),
+            .preparation => return home.prepare(native),
+            .recovery => return unit.submit(.{ .recover = .{ .actions = native.activeActions(), .models = native.activeOperations() } }),
+            .survey => return !unit.lane.current() and try unit.submit(.{ .survey = .{ .paused = native.turnsPaused(), .capacity = native.dispatchCapacity() } }),
+            .message_read => return unit.submit(.{ .prepare = &home.messages }),
+            .continuation_read => return unit.submit(.{ .prepare = &home.continuations }),
+            .admission => unreachable,
+        }
+    }
+
+    pub fn startAdmission(home: *Home, native: *NativeTurn, class: execution_turn.Kind, observed: ?u64) !bool {
+        const unit = &home.link.unit;
+        if (unit.discovering() or !unit.lane.current()) return false;
+        if (class == .bash) return home.pickBash(native);
         const lane = home.link.unit.lane;
         const run = native.run;
         if (oldestLaneModel(run, lane.index) != null or modelLaneBusy(run, lane.index) or !native.providerConfigured()) return false;
         const paused = native.turnsPaused();
         const capacity = native.dispatchCapacity();
         const found = lane.ready.answers(lane.admissionGate(), paused, capacity).kept();
-        if (found.mcp or found.core_call or (found.retry and lane.needsRetryRecovery())) return error.UnsupportedMultiLaneWork;
-        const kind: store_module.ModelAdmissionKind = if (found.message and (home.prefer_message or !found.continuation))
-            (if (paused) .open_turn_message else .message)
-        else if (found.continuation) .tool_continuation else return false;
-        home.tokens = AdmissionLanes.reserveWidth(run, store_module.Store.AdmissionUnit.limit);
+        if (found.mcp or found.core_call) return error.UnsupportedMultiLaneWork;
+        const prep = if (class == .tool_continuation) &home.continuations else &home.messages;
+        if (class != .retry and prep.next() != .idle) return false;
+        const now = if (class == .retry) observed orelse return false else 0;
+        switch (class) {
+            .message => if (!found.message) return false,
+            .tool_continuation => if (!found.continuation) return false,
+            .retry => if (!found.retry) return false,
+            else => unreachable,
+        }
+        home.tokens = AdmissionLanes.reserveWidth(run, if (class == .retry) 1 else store_module.Store.AdmissionUnit.limit);
         if (home.tokens.width == 0) return false;
         var selected: usize = 0;
         defer home.tokens.keep(&run.slots, selected);
-        const started = try home.link.unit.submit(.{ .admit = .{ .kind = kind, .preparation = &home.prep, .width = home.tokens.width, .first = startOf(run, &home.scratch.model_preparation), .faults = run.shared.probes.storeFaults(.attempt_admission) } });
-        if (started) selected = home.link.unit.selectedCount();
-        home.prefer_message = kind == .tool_continuation;
+        const faults = run.shared.probes.storeFaults(.attempt_admission);
+        const kind: store_module.ModelAdmissionKind = if (class == .tool_continuation) .tool_continuation else if (paused) .open_turn_message else .message;
+        const started = if (class == .retry)
+            try unit.submit(.{ .retry = .{ .now_ms = now, .active = native.activeOperations(), .faults = faults } })
+        else
+            try unit.submit(.{ .admit = .{ .kind = kind, .preparation = prep, .width = home.tokens.width, .first = startOf(run, &home.scratch.model_preparation), .faults = faults } });
+        if (started) selected = unit.selectedCount();
         return started;
     }
 
@@ -1268,6 +1283,11 @@ const Home = struct {
         const completed = unit.completion();
         switch (completed) {
             .client => return,
+            .preparation => |answer| return answer,
+            .recovery => |answer| {
+                _ = try answer;
+                return;
+            },
             .promote => |answer| switch (try answer) {
                 .infrastructure_failure, .conflict => return error.ActionPromotionFailed,
                 else => return,
@@ -1319,13 +1339,12 @@ const Home = struct {
         }
         const lost = unit.lost();
         switch (completed) {
-            .survey, .client, .arguments, .standing, .promote, .failure => unreachable,
+            .survey, .client, .arguments, .standing, .promote, .failure, .preparation, .recovery => unreachable,
             .admission => |slot| {
                 const saved = slot.saved;
                 for (saved) |*answer| std.debug.assert(lane.homes(&answer.permit.binding.session));
                 home.tokens.settle(run, saved, &home.scratch.model_preparation, if (draining) .retire else .prepare);
                 _ = try slot.result;
-                if (slot.fallback or home.prep.pending()) return error.UnsupportedMultiLaneAdmission;
             },
             .page => {
                 const round = &home.round.?;
@@ -1401,7 +1420,8 @@ fn drainHomes(native: *NativeTurn, homes: []Home) void {
             if (slot.* == .bash) slot.bash.completed = null;
         }
         home.link.unit.detach();
-        home.prep.deinit();
+        home.messages.deinit();
+        home.continuations.deinit();
     }
     run.shared.allocator.free(homes);
     run.homes = &.{};
@@ -1431,11 +1451,55 @@ fn serveHomes(native: *NativeTurn, owned: []store_module.Store.WaitingLane, sche
     };
 }
 
+test "home turns give a sparse retry the next first pick with one shared credit" {
+    const TurnHome = struct {
+        turns: execution_turn.HomeTurns = .{},
+        hot: bool = false,
+        due: bool = false,
+        picked: ?execution_turn.Kind = null,
+
+        pub fn startClass(_: *@This(), _: *DispatchCapacity, _: execution_turn.HomeTurns.Class) !bool {
+            return false;
+        }
+
+        pub fn startAdmission(home: *@This(), credit: *DispatchCapacity, class: execution_turn.Kind, _: ?u64) !bool {
+            if (!credit.hasCredit()) return false;
+            switch (class) {
+                .message, .bash => if (!home.hot) return false,
+                .retry => if (!home.due) return false,
+                else => return false,
+            }
+            home.picked = class;
+            credit.* = .fromFree(0, false);
+            return true;
+        }
+    };
+    var homes = [_]TurnHome{ .{ .hot = true }, .{} };
+    var rotation: independent.CreditRotation = .{};
+    for (0..32) |pass| {
+        homes[1].due = pass > 0;
+        const free = 1 - pass % 2;
+        var credit: DispatchCapacity = .fromFree(free, false);
+        const first = rotation.first;
+        for (0..homes.len) |offset| {
+            const index = (first + offset) % homes.len;
+            const home = &homes[index];
+            home.picked = null;
+            const before: usize = @intFromBool(credit.hasCredit());
+            _ = try home.turns.start(home, &credit, 0);
+            rotation.spent(index, homes.len, before, @intFromBool(credit.hasCredit()));
+        }
+        try std.testing.expect((homes[1].picked == .retry) == (pass % 4 == 2));
+        try std.testing.expect((homes[0].picked != null) == (pass % 4 == 0));
+    }
+}
+
 fn dispatchHomes(native: *NativeTurn, homes: []Home, schedule: anytype) !void {
     const run = native.run;
     const lifecycle = run.shared.lifecycle;
     var drain: host_drain.Watch = .{};
     var rotation: independent.Rotation = .{};
+    var credit: independent.CreditRotation = .{};
     var cleanup = native.now();
     while (!native.executionEnding()) {
         const active = if (comptime @TypeOf(schedule) == @TypeOf(null)) homes else try schedule.beforeSweep(native, homes) orelse return;
@@ -1453,20 +1517,28 @@ fn dispatchHomes(native: *NativeTurn, homes: []Home, schedule: anytype) !void {
         sweep.note(native.advanceBashPreparation());
         sweep.note(advanceBash(run, native.workspace, native.now()));
         sweep.note(native.advanceRetainedCleanup(native.now(), &cleanup));
+        var deadline: execution_turn.HomeDeadline = .{ .observed = native.unixMilliseconds() };
+        const preferred = credit.first;
         for (0..active.len) |offset| {
-            const home = &active[(first + offset) % active.len];
+            const index = (preferred + offset) % active.len;
+            const home = &active[index];
             if (native.executionEnding() or lifecycle.stopping()) return;
             if (native.dispatchFenced()) return error.HostDispatchSuppressed;
             if (home.link.unit.idle()) {
-                sweep.note(try home.start(native));
+                const before = run.slots.freeSlots();
+                sweep.note(try home.start(native, deadline.observed));
+                credit.spent(index, active.len, before, run.slots.freeSlots());
                 sweep.pending(&home.link.unit);
             }
         }
         const busy = sweep.busy();
         const outcome: execution_turn.Outcome = if (busy) .continue_immediately else .{ .wait = .idle };
-        const limit = watchDrain(run, &drain, native.workspace, native, outcome) orelse break;
+        if (run.shared.store.connectionPauses().nextEnd()) |end| deadline.include(@intCast(@max(0, end)));
+        for (active) |*home| deadline.consider(&home.link.unit);
+        const wait = deadline.wait(if (deadline.due != null) native.unixMilliseconds() else deadline.observed);
+        const limit = watchDrain(run, &drain, wait.outlook, native, outcome) orelse break;
         lifecycle.publishDispatch(.{ .occupied = @intCast(run.slots.status().occupied), .listing = false, .indexing = false, .releases = 0 });
-        sweep.wait(lifecycle, @min(limit, transportWaitMs(&run.slots)));
+        sweep.wait(lifecycle, @min(wait.ms, limit, transportWaitMs(&run.slots)));
     }
 }
 
@@ -1484,7 +1556,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hos
         run.shared.store.passAlone(run.slots.status().occupied <= 1);
         run.shared.store.notePass(reactor);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
-        const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
+        const drain_wait_ms = if (watchDrain(run, &drain, null, &native, outcome)) |wait| wait else break;
         const corpus: corpus_pace.Step = if (index_corpus and outcome != .terminate) catchUpCorpus(run, &pace) else .current;
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
@@ -1564,14 +1636,14 @@ pub fn drainCorpus(storage: *store_module.Store, until: u64) !void {
     }
 }
 
-fn watchDrain(run: *Run, drain: *host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
+fn watchDrain(run: *Run, drain: *host_drain.Watch, outlook: ?host_drain.RetryOutlook, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
     const until = run.shared.lifecycle.drainUntil() orelse return std.math.maxInt(u64);
     const decision = drain.observe(.{
         .now_ns = server_host.nowNs(run.shared.io),
         .until_ns = until,
         .idle = outcome == .wait and !native.workInFlight(),
         .running = run.slots.running(),
-        .retry = if (native.dispatchFenced()) .none else workspace.turn_state.retryOutlook(native.unixMilliseconds()),
+        .retry = if (native.dispatchFenced()) .none else outlook orelse native.workspace.turn_state.retryOutlook(native.unixMilliseconds()),
     });
     switch (decision) {
         .wait_at_most_ns => |ns| return std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable,
@@ -1590,6 +1662,7 @@ const NativeTurn = struct {
     hosted: *HostedActions,
     attempts: action_attempt.Parts,
     scheduled_retry: execution_turn.ScheduledRetry = .unknown,
+    crossings: store_module.LaneUnit.Crossings = .{},
 
     fn init(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, measurement: *lifecycle_measurement.Measurement, hosted: *HostedActions, attempts: action_attempt.Parts) NativeTurn {
         return .{ .run = run, .workspace = workspace, .reactor = reactor, .measurement = measurement, .hosted = hosted, .attempts = attempts };
@@ -1616,7 +1689,7 @@ const NativeTurn = struct {
     pub fn releasePauses(self: *const NativeTurn) u64 {
         const pauses = self.run.shared.store.connectionPauses();
         if (pauses.nextEnd() != null) {
-            if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| pauses.release(now_ms) else |_| {}
+            if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| self.run.shared.store.changePauses(.{ .release = now_ms }) else |_| {}
         }
         return pauses.pacing;
     }
@@ -3768,7 +3841,7 @@ fn scratchOf(run: *Run, workspace: *Workspace, binding: store_module.AttemptBind
 }
 
 fn modelEngineIdle(run: *Run, lane: u8) bool {
-    return startedModel(run, lane) == null and !run.slots.status().authenticating;
+    return !modelLaneBusy(run, lane);
 }
 
 fn startedModel(run: *Run, lane: u8) ?*ExecutionSlot {
@@ -3903,7 +3976,7 @@ fn advanceModelPreparation(
 
 fn beginLaneAdvance(run: *Run, lane: u8, preparation: *model_adapter.Preparation, byte_allowance: usize, item_allowance: usize) LaneBegin {
     const slot = startedModel(run, lane) orelse {
-        if (oldestLaneModel(run, lane) == null or run.slots.status().authenticating) return .idle;
+        if (oldestLaneModel(run, lane) == null or !modelEngineIdle(run, lane)) return .idle;
         startOldestModel(run, lane, preparation);
         return .done;
     };
@@ -4429,7 +4502,7 @@ fn classifyArrival(run: *Run, workspace: *Workspace, active: *ProviderSlot, comp
 fn observePause(run: *Run, at: enum { arrival, service }, name: []const u8, decision: execution.TransferDecision) void {
     if ((run.homes.len != 0) != (at == .arrival)) return;
     switch (decision) {
-        .interpret_output => run.shared.store.connectionPauses().lift(name),
+        .interpret_output => run.shared.store.changePauses(.{ .lift = name }),
         .fail => |failure| {
             const plan = execution.failurePlan(failure, .{ .routed = name, .may_refresh = false, .words = null });
             if (plan.pause) |pause| pauseRateLimited(run, pause.connection, pause.delay);
@@ -4547,11 +4620,12 @@ test "an unanswered failure's report names the connection that failed" {
 
 fn pauseRateLimited(run: *Run, name: []const u8, delay: provider.RetryDelay) void {
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
-    run.shared.store.connectionPauses().pause(name, retry_policy.restUntil(.{
+    const until = retry_policy.restUntil(.{
         .waits_ms = run.settings.limits.retry_waits_ms,
         .retry_after_ms = delay.ms,
         .retry_after_deadline_ms = delay.deadline_ms,
-    }, now_ms));
+    }, now_ms);
+    run.shared.store.changePauses(.{ .pause = .{ .name = name, .until_ms = until } });
 }
 
 fn failureClass(
@@ -9569,7 +9643,7 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                     try std.testing.expect(unit.failures.first == null);
                     var native = NativeTurn.init(run, fixture.work.value, null, undefined, undefined, attempt.parts);
                     const home = &host.owners[0];
-                    try std.testing.expect(try home.start(&native));
+                    try std.testing.expect(try home.start(&native, native.unixMilliseconds()));
                     try LaunchHost.finish(unit);
                     try home.finish(&native, false);
                     try fixture.expectReleased();
@@ -9806,10 +9880,10 @@ test "pending compound overflow advances round robin while another completion se
     try fixture.stage(1, second);
     const work = fixture.work.value;
     try std.testing.expect(advancePendingFailure(&fixture.run));
-    try std.testing.expect(fixture.run.slots.at(0).model_failure_preparing.response.state(PendingFailure).floor.stage == .walk);
-    try std.testing.expect(fixture.run.slots.at(1).model_failure_preparing.response.state(PendingFailure).floor.stage == .start);
+    try std.testing.expect(fixture.run.slots.at(0).model_failure_preparing.response.state(PendingFailure).floor.facts != null);
+    try std.testing.expect(fixture.run.slots.at(1).model_failure_preparing.response.state(PendingFailure).floor.facts == null);
     try std.testing.expect(advancePendingFailure(&fixture.run));
-    try std.testing.expect(fixture.run.slots.at(1).model_failure_preparing.response.state(PendingFailure).floor.stage == .walk);
+    try std.testing.expect(fixture.run.slots.at(1).model_failure_preparing.response.state(PendingFailure).floor.facts != null);
     const normal = try fixture.admit(2, "pending-normal", false);
     var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     defer credentials.deinit();
@@ -10667,7 +10741,7 @@ test "provider pause follows arrival order across independent homes and service 
         if (independent_dispatch) run.homes = &.{&home};
         defer run.homes = &.{};
         for ([_]bool{ false, true }) |success_last| {
-            pauses.lift("codex");
+            fixture.storage.changePauses(.{ .lift = "codex" });
             const earlier = if (success_last) limited else success;
             const later = if (success_last) success else limited;
             observePause(run, .arrival, "codex", earlier);

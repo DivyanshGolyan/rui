@@ -46,7 +46,38 @@ pub const Waiting = struct { session: Id, operation: u64, due_at_ms: u64, provid
 pub const DueRetry = struct { session: Id, operation: u64 };
 pub const ActionPick = struct { session: Id, key: u64, lane: Lane, gone: bool };
 
+pub const RecoveryOrder = struct {
+    const Position = struct { through: u64, remaining: usize = 0 };
+    positions: std.AutoHashMapUnmanaged(Id, Position) = .empty,
+
+    pub fn order(ready: *RecoveryOrder, gpa: std.mem.Allocator, session: Id, sequence: u64) !void {
+        const position = try ready.positions.getOrPut(gpa, session);
+        if (!position.found_existing) position.value_ptr.* = .{ .through = sequence };
+        position.value_ptr.remaining += 1;
+    }
+
+    pub fn through(ready: *const RecoveryOrder, session: Id) ?u64 {
+        return (ready.positions.get(session) orelse return null).through;
+    }
+
+    pub fn recovered(ready: *RecoveryOrder, gpa: std.mem.Allocator, session: Id) void {
+        const pending = &ready.positions;
+        const position = pending.getPtr(session).?;
+        position.remaining -= 1;
+        if (position.remaining == 0) {
+            const removed = pending.remove(session);
+            std.debug.assert(removed);
+            if (pending.count() == 0) ready.deinit(gpa);
+        }
+    }
+
+    pub fn deinit(ready: *RecoveryOrder, gpa: std.mem.Allocator) void {
+        ready.positions.clearAndFree(gpa);
+    }
+};
+
 pub const ReadySet = struct {
+    recovery: ?*const RecoveryOrder = null,
     slots: Vec(Slot) = .{},
     free: Vec(u32) = .{},
     sessions: Vec(SessionSlot) = .{},
@@ -58,6 +89,16 @@ pub const ReadySet = struct {
     arrival: u64 = 0,
 
     pub const empty: ReadySet = .{};
+
+    pub fn orderAdmissions(set: *ReadySet, order: ?*const RecoveryOrder) void {
+        std.debug.assert((set.recovery == null) != (order == null));
+        set.recovery = order;
+    }
+
+    fn withheld(set: *const ReadySet, session: Id) bool {
+        const order = set.recovery orelse return false;
+        return order.through(session) != null;
+    }
 
     pub fn arrive(set: *ReadySet) void {
         set.arrival += 1;
@@ -155,6 +196,7 @@ pub const ReadySet = struct {
             for (0..max_providers) |bucket| {
                 if (!admitted.isSet(bucket)) continue;
                 const items = set.models[@backingInt(kind)][bucket].slice();
+                while (used[bucket] < items.len and set.withheld(set.slots.items[items[used[bucket]].slot].session)) used[bucket] += 1;
                 if (used[bucket] == items.len) continue;
                 const item = items[used[bucket]];
                 if (best == null or entryOrder(item, best.?) == .lt) {
@@ -199,7 +241,7 @@ pub const ReadySet = struct {
         for (set.lanes[@backingInt(lane)].slice()) |entry| {
             if (taken == into.len) break;
             const slot = &set.slots.items[entry.slot];
-            if (slot.row.actions.get(lane).?.gone) continue;
+            if (slot.row.actions.get(lane).?.gone or set.withheld(slot.session)) continue;
             into[taken] = .{ .session = slot.session, .key = entry.key, .lane = lane, .gone = false };
             taken += 1;
         }
@@ -208,10 +250,6 @@ pub const ReadySet = struct {
 
     pub fn retrying(set: *const ReadySet) bool {
         return set.retrying_ids.len > 0;
-    }
-
-    pub fn retrySessions(set: *const ReadySet) []const Id {
-        return set.retrying_ids.slice();
     }
 
     pub fn retryWaiting(set: *const ReadySet) bool {
@@ -225,7 +263,7 @@ pub const ReadySet = struct {
         var taken: usize = 0;
         if (limit == 0) return into[0..0];
         for (set.retries.slice()) |waiting| {
-            if (waiting.due_at_ms > now_ms or !admits(admitted, waiting.provider) or running.contains(waiting.operation)) continue;
+            if (waiting.due_at_ms > now_ms or !admits(admitted, waiting.provider) or running.excludes(&waiting.session, waiting.operation)) continue;
             if (taken == limit and !olderCall(waiting, due[taken - 1])) continue;
             var at = @min(taken, limit - 1);
             while (at > 0 and olderCall(waiting, due[at - 1])) : (at -= 1) due[at] = due[at - 1];
@@ -236,10 +274,11 @@ pub const ReadySet = struct {
         return into[0..taken];
     }
 
-    pub fn nextRetryDue(set: *const ReadySet, now_ms: u64, admitted: Providers) ?u64 {
+    pub fn nextRetryDue(set: *const ReadySet, now_ms: u64, admitted: ?Providers) ?u64 {
         var next: ?u64 = null;
         for (set.retries.slice()) |waiting| {
-            if (waiting.due_at_ms <= now_ms or !admits(admitted, waiting.provider)) continue;
+            if (waiting.due_at_ms <= now_ms) continue;
+            if (admitted) |providers| if (!admits(providers, waiting.provider)) continue;
             next = @min(next orelse waiting.due_at_ms, waiting.due_at_ms);
         }
         return next;
@@ -608,6 +647,10 @@ fn lanesOf(bits: usize) Lanes {
 }
 
 const Running = struct {
+    fn excludes(self: Running, _: *const change_ring.Id, operation: u64) bool {
+        return self.contains(operation);
+    }
+
     fn contains(_: Running, operation: u64) bool {
         return operation % 3 == 0;
     }
@@ -1015,4 +1058,29 @@ test "ready_set admits the continuation that became ready first, whatever its op
         try std.testing.expectEqual(case.order.len, oldest.len);
         for (case.order, oldest) |session, pick| try std.testing.expectEqualSlices(u8, &sessionId(session), &pick.session);
     }
+}
+
+test "ready_set withholds only the recovering chat until its last settlement" {
+    var order: RecoveryOrder = .{};
+    defer order.deinit(std.testing.allocator);
+    var set: ReadySet = .empty;
+    defer set.deinit(std.testing.allocator);
+    set.orderAdmissions(&order);
+    for (1..3) |i| {
+        var row: Readiness = .{ .provider = 0, .message = i };
+        row.actions.set(.bash, .{ .key = i, .gone = false });
+        try set.apply(std.testing.allocator, sessionId(i), row);
+    }
+    try order.order(std.testing.allocator, sessionId(1), 4);
+    try order.order(std.testing.allocator, sessionId(1), 9);
+    for ([_]usize{ 2, 2, 1 }, 0..) |expected, step| {
+        var picks: [1]ActionPick = undefined;
+        try std.testing.expectEqualDeep(sessionId(expected), set.pickOldest(.bash, &picks)[0].session);
+        try std.testing.expectEqualDeep(sessionId(expected), set.pickModel(.message, Providers.full).?.session);
+        if (step < 2) {
+            try std.testing.expectEqual(4, order.through(sessionId(1)).?);
+            order.recovered(std.testing.allocator, sessionId(1));
+        }
+    }
+    try std.testing.expectEqual(0, order.positions.capacity());
 }
