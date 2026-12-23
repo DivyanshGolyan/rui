@@ -154,6 +154,55 @@ pub const MailState = struct {
     parked: ?*anyopaque = null,
 };
 
+pub const RecoveryGate = struct {
+    launch: std.Io.Mutex = .init,
+    ownership: std.atomic.Value(u32) = .init(0),
+
+    const terminal = @as(u32, 1) << store_slice.max_count;
+    pub const State = enum { ready, recovering, fenced };
+
+    pub fn state(gate: *const RecoveryGate) State {
+        return gate.stateFor(terminal - 1);
+    }
+
+    fn stateFor(gate: *const RecoveryGate, mask: u32) State {
+        const bits = gate.ownership.load(.acquire);
+        if (bits & terminal != 0) return .fenced;
+        return if (bits & mask == 0) .ready else .recovering;
+    }
+
+    fn bit(index: u8) u32 {
+        std.debug.assert(index < store_slice.max_count);
+        return @as(u32, 1) << @intCast(index);
+    }
+
+    fn fail(gate: *RecoveryGate) void {
+        gate.ownership.store(terminal, .release);
+    }
+
+    pub fn tryLock(gate: *RecoveryGate) bool {
+        return gate.launch.tryLock();
+    }
+
+    pub fn lock(gate: *RecoveryGate, io: std.Io) void {
+        gate.launch.lockUncancelable(io);
+    }
+
+    pub fn unlock(gate: *RecoveryGate, io: std.Io) void {
+        gate.launch.unlock(io);
+    }
+
+    pub fn block(gate: *RecoveryGate, io: std.Io, index: u8) void {
+        gate.lock(io);
+        defer gate.unlock(io);
+        _ = gate.ownership.fetchOr(bit(index), .release);
+    }
+
+    fn resolve(gate: *RecoveryGate, index: u8) bool {
+        return gate.ownership.fetchAnd(~bit(index), .acq_rel) == bit(index);
+    }
+};
+
 pub const Store = struct {
     pub const MailBinding = union(enum) { workspace_only, stored: ContentReference };
     pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, MailBinding) anyerror!?skills_domain.MessageCapture;
@@ -168,7 +217,6 @@ pub const Store = struct {
 
     io: std.Io,
     selector: Bounded(store_path.max_bytes),
-    fenced: std.atomic.Value(bool) = .init(false),
     commit_generation: std.atomic.Value(u64) = .init(0),
     changes: *Guarded(change_ring.Ring),
     instance: [16]u8 = undefined,
@@ -1017,11 +1065,13 @@ pub const Store = struct {
     }
 
     pub fn redoPending(self: *const Store) bool {
-        return self.lossOf().redo.load(.acquire);
+        return self.lossOf().redo.state() == .recovering;
     }
 
-    pub fn redoFlag(self: *const Store) *const std.atomic.Value(bool) {
-        return &self.lossOf().redo;
+    pub const LaunchGate = RecoveryGate;
+
+    pub fn launchGate(self: *Store) *RecoveryGate {
+        return &self.loss().redo;
     }
 
     pub fn finishRedo(self: *Store) error{StoreFenced}!void {
@@ -1034,15 +1084,16 @@ pub const Store = struct {
 
     fn finishRedoHeld(lane: *Lane) error{StoreFenced}!LostLanes {
         const self = lane.host;
-        for (self.lanes()) |*each| rewindLost(each);
         if (self.isFenced()) return error.StoreFenced;
         var lost: LostLanes = .empty;
         for (self.lanes()) |*each| {
-            if (each.loss.redo_pending) lost.set(each.index);
+            if (each.unit != null or !each.redoPending()) continue;
+            rewindLost(each);
+            if (self.isFenced()) return error.StoreFenced;
+            lost.set(each.index);
+            each.resolveLoss();
             each.loss.lost_group = false;
-            each.loss.redo_pending = false;
         }
-        self.loss().redo.store(false, .release);
         return lost;
     }
 
@@ -1191,7 +1242,7 @@ pub const Store = struct {
         const rolled_back = lane.engine.mysql.rolledBackGroup();
         if (!lane.engine.mysql.rewind()) {
             stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(lane.engine.mysql.state.failure orelse error.StoreConnectionLost)});
-            self.loss().fence(&self.fenced);
+            self.launchGate().fail();
             return;
         }
         if (rolled_back)
@@ -1204,10 +1255,10 @@ pub const Store = struct {
         invalidateReadiness(lane);
         BatchExecutor.loadIdentities(lane) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
-            self.loss().fence(&self.fenced);
+            self.launchGate().fail();
             return;
         };
-        lane.syncer.giveUpAsked();
+        lane.syncer.giveUpAsked() catch |err| return syncFailed(self, err);
         lane.outbox.discard();
         if (lane.count == 1) _ = Store.recordCommit(lane, &change_ring.Touched{ .everything = true }, null);
     }
@@ -1430,7 +1481,7 @@ pub const Store = struct {
         a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
         const latest = try arena.create(agents_md_domain.LatestList);
         latest.* = .{ .arena = arena };
-        a.readEach(agents_md_domain.latest, .{ .session = session }, std.math.maxInt(u64), latest);
+        latest.queue(a, session);
         try a.run();
         if (!found.get()) return error.SessionNotFound;
         return latest.result();
@@ -2310,6 +2361,12 @@ pub const Store = struct {
             slot.result = slot.entry.finish(error{}, result);
             slot.n = admissions.len;
             slot.entry.release();
+        }
+
+        pub fn discard(slot: *AdmissionUnit, lane: *Lane) void {
+            slot.resolve(lane, true);
+            slot.result = 0;
+            slot.fallback = false;
         }
 
         pub fn items(slot: *AdmissionUnit) []AttemptAdmission {
@@ -3646,7 +3703,7 @@ pub const Store = struct {
     }
 
     pub fn isFenced(self: *const Store) bool {
-        return self.fenced.load(.acquire);
+        return self.lossOf().redo.state() == .fenced;
     }
 
     pub fn commitGeneration(self: *const Store) u64 {
@@ -4341,7 +4398,7 @@ pub const LaneRead = struct {
                     else => unreachable,
                 },
                 .latest => |*job| if (ran == null) {
-                    r.readEach(agents_md_domain.latest, .{ .session = job.session }, std.math.maxInt(u64), &job.list);
+                    job.list.queue(r, job.session);
                     return .{ .round = .facts };
                 } else {
                     _ = try job.list.result();
@@ -4349,6 +4406,7 @@ pub const LaneRead = struct {
                 .agents => |*job| {
                     const query = job.query;
                     if (ran == null) {
+                        job.next = 0;
                         job.row = .{ .workspace = &query.workspace };
                         r.readInto(agents_md_domain.workspace, .{ .session = job.session }, &job.row, &job.found);
                     } else if (!job.found.get()) return error.SessionNotFound;
@@ -4360,10 +4418,8 @@ pub const LaneRead = struct {
                     }
                 },
                 .skills => |*job| {
-                    if (ran == .facts) {
-                        if (!job.reading.found.get()) return error.SessionNotFound;
-                        job.out.workspace = job.reading.row.workspace.*;
-                    }
+                    if (ran == null) job.reading.workspace = &job.out.workspace;
+                    if (ran == .facts and !job.reading.found.get()) return error.SessionNotFound;
                     switch (try job.reading.step(r, if (ran) |at| if (at == .facts) .latest else .window else null)) {
                         .round => |at| return .{ .round = if (at == .latest) .facts else .window },
                         .read => |catalog| job.out.catalog = catalog,
@@ -4434,7 +4490,7 @@ pub const LaneLoan = struct {
                 _ = command_domain.queuePermissionTarget(&pre.reader, decision.input.command, &decision.input.target);
             } else if (caller.kind == .report) {
                 const report: *session_report_read.CurrentPage = @fieldParentPtr("loan", caller);
-                report.start(&pre.reader);
+                _ = report.advance(&pre.reader, pre, .start) catch |err| return pre.finish(.{ .done = err }).done;
             } else {
                 const query: *Store.PreflightRead = @fieldParentPtr("loan", caller);
                 std.debug.assert(lane.host.bindToRef(query.session) == lane);
@@ -4463,7 +4519,7 @@ pub const LaneLoan = struct {
         fn receive(pre: *Read) !bool {
             if (pre.caller.kind == .report) {
                 const report: *session_report_read.CurrentPage = @fieldParentPtr("loan", pre.caller);
-                const result = report.receive(&pre.reader, pre);
+                const result = report.advance(&pre.reader, pre, .reply);
                 if (report.visitorFailed()) return result;
                 return pre.entry.finishSessionRead(error{OutOfMemory}, result);
             }
@@ -4673,7 +4729,7 @@ pub const Lane = struct {
         return lane.inbox.owner == std.Thread.getCurrentId();
     }
 
-    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing };
+    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing, reclaiming };
     pub fn acceptsClients(lane: *Lane) bool {
         const inbox = &lane.inbox;
         inbox.mutex.lockUncancelable(lane.host.io);
@@ -4958,7 +5014,7 @@ pub const Lane = struct {
         inbox.mutex.lockUncancelable(lane.host.io);
         defer inbox.mutex.unlock(lane.host.io);
         std.debug.assert(lane.unit == null and phase.* == .idle);
-        lane.engine.mysql.state.independent = &lane.host.fenced;
+        lane.engine.mysql.state.independent = lane.host.launchGate();
         lane.unit = phase;
         lane.ready.orderAdmissions(&inbox.recovery);
         lane.noticeMail();
@@ -5078,8 +5134,50 @@ pub const Lane = struct {
         return lane.ready.canStartBash(lane.current(), capacity);
     }
 
+    pub fn resolveLoss(lane: *Lane) void {
+        if (lane.host.loss().redo.resolve(lane.index)) lane.host.notifyDispatch(null);
+    }
+
+    pub fn inheritedGroup(lane: *const Lane) bool {
+        return write_batch.outlived(lane.shard.batch);
+    }
+
+    pub fn needsRecovery(lane: *const Lane) bool {
+        return lane.unit != null and lane.engine.mysql.needsRecovery();
+    }
+
+    pub fn reclaim(lane: *Lane) !?Mysql.Proof {
+        const proof = try lane.engine.mysql.stepRecovery(lane, lane.stopping()) orelse return null;
+        if (proof == .saved) {
+            lane.survey.kept = .none;
+            if (@import("builtin").is_test) lane.hand_edits.left(lane.engine.totalChanges());
+        }
+        return proof;
+    }
+
+    pub fn stopping(lane: *const Lane) bool {
+        return lane.inbox.stopping;
+    }
+
+    pub fn discardLost(lane: *Lane) void {
+        var executor: BatchExecutor = .{ .lane = lane };
+        executor.apply(.none);
+        executor.endTransaction();
+        Store.invalidateReadiness(lane);
+        lane.outbox.discard();
+        lane.syncer.giveUpAsked() catch |err| Store.syncFailed(lane.host, err);
+    }
+
+    pub fn bindReload(lane: *Lane) !void {
+        try BatchExecutor.bindIdentities(lane, .full);
+    }
+
+    pub fn receiveReload(lane: *Lane) !void {
+        try BatchExecutor.receiveIdentities(lane, .full);
+    }
+
     pub fn redoPending(lane: *const Lane) bool {
-        return lane.loss.redo_pending;
+        return lane.host.lossOf().redo.stateFor(RecoveryGate.bit(lane.index)) == .recovering;
     }
 
     pub fn eligible(lane: *const Lane, request: Store.TurnRequest) bool {
@@ -5385,14 +5483,16 @@ pub const Lane = struct {
     }
 
     fn classify(lane: *Lane, err: anytype) @TypeOf(err) {
-        if (lane.unit != null) return fence(lane.host, err);
+        if (lane.unit != null) {
+            if (lane.engine.mysql.needsRecovery()) return err;
+            return fence(lane.host, err);
+        }
         if (lane.engine == .mysql and lane.engine.mysql.defersFence()) return err;
         if (lane.engine == .mysql and lane.engine.mysql.rewinds()) {
             if (lane.engine.mysql.rolledBackGroup()) lane.loss.redo_alone = true;
             if (write_batch.outlived(lane.shard.batch)) lane.loss.lost_group = true;
             lane.loss.rewind_pending = true;
-            lane.loss.redo_pending = true;
-            lane.host.loss().redo.store(true, .release);
+            lane.host.loss().redo.block(lane.host.io, lane.index);
             return err;
         }
         return fence(lane.host, err);
@@ -5437,24 +5537,14 @@ const OutOfLine = struct {
     turns: lane_turns.Cursor = .{},
 };
 
-pub fn signalFence(fenced: *std.atomic.Value(bool)) void {
-    fenced.store(true, .release);
-}
-
 const HostLoss = struct {
     loop_alone: std.atomic.Value(bool) = .init(false),
-    redo: std.atomic.Value(bool) = .init(false),
-
-    fn fence(loss: *HostLoss, fenced: *std.atomic.Value(bool)) void {
-        loss.redo.store(false, .release);
-        signalFence(fenced);
-    }
+    redo: RecoveryGate = .{},
 };
 
 const LaneLoss = struct {
     redo_alone: bool = false,
     rewind_pending: bool = false,
-    redo_pending: bool = false,
     lost_group: bool = false,
 };
 
@@ -5728,7 +5818,9 @@ pub const Entry = struct {
         self.lane.engine.releaseEntry();
         self.lane.releaseScratch();
         const reruns = self.lane.engine == .mysql and self.lane.engine.mysql.defersFence();
-        if (self.lane.engine.totalChanges() != self.changes and !reruns) {
+        const rolled_back = self.lane.unit != null and self.lane.shard.batch == .ready;
+        if (rolled_back) Store.invalidateReadiness(self.lane);
+        if (self.lane.engine.totalChanges() != self.changes and !reruns and !rolled_back) {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             self.lane.staged += 1;
@@ -5916,14 +6008,18 @@ pub const BatchExecutor = struct {
         try receiveIdentities(lane, columns);
     }
 
+    fn bindIdentities(lane: *Lane, columns: std.EnumSet(Identity)) !void {
+        inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
+            const Ceiling = IdentityCeiling(column);
+            if (!try lane.engine.fits(Ceiling, &Ceiling.Args{}, 0, false)) return error.StatementFailed;
+            try lane.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
+        };
+        lane.engine.noteIdentityPass();
+    }
+
     fn sendIdentities(lane: *Lane, columns: std.EnumSet(Identity)) !bool {
         if (lane.engine.batches() and columns.count() != 0) {
-            inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
-                const Ceiling = IdentityCeiling(column);
-                if (!try lane.engine.fits(Ceiling, &Ceiling.Args{}, 0, false)) return error.StatementFailed;
-                try lane.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
-            };
-            lane.engine.noteIdentityPass();
+            try bindIdentities(lane, columns);
             try lane.engine.sendPass();
             return true;
         }
@@ -6284,7 +6380,7 @@ fn clearTouchOracleForTesting(lane: *Lane) void {
 }
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
-    self.loss().fence(&self.fenced);
+    self.launchGate().fail();
     return err;
 }
 
@@ -6382,6 +6478,24 @@ const Survey = packed struct(u16) {
         return .{ .core = survey.core, .mcp = survey.mcp, .bash = survey.bash, .message = survey.message, .tool_continuation = survey.tool_continuation, .retry = survey.retry, .retry_waiting = survey.retry_waiting };
     }
 };
+
+test "only the last recovered lane releases the launch veto" {
+    var gate: RecoveryGate = .{};
+    gate.block(std.testing.io, 0);
+    gate.block(std.testing.io, 1);
+    try std.testing.expect(!gate.resolve(0));
+    try std.testing.expect(!gate.resolve(0));
+    try std.testing.expectEqual(.recovering, gate.state());
+    try std.testing.expect(gate.resolve(1));
+    try std.testing.expect(!gate.resolve(1));
+    try std.testing.expectEqual(.ready, gate.state());
+    gate.block(std.testing.io, 0);
+    gate.fail();
+    gate.block(std.testing.io, 1);
+    try std.testing.expect(!gate.resolve(0));
+    try std.testing.expect(!gate.resolve(1));
+    try std.testing.expectEqual(.fenced, gate.state());
+}
 
 test "corpus damage distinguishes unavailable Session rows, visitor stops and engine failures" {
     const Case = struct { result: anyerror!void, failure: ?anyerror = null, expected: anyerror!CorpusVisit };
@@ -6503,6 +6617,16 @@ test "dispatch wake registrations share commits, own lane completions and detach
         var registrations: [2]Store.DispatchRegistration = undefined;
         storage.attachDispatch(&registrations[0], active[0..1], wakes[0].sender());
         storage.attachDispatch(&registrations[1], active[1..], wakes[1].sender());
+        for (active) |*lane| storage.launchGate().block(storage.io, lane.index);
+        for (active, 1..) |*lane, count| {
+            lane.resolveLoss();
+            for (&wakes) |*wake| {
+                try std.testing.expectEqual(count == active.len, wake.isSet());
+                wake.reset();
+            }
+            lane.resolveLoss();
+            try std.testing.expect(!wakes[0].isSet() and !wakes[1].isSet());
+        }
         storage.peerCommitted();
         for (&wakes) |*wake| {
             try std.testing.expect(wake.isSet());
@@ -6583,10 +6707,11 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
     {
         var first: Syncer = .init(std.testing.io, landed);
         var second: Syncer = .init(std.testing.io, landed);
+        defer second.stop();
         var syncers = [_]*Syncer{ &first, &second };
         try std.testing.expectEqual(@as(Serial, 1), first.askHeld());
         try std.testing.expectEqual(@as(Serial, 1), second.askHeld());
-        second.giveUpAsked();
+        try second.giveUpAsked();
         try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, false, null));
         try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, true, null));
         try std.testing.expectEqual(TicketState.pending, ticketStateIn(&syncers, first_ticket, false, null));

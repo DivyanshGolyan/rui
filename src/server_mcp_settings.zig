@@ -35,15 +35,15 @@ pub const Registry = struct {
         return null;
     }
 
-    pub fn service(self: *Registry, gpa: std.mem.Allocator, server: *Server, now_ms: u64) bool {
-        if (server.fallback) |old| _ = old.service(gpa, now_ms, &self.next_generation);
-        return server.service(gpa, now_ms, &self.next_generation);
+    pub fn service(self: *Registry, gpa: std.mem.Allocator, server: *Server, now_ms: u64, can_start: bool) bool {
+        if (server.fallback) |old| _ = old.service(gpa, now_ms, &self.next_generation, can_start);
+        return server.service(gpa, now_ms, &self.next_generation, can_start);
     }
 
-    pub fn serviceRetired(self: *Registry, gpa: std.mem.Allocator, now_ms: u64) void {
+    pub fn serviceRetired(self: *Registry, gpa: std.mem.Allocator, now_ms: u64, can_start: bool) void {
         var retired = self.retired;
         while (retired) |server| : (retired = server.next_retired) {
-            if (server.pins != 0) _ = server.service(gpa, now_ms, &self.next_generation);
+            if (server.pins != 0) _ = server.service(gpa, now_ms, &self.next_generation, can_start);
         }
     }
 
@@ -278,10 +278,10 @@ pub const Server = struct {
         };
     }
 
-    fn service(self: *Server, gpa: std.mem.Allocator, now_ms: u64, next_generation: *u64) bool {
+    fn service(self: *Server, gpa: std.mem.Allocator, now_ms: u64, next_generation: *u64, can_start: bool) bool {
         return switch (self.transport) {
             .http => false,
-            .stdio => |*stdio| stdio.service(gpa, self.name(), now_ms, next_generation),
+            .stdio => |*stdio| stdio.service(gpa, self.name(), now_ms, next_generation, can_start),
         };
     }
 
@@ -317,7 +317,7 @@ const Stdio = struct {
     connection: ?*Connection = null,
     lifecycle: reconnect.Slot = .{},
 
-    fn service(self: *Stdio, gpa: std.mem.Allocator, name: []const u8, now_ms: u64, next_generation: *u64) bool {
+    fn service(self: *Stdio, gpa: std.mem.Allocator, name: []const u8, now_ms: u64, next_generation: *u64, can_start: bool) bool {
         if (self.connection) |connection| {
             connection.step(now_ms);
             const state = connection.state();
@@ -336,6 +336,7 @@ const Stdio = struct {
             }
             return effect == .publish_ready;
         }
+        if (!can_start) return false;
         if (self.lifecycle.apply(.idle, now_ms, next_generation.*) != .launch) return false;
         const generation = next_generation.*;
         next_generation.* += 1;

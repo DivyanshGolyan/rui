@@ -127,6 +127,7 @@ pub const Connection = struct {
     in_end: usize,
     send_buffer: [prefix_len + batch_bytes]u8,
     writer: std.Io.Writer,
+    large_batch: ?[]u8,
     commit_mark: usize = 0,
     tail_mark: usize = 0,
     sent_mark: usize = 0,
@@ -203,6 +204,7 @@ pub const Connection = struct {
         self.login_phase = .idle;
         self.session = null;
         self.overflow = null;
+        self.large_batch = null;
         if (metered) self.meter = options.meter;
         self.context = null;
         if (options.address == .tcp_tls) self.context = switch (options.address.tcp_tls.trust) {
@@ -266,7 +268,21 @@ pub const Connection = struct {
             return err;
         };
         defer target.deinit();
-        try self.startLogin(&target);
+        try self.driveLogin(&target, refusal);
+    }
+
+    pub fn openRetained(self: *Connection, options: Options, owned: Options, refusal: *std.Io.Writer) OpenError!Login {
+        defer if (options.password_to_wipe) |bytes| std.crypto.secureZero(u8, bytes);
+        try self.prepare(options);
+        errdefer self.forgetContext();
+        const target = try Login.resolve(owned);
+        errdefer target.deinit();
+        try self.driveLogin(&target, refusal);
+        return target;
+    }
+
+    fn driveLogin(self: *Connection, target: *const Login, refusal: *std.Io.Writer) OpenError!void {
+        try self.startLogin(target);
         while (true) switch (try self.stepLogin(refusal)) {
             .done => return,
             else => |interest| self.wait(interest.events()) catch |err| try self.loginWaitFailed(err),
@@ -301,6 +317,7 @@ pub const Connection = struct {
         self.write_error = null;
         self.queries = 0;
         self.overflow = null;
+        self.large_batch = null;
         self.probe = null;
         self.in_start = 0;
         self.in_end = 0;
@@ -596,6 +613,7 @@ pub const Connection = struct {
     }
 
     pub fn discardBatch(self: *Connection) void {
+        self.releaseBatch();
         self.writer.end = 0;
     }
 
@@ -643,6 +661,26 @@ pub const Connection = struct {
         }
     }
 
+    pub fn reserveBatch(self: *Connection, additional: usize) !void {
+        const end = self.batch().end;
+        const needed = end + additional;
+        if (needed <= self.writer.buffer.len) return;
+        var check = self.client;
+        _ = try check.query(needed - prefix_len);
+        const bytes = try std.heap.page_allocator.alloc(u8, needed);
+        @memcpy(bytes[0..end], self.writer.buffer[0..end]);
+        self.releaseBatch();
+        self.large_batch = bytes;
+        self.writer.buffer = bytes;
+    }
+
+    fn releaseBatch(self: *Connection) void {
+        const bytes = self.large_batch orelse return;
+        std.heap.page_allocator.free(bytes);
+        self.large_batch = null;
+        self.writer.buffer = &self.send_buffer;
+    }
+
     pub fn sendBatch(self: *Connection) Error!void {
         try self.startBatch();
         try self.finishSend();
@@ -654,12 +692,12 @@ pub const Connection = struct {
         std.debug.assert(self.isReady() and self.stream_left == null and self.batchLen() > 0);
         const end = self.writer.end;
         self.writer.end = 0;
-        self.send_buffer[0..prefix_len].* = self.client.query(end - prefix_len) catch unreachable;
+        self.writer.buffer[0..prefix_len].* = self.client.query(end - prefix_len) catch unreachable;
         self.recordQuery(end - prefix_len);
         self.settings_due = self.messageSettings().len != 0;
         self.quiet_due = self.quiet;
         self.assign_last = self.assign_end;
-        self.plaintext = self.send_buffer[0..end];
+        self.plaintext = self.writer.buffer[0..end];
     }
 
     pub fn beginQuery(self: *Connection, text_len: usize) (Error || mysql.QueryError)!*std.Io.Writer {
@@ -724,6 +762,7 @@ pub const Connection = struct {
     pub fn disconnect(self: *Connection) void {
         if (self.login_phase != .idle) self.endLogin(.cancel);
         self.releaseOverflow();
+        self.releaseBatch();
         self.lost = true;
         if (self.session) |*session| session.deinit();
         self.session = null;
@@ -852,7 +891,21 @@ pub const Connection = struct {
         };
     }
 
+    pub fn stepSendUntil(self: *Connection, deadline: u64) Error!Progress {
+        if (Waker.nowNs() >= deadline) {
+            self.disconnect();
+            return error.DeadlineExceeded;
+        }
+        return self.stepSend();
+    }
+
     pub fn stepSend(self: *Connection) Error!Progress {
+        const progress = try self.flushSend();
+        if (progress == .done) self.releaseBatch();
+        return progress;
+    }
+
+    fn flushSend(self: *Connection) Error!Progress {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
         while (true) {
@@ -1938,10 +1991,18 @@ test "a head statement's error is the message's answer and ends it" {
 }
 
 test "a paused batch resumes byte for byte while another connection answers" {
+    for ([_]usize{ batch_bytes, batch_bytes + 1 }) |size| try pausedBatch(size, false);
+}
+
+test "an expired batch closes without draining while the sibling answer is ready" {
+    try pausedBatch(batch_bytes + 1, true);
+}
+
+fn pausedBatch(size: usize, expire: bool) !void {
     const allocator = std.testing.allocator;
-    const packet = try allocator.alloc(u8, batch_bytes + prefix_len);
+    const packet = try allocator.alloc(u8, size + prefix_len);
     defer allocator.free(packet);
-    std.mem.writeInt(u24, packet[0..3], batch_bytes + 1, .little);
+    std.mem.writeInt(u24, packet[0..3], @intCast(size + 1), .little);
     packet[3] = 0;
     packet[4] = 3;
     for (packet[prefix_len..], 0..) |*byte, i| byte.* = 'a' + @as(u8, @intCast(i % 23));
@@ -1956,7 +2017,8 @@ test "a paused batch resumes byte for byte while another connection answers" {
     defer tmp.cleanup();
     var path_buffer: [128]u8 = undefined;
     const path = try tmpSocket(&tmp, &path_buffer);
-    var peer = try Peer.unix(path, &steps);
+    const abandon = cached_login ++ [_]Peer.Step{ .{ .hold = &release }, .close };
+    var peer = try Peer.unix(path, if (expire) &abandon else &steps);
     try peer.start();
     defer peer.join() catch @panic("batch peer failed");
     defer release.set(std.testing.io);
@@ -1966,7 +2028,9 @@ test "a paused batch resumes byte for byte while another connection answers" {
     defer stalled.close();
     const capacity: c_int = 8192;
     try std.testing.expectEqual(0, std.c.setsockopt(stalled.fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&capacity), @sizeOf(c_int)));
-    try stalled.batch().writeAll(packet[prefix_len..]);
+    try stalled.batch().writeAll(packet[prefix_len..][0..16]);
+    try stalled.reserveBatch(size - 16);
+    try stalled.batch().writeAll(packet[prefix_len + 16 ..]);
     try stalled.startBatch();
     try std.testing.expectEqual(Connection.Progress.writable, try stalled.stepSend());
 
@@ -1986,10 +2050,19 @@ test "a paused batch resumes byte for byte while another connection answers" {
     try writer.writeAll(text);
     try writer.flush();
     try other.endQuery();
+    if (expire) {
+        while (!try other.arrived()) try other.awaitReadable();
+        try std.testing.expectError(error.DeadlineExceeded, stalled.stepSendUntil(Waker.nowNs()));
+        try std.testing.expect(try other.next() == .ok);
+        try std.testing.expect(stalled.lost and stalled.fd < 0 and stalled.large_batch == null);
+        try std.testing.expectError(error.ConnectionLost, stalled.next());
+        return;
+    }
     try std.testing.expect(try other.next() == .ok);
     try std.testing.expectEqual(Connection.Progress.writable, try stalled.stepSend());
     release.set(std.testing.io);
     try stalled.finishSend();
+    try std.testing.expect(stalled.large_batch == null);
     try std.testing.expect(try stalled.next() == .ok);
 }
 

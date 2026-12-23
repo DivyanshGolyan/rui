@@ -166,6 +166,16 @@ pub const SessionReportCapture = struct {
         self.buffered = 0;
     }
 
+    pub fn rewind(self: *SessionReportCapture) !void {
+        const file = self.writer.?;
+        if (self.length != 0) {
+            try file.setLength(self.io, 0);
+            try self.io.vtable.fileSeekTo(self.io.userdata, file, 0);
+        }
+        self.budget.release(self.charged);
+        self.* = .{ .io = self.io, .writer = file, .budget = self.budget };
+    }
+
     pub fn seal(self: *SessionReportCapture) !SessionReport {
         try self.flush();
         const file = self.writer orelse unreachable;

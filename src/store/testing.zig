@@ -417,6 +417,7 @@ pub const ReadWork = struct {
             .sqlite => sqlite.c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, self),
             .mysql => {
                 self.reconnects = engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects;
+                try mysql_testing.ActivityTables.warmMetadata(storage);
                 self.before = try mysql_testing.handlerReads(storage);
             },
         }

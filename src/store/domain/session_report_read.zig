@@ -593,7 +593,7 @@ fn listsFor(counted: SessionCounts.Counted) @Tuple(&current_lists) {
 }
 
 const Stream = struct {
-    const Event = union(enum) { missing, current: *const session_report.Current, open: session_report.List, row: *const session_report.Row, end, tail };
+    const Event = union(enum) { restart, missing, current: *const session_report.Current, open: session_report.List, row: *const session_report.Row, end, tail };
     context: *anyopaque,
     send: *const fn (*anyopaque, Event) anyerror!void,
     failed: bool = false,
@@ -603,6 +603,7 @@ const Stream = struct {
             fn send(context: *anyopaque, event: Event) !void {
                 const target: @TypeOf(visitor) = @ptrCast(@alignCast(context));
                 switch (event) {
+                    .restart => if (@hasDecl(@TypeOf(target.*), "restartCurrent")) try target.restartCurrent() else return error.StoreConnectionLost,
                     .missing => try target.missing(.current),
                     .current => |values| try target.current(.current, values),
                     .open => |list| try target.open(list),
@@ -657,11 +658,16 @@ pub const CurrentPage = struct {
         return self.stream.failed;
     }
 
-    pub fn start(self: *CurrentPage, a: anytype) void {
-        configuration_domain.readSaved(a, self.session, &self.current, &self.found);
-    }
-
-    pub fn receive(self: *CurrentPage, a: anytype, loan: anytype) !bool {
+    pub fn advance(self: *CurrentPage, a: anytype, loan: anytype, comptime event: enum { start, reply }) !bool {
+        if (event == .start) {
+            if (self.stage == .lists) try self.stream.call("restart", .{});
+            self.deinit();
+            self.weighing = null;
+            self.pressure = .{};
+            self.stage = .settings;
+            configuration_domain.readSaved(a, self.session, &self.current, &self.found);
+            return false;
+        }
         loan.receiveAnswer() catch |err| {
             if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse error.CorruptStore;
             return err;
@@ -726,7 +732,7 @@ pub const CurrentPage = struct {
             if (self.step != .local) return .pressure;
         }
         self.pressure.complete(read);
-        self.start(a);
+        configuration_domain.readSaved(a, self.session, &self.current, &self.found);
         return .settings;
     }
 };
@@ -955,6 +961,12 @@ test "Current collection streams more than one MiB of decoded permissions into r
     inline for (&lists) |*list| list.* = .{ .limit = std.math.maxInt(u64), .read = true };
     page.lists.queue(Collection{}, &page.stream, lists, page.session);
     try std.testing.expectEqual(count, reply.rows.count);
+    try page.lists.finish();
+    try std.testing.expect(used.load(.monotonic) != 0);
+    try page.stream.call("restart", .{});
+    try std.testing.expectEqual(0, used.load(.monotonic));
+    try std.testing.expectEqual(0, reply.rows.count);
+    page.lists.queue(Collection{}, &page.stream, lists, page.session);
     try page.lists.finish();
     var report = try capture.seal();
     defer report.deinit();
