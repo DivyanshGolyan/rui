@@ -186,6 +186,16 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                 return code;
             },
             .task_lost => |lost| switch (lost) {
+                .refused => |answer| {
+                    try out.print("Outcome unknown: MCP server {s} refused access to the task result (HTTP {d}). The task may still be running or may have finished.", .{ name, answer.status });
+                    if (answer.extent == .cut) try out.writeAll(" The retained prefix follows.");
+                    if (answer.bytes.len != 0) try out.print("\n{s}", .{answer.bytes});
+                    return code;
+                },
+                .oversized => |answer| {
+                    try out.print("Outcome unknown: MCP server {s} sent a task result too large to keep whole. The retained prefix follows.\n{s}", .{ name, answer.bytes });
+                    return code;
+                },
                 .rpc_error => |failure| {
                     try out.print("Outcome unknown: MCP server {s} no longer reports the task running this call (error {d}: ", .{ name, failure.code });
                     try document.writeDecoded(out, failure.message);
@@ -315,6 +325,7 @@ test "result_text classification covers every ending and certainty boundary" {
         .{ .ending = .{ .outcome = .{ .task = .{ .id = "t", .status = .working, .ttl_ms = null, .poll_interval_ms = null } } }, .code = .indeterminate, .contains = "kept this call as a task that Rui did not follow" },
         .{ .ending = .{ .outcome = .{ .task = .{ .id = "t", .status = .cancelled, .ttl_ms = null, .poll_interval_ms = null } } }, .code = .cancelled, .contains = "MCP server test cancelled the task" },
         .{ .ending = .{ .outcome = .{ .task_lost = .{ .rpc_error = .{ .code = -32602, .message = "unknown\\ntask", .data = null } } } }, .code = .indeterminate, .contains = "no longer reports the task running this call (error -32602: unknown\ntask)" },
+        .{ .ending = .{ .outcome = .{ .task_lost = .{ .oversized = .{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",", .id = 7, .extent = .cut } } } }, .code = .indeterminate, .contains = "too large to keep whole. The retained prefix follows.\n{\"jsonrpc\"" },
         .{ .ending = .{ .outcome = .{ .task_lost = .{ .unreadable = .{ .status = 404, .body = "gone" } } } }, .code = .indeterminate, .contains = "answered HTTP 404 without the state of the task" },
     };
     for (cases) |case| {
@@ -402,7 +413,7 @@ test "result_text classification covers every ending and certainty boundary" {
         .{ .payload = "\"result\":{\"is\\u0045rror\":true}", .code = .failed },
     };
     for (answers) |case| {
-        for ([_]u16{ 200, 400, 403, 429, 499, 500, 502, 599 }) |status| {
+        for ([_]u16{ 200, 400, 401, 403, 429, 499, 500, 502, 599 }) |status| {
             for ([_]bool{ false, true }) |is_json| {
                 for ([_]bool{ false, true }) |matches| {
                     for ([_]reply.Extent{ .complete, .cut }) |extent| {
@@ -410,7 +421,10 @@ test "result_text classification covers every ending and certainty boundary" {
                         const body = try std.fmt.bufPrint(&bytes, "{{\"jsonrpc\":\"2.0\",\"id\":{d},{s},\"padding\":\"{s}", .{ @as(u64, if (matches) 7 else 8), case.payload, if (extent == .complete) "\"}" else "" });
                         const answer: reply.Answer = .{ .bytes = body, .id = 7, .status = status, .format = if (is_json) .json else null, .extent = extent };
                         const fallback: reply.Code = if (status >= 400 and status < 500) .failed else .indeterminate;
-                        const expected = if (is_json and matches and case.code != .indeterminate) case.code else fallback;
+                        const expected: reply.Code = switch (status) {
+                            401, 403 => .failed,
+                            else => if (is_json and matches and case.code != .indeterminate) case.code else fallback,
+                        };
                         errdefer std.debug.print("reply parity: HTTP {d}, json={}, matching={}, {s}, {s}\n", .{ status, is_json, matches, @tagName(extent), case.payload });
                         try std.testing.expectEqual(expected, reply.judgeCall(answer));
                         if (extent == .complete) {

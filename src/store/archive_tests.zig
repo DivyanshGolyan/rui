@@ -1482,11 +1482,53 @@ test "MySQL plans the creator subtree's work through keyed probes" {
     }.run);
 }
 
-test "MySQL plans each archiving candidate and page through its index" {
+test "Session list active page work stays bounded as other open turns and actions grow" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            _ = try testing.configureTestSession(&storage, "active-before");
+            const fixed = try testing.configureTestSession(&storage, "active-fixed");
+            const seq = try testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{fixed.slice()});
+            const request: protocol.ListSessions = .{ .after = seq - 1, .ceiling = seq };
+            var peers: usize = 0;
+            var baseline: u64 = 0;
+            for ([_]usize{ 1, 32, 512 }) |count| {
+                while (peers < count) : (peers += 1) {
+                    var buffer: [32]u8 = undefined;
+                    _ = try runningBash(&storage, &tmp, try std.fmt.bufPrint(&buffer, "active-peer-{d}", .{peers}));
+                }
+                try std.testing.expectEqual(count, try testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_position IS NULL", .{}));
+                try std.testing.expectEqual(count, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolved_at=0", .{}));
+                try testing.HistoryStats.analyzed.apply(&storage);
+                _ = try fixtures.TestingListing.read(&storage, &tmp, request);
+                var counter: testing.ReadWork = .{};
+                try counter.begin(case, &storage);
+                defer counter.cancel();
+                const page = try fixtures.TestingListing.read(&storage, &tmp, request);
+                const cost = try counter.finish();
+                try page.expectReferences(&.{fixed.slice()[0..protocol.session_id_bytes].*});
+                try std.testing.expect(page.next == null);
+                if (count == 1) baseline = cost;
+                const bound: testing.WorkBound = switch (case.engine) {
+                    .sqlite => .{ .ceiling = 10000, .allowance = 256 },
+                    .mysql => .{ .ceiling = 500, .allowance = 16 },
+                };
+                try bound.check(case, .analyzed, "active list", baseline, cost);
+                try fixtures.expectActiveWalk(case, &storage, count + 2);
+            }
+        }
+    }.run);
+}
+
+test "MySQL seeks archived window pages in both directions" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             if (case.engine != .mysql) return;
-            const membership = @import("domain/archive_membership.zig");
             const session_list_read = @import("domain/session_list_read.zig");
             const mysql_testing = @import("mysql_testing.zig");
             var tmp = std.testing.tmpDir(.{});
@@ -1495,17 +1537,6 @@ test "MySQL plans each archiving candidate and page through its index" {
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             _ = try PlanStore.populate(&storage, &tmp);
-            const candidates = [_]struct { sql: []const u8, index: []const u8 }{
-                .{ .sql = membership.turn_candidates_sql, .index = "turn_outcome_unpositioned" },
-                .{ .sql = membership.unaccepted_action_candidates_sql, .index = "action_operation_open" },
-            };
-            inline for (candidates) |candidate| {
-                var buffer: [16384]u8 = undefined;
-                const plan = try mysql_testing.plan(&storage, candidate.sql, .{}, &buffer);
-                errdefer std.debug.print("MySQL plan for {s}:\n{s}", .{ candidate.sql, plan });
-                try expectNoScan(plan, &.{});
-                try std.testing.expect(std.mem.indexOf(u8, plan, candidate.index) != null);
-            }
             const window_pages = .{
                 .{ .source = session_list_read.archived_newest_source, .anchor = @as(u64, 1000), .range = "(NULL < archive_seq < 1000) (reverse)" },
                 .{ .source = session_list_read.archived_oldest_source, .anchor = @as(u64, 0), .range = "(0 < archive_seq)" },
@@ -1518,17 +1549,6 @@ test "MySQL plans each archiving candidate and page through its index" {
                 try std.testing.expect(std.mem.indexOf(u8, plan, "Index range scan on session using session_tab over " ++ page.range) != null);
                 try std.testing.expect(std.mem.indexOf(u8, plan, "-> Sort") == null);
                 try expectFirstMessageSeek(plan);
-            }
-            const pages = [_]struct { source: []const u8, index: []const u8 }{
-                .{ .source = session_list_read.live_turn_source, .index = "turn_outcome_unpositioned" },
-                .{ .source = session_list_read.live_action_source, .index = "action_operation_open" },
-            };
-            inline for (pages) |page| {
-                var buffer: [16384]u8 = undefined;
-                const plan = try mysql_testing.plan(&storage, page.source, .{ @as(u64, 0), @as(u64, 1000) }, &buffer);
-                errdefer std.debug.print("MySQL plan for page {s}:\n{s}", .{ page.source, plan });
-                try std.testing.expect(std.mem.indexOf(u8, plan, "Table scan on s") == null);
-                try std.testing.expect(std.mem.indexOf(u8, plan, page.index) != null);
             }
         }
     }.run);

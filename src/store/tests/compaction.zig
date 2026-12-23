@@ -1391,16 +1391,16 @@ test "bounded compound admission invalidates revised and stopped work and releas
     }.run);
 }
 
-test "missing parts set aside only their Session during inspection or admission preflight" {
+test "canonical compound pressure fences a missing complete index before a pending image can select compaction" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ false, true }) |under_limit| for ([_]enum { first, last, content }{ .first, .last, .content }) |missing| {
+            for ([_]bool{ false, true }) |under_limit| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                const session = try configureCompoundPressureForTesting(&storage, &tmp, false);
+                const session = try configureCompoundPressureForTesting(&storage, &tmp, true);
                 if (under_limit) {
                     var patch: wire_request.ConfigureCommand = .{};
                     try patch.key.set("compound-pressure-under-limit");
@@ -1412,20 +1412,12 @@ test "missing parts set aside only their Session during inspection or admission 
                 const manifest_bytes = try store_testing.queryU64(&storage, "SELECT c.byte_length FROM admission m JOIN content c ON c.content_id=m.content_id WHERE m.session_ref=?1 AND c.form=1", .{session.slice()});
                 const byte_limit: u64 = if (under_limit) 4040 else 40;
                 try std.testing.expectEqual(under_limit, manifest_bytes < byte_limit);
-                const id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{"bounded-pressure-compound"});
-                if (missing == .content) {
-                    const part = try store_testing.queryU64(&storage, "SELECT part_content_id FROM content_part WHERE content_id=?1 AND ordinal=0", .{id});
-                    try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id=?1", .{part});
-                } else try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id=?1 AND ordinal=?2", .{ id, @as(u64, @intFromBool(missing == .last)) });
+                try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{session.slice()});
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part", .{}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
-                const good = try configureTestSession(&storage, "intact");
-                if (under_limit) {
-                    try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
-                } else try std.testing.expectError(error.SessionDamaged, storage.admitModelAttempt(.message, .{}));
-                try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(session.slice()));
-                try std.testing.expect((try storage.inspectSessionForTesting(good.slice())).found);
-                try std.testing.expect(!storage.isFenced());
-            };
+                try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.message, .{}));
+                try std.testing.expect(storage.isFenced());
+            }
         }
     }.run);
 }

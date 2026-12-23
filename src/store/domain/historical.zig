@@ -758,12 +758,11 @@ fn readHistoricalSettings(self: *Store, view: *RequestPage, out: *HistoricalSett
 
 fn readHistoricalSettingsHeld(lane: *store_core.Lane, view: *RequestPage, out: *HistoricalSettings) !void {
     const self = lane.host;
-    var entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
-    try entry.bindSession(view.binding.session, @src().fn_name);
     var scratch: SettingsQuery.Scratch = undefined;
     var query: SettingsQuery = .{ .view = view, .out = out, .selector = self.storedSelector(), .scratch = &scratch };
-    return entry.finishSessionRead(SettingsQuery.Ordinary, transition.run(&entry, SettingsQuery, &query, .{}));
+    return entry.finishSessionRead(SettingsQuery.Ordinary, "history settings read", transition.run(&entry, SettingsQuery, &query, .{}));
 }
 
 const SettingsRow = struct {
@@ -1326,9 +1325,8 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
 }
 
 fn readHistoricalQuestionHeld(lane: *store_core.Lane, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
-    var entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
-    try entry.bindSession(page.binding.session, @src().fn_name);
     var scratch: PageQuery.Scratch = undefined;
     var query: PageQuery = .{ .view = page, .question = question, .data = &scratch };
     try entry.finishRead(PageQuery, &query, transition.run(&entry, PageQuery, &query, .{}));
@@ -1341,12 +1339,11 @@ fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !R
 }
 
 fn readHistoricalEntryHeld(lane: *store_core.Lane, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
-    var entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
-    try entry.bindSession(view.binding.session, @src().fn_name);
     var batch: BatchRead = undefined;
     var query: EntryQuery = .{ .view = view, .after = after_position, .batch = &batch };
-    return .{ .ready = try entry.finishSessionRead(EntryQuery.Ordinary, transition.run(&entry, EntryQuery, &query, .{})) };
+    return .{ .ready = try entry.finishSessionRead(EntryQuery.Ordinary, "history entry read", transition.run(&entry, EntryQuery, &query, .{})) };
 }
 
 const turn_start_time = rsql.Read(.{

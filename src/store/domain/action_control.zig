@@ -14,9 +14,9 @@ const rules = @import("../rules/rule.zig");
 const content_domain = @import("content.zig");
 const turn_domain = @import("turn.zig");
 
-const target = rsql.Read(.{
+pub const target = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead },
     .cardinality = .optional,
@@ -81,6 +81,9 @@ pub const Control = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn fromClient(t: *const Control) bool {
+        return t.input.source == .command;
+    }
     pub fn owner(t: *const Control) transition.Owner {
         return switch (t.input.source) {
             .command => |command| transition.ownerOf(command.session.slice()),

@@ -542,7 +542,7 @@ pub const Replies = struct {
     noinline fn configureCapturedSkills(self: *Replies, command: *const wire_request.ConfigureCommand, preset: ?*const store_module.PresetDecision, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
         var memory: std.heap.ArenaAllocator = .init(self.allocator);
         defer memory.deinit();
-        const reload_capture: ?store_module.CapturedSkill = if (command.reload_skills and !(self.store.commandExistsFor(command.key.slice(), command.session.slice()) catch return .infrastructure_failure))
+        const reload_capture: ?store_module.CapturedSkill = if (command.reload_skills and !(self.store.commandExistsFor(command.key.slice(), command.session.slice()) catch |err| return Replies.configureFailure(self, err)))
             @import("session_skills.zig").capture(memory.allocator(), self.allocator, self.io, self.store, command.session.slice(), &.{ .operation = .reload }, self.bash_home) catch |err| return Replies.configureFailure(self, err)
         else
             null;
@@ -601,7 +601,7 @@ pub const Replies = struct {
     }
 
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
-        if (!self.lifecycle.launchAllowed()) {
+        if (if (!self.supportsGeneralRequests()) !self.lifecycle.acceptsPreparation() or self.store.isFenced() else !self.lifecycle.launchAllowed()) {
             const fence = @import("host_fence.zig");
             if (self.lifecycle.retainedCause()) |cause|
                 return replyJson(fd, 503, fence.max_bytes, fence.render, .{ self.lease.paths.store_identity.slice(), self.instance, cause });
@@ -959,6 +959,7 @@ pub const Replies = struct {
         var page = Replies.readSkillSuggestions(self, self.allocator, scope, command.prefix.slice()) catch |err| {
             if (err == error.CanonicalStoreFailure) return refuse(fd, 500, .invocation_error, "canonical_store_failure");
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.SessionDamaged) return Replies.refuseRead(self, fd, "skill suggestions", err);
             return refuse(fd, 409, .activity_unavailable, if (err == error.SessionNotFound) "SessionNotFound" else "skills_unavailable");
         };
         defer page.deinit(self.allocator);

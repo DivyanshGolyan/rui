@@ -295,7 +295,7 @@ test "agents md a reload appends a replacement for each changed file, nothing fo
     }.run);
 }
 
-test "an AGENTS.md file or bound skill a database team deleted reaches the model as its stand-in and an AGENTS.md file is captured again, and a private one damages its Session" {
+test "an AGENTS.md file or bound skill a database team deleted reaches the model as its stand-in and an AGENTS.md file is captured again, and a private one answers SessionDamaged to every request without fencing" {
     try store_testing.forEachEngine(struct {
         const Target = enum { agents_md, skill };
         const Damage = enum { deleted, private };

@@ -117,6 +117,49 @@ test "opening skips missing Session state when restoring server tasks" {
     }.run);
 }
 
+test "a stop posted to a Store lane answers SessionDamaged for a damaged Session" {
+    try store_testing.forEachEngine(struct {
+        const Client = struct {
+            storage: *Store,
+            session: Session,
+            damaged: bool = false,
+            done: std.atomic.Value(bool) = .init(false),
+
+            fn run(client: *@This()) void {
+                const reply = client.storage.stopSession(&.{ .session = client.session, .key = .from("damaged-lane-stop") catch unreachable }, .{});
+                client.damaged = reply == .session_damaged;
+                client.done.store(true, .release);
+            }
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &mcp_tool_set);
+            defer storage.close() catch unreachable;
+            if (storage.lanes().len < 2) return;
+            const session = try sessionHomedOn(&storage, 1, "damaged-stop", false);
+            try store_testing.exec(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
+            var unit: @import("../lane_unit.zig").Unit = .{ .lane = &storage.lanes()[1] };
+            var wake: @import("../../DispatchWake.zig") = .{};
+            unit.attach(wake.sender());
+            defer unit.detach();
+            defer unit.stop();
+            var client: Client = .{ .storage = &storage, .session = session };
+            const thread = try std.Thread.spawn(.{}, Client.run, .{&client});
+            defer thread.join();
+            while (!client.done.load(.acquire)) {
+                _ = unit.receive();
+                while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
+            }
+            try std.testing.expect(client.damaged);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "readServerTasks returns a task handed on lane 1 inside an open group and after commit" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

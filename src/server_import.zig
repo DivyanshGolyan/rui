@@ -77,7 +77,7 @@ pub const Importer = struct {
         return switch (answer) {
             .sealed => .{ .answered = .{ .sealed = true, .landed = command.item_count } },
             .count_mismatch => |mismatch| .{ .answered = .{ .sealed = false, .landed = mismatch.landed } },
-            .import_not_found => .{ .refused = @tagName(std.meta.activeTag(answer)) },
+            .import_not_found, .item_unfinished => .{ .refused = @tagName(std.meta.activeTag(answer)) },
         };
     }
 

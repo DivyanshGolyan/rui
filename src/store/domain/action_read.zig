@@ -76,6 +76,11 @@ pub const Query = struct {
 
     page: Page,
 
+    pub fn restart(q: *Query) void {
+        q.page.values.* = .{};
+        q.page.selected = null;
+    }
+
     pub fn step(q: *Query, r: *transition.Round(Query), ran: ?rounds.At) !transition.Next(Query) {
         if (try q.page.advance(r, ran)) |at| return .{ .round = at };
         return .{ .done = {} };
