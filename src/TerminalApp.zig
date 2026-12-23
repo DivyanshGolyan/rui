@@ -53,18 +53,19 @@ pub const Handoff = struct {
     restore: *const fn (*anyopaque) void,
 };
 
-pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options, handoff: Handoff) !void {
+pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options, handoff: ?Handoff) !void {
     const io = self.app.?.io;
     const environ = self.environ;
     while (true) {
         var watched = options;
         self.output.watch(&watched);
         try self.app.?.run(root, watched);
-        if (interrupted() or !handoff.release(handoff.context)) return;
+        const editor = handoff orelse return;
+        if (interrupted() or !editor.release(editor.context)) return;
         try self.deinit({});
-        handoff.edit(handoff.context);
+        editor.edit(editor.context);
         _ = try self.init(io, environ);
-        handoff.restore(handoff.context);
+        editor.restore(editor.context);
     }
 }
 
