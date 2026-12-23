@@ -1,11 +1,11 @@
 # Issue tracker: GitHub
 
 Issues and specs for this repo live as GitHub issues.
-An issue states the outcome and the test, number or screen that proves it. Leave the method open unless it has been decided. Use the `gh` CLI for all operations; skill publish and fetch steps map to `gh issue create` and `gh issue view`.
+An issue states the outcome and the test, number or screen that proves it. Leave the method open unless it has been decided. Use the `gh` CLI for all operations; skill publish and fetch steps map to `gh issue create` and `gh issue view`. Claude cloud threads refuse `gh issue` and `gh pr`; use `gh api repos/<owner>/<repo>/issues` and `gh api repos/<owner>/<repo>/issues/42` there.
 
 ## Pull requests as a triage surface
 
-PRs are not a request surface. GitHub shares one number space across issues and PRs, so resolve a bare `#42` with `gh pr view 42`, then fall back to `gh issue view 42`.
+PRs are not a request surface. GitHub shares one number space across issues and PRs, so resolve a bare `#42` with `gh pr view 42`, then fall back to `gh issue view 42`. `gh api repos/<owner>/<repo>/issues/42` answers for both; a PR's answer has a `pull_request` key.
 
 ## Wayfinding operations
 

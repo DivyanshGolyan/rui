@@ -38,8 +38,4 @@ The scenario fields, cast entries and step kinds are defined by `scripts/frames.
 
 PR screens are after-only. For a regression, `--before BASESHA` pairs captures from both pinned builds in `pairs.json`; a state absent from the base build is marked `new`. `same` means identical committed cells, styles, dimensions and terminal colours; cursor and timing do not count.
 
-`publish` attaches the selected manifests' PNGs and GIFs to the PR's `## Screens` section, leaving same pairs out unless `--all` is given. Each image line starts with `![`, `<img` or `<video`, carries state, size and side alt text, and holds a user-attachments URL; publish enforces this.
-
-Unverified in this checkout: the upload machine needs gh 2.104.0+ with `--attach`, a classic PAT or gh OAuth token, and push access; readback checks embeds after each batch of at most 50 files.
-
-Cloud threads publish with `--ssh rui-box` after `rui-box-up.sh` setup. Attach screens before marking the PR ready, and send later body writes through the box, because the container gateway would defang the embedded images. For recovery after late attachment, follow the [landing procedure](../../../../docs/agents/landing.md#publish-and-merge).
+On every push of a ready PR, CI's Screens workflow captures and publishes the PR's `Screens:` states ([Prove a UI PR](../SKILL.md#prove-a-ui-pr)). To publish by hand, `publish DIR --pr N` stores the selected PNGs and GIFs, leaving same pairs out unless `--all` is given, and dispatches the workflow that writes the PR's Screens comment. The capture's head must match the PR's head.

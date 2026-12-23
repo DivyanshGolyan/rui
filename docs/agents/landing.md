@@ -44,7 +44,7 @@ Run the command printed by `open` for one GPT-6.3 Astra review in a fresh Rui Se
 
 To request Codex, use `open --codex` or comment `@codex review` on the PR.
 
-[Merge reviewed PRs](../../.github/workflows/arm-reviewed.yml) checks ready owner PRs into `main` on review updates, completed checks and pushes to `main`. It asks GitHub to squash the verified SHA once. It disables an existing auto-merge request and stops that attempt. Dispatch the workflow to check again after a missed event or a read failure. For a manual merge, use `gh pr merge N --squash --match-head-commit SHA` with the full candidate SHA. These checks govern the workflow and [agent hook](../../.claude/hooks/review_before_merge.py). Direct merges on GitHub, including the [manual macOS exception](#publish-and-merge), and generated PRs are outside this automation.
+[Merge reviewed PRs](../../.github/workflows/arm-reviewed.yml) checks ready owner PRs into `main` on review updates, completed checks and pushes to `main`. It asks GitHub to squash the verified SHA once. It disables an existing auto-merge request and stops that attempt. Dispatch the workflow to check again after a missed event or a read failure. For a manual merge, use `gh pr merge N --squash --match-head-commit SHA` with the full candidate SHA, or in a Claude cloud thread `gh api -X PUT repos/<owner>/<repo>/pulls/N/merge -f merge_method=squash -f sha=SHA`. These checks govern the workflow and [agent hook](../../.claude/hooks/review_before_merge.py). Direct merges on GitHub, including the [manual macOS exception](#publish-and-merge), and generated PRs are outside this automation.
 
 ## Concurrent PRs
 

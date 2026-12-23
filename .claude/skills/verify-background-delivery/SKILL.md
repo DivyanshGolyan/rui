@@ -31,7 +31,7 @@ Run `python3 tests/formal/check.py --trace` with Java 11 or later. `Pr1550.cfg` 
 | --- | --- |
 | `Dispatch`, `WaiterRuns` | `src/store/domain/action.zig` `next_ready_action`, reading `capacity.hasCredit()` (a stop_action starts without credit) |
 | `Promote` | `control.choose` in `src/store/domain/action_control.zig` (no capacity input) |
-| `Settle`, `Recover` | `src/store/domain/action.zig` `SettleAttempt` (`settle_facts`) and `RecoverUncertain` (`uncertain_facts`), then `sourced_input.Final.admit`; the permission `deny` in `src/store/domain/command.zig` `DecidePermission` takes the same path |
+| `Settle`, `Recover` | `src/store/domain/action.zig` `SettleAttempt` (`settle_facts`) and `RecoverUncertain` (`uncertain_actions`), then `sourced_input.Final.admit`; the permission `deny` in `src/store/domain/command.zig` `DecidePermission` takes the same path |
 | `RootStop`, `Receive` | `command.zig` selects the receiving Turn and cutoffs, then enqueues one message per direct attachment. |
 | `CloseTurn`, `StopEffect`, `OtherEffect` | `turn.queueCloseOr` publishes the ending. `command.endingPayload` distinguishes news from confirmation. `DeliverChildEnding` records Activity, any new input and the onward publication together. |
 | `Refuse`, `ReleaseHold` | `message_admission.reach` defers a result during archive or import. `DeliverChildEnding` leaves the receipt unwritten until a later attempt succeeds. |
