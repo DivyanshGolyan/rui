@@ -64,14 +64,13 @@ pub fn Watched(comptime Visitor: type) type {
 pub const list_failures = .{
     .{ list_ceiling, error.SessionReadFailed },
     .{ list_page, error.SessionReadFailed },
-    .{ live_active_page, error.SessionReadFailed },
-    .{ live_turn_page, error.SessionReadFailed },
-    .{ live_action_page, error.SessionReadFailed },
     .{ workspace_list_page, error.SessionReadFailed },
     .{ workspace_key, error.SessionReadFailed },
     .{ list_rows, error.SessionReadFailed },
     .{ changed_ancestors, error.SessionReadFailed },
     .{ descendant_work, error.SessionReadFailed },
+    .{ archived_newest_page, error.SessionReadFailed },
+    .{ archived_oldest_page, error.SessionReadFailed },
 } ++ report_domain.work_rows_failures;
 
 fn runList(a: anytype) !void {
@@ -87,40 +86,9 @@ const list_ceiling = rsql.Read(.{
 
 const list_limit = session_list.session_list_page_size + 1;
 
-const list_page = rsql.Read(.{
-    .sql = "SELECT created_seq,session_ref FROM session WHERE created_seq>?1 AND created_seq<=?2" ++ archive_membership.filterSql("session", "?3") ++ " ORDER BY created_seq LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
+pub const list_page = rsql.Read(.{
+    .sql = "SELECT created_seq,session_ref FROM session @mysql_unique(created_seq) WHERE created_seq>?1 AND created_seq<=?2" ++ archive_membership.filterSql("session", "?3") ++ " ORDER BY created_seq LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
     .Args = struct { after: u64, ceiling: u64, archive: session_archive.Filter },
-    .Row = ListPage.Row,
-    .cardinality = .each,
-});
-
-// MySQL: a UNION inside an IN list makes it scan session; one candidate set in the IN list is a seek.
-fn livePageSql(comptime candidate: []const u8) []const u8 {
-    return "SELECT s.created_seq,s.session_ref FROM session s WHERE s.session_ref IN (" ++ candidate ++ ") " ++
-        "AND s.archive_seq IS NOT NULL AND s.created_seq>?1 AND s.created_seq<=?2 AND (" ++ archive_membership.stateSql("s") ++ ")='archiving' " ++
-        "ORDER BY s.created_seq LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit});
-}
-
-pub const live_active_page = rsql.Read(.{
-    .sql = "SELECT created_seq,session_ref FROM session @index(session_tab) WHERE archive_seq IS NULL AND created_seq>?1 AND created_seq<=?2 ORDER BY created_seq LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
-    .Args = struct { after: u64, ceiling: u64 },
-    .Row = ListPage.Row,
-    .cardinality = .each,
-});
-
-pub const live_turn_source = livePageSql(archive_membership.turn_candidates_sql);
-pub const live_action_source = livePageSql(archive_membership.unaccepted_action_candidates_sql);
-
-pub const live_turn_page = rsql.Read(.{
-    .sql = live_turn_source,
-    .Args = struct { after: u64, ceiling: u64 },
-    .Row = ListPage.Row,
-    .cardinality = .each,
-});
-
-pub const live_action_page = rsql.Read(.{
-    .sql = live_action_source,
-    .Args = struct { after: u64, ceiling: u64 },
     .Row = ListPage.Row,
     .cardinality = .each,
 });
@@ -134,56 +102,6 @@ const workspace_list_page = rsql.Read(.{
 });
 
 const workspace_key = configuration_domain.workspace_key;
-
-const LiveCandidates = struct {
-    refs: [list_limit]change_ring.Id = undefined,
-    seqs: [list_limit]u64 = undefined,
-    count: usize = 0,
-    failure: ?error{CorruptStore} = null,
-
-    pub fn visit(self: *LiveCandidates, row: *const ListPage.Row) bool {
-        if (self.count == list_limit) return false;
-        const ref = row.session_ref.slice();
-        if (ref.len != change_ring.id_bytes) {
-            self.failure = error.CorruptStore;
-            return false;
-        }
-        self.refs[self.count] = ref[0..change_ring.id_bytes].*;
-        self.seqs[self.count] = row.created_seq.get();
-        self.count += 1;
-        return true;
-    }
-};
-
-const LivePages = struct {
-    active: LiveCandidates = .{},
-    turn: LiveCandidates = .{},
-    action: LiveCandidates = .{},
-};
-
-fn mergeLive(live: *const LivePages, page: *ListPage) !void {
-    if (live.active.failure) |err| return err;
-    if (live.turn.failure) |err| return err;
-    if (live.action.failure) |err| return err;
-    const lists = [_]*const LiveCandidates{ &live.active, &live.turn, &live.action };
-    var cursor = [_]usize{ 0, 0, 0 };
-    while (true) {
-        var chosen: ?usize = null;
-        for (lists, 0..) |list, index| {
-            if (cursor[index] == list.count) continue;
-            if (chosen == null or list.seqs[cursor[index]] < lists[chosen.?].seqs[cursor[chosen.?]]) chosen = index;
-        }
-        const index = chosen orelse break;
-        const seq = lists[index].seqs[cursor[index]];
-        if (!(page.count > 0 and seq == page.last)) {
-            const slot = page.nextSlot(seq) orelse break;
-            slot.* = lists[index].refs[cursor[index]];
-            page.last = seq;
-            page.count += 1;
-        }
-        cursor[index] += 1;
-    }
-}
 
 const ListPage = struct {
     const Row = struct { created_seq: rsql.Positive, session_ref: SessionText };
@@ -220,19 +138,13 @@ const ListPage = struct {
 test "the first list page ignores later publications before deciding whether there is another page" {
     const width = session_list.session_list_page_size;
     var page: ListPage = .{ .maximum = .{ .row = .{ .ceiling = width } } };
-    var merged = page;
-    var live: LivePages = .{};
     for (1..width + 2) |seq| {
         const row: ListPage.Row = .{ .created_seq = .of(seq), .session_ref = try .from("d8mv7p") };
         try std.testing.expectEqual(seq <= width, page.visit(&row));
-        try std.testing.expect(live.active.visit(&row));
     }
-    try mergeLive(&live, &merged);
-    for ([_]*const ListPage{ &page, &merged }) |result| {
-        try std.testing.expectEqual(width, result.count);
-        try std.testing.expectEqual(width, result.last);
-        try std.testing.expect(!result.more);
-    }
+    try std.testing.expectEqual(width, page.count);
+    try std.testing.expectEqual(width, page.last);
+    try std.testing.expect(!page.more);
 }
 
 const retry_crossings = rsql.Read(.{
@@ -445,7 +357,6 @@ pub const Scratch = struct {
     list: ListScratch = undefined,
     archived: ArchivedPage = .{},
     page: ListPage = .{},
-    live: LivePages = .{},
     changed: [change_ring.capacity]change_ring.Id = undefined,
     list_rows: ListRows = .{},
     work_rows: report_domain.WorkRows = .{},
@@ -458,9 +369,15 @@ pub const Reading = struct {
     version: change_ring.Token = undefined,
     mode: session_list.ListSessions.Read = undefined,
     workspace: workspace_key.Result = null,
-    candidates: ChangedCandidates = .{ .after = null },
+    candidates: ChangedCandidates = .{},
+    changed_refs: []const Id = &.{},
     now: u64 = undefined,
     pub const Stage = enum { window, workspace, candidates, page, rows };
+
+    pub fn deinit(self: *Reading) void {
+        self.candidates.ids.deinit(std.heap.c_allocator);
+        self.candidates.ids = .empty;
+    }
 
     pub fn step(self: *Reading, a: anytype, db: anytype, ran: ?Stage) !?Stage {
         const scratch = self.scratch;
@@ -489,9 +406,12 @@ pub const Reading = struct {
                 return null;
             },
             .workspace => return self.changed(a, db, if (self.workspace) |row| row.workspace_key.get() else 0),
-            .candidates => if (self.candidates.failure) |err| return err,
+            .candidates => {
+                if (self.candidates.failure) |err| return err;
+                if (self.candidates.ids.count() > delta_limit) return self.full(a);
+                self.settleCandidates();
+            },
             .page => {
-                if (request.workspace == null and request.archive == .active) try mergeLive(&scratch.live, &scratch.page);
                 if (scratch.page.failure) |err| return err;
                 if (scratch.page.maximum.row == null) return error.SessionReadFailed;
             },
@@ -507,27 +427,21 @@ pub const Reading = struct {
     }
 
     fn refs(self: *Reading) []const change_ring.Id {
-        return if (self.mode == .changed) self.candidates.refs[0..@min(self.candidates.count, session_list.session_list_page_size)] else self.scratch.page.refs[0..self.scratch.page.count];
+        return if (self.mode == .changed) self.changed_refs[0..@min(self.changed_refs.len, session_list.session_list_page_size)] else self.scratch.page.refs[0..self.scratch.page.count];
     }
 
     fn full(self: *Reading, a: anytype) Stage {
+        self.deinit();
         self.mode = .all;
         const request = self.request;
-        const scratch = self.scratch;
         const bound: u64 = if (request.after == 0) std.math.maxInt(i64) else request.ceiling;
-        const page = &scratch.page;
-        const live = &scratch.live;
+        const page = &self.scratch.page;
         page.* = .{};
-        live.* = .{};
         if (request.after == 0) a.readEach(list_ceiling, .{}, 1, &page.maximum) else page.maximum.row = .{ .ceiling = bound };
-        const live_tab = request.workspace == null and request.archive == .active;
         if (request.workspace) |*workspace|
             a.readEach(workspace_list_page, .{ .after = request.after, .ceiling = bound, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, page)
-        else if (live_tab) {
-            a.readEach(live_active_page, .{ .after = request.after, .ceiling = bound }, list_limit, &live.active);
-            a.readEach(live_turn_page, .{ .after = request.after, .ceiling = bound }, list_limit, &live.turn);
-            a.readEach(live_action_page, .{ .after = request.after, .ceiling = bound }, list_limit, &live.action);
-        } else a.readEach(list_page, .{ .after = request.after, .ceiling = bound, .archive = request.archive }, list_limit, page);
+        else
+            a.readEach(list_page, .{ .after = request.after, .ceiling = bound, .archive = request.archive }, list_limit, page);
         return .page;
     }
 
@@ -535,22 +449,38 @@ pub const Reading = struct {
         const request = self.request;
         const since = self.mode.changed.since;
         const through = self.mode.changed.through;
-        const scratch = self.scratch;
-        const candidates = &self.candidates;
-        candidates.after = if (request.changed) |*cursor| &cursor.after_reference else null;
-        const seeds = seeds: {
+        const copied = capture: {
             const changes = db.lockChanges();
             defer db.unlockChanges();
-            break :seeds changes.changed(since, through, workspace, null, &scratch.changed);
+            break :capture changes.copyChanged(since, through, workspace, &self.scratch.changed);
         } orelse return self.full(a);
+        if (copied.len == 0) return self.rows(a, db);
+        const candidates = &self.candidates;
+        try candidates.ids.ensureTotalCapacity(std.heap.c_allocator, delta_limit + 1);
+        var count: usize = 0;
+        for (copied) |seed| {
+            if (candidates.ids.getOrPutAssumeCapacity(seed).found_existing) continue;
+            if (count == delta_limit) return self.full(a);
+            copied[count] = seed;
+            count += 1;
+        }
         const scope: ?[]const u8 = if (request.workspace) |*workspace_scope| workspace_scope.slice() else null;
         var first: usize = 0;
-        while (first < seeds.len) : (first += session_list.session_list_page_size) {
-            const batch = seeds[first..@min(seeds.len, first + session_list.session_list_page_size)];
-            for (batch) |*seed| candidates.add(seed);
+        while (first < count) : (first += session_list.session_list_page_size) {
+            const batch = copied[first..@min(count, first + session_list.session_list_page_size)];
             a.readEach(changed_ancestors, try changedAncestorArgs(batch, scope, request.archive), std.math.maxInt(u64), candidates);
         }
-        return if (seeds.len != 0) .candidates else self.rows(a, db);
+        return .candidates;
+    }
+
+    fn settleCandidates(self: *Reading) void {
+        const sorted = self.scratch.changed[0..self.candidates.ids.count()];
+        var keys = self.candidates.ids.keyIterator();
+        for (sorted) |*ref| ref.* = keys.next().?.*;
+        std.mem.sortUnstable(Id, sorted, {}, ChangedCandidates.less);
+        const start = if (self.request.changed) |cursor| std.sort.upperBound(Id, sorted, cursor.after_reference, idOrder) else 0;
+        self.changed_refs = sorted[start..];
+        self.deinit();
     }
 
     fn rows(self: *Reading, a: anytype, db: anytype) !?Stage {
@@ -597,7 +527,7 @@ pub const Reading = struct {
         if (self.mode == .changed) {
             const through = self.mode.changed.through;
             const next = (change_ring.Token{ .instance = self.version.instance, .generation = through }).format(&token);
-            return visitor.tail(if (self.candidates.count > references.len) .{ .changed = .{ .since = next, .through = through, .after_reference = &references[references.len - 1] } } else .{ .last = .{ .delta = .changed, .since = next } });
+            return visitor.tail(if (self.changed_refs.len > references.len) .{ .changed = .{ .since = next, .through = through, .after_reference = &references[references.len - 1] } } else .{ .last = .{ .delta = .changed, .since = next } });
         }
         const page = &self.scratch.page;
         const since = self.version.format(&token);
@@ -607,6 +537,7 @@ pub const Reading = struct {
 
 pub fn readSessionList(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, visitor: anytype) !void {
     var read: Reading = .{ .request = request, .scratch = scratch };
+    defer read.deinit();
     var ran: ?Reading.Stage = null;
     while (try read.step(a, a.lane.host, ran)) |stage| {
         switch (stage) {
@@ -618,11 +549,13 @@ pub fn readSessionList(a: anytype, request: *const session_list.ListSessions, sc
     try read.visit(visitor);
 }
 
-pub const changed_ancestors_source = "WITH RECURSIVE ancestors(origin,session_ref,creator_ref) AS (" ++
-    "SELECT seed.session_ref,session.session_ref,session.creator_ref FROM session JOIN session seed ON seed.creator_ref=session.session_ref " ++
+pub const delta_limit = 256;
+
+pub const changed_ancestors_source = "WITH RECURSIVE ancestors(origin,session_ref,creator_ref,depth) AS (" ++
+    "SELECT seed.session_ref,session.session_ref,session.creator_ref,1 FROM session JOIN session seed ON seed.creator_ref=session.session_ref " ++
     "WHERE seed.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR session.workspace=?9)" ++ archive_membership.filterSql("session", "?10") ++
-    " UNION SELECT child.origin,session.session_ref,session.creator_ref FROM session JOIN ancestors child ON child.creator_ref=session.session_ref " ++
-    "WHERE (?9 IS NULL OR session.workspace=?9)" ++ archive_membership.filterSql("session", "?10") ++ ") " ++
+    " UNION ALL SELECT child.origin,session.session_ref,session.creator_ref,child.depth+1 FROM session JOIN ancestors child ON child.creator_ref=session.session_ref " ++
+    "WHERE child.depth<" ++ std.fmt.comptimePrint("{d}", .{delta_limit}) ++ " AND (?9 IS NULL OR session.workspace=?9)" ++ archive_membership.filterSql("session", "?10") ++ ") " ++
     "SELECT seen.session_ref,NOT EXISTS (SELECT 1 FROM ancestors tail WHERE tail.origin=seen.origin AND (tail.creator_ref IS NULL OR NOT EXISTS " ++
     "(SELECT 1 FROM ancestors parent WHERE parent.origin=tail.origin AND parent.session_ref=tail.creator_ref))) AS cycle FROM ancestors seen";
 const changed_ancestors = rsql.Read(.{
@@ -660,24 +593,15 @@ fn changedAncestorArgs(seeds: []const change_ring.Id, workspace: ?[]const u8, ar
     };
 }
 
-const ChangedCandidates = struct {
-    refs: [session_list.session_list_page_size + 1]change_ring.Id = undefined,
-    count: usize = 0,
-    after: ?*const change_ring.Id,
-    failure: ?error{CorruptStore} = null,
+const Id = change_ring.Id;
 
-    fn add(self: *ChangedCandidates, ref: *const change_ring.Id) void {
-        if (self.after) |after| if (std.mem.order(u8, ref, after) != .gt) return;
-        var at: usize = 0;
-        while (at < self.count and std.mem.order(u8, &self.refs[at], ref) == .lt) : (at += 1) {}
-        if (at < self.count and std.mem.eql(u8, &self.refs[at], ref)) return;
-        if (at == self.refs.len) return;
-        const end = @min(self.count, self.refs.len - 1);
-        var move = end;
-        while (move > at) : (move -= 1) self.refs[move] = self.refs[move - 1];
-        self.refs[at] = ref.*;
-        self.count = @min(self.count + 1, self.refs.len);
-    }
+fn idOrder(after: Id, ref: Id) std.math.Order {
+    return std.mem.order(u8, &after, &ref);
+}
+
+const ChangedCandidates = struct {
+    ids: std.AutoHashMapUnmanaged(Id, void) = .empty,
+    failure: ?error{CorruptStore} = null,
 
     pub fn visit(self: *ChangedCandidates, row: *const changed_ancestors.Row) bool {
         const ref = row.session_ref.slice();
@@ -685,26 +609,29 @@ const ChangedCandidates = struct {
             self.failure = error.CorruptStore;
             return false;
         }
-        const id = ref[0..change_ring.id_bytes].*;
-        self.add(&id);
-        return true;
+        if (self.ids.count() <= delta_limit) self.ids.putAssumeCapacity(ref[0..change_ring.id_bytes].*, {});
+        return self.ids.count() <= delta_limit;
+    }
+
+    fn less(_: void, left: Id, right: Id) bool {
+        return std.mem.order(u8, &left, &right) == .lt;
     }
 };
 
 fn clockColumnsSql(comptime session: []const u8) []const u8 {
-    const latest_turn = "(SELECT turn_id FROM turn WHERE session_ref=" ++ session ++ " ORDER BY turn_id DESC LIMIT 1)";
+    const latest_turn = "(SELECT turn_id FROM turn @index(turn_session_latest) WHERE session_ref=" ++ session ++ " ORDER BY session_ref,turn_id DESC LIMIT 1)";
     return "(SELECT COALESCE((SELECT e.recorded_at FROM conversation_entry e WHERE e.source_admission_id=t.first_admission_id AND e.entry_kind=1)," ++
-        "CASE WHEN m.retry_turn_id IS NOT NULL OR (m.turn_id IS NULL AND (SELECT o.purpose FROM model_call o WHERE o.turn_id=t.turn_id ORDER BY o.operation_id DESC LIMIT 1)=1) THEN m.admitted_at END) " ++
+        "CASE WHEN m.retry_turn_id IS NOT NULL OR (m.turn_id IS NULL AND (SELECT o.purpose FROM model_call o @index(model_call_turn_history) WHERE o.turn_id=t.turn_id ORDER BY o.operation_id DESC LIMIT 1)=1) THEN m.admitted_at END) " ++
         "FROM turn t JOIN admission m ON m.admission_id=t.first_admission_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ ") AS clock_started_at," ++
-        "(SELECT max(o.resolved_at) FROM model_call o JOIN turn t ON t.turn_id=o.turn_id " ++
+        "(SELECT max(o.resolved_at) FROM model_call o @index(model_call_turn_history) JOIN turn t ON t.turn_id=o.turn_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ " " ++
-        "AND EXISTS (SELECT 1 FROM action_operation a WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL)) AS clock_approval_entered_at," ++
-        "(SELECT max((SELECT max(COALESCE(a.decided_at,nullif(a.resolved_at,0))) FROM action_operation a " ++
-        "WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL)) FROM model_call o " ++
+        "AND (SELECT 1 FROM action_operation a @mysql_unique(parent_operation_id) WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL LIMIT 1) IS NOT NULL) AS clock_approval_entered_at," ++
+        "(SELECT max((SELECT max(COALESCE(a.decided_at,nullif(a.resolved_at,0))) FROM action_operation a @mysql_unique(parent_operation_id) " ++
+        "WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL)) FROM model_call o @index(model_call_turn_history) " ++
         "WHERE o.turn_id=" ++ latest_turn ++ " " ++
-        "AND NOT EXISTS (SELECT 1 FROM action_operation pending WHERE pending.parent_operation_id=o.operation_id " ++
-        "AND pending.approval_position IS NOT NULL AND pending.authorized=0 AND pending.resolution_code IS NULL)) AS clock_approval_left_at";
+        "AND (SELECT 1 FROM action_operation pending @mysql_unique(parent_operation_id) WHERE pending.parent_operation_id=o.operation_id " ++
+        "AND pending.approval_position IS NOT NULL AND pending.authorized=0 AND pending.resolution_code IS NULL LIMIT 1) IS NULL) AS clock_approval_left_at";
 }
 
 pub const descendant_work_source = descendantWorkSource();
@@ -712,13 +639,13 @@ fn descendantWorkSource() []const u8 {
     return "WITH RECURSIVE descendants(origin,root_creator,session_ref,workspace_digest,workspace) AS (" ++
         "SELECT session.session_ref,session.creator_ref,session.session_ref,session.workspace_digest,session.workspace FROM session " ++
         "WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR (session.workspace_digest=?10 AND session.workspace=?9))" ++ archive_membership.filterSql("session", "?11") ++
-        " UNION SELECT parent.origin,parent.root_creator,session.session_ref,session.workspace_digest,session.workspace FROM session @index(session_creator) JOIN descendants parent " ++
+        " UNION SELECT parent.origin,parent.root_creator,session.session_ref,session.workspace_digest,session.workspace FROM descendants parent CROSS JOIN session @index(session_creator) " ++
         "ON session.creator_ref=parent.session_ref AND session.workspace_digest=parent.workspace_digest AND session.workspace=parent.workspace " ++
         "WHERE 1=1" ++ archive_membership.filterSql("session", "?11") ++ ") " ++
         "SELECT member.origin,work_session.session_ref,work_session.created_at," ++ clockColumnsSql("work_session.session_ref") ++
         ",(member.root_creator IS NOT NULL AND member.session_ref=member.root_creator) AS cycle," ++
         report_domain.workColumns() ++ " " ++
-        "FROM descendants member JOIN session work_session ON work_session.session_ref=member.session_ref " ++
+        "FROM descendants member CROSS JOIN session work_session ON work_session.session_ref=member.session_ref " ++
         report_domain.work_joins ++ "WHERE member.session_ref<>member.origin";
 }
 pub const descendant_work = rsql.Read(.{

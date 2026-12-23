@@ -2751,7 +2751,7 @@ const pin_request = rsql.Read(.{
 
 pub fn latestTurnFromSql(comptime session: []const u8) []const u8 {
     return "FROM turn t @index(turn_session_latest) LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
-        "WHERE t.session_ref=" ++ session ++ " AND @same(o.operation_id,t.operation_id) ORDER BY t.turn_id DESC LIMIT 1";
+        "WHERE t.session_ref=" ++ session ++ " AND @same(o.operation_id,t.operation_id) ORDER BY t.session_ref,t.turn_id DESC LIMIT 1";
 }
 
 pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) []const u8 {
