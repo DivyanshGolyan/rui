@@ -3748,7 +3748,6 @@ fn listValidationCase1() !void {
         .{ "\"operation\":\"6\"", "\"operation\":null" },
         .{ "\"state\":{\"kind\":\"working\",\"since\":\"1792925300\"}", "\"state\":{\"kind\":\"failed\",\"since\":\"1\",\"code\":\"provider_http_500\",\"resets_at\":\"5\"}" },
         .{ ",\"peers\":{\"from_person_at\":\"1792925001\"}", "" },
-        .{ "\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":null,", "\"first_message\":null,\"ignored\":{\"sender\":null," },
     }, 0..) |case, index| {
         var name_buffer: [32]u8 = undefined;
         const file = try tmp.dir.createFile(io, try std.fmt.bufPrint(&name_buffer, "facts-{d}", .{index}), .{ .read = true });

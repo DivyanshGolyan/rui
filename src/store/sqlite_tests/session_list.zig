@@ -946,6 +946,7 @@ test "a session list leaves out a chat whose row the client would refuse, live a
         };
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
+        if (!case.archived) try store_testing.sqlite_only.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ healthy.slice(), broken.slice() });
         try store_testing.sqlite_only.exec(&storage, case.damage, .{broken.slice()});
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
@@ -966,6 +967,7 @@ test "a session list leaves out a chat whose row the client would refuse, live a
             const page = try protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, .{});
             try std.testing.expectEqual(1, page.count);
             try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
+            try std.testing.expectEqual(0, page.rows[0].descendant_count);
         }
     }
 }

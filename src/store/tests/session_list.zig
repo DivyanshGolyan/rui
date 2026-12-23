@@ -2109,14 +2109,17 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
     var healthy: [damaged_chats]change_ring.Id = undefined;
     var total: usize = 0;
     for (&listed, 0..) |*id, index| {
-        if (!DamagedListing.broken(index)) {
+        const listed_anyway = !listing.archived() and index % 3 == 2;
+        if (!DamagedListing.broken(index) or listed_anyway) {
             healthy[total] = id.*;
             total += 1;
-        } else if (listing.archived())
+        }
+        if (!DamagedListing.broken(index)) continue;
+        if (listing.archived())
             try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_seq=(SELECT archive_seq FROM session WHERE session_ref=?1)", .{id})
         else switch (index % 3) {
             0 => try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{id}),
-            1 => try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1", .{id}),
+            1 => try store_testing.handDelete(&storage, "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1", .{id}),
             else => try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{id}),
         }
     }
@@ -2207,7 +2210,7 @@ fn readClientPage(storage: *Store, tmp: *std.testing.TmpDir, request: protocol.L
     return protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, .{ .after = request.after, .ceiling = request.ceiling, .since = request.since });
 }
 
-test "a changed page whose chat became undecodable answers every healthy chat instead" {
+test "a changed page whose chat became unreadable answers every healthy chat instead" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -2223,7 +2226,7 @@ test "a changed page whose chat became undecodable answers every healthy chat in
             try std.testing.expectEqual(3, before.count);
             try submitTestMessage(&storage, &tmp, "refresh-damaged-input", "refresh-damaged-message", damaged.slice(), "q");
             try submitTestMessage(&storage, &tmp, "refresh-healthy-input", "refresh-healthy-message", healthy.slice(), "q");
-            try store_testing.exec(&storage, "UPDATE session SET provider='not a name!' WHERE session_ref=?1", .{damaged.slice()});
+            try store_testing.handDelete(&storage, "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1", .{damaged.slice()});
             const after = try readClientPage(&storage, &tmp, .{ .since = before.since });
             try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
             try std.testing.expectEqual(2, after.count);
@@ -2255,7 +2258,7 @@ test "a parent counts a child with a private first Message and not a child whose
             try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{private.slice()});
             const whole = try readClientPage(&storage, &tmp, .{});
             try std.testing.expectEqual(2, whole.rows[0].descendant_count);
-            try store_testing.exec(&storage, "UPDATE session SET provider='not a name!' WHERE session_ref=?1", .{damaged.slice()});
+            try store_testing.handDelete(&storage, "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1", .{damaged.slice()});
             const first = try readClientPage(&storage, &tmp, .{});
             const second = try readClientPage(&storage, &tmp, .{ .after = first.next.?.after, .ceiling = first.next.?.ceiling });
             try std.testing.expectEqual(1, second.count);

@@ -89,7 +89,7 @@ pub const Row = struct {
     peers: Peers,
 };
 
-fn validLink(link: ?[]const u8, reference: []const u8) bool {
+pub fn validLink(link: ?[]const u8, reference: []const u8) bool {
     const other = link orelse return true;
     return session_id.valid(other) and !std.mem.eql(u8, other, reference);
 }

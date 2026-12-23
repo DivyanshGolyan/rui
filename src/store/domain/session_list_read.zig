@@ -708,7 +708,7 @@ fn descendantWorkSource() []const u8 {
         "ON session.creator_ref=parent.session_ref AND session.workspace_digest=parent.workspace_digest AND session.workspace=parent.workspace " ++
         "WHERE 1=1" ++ archive_membership.filterSql("session", "?11") ++ ") " ++
         "SELECT member.origin,work_session.session_ref,work_session.created_at," ++
-        "work_session.workspace AS own_workspace,work_session.provider AS own_provider,work_session.model AS own_model,work_session.label AS own_label," ++
+        "work_session.parent_ref AS own_parent,work_session.workspace AS own_workspace,work_session.provider AS own_provider,work_session.model AS own_model,work_session.label AS own_label," ++
         "work_session.permission_mode AS own_permission_mode,work_session.revision AS own_revision,work_session.archive_seq AS own_archive_seq," ++ clockColumnsSql("work_session.session_ref") ++
         ",(member.root_creator IS NOT NULL AND member.session_ref=member.root_creator) AS cycle," ++
         report_domain.workColumns() ++ " " ++
@@ -719,6 +719,7 @@ const DescendantRow = report_domain.WithWork(struct {
     origin: SessionText,
     session_ref: SessionText,
     created_at: rsql.Positive,
+    own_parent: ?Bounded(session_id.bytes),
     own_workspace: Bounded(workspace_path.max_bytes),
     own_provider: connection.Name,
     own_model: Bounded(model_capability.max_model_bytes),
@@ -804,6 +805,7 @@ const SubtreeFold = struct {
 
     fn count(self: *SubtreeFold, row: *const descendant_work.Row, total: *Rollup) !void {
         _ = try configuration_domain.permissionMode(row.own_permission_mode);
+        if (!session_list.validLink(if (row.own_parent) |*parent| parent.slice() else null, row.session_ref.slice())) return error.CorruptStore;
         const label = saved_label.labelWords(row.own_label);
         if (!session_list.validSettings(row.own_workspace.slice(), row.own_model.slice(), if (label) |*words| words.slice() else null)) return error.CorruptStore;
         self.work = .{ .session = row.session_ref.slice() };
