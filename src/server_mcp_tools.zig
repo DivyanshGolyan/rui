@@ -121,7 +121,7 @@ fn CallsFor(comptime Manager: type) type {
             const job = worker.arena.allocator().create(Job) catch return .retry_later;
             job.* = .{ .next = self.first, .attempt = undefined, .worker = worker };
             parts.store.readCoreArguments(input, worker.arguments) catch |err| {
-                parts.lifecycle.fenceDispatch(labels.failure, err);
+                parts.lifecycle.storeFailure(parts.store, labels.failure, err);
                 return .retry_later;
             };
             job.attempt = switch (action_attempt.admit(parts, call, 300_000, labels)) {
@@ -141,7 +141,7 @@ fn CallsFor(comptime Manager: type) type {
 
         fn refuse(parts: action_attempt.Parts, call: store.ReadyAction, text: []const u8) Admission {
             parts.store.resolveAction(call, .spawn_failed, text, parts.probes.storeFaults(.action_result)) catch |err| {
-                parts.lifecycle.fenceDispatch(labels.failure, err);
+                parts.lifecycle.storeFailure(parts.store, labels.failure, err);
                 return .retry_later;
             };
             return .admitted;

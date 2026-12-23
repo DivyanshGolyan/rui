@@ -201,7 +201,7 @@ pub const Tasks = struct {
         answer: struct { entry: *Held, result: result_text.Ended },
     };
 
-    pub fn poll(self: *Tasks, parts: action_attempt.Parts, results: tool_result.Results, checked: ?Checked) Step {
+    pub fn poll(self: *Tasks, parts: action_attempt.Parts, results: tool_result.Results, checked: ?Checked, can_start: bool) Step {
         const now = server_settings.nowMs(results.io);
         if (checked) |ready| return self.advance(ready.entry, parts, results, now, ready.stopped);
         const count = self.held.count();
@@ -210,6 +210,7 @@ pub const Tasks = struct {
             const index = (first + offset) % count;
             const entry = self.held.values()[index];
             self.next = index + 1;
+            if (!can_start and entry.request == null) continue;
             if (needsCheck(entry, results, now)) return .{ .check = entry };
             const step_taken = self.advance(entry, parts, results, now, false);
             if (step_taken != .wait) return step_taken;
@@ -218,7 +219,7 @@ pub const Tasks = struct {
     }
 
     fn advance(self: *Tasks, entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool) Step {
-        switch (serviceEntry(entry, parts, results, now, stopped)) {
+        switch (serviceEntry(entry, parts, results, now, stopped, .independent)) {
             .wait => return .wait,
             .keep => {},
             .drop => self.remove(results, entry),
@@ -231,7 +232,7 @@ pub const Tasks = struct {
     pub fn service(self: *Tasks, parts: action_attempt.Parts, results: tool_result.Results, servers: server_settings.Connections) bool {
         if (!self.loaded) {
             self.load(parts, results, servers) catch |err| {
-                parts.lifecycle.fenceDispatch("MCP task recovery", err);
+                parts.lifecycle.storeFailure(parts.store, "MCP task recovery", err);
                 return false;
             };
             self.loaded = true;
@@ -250,7 +251,7 @@ pub const Tasks = struct {
                     .running => false,
                 };
             } else false;
-            switch (serviceEntry(entry, parts, results, now, stopped)) {
+            switch (serviceEntry(entry, parts, results, now, stopped, .serial)) {
                 .wait => continue,
                 .keep => {},
                 .drop => self.remove(results, entry),
@@ -289,7 +290,7 @@ fn settleText(parts: action_attempt.Parts, entry: *const Held, body: []const u8)
 fn needsCheck(entry: *Held, results: tool_result.Results, now: u64) bool {
     return entry.want == .poll and (now >= entry.due_ms or expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io)));
 }
-fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool) Next {
+fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool, driver: enum { serial, independent }) Next {
     if (needsCheck(entry, results, now)) {
         const elapsed = expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io));
         if (stopped or elapsed) {
@@ -305,6 +306,8 @@ fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.
     }
     if (entry.request) |request| return step(entry, request, results, now);
     if (now < entry.due_ms) return .wait;
+    if (driver == .independent and !parts.lifecycle.beginSharedLaunch()) return .wait;
+    defer if (driver == .independent) parts.lifecycle.endLaunch();
     return begin(entry, parts, results, now);
 }
 
@@ -550,8 +553,9 @@ test "MCP tasks that stay due are each checked before any is checked again" {
     for (1..4) |id| tasks.adopt(results, .{ .binding = .{ .session = "abcdef".*, .action_id = id, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "task", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
     for (tasks.held.values()) |entry| entry.due_ms = 0;
     for (0..2) |_| {
+        try std.testing.expect(tasks.poll(undefined, results, null, false) == .wait);
         var checked: [3]bool = @splat(false);
-        for (0..checked.len) |_| checked[tasks.poll(undefined, results, null).check.binding.action_id - 1] = true;
+        for (0..checked.len) |_| checked[tasks.poll(undefined, results, null, true).check.binding.action_id - 1] = true;
         try std.testing.expectEqual([_]bool{ true, true, true }, checked);
     }
 }

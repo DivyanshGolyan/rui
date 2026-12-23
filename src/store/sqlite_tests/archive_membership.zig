@@ -69,50 +69,7 @@ test "schema 85 archive membership migration keeps every Session's archive state
     try store_schema.openExisting(std.testing.io, raw, root, null, null);
 }
 
-test "format 87 live Session page reads session_tab and the archiving probe reads the in-flight indexes" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, "{s}/plan.sqlite3", .{root});
-    const raw = try openRaw(path);
-    defer _ = c.sqlite3_close(raw);
-    try sqlite.exec(raw, store_testing.baseline_sqlite_ddl);
-    try sqlite.exec(raw, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
-    try sqlite.exec(raw, store_testing.baseline_rows);
-    try sqlite.exec(raw, "INSERT INTO store_meta(meta_key,meta_value) VALUES('store_selector','/archive')");
-    for (store_schema.migrations) |step| {
-        for (step.sqlite) |statement| try sqlite.exec(raw, statement);
-    }
-    const active = try sqlite.prepare(raw, "EXPLAIN QUERY PLAN " ++ session_list_read.live_active_page.sql);
-    defer _ = c.sqlite3_finalize(active);
-    var uses_tab = false;
-    while (c.sqlite3_step(active) == c.SQLITE_ROW) {
-        const detail = std.mem.span(c.sqlite3_column_text(active, 3));
-        try std.testing.expect(std.mem.indexOf(u8, detail, "TEMP B-TREE") == null);
-        if (std.mem.indexOf(u8, detail, "session_tab") != null) uses_tab = true;
-    }
-    try std.testing.expect(uses_tab);
-    inline for (.{
-        .{ session_list_read.live_turn_page.sql, "turn_outcome_unpositioned" },
-        .{ session_list_read.live_action_page.sql, "action_operation_open" },
-    }) |page| {
-        const archiving = try sqlite.prepare(raw, "EXPLAIN QUERY PLAN " ++ page[0]);
-        defer _ = c.sqlite3_finalize(archiving);
-        var probes_index = false;
-        var scans_session = false;
-        while (c.sqlite3_step(archiving) == c.SQLITE_ROW) {
-            const detail = std.mem.span(c.sqlite3_column_text(archiving, 3));
-            if (std.mem.indexOf(u8, detail, page[1]) != null) probes_index = true;
-            if (std.mem.indexOf(u8, detail, "SCAN s") != null) scans_session = true;
-        }
-        try std.testing.expect(probes_index);
-        try std.testing.expect(!scans_session);
-    }
-}
-
-test "format 87 archiving probe finds an open turn and an unpositioned turn with no unaccepted Action" {
+test "the active list includes an open turn and an unpositioned turn with no unaccepted Action" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -135,27 +92,20 @@ test "format 87 archiving probe finds an open turn and an unpositioned turn with
     try sqlite.exec(raw, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,archived,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at,parent_caused,action_cutoff) VALUES" ++
         "('open-turn-arch',6,'rhvzwc',zeroblob(32),1,'',0,0,40,1,'rhvzwc',3,NULL,0,1793781800,0,0),('pos-turn-arch',6,'d8mv7p',zeroblob(32),1,'',0,0,41,1,'d8mv7p',1,NULL,0,1793781800,0,0);" ++
         "UPDATE session SET archive_seq=40 WHERE session_ref='rhvzwc';UPDATE session SET archive_seq=41 WHERE session_ref='d8mv7p';");
-    const turn_page = try sqlite.prepare(raw, session_list_read.live_turn_page.sql);
-    defer _ = c.sqlite3_finalize(turn_page);
-    try sqlite.bindI64(turn_page, 1, 0);
-    try sqlite.bindI64(turn_page, 2, 1000);
+    const active_page = try sqlite.prepare(raw, session_list_read.list_page.sql);
+    defer _ = c.sqlite3_finalize(active_page);
+    try sqlite.bindI64(active_page, 1, 0);
+    try sqlite.bindI64(active_page, 2, 1000);
     var found_open = false;
     var found_unpositioned = false;
-    var count: usize = 0;
-    while (c.sqlite3_step(turn_page) == c.SQLITE_ROW) {
-        count += 1;
-        const ref = std.mem.span(c.sqlite3_column_text(turn_page, 1));
+    try sqlite.bindText(active_page, 3, "active");
+    while (c.sqlite3_step(active_page) == c.SQLITE_ROW) {
+        const ref = std.mem.span(c.sqlite3_column_text(active_page, 1));
         if (std.mem.eql(u8, ref, "rhvzwc")) found_open = true;
         if (std.mem.eql(u8, ref, "d8mv7p")) found_unpositioned = true;
     }
     try std.testing.expect(found_open);
     try std.testing.expect(found_unpositioned);
-    try std.testing.expectEqual(@as(usize, 2), count);
-    const action_page = try sqlite.prepare(raw, session_list_read.live_action_page.sql);
-    defer _ = c.sqlite3_finalize(action_page);
-    try sqlite.bindI64(action_page, 1, 0);
-    try sqlite.bindI64(action_page, 2, 1000);
-    try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(action_page));
 }
 
 test "the Archived window pages read session_tab in key order with no sort and no session scan" {

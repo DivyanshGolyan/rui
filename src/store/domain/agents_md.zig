@@ -98,7 +98,7 @@ fn same(text: content_value.Available, length: u64, digest: *const [32]u8) bool 
     return value.length == length and std.mem.eql(u8, &value.digest, digest);
 }
 
-pub const latest = rsql.Read(.{
+const latest = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT c.directory," ++ content.Field.columns("body", "c.content_id") ++ " FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++
         "WHERE c.session_ref=?1 AND c.kind='agents_md' AND c.sequence=(SELECT max(x.sequence) FROM context_capture x WHERE x.session_ref=c.session_ref AND x.directory_digest=c.directory_digest) " ++
@@ -122,6 +122,16 @@ pub const LatestList = struct {
     decoded: latest.Row = undefined,
     items: std.ArrayList(Latest) = .empty,
     failed: ?error{ OutOfMemory, CorruptStore } = null,
+
+    pub fn queue(list: *LatestList, a: anytype, session: []const u8) void {
+        list.reset();
+        a.readEach(latest, .{ .session = session }, std.math.maxInt(u64), list);
+    }
+
+    fn reset(list: *LatestList) void {
+        list.items.clearRetainingCapacity();
+        list.failed = null;
+    }
 
     pub fn visit(list: *LatestList, row: *const latest.Row) bool {
         list.append(row) catch |err| {
