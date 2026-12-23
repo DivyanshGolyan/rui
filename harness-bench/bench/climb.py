@@ -1,6 +1,7 @@
 import math
 
-SEEDS = ('round-1-a', 'round-1-b')
+SEEDS = ('round-1-a', 'round-1-b', 'round-1-c')
+AGREE = 2
 FIND_SEED = 'round-1-find'
 START = 100
 MAX = 5000
@@ -39,6 +40,42 @@ def next_find(results, start=START, top=MAX):
     return find_levels(start, top)
 
 
+def by_count(holds):
+    counts = {}
+    for result in sorted(holds, key=lambda result: result['outcome'] == 'fail'):
+        counts.setdefault(result['levels_planned'][0], {})[result['seed']] = result
+    return counts
+
+
+def verdict(runs):
+    outcomes = [result['outcome'] for result in runs.values()]
+    for outcome in ('pass', 'fail'):
+        if outcomes.count(outcome) >= AGREE:
+            return outcome, True
+    first = runs.get(SEEDS[0])
+    return first and first['outcome'], False
+
+
+def bracket(verdicts):
+    failed = min((agents for agents, one in verdicts.items() if one == ('fail', True)), default=math.inf)
+    held = max((agents for agents, one in verdicts.items() if one == ('pass', True) and agents < failed), default=0)
+    ceiling = min((agents for agents, (outcome, _) in verdicts.items() if outcome == 'fail' and agents > held),
+                  default=None)
+    best = max((agents for agents, (outcome, _) in verdicts.items()
+                if outcome == 'pass' and held <= agents and (ceiling is None or agents < ceiling)), default=0)
+    return best, ceiling
+
+
+def closer(best, ceiling, top):
+    if ceiling is None:
+        return min(top, -(-best * 6 // 5)) if best < top else None
+    if ceiling * 10 <= best * 11 or ceiling - best <= 1:
+        return None
+    if not best:
+        return ceiling * 5 // 6
+    return min(ceiling - 1, max(best + 1, math.isqrt(best * ceiling)))
+
+
 def hold_state(results, top):
     find = finished_find(results)
     if not find:
@@ -46,39 +83,36 @@ def hold_state(results, top):
     holds = [result for result in results
              if result['hold'] and result['seed'] in SEEDS and len(result['levels_planned']) == 1]
     done = [result for result in holds if result['outcome'] != 'invalid']
-    wrong = next((result for result in [find, *done] if result['files_wrong']), None)
-    failed = [result for result in done if result['outcome'] == 'fail']
-    lowest = wrong or min(failed, key=lambda result: result['levels_planned'][0], default=None)
-    ceiling = lowest and lowest['levels_planned'][0]
-    held = {seed: max((result['levels_planned'][0] for result in of(done, seed) if result['outcome'] == 'pass'
-                       and (ceiling is None or result['levels_planned'][0] < ceiling)), default=0)
-            for seed in SEEDS}
+    counts = by_count(done)
+    verdicts = {agents: verdict(runs) for agents, runs in counts.items()}
+    held = {seed: max((result['levels_planned'][0] for result in of(done, seed) if result['outcome'] == 'pass'),
+                      default=0)
+            for seed in SEEDS if of(done, seed)}
 
-    def over(score):
-        return None, {'score': score, 'broke_at': ceiling, 'broke_rule': lowest and lowest['broke_rule'],
-                      'held_by_seed': held, 'reason': None}
+    def over(score, broke_at, broke_rule):
+        return None, {'score': score, 'broke_at': broke_at, 'broke_rule': broke_rule, 'held_by_seed': held,
+                      'reason': None}
 
-    def hold(seed, agents):
+    def hold(agents):
+        seed = next(seed for seed in SEEDS if seed not in counts.get(agents, {}))
         tried = sum(result['outcome'] == 'invalid' and result['levels_planned'] == [agents]
                     for result in of(holds, seed))
         if tried > RETRIES:
             return None, {'score': None, 'reason': f'{tried} holds of {agents} agents with seed {seed} were invalid'}
         return (seed, agents), {'score': None, 'reason': f'no finished hold of {agents} agents with seed {seed}'}
 
-    if wrong:
-        return over(0)
-    first, second = SEEDS
-    best = held[first]
-    if not best:
-        if ceiling is None:
-            return hold(first, max(1, min(top, find['passed'] or find['broke_at'] * 3 // 4)))
-        return over(0) if ceiling == 1 else hold(first, max(1, ceiling * 5 // 6))
-    if ceiling is None:
-        if best < top:
-            return hold(first, min(top, -(-best * 6 // 5)))
-    elif ceiling * 10 > best * 11 and ceiling - best > 1:
-        return hold(first, min(ceiling - 1, max(best + 1, math.isqrt(best * ceiling))))
-    return over(best) if held[second] >= best else hold(second, best)
+    if wrong := next((result for result in [find, *done] if result['files_wrong']), None):
+        return over(0, wrong['levels_planned'][0], wrong['broke_rule'])
+    best, ceiling = bracket(verdicts)
+    if not best and ceiling is None:
+        return hold(max(1, min(top, find['passed'] or find['broke_at'] * 3 // 4)))
+    if agents := closer(best, ceiling, top):
+        return hold(agents)
+    if agents := next((agents for agents in (best, ceiling) if agents and not verdicts[agents][1]), None):
+        return hold(agents)
+    rule = ceiling and next(counts[ceiling][seed]['broke_rule'] for seed in SEEDS
+                            if seed in counts[ceiling] and counts[ceiling][seed]['outcome'] == 'fail')
+    return over(best, ceiling, rule)
 
 
 def next_hold(results, top=MAX):
