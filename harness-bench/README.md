@@ -27,11 +27,13 @@ It only says where to start.
 `hold` does the next hold, one per call: one run at one agent count, measured for 15 minutes.
 Call it until it says `nothing left to hold`, which means there is a score.
 If holds of one count were invalid too often, it says so instead and there is no score.
-The holds use seeds `round-1-a` and `round-1-b`.
+The holds use seeds `round-1-a`, `round-1-b` and `round-1-c`.
+A count is held when two seeds pass there, and failed when two seeds fail there.
 The first hold is at the count `find` last passed, or three quarters of the count it failed at if it passed none.
-Seed `round-1-a` goes up or down by a factor of 1.2, then between the best count held and the lowest count failed until they are within 10%.
-Seed `round-1-b` then holds the best count.
-If it fails, the search goes on below that count.
+Seed `round-1-a` goes up or down by a factor of 1.2, then between the best count passed and the lowest count failed until they are within 10%.
+Seed `round-1-b` then holds the best count, and then the failed count above it.
+Seed `round-1-c` holds a count only when the first two disagree there.
+If a count turns out the other way, the search goes on from it.
 If you pass `--max`, pass the same value to `find`, `hold` and `score`.
 
 A finished run is read from `--out` and not run again, so the same command resumes after an interruption.
