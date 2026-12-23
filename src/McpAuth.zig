@@ -80,7 +80,11 @@ const Work = struct {
 
 pub fn signIn(self: *Auth, allocator: std.mem.Allocator, name: []const u8, server: *hs.McpServer, scope: ?[]const u8, ca_file: ?[]const u8) ![]const u8 {
     const gpa = self.init.gpa;
-    if (scope) |given| if (!scopes.valid(given)) return error.InvalidScope;
+    if (scope) |given| {
+        if (!scopes.valid(given)) return error.InvalidScope;
+        var united: [@import("mcp/auth_record.zig").max_scope_bytes]u8 = undefined;
+        _ = try scopes.unite(&united, &.{given});
+    }
     if (self.capacity) |capacity| try capacity.acquire(.auth);
     errdefer if (self.capacity) |capacity| capacity.release(.auth);
     const work = try gpa.create(Work);

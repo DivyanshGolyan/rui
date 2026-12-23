@@ -950,6 +950,8 @@ test "Host sign-in returns a browser link, stores the callback, revokes and canc
     defer gpa.free(link);
     try std.testing.expectEqual(Auth.Status.pending, auth.status(url));
     try std.testing.expectError(error.InvalidScope, auth.signIn(gpa, "local", &server, "a\"b", null));
+    const oversized: [auth_record.max_scope_bytes + 1]u8 = @splat('s');
+    try std.testing.expectError(error.TooLong, auth.signIn(gpa, "local", &server, &oversized, null));
     try std.testing.expectEqual(Auth.Status.pending, auth.status(url));
     try browserAnswer(&auth, url, link, fixture.script.port, "code=code-1", 200);
     try std.testing.expectEqual(Auth.Status.succeeded, auth.status(url));

@@ -70,7 +70,7 @@ fn writeSignIn(out: *std.Io.Writer, server: []const u8, scope: ?[]const u8) std.
     if (!option_like) try out.print(" {s}", .{server});
     if (scope) |value| {
         try out.writeAll(" --scope ");
-        try scopes.writeShellWord(out, value);
+        try @import("../TerminalText.zig").writeShortestShellWord(out, value);
     }
     if (option_like) try out.print(" -- {s}", .{server});
 }
@@ -359,9 +359,9 @@ test "MCP sign-in challenge: a call refused for permission names the command tha
     const unwritable = "It named a permission that cannot be written as a command. The person can sign in again with rui mcp sign-in docs";
     for ([_]struct { scope: ?[]const u8, want: []const u8 }{
         .{ .scope = "files:write", .want = signs_in ++ "files:write" },
-        .{ .scope = "files:write  files:read files:write", .want = signs_in ++ "'files:write files:read'" },
-        .{ .scope = "-x", .want = signs_in ++ "'-x'" },
-        .{ .scope = "a';rm", .want = signs_in ++ "'a'\\'';rm'" },
+        .{ .scope = "files:write  files:read files:write", .want = signs_in ++ "$'files:write files:read'" },
+        .{ .scope = "-x", .want = signs_in ++ "$'-x'" },
+        .{ .scope = "a';rm", .want = signs_in ++ "$'a\\';rm'" },
         .{ .scope = &long, .want = signs_in ++ long },
         .{ .scope = null, .want = unnamed },
         .{ .scope = "", .want = unnamed },

@@ -28,16 +28,6 @@ pub fn unite(buffer: []u8, scopes: []const []const u8) error{TooLong}![]const u8
     return buffer[0..used];
 }
 
-pub fn writeShellWord(out: *std.Io.Writer, word: []const u8) std.Io.Writer.Error!void {
-    const bare = word.len != 0 and word[0] != '-' and for (word) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_-.:/", byte) == null) break false;
-    } else true;
-    if (bare) return out.writeAll(word);
-    try out.writeByte('\'');
-    for (word) |byte| if (byte == '\'') try out.writeAll("'\\''") else try out.writeByte(byte);
-    try out.writeByte('\'');
-}
-
 test "MCP sign-in challenge: a scope is space separated RFC 6749 scope-tokens" {
     for ([_]struct { []const u8, bool }{
         .{ "files:write", true },
@@ -60,22 +50,4 @@ test "MCP sign-in challenge: united scopes keep first order without duplicates a
     try std.testing.expectEqualStrings("", try unite(&buffer, &.{ "", " " }));
     try std.testing.expectEqualStrings("12345678 1234567", try unite(&buffer, &.{ "12345678", "1234567 12345678" }));
     try std.testing.expectError(error.TooLong, unite(&buffer, &.{ "12345678", "12345678x" }));
-}
-
-test "MCP sign-in challenge: a shell word is bare only when every byte is safe" {
-    var buffer: [64]u8 = undefined;
-    for ([_]struct { []const u8, []const u8 }{
-        .{ "files:write", "files:write" },
-        .{ "a/b.c_d-e", "a/b.c_d-e" },
-        .{ "a b", "'a b'" },
-        .{ "-x", "'-x'" },
-        .{ "$(id);`x`", "'$(id);`x`'" },
-        .{ "it's", "'it'\\''s'" },
-        .{ "*", "'*'" },
-        .{ "", "''" },
-    }) |case| {
-        var out: std.Io.Writer = .fixed(&buffer);
-        try writeShellWord(&out, case[0]);
-        try std.testing.expectEqualStrings(case[1], out.buffered());
-    }
 }
