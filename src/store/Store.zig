@@ -3794,7 +3794,7 @@ pub const Store = struct {
                 var first = true;
                 while (true) {
                     switch (try read.step(access, first)) {
-                        .rows => try store_access.runAs(access, error.CorruptStore),
+                        .rows => try access.run(),
                         .raw => {},
                         .done => return,
                     }
