@@ -4242,7 +4242,7 @@ test "damaged rows drop only their chat from admission on every path" {
                 .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1 AND turn_id IS NULL)", .{session}),
                 inline else => |table| try store_testing.handDelete(&storage, "DELETE FROM " ++ @tagName(table) ++ " WHERE session_ref=?1", .{session}),
             }
-            storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+            for (storage.lanes()) |*lane| lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
             const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
             defer mapped.unmap();
             mapped.value.init();
@@ -4251,19 +4251,21 @@ test "damaged rows drop only their chat from admission on every path" {
             var admitted: usize = 0;
             var bad_admitted: usize = 0;
             for (0..2 * all.len) |_| {
-                if (path == .cold) storage.testingLane().ready.distrust();
-                var batch: Store.ModelAdmissions = .{ .out = out[0..1] };
-                const count = switch (path) {
-                    .warm => try storage.admitModels(.message, .{}, null, mapped.value, &out),
-                    .one, .cold => try storage.admitModels(.message, .{}, null, mapped.value, out[0..1]),
-                    .unit => try admitUnit(storage.testingLane(), .message, .{}, mapped.value, &batch),
-                };
-                for (out[0..count]) |answer| {
-                    if (std.mem.eql(u8, &answer.session, session)) bad_admitted += 1 else admitted += 1;
+                for (storage.lanes()) |*lane| {
+                    if (path == .cold) lane.ready.distrust();
+                    var batch: Store.ModelAdmissions = .{ .out = out[0..1] };
+                    const count = switch (path) {
+                        .warm => try storage.admitModels(.message, .{}, null, mapped.value, &out),
+                        .one, .cold => try storage.admitModels(.message, .{}, null, mapped.value, out[0..1]),
+                        .unit => try admitUnit(lane, .message, .{}, mapped.value, &batch),
+                    };
+                    for (out[0..count]) |answer| {
+                        if (std.mem.eql(u8, &answer.session, session)) bad_admitted += 1 else admitted += 1;
+                    }
                 }
             }
             try std.testing.expect(!storage.isFenced());
-            if (missing == .session_state or missing == .admission) storage.testingLane().ready.distrust();
+            if (missing == .session_state or missing == .admission) for (storage.lanes()) |*lane| lane.ready.distrust();
             try std.testing.expect(!(try storage.dispatchWork(false, .fromFree(peers.len, true))).message);
             try std.testing.expectEqual(0, bad_admitted);
             try std.testing.expectEqual(peers.len - 1, admitted);
