@@ -313,18 +313,18 @@ pub const Lifecycle = struct {
     dispatch_wake: DispatchWake = .{},
     testing_wait: if (@import("builtin").is_test) ?struct { context: *anyopaque, run: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     intake_wake: ?std.posix.fd_t = null,
-    launch_mutex: std.Io.Mutex = .init,
+    local_gate: store_module.Store.LaunchGate = .{},
     diagnostics: ?*HostDiagnostics = null,
     retained: ?@import("host_fence.zig").Cause = null,
     echo_fenced: bool = false,
-    store_redo: ?*const std.atomic.Value(bool) = null,
+    store_gate: ?*store_module.Store.LaunchGate = null,
 
-    pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
-        return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake, .store_redo = store_redo };
+    pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t, store_gate: ?*store_module.Store.LaunchGate) Lifecycle {
+        return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake, .store_gate = store_gate };
     }
 
-    pub fn initServing(io: std.Io, lease: *platform.StoreLease, paused: bool, pair: [2]std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
-        var lifecycle = init(io, lease, paused, pair[1], store_redo);
+    pub fn initServing(io: std.Io, lease: *platform.StoreLease, paused: bool, pair: [2]std.posix.fd_t, store_gate: ?*store_module.Store.LaunchGate) Lifecycle {
+        var lifecycle = init(io, lease, paused, pair[1], store_gate);
         lifecycle.dispatch_wake = .fromIntake(pair);
         return lifecycle;
     }
@@ -337,13 +337,21 @@ pub const Lifecycle = struct {
         self.memory_profile.publish(state);
     }
 
-    pub fn launchAllowed(self: *const Lifecycle) bool {
-        return self.phase.load(.acquire) == .open and !self.redoing();
+    fn launchGate(self: *Lifecycle) *store_module.Store.LaunchGate {
+        return self.store_gate orelse &self.local_gate;
     }
 
-    fn redoing(self: *const Lifecycle) bool {
-        const redo = self.store_redo orelse return false;
-        return redo.load(.acquire);
+    pub fn acceptsPreparation(self: *const Lifecycle) bool {
+        return self.phase.load(.acquire) == .open;
+    }
+
+    pub fn launchAllowed(self: *const Lifecycle) bool {
+        return self.acceptsPreparation() and self.authority() == .ready;
+    }
+
+    fn authority(self: *const Lifecycle) store_module.Store.LaunchGate.State {
+        const gate = self.store_gate orelse &self.local_gate;
+        return gate.state();
     }
 
     pub fn stopping(self: *const Lifecycle) bool {
@@ -355,8 +363,8 @@ pub const Lifecycle = struct {
     }
 
     pub fn advance(self: *Lifecycle, target: Phase) Phase {
-        self.launch_mutex.lockUncancelable(self.io);
-        defer self.launch_mutex.unlock(self.io);
+        self.launchGate().lock(self.io);
+        defer self.launchGate().unlock(self.io);
         const previous = self.phase.load(.monotonic);
         if (@backingInt(target) > @backingInt(previous)) self.phase.store(target, .release);
         return previous;
@@ -367,14 +375,14 @@ pub const Lifecycle = struct {
     }
 
     pub fn retainedCause(self: *Lifecycle) ?@import("host_fence.zig").Cause {
-        self.launch_mutex.lockUncancelable(self.io);
-        defer self.launch_mutex.unlock(self.io);
+        self.launchGate().lock(self.io);
+        defer self.launchGate().unlock(self.io);
         return if (self.phase.load(.monotonic) == .fenced) self.retained else null;
     }
 
     fn fenceDetail(self: *Lifecycle, target: Phase, phase: []const u8, err: anyerror, detail: []const u8) FenceLine {
-        self.launch_mutex.lockUncancelable(self.io);
-        defer self.launch_mutex.unlock(self.io);
+        self.launchGate().lock(self.io);
+        defer self.launchGate().unlock(self.io);
         const echo = err == error.StoreFenced;
         const line = fenceLine(self.phase.load(.monotonic), target, echo, self.echo_fenced);
         if (line == .none) return .none;
@@ -388,8 +396,8 @@ pub const Lifecycle = struct {
     }
 
     pub fn attachDiagnostics(self: *Lifecycle, writer: *HostDiagnostics) void {
-        self.launch_mutex.lockUncancelable(self.io);
-        defer self.launch_mutex.unlock(self.io);
+        self.launchGate().lock(self.io);
+        defer self.launchGate().unlock(self.io);
         self.diagnostics = writer;
     }
 
@@ -417,8 +425,8 @@ pub const Lifecycle = struct {
 
     pub fn askStop(self: *Lifecycle, bound: host_drain.Bound) host_drain.Ask {
         const answer = blk: {
-            self.launch_mutex.lockUncancelable(self.io);
-            defer self.launch_mutex.unlock(self.io);
+            self.launchGate().lock(self.io);
+            defer self.launchGate().unlock(self.io);
             const phase: host_drain.PhaseView = switch (self.phase.load(.monotonic)) {
                 .open => .open,
                 .fenced => .fenced,
@@ -446,8 +454,8 @@ pub const Lifecycle = struct {
     }
 
     pub fn finishDrain(self: *Lifecycle, outcome: host_drain.Outcome) bool {
-        self.launch_mutex.lockUncancelable(self.io);
-        defer self.launch_mutex.unlock(self.io);
+        self.launchGate().lock(self.io);
+        defer self.launchGate().unlock(self.io);
         const phase = self.phase.load(.monotonic);
         if (@backingInt(phase) >= @backingInt(Phase.stopping)) return false;
         if (phase == .open) self.stop.store(if (outcome == .finished) .normal else .forced, .release);
@@ -461,43 +469,46 @@ pub const Lifecycle = struct {
     }
 
     pub fn tryLaunch(self: *Lifecycle) !void {
-        if (!self.launch_mutex.tryLock()) return error.LaunchDeferred;
+        if (!self.launchGate().tryLock()) return error.LaunchDeferred;
         errdefer self.endLaunch();
+        if (self.acceptsPreparation() and self.authority() == .recovering) return error.LaunchDeferred;
         if (!self.launchAllowed()) return error.HostDispatchSuppressed;
     }
 
     pub fn endLaunch(self: *Lifecycle) void {
-        self.launch_mutex.unlock(self.io);
+        self.launchGate().unlock(self.io);
     }
 
     pub fn withEffectLaunch(self: *Lifecycle, context: anytype, comptime launch: anytype) !void {
-        self.launch_mutex.lockUncancelable(self.io);
-        defer self.launch_mutex.unlock(self.io);
+        self.launchGate().lock(self.io);
+        defer self.launchGate().unlock(self.io);
         if (!self.launchAllowed()) return error.HostDispatchSuppressed;
         try launch(context);
     }
 
-    pub fn fenceDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
-        if (self.redoing()) {
-            stderr.print("rui: {s} failure during Store redo ignored: {s}\n", .{ phase, @errorName(err) });
-            return;
+    pub fn storeFailure(self: *Lifecycle, store: *store_module.Store, phase: []const u8, err: anyerror) void {
+        switch (err) {
+            error.StoreFenced, error.StoreConnectionLost, error.GroupRolledBack, error.CanonicalRollbackFailed, error.CanonicalStoreFailure => {
+                if (store.queue().defers() and store.lanes().len == 1 and store.redoPending()) return;
+            },
+            else => {},
         }
-        self.stopDispatch(phase, err);
+        self.fenceDispatch(phase, err);
     }
 
-    pub fn mailRoundFailed(self: *Lifecycle, err: anyerror) error{Fence}!void {
+    pub fn mailRoundFailed(self: *Lifecycle, store: *store_module.Store, err: anyerror) error{Fence}!void {
         if (err == error.OutOfMemory) return;
-        self.fenceDispatch("Session delivery", err);
+        self.storeFailure(store, "Session delivery", err);
         return error.Fence;
     }
 
     pub fn finishParkedMailOnExit(self: *Lifecycle, store: *store_module.Store) void {
         store.finishParkedMail() catch |err| {
-            self.mailRoundFailed(err) catch {};
+            self.mailRoundFailed(store, err) catch {};
         };
     }
 
-    pub fn stopDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
+    pub fn fenceDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
         const line = self.fence(.stopping, phase, err);
         if (line == .none) return;
         stderr.print("rui: dispatch fenced after {s} failure: {s}\nHost cannot safely continue; wait for shutdown before restarting this Store. Use saved request handles; do not resubmit uncertain work.\n", .{ phase, @errorName(err) });
@@ -509,7 +520,6 @@ pub const Lifecycle = struct {
     }
 
     pub fn retainFailure(self: *Lifecycle, phase: []const u8, err: anyerror, detail: []const u8) void {
-        if (self.redoing()) return;
         if (self.fenceDetail(.fenced, phase, err, detail) == .none) return;
         stderr.print("rui: dispatch fenced after {s} failure: {s}\nNew work is blocked; retained cleanup is still owned. Inspect saved requests; do not resubmit uncertain work.\n", .{ phase, detail });
     }
@@ -566,14 +576,14 @@ pub const Lifecycle = struct {
     }
 
     pub fn openUninherited(self: *Lifecycle, context: anytype, comptime open: anytype) @TypeOf(open(context)) {
-        self.launch_mutex.lockUncancelable(self.io);
-        defer self.launch_mutex.unlock(self.io);
+        self.launchGate().lock(self.io);
+        defer self.launchGate().unlock(self.io);
         return open(context);
     }
 
     pub fn handOff(self: *Lifecycle, context: anytype, comptime hand_off: anytype) @TypeOf(hand_off(context, false)) {
-        self.launch_mutex.lockUncancelable(self.io);
-        defer self.launch_mutex.unlock(self.io);
+        self.launchGate().lock(self.io);
+        defer self.launchGate().unlock(self.io);
         return hand_off(context, self.stopping());
     }
 };
@@ -1857,14 +1867,25 @@ test "fatal transport stops dispatch and wakes intake during Store redo" {
     var fds: [2]c_int = undefined;
     try std.testing.expectEqual(0, std.c.pipe(&fds));
     defer _ = std.c.close(fds[0]);
-    var redo = std.atomic.Value(bool).init(true);
+    var redo: store_module.Store.LaunchGate = .{};
+    redo.block(std.testing.io, 0);
     var lifecycle = Lifecycle.init(std.testing.io, undefined, false, fds[1], &redo);
-    lifecycle.fenceDispatch("Session delivery", error.StoreFenced);
-    const recovering = !lifecycle.executionEnding();
-    lifecycle.stopDispatch("transport reactor", error.TransportFailed);
+    try std.testing.expect(lifecycle.acceptsPreparation());
+    lifecycle.fenceDispatch("transport reactor", error.TransportFailed);
     _ = std.c.close(fds[1]);
-    try std.testing.expect(recovering);
     try std.testing.expect(lifecycle.stopping());
     var bytes: [2]u8 = undefined;
     try std.testing.expectEqual(1, std.c.read(fds[0], &bytes, bytes.len));
+}
+
+test "fatal ownership stops dispatch even with a sibling in recovery" {
+    var redo: store_module.Store.LaunchGate = .{};
+    redo.block(std.testing.io, 1);
+    var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null, &redo);
+    try std.testing.expect(lifecycle.acceptsPreparation());
+    try std.testing.expect(!lifecycle.launchAllowed());
+    lifecycle.fenceDispatch("lane reclaim", error.OwnershipLost);
+    try std.testing.expect(!lifecycle.acceptsPreparation());
+    try std.testing.expect(lifecycle.stopping());
+    try std.testing.expect(!lifecycle.launchAllowed());
 }

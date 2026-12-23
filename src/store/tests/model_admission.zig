@@ -4234,7 +4234,7 @@ test "store.mysql unit admission saves one attempt per lane" {
     try std.testing.expect(!storage.isFenced());
 }
 
-test "store.mysql unit admission fences on connection loss before COMMIT" {
+test "store.mysql unit admission reselects only the failed lane on loss before COMMIT" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -4249,13 +4249,19 @@ test "store.mysql unit admission fences on connection loss before COMMIT" {
     state_b.testing_drop = .before_commit;
     var out: [2]model_admission_domain.AttemptAdmission = undefined;
     var batch: Store.ModelAdmissions = .{ .out = &out };
-    try std.testing.expectError(error.StoreFenced, admitTwoLanes(&storage, &batch));
+    try std.testing.expectEqual(1, try admitTwoLanes(&storage, &batch));
     try std.testing.expectEqual(@as(usize, 1), batch.items().len);
     try std.testing.expectEqualDeep(two.ids[0], batch.items()[0].session);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
-    try std.testing.expectEqual(before_b, state_b.testing_shape.reconnects);
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
     try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
-    try std.testing.expect(storage.isFenced() and !storage.redoPending());
+    try std.testing.expect(!storage.isFenced() and !storage.redoPending());
+    var preparation: model_admission_domain.AdmissionPreparation = .{};
+    defer preparation.deinit();
+    var retry: Store.ModelAdmissions = .{ .out = out[1..] };
+    try std.testing.expectEqual(1, try admitUnit(storage.bindTo(&two.ids[1]), .{}, &preparation, &retry));
+    try std.testing.expectEqualDeep(two.ids[1], retry.items()[0].session);
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
 }
 
 test "store.mysql unit admission keeps the other lane when a lane is refused entry" {
@@ -4270,9 +4276,10 @@ test "store.mysql unit admission keeps the other lane when a lane is refused ent
     var batch: Store.ModelAdmissions = .{ .out = &out };
     const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
-    storage.bindTo(&two.ids[1]).loss.redo_pending = true;
+    const lane_b = storage.bindTo(&two.ids[1]);
+    storage.launchGate().block(storage.io, lane_b.index);
     const result = admitTwoLanes(&storage, &batch);
-    storage.bindTo(&two.ids[1]).loss.redo_pending = false;
+    lane_b.resolveLoss();
     try std.testing.expectError(error.StoreFenced, result);
     try std.testing.expectEqual(@as(usize, 1), batch.items().len);
     try std.testing.expectEqual(@as(usize, 0), try configuredIndex(&two.ids, batch.items()[0].session));
@@ -4364,7 +4371,7 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         }
         try std.testing.expect(both_reserved);
         const completed = unit.completion().admission;
-        const lost = case == .failed or case == .lost;
+        const lost = case == .failed;
         try std.testing.expectEqual(lost, unit.lost());
         try std.testing.expectEqual(lost, storage.isFenced());
         if (case == .failed) try std.testing.expectError(error.InjectedAttemptCommitFailure, completed.result);
@@ -4377,18 +4384,18 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
         if (case == .lost) {
             try std.testing.expect(provisional_page);
-            try std.testing.expectError(error.StoreFenced, completed.result);
+            try std.testing.expectEqual(0, try completed.result);
         }
         try std.testing.expectEqual(expected, completed.saved.len);
-        try std.testing.expectEqual(!lost and case != .stale, page.isActive());
+        try std.testing.expectEqual(!lost and case != .lost and case != .stale, page.isActive());
         if (page.isActive()) {
             try std.testing.expect(completed.saved[0].request_started);
             try std.testing.expectEqualDeep(completed.saved[0].permit.binding, page.binding);
         }
         if (!lost) {
             try std.testing.expectEqual(expected, try completed.result);
-            try std.testing.expectEqual(case != .stale, lane.inbox.protected.contains(.{ .session = first_id }));
-            try std.testing.expectEqual(case != .partial, lane.inbox.protected.contains(.{ .session = second_id }));
+            try std.testing.expectEqual(case != .lost and case != .stale, lane.inbox.protected.contains(.{ .session = first_id }));
+            try std.testing.expectEqual(case != .lost and case != .partial, lane.inbox.protected.contains(.{ .session = second_id }));
         }
         for (completed.saved) |answer| try std.testing.expectEqual(!lost, lane.authorized(answer.permit.binding));
     }

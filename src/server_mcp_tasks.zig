@@ -218,7 +218,7 @@ pub const Tasks = struct {
     }
 
     fn advance(self: *Tasks, entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool) Step {
-        switch (serviceEntry(entry, parts, results, now, stopped)) {
+        switch (serviceEntry(entry, parts, results, now, stopped, .independent)) {
             .wait => return .wait,
             .keep => {},
             .drop => self.remove(results, entry),
@@ -231,7 +231,7 @@ pub const Tasks = struct {
     pub fn service(self: *Tasks, parts: action_attempt.Parts, results: tool_result.Results, servers: server_settings.Connections) bool {
         if (!self.loaded) {
             self.load(parts, results, servers) catch |err| {
-                parts.lifecycle.fenceDispatch("MCP task recovery", err);
+                parts.lifecycle.storeFailure(parts.store, "MCP task recovery", err);
                 return false;
             };
             self.loaded = true;
@@ -250,7 +250,7 @@ pub const Tasks = struct {
                     .running => false,
                 };
             } else false;
-            switch (serviceEntry(entry, parts, results, now, stopped)) {
+            switch (serviceEntry(entry, parts, results, now, stopped, .serial)) {
                 .wait => continue,
                 .keep => {},
                 .drop => self.remove(results, entry),
@@ -289,7 +289,7 @@ fn settleText(parts: action_attempt.Parts, entry: *const Held, body: []const u8)
 fn needsCheck(entry: *Held, results: tool_result.Results, now: u64) bool {
     return entry.want == .poll and (now >= entry.due_ms or expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io)));
 }
-fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool) Next {
+fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64, stopped: bool, driver: enum { serial, independent }) Next {
     if (needsCheck(entry, results, now)) {
         const elapsed = expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io));
         if (stopped or elapsed) {
@@ -305,6 +305,8 @@ fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.
     }
     if (entry.request) |request| return step(entry, request, results, now);
     if (now < entry.due_ms) return .wait;
+    if (driver == .independent) parts.lifecycle.tryLaunch() catch return .wait;
+    defer if (driver == .independent) parts.lifecycle.endLaunch();
     return begin(entry, parts, results, now);
 }
 

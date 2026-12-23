@@ -166,6 +166,11 @@ pub const ReadSelected = struct {
 
     pages: *Reading,
 
+    pub fn restart(t: *ReadSelected) void {
+        t.pages.offset = 0;
+        t.pages.selection.entries.clearRetainingCapacity();
+    }
+
     pub fn step(t: *ReadSelected, r: *transition.Round(ReadSelected), _: ?rounds.At) !transition.Next(ReadSelected) {
         if (try t.pages.next(r)) return .{ .round = .page };
         return .{ .done = t.pages.result() };

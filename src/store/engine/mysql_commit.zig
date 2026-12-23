@@ -16,9 +16,9 @@ pub fn lost(commit: Commit, armed: bool) LostDecision {
     };
 }
 
-pub const Settled = enum { saved, not_saved, ownership_lost };
+const Settled = enum { saved, not_saved, ownership_lost };
 
-pub fn settle(ours: Owner, theirs: Owner) Settled {
+fn settle(ours: Owner, theirs: Owner) Settled {
     if (theirs.epoch != ours.epoch) return .ownership_lost;
     if (theirs.commit_seq -| ours.commit_seq == 1) return .saved;
     if (theirs.commit_seq == ours.commit_seq) return .not_saved;
@@ -27,27 +27,49 @@ pub fn settle(ours: Owner, theirs: Owner) Settled {
 
 pub const Facts = struct { armed: bool, rerunnable: bool, login: bool, failure: ?Failure };
 
+fn canRerun(f: Facts) bool {
+    return f.rerunnable and f.login and f.failure == .connection_lost;
+}
+
 pub fn defers(f: Facts) bool {
-    return f.armed and f.rerunnable and f.login and f.failure == .connection_lost;
+    return f.armed and canRerun(f);
 }
 
 pub const Recover = enum { no, reconnect, rerun };
 
 pub fn recover(f: Facts, replaced: bool) Recover {
-    if (!f.rerunnable or !f.login or f.failure != .connection_lost) return .no;
+    if (!canRerun(f)) return .no;
     return if (replaced) .rerun else .reconnect;
 }
 
-pub fn rewinds(f: Facts) bool {
-    return f.login and (f.failure == .connection_lost or f.failure == .group_rolled_back);
+pub fn rewind(f: Facts, replaced: bool) Recover {
+    if (!f.login) return .no;
+    return switch (f.failure orelse return .no) {
+        .group_rolled_back => .rerun,
+        .connection_lost => if (replaced) .rerun else .reconnect,
+        else => .no,
+    };
 }
 
-pub fn rewindReconnects(f: Facts, replaced: bool) bool {
-    return !replaced and f.failure != .group_rolled_back;
+pub const Target = enum { open, sent, stood, discarded };
+pub const Proof = enum { saved, discard, abandoned };
+
+pub fn prove(commit: Target, ours: Owner, theirs: Owner) ?Proof {
+    return switch (settle(ours, theirs)) {
+        .ownership_lost => null,
+        .saved => if (commit == .sent) .saved else null,
+        .not_saved => if (commit == .stood) .saved else .discard,
+    };
 }
 
-pub fn rerunAfter(ours: Owner, theirs: Owner) bool {
-    return settle(ours, theirs) == .not_saved;
+test "lane recovery accepts a successor only for an unanswered COMMIT" {
+    const ours: Owner = .{ .epoch = 4, .commit_seq = 8 };
+    for ([_]Target{ .open, .sent, .stood, .discarded }, [_]?Proof{ .discard, .discard, .saved, .discard }, [_]?Proof{ null, .saved, null, null }) |phase, same, successor| {
+        try std.testing.expectEqual(same, prove(phase, ours, ours));
+        try std.testing.expectEqual(successor, prove(phase, ours, .{ .epoch = 4, .commit_seq = 9 }));
+        try std.testing.expectEqual(null, prove(phase, ours, .{ .epoch = 5, .commit_seq = 8 }));
+        try std.testing.expectEqual(null, prove(phase, ours, .{ .epoch = 4, .commit_seq = 10 }));
+    }
 }
 
 pub const Tail = enum {
@@ -117,8 +139,6 @@ test "SH-101 commit sequences stop at the maximum without wrapping" {
     try std.testing.expectEqual(Settled.saved, settle(previous, last));
     try std.testing.expectEqual(Settled.not_saved, settle(last, last));
     try std.testing.expectEqual(Settled.ownership_lost, settle(last, zero));
-    try std.testing.expect(rerunAfter(last, last));
-    try std.testing.expect(!rerunAfter(last, zero));
 }
 
 test "SH-102 a lost batch runs again only while unsaved and still ours, and once" {
@@ -152,7 +172,7 @@ test "SH-102 a lost batch runs again only while unsaved and still ours, and once
                                 const got = switch (recover(facts, replaced)) {
                                     .no => false,
                                     .rerun => true,
-                                    .reconnect => rerunAfter(ours, theirs),
+                                    .reconnect => prove(.open, ours, theirs) == .discard,
                                 };
                                 try std.testing.expectEqual(want_runs, got);
                                 if (got) runs_again += 1;
@@ -172,7 +192,7 @@ test "SH-102 a lost batch runs again only while unsaved and still ours, and once
     var facts: Facts = .{ .armed = false, .rerunnable = first.rerunnable, .login = true, .failure = .connection_lost };
     try std.testing.expect(!defers(facts));
     try std.testing.expectEqual(Recover.reconnect, recover(facts, false));
-    try std.testing.expect(rerunAfter(ours, ours));
+    try std.testing.expect(prove(.open, ours, ours) == .discard);
 
     const second = lost(.open, false);
     facts = .{ .armed = false, .rerunnable = second.rerunnable, .login = true, .failure = .connection_lost };
@@ -187,18 +207,18 @@ test "SH-203 a lost connection or a group rolled back is given up and redone exa
     for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |rerunnable| for ([_]bool{ false, true }) |login| for (failures) |failure| {
         const facts: Facts = .{ .armed = armed, .rerunnable = rerunnable, .login = login, .failure = failure };
         const want = login and (failure == .connection_lost or failure == .group_rolled_back);
-        try std.testing.expectEqual(want, rewinds(facts));
         if (want) rewound += 1;
-        if (defers(facts)) try std.testing.expect(rewinds(facts));
+        if (defers(facts)) try std.testing.expect(rewind(facts, false) == .reconnect);
         for ([_]bool{ false, true }) |replaced| {
-            try std.testing.expectEqual(!replaced and failure != .group_rolled_back, rewindReconnects(facts, replaced));
+            const expected: Recover = if (!want) .no else if (replaced or failure == .group_rolled_back) .rerun else .reconnect;
+            try std.testing.expectEqual(expected, rewind(facts, replaced));
         }
     };
     try std.testing.expectEqual(@as(usize, 8), rewound);
     const ours: Owner = .{ .epoch = 5, .commit_seq = 9 };
-    try std.testing.expect(rerunAfter(ours, ours));
-    try std.testing.expect(!rerunAfter(ours, .{ .epoch = 5, .commit_seq = 10 }));
-    try std.testing.expect(!rerunAfter(ours, .{ .epoch = 6, .commit_seq = 9 }));
+    try std.testing.expect(prove(.open, ours, ours) == .discard);
+    try std.testing.expect(prove(.open, ours, .{ .epoch = 5, .commit_seq = 10 }) == null);
+    try std.testing.expect(prove(.open, ours, .{ .epoch = 6, .commit_seq = 9 }) == null);
 }
 
 test "SH-204 a lost tail is recovered only when another lane shares the store" {

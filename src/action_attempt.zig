@@ -142,7 +142,7 @@ pub fn attachSettled(parts: Parts, token: execution.CustodyToken, labels: Labels
 fn attach(parts: Parts, token: execution.CustodyToken, labels: Labels, admitted: anytype) Admission {
     return attachResult(parts, token, labels, admitted catch |err| {
         parts.custody.releaseUnused(token) catch unreachable;
-        parts.lifecycle.fenceDispatch(labels.admission, err);
+        parts.lifecycle.storeFailure(parts.store, labels.admission, err);
         return .{ .declined = .refused };
     });
 }
@@ -177,7 +177,7 @@ pub const Attempt = struct {
 
     pub fn stopped(self: *Attempt) Stop {
         const control = self.parts.store.actionSupersededByStop(self.binding) catch |err| {
-            self.parts.lifecycle.fenceDispatch(self.labels.stop, err);
+            self.parts.lifecycle.storeFailure(self.parts.store, self.labels.stop, err);
             return .fenced;
         };
         return if (control) |value| .{ .stopped = value } else .running;
@@ -265,7 +265,7 @@ pub const Held = struct {
 
     pub fn stopped(self: *Held) Stop {
         const control = self.parts.store.actionSupersededByStop(self.binding) catch |err| {
-            self.parts.lifecycle.fenceDispatch(self.labels.stop, err);
+            self.parts.lifecycle.storeFailure(self.parts.store, self.labels.stop, err);
             return .fenced;
         };
         return if (control) |value| .{ .stopped = value } else .running;
@@ -302,10 +302,10 @@ fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?executio
 }
 
 fn fenceAt(parts: Parts, phase: []const u8, fault: result_fault.Failure) Delivered {
-    const err = switch (fault) {
-        inline else => |value| value,
-    };
-    parts.lifecycle.fenceDispatch(phase, err);
+    switch (fault) {
+        .store => |err| parts.lifecycle.storeFailure(parts.store, phase, err),
+        .source, .capture => |err| parts.lifecycle.fenceDispatch(phase, err),
+    }
     return .fenced;
 }
 

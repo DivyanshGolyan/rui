@@ -156,7 +156,7 @@ pub const ToolContext = struct {
 
     pub fn step(t: *ToolContext, r: *transition.Round(ToolContext), ran: ?rounds.At) !transition.Next(ToolContext) {
         if (ran == null) {
-            if (t.instructions) |list| r.readEach(agents_md.latest, .{ .session = t.reading.session }, std.math.maxInt(u64), list);
+            if (t.instructions) |list| list.queue(r, t.reading.session);
         } else if (ran == .latest and !t.reading.found.get()) return error.SessionNotFound;
         return switch (try t.reading.step(r, if (ran) |at| switch (at) {
             .latest => .latest,
@@ -176,6 +176,7 @@ pub const ReadRound = enum { latest, window };
 pub const Reading = struct {
     session: []const u8,
     allocator: std.mem.Allocator,
+    workspace: ?*Bounded(workspace_path.max_bytes) = null,
     row: latest.Row = undefined,
     found: @import("../access.zig").Found = .missing,
     bytes: []u8 = &.{},
@@ -187,8 +188,8 @@ pub const Reading = struct {
         const at = ran orelse {
             reading.deinit();
             reading.offset = 0;
-            const workspace = try reading.allocator.create(Bounded(workspace_path.max_bytes));
-            reading.row = .{ .workspace = workspace, .session = undefined };
+            if (reading.workspace == null) reading.workspace = try reading.allocator.create(Bounded(workspace_path.max_bytes));
+            reading.row = .{ .workspace = reading.workspace.?, .session = undefined };
             a.readInto(latest, .{ .session = reading.session }, &reading.row, &reading.found);
             return .{ .round = .latest };
         };
@@ -229,6 +230,36 @@ pub const Reading = struct {
         reading.bytes = &.{};
     }
 };
+
+test "restarting a catalog window retains one workspace across read attempts" {
+    const Reader = struct {
+        fn readInto(_: @This(), comptime S: type, _: S.Args, row: *S.Row, found: *@import("../access.zig").Found) void {
+            found.* = .found;
+            row.catalog_ref = rsql.Positive.of(1);
+            row.catalog_length = 1;
+            row.catalog_digest = @as([32]u8, @splat(0));
+            row.catalog_private = false;
+            row.catalog_form = 0;
+            row.source_consistent = true;
+        }
+
+        fn readRaw(_: @This(), _: u64, _: u64, _: []u8) !void {}
+    };
+    var out: store_core.Store.SkillsState = .{};
+    for ([_]?@TypeOf(&out.workspace){ &out.workspace, null }) |workspace| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var counter = std.testing.FailingAllocator.init(arena.allocator(), .{});
+        var reading: Reading = .{ .session = "session", .allocator = counter.allocator(), .workspace = workspace };
+        defer reading.deinit();
+        const retained: usize = if (workspace == null) @sizeOf(@TypeOf(out.workspace)) else 0;
+        for (0..8) |_| {
+            try std.testing.expectEqual(ReadRound.latest, (try reading.step(Reader{}, null)).round);
+            try std.testing.expectEqual(ReadRound.window, (try reading.step(Reader{}, .latest)).round);
+            try std.testing.expectEqual(retained, counter.allocated_bytes);
+        }
+    }
+}
 
 pub const ReloadRound = enum { latest, window, append, capture };
 

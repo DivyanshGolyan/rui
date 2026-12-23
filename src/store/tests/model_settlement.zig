@@ -1224,7 +1224,7 @@ test "store.mysql lane units save each model output once" {
     try std.testing.expect(!storage.isFenced());
 }
 
-test "store.mysql a lost settlement before COMMIT fences the Store after the other lane commits" {
+test "store.mysql a lost settlement before COMMIT replays once after the other lane commits" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try mysql_testing.available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -1248,11 +1248,11 @@ test "store.mysql a lost settlement before COMMIT fences the Store after the oth
     const result = settleModelUnit(&storage, .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} });
     const other = settleModelUnit(&storage, .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} });
     try std.testing.expect((try result) == null);
-    try std.testing.expectError(error.StoreFenced, other);
-    try std.testing.expectEqual(before_b, state_b.testing_shape.reconnects);
+    try std.testing.expect((try other) == null);
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
     try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
-    try std.testing.expect(storage.isFenced() and !storage.redoPending());
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+    try std.testing.expect(!storage.isFenced() and !storage.redoPending());
 }
 
 test "store.mysql lane settlement answers StoreFenced for a lane that refuses entry and commits the other" {
@@ -1273,10 +1273,10 @@ test "store.mysql lane settlement answers StoreFenced for a lane that refuses en
     const lane_b = storage.bindTo(&admitted.b.session);
     const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
-    lane_b.loss.redo_pending = true;
+    storage.launchGate().block(storage.io, lane_b.index);
     const result = settleModelUnit(&storage, .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} });
     const other = settleModelUnit(&storage, .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} });
-    lane_b.loss.redo_pending = false;
+    lane_b.resolveLoss();
     try std.testing.expect((try result) == null);
     try std.testing.expectError(error.StoreFenced, other);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
