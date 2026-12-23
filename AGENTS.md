@@ -9,6 +9,8 @@ Rui is a terminal coding agent and an embeddable agent Host, written in Zig 0.17
 
 [CODING_STANDARDS.md](CODING_STANDARDS.md) covers changes to `src/` and code review. [Landing procedures](docs/agents/landing.md) covers opening, reviewing and merging PRs.
 
+Simple means not tangled together; it doesn't mean easy or short. Pass a value instead of storing state. Any new stored state needs a reason it can't be passed in or worked out.
+
 ## Limits
 
 - Changes reach `main` only through a PR. Merge your own without asking once it is green and its latest review is clean, fixed or answered. Promoting `main` to a release needs no approval either.

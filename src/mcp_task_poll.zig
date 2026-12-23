@@ -71,6 +71,7 @@ test "a finished task poll retries on loss, follows a working task's advice, ask
         .{ .ending = .{ .timed_out = .{ .after_ms = 5, .sent = true } }, .want_next = .retry },
         .{ .ending = .{ .truncated = answer }, .want_next = .settle },
         .{ .ending = .{ .oversized = answer }, .want_next = .settle },
+        .{ .ending = .{ .outcome = reply.readTaskAnswer(.{ .id = 1, .status = 403, .bytes = "forbidden", .format = null }, "t") }, .want_next = .settle },
         .{ .ending = .{ .outcome = .{ .task_lost = .{ .unreadable = .{ .status = 502, .body = "" } } } }, .want_next = .retry },
         .{ .ending = .{ .outcome = .{ .task_lost = .{ .rpc_error = rpc } } }, .want_next = .settle },
         .{ .ending = task.of(.working, null, null), .want_next = .{ .advised = .{ .delay_ms = default_poll_ms, .ttl_ms = 9_000 } } },

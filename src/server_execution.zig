@@ -2766,7 +2766,7 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     var record = try auth_record.testing("access.one", "refresh-one", 0, try std.fmt.bufPrint(&endpoint, "http://127.0.0.1:{d}/token", .{token_server.port}));
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
     const first = servers[0].httpTarget().?.ready;
-    signed.refused(first.generation.?, .unauthorized);
+    first.auth.?.report(.unauthorized);
     try std.testing.expectEqual(server_mcp_settings.Server.HttpTarget.hold, servers[0].httpTarget().?);
 
     var worker: AuthWorker = .{ .io = io };
@@ -2779,7 +2779,7 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     other[0].transport.http.sign_in = &waiting;
     try std.testing.expect(serviceSignIns(&run));
     try std.testing.expect(!worker.requestMcp(.{ .servers = &other }));
-    try std.testing.expectEqual(first.generation, waiting.state.takeRefresh());
+    try std.testing.expectEqual(first.auth.?.generation, waiting.state.takeRefresh());
     const thread = try std.Thread.spawn(.{}, AuthWorker.run, .{&worker});
     defer worker.stop(thread);
     const Drive = struct {
@@ -2787,7 +2787,7 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
         fn step(self: *@This()) !bool {
             _ = serviceSignIns(self.run);
             const target = self.run.settings.mcp_servers.servers[0].httpTarget().?;
-            return target == .ready and std.mem.eql(u8, target.ready.server.bearer_token, "access.two");
+            return target == .ready and std.mem.eql(u8, target.ready.bearer_token, "access.two");
         }
     };
     var drive: Drive = .{ .run = &run };
@@ -4123,6 +4123,11 @@ const AdmissionLanes = struct {
     fn settle(lanes: *const AdmissionLanes, run: *Run, admissions: []store_module.AttemptAdmission, preparation: *model_adapter.Preparation, disposition: Disposition) void {
         run.slots.giveBack(lanes.tokens[admissions.len..lanes.width]);
         for (admissions, lanes.tokens[0..admissions.len]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation, disposition);
+        if (disposition == .retire) return;
+        const owner = run.execution.relist orelse return;
+        for (admissions) |*admission| {
+            if (admission.opened_turn) return owner.access(server_mcp_settings.nowMs(run.shared.io));
+        }
     }
 
     fn idle(lanes: *const AdmissionLanes, run: *Run) execution_turn.Admission {
@@ -9307,6 +9312,142 @@ fn reloadSession(storage: *store_module.Store, tmp: *std.testing.TmpDir, io: std
     const session = (try storage.configure(&configure, .{})).accepted.session;
     try testing.submitTestMessage(storage, tmp, name ++ "-message", name ++ "-message", session.slice(), "reload");
     return session;
+}
+
+test "MCP list freshness follows new turns on every lane and fences only on Store failure" {
+    const Dispatch = struct {
+        var ms: u64 = undefined;
+
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .fromNanoseconds(ms * std.time.ns_per_ms);
+        }
+
+        fn finished(run: *Run) bool {
+            _ = serviceRelist(run);
+            return !run.execution.relist.?.listing();
+        }
+
+        fn admit(host: *PendingOverflowFixture, kind: store_module.ModelAdmissionKind) !store_module.AttemptBinding {
+            const run = &host.run;
+            const workspace = host.work.value;
+            const preparation = &workspace.lane0.model_preparation;
+            try std.testing.expectEqual(execution_turn.Admission.admitted, admitNewAttempt(run, kind, preparation, &workspace.model_admission));
+            const slot = startedModel(run, lane_zero) orelse return error.ExpectedModel;
+            const binding = slot.model_preparing.binding;
+            preparation.cancel();
+            run.release(slot);
+            return binding;
+        }
+    };
+    const io = std.testing.io;
+    const testing = store_module.testing;
+    var client: @import("mcp/Transport.zig") = undefined;
+    try client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+    var server: ReloadScript = undefined;
+    const first = ReloadScript.Script.jsonReply(
+        \\{"jsonrpc":"2.0","id":1,"result":{"ttlMs":0,"tools":[{"name":"alpha","inputSchema":{"type":"object"}}]}}
+    );
+    const next = listOf(&.{"beta"});
+    const replacement = listOf(&.{"gamma"});
+    try server.start(&client, first, &.{ next, replacement, replacement, listOf(&.{"delta"}) });
+    defer server.script.stop();
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &server.servers, 1);
+    defer owner.deinit();
+    var used: std.atomic.Value(u64) = .init(0);
+    owner.catalog_storage.budget.used = &used;
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const host = mapped.value;
+    try host.init();
+    defer host.deinit();
+    const run = &host.run;
+    const storage = &host.storage;
+    var vtable = io.vtable.*;
+    vtable.now = Dispatch.now;
+    run.shared.io.vtable = &vtable;
+    host.execution.relist = &owner;
+    run.scratch_budget = host.budget();
+    run.history_memos = try .reserve(run.slots.capacity(), host.path());
+    defer run.history_memos.deinit(io);
+    try owner.startup(io, storage, null, null);
+    Dispatch.ms = server_mcp_settings.nowMs(io);
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, Dispatch.ms));
+    try std.testing.expectEqual(@as(usize, 1), server.script.requests.load(.acquire));
+    var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+    var configure = try testing.completeConfiguration("ttl-config", "", try testing.canonicalCwd(io, &cwd), "model-a");
+    configure.configuration.tools = .{};
+    const session = (try storage.configure(&configure, .{})).accepted.session;
+    for ([_][]const u8{ "ttl-first", "ttl-second" }, 0..) |key, turn| {
+        try testing.submitTestMessage(storage, &host.tmp, "ttl-input", key, session.slice(), "find beta");
+        const binding = try Dispatch.admit(host, .message);
+        try store_module.settleCallsForTesting(storage, &host.tmp, binding, key, &.{.{
+            .item_id = "find",
+            .name = "find_tools",
+            .encoded_call_id = key,
+            .decoded_call_id = key,
+            .encoded_arguments = "{\\\"words\\\":\\\"beta\\\"}",
+            .decoded_arguments = "{\"words\":\"beta\"}",
+        }});
+        const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+        try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(run, &input));
+        var text: [512]u8 = undefined;
+        const found = try reloadText(storage, session, input.binding.action_id, &text);
+        try std.testing.expectEqual(turn == 1, std.mem.indexOf(u8, found, "- beta: ") != null);
+
+        try std.testing.expect(serviceRelist(run));
+        try std.testing.expect(owner.listing());
+        const held = used.load(.acquire);
+        const limit = owner.catalog_storage.budget.limit;
+        if (turn == 1) owner.catalog_storage.budget.limit = 0;
+        try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), run, Dispatch.finished);
+        owner.catalog_storage.budget.limit = limit;
+        if (turn == 1) {
+            try std.testing.expect(run.shared.lifecycle.launchAllowed());
+            try std.testing.expectEqual(.failed, owner.status(0).last);
+            try std.testing.expectEqual(held, used.load(.acquire));
+            try std.testing.expect(try testing.hasHostTool(storage, "beta"));
+            try std.testing.expect(!try testing.hasHostTool(storage, "gamma"));
+        }
+        try std.testing.expectEqual(turn + 2, server.script.requests.load(.acquire));
+        Dispatch.ms += std.time.ms_per_min;
+        const continuation = try Dispatch.admit(host, .tool_continuation);
+        try std.testing.expectEqual(binding.turn_id, continuation.turn_id);
+        try std.testing.expectEqual(null, owner.wakeAt());
+        try testing.submitTestMessage(storage, &host.tmp, "join", if (turn == 0) "join-alone" else "join-beside-new-turn", session.slice(), "continue");
+        const done = "{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}";
+        try testing.settleItemsForTesting(storage, &host.tmp, continuation, &.{done}, "done");
+        if (turn == 0) {
+            const joined = try Dispatch.admit(host, .message);
+            try std.testing.expectEqual(binding.turn_id, joined.turn_id);
+            try std.testing.expectEqual(null, owner.wakeAt());
+            try testing.settleItemsForTesting(storage, &host.tmp, joined, &.{done}, "done");
+        } else {
+            _ = try reloadSession(storage, &host.tmp, io, "new-turn");
+            _ = try storage.dispatchWork(false, run.dispatchCapacity());
+            const joined = try Dispatch.admit(host, .message);
+            try std.testing.expectEqual(binding.turn_id, joined.turn_id);
+            try std.testing.expectEqual(1, run.slots.status().preparing);
+            try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, Dispatch.ms));
+            try std.testing.expectEqual(4, server.script.requests.load(.acquire));
+            try std.testing.expect(try testing.hasHostTool(storage, "gamma"));
+        }
+    }
+    run.release(oldestLaneModel(run, lane_zero).?);
+    Dispatch.ms += std.time.ms_per_min;
+    run.lane_count = 2;
+    const other = try testing.configureTestSessionHomedOn(storage, 1, run.lane_count, "ttl-lane");
+    try testing.submitTestMessage(storage, &host.tmp, "lane", "lane", other.slice(), "open");
+    var saved = [_]store_module.AttemptAdmission{(try storage.admitModelAttempt(.message, .{})).?};
+    const scratch = laneScratch(host.work.value, 1, false).?;
+    defer host.work.value.closeLanes(io);
+    const lanes = AdmissionLanes.reserveWidth(run, saved.len);
+    lanes.settle(run, &saved, &scratch.model_preparation, .prepare);
+    testing.failCommits(storage, true);
+    defer testing.failCommits(storage, false);
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), run, Dispatch.finished);
+    try std.testing.expectEqual(5, server.script.requests.load(.acquire));
+    try std.testing.expect(!run.shared.lifecycle.launchAllowed());
 }
 
 test "a model reload settles in the pass that asks, and a find_tools search finds the tool once its list lands" {
