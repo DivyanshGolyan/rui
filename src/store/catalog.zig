@@ -122,6 +122,8 @@ pub fn exactText(_: Table, column: Column) bool {
 
 pub const Index = struct {
     pub const Fixed = struct { column: []const u8, value: ?i64 };
+    engines: Engines = .all,
+    mysql_generated_name: bool = false,
     mysql_fixed: []const Fixed = &.{},
     name: []const u8,
     table: []const u8,
@@ -1168,21 +1170,19 @@ const written_tables = blk: {
     };
 };
 
-pub const indexes = mysql_indexes ++ [_]Index{
-    .{ .name = "app_lane", .table = "session", .columns = &.{"app_lane"}, .where = "app_lane IS NOT NULL" },
-    .{ .name = "interrupted_by_command_key", .table = "model_call", .columns = &.{"interrupted_by_command_key"}, .where = "interrupted_by_command_key IS NOT NULL" },
-};
-
-pub const mysql_indexes = written_indexes ++ blk: {
+pub const indexes = written_indexes ++ blk: {
     @setEvalBranchQuota(20_000);
     var stamps: [tables.len * stamp_columns.len]Index = undefined;
     for (tables, 0..) |table, at| {
-        for (stamp_columns, 0..) |name, offset| stamps[at * stamp_columns.len + offset] = .{ .name = table.name ++ "_" ++ name, .table = table.name, .columns = &.{name} };
+        for (stamp_columns, 0..) |name, offset| stamps[at * stamp_columns.len + offset] = .{ .engines = .mysql, .name = table.name ++ "_" ++ name, .table = table.name, .columns = &.{name} };
     }
     break :blk stamps;
 };
 
 const written_indexes = [_]Index{
+    .{ .name = "app_lane", .table = "session", .mysql_generated_name = true, .columns = &.{"app_lane"}, .where = "app_lane IS NOT NULL" },
+    .{ .name = "interrupted_by_command_key", .table = "model_call", .mysql_generated_name = true, .columns = &.{"interrupted_by_command_key"}, .where = "interrupted_by_command_key IS NOT NULL" },
+    .{ .name = "tool_record_id", .table = "tool_set_member", .mysql_generated_name = true, .columns = &.{"tool_record_id"} },
     .{ .name = "conversation_entry_activity_user", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "source_kind", "session_position" } },
     .{ .name = "conversation_entry_activity_assistant", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "session_position" } },
     .{ .name = "conversation_entry_ordinal", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_ordinal" }, .unique = true },

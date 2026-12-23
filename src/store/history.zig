@@ -1,6 +1,5 @@
 const std = @import("std");
 const platform = @import("../store_path.zig");
-const protocol = @import("../protocol.zig");
 const schema = @import("schema.zig");
 const sqlite = @import("sqlite.zig");
 const store_testing = @import("testing.zig");
@@ -53,7 +52,7 @@ pub const Built = struct {
     raw: ?*c.sqlite3,
     upgraded: bool = false,
     baseline_only: bool,
-    root_storage: [protocol.max_store_bytes]u8,
+    root_storage: [platform.max_bytes]u8,
     root_len: usize,
     path_storage: [platform.max_database_path_bytes]u8,
     path_len: usize,
@@ -192,7 +191,7 @@ fn buildMysql(built: *Built, start: *const Start) !void {
 fn fillMysql(loader: mysql_dialect_check.Loader, shape: mysql_dialect_check.Shape, selector: []const u8) !void {
     try loader.load(store_testing.baseline_mysql_ddl, false);
 
-    var meta_buffer: [protocol.max_store_bytes + 256]u8 = undefined;
+    var meta_buffer: [platform.max_bytes + 256]u8 = undefined;
     try loader.load(try std.fmt.bufPrint(&meta_buffer, "INSERT INTO store_meta(meta_key,meta_value) VALUES('wire_version','7'),('store_selector','{s}'),('format','{d}')", .{ selector, schema.migration_baseline }), false);
     if (shape.seeded) try loader.load(store_testing.baseline_rows, true);
     for (stepsBelow(shape.format)) |step| for (step.mysql) |statement| try loader.load(statement, true);
@@ -226,7 +225,7 @@ pub fn openAt(case: *const store_testing.Case, storage: *store_core.Store, tmp: 
     const migrates = case.engine == .mysql and start.format < schema.schema_version;
     const key = if (migrates) upgradeKey(start) else 0;
     if (migrates and case.rerun) {
-        var root_storage: [protocol.max_store_bytes]u8 = undefined;
+        var root_storage: [platform.max_bytes]u8 = undefined;
         const root = root_storage[0..try tmp.dir.realPath(io, &root_storage)];
         if (try mysql_dialect_check.takeUpgradedHistory(key, root)) {
             try mysql_testing.installBuiltFixture(io, mysql_dialect_check.historyDatabase());
@@ -266,7 +265,7 @@ pub fn reopen(case: *const store_testing.Case, storage: *store_core.Store, tmp: 
     switch (case.engine) {
         .sqlite => try store_testing.testingStore(case, storage, tmp, io),
         .mysql => {
-            var root_storage: [protocol.max_store_bytes]u8 = undefined;
+            var root_storage: [platform.max_bytes]u8 = undefined;
             const root_length = try tmp.dir.realPath(io, &root_storage);
             try openHistoryDatabase(case, storage, io, root_storage[0..root_length]);
         },
@@ -462,7 +461,7 @@ test "the store row keeps each single-row table's facts from the format before i
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+            var root_buffer: [platform.max_bytes]u8 = undefined;
             const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
             const facts = "DELETE FROM store_meta WHERE meta_key='store_id';INSERT INTO store_meta(meta_key,meta_value) VALUES('store_id','0123456789abcdef0123456789abcdef');" ++
                 "INSERT INTO identity_mark(slot,turn_id,operation_id,action_id,content_id,created_seq,command_seq,admission_id,tool_record_id,tool_set_id,forward_id) VALUES(1,0,0,0,1000000,0,0,0,0,0,0);" ++
@@ -487,6 +486,21 @@ test "the store row keeps each single-row table's facts from the format before i
             }
         }
     }.run);
+}
+
+test "format 182 resumes index removal after a partial run with generated names" {
+    if (!try mysql_testing.available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = 182 });
+    defer built.deinit();
+    try built.exec("ALTER TABLE turn RENAME INDEX first_admission_id TO `other``name`");
+    const step = schema.migrations[182 - schema.migration_baseline];
+    for (step.mysql[0 .. step.mysql.len / 2]) |statement| try built.exec(statement);
+    try std.testing.expectEqual(182, try built.storedFormat());
+    try built.exec(comptime schema.mysqlMigration(182));
+    try built.upgrade();
+    try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
 }
 
 test "a Store built at every format from the baseline to the current one upgrades to a current Store" {

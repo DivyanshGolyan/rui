@@ -654,7 +654,7 @@ fn expectSameResults(comptime migrated: []const []const u8, comptime fresh: []co
 fn expectPlainOfStrict(comptime migrated: []const u8, comptime fresh: []const u8) !void {
     const left = comptime shapeQueries(migrated);
     const right = comptime shapeQueries(fresh);
-    try expectSameResults(comptime left[0..3], comptime right[0..3]);
+    try expectSameResults(comptime left[0..2], comptime right[0..2]);
     const absent = "SELECT 1 FROM DUAL WHERE FALSE";
     try expectSameResults(comptime &.{ left[3], left[4] }, comptime &.{ absent, absent });
     try expectCatalog(fresh, .strict);
@@ -911,6 +911,7 @@ test "a MySQL Store at the migration baseline with its rows takes every migratio
     try setupNamed("DROP DATABASE " ++ fresh_database_sql ++ ";CREATE DATABASE " ++ fresh_database_sql);
     try load(fresh_database_sql, schema.ddlIn(.mysql, .plain), false);
     try expectCatalog(fresh_database_sql, .plain);
+    try expectSameResults(comptime &.{shapeQueries(migrated_database_sql)[2]}, comptime &.{shapeQueries(fresh_database_sql)[2]});
 
     const config = (try configured()).?;
     const probe = try std.testing.allocator.create(mysql_connection.Connection);

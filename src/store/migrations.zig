@@ -3375,4 +3375,49 @@ pub const steps = [_]Step{
         },
         .mysql = &.{},
     },
+    .{
+        .sqlite = &.{"CREATE INDEX tool_record_id ON tool_set_member(tool_record_id)"},
+        .mysql = dropUnusedIndexes(),
+    },
 };
+
+pub const unused_indexes_182 = [_]struct { table: []const u8, keys: []const []const u8 }{
+    .{ .table = "action_operation", .keys = &.{ "background_content_id", "parent_operation_id,session_ref", "parent_operation_id,call_ordinal,tool_kind", "resolution_content_id", "session_ref,permission_revision" } },
+    .{ .table = "action_value", .keys = &.{"content_id"} },
+    .{ .table = "admission", .keys = &.{ "content_id", "sender_session_ref" } },
+    .{ .table = "command", .keys = &.{ "primary_content_id", "secondary_content_id" } },
+    .{ .table = "context_capture", .keys = &.{"content_id"} },
+    .{ .table = "conversation_entry", .keys = &.{ "call_arguments_content_id", "call_id_content_id", "call_name_content_id", "catalog_content_id", "content_id", "item_extras_content_id", "source_admission_id,source_kind", "turn_id" } },
+    .{ .table = "model_call", .keys = &.{ "resolution_content_id", "session_ref,settings_revision", "tool_set_id" } },
+    .{ .table = "model_output_item", .keys = &.{ "arguments_content_id", "call_id_content_id", "extras_content_id", "hosted_pattern_content_id", "message_content_id", "name_content_id", "operation_id,session_ref", "rejection_content_id" } },
+    .{ .table = "model_output_part", .keys = &.{ "extras_content_id", "text_content_id" } },
+    .{ .table = "pending_child_result", .keys = &.{"frame_content_id"} },
+    .{ .table = "session", .keys = &.{ "app_tool_set_id", "instructions_content_id", "loaded_tool_set_id", "output_schema_content_id", "pin_command_key", "tool_set_id" } },
+    .{ .table = "session_inbox", .keys = &.{"frame_content_id"} },
+    .{ .table = "session_mail", .keys = &.{"content_id"} },
+    .{ .table = "session_revision", .keys = &.{ "app_tool_set_id", "compaction_instructions_content_id", "instructions_content_id", "loaded_tool_set_id", "metadata_content_id", "output_schema_content_id", "session_ref,effort_source_revision", "tool_set_id" } },
+    .{ .table = "store", .keys = &.{"host_tool_set_id"} },
+    .{ .table = "tool_record", .keys = &.{ "description_content_id", "input_schema_content_id" } },
+    .{ .table = "turn", .keys = &.{ "first_admission_id", "outcome_content_id" } },
+};
+
+fn dropUnusedIndexes() []const [:0]const u8 {
+    comptime {
+        var statements: []const [:0]const u8 = &.{};
+        for (unused_indexes_182) |group| {
+            var keys: []const u8 = "";
+            for (group.keys) |key| keys = keys ++ (if (keys.len == 0) "" else ",") ++ "'" ++ key ++ "'";
+            statements = statements ++ [_][:0]const u8{
+                "SET @rui_drop=(SELECT COALESCE(CONCAT('ALTER TABLE " ++ group.table ++ " '," ++
+                    "GROUP_CONCAT(CONCAT('DROP INDEX `',REPLACE(INDEX_NAME,'`','``'),'`') ORDER BY INDEX_NAME)," ++
+                    "', ALGORITHM=INPLACE, LOCK=NONE'),'DO 0') FROM (" ++
+                    "SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='" ++ group.table ++ "' AND NON_UNIQUE=1 " ++
+                    "GROUP BY INDEX_NAME HAVING COUNT(*)=COUNT(COLUMN_NAME) AND COUNT(SUB_PART)=0 AND GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) IN (" ++ keys ++ ")) retired)",
+                "PREPARE rui_drop FROM @rui_drop",
+                "EXECUTE rui_drop",
+                "DEALLOCATE PREPARE rui_drop",
+            };
+        }
+        return statements;
+    }
+}

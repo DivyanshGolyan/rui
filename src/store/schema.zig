@@ -371,13 +371,14 @@ pub const columnNullable = rsql.schema.columnNullable;
 pub fn mysqlCanForceIndex(comptime name: []const u8) bool {
     comptime {
         @setEvalBranchQuota(objects_quota);
-        return canForceMysqlIndex(&tables, &catalog.mysql_indexes, name);
+        return canForceMysqlIndex(&tables, &indexes, name);
     }
 }
 
 fn canForceMysqlIndex(comptime every: []const Table, comptime all_indexes: []const Index, comptime name: []const u8) bool {
     for (all_indexes) |index| {
         if (!std.mem.eql(u8, index.name, name)) continue;
+        if (index.mysql_generated_name) return false;
         if (mysqlIndexForm(index)) |form| if (form != .plain_unique) return false;
         for (every) |table| {
             if (!std.mem.eql(u8, table.name, index.table)) continue;
@@ -483,7 +484,7 @@ pub fn objectsIn(comptime dialect: rsql.Dialect, comptime form: Form) []const Ob
 
 fn renderedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const Object {
     comptime {
-        if (dialect == .mysql) return switch (mysqlObjects(&tables, &catalog.mysql_indexes, form)) {
+        if (dialect == .mysql) return switch (mysqlObjects(&tables, &indexes, form)) {
             .refused => |message| @compileError(message),
             .objects => |result| result,
         };
@@ -558,12 +559,12 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             for (keys_of) |key| if (mysqlKeyError(all, all_indexes, table, key)) |message| return .{ .refused = message };
             lines = lines ++ .{" PRIMARY KEY(" ++ list(table.primary_key) ++ ")"};
             for (table.uniques) |unique| lines = lines ++ .{" UNIQUE(" ++ list(unique) ++ ")"};
-            if (form == .plain) for (implicitForeignKeyIndexes(all_indexes, table)) |columns| {
-                lines = lines ++ .{" KEY(" ++ list(columns) ++ ")"};
-            };
             if (form == .strict) for (table.foreign_keys) |key| {
                 const clause = "FOREIGN KEY(" ++ list(key.columns) ++ ") " ++ referenceClause(key);
-                if (tablePosition(all, key.references) <= position) {
+                const named = for (all_indexes) |index| {
+                    if (index.mysql_generated_name and std.mem.eql(u8, index.table, table.name) and eqlList(index.columns, key.columns)) break true;
+                } else false;
+                if (!named and tablePosition(all, key.references) <= position) {
                     lines = lines ++ .{" " ++ clause};
                 } else later = later ++ .{Object{ .kind = .foreign_key, .name = table.name ++ "(" ++ list(key.columns) ++ ")", .sql = "ALTER TABLE " ++ table.name ++ " ADD " ++ clause }};
             };
@@ -619,7 +620,7 @@ pub fn catalogDigest(comptime form: Form) u64 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
         var sum: u64 = 0;
-        for (catalogLines(&tables, &catalog.mysql_indexes, form)) |line| sum +%= catalogLineDigest(line);
+        for (catalogLines(&tables, &indexes, form)) |line| sum +%= catalogLineDigest(line);
         break :blk sum;
     };
 }
@@ -706,9 +707,9 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
             for (catalogKeyParts(all_indexes, table), flags, forced_names) |index_parts, unique, forced_name| {
                 lines = lines ++ .{"i " ++ table.name ++ (if (unique) " u " else " n ") ++ list(index_parts) ++ " BTREE YES" ++ forced_name};
             }
-            for (implicitForeignKeyIndexes(all_indexes, table)) |index_parts| {
+            if (form == .strict) for (implicitForeignKeyIndexes(all_indexes, table)) |index_parts| {
                 lines = lines ++ .{"i " ++ table.name ++ " n " ++ list(index_parts) ++ " BTREE YES"};
-            }
+            };
         }
         return lines;
     }
@@ -717,7 +718,7 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
 pub fn catalogLinesForTesting(comptime form: Form) []const []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
-        break :blk catalogLines(&tables, &catalog.mysql_indexes, form);
+        break :blk catalogLines(&tables, &indexes, form);
     };
 }
 
@@ -834,15 +835,8 @@ fn expression(comptime dialect: rsql.Dialect, comptime table: Table, comptime te
     return rsql.render(dialect, text);
 }
 
-fn isStampIndex(comptime index: Index) bool {
-    for (catalog.stamp_columns) |name| {
-        if (index.columns.len == 1 and std.mem.eql(u8, index.columns[0], name) and std.mem.eql(u8, index.name, index.table ++ "_" ++ name)) return true;
-    }
-    return false;
-}
-
 fn onSqlite(comptime index: Index) bool {
-    if (isStampIndex(index)) return false;
+    if (!index.engines.on(.sqlite)) return false;
     if (!tables[tablePosition(&tables, index.table)].engines.on(.sqlite)) return false;
     for (index.columns) |column| if (lacks(.sqlite, index.table, indexColumn(column).name)) return false;
     return true;
@@ -1445,7 +1439,7 @@ const mysql_plain_hold: Table = .{
     .foreign_keys = &.{references("owner", "slot", &.{"p"})},
 };
 
-test "a plain MySQL table keys each foreign key no existing key leads, once" {
+test "plain MySQL tables have only declared keys" {
     const rendered = comptime mysqlObjects(
         &[_]Table{ mysql_plain_slot, mysql_plain_loan, mysql_plain_hold },
         &.{.{ .name = "by_owner", .table = "hold", .columns = &.{ "owner", "made" } }},
@@ -1458,7 +1452,7 @@ test "a plain MySQL table keys each foreign key no existing key leads, once" {
     );
     try std.testing.expectEqualStrings(
         "CREATE TABLE loan(\n owner BIGINT NOT NULL,\n made BIGINT NOT NULL,\n x BIGINT NOT NULL,\n y BIGINT NOT NULL,\n z BIGINT NOT NULL,\n" ++
-            " PRIMARY KEY(owner,made),\n KEY(z),\n KEY(x,y)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            " PRIMARY KEY(owner,made)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         rendered[1].sql,
     );
     try std.testing.expectEqualStrings(
@@ -1467,6 +1461,7 @@ test "a plain MySQL table keys each foreign key no existing key leads, once" {
     );
     try std.testing.expectEqualStrings("CREATE INDEX by_owner ON hold(owner,made)", rendered[3].sql);
     const plain = comptime ddlIn(.mysql, .plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\n KEY(") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "FOREIGN KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, " CHECK(") == null);
 }
@@ -1503,31 +1498,18 @@ test "a catalog line names each table, column, index, foreign key and CHECK coun
     try std.testing.expect(catalogLineDigest("t turn") != catalogLineDigest("t content"));
 }
 
-test "the plain MySQL catalog is the strict one without its foreign key and CHECK lines" {
-    const strict = comptime catalogLinesForTesting(.strict);
-    const plain = comptime catalogLinesForTesting(.plain);
-    const strict_without_keys = comptime blk: {
-        var kept: []const []const u8 = &.{};
-        for (strict) |line| {
-            if (std.mem.startsWith(u8, line, "f ") or std.mem.startsWith(u8, line, "k ")) continue;
-            kept = kept ++ .{line};
+test "only reviewed references can lack a declared index in the plain catalog" {
+    @setEvalBranchQuota(objects_quota);
+    inline for (tables) |table| {
+        const implicit = comptime implicitForeignKeyIndexes(&indexes, table);
+        inline for (implicit) |columns| {
+            const key = comptime list(columns);
+            const reviewed = comptime for (migration_steps.unused_indexes_182) |group| {
+                if (std.mem.eql(u8, group.table, table.name)) break rsql.schema.contains(group.keys, key);
+            } else false;
+            if (!reviewed) @compileError("review the reverse lookup for " ++ table.name ++ "(" ++ key ++ ")");
         }
-        break :blk kept;
-    };
-    var strict_foreign_keys: usize = 0;
-    var strict_checks: usize = 0;
-    for (strict) |line| {
-        if (std.mem.startsWith(u8, line, "f ")) strict_foreign_keys += 1;
-        if (std.mem.startsWith(u8, line, "k ")) strict_checks += 1;
     }
-    try std.testing.expect(strict_foreign_keys > 0);
-    try std.testing.expect(strict_checks > 0);
-    for (plain) |line| {
-        try std.testing.expect(!std.mem.startsWith(u8, line, "f "));
-        try std.testing.expect(!std.mem.startsWith(u8, line, "k "));
-    }
-    try std.testing.expectEqual(strict_without_keys.len, plain.len);
-    for (strict_without_keys, plain) |want, line| try std.testing.expectEqualStrings(want, line);
 }
 
 test "a MySQL key wider than InnoDB keeps is refused" {
@@ -2507,7 +2489,7 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
             table.foreign_keys = created_keys;
         }
         var kept: []const Index = &.{};
-        for (catalog.mysql_indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
+        for (indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
             kept = kept ++ .{index};
         };
         if (dialect == .mysql) return switch (mysqlObjects(&created, kept, form)) {
