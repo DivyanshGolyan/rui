@@ -1165,7 +1165,7 @@ pub const MessageDelivery = struct {
             if (head.gone) return self.reply(r, batch, address.id, .unknown_session, null);
             self.key = try std.fmt.bufPrint(&self.key_buf, idempotency_key.reserved_prefix ++ "message_agent/{d}", .{self.request.binding.action_id});
             r.read(occupied_key, .{ .key = self.key }, &self.existing);
-            r.read(target_session, .{ .session = &target.ref, .birth = target.id }, &self.parent);
+            r.read(target_session, .{ .session = &target.ref, .birth = target.id, .headed = true }, &self.parent);
             self.supersession = try Supersession.lookup(r, &target.ref);
             try self.selection.lookup(r, &target.ref);
             self.content = .{ .length = self.request.length, .digest = self.request.digest, .private = false };
@@ -2256,7 +2256,7 @@ pub const stop_target = rsql.Read(.{
         "(SELECT count(*) FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
         "session.birth_id," ++ child_domain.Children.countSql("session.session_ref", "session.birth_id") ++ " AS child_count " ++
-        "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
+        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
         session: rsql.SessionHead,
@@ -2676,6 +2676,7 @@ pub const ArchiveSession = struct {
                 .unknown_session => .unknown_session,
             } } },
             .conflict => .conflict,
+            .session_damaged => .session_damaged,
             .infrastructure_failure => .infrastructure_failure,
         };
     }
@@ -2769,7 +2770,7 @@ pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) 
 }
 
 const retry_target = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, retry_offer: ?rsql.Positive },
     .cardinality = .optional,
@@ -2800,6 +2801,9 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
         pub const rounds = transition.rounds(.{ .saved = .{.always}, .facts = .{.branch} });
         pub const round_budget = 2;
         pub const commit: transition.Commit = .transaction;
+        pub fn fromClient(_: *const Self) bool {
+            return true;
+        }
         pub fn owner(t: *const Self) transition.Owner {
             return transition.ownerOf(t.input.command.session.slice());
         }
@@ -2932,8 +2936,8 @@ const selected_model = rsql.Read(.{
 const target_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
-        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2)",
-    .Args = struct { session: []const u8, birth: ?u64 = null },
+        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2) AND (?3=0 OR session_state.session_ref IS NOT NULL)",
+    .Args = struct { session: []const u8, birth: ?u64 = null, headed: bool = false },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,
 });
@@ -3103,12 +3107,12 @@ pub const InterruptModel = struct {
 };
 
 const permission_target_session = rsql.Read(.{
-    .sql = "SELECT f.source_ref AS source,a.session_ref AS action_session FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+    .sql = "SELECT f.source_ref AS source,a.session_ref AS action_session,s_state.next_position FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "LEFT JOIN action_operation a ON a.action_id=?2 " ++
         "LEFT JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=s.session_ref AND f.kind='approval' AND f.source_id=?2 " ++
         "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, action: u64 },
-    .Row = struct { source: ?Bounded(session_id.bytes), action_session: ?Bounded(session_id.bytes) },
+    .Row = struct { source: ?Bounded(session_id.bytes), action_session: ?Bounded(session_id.bytes), next_position: u64 },
     .cardinality = .optional,
 });
 
@@ -3129,7 +3133,7 @@ pub fn queuePermissionTarget(a: anytype, command: *const command_input.Permissio
 
 const decision_action = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_at=0 OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id " ++
-        "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1 AND a.session_ref=?2",
     .Args = struct { action_id: u64, session: []const u8 },
     .Row = struct { session: rsql.SessionHead, authorized: bool, background: bool, stopped: bool, unresolved: bool, turn_open: bool, parent_operation_id: rsql.Positive, turn_id: rsql.Positive },

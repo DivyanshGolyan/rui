@@ -337,6 +337,7 @@ pub const ItemFlow = struct {
                     .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
                     .rejected => |rejected| .{ .refused = @tagName(rejected.code) },
                     .conflict => .{ .refused = @tagName(Refusal.conflict) },
+                    .session_damaged => error.SessionDamaged,
                     .infrastructure_failure => error.CanonicalStoreFailure,
                 },
                 .import_route => {

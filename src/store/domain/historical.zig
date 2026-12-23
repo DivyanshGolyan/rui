@@ -762,7 +762,7 @@ fn readHistoricalSettingsHeld(lane: *store_core.Lane, view: *RequestPage, out: *
     defer entry.release();
     var scratch: SettingsQuery.Scratch = undefined;
     var query: SettingsQuery = .{ .view = view, .out = out, .selector = self.storedSelector(), .scratch = &scratch };
-    return entry.finishSessionRead(SettingsQuery.Ordinary, transition.run(&entry, SettingsQuery, &query, .{}));
+    return entry.finishSessionRead(SettingsQuery.Ordinary, "history settings read", transition.run(&entry, SettingsQuery, &query, .{}));
 }
 
 const SettingsRow = struct {
@@ -1343,7 +1343,7 @@ fn readHistoricalEntryHeld(lane: *store_core.Lane, view: *RequestPage, after_pos
     defer entry.release();
     var batch: BatchRead = undefined;
     var query: EntryQuery = .{ .view = view, .after = after_position, .batch = &batch };
-    return .{ .ready = try entry.finishSessionRead(EntryQuery.Ordinary, transition.run(&entry, EntryQuery, &query, .{})) };
+    return .{ .ready = try entry.finishSessionRead(EntryQuery.Ordinary, "history entry read", transition.run(&entry, EntryQuery, &query, .{})) };
 }
 
 const turn_start_time = rsql.Read(.{

@@ -652,7 +652,7 @@ test "historical context selection work excludes nonmatching Operation populatio
     }
 }
 
-test "a failed context read answers its reader's name and fences only Turn reads" {
+test "a failed context read answers its reader's name and stops the Host" {
     const Read = enum { context, bytes, compound_bytes };
     for ([_]struct { report: bool, read: Read, compound: enum { none, text, image } = .none }{
         .{ .report = false, .read = .context },
@@ -699,11 +699,11 @@ test "a failed context read answers its reader's name and fences only Turn reads
         fault.arm(storage.sqliteDatabase());
         defer fault.disarm(storage.sqliteDatabase());
         if (report)
-            try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024))
+            try std.testing.expectError(error.StatementFailed, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024))
         else
             try std.testing.expectError(error.StatementFailed, storage.admitNextModelAttempt(.{}));
         try std.testing.expect(fault.failed > 0);
-        try std.testing.expectEqual(!report, storage.isFenced());
+        try std.testing.expect(storage.isFenced());
     }
 }
 

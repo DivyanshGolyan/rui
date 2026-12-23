@@ -268,7 +268,7 @@ pub const ContentWindow = struct {
     pub fn finishRead(self: *const ContentWindow, entry: store_core.Entry, comptime HostExpected: type, result: anytype) !void {
         return switch (self.consumer) {
             .host => entry.finish(HostExpected, result),
-            .reply => entry.finishSessionRead(Ordinary.none, result),
+            .reply => entry.finishSessionRead(Ordinary.none, "content read", result),
         };
     }
 
@@ -566,7 +566,7 @@ noinline fn readContentId(entry: *const store_core.Entry, reference: ContentRefe
     const result = contentIdOf(&a, reference, false);
     return switch (consumer) {
         .host => entry.finish(error{ContentIsParts}, result),
-        .reply => entry.finishSessionRead(Ordinary.none, if (a.failure) |err| err else result),
+        .reply => entry.finishSessionRead(Ordinary.none, "content read", if (a.failure) |err| err else result),
     };
 }
 
