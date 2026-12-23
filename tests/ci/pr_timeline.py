@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Inspect inline review history or report time spent on merged PRs (read-only GitHub REST).
+"""Inspect review history or report time spent on merged PRs (read-only GitHub REST).
 
   python3 tests/ci/pr_timeline.py --repeat-findings 1418
   python3 tests/ci/pr_timeline.py --since 2026-11-12 [--pr 1418] [--format json]
 
 --repeat-findings returns JSON for one open or merged PR. Each row links the
-first two inline threads on one path that refer to different original commits.
-Replies and comments without an original commit do not count. A shared path
-is a lead to investigate, never a review verdict.
+first two findings on one path that refer to different commits. Findings are
+inline threads and maintainers' posted interim reviews with unresolved findings,
+where the paths are those named in inline code. Replies and comments without an
+original commit do not count. A shared path is a lead to investigate, never a
+review verdict.
 
 Release source: published releases API, ordered by published_at, with REST
 compare proving that the release tag contains the merge commit (not merely a
@@ -67,6 +69,8 @@ STAGES = ("opened", "codex_requested", "codex_reviewed", "codex_clean", "ready",
 SUMMARY = re.compile(r"<!--\s*codex-review-state:v1\s+(.*?)\s*-->", re.S)
 INTERIM = re.compile(r"\A<!--\s*interim-review-state:v1\s+(.*?)\s*-->", re.S)
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
+CODE_SPAN = re.compile(r"`([^`\n]+)`")
+FILE_PATH = re.compile(r"(?:[\w.-]+/)*[\w.-]+\.(?:zig|zon|py|md|json|yml|sh|ts|mjs|go|c|sql|tla|cfg|txt)")
 
 
 def instant(value):
@@ -133,6 +137,8 @@ def marker_state(pattern, row, path, fields):
         state = json.loads(html.unescape(match[1]))
         for key in path:
             state = state[key]
+        if not isinstance(state, dict):
+            raise TypeError("not an object")
         missing = [field for field in fields if field not in state]
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f"unparsable state ({error})") from error
@@ -142,10 +148,20 @@ def marker_state(pattern, row, path, fields):
 
 
 REASONS = "### Reasons"
+WITHOUT_PART = "### Without this part"
 
 
 def answer_reasons(body):
     return body.partition(REASONS)[2].rpartition("\n---\n")[0].strip()
+
+
+def interim_state(row):
+    state = marker_state(INTERIM, row, (), ("commit_sha", "has_unresolved_findings"))
+    if state and state.get("answered"):
+        if (state["answered"] is not True or state.get("no_race") is not True or state.get("fixed")
+                or state["has_unresolved_findings"] is not False or not answer_reasons(row["body"])):
+            raise ValueError("an answer needs written reasons and the --no-race statement")
+    return state
 
 
 def warning(message):
@@ -166,17 +182,13 @@ def review_outcomes(comments, reviews, number, warn=warning):
                                "clean": True, "source": "receipt"})
         markers = []
         if row["user"]["login"] == CODEX:
-            markers.append(("summary", SUMMARY, ("code_review",), lambda: utc(code_review_time(row))))
+            markers.append(("summary", lambda: marker_state(SUMMARY, row, ("code_review",),
+                            ("commit_sha", "has_unresolved_findings", "status")), lambda: utc(code_review_time(row))))
         if row.get("author_association") in MAINTAINERS:
-            markers.append(("interim", INTERIM, (), lambda: utc(row["created_at"])))
-        for source, pattern, path, time_of in markers:
+            markers.append(("interim", lambda: interim_state(row), lambda: utc(row["created_at"])))
+        for source, read, time_of in markers:
             try:
-                state = marker_state(pattern, row, path, ("commit_sha", "has_unresolved_findings")
-                                     + (("status",) if source == "summary" else ()))
-                if source == "interim" and state and state.get("answered"):
-                    if (state["answered"] is not True or state.get("no_race") is not True
-                            or state.get("fixed") or state["has_unresolved_findings"] is not False or not answer_reasons(body)):
-                        raise ValueError("an answer needs written reasons and the --no-race statement")
+                state = read()
                 when = state and time_of()
             except ValueError as error:
                 warn(f"PR #{number}: ignoring malformed {source} marker in {row.get('html_url') or 'a comment'}: {error}")
@@ -254,6 +266,24 @@ def activities(repo, ref, read_page=activity_page):
         yield from batch
 
 
+def posted_findings(comments, number):
+    for row in comments:
+        if row.get("author_association") not in MAINTAINERS:
+            continue
+        try:
+            state = interim_state(row)
+        except ValueError as error:
+            warning(f"PR #{number}: ignoring malformed interim marker in {row.get('html_url') or 'a comment'}: {error}")
+            continue
+        if state and state["has_unresolved_findings"] is True:
+            reviewed = row["body"].partition(f"\n{WITHOUT_PART}\n")[0]
+            named = (word.partition(":")[0] for span in CODE_SPAN.findall(reviewed)
+                     for word in re.split(r"[\s,;]+", span))
+            for path in dict.fromkeys(filter(FILE_PATH.fullmatch, named)):
+                yield {"path": path, "original_commit_id": state["commit_sha"],
+                       "html_url": row["html_url"], "created_at": row["created_at"]}
+
+
 def repeat_findings(comments):
     first_by_path = {}
     pairs = {}
@@ -265,6 +295,12 @@ def repeat_findings(comments):
         if path not in pairs and first["original_commit_id"] != comment["original_commit_id"]:
             pairs[path] = {"path": path, "first": first["html_url"], "second": comment["html_url"]}
     return list(pairs.values())
+
+
+def repeated_findings(api, repo, number):
+    inline = pages(api, f"repos/{repo}/pulls/{number}/comments?sort=created&direction=asc")
+    posted = posted_findings(pages(api, f"repos/{repo}/issues/{number}/comments?"), number)
+    return repeat_findings(sorted([*inline, *posted], key=lambda finding: instant(finding["created_at"])))
 
 
 def merged_prs(api, since, numbers):
@@ -361,8 +397,7 @@ def main(argv=None, api=github):
         if args.repeat_findings is not None:
             if args.pr or args.format == "table" or args.repeat_findings < 1:
                 parser.error("--repeat-findings takes one positive PR number and returns JSON")
-            path = f"repos/{REPO}/pulls/{args.repeat_findings}/comments?sort=created&direction=asc"
-            print(json.dumps(repeat_findings(pages(api, path)), indent=2))
+            print(json.dumps(repeated_findings(api, REPO, args.repeat_findings), indent=2))
             return 0
         since = args.since.isoformat()
         rows = collect(api, since, args.pr)

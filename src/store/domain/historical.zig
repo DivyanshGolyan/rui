@@ -1748,13 +1748,13 @@ fn entriesSql(comptime paging: Paging) []const u8 {
             "page_calls AS (SELECT earlier.session_ref,earlier.settings_revision,earlier.admission_position,earlier.tool_set_id," ++
             "earlier.operation_id,earlier.effort_source_revision,earlier.previous_reasoning_effort,earlier.reasoning_effort," ++ previous ++ " AS previous_tool_set " ++
             page_calls_from ++ call_where ++ page_calls_revision ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
-            "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
-            "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") ",
+            "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries CROSS JOIN model_call current ON current.operation_id=?1 " ++
+            "CROSS JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") ",
     };
     const entries = switch (paging) {
         .scan => entry_from ++ entry_columns_joins ++ entry_where,
-        .seek => "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
-            "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++
+        .seek => "FROM page_entries CROSS JOIN model_call current ON current.operation_id=?1 " ++
+            "CROSS JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++
             "LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id " ++ entry_columns_joins,
     };
     const calls = switch (paging) {
@@ -1786,8 +1786,8 @@ const result_rows_sql = std.fmt.comptimePrint("SELECT page_result.result_positio
     ",NULL,NULL,NULL,item.item_kind," ++ served_consistent_sql ++ nullColumns(7) ++ "," ++ pageBytesSql("content", "bytes") ++ ",source.operation_id,NULL,item.source_item_ordinal" ++
     nullColumns(6 + 6 * 2) ++ "," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ nullColumns(6 * 3) ++
     ",tool_call.call_ordinal,source.output_item_count,action.action_id IS NULL " ++
-    "FROM page_results page_result JOIN model_call current ON current.operation_id=?1 " ++
-    "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_result.result_position " ++
+    "FROM page_results page_result CROSS JOIN model_call current ON current.operation_id=?1 " ++
+    "CROSS JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_result.result_position " ++
     "JOIN model_call source ON source.operation_id=e.source_operation_id " ++
     "JOIN conversation_entry item @index(conversation_entry_item) ON item.source_operation_id=source.operation_id AND item.source_item_ordinal=page_result.result_ordinal " ++
     groupResultJoins("content");

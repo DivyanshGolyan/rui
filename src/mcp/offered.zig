@@ -239,10 +239,6 @@ pub const Pending = struct {
         return self.listing.entries();
     }
 
-    pub fn ttlMs(self: *const Pending) ?u64 {
-        return self.listing.ttlMs();
-    }
-
     pub fn needsAuthentication(self: *Pending) bool {
         return self.listing.needsAuthentication();
     }

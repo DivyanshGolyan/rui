@@ -162,6 +162,15 @@ class PrepushTest(unittest.TestCase):
                     self.assertIn("tests/ci: test_verify_rui_map.py", commands)
                     self.assertIn("test_verify_rui_map.py", commands["tests/ci: test_verify_rui_map.py"])
 
+    def test_skill_and_source_changes_select_the_skill_name_test(self):
+        for path in (".claude/skills/verify-example/SKILL.md", ".claude/skills/verify-rui/features/frames.md",
+                     "src/store/Store.zig", "tests/formal/example/Example.tla"):
+            for deleted in ((), (path,)):
+                with self.subTest(path=path, deleted=deleted):
+                    self.commands([path], deleted=deleted)
+                    checks = dict(prepush.checks([path], AVAILABLE, "BASE", "default"))
+                    self.assertIn("test_skill_names.py", checks["tests/ci: test_skill_names.py"])
+
     def test_upgrade_fixture_changes_select_their_existing_policy_consumers(self):
         for path, consumer in (
             ("tests/integration/previous_release_upgrade.py", "test_previous_release_upgrade.py"),

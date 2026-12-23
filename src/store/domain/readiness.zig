@@ -74,7 +74,7 @@ fn readOpen(reader: anytype, visitor: anytype) void {
 }
 
 const action_stops_selected = "selecting.command_key IS NOT NULL AS selected," ++ rules.render(action_domain.directStop("action")) ++ " AS direct";
-const action_stops_joins = "LEFT JOIN command selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
+const action_stops_joins = "LEFT JOIN command selecting @index(command_stop_turn) ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
 
 const unstarted_calls = rsql.Read(.{
     .loop_debt = true,
