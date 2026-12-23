@@ -59,7 +59,7 @@ Runs each state in `scripts/frames.json` on a plain PTY, with libghostty-vt obse
 
 ## Prove a UI PR
 
-Put a line `Screens: state-a, state-b` in the PR body, with the changed screens' states from the [feature map](features/README.md). On every push of a ready PR, CI's Screens workflow builds the head, captures those states (`frames --jobs`, each state in its own run) and publishes them as the comment admission reads. Editing the line recaptures. To look before pushing:
+Put a line `Screens: state-a, state-b` in the PR body, with the changed screens' states from the [feature map](features/README.md). On every push of a ready PR from a branch of this repository (not a fork), CI's Screens workflow builds the head, captures those states (`frames --jobs`, each state in its own run) and publishes them as the comment admission reads. Editing the line recaptures. To look before pushing:
 
 ```sh
 V=.claude/skills/verify-rui/scripts/verify-rui
