@@ -7,6 +7,8 @@ CONSTANTS
     Actions,     \* the Session's Actions that may run in background
     Credits,     \* the Host's custody credits
     AppActions,  \* the Actions that call an app tool: offered, then claimed by an app line
+    SafeActions, \* the app calls whose tool may be replayed after its claimant is lost
+    Restarts,    \* how often a safe call may be offered again
     \* Mutations that remove a guard #1550 has. All FALSE describes it.
     BreakStoppedCheck,   \* Final.admit ignores `stopped`
     BreakResolvedGuard,  \* a Resolution may be written twice
@@ -30,12 +32,13 @@ VARIABLES
     lineUp,      \* that line is open
     claimLine,   \* [Actions -> Nat]: the line whose claim holds the call (0: none)
     claims,      \* [Actions -> Nat]: claims written
+    offeredAgain, \* [Actions -> Nat]: times a lost claim was offered again
     liveCutOff   \* history: a cut-off ended a claim whose line was still open
 
 vars == <<phase, orphan, admitted, resolutions, nextId, stopCut, actStopped,
           stopAsked, turnOpen, hostUp, waiter, appBg, line, lineUp,
-          claimLine, claims, liveCutOff>>
-appVars == <<appBg, line, lineUp, claimLine, claims, liveCutOff>>
+          claimLine, claims, offeredAgain, liveCutOff>>
+appVars == <<appBg, line, lineUp, claimLine, claims, offeredAgain, liveCutOff>>
 
 Held == Cardinality({a \in Actions : phase[a] \in {"fg", "bg"}})
         + (IF waiter = "running" THEN 1 ELSE 0)
@@ -55,6 +58,7 @@ Init ==
     /\ line = 1 /\ lineUp = TRUE
     /\ claimLine = [a \in Actions |-> 0]
     /\ claims = [a \in Actions |-> 0]
+    /\ offeredAgain = [a \in Actions |-> 0]
     /\ liveCutOff = FALSE
 
 (* A model request in the Turn calls a tool: an Attempt takes a credit.    *)
@@ -77,7 +81,7 @@ PromoteApp(a) ==
     /\ hostUp /\ phase[a] \in {"offered", "claimed"} /\ ~actStopped[a] /\ ~orphan[a] /\ ~appBg[a]
     /\ appBg' = [appBg EXCEPT ![a] = TRUE]
     /\ UNCHANGED <<phase, orphan, admitted, resolutions, nextId, stopCut, actStopped,
-                   stopAsked, turnOpen, hostUp, waiter, line, lineUp, claimLine, claims, liveCutOff>>
+                   stopAsked, turnOpen, hostUp, waiter, line, lineUp, claimLine, claims, offeredAgain, liveCutOff>>
 
 (* Final.admit inside the Resolution's transaction.                       *)
 StoppedForAdmit(a) ==
@@ -135,19 +139,30 @@ HostDies ==
     /\ waiter' = IF waiter = "running" THEN "done" ELSE waiter
     /\ lineUp' = FALSE
     /\ UNCHANGED <<phase, admitted, resolutions, nextId, stopCut, actStopped,
-                   stopAsked, appBg, line, claimLine, claims, liveCutOff>>
+                   stopAsked, appBg, line, claimLine, claims, offeredAgain, liveCutOff>>
 
 HostStarts ==
     /\ ~hostUp /\ hostUp' = TRUE
     /\ UNCHANGED <<phase, orphan, admitted, resolutions, nextId, stopCut,
                    actStopped, stopAsked, turnOpen, waiter>> /\ UNCHANGED appVars
 
-(* RecoverUncertain: an indeterminate Resolution, never a retry.          *)
+(* app_call.decide: a safe call with restarts left is offered again under  *)
+(* its own Action, unless a stop covers it.                                *)
+OffersAgain(a) == a \in SafeActions /\ offeredAgain[a] < Restarts /\ ~actStopped[a]
+OfferAgain(a) ==
+    /\ phase' = [phase EXCEPT ![a] = "offered"]
+    /\ claimLine' = [claimLine EXCEPT ![a] = 0]
+    /\ offeredAgain' = [offeredAgain EXCEPT ![a] = offeredAgain[a] + 1]
+    /\ UNCHANGED <<admitted, resolutions, nextId>>
+
+(* RecoverUncertain: a final Resolution, or a safe app call offered again. *)
 Recover(a) ==
     /\ hostUp /\ orphan[a] /\ phase[a] \in {"fg", "bg", "claimed"}
-    /\ Resolve(a)
+    /\ IF OffersAgain(a) THEN OfferAgain(a)
+       ELSE Resolve(a) /\ UNCHANGED <<claimLine, offeredAgain>>
     /\ orphan' = [orphan EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<stopCut, actStopped, stopAsked, turnOpen, hostUp, waiter>> /\ UNCHANGED appVars
+    /\ UNCHANGED <<stopCut, actStopped, stopAsked, turnOpen, hostUp, waiter,
+                   appBg, line, lineUp, claims, liveCutOff>>
 
 (* StopSession on this Session: command with both cutoffs; the       *)
 (* selected Turn ends. Running calls then settle as stopped.               *)
@@ -230,7 +245,7 @@ AppClaim(a) ==
     /\ claimLine' = [claimLine EXCEPT ![a] = line]
     /\ claims' = [claims EXCEPT ![a] = claims[a] + 1]
     /\ UNCHANGED <<orphan, admitted, resolutions, nextId, stopCut, actStopped,
-                   stopAsked, turnOpen, hostUp, waiter, appBg, line, lineUp, liveCutOff>>
+                   stopAsked, turnOpen, hostUp, waiter, appBg, line, lineUp, offeredAgain, liveCutOff>>
 
 (* The claimant's answer settles only while its handle holds the call.    *)
 AppAnswer(a) ==
@@ -251,22 +266,24 @@ AppExpire(a) ==
 LineCloses ==
     /\ hostUp /\ lineUp /\ lineUp' = FALSE
     /\ UNCHANGED <<phase, orphan, admitted, resolutions, nextId, stopCut, actStopped,
-                   stopAsked, turnOpen, hostUp, waiter, appBg, line, claimLine, claims, liveCutOff>>
+                   stopAsked, turnOpen, hostUp, waiter, appBg, line, claimLine, claims, offeredAgain, liveCutOff>>
 
 LineOpens ==
     /\ hostUp /\ ~lineUp /\ line < 3
     /\ lineUp' = TRUE /\ line' = line + 1
     /\ UNCHANGED <<phase, orphan, admitted, resolutions, nextId, stopCut, actStopped,
-                   stopAsked, turnOpen, hostUp, waiter, appBg, claimLine, claims, liveCutOff>>
+                   stopAsked, turnOpen, hostUp, waiter, appBg, claimLine, claims, offeredAgain, liveCutOff>>
 
-(* RecoverUncertain .closed: ends a claim whose line is no longer open.   *)
+(* RecoverUncertain .closed: ends a claim whose line is no longer open,   *)
+(* or offers a safe call again.                                           *)
 CutOff(a) ==
     /\ hostUp /\ phase[a] = "claimed" /\ ~orphan[a]
     /\ (claimLine[a] # line \/ ~lineUp) \/ BreakOpenLineCheck
-    /\ Resolve(a)
+    /\ IF OffersAgain(a) THEN OfferAgain(a)
+       ELSE Resolve(a) /\ UNCHANGED <<claimLine, offeredAgain>>
     /\ liveCutOff' = (liveCutOff \/ (lineUp /\ claimLine[a] = line))
     /\ UNCHANGED <<orphan, stopCut, actStopped, stopAsked, turnOpen,
-                   hostUp, waiter, appBg, line, lineUp, claimLine, claims>>
+                   hostUp, waiter, appBg, line, lineUp, claims>>
 
 LocalWork ==
     \/ \E a \in Actions : Dispatch(a) \/ Promote(a) \/ Settle(a) \/ Recover(a) \/ StopAction(a)
@@ -299,8 +316,10 @@ ResolvedOnce == \A a \in Actions : resolutions[a] <= 1
 \* local stop committed or the Action was stopped.
 StopWins == \A i \in admitted : i.bound => ~i.afterStop
 
-\* An app call is claimed at most once: the first claim wins.
-ClaimedOnce == \A a \in Actions : claims[a] <= 1
+\* Each offer of an app call is claimed at most once: the first claim wins.
+\* Only a safe call is offered again, and only after its claimant was lost.
+ClaimedOnce == \A a \in Actions : /\ claims[a] <= 1 + offeredAgain[a]
+                                 /\ offeredAgain[a] <= (IF a \in SafeActions THEN Restarts ELSE 0)
 
 \* The cut-off sweep never ends a claim whose line is still open.
 NoLiveCutOff == ~liveCutOff

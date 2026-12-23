@@ -102,6 +102,7 @@ MUTATIONS = (
     (SESSION, "BreakQuiet", "Close.cfg", "OnlyActivity"),
     (SESSION, "BreakWake", "Close.cfg", "OrdinaryInput"),
     (SESSION, "BreakProof", "Archive.cfg", "Proof"),
+    (SESSION, "BreakCustody", "Archive.cfg", "a temporal property"),
     (BACKGROUND, "BreakResolvedGuard", "Pr1550.cfg", "ResolvedOnce"),
     (BACKGROUND, "BreakClaimOnce", "AppCalls.cfg", "ClaimedOnce"),
     (BACKGROUND, "BreakOpenLineCheck", "AppCalls.cfg", "NoLiveCutOff"),
