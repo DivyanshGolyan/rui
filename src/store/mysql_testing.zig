@@ -339,32 +339,74 @@ pub fn rawExec(storage: *Store, sql: []const u8) !void {
     try run(sql);
 }
 
+const history_tables = .{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command" };
+
 pub fn historyStatistics(storage: *Store, comptime freeze: bool) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
     const options = if (freeze) " STATS_PERSISTENT=1, STATS_AUTO_RECALC=0" else " STATS_PERSISTENT=DEFAULT, STATS_AUTO_RECALC=DEFAULT";
-    inline for (.{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command" }) |table| try run("ALTER TABLE " ++ table ++ options);
+    inline for (history_tables) |table| try run("ALTER TABLE " ++ table ++ options);
 }
 
-pub fn reopenPublications(storage: *Store) !void {
-    mutex.lockUncancelable(std.testing.io);
-    defer mutex.unlock(std.testing.io);
-    try use(storage);
-    try run("FLUSH TABLES conversation_entry, model_output_item, command");
-    try run("SELECT 1 FROM conversation_entry, model_output_item, command LIMIT 0");
+fn historyTableList() []const u8 {
+    var text: []const u8 = "";
+    inline for (history_tables) |table| text = text ++ (if (text.len == 0) "" else ",") ++ table;
+    return text;
+}
+
+pub const ActivityTables = struct {
+    peer: ?*wire.Connection = null,
+
+    pub fn hold(storage: *Store, reopen: enum { none, calls, history }) !ActivityTables {
+        if (storage.kind() != .mysql) return .{};
+        const peer = try std.testing.allocator.create(wire.Connection);
+        errdefer std.testing.allocator.destroy(peer);
+        try openPeer(storage, peer);
+        errdefer peer.close();
+        if (reopen != .none) {
+            try peer.query(if (reopen == .calls) "FLUSH TABLES model_call" else "FLUSH TABLES " ++ comptime historyTableList());
+            try drain(peer, null);
+        }
+        try peer.query("LOCK TABLES " ++ comptime tableList(" READ"));
+        try drain(peer, null);
+        return .{ .peer = peer };
+    }
+
+    pub fn warmMetadata(storage: *Store) !void {
+        const statement = comptime blk: {
+            var text: []const u8 = "";
+            for (schema.objects(.mysql)) |object| if (object.kind == .table) {
+                text = text ++ "SELECT 1 FROM " ++ object.name ++ " LIMIT 0;";
+            };
+            break :blk text;
+        };
+        const source = &engineOf(storage.testingLane()).mysql.state.connection;
+        try source.query(statement);
+        try drain(source, null);
+    }
+
+    pub fn reads(storage: *Store) !u64 {
+        return rootU64("SELECT COALESCE(SUM(COUNT_READ),0) FROM performance_schema.table_io_waits_summary_by_table WHERE OBJECT_SCHEMA='{s}'", .{database(storage)});
+    }
+
+    pub fn release(self: ActivityTables) void {
+        const peer = self.peer orelse return;
+        peer.close();
+        std.testing.allocator.destroy(peer);
+    }
+};
+
+fn tableList(comptime suffix: []const u8) []const u8 {
+    var text: []const u8 = "";
+    for (schema.objects(.mysql)) |object| if (object.kind == .table) {
+        text = text ++ (if (text.len == 0) "" else ",") ++ object.name ++ suffix;
+    };
+    return text;
 }
 
 pub fn analyzeTables(storage: *Store) !void {
-    const statement = comptime blk: {
-        var text: []const u8 = "ANALYZE TABLE ";
-        var first = true;
-        for (schema.objects(.mysql)) |object| if (object.kind == .table) {
-            text = text ++ (if (first) "" else ",") ++ object.name;
-            first = false;
-        };
-        break :blk text;
-    };
+    const statement = "ANALYZE TABLE " ++ comptime tableList("");
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);

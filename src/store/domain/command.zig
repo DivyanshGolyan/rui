@@ -2746,8 +2746,8 @@ const pin_request = rsql.Read(.{
 });
 
 pub fn latestTurnFromSql(comptime session: []const u8) []const u8 {
-    return "FROM turn t @index(turn_session_latest) JOIN model_call o ON o.operation_id=t.operation_id " ++
-        "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1";
+    return "FROM turn t @index(turn_session_latest) LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
+        "WHERE t.session_ref=" ++ session ++ " AND @same(o.operation_id,t.operation_id) ORDER BY t.turn_id DESC LIMIT 1";
 }
 
 pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) []const u8 {
@@ -2966,14 +2966,14 @@ const interruption_operation = rsql.Read(.{
 });
 
 pub fn pendingAdmissionAfterStop(comptime session: rules.Expr) rules.Expr {
-    return rules.of("EXISTS(SELECT 1 FROM admission WHERE session_ref={session} AND turn_id IS NULL AND admission_id>coalesce({cutoff},0))", .{ .session = session, .cutoff = newestStopCutoff(session) });
+    return rules.of("(SELECT admitted_at FROM admission @index(admission_session_order) WHERE session_ref={session} AND turn_id IS NULL AND admission_id>coalesce({cutoff},0) LIMIT 1) IS NOT NULL", .{ .session = session, .cutoff = newestStopCutoff(session) });
 }
 
 test "stop cutoff and pending-after-stop rules render the text the stop statements were built from" {
     try std.testing.expectEqualStrings("SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1", session_stop_cutoff_sql);
     try std.testing.expectEqualStrings("(SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1)", comptime rules.render(newestStopCutoff(rules.of("work_session.session_ref", .{}))));
-    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))));
-    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM admission WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("work_session.session_ref", .{}))));
+    try std.testing.expectEqualStrings("(SELECT admitted_at FROM admission @index(admission_session_order) WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0) LIMIT 1) IS NOT NULL", comptime rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))));
+    try std.testing.expectEqualStrings("(SELECT admitted_at FROM admission @index(admission_session_order) WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0) LIMIT 1) IS NOT NULL", comptime rules.render(pendingAdmissionAfterStop(rules.of("work_session.session_ref", .{}))));
 }
 
 const applicable_pending = rsql.Read(.{

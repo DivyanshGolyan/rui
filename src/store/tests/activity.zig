@@ -1560,6 +1560,8 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
             try opening.session.set(session.slice());
             for (std.enums.values(Stats), &cost) |stats, *sample| {
                 try stats.apply(&storage);
+                const tables = try Stats.ActivityTables.hold(&storage, if (stats == .analyzed) .none else if (engine.rerun) .history else .calls);
+                defer tables.release();
                 const warm = try store_core.activityPageForTesting(&storage, opening);
                 var forward: protocol.ActivityPage = .{ .end = warm.end, .position = tail - 1 };
                 try forward.session.set(session.slice());
@@ -2890,7 +2892,10 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     "SELECT value+1000000,3,?2,zeroblob(32),1,'accepted',0,0,value+1000000,?2,1,0,?3+value,1,0 FROM sequence", .{ calls, session.slice(), end + 1 });
                 try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + calls + 2, session.slice() });
                 try store_testing.reloadIdentities(&storage);
-                if (engine.rerun) try store_testing.HistoryStats.reopenPublications(&storage);
+                const Tables = store_testing.HistoryStats.ActivityTables;
+                const tables = try Tables.hold(&storage, if (engine.rerun) .history else .none);
+                defer tables.release();
+                if (engine.engine == .mysql) try Tables.warmMetadata(&storage);
                 const conversation = @import("../../activity_read.zig").conversation;
                 for ([_]protocol.ActivityPage{
                     .{ .session = session, .view = .grouped, .limit = 1, .kinds = conversation, .position = end - 1, .end = end },
@@ -2898,16 +2903,23 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .call, .hosted_call, .compacted, .stop }) },
                     .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .assistant, .instruction, .skill, .agents_md, .admission, .received, .approval_requested, .session_changed }) },
                 }) |request| {
+                    const ceiling: u64 = switch (engine.engine) {
+                        .sqlite => 2_000,
+                        .mysql => 120,
+                    };
+                    const before = if (engine.engine == .mysql) try Tables.reads(&storage) else 0;
                     var work: store_testing.ReadWork = .{};
                     try work.begin(engine, &storage);
                     defer work.cancel();
                     const page = try store_core.activityPageForTesting(&storage, request);
                     const units = try work.finish();
-                    const ceiling: u64 = switch (engine.engine) {
-                        .sqlite => 2_000,
-                        .mysql => 120,
-                    };
+                    errdefer std.debug.print("page of {d} calls, {t} at {d}, {d} work units\n", .{ calls, request.view, request.position, units });
                     try std.testing.expect(units > 0 and units <= ceiling);
+                    if (engine.engine == .mysql) {
+                        const reads = try Tables.reads(&storage) - before;
+                        errdefer std.debug.print("page of {d} calls, {t} at {d}, {d} table reads\n", .{ calls, request.view, request.position, reads });
+                        try std.testing.expect(reads > 0 and reads <= ceiling);
+                    }
                     if (request.view == .raw or request.position == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
                         try std.testing.expectEqual(1, ActivityRow.count(&page));
                         try std.testing.expectEqual(calls, ActivityRow.at(&page, 0).steps.count);
@@ -2942,6 +2954,7 @@ test "grouped Activity charges only the requested details of a settled batch" {
             const end = try store_testing.queryU64(&storage, "SELECT max(acceptance_position) FROM model_output_item", .{});
             var request: protocol.ActivityPage = .{ .view = .grouped, .end = end, .position = end - 1 };
             try request.session.set(session.slice());
+            if (engine.engine == .mysql) try store_testing.HistoryStats.ActivityTables.warmMetadata(&storage);
             const summary = try readBounded(&storage, engine, request);
             try std.testing.expectEqual(calls.len, ActivityRow.at(&summary, 0).steps.count);
             try std.testing.expectEqual(0, summary.count);
@@ -2985,6 +2998,7 @@ test "grouped Activity charges only the requested details of a settled batch" {
                 .sqlite => if (request.view == .expanded) 10_000 else 2_500,
                 .mysql => if (request.view == .expanded) 600 else 160,
             };
+            errdefer std.debug.print("{t} {t} page at {d}, {d} work units, ceiling {d}\n", .{ request.view, request.direction, request.position, units, ceiling });
             try std.testing.expect(units > 0 and units <= ceiling);
             return page;
         }

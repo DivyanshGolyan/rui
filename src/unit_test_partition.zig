@@ -42,6 +42,13 @@ pub fn exclusive(name: []const u8) bool {
         "store.mysql_testing.test.store.mysql obligation reconciliation reads stay flat in completed Turn history",
         "store.engine_contract.test.SH-2 a COMMIT whose answer was lost is saved once or not at all, and the caller is told which",
         "store.tests.session_list.test.SL-1: Session list rolls up eligible descendants beyond the page",
+        "store.tests.activity.test.a forward one-row page of a person's Messages costs the same steps past 10 or 10,000 tool groups, in rounds",
+        "store.tests.activity.test.an Activity page keeps its rounds and bounds its work as history grows",
+        "store.tests.activity.test.grouped Activity batch work stays bounded when one publication has many ordinals",
+        "store.tests.activity.test.grouped Activity charges only the requested details of a settled batch",
+        "store.tests.mail.test.Session mail discovery and head lookup stay flat behind ten thousand delivered addresses",
+        "store.tests.model_admission.test.model admission work for pressure and effort stays within the history budget",
+        "store.tests.model_admission.test.model admission work stays bounded for one and sixteen Sessions with covered history",
     };
     for (isolated) |test_name| if (std.mem.eql(u8, name, test_name)) return true;
     const prefix = "store.mysql_testing.test.";
