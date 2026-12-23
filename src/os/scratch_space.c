@@ -10,7 +10,9 @@
 #include <sys/vfs.h>
 #endif
 
-int rui_scratch_space(const char *path, uint64_t *available, int *memory) {
+#define LINKED_INTO_BOTH_RELEASE_HALVES __attribute__((weak))
+
+LINKED_INTO_BOTH_RELEASE_HALVES int rui_scratch_space(const char *path, uint64_t *available, int *memory) {
     struct statfs stats;
     if (statfs(path, &stats) != 0) return errno;
 #if defined(__APPLE__)
