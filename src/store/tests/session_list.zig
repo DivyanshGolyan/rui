@@ -2043,8 +2043,10 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
         if (!DamagedListing.broken(index)) {
             healthy[total] = id.*;
             total += 1;
-        } else if (listing.archived())
+        } else if (listing.archived() and index % 2 == 0)
             try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{id})
+        else if (listing.archived())
+            try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_seq=(SELECT archive_seq FROM session WHERE session_ref=?1)", .{id})
         else if (index % 2 == 0)
             try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{id})
         else

@@ -135,13 +135,13 @@ const workspace_list_page = rsql.Read(.{
 
 const workspace_key = configuration_domain.workspace_key;
 
-const LiveCandidates = struct {
+const Candidates = struct {
     refs: [list_limit]change_ring.Id = undefined,
     seqs: [list_limit]u64 = undefined,
     count: usize = 0,
     failure: ?error{CorruptStore} = null,
 
-    pub fn visit(self: *LiveCandidates, row: *const ListPage.Row) bool {
+    pub fn visit(self: *Candidates, row: *const ListPage.Row) bool {
         if (self.count == list_limit) return false;
         const ref = row.session_ref.slice();
         if (ref.len != change_ring.id_bytes) {
@@ -155,31 +155,40 @@ const LiveCandidates = struct {
     }
 };
 
-const LivePages = struct {
-    active: LiveCandidates = .{},
-    turn: LiveCandidates = .{},
-    action: LiveCandidates = .{},
+const CandidateLists = struct {
+    active: Candidates = .{},
+    turn: Candidates = .{},
+    action: Candidates = .{},
 };
 
-fn mergeLive(live: *const LivePages, page: *ListPage) !void {
-    if (live.active.failure) |err| return err;
-    if (live.turn.failure) |err| return err;
-    if (live.action.failure) |err| return err;
-    const lists = [_]*const LiveCandidates{ &live.active, &live.turn, &live.action };
+fn mergeCandidates(queried: *const CandidateLists, page: *ListPage, host: anytype) !bool {
+    if (queried.active.failure) |err| return err;
+    if (queried.turn.failure) |err| return err;
+    if (queried.action.failure) |err| return err;
+    const lists = [_]*const Candidates{ &queried.active, &queried.turn, &queried.action };
     var cursor = [_]usize{ 0, 0, 0 };
     while (true) {
         var chosen: ?usize = null;
         for (lists, 0..) |list, index| {
-            if (cursor[index] == list.count) continue;
+            if (cursor[index] == list.count) {
+                if (list.count == list_limit) return page.skipped;
+                continue;
+            }
             if (chosen == null or list.seqs[cursor[index]] < lists[chosen.?].seqs[cursor[chosen.?]]) chosen = index;
         }
-        const index = chosen orelse break;
+        const index = chosen orelse return false;
         const seq = lists[index].seqs[cursor[index]];
-        if (!(page.count > 0 and seq == page.last)) {
-            const slot = page.nextSlot(seq) orelse break;
-            slot.* = lists[index].refs[cursor[index]];
-            page.last = seq;
-            page.count += 1;
+        const id = lists[index].refs[cursor[index]];
+        if (seq != page.seen) {
+            if (host.isDamaged(id)) {
+                page.skipped = true;
+            } else {
+                const slot = page.nextSlot(seq) orelse return false;
+                slot.* = id;
+                page.last = seq;
+                page.count += 1;
+            }
+            page.seen = seq;
         }
         cursor[index] += 1;
     }
@@ -191,8 +200,9 @@ const ListPage = struct {
     refs: [session_list.session_list_page_size]change_ring.Id = undefined,
     count: usize = 0,
     last: u64 = 0,
+    seen: u64 = 0,
+    skipped: bool = false,
     more: bool = false,
-    failure: ?error{CorruptStore} = null,
     maximum: reads_domain.First(list_ceiling.Row) = .{},
 
     fn nextSlot(page: *ListPage, seq: u64) ?*change_ring.Id {
@@ -202,37 +212,25 @@ const ListPage = struct {
         page.more = true;
         return null;
     }
-
-    pub fn visit(page: *ListPage, row: *const Row) bool {
-        const slot = page.nextSlot(row.created_seq.get()) orelse return false;
-        const ref = row.session_ref.slice();
-        if (ref.len != change_ring.id_bytes) {
-            page.failure = error.CorruptStore;
-            return false;
-        }
-        slot.* = ref[0..change_ring.id_bytes].*;
-        page.last = row.created_seq.get();
-        page.count += 1;
-        return true;
-    }
 };
 
 test "the first list page ignores later publications before deciding whether there is another page" {
     const width = session_list.session_list_page_size;
+    const Undamaged = struct {
+        fn isDamaged(_: @This(), _: change_ring.Id) bool {
+            return false;
+        }
+    };
     var page: ListPage = .{ .maximum = .{ .row = .{ .ceiling = width } } };
-    var merged = page;
-    var live: LivePages = .{};
+    var queried: CandidateLists = .{};
     for (1..width + 2) |seq| {
         const row: ListPage.Row = .{ .created_seq = .of(seq), .session_ref = try .from("d8mv7p") };
-        try std.testing.expectEqual(seq <= width, page.visit(&row));
-        try std.testing.expect(live.active.visit(&row));
+        try std.testing.expect(queried.active.visit(&row));
     }
-    try mergeLive(&live, &merged);
-    for ([_]*const ListPage{ &page, &merged }) |result| {
-        try std.testing.expectEqual(width, result.count);
-        try std.testing.expectEqual(width, result.last);
-        try std.testing.expect(!result.more);
-    }
+    try std.testing.expect(!try mergeCandidates(&queried, &page, Undamaged{}));
+    try std.testing.expectEqual(width, page.count);
+    try std.testing.expectEqual(width, page.last);
+    try std.testing.expect(!page.more);
 }
 
 const retry_crossings = rsql.Read(.{
@@ -314,7 +312,7 @@ const archived_columns = "session.archive_seq,session.session_ref,ostop.stopped_
 const ArchivedWindowRow = struct {
     archive_seq: rsql.Positive,
     session_ref: SessionText,
-    stopped_at: rsql.Positive,
+    stopped_at: ?rsql.Positive,
     label: ?Bounded(tool_presentation.max_label_bytes),
     first_admission: ?rsql.Positive,
     first_position: ?rsql.Positive,
@@ -373,26 +371,40 @@ const ArchivedPage = struct {
         page.failure = null;
     }
 
-    fn settle(page: *ArchivedPage, size: usize) error{CorruptStore}!bool {
-        if (page.failure) |err| return err;
-        const beyond = page.count > size;
-        page.count = @min(page.count, size);
-        return beyond;
-    }
-
-    fn leaveOutDamaged(page: *ArchivedPage, a: anytype) !void {
-        var kept: usize = 0;
-        for (page.held(), 0..) |*row, index| {
+    fn leaveOutDamaged(page: *ArchivedPage, a: anytype, from: usize) !void {
+        var kept = from;
+        for (page.rows[from..page.count]) |*row| {
             const id = row.session_ref.slice()[0..change_ring.id_bytes].*;
             if (a.lane.host.isDamaged(id)) continue;
-            _ = report_domain.firstMessage(row) catch |err| {
+            checkArchivedRow(row) catch |err| {
                 try a.lane.host.setAside(id, err, list_operation);
                 continue;
             };
-            if (kept != index) page.rows[kept] = row.*;
+            page.rows[kept] = row.*;
             kept += 1;
         }
         page.count = kept;
+    }
+
+    fn fill(page: *ArchivedPage, a: anytype, comptime statement: type, from: u64, size: usize) !bool {
+        var key = from;
+        while (true) {
+            const kept = page.count;
+            const wanted = size + 1 - kept;
+            var args: statement.Args = undefined;
+            args.limit = wanted;
+            @field(args, @typeInfo(statement.Args).@"struct".field_names[0]) = key;
+            a.readEach(statement, args, wanted, page);
+            try store_access.runAs(a, error.SessionReadFailed);
+            if (page.failure) |err| return err;
+            const fetched = page.count - kept;
+            if (fetched != 0) key = page.rows[page.count - 1].archive_seq.get();
+            try page.leaveOutDamaged(a, kept);
+            if (fetched < wanted or page.count > size) break;
+        }
+        const beyond = page.count > size;
+        page.count = @min(page.count, size);
+        return beyond;
     }
 
     fn held(page: *ArchivedPage) []ArchivedWindowRow {
@@ -404,6 +416,11 @@ const ArchivedPage = struct {
         return .{ .first = page.rows[0].archive_seq.get(), .last = page.rows[page.count - 1].archive_seq.get() };
     }
 };
+
+fn checkArchivedRow(row: *const ArchivedWindowRow) error{CorruptStore}!void {
+    if (row.stopped_at == null) return error.CorruptStore;
+    _ = try report_domain.firstMessage(row);
+}
 
 fn firstPrefix(blob: ?*const rsql.Blob(session_list.max_first_prefix_bytes)) ?[]const u8 {
     const bytes = utf8_validation.completePrefix((blob orelse return null).slice());
@@ -427,26 +444,20 @@ fn readArchivedWindow(a: anytype, window: session_list.ArchivedWindow, generatio
         .head, .below => null,
     };
     if (newest_below) |below| {
-        a.readEach(archived_newest_page, .{ .below = below, .limit = size + 1 }, size + 1, page);
-        try store_access.runAs(a, error.SessionReadFailed);
-        more_below = try page.settle(size);
+        more_below = try page.fill(a, archived_newest_page, below, size);
         more_above = std.meta.activeTag(cursor) == .below;
     } else if (oldest_above) |above| {
-        a.readEach(archived_oldest_page, .{ .above = above, .limit = size + 1 }, size + 1, page);
-        try store_access.runAs(a, error.SessionReadFailed);
-        more_above = try page.settle(size);
+        more_above = try page.fill(a, archived_oldest_page, above, size);
         more_below = std.meta.activeTag(cursor) == .above;
         std.mem.reverse(ArchivedWindowRow, page.held());
     }
-    const edges = page.edges();
-    try page.leaveOutDamaged(a);
     try visitor.head();
     for (page.held()) |*row| {
         row.label = saved_label.labelWords(row.label);
         var values: session_list.ArchivedRow = .{
             .reference = row.session_ref.slice(),
             .archive_seq = row.archive_seq.get(),
-            .stopped_at = row.stopped_at.get(),
+            .stopped_at = row.stopped_at.?.get(),
             .label = if (row.label) |*label| label.slice() else null,
             .first = try report_domain.firstMessage(row),
             .first_prefix = firstPrefix(if (row.first_prefix) |*prefix| prefix else null),
@@ -457,8 +468,8 @@ fn readArchivedWindow(a: anytype, window: session_list.ArchivedWindow, generatio
     const since = (change_ring.Token{ .instance = a.lane.host.instance, .generation = generation }).format(&token);
     try visitor.tail(.{ .window = .{
         .since = since,
-        .first = edges.first,
-        .last = edges.last,
+        .first = page.edges().first,
+        .last = page.edges().last,
         .more_above = more_above,
         .more_below = more_below,
     } });
@@ -467,7 +478,7 @@ fn readArchivedWindow(a: anytype, window: session_list.ArchivedWindow, generatio
 pub const Scratch = struct {
     archived: ArchivedPage = .{},
     page: ListPage = .{},
-    live: LivePages = .{},
+    queried: CandidateLists = .{},
     changed: [change_ring.capacity]change_ring.Id = undefined,
     list_rows: ListRows = .{},
     work_rows: report_domain.WorkRows = .{},
@@ -484,26 +495,36 @@ pub fn readSessionList(a: anytype, request: *const session_list.ListSessions, sc
     }
 }
 
-fn readAllSessions(a: anytype, request: *const session_list.ListSessions, generation: u64, scratch: *Scratch, visitor: anytype) !void {
+fn selectSessions(a: anytype, request: *const session_list.ListSessions, page: *ListPage, queried: *CandidateLists) !void {
     const bound: u64 = if (request.after == 0) std.math.maxInt(i64) else request.ceiling;
-    const page = &scratch.page;
-    const live = &scratch.live;
     page.* = .{};
-    live.* = .{};
     if (request.after == 0) a.readEach(list_ceiling, .{}, 1, &page.maximum) else page.maximum.row = .{ .ceiling = bound };
     const live_tab = request.workspace == null and request.archive == .active;
-    if (request.workspace) |*workspace|
-        a.readEach(workspace_list_page, .{ .after = request.after, .ceiling = bound, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, page)
-    else if (live_tab) {
-        a.readEach(live_active_page, .{ .after = request.after, .ceiling = bound }, list_limit, &live.active);
-        a.readEach(live_turn_page, .{ .after = request.after, .ceiling = bound }, list_limit, &live.turn);
-        a.readEach(live_action_page, .{ .after = request.after, .ceiling = bound }, list_limit, &live.action);
-    } else a.readEach(list_page, .{ .after = request.after, .ceiling = bound, .archive = request.archive }, list_limit, page);
-    try store_access.runAs(a, error.SessionReadFailed);
-    if (live_tab) try mergeLive(live, page);
-    if (page.failure) |err| return err;
+    var after = request.after;
+    while (true) {
+        queried.* = .{};
+        if (request.workspace) |*workspace|
+            a.readEach(workspace_list_page, .{ .after = after, .ceiling = bound, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, &queried.active)
+        else if (live_tab) {
+            a.readEach(live_active_page, .{ .after = after, .ceiling = bound }, list_limit, &queried.active);
+            a.readEach(live_turn_page, .{ .after = after, .ceiling = bound }, list_limit, &queried.turn);
+            a.readEach(live_action_page, .{ .after = after, .ceiling = bound }, list_limit, &queried.action);
+        } else a.readEach(list_page, .{ .after = after, .ceiling = bound, .archive = request.archive }, list_limit, &queried.active);
+        try store_access.runAs(a, error.SessionReadFailed);
+        if (!try mergeCandidates(queried, page, a.lane.host)) return;
+        after = page.seen;
+    }
+}
+
+fn readAllSessions(a: anytype, request: *const session_list.ListSessions, generation: u64, scratch: *Scratch, visitor: anytype) !void {
+    const page = &scratch.page;
+    const now = try readNow(a);
+    while (true) {
+        try selectSessions(a, request, page, &scratch.queried);
+        if (try loadHealthyRows(a, request, scratch, page.refs[0..page.count], now)) break;
+    }
     const ceiling = (page.maximum.row orelse return error.SessionReadFailed).ceiling;
-    try readRows(a, request, scratch, page.refs[0..page.count], visitor);
+    try writeRows(a, scratch, page.count, now, visitor);
     var token: [change_ring.Token.max_bytes]u8 = undefined;
     const since = (change_ring.Token{ .instance = a.lane.host.instance, .generation = generation }).format(&token);
     try visitor.tail(if (page.more)
@@ -555,6 +576,7 @@ fn changedAncestorArgs(seeds: []const change_ring.Id, workspace: ?[]const u8, ar
 }
 
 const ChangedCandidates = struct {
+    host: *const store_core.Store,
     refs: [session_list.session_list_page_size + 1]change_ring.Id = undefined,
     count: usize = 0,
     after: ?*const change_ring.Id,
@@ -562,6 +584,7 @@ const ChangedCandidates = struct {
 
     fn add(self: *ChangedCandidates, ref: *const change_ring.Id) void {
         if (self.after) |after| if (std.mem.order(u8, ref, after) != .gt) return;
+        if (self.host.isDamaged(ref.*)) return;
         var at: usize = 0;
         while (at < self.count and std.mem.order(u8, &self.refs[at], ref) == .lt) : (at += 1) {}
         if (at < self.count and std.mem.eql(u8, &self.refs[at], ref)) return;
@@ -595,24 +618,29 @@ fn readChangedSessions(a: anytype, request: *const session_list.ListSessions, si
     }
     const self = a.lane.host;
     const after: ?*const change_ring.Id = if (request.changed) |*changed| &changed.after_reference else null;
-    var candidates: ChangedCandidates = .{ .after = after };
     const seeds = seeds: {
         const changes = self.lockChanges();
         defer self.unlockChanges();
         break :seeds changes.changed(since, through, workspace, null, &scratch.changed);
     } orelse return readAllSessions(a, request, generation, scratch, visitor);
     const scope: ?[]const u8 = if (request.workspace) |*workspace_scope| workspace_scope.slice() else null;
-    var first: usize = 0;
-    while (first < seeds.len) : (first += session_list.session_list_page_size) {
-        const batch = seeds[first..@min(seeds.len, first + session_list.session_list_page_size)];
-        for (batch) |*seed| candidates.add(seed);
-        a.readEach(changed_ancestors, try changedAncestorArgs(batch, scope, request.archive), std.math.maxInt(u64), &candidates);
+    const now = try readNow(a);
+    var candidates: ChangedCandidates = undefined;
+    while (true) {
+        candidates = .{ .host = self, .after = after };
+        var first: usize = 0;
+        while (first < seeds.len) : (first += session_list.session_list_page_size) {
+            const batch = seeds[first..@min(seeds.len, first + session_list.session_list_page_size)];
+            for (batch) |*seed| candidates.add(seed);
+            a.readEach(changed_ancestors, try changedAncestorArgs(batch, scope, request.archive), std.math.maxInt(u64), &candidates);
+        }
+        if (seeds.len != 0) try runList(a);
+        if (candidates.failure) |err| return err;
+        if (try loadHealthyRows(a, request, scratch, candidates.refs[0..@min(candidates.count, session_list.session_list_page_size)], now)) break;
     }
-    if (seeds.len != 0) try runList(a);
-    if (candidates.failure) |err| return err;
     const changed = candidates.refs[0..candidates.count];
     const count = @min(changed.len, session_list.session_list_page_size);
-    try readRows(a, request, scratch, changed[0..count], visitor);
+    try writeRows(a, scratch, count, now, visitor);
     var token: [change_ring.Token.max_bytes]u8 = undefined;
     const next = (change_ring.Token{ .instance = self.instance, .generation = through }).format(&token);
     try visitor.tail(if (changed.len > count)
@@ -803,20 +831,9 @@ const ListRow = struct {
 };
 
 const ListScratch = struct {
-    refs: [session_list.session_list_page_size]change_ring.Id,
     works: [session_list.session_list_page_size]WorkRead,
     shown: [session_list.session_list_page_size]ShownRow,
     rollups: [session_list.session_list_page_size]Rollup,
-
-    fn healthy(list: *ListScratch, a: anytype, page: []const change_ring.Id) []const change_ring.Id {
-        var count: usize = 0;
-        for (page) |id| {
-            if (a.lane.host.isDamaged(id)) continue;
-            list.refs[count] = id;
-            count += 1;
-        }
-        return list.refs[0..count];
-    }
 };
 
 const ListRows = struct {
@@ -844,17 +861,21 @@ const ListRows = struct {
     }
 };
 
-noinline fn readRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, page: []const change_ring.Id, visitor: anytype) !void {
-    const now_ms = try store_core.readUnixMilliseconds(a.lane.host.io);
-    const now = std.math.cast(u64, now_ms) orelse return error.IntegerOutOfRange;
+fn readNow(a: anytype) !u64 {
+    return std.math.cast(u64, try store_core.readUnixMilliseconds(a.lane.host.io)) orelse error.IntegerOutOfRange;
+}
+
+fn loadHealthyRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, references: []const change_ring.Id, now: u64) !bool {
     const list = a.lane.reportScratch(ListScratch);
-    const references = while (true) {
-        const references = list.healthy(a, page);
-        const fault = try loadRows(a, request, scratch, list, references, now) orelse break references;
-        try setAsideDamaged(a, request, scratch, list, references, now, fault);
-    };
+    const fault = try loadRows(a, request, scratch, list, references, now) orelse return true;
+    try setAsideDamaged(a, request, scratch, list, references, now, fault);
+    return false;
+}
+
+fn writeRows(a: anytype, scratch: *Scratch, count: usize, now: u64, visitor: anytype) !void {
+    const list = a.lane.reportScratch(ListScratch);
     try visitor.head();
-    try readRowSettings(a, list.shown[0..references.len], scratch.list_rows.rows[0..references.len], list.rollups[0..references.len], now, visitor);
+    try readRowSettings(a, list.shown[0..count], scratch.list_rows.rows[0..count], list.rollups[0..count], now, visitor);
 }
 
 const Fault = struct { cause: anyerror, member: ?change_ring.Id = null };

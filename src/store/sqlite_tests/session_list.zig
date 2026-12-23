@@ -349,7 +349,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        _ = try configureTestSession(&storage, "render-order-first");
+        const first = try configureTestSession(&storage, "render-order-first");
         const second = try configureTestSession(&storage, "render-order-second");
         try submitTestMessage(&storage, &tmp, "render-order-input", "render-order-message", second.slice(), "q");
         _ = (try storage.admitNextModelAttempt(.{})).?;
@@ -366,6 +366,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         defer fault.disarm(storage.sqliteDatabase());
         try std.testing.expectError(error.SessionReadFailed, testingSessionList(&storage, &tmp, .{}, &used, 5));
         try std.testing.expect(fault.failed > 0);
+        for ([_][]const u8{ first.slice(), second.slice() }) |session| try std.testing.expect(!storage.isDamaged(session[0..protocol.session_id_bytes].*));
     }
 }
 
