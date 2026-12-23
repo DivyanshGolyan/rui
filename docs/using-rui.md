@@ -27,8 +27,11 @@ Open **Settings › Connections › Add connection** to choose a provider. Signi
 
 Rui saves a new OpenAI key under `openai` when that name is available. If `openai` already uses Responses at the standard OpenAI endpoint, Rui updates only its credential. If a gateway or another format uses that name, Rui leaves it unchanged and picks a free name such as `openai-2`.
 
-Choose **Anthropic API key**, paste the key and select **Save connection**. Restart the Host when prompted to activate the connection. Existing chats keep their original connection and model. **Test connection** sends a small model request that may incur a charge.
-Choose **Custom connection** here to name and configure an endpoint. **Add connection** and **Sign in again** both preserve your existing defaults.
+Choose **Anthropic API key**, paste the key and select **Save connection**. Restart the Host when prompted to activate the connection. Existing chats keep their original connection and model.
+
+Choose **Custom connection** to name and configure an endpoint. Under **Request format › By model**, add, edit or remove model patterns. Rui uses the first match and sends unmatched models to **Other models**. **Add connection** and **Sign in again** both preserve your existing defaults.
+
+**Test connection** samples up to six groups of models. Each model request may incur a charge. Testing existing rules or an Anthropic key sends up to six requests. If a rule fails, **Find formats** can try other formats. Testing a custom connection without rules does this automatically. Either search can send up to **18 model requests** (six groups × three format families). Review the suggested rules before saving.
 
 Open **Settings › Connections** to check usage and reset times.
 Open a ChatGPT connection to choose **Check**, **Sign in again** or **Sign out**. `codex` is the device-code sign-in and `chatgpt` is the browser sign-in. Each local sign-in is shared by the Hosts that use its credential file.

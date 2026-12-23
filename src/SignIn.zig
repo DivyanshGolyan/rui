@@ -2791,7 +2791,6 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
             .label = "Untouched",
             .base_url = "https://sibling.example/v1",
             .credential = .{ .environment = "OTHER_KEY" },
-            .dialect = .@"open-responses/1",
         } }, &failure);
         const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(1024 * 1024));
         const custom = choice == .custom;

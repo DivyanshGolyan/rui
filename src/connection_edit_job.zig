@@ -9,12 +9,20 @@ const Cancellation = @import("client.zig").Cancellation;
 pub const Request = struct {
     name: connection.Name,
     change: ?host.ConnectionChange = null,
+    find: bool = false,
     wiping: WipingAllocator,
     memory: std.heap.ArenaAllocator,
+
+    pub fn forCheck(gpa: std.mem.Allocator, name: connection.Name, change: host.ConnectionChange, find: bool) !*Request {
+        const request = try capture(gpa, name, change);
+        request.find = find;
+        return request;
+    }
 
     pub fn capture(gpa: std.mem.Allocator, name: connection.Name, change: host.ConnectionChange) !*Request {
         const request = try gpa.create(Request);
         request.name = name;
+        request.find = false;
         request.wiping = .{ .backing = gpa };
         request.memory = .init(request.wiping.allocator());
         errdefer request.destroy(gpa);
@@ -24,14 +32,15 @@ pub const Request = struct {
                 .label = try a.dupe(u8, add.label),
                 .base_url = try a.dupe(u8, add.base_url),
                 .credential = try cloneCredential(a, add.credential),
-                .dialect = add.dialect,
+                .formats = try add.formats.copy(a),
+                .list = add.list,
                 .catalog_provider = if (add.catalog_provider) |provider| try a.dupe(u8, provider) else null,
             } },
             .edit => |edit| .{ .edit = .{ .expected = edit.expected, .patch = .{
                 .label = if (edit.patch.label) |label| try a.dupe(u8, label) else null,
                 .base_url = if (edit.patch.base_url) |base_url| try a.dupe(u8, base_url) else null,
                 .credential = if (edit.patch.credential) |credential| try cloneCredential(a, credential) else null,
-                .dialect = edit.patch.dialect,
+                .formats = if (edit.patch.formats) |formats| try formats.copy(a) else null,
                 .catalog_provider = switch (edit.patch.catalog_provider) {
                     .set => |provider| .{ .set = try a.dupe(u8, provider) },
                     .keep, .clear => edit.patch.catalog_provider,
@@ -62,7 +71,7 @@ pub const Request = struct {
     pub fn check(self: *Request, init: std.process.Init, dir: []const u8, cancel: *const Cancellation) !HostLifecycle.DraftCheckOutcome {
         defer self.clear();
         var failure: Failure = undefined;
-        return HostLifecycle.checkDraftConnection(init, dir, self.name, self.change.?, cancel, &failure);
+        return HostLifecycle.checkDraftConnection(init, dir, self.name, self.change.?, self.find, cancel, &failure);
     }
 
     fn executeUsing(self: *Request, init: std.process.Init, dir: []const u8, service: anytype) Result {
@@ -140,7 +149,7 @@ test "Connection edit job captures an edit's request format with its other field
     var provider = "wafer.ai".*;
     const request = try Request.capture(std.testing.allocator, connection.Name.parse("gateway").?, .{ .edit = .{
         .expected = @splat(7),
-        .patch = .{ .label = &label, .dialect = .@"open-responses/1", .catalog_provider = .{ .set = &provider } },
+        .patch = .{ .label = &label, .formats = .{}, .catalog_provider = .{ .set = &provider } },
     } });
     defer request.destroy(std.testing.allocator);
     @memset(&label, 0);
@@ -148,7 +157,7 @@ test "Connection edit job captures an edit's request format with its other field
     const patch = request.change.?.edit.patch;
     try std.testing.expectEqualStrings("wafer.ai", patch.catalog_provider.set);
     try std.testing.expectEqualStrings("Gateway 2", patch.label.?);
-    try std.testing.expectEqual(@as(?connection.Codec, .@"open-responses/1"), patch.dialect);
+    try std.testing.expectEqual(@as(?connection.Codec, .@"open-responses/1"), patch.formats.?.dialects.get(.responses));
 }
 
 test "Connection edit job keeps captured text and confirms uncertainty once without replaying the write" {
@@ -186,12 +195,12 @@ test "Connection edit job keeps captured text and confirms uncertainty once with
             .label = &label,
             .base_url = "https://gateway.example/v1",
             .credential = .{ .pasted_key = &key },
-            .dialect = .@"openai-responses/2",
+            .formats = .single(.@"openai-responses/2"),
         } });
         defer request.destroy(std.testing.allocator);
         @memset(&label, 0);
         @memset(&key, 0);
-        try std.testing.expectEqual(.@"openai-responses/2", request.change.?.add.dialect);
+        try std.testing.expectEqual(.@"openai-responses/2", request.change.?.add.formats.dialects.get(.responses));
         var fake: Fake = .{ .behavior = behavior };
         const result = request.executeUsing(undefined, "/chosen", &fake);
         try std.testing.expectEqual(@as(usize, 1), fake.edit_count);
