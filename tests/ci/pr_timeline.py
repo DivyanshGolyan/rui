@@ -288,6 +288,12 @@ def repeat_findings(comments):
     return list(pairs.values())
 
 
+def repeated_findings(api, repo, number):
+    inline = pages(api, f"repos/{repo}/pulls/{number}/comments?sort=created&direction=asc")
+    posted = posted_findings(pages(api, f"repos/{repo}/issues/{number}/comments?"), number)
+    return repeat_findings(sorted([*inline, *posted], key=lambda finding: instant(finding["created_at"])))
+
+
 def merged_prs(api, since, numbers):
     prefix = f"repos/{REPO}"
     if numbers:
@@ -382,11 +388,7 @@ def main(argv=None, api=github):
         if args.repeat_findings is not None:
             if args.pr or args.format == "table" or args.repeat_findings < 1:
                 parser.error("--repeat-findings takes one positive PR number and returns JSON")
-            number = args.repeat_findings
-            inline = pages(api, f"repos/{REPO}/pulls/{number}/comments?sort=created&direction=asc")
-            posted = posted_findings(pages(api, f"repos/{REPO}/issues/{number}/comments?"), number)
-            findings = sorted([*inline, *posted], key=lambda finding: instant(finding["created_at"]))
-            print(json.dumps(repeat_findings(findings), indent=2))
+            print(json.dumps(repeated_findings(api, REPO, args.repeat_findings), indent=2))
             return 0
         since = args.since.isoformat()
         rows = collect(api, since, args.pr)
