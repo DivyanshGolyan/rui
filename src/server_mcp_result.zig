@@ -88,7 +88,10 @@ fn outcomeEvidence(ending: result_text.Ending, code: result_text.Code) @import("
         .lost => return .{ .primary = .{ .cause = .{ .tool = .disconnected }, .effect = .possible } },
         .timed_out => |timeout| return .{ .primary = .{ .cause = .{ .transport = .timeout }, .effect = if (timeout.sent) .possible else .excluded } },
         .truncated, .oversized => |answer| answer,
-        .outcome => |outcome| if (outcome == .task_lost and outcome.task_lost == .refused and outcome.task_lost.refused.extent == .cut) outcome.task_lost.refused else null,
+        .outcome => |outcome| if (outcome != .task_lost) null else switch (outcome.task_lost) {
+            .refused, .oversized => |answer| if (answer.extent == .cut) answer else null,
+            .rpc_error, .unreadable => null,
+        },
     };
     var evidence: @import("diagnostic.zig").Evidence = .{
         .primary = .{ .cause = if (code == .cancelled) .interrupted else .unknown, .effect = if (code == .indeterminate) .possible else .answered },

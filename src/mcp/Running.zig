@@ -250,7 +250,7 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
             const may_send = trigger == .write or self.task != null;
             if (!may_send and !http.launched()) return .waiting;
             const answer = http.advance() catch |err| return if (err == error.AnswerTooLarge)
-                self.interrupted(http.answerPrefix(), cause)
+                self.finishReply(http.answerPrefix(), .oversized)
             else
                 self.deliveryLoss(.arrival, http.requestSent(), err);
             const evidence = answer orelse return .waiting;
@@ -752,7 +752,7 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
     }
 }
 
-test "Running retries a timed-out task poll unless refused even when its last bytes exceed scratch" {
+test "Running settles an oversized task poll with its prefix and retries one that times out unless refused" {
     const transport = try testTransport();
     defer freeTransport(transport);
     const task =
@@ -760,6 +760,7 @@ test "Running retries a timed-out task poll unless refused even when its last by
     ;
     const padding: [window_bytes + 1 - task.len]u8 = @splat(' ');
     const body = task ++ padding;
+    const poll_next = @import("../mcp_task_poll.zig");
     const Case = struct { status: u16, stall: bool };
     inline for ([_]Case{
         .{ .status = 403, .stall = true },
@@ -792,6 +793,12 @@ test "Running retries a timed-out task poll unless refused even when its last by
             const refusal = ended.outcome.task_lost.refused;
             try std.testing.expectEqual(case.status, refusal.status);
             try std.testing.expectEqual(.cut, refusal.extent);
-        } else try std.testing.expect(if (case.stall) ended == .timed_out else ended == .lost);
+        } else if (case.stall) {
+            try std.testing.expect(ended == .timed_out);
+            try std.testing.expectEqual(.retry, poll_next.after(.poll, ended, null));
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, ended.outcome.task_lost.oversized.bytes, task));
+            try std.testing.expectEqual(.settle, poll_next.after(.poll, ended, null));
+        }
     }
 }
