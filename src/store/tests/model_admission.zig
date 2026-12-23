@@ -4263,7 +4263,7 @@ test "damaged rows drop only their chat from admission on every path" {
                 }
             }
             try std.testing.expect(!storage.isFenced());
-            if (missing == .session_state) storage.testingLane().ready.distrust();
+            if (missing == .session_state or missing == .admission) storage.testingLane().ready.distrust();
             try std.testing.expect(!(try storage.dispatchWork(false, .fromFree(peers.len, true))).message);
             try std.testing.expectEqual(0, bad_admitted);
             try std.testing.expectEqual(peers.len - 1, admitted);
