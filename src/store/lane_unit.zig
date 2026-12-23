@@ -1201,6 +1201,15 @@ pub const Unit = struct {
         return u.lane.nextAdmittedRetry(ms);
     }
 
+    pub fn attemptsRunning(u: *Unit) bool {
+        return u.lane.current() and u.lane.attemptsRunning();
+    }
+
+    pub fn retryReach(u: *Unit, now_ms: u64, sweep_due: bool) ?ready_set.RetryReach {
+        if (sweep_due and u.attemptsRunning()) return .scheduled_and_running;
+        return if (u.lane.retryDue(now_ms)) .scheduled else null;
+    }
+
     pub fn retryPaused(u: *Unit) bool {
         return u.lane.current() and u.lane.retryPaused();
     }

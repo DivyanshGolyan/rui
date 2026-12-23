@@ -1566,7 +1566,7 @@ const Home = struct {
     pub fn nextWake(home: *const Home, observed: ?u64) ?u64 {
         const app = if (home.timers.due) |due| due.wait_until else null;
         const now = observed orelse return app;
-        if (!home.link.unit.lane.current() or !home.link.unit.lane.attemptsRunning()) return app;
+        if (!home.link.unit.attemptsRunning()) return app;
         const sweep = home.abandoned.wake(now) orelse return app;
         return @min(app orelse sweep, sweep);
     }
@@ -1606,8 +1606,8 @@ const Home = struct {
     fn startRetry(home: *Home, native: *NativeTurn, now: u64) !bool {
         const unit = &home.link.unit;
         const run = native.run;
-        const sweeping = home.abandoned.due(now) and unit.lane.attemptsRunning();
-        if (!sweeping and !unit.lane.retryDue(now)) return false;
+        const reach = unit.retryReach(now, home.abandoned.due(now)) orelse return false;
+        const sweeping = reach == .scheduled_and_running;
         home.tokens = AdmissionLanes.reserveWidth(run, 1);
         if (home.tokens.width == 0) return false;
         var selected: usize = 0;
@@ -1619,7 +1619,7 @@ const Home = struct {
         defer running.deinit(run.shared.allocator);
         const started = try unit.submit(.{ .retry = .{
             .now_ms = now,
-            .reach = if (sweeping) .scheduled_and_running else .scheduled,
+            .reach = reach,
             .active = if (sweeping) running.filter() else native.activeOperations(),
             .faults = run.shared.probes.storeFaults(.attempt_admission),
         } });
