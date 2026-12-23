@@ -20,7 +20,7 @@ def measured(**changes):
 def call(sent, arrived=None, kind='shell', sleep=0, agent=0):
     row = {'agent': agent, 'kind': kind, 'sleep_ns': ns(sleep), 'sent_ns': ns(sent)}
     if arrived is not None:
-        row['next_received_ns'] = ns(arrived)
+        row['next_ns'] = ns(arrived)
     return row
 
 
@@ -100,27 +100,46 @@ class JudgeTest(unittest.TestCase):
             ('arrived early in the window', call(99, 101), [2]),
             ('reply not sent', {'agent': 0, 'kind': 'shell', 'sleep_ns': 0}, []),
             ('reply after the window', call(141, 142), []),
-            ('an answer owes nothing', call(110, kind=None), []),
             ('arrived before the flush returned', call(110, 109.5), [0]),
         )
         for name, row, delays in cases:
             with self.subTest(name):
-                self.assertEqual(step_delays([row], ns(BEGIN), ns(END))[0], {'tool_calls': delays, 'messages': []})
+                self.assertEqual(step_delays([row], ns(BEGIN), ns(END))[0],
+                                 {'tool_calls': delays, 'messages': [], 'finishes': []})
 
-    def test_messages_and_tool_calls_are_judged_together_and_reported_apart(self):
-        def messages(delays):
-            return [call(110, 110 + delay, kind='message') for delay in delays]
+    def test_a_finished_turn_is_a_step_from_its_last_reply_until_it_is_reported(self):
+        def answer(sent, settled=None, **changes):
+            return {**call(sent, settled, kind=None), **changes}
         cases = (
-            ('both quick', calls([.1] * 50), messages([.2] * 50), True),
-            ('one slow message in a hundred steps', calls([.1] * 99), messages([9]), True),
-            ('two slow messages in a hundred steps', calls([.1] * 98), messages([9] * 2), False),
-            ('a message still waiting', calls([.1] * 50), [call(137, kind='message')], False),
+            ('settled in the window', answer(110, 112), [2]),
+            ('settled early in the window', answer(99, 101), [2]),
+            ('settled before the window', answer(90, 95), []),
+            ('waiting at the end', answer(137), [3]),
+            ('settled after the window', answer(137, 150), [3]),
+            ('history', answer(110, 112, history=True), []),
+            ('reply not sent', {'agent': 0, 'kind': None, 'sleep_ns': 0}, []),
         )
-        for name, tools, asked, passes in cases:
+        for name, row, delays in cases:
             with self.subTest(name):
-                verdict = judge(measured(), tools + asked, memory())
-                self.assertEqual((verdict['outcome'] == 'pass', verdict['steps']), (passes, len(tools + asked)))
-                for kind, rows in (('tool_calls', tools), ('messages', asked)):
+                self.assertEqual(step_delays([row], ns(BEGIN), ns(END))[0],
+                                 {'tool_calls': [], 'messages': [], 'finishes': delays})
+
+    def test_every_kind_of_step_is_judged_together_and_reported_apart(self):
+        def steps(kind, delays):
+            return [call(110, 110 + delay, kind=kind) for delay in delays]
+        cases = (
+            ('all quick', calls([.1] * 50), steps('message', [.2] * 25), steps(None, [.3] * 25), True),
+            ('one slow message in a hundred steps', calls([.1] * 99), steps('message', [9]), [], True),
+            ('two slow messages in a hundred steps', calls([.1] * 98), steps('message', [9] * 2), [], False),
+            ('two slow finishes in a hundred steps', calls([.1] * 98), [], steps(None, [9] * 2), False),
+            ('a message still waiting', calls([.1] * 50), [call(137, kind='message')], [], False),
+        )
+        for name, tools, asked, finished, passes in cases:
+            with self.subTest(name):
+                verdict = judge(measured(), tools + asked + finished, memory())
+                self.assertEqual((verdict['outcome'] == 'pass', verdict['steps']),
+                                 (passes, len(tools + asked + finished)))
+                for kind, rows in (('tool_calls', tools), ('messages', asked), ('finishes', finished)):
                     alone = judge(measured(), rows, memory())['delay_s']
                     self.assertEqual(verdict['delay_s_by_kind'][kind], alone)
 

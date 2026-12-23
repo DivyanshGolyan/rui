@@ -9,17 +9,17 @@ DELAY_SENSITIVITY_S = (0.5, 1.0, 2.0)
 
 
 def step_delays(rows, begin_ns, end_ns):
-    delays, overlaps = {'tool_calls': [], 'messages': []}, 0
+    delays, overlaps = {'tool_calls': [], 'messages': [], 'finishes': []}, 0
     for row in rows:
         sent = row.get('sent_ns')
-        if row['kind'] is None or not sent or sent >= end_ns:
+        if row.get('history') or not sent or sent >= end_ns:
             continue
-        arrived = row.get('next_received_ns')
-        if arrived is not None and arrived < begin_ns:
+        done = row.get('next_ns')
+        if done is not None and done < begin_ns:
             continue
-        gap = (end_ns if arrived is None else min(arrived, end_ns)) - sent
+        gap = (end_ns if done is None else min(done, end_ns)) - sent
         overlaps += gap < 0
-        kind = 'messages' if row['kind'] == 'message' else 'tool_calls'
+        kind = {None: 'finishes', 'message': 'messages'}.get(row['kind'], 'tool_calls')
         delays[kind].append(max(0, gap - row['sleep_ns']) / NS)
     return delays, overlaps
 

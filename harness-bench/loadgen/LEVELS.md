@@ -34,11 +34,10 @@ A new agent's offset counts from the moment every new agent's history has settle
 `failed` can come at any time and names the level.
 
 `rows` is a path under the output directory. It holds the ledger rows of every call that was open or owed a follow-up at `begin_ns`, and of every call received or sent from `begin_ns` to before `end_ns`.
-Only a tool call has a follow-up: its `next_received_ns` is when the next request of its turn arrived.
+Every call has a follow-up, and `next_ns` is when the harness made it. After a tool call it is the arrival of the turn's next request. After a final answer, the call with a null `kind`, it is the harness's report that the turn settled.
 It also holds a row with `kind` `message` and `sleep_ns` 0 for every user message after the history that was waiting for its first model request at `begin_ns` or was sent from `begin_ns` to before `end_ns`.
-Its `sent_ns` is the message's `submitted_ns`, or `due_ns` while the harness has not yet accepted it, and its `next_received_ns` is when the turn's first request arrived.
-A tool call without one by `end_ns` has `owed` `request`. A call whose reply was not sent by `end_ns` has no `sent_ns` and `owed` `reply`.
-A final answer has neither field.
+Its `sent_ns` is the message's `due_ns`, and its `next_ns` is when the turn's first request arrived.
+A tool call without `next_ns` by `end_ns` has `owed` `request`, and a final answer without it has `owed` `settled`. A call whose reply was not sent by `end_ns` has no `sent_ns` and `owed` `reply`.
 `run.json` lists every `measured` line in `levels`. Its own `health` covers the whole run, joins included, so judge a level by its own.
 
 `ideal_calls` counts the replies that would have ended inside the window if the harness had added no delay from `begin_ns` on.

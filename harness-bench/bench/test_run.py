@@ -336,7 +336,7 @@ def measure():
     agents = header['levels'][level]
     slow = attempt.get('delay_s', 0)
     rows = [{'agent': agent, 'turn': 0, 'call': 0, 'kind': 'shell', 'sleep_ns': 0, 'sent_ns': begin + NS,
-             'next_received_ns': begin + NS + int(slow * NS)} for agent in range(agents)]
+             'next_ns': begin + NS + int(slow * NS)} for agent in range(agents)]
     name = f'levels/{level}-{tries}.ndjson'
     (out / name).write_text(''.join(json.dumps(row) + '\\n' for row in rows))
     health = {'verdict': 'valid', 'reasons': []}

@@ -40,7 +40,7 @@ The load never stops between levels.
 A level passes when all of these hold:
 
 1. Every model call, tool call and turn completes correctly.
-2. At least 99 in 100 steps start less than one second late. A step is a tool call or a new user message. A tool call's delay runs from the end of the model's reply to the arrival of the next request, minus the tool's planned pause. A message's delay runs from when it is sent to the arrival of its first model request. A step still waiting at the end counts with the delay it has so far.
+2. At least 99 in 100 steps start less than one second late. A step is a tool result sent back, a new message picked up, or a finished turn reported. A tool result's delay runs from the end of the model's reply to the arrival of the next request, minus the tool's planned pause. A message's delay runs from when it is due to the arrival of its first model request. A finished turn's delay runs from the end of its last model reply to the harness's report that the turn is done. A step still waiting at the end counts with the delay it has so far.
 3. Memory stays within the limit. A level fails on memory when the kernel kills a process for memory, or when the processes' own memory, the agents' commands included, passes the limit.
 
 The generator must stay on time too. If more than 1 in 100 of its replies ran over 50 milliseconds late, the level is measured once more, and then the run ends as a generator failure, never as a harness break.
@@ -56,13 +56,13 @@ The score is the highest number of agents that all three passed.
 99 in 100 and one second are choices, not facts about users.
 Results therefore show every level, and say whether the order changes at half a second or two seconds.
 The first runs also required 97% of the model calls that the plan allows when a harness adds no delay at all.
-That rule was dropped on 23 December 2026, before anything was published, because a harness misses calls when its steps start late, and new messages were added to the delay rule in its place.
+That rule was dropped on 23 December 2026, before anything was published, because a harness misses calls when its steps start late, and new messages and finished turns were added to the delay rule so that no lateness escapes it.
 The share of those calls is still published.
 
 ## What is published
 
 For every harness we publish its score, the first rule it broke, version, settings and how it saves conversations.
-For each agent count we publish the raw records, added delay for tool calls and messages, the share of ideal model calls, CPU time per model call, memory per agent and the following measures of server use.
+For each agent count we publish the raw records, added delay for tool results, messages and finished turns, the share of ideal model calls, CPU time per model call, memory per agent and the following measures of server use.
 
 - Average CPU use of the harness alone, then of the agents' commands and of our adapter, out of 4 vCPUs.
 - Peak memory of the harness alone, then of the commands and of our adapter, out of the server's memory limit. The files Linux caches are left out, and a page that several processes share is counted once.

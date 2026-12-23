@@ -834,6 +834,9 @@ func TestLevelSnapshot(t *testing.T) {
 		row(3, 1, 0, false, 260, 270),
 	} {
 		l.received(r, r.ReceivedNs)
+		if r.Kind == nil && r.SentNs != 0 {
+			l.settled(r.Agent, r.Turn, r.SentNs)
+		}
 	}
 	type got struct {
 		agent, call int
@@ -843,20 +846,20 @@ func TestLevelSnapshot(t *testing.T) {
 	look := func(begin, end int64) (out []got) {
 		rows, _, _ := l.snapshot(begin, end)
 		for _, r := range rows {
-			out = append(out, got{r.Agent, r.Call, r.SentNs, r.NextReceivedNs, r.Owed})
+			out = append(out, got{r.Agent, r.Call, r.SentNs, r.NextNs, r.Owed})
 		}
 		return out
 	}
 	want := []got{
 		{1, 0, 90, 150, ""},
-		{1, 1, 160, 0, ""},
+		{1, 1, 160, 160, ""},
 		{2, 0, 130, 0, "request"},
 		{3, 0, 0, 0, "reply"},
 	}
 	if rows := look(100, 200); !slices.Equal(rows, want) {
 		t.Errorf("first window %+v, want %+v", rows, want)
 	}
-	want = []got{{2, 0, 130, 0, "request"}, {3, 0, 250, 0, ""}, {3, 0, 270, 0, ""}}
+	want = []got{{2, 0, 130, 0, "request"}, {3, 0, 250, 250, ""}, {3, 0, 270, 270, ""}}
 	if rows := look(200, 300); !slices.Equal(rows, want) {
 		t.Errorf("next window %+v, want %+v", rows, want)
 	}
@@ -870,13 +873,14 @@ func TestLevelSnapshotMessages(t *testing.T) {
 		due, submitted, received int64
 		want                     []messageRow
 	}{
-		{"answered in the window", false, 110, 112, 150, []messageRow{{Kind: "message", SentNs: 112, NextReceivedNs: 150}}},
-		{"sent before it, answered in it", false, 50, 52, 150, []messageRow{{Kind: "message", SentNs: 52, NextReceivedNs: 150}}},
+		{"answered in the window", false, 110, 112, 150, []messageRow{{Kind: "message", SentNs: 110, NextNs: 150}}},
+		{"held by the client before it was submitted", false, 110, 140, 150, []messageRow{{Kind: "message", SentNs: 110, NextNs: 150}}},
+		{"sent before it, answered in it", false, 50, 52, 150, []messageRow{{Kind: "message", SentNs: 50, NextNs: 150}}},
 		{"answered before it", false, 50, 52, 90, nil},
-		{"waiting at its end", false, 110, 112, 0, []messageRow{{Kind: "message", SentNs: 112}}},
-		{"answered after its end", false, 110, 112, 250, []messageRow{{Kind: "message", SentNs: 112}}},
+		{"waiting at its end", false, 110, 112, 0, []messageRow{{Kind: "message", SentNs: 110}}},
+		{"answered after its end", false, 110, 112, 250, []messageRow{{Kind: "message", SentNs: 110}}},
 		{"not yet accepted", false, 110, 0, 0, []messageRow{{Kind: "message", SentNs: 110}}},
-		{"submitted after its end", false, 190, 210, 0, nil},
+		{"due after its end", false, 210, 212, 0, nil},
 		{"history", true, 110, 112, 150, nil},
 	}
 	for _, c := range cases {
@@ -904,8 +908,8 @@ func TestLevelSnapshotKeepsAWaitingMessage(t *testing.T) {
 		begin, end, received int64
 		want                 []messageRow
 	}{
-		{100, 200, 0, []messageRow{{Kind: "message", SentNs: 12}}},
-		{200, 300, 250, []messageRow{{Kind: "message", SentNs: 12, NextReceivedNs: 250}}},
+		{100, 200, 0, []messageRow{{Kind: "message", SentNs: 10}}},
+		{200, 300, 250, []messageRow{{Kind: "message", SentNs: 10, NextNs: 250}}},
 		{300, 400, 0, nil},
 	} {
 		if step.received != 0 {
@@ -914,5 +918,44 @@ func TestLevelSnapshotKeepsAWaitingMessage(t *testing.T) {
 		if _, got, users := l.snapshot(step.begin, step.end); !slices.Equal(got, step.want) || len(users) != 0 {
 			t.Errorf("window from %d: messages %+v, users %+v, want %+v and none", step.begin, got, users, step.want)
 		}
+	}
+}
+
+func TestLevelSnapshotFinishes(t *testing.T) {
+	const begin, end = 100, 200
+	type got struct {
+		sent, next int64
+		owed       string
+	}
+	cases := []struct {
+		name          string
+		sent, settled int64
+		want          []got
+	}{
+		{"settled in the window", 110, 150, []got{{110, 150, ""}}},
+		{"sent before it, settled in it", 50, 150, []got{{50, 150, ""}}},
+		{"settled before it", 50, 90, nil},
+		{"waiting at its end", 110, 0, []got{{110, 0, "settled"}}},
+		{"settled after its end", 110, 250, []got{{110, 0, "settled"}}},
+		{"reply not sent", 0, 0, []got{{0, 0, "reply"}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l := newLevelRun(1)
+			r := &callRow{}
+			r.SentNs = c.sent
+			l.received(r, 20)
+			if c.settled != 0 {
+				l.settled(0, 0, c.settled)
+			}
+			rows, _, _ := l.snapshot(begin, end)
+			var found []got
+			for _, r := range rows {
+				found = append(found, got{r.SentNs, r.NextNs, r.Owed})
+			}
+			if !slices.Equal(found, c.want) {
+				t.Errorf("rows %+v, want %+v", found, c.want)
+			}
+		})
 	}
 }

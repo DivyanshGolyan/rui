@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from bench import box, sample, verdict, workload
-from bench.ledger import NS, distribution
+from bench.ledger import NS
 from bench.plan import write_plan
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -538,13 +538,6 @@ def wrong_files(work, expected):
     return wrong
 
 
-def settle_delays_s(level, calls, users):
-    sent = {(row['agent'], row['turn']): row['sent_ns'] for row in calls
-            if row['kind'] is None and 'sent_ns' in row and level['begin_ns'] <= row['sent_ns'] < level['end_ns']}
-    return [(row['settled_ns'] - sent[row['agent'], row['turn']]) / NS for row in users
-            if 'settled_ns' in row and (row['agent'], row['turn']) in sent]
-
-
 def memory_of(rows, agents, oom_kills, peak_before=0):
     sampled = max((row.get('memory_current', 0) for row in rows), default=0)
     peak = max((row.get('memory_peak', 0) for row in rows), default=0)
@@ -676,15 +669,12 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
 
     ledger = out / 'ledger'
     record = json.loads((ledger / 'run.json').read_text()) if (ledger / 'run.json').exists() else {}
-    calls, users = read_ndjson(ledger / 'calls.ndjson'), read_ndjson(ledger / 'users.ndjson')
+    calls = read_ndjson(ledger / 'calls.ndjson')
     reached = session.levels
     after_close(reached, drain_fault, session.oom_kills())
     for one in reached:
         if one['outcome'] == 'fail' and session.adapter_code and not one['reasons'][0].startswith('adapter'):
             one['reasons'].append(f'adapter exited with code {session.adapter_code}')
-        if 'begin_ns' in one:
-            settles = settle_delays_s(one, calls, users)
-            one['settle_delay_s'] = distribution(settles) if settles else None
     checked = record.get('status') == 'ok'
     wrong = []
     if checked:

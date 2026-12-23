@@ -160,6 +160,9 @@ func (d *driver) handle(e any) {
 		now := e.s.At
 		if row := d.byTurn[[2]int{e.s.Agent, e.s.Turn}]; row != nil && e.s.Err == "" {
 			row.SettledNs = now
+			if d.lv != nil {
+				d.lv.settled(e.s.Agent, e.s.Turn, now)
+			}
 		}
 		d.apply(d.mach.Step(core.Settled{Agent: e.s.Agent, Turn: e.s.Turn, Now: now, Err: e.s.Err}), nil)
 	case failEvent:

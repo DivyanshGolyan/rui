@@ -43,17 +43,17 @@ type (
 
 type windowRow struct {
 	callRow
-	NextReceivedNs int64  `json:"next_received_ns,omitempty"`
-	Owed           string `json:"owed,omitempty"`
+	NextNs int64  `json:"next_ns,omitempty"`
+	Owed   string `json:"owed,omitempty"`
 }
 
 type messageRow struct {
-	Agent          int    `json:"agent"`
-	Turn           int    `json:"turn"`
-	Kind           string `json:"kind"`
-	SleepNs        int64  `json:"sleep_ns"`
-	SentNs         int64  `json:"sent_ns"`
-	NextReceivedNs int64  `json:"next_received_ns,omitempty"`
+	Agent   int    `json:"agent"`
+	Turn    int    `json:"turn"`
+	Kind    string `json:"kind"`
+	SleepNs int64  `json:"sleep_ns"`
+	SentNs  int64  `json:"sent_ns"`
+	NextNs  int64  `json:"next_ns,omitempty"`
 }
 
 type levelRun struct {
@@ -87,12 +87,17 @@ func (l *levelRun) received(row *callRow, at int64) {
 	l.calls = append(l.calls, row)
 }
 
+func (l *levelRun) settled(agent, turn int, at int64) {
+	if p := l.previous[agent]; p != nil && p.Turn == turn && p.Kind == nil {
+		p.nextNs = at
+	}
+}
+
 func (l *levelRun) snapshot(begin, end int64) ([]windowRow, []messageRow, []userRow) {
 	rows := make([]windowRow, 0, len(l.calls))
 	calls := l.calls[:0]
 	for _, c := range l.calls {
-		tool := c.Kind != nil
-		if c.SentNs == 0 || c.SentNs >= begin || (tool && (c.nextNs == 0 || c.nextNs >= begin)) {
+		if c.SentNs == 0 || c.SentNs >= begin || c.nextNs == 0 || c.nextNs >= begin {
 			calls = append(calls, c)
 			if c.ReceivedNs < end {
 				rows = append(rows, rowAt(*c, end))
@@ -122,12 +127,9 @@ func (l *levelRun) snapshot(begin, end int64) ([]windowRow, []messageRow, []user
 }
 
 func messageAt(u userRow, end int64) messageRow {
-	m := messageRow{Agent: u.Agent, Turn: u.Turn, Kind: "message", SentNs: u.SubmittedNs}
-	if m.SentNs == 0 {
-		m.SentNs = u.DueNs
-	}
+	m := messageRow{Agent: u.Agent, Turn: u.Turn, Kind: "message", SentNs: u.DueNs}
 	if u.calledNs < end {
-		m.NextReceivedNs = u.calledNs
+		m.NextNs = u.calledNs
 	}
 	return m
 }
@@ -137,11 +139,12 @@ func rowAt(c callRow, end int64) windowRow {
 	switch {
 	case c.SentNs == 0 || c.SentNs >= end:
 		r.SentNs, r.Owed = 0, "reply"
+	case c.nextNs != 0 && c.nextNs < end:
+		r.NextNs = c.nextNs
 	case c.Kind == nil:
-	case c.nextNs == 0 || c.nextNs >= end:
-		r.Owed = "request"
+		r.Owed = "settled"
 	default:
-		r.NextReceivedNs = c.nextNs
+		r.Owed = "request"
 	}
 	return r
 }
