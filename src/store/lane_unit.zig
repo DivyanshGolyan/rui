@@ -1201,7 +1201,7 @@ pub const Unit = struct {
         return u.lane.nextAdmittedRetry(ms);
     }
 
-    pub fn attemptsRunning(u: *Unit) bool {
+    pub fn attemptsRunning(u: *const Unit) bool {
         return u.lane.current() and u.lane.attemptsRunning();
     }
 
