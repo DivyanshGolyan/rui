@@ -11,7 +11,12 @@ pub const Reading = union(enum) {
     failed: u16,
 };
 
+pub fn accessDenied(status: u16) bool {
+    return status == 401 or status == 403;
+}
+
 pub fn reading(status: u16, content_type: ?[]const u8) Reading {
+    if (accessDenied(status)) return .{ .failed = status };
     const body = bodyOf(content_type);
     if (status == 200) {
         if (body) |found| return .{ .body = found };
@@ -55,6 +60,8 @@ pub const CallOutcome = union(enum) {
 };
 
 pub const TaskLost = union(enum) {
+    refused: Answer,
+    oversized: Answer,
     rpc_error: RpcError,
     unreadable: struct { status: u16, body: []const u8 },
 };
@@ -395,7 +402,7 @@ pub fn readCallAnswer(answer: Answer) CallOutcome {
 
 fn callAnswer(answer: Answer) CallOutcome {
     const refused: CallOutcome = .{ .refused = .{ .status = answer.status, .body = answer.bytes } };
-    if (answer.format == null) return refused;
+    if (accessDenied(answer.status) or answer.format == null) return refused;
     var fields: AnswerFields = .{ .bytes = answer.bytes };
     var reader: json.Reader = undefined;
     reader.read(answer.bytes, &fields) catch |err| {
@@ -413,7 +420,8 @@ fn callAnswer(answer: Answer) CallOutcome {
 }
 
 pub fn readTaskAnswer(answer: Answer, task_id: []const u8) CallOutcome {
-    std.debug.assert(answer.extent == .complete);
+    if (accessDenied(answer.status)) return .{ .task_lost = .{ .refused = answer } };
+    if (answer.extent == .cut) return .{ .task_lost = .{ .oversized = answer } };
     const lost: CallOutcome = .{ .task_lost = .{ .unreadable = .{ .status = answer.status, .body = answer.bytes } } };
     if (answer.format == null) return lost;
     var fields: AnswerFields = .{ .bytes = answer.bytes };
@@ -971,7 +979,6 @@ test "a tasks/get answer reads as the task's final result, its error, the task s
     try std.testing.expectEqual(Code.indeterminate, classify(lost));
     for ([_]Answer{
         .{ .bytes = "session expired", .id = 3, .status = 404, .format = null },
-        .{ .bytes = "forbidden", .id = 3, .status = 403, .format = null },
         .{ .bytes = "gateway", .id = 3, .status = 502, .format = null },
         .{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":", .id = 3 },
         .{ .bytes = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}", .id = 3 },
@@ -1056,4 +1063,22 @@ test "stdio frame ownership waits for a delimited top-level numeric ID" {
         .{ .bytes = "{\"id\":2,\"id\":3,", .owner = .other },
         .{ .bytes = "{\"method\":\"notifications/progress\",", .owner = .other },
     }) |case| try std.testing.expectEqualDeep(case.owner, frameOwner(case.bytes));
+}
+
+test "MCP challenge keeps the HTTP refusal regardless of the call or poll body" {
+    const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
+    for ([_]u16{ 200, 400 }) |status| try std.testing.expect(readCallAnswer(.{ .bytes = rpc, .id = 1, .status = status }) == .server_error);
+    for ([_]u16{ 401, 403 }) |status| {
+        for ([_][]const u8{ "", rpc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}" }) |body| {
+            const answer: Answer = .{ .id = 1, .status = status, .bytes = body, .format = if (body.len == 0) null else .json };
+            const outcome = readCallAnswer(answer);
+            const poll = readTaskAnswer(answer, "t");
+            try std.testing.expectEqual(Code.indeterminate, classify(poll));
+            try std.testing.expectEqualDeep(answer, poll.task_lost.refused);
+            try std.testing.expectEqual(Code.failed, classify(outcome));
+            try std.testing.expect(outcome == .refused);
+            try std.testing.expectEqual(status, outcome.refused.status);
+            try std.testing.expectEqualStrings(body, outcome.refused.body);
+        }
+    }
 }

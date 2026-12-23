@@ -213,13 +213,16 @@ pub const SealAnswer = union(enum) {
     sealed,
     import_not_found,
     count_mismatch: struct { landed: u64 },
+    item_unfinished,
 };
 
 const seal_facts = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed," ++
+        "EXISTS(SELECT 1 FROM model_call c @index(model_call_import_ordinal) WHERE c.session_ref=session.session_ref AND c.import_ordinal=session.import_next_ordinal " ++
+        "AND (c.resolved_at=0 OR EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=c.session_ref AND o.parent_operation_id=c.operation_id AND o.resolution_code IS NULL))) AS item_unfinished " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE import_id=?1",
     .Args = struct { import_id: u64 },
-    .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool },
+    .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool, item_unfinished: bool },
     .cardinality = .optional,
 });
 
@@ -268,6 +271,7 @@ pub const Seal = struct {
         const found = t.input.facts;
         if (found.sealed) return .{ .done = .sealed };
         if (found.next_ordinal != t.input.items) return .{ .done = .{ .count_mismatch = .{ .landed = found.next_ordinal } } };
+        if (found.item_unfinished) return .{ .done = .item_unfinished };
         r.write(seal, .{ .import_id = t.input.import_id, .session = found.session, .items = t.input.items });
         return .commit;
     }
