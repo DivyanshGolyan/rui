@@ -2616,11 +2616,20 @@ fn compoundTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, r
     const PressureRead = @import("domain/model_admission.zig").PartsPressure.Read;
     const pressure_map = try @import("../os/pages.zig").Mapped(PressureRead).map();
     defer pressure_map.unmap();
-    pressure_map.value.init(session.slice(), 0, 0, 0, std.math.maxInt(i64));
-    defer pressure_map.value.deinit();
-    meter.start();
-    try std.testing.expect(!try replies.keep(storage.advancePartsPressure(pressure_map.value)));
-    try meter.stop(.advancePartsPressure);
+    {
+        pressure_map.value.init(session.slice(), 0, 0, 0, std.math.maxInt(i64));
+        defer pressure_map.value.deinit();
+        meter.start();
+        try std.testing.expect(!try replies.keep(storage.advancePartsPressure(pressure_map.value)));
+        try meter.stop(.advancePartsPressure);
+    }
+    {
+        pressure_map.value.init(session.slice(), 0, 0, 0, std.math.maxInt(i64));
+        defer pressure_map.value.deinit();
+        meter.start();
+        try std.testing.expect(!try replies.keep(storage.advanceReportPressure(pressure_map.value)));
+        try meter.stop(.advanceReportPressure);
+    }
     var public_reader = try @import("domain/public_parts.zig").Reader.init(session, owner);
     defer public_reader.deinit();
     meter.start();
