@@ -7,8 +7,8 @@ File tools and tests read the working tree; unstaged and untracked-only edits
 do not select checks. GitHub CI owns review-phase acceptance.
 
 Default and --quick run the same cheap feedback. Their one Zig build is
-`zig build deep-modules`, for an edit to an input of that lint; PR CI compiles the
-rest, so a red CI check they would re-run as a Zig build is skipped. --full is an opt-in diagnostic
+`zig build deep-modules`, for an edit to an input of that lint, skipped without zig or
+a local copy of each pinned package; PR CI compiles the rest, so a red CI check they would re-run as a Zig build is skipped. --full is an opt-in diagnostic
 that adds the CI policy suite, the core-boundary and generation builds, development builds, cross-compilation, all-unit compilation and
 reachable live MySQL checks. UID-global Upgrade stays hosted.
 Generation runs only for the emitter's input closure or generated wire inputs.
@@ -48,7 +48,7 @@ from caller_errors import inventory_path
 import fixture_user
 from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
-from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, deep_modules_input, matches, select, tree_graph
+from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, deep_modules_input, dependency_entries, matches, select, tree_graph
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import live_engines
@@ -479,6 +479,26 @@ def loadgen_check(go_path):
     return Skipped("go is not on PATH: PR CI runs it")
 
 
+def missing_packages(environ):
+    manifest = ROOT / "build.zig.zon"
+    entries = dependency_entries(manifest.read_text() if manifest.is_file() else "") or {}
+    local = ROOT / (environ.get("ZIG_LOCAL_PKG_DIR") or "zig-pkg")
+    cache_home = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    cache = ROOT / (environ.get("ZIG_GLOBAL_CACHE_DIR") or cache_home / "zig")
+    hashes = {name: fields["hash"].strip('"') for name, fields in entries.items()
+              if "hash" in fields and fields.get("lazy") != "true"}
+    return [name for name, digest in hashes.items()
+            if not (local / digest).is_dir() and not (cache / "p" / f"{digest}.tar.gz").is_file()]
+
+
+def deep_modules_check(zig_path, missing):
+    if not zig_path:
+        return Skipped("zig is not on PATH: PR CI runs it")
+    if missing:
+        return Skipped(f"no local copy of {', '.join(missing)} (`bash src/fetch_dependencies.sh` fetches): PR CI runs it")
+    return ["zig", "build", "deep-modules", "--summary", "line"]
+
+
 def harness_bench_check():
     return [sys.executable, "-B", "-m", "unittest", "discover", "-s", "harness-bench/bench", "-t", "harness-bench"]
 
@@ -498,7 +518,7 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None):
         yield "zig fmt", ["zig", "fmt", "--check", "--ast-check", *zig]
     deep_modules = any(deep_modules_input(path) for path in paths)
     if deep_modules:
-        yield "deep-modules", ["zig", "build", "deep-modules", "--summary", "line"]
+        yield "deep-modules", deep_modules_check(shutil.which("zig"), missing_packages(os.environ))
     if TRUSTED_MAIN in paths or any(inventory_path(path) for path in paths):
         yield "caller errors", [sys.executable, "-B", "tests/ci/caller_errors.py"]
     if any(path.endswith(".zig")

@@ -269,6 +269,7 @@ class PrepushTest(unittest.TestCase):
             "tests/integration/activity_integration.py": False,
             "docs/example.md": False,
         }
+        patch.object(prepush.shutil, "which", return_value="zig").start()
         for path, runs in cases.items():
             for mode in ("default", "quick", "full"):
                 with self.subTest(path=path, mode=mode):
@@ -282,6 +283,43 @@ class PrepushTest(unittest.TestCase):
                         self.assertEqual(builds, [lint] if runs else [])
                     else:
                         self.assertEqual(sum("deep-modules" in command for command in builds), int(runs))
+
+    def test_deep_modules_is_skipped_without_zig_or_a_local_copy_of_each_pinned_package(self):
+        self.file("build.zig.zon", """.{
+    .dependencies = .{
+        .near = .{ .url = "u", .hash = "near-1" },
+        .far = .{ .url = "u", .hash = "far-1" },
+        .optional = .{ .url = "u", .hash = "optional-1", .lazy = true },
+    },
+}""")
+        home = self.root / "home"
+        cases = {
+            "nothing fetched": ({}, (), ["near", "far"]),
+            "local directory": ({}, ("zig-pkg/near-1/build.zig",), ["far"]),
+            "local override": ({"ZIG_LOCAL_PKG_DIR": str(self.root / "pkg")}, ("pkg/near-1/x", "pkg/far-1/x"), []),
+            "default cache": ({}, ("home/.cache/zig/p/near-1.tar.gz", "home/.cache/zig/p/far-1.tar.gz"), []),
+            "XDG cache": ({"XDG_CACHE_HOME": str(self.root / "xdg")}, ("xdg/zig/p/near-1.tar.gz",), ["far"]),
+            "cache override": ({"ZIG_GLOBAL_CACHE_DIR": str(self.root / "global")},
+                               ("global/p/far-1.tar.gz",), ["near"]),
+        }
+        for name, (environ, files, missing) in cases.items():
+            with self.subTest(name), patch.object(prepush.Path, "home", return_value=home):
+                for path in files:
+                    self.file(path)
+                self.assertEqual(prepush.missing_packages(environ), missing)
+                for path in files:
+                    (self.root / path).unlink()
+                    if path.endswith(("/build.zig", "/x")):
+                        (self.root / path).parent.rmdir()
+        self.assertEqual(prepush.deep_modules_check("zig", [])[:3], ["zig", "build", "deep-modules"])
+        for zig, missing, texts in ((None, [], ["zig is not on PATH"]),
+                                    ("zig", ["far"], ["far", "bash src/fetch_dependencies.sh"])):
+            with self.subTest(zig=zig, missing=missing):
+                skipped = prepush.deep_modules_check(zig, missing)
+                self.assertIsInstance(skipped, prepush.Skipped)
+                self.assertTrue(skipped.reason.endswith("PR CI runs it"))
+                for text in texts:
+                    self.assertIn(text, skipped.reason)
 
     def test_edits_select_the_tree_checks_that_read_them(self):
         locality = ("test_host_start_locality.py", "*")
