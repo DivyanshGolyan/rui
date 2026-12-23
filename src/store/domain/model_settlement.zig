@@ -1553,6 +1553,9 @@ pub const SettleSuccess = struct {
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn fromClient(t: *const SettleSuccess) bool {
+        return t.input.imported != null;
+    }
     pub fn owner(t: *const SettleSuccess) transition.Owner {
         return .{ .session = t.input.binding.session };
     }
