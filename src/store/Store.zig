@@ -5639,7 +5639,11 @@ pub const CorpusVisit = enum {
 };
 
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
-    return err == error.CorruptStore or (err == error.ContentNotFound and !Ordinary.contains(Expected, err));
+    return switch (err) {
+        error.CorruptStore => true,
+        error.ContentNotFound, error.RangeOutOfBounds => !Ordinary.contains(Expected, err),
+        else => false,
+    };
 }
 
 pub const Entry = struct {

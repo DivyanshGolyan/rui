@@ -145,7 +145,7 @@ pub const Reading = struct {
             if (!win.continues) {
                 if (active.*) |*reader| reader.close();
                 active.* = @as(storage.ContentReader, undefined);
-                active.*.?.open(db.locate(lane, win.source));
+                active.*.?.openReply(db.locate(lane, win.source), false);
             }
             return .{ .arguments = .{ .reader = &active.*.?, .start = win.start, .into = win.into } };
         }
@@ -259,6 +259,10 @@ pub const Reading = struct {
             .parts => |result| {
                 if (try result == .more) return .{ .parts = self.walk.? };
                 try self.partsRead(arena);
+            },
+            .arguments => |window| {
+                try window.result;
+                return null;
             },
             else => unreachable,
         }
@@ -667,7 +671,7 @@ fn readLocation(arena: std.mem.Allocator, location: storage.ContentLocation, off
     if (offset > location.reference.length) return error.InvalidOffset;
     const bytes = try arena.alloc(u8, @intCast(@min(maximum, location.reference.length - offset)));
     var reader: storage.ContentReader = undefined;
-    reader.open(location);
+    reader.openReply(location, false);
     defer reader.close();
     var read: usize = 0;
     while (read < bytes.len) {
@@ -698,7 +702,7 @@ const CallField = union(enum) {
 
     fn read(self: CallField, store: *storage.Store, session: []const u8, arena: std.mem.Allocator, start: u64, max: usize) ![]const u8 {
         return switch (self) {
-            .saved => |saved| readLocation(arena, try store.openContent(store.bindToRef(session), .{ .length = saved.length, .digest = saved.digest }), start, max),
+            .saved => |saved| readLocation(arena, try store.openSessionContent(store.bindToRef(session), .{ .length = saved.length, .digest = saved.digest }), start, max),
             .unavailable => |words| words[@intCast(start)..][0..@min(max, words.len - @as(usize, @intCast(start)))],
         };
     }
@@ -731,7 +735,7 @@ fn outline(store: *storage.Store, arena: std.mem.Allocator, session: []const u8,
 noinline fn readTool(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, item: *const protocol.ActivityItem) !transcript_outline.Tool {
     const tool = try store.activityTool(try contentRequest(arena, session, item));
     const reference = tool.name orelse return .{ .name = null, .presentation = tool.presentation };
-    const location = try store.openContent(store.bindToRef(session), .{ .length = reference.length, .digest = reference.digest });
+    const location = try store.openSessionContent(store.bindToRef(session), .{ .length = reference.length, .digest = reference.digest });
     return .{ .name = .{ .read = try readLocation(arena, location, 0, protocol.max_tool_name_bytes), .length = reference.length }, .presentation = tool.presentation };
 }
 
@@ -768,7 +772,7 @@ const HostedPieces = struct {
 
     fn read(self: HostedPieces, index: usize, start: u64, length: usize) ![]const u8 {
         const reference = self.refs[index];
-        return readLocation(self.arena, try self.store.openContent(self.store.bindToRef(self.session), .{ .length = reference.length, .digest = reference.digest }), start, length);
+        return readLocation(self.arena, try self.store.openSessionContent(self.store.bindToRef(self.session), .{ .length = reference.length, .digest = reference.digest }), start, length);
     }
 };
 
@@ -1006,6 +1010,12 @@ test "read_transcript core runner reads other Session outlines before full windo
 }
 
 test "read_transcript of a damaged Session fails that call only and leaves the Host running" {
+    try checkDamagedTranscript(.private);
+    try checkDamagedTranscript(.full);
+    try checkDamagedTranscript(.outline);
+}
+
+fn checkDamagedTranscript(damage: enum { private, full, outline }) !void {
     const completeConfiguration = storage.testingCompleteConfiguration;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1028,9 +1038,15 @@ test "read_transcript of a damaged Session fails that call only and leaves the H
 
     const other = try storage.testing.configureTestSession(&database, "damaged-other");
     try storage.testingSubmitMessage(&database, &tmp, "damaged-input", "damaged-input", other.slice(), "private words");
-    try storage.testing.sqlite_only.exec(&database, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)", .{other.slice()});
+    if (damage == .private)
+        try storage.testing.sqlite_only.exec(&database, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)", .{other.slice()})
+    else
+        try storage.testing.zeroContent(&database, "SELECT content_id FROM admission WHERE command_key='damaged-input'");
 
-    const arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{other.slice()});
+    const arguments = if (damage == .full) blk: {
+        const position = try storage.testing.queryU64(&database, "SELECT admission_position FROM admission WHERE command_key='damaged-input'", .{});
+        break :blk try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"full\":\"{d}.0\"}}", .{ other.slice(), position });
+    } else try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{other.slice()});
     const quoted = try std.json.Stringify.valueAlloc(arena, arguments, .{});
     try storage.settleCallsForTesting(&database, &tmp, model, "damaged-read", &.{.{ .item_id = "read", .name = "read_transcript", .encoded_call_id = "read", .decoded_call_id = "read", .encoded_arguments = quoted[1 .. quoted.len - 1], .decoded_arguments = arguments }});
     const work = (try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
@@ -1038,6 +1054,7 @@ test "read_transcript of a damaged Session fails that call only and leaves the H
     try run(&database, arena, &work, .{});
     try std.testing.expectEqual(@as(u64, 1), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{work.binding.action_id}));
     try std.testing.expect(!database.isFenced());
+    try storage.testingSubmitMessage(&database, &tmp, "next", "next", caller.slice(), "still here");
 }
 
 test "EXR-66 read_transcript renders parts entries" {

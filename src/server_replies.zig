@@ -1466,7 +1466,7 @@ fn deliverActivityContentForTesting(replies: *Replies, fd: std.posix.fd_t, reque
 test "damaged content refuses only the affected read or ends its started body" {
     const action_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}";
     const Route = enum { activity, part, result, arguments, call_id };
-    const Damage = enum { digest, short, missing_content, missing_part };
+    const Damage = enum { digest, short, missing_content, missing_part, invalid_range, inflated_length };
     const Case = struct {
         fn prepareRequest(storage: *store_module.Store, tmp: *std.testing.TmpDir, route: Route, text: []const u8, request: *wire_request.Request) !void {
             const testing = store_module.testing;
@@ -1527,12 +1527,20 @@ test "damaged content refuses only the affected read or ends its started body" {
             try prepareRequest(&storage, &tmp, route, text, &request);
             const digest = protocol.contentDigest(text);
             const id = try sql.queryU64(&storage, "SELECT content_id FROM content WHERE digest=?1", .{testing.Blob{ .bytes = &digest }});
+            if (damage == .invalid_range or damage == .inflated_length) {
+                request.public_part_content.stream = false;
+                request.public_part_content.start = 1 << 31;
+            }
             switch (damage) {
                 .digest => try sql.exec(&storage, "UPDATE content SET payload=CAST(substr(payload,1,byte_length-1)||X'00' AS BLOB) WHERE content_id=?1", .{id}),
-                .short => {
+                .invalid_range => {},
+                .short, .inflated_length => {
                     try sql.exec(&storage, "PRAGMA ignore_check_constraints=ON", .{});
                     defer sql.exec(&storage, "PRAGMA ignore_check_constraints=OFF", .{}) catch unreachable;
-                    try sql.exec(&storage, "UPDATE content SET payload=substr(payload,1,byte_length-1) WHERE content_id=?1", .{id});
+                    if (damage == .short)
+                        try sql.exec(&storage, "UPDATE content SET payload=substr(payload,1,byte_length-1) WHERE content_id=?1", .{id})
+                    else
+                        try sql.exec(&storage, "UPDATE content SET byte_length=?2 WHERE content_id=?1", .{ id, request.public_part_content.start + 1 });
                 },
                 .missing_part => try sql.exec(&storage, "DELETE FROM content_part WHERE part_content_id=?1", .{id}),
                 .missing_content => if (!later) try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id}),
@@ -1567,9 +1575,13 @@ test "damaged content refuses only the affected read or ends its started body" {
             } else {
                 const wire = try server_reply.sentWire(host.io, host.allocator, &reply);
                 defer host.allocator.free(wire);
-                const gone = damage == .missing_content or damage == .missing_part;
-                try std.testing.expect(std.mem.startsWith(u8, wire, if (gone) "HTTP/1.1 409 " else "HTTP/1.1 500 "));
-                try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), if (gone) "\"ContentNotFound\"" else "\"SessionDamaged\"") != null);
+                const refusal: ?[]const u8 = switch (damage) {
+                    .missing_content, .missing_part => "\"ContentNotFound\"",
+                    .invalid_range => "\"RangeOutOfBounds\"",
+                    else => null,
+                };
+                try std.testing.expect(std.mem.startsWith(u8, wire, if (refusal != null) "HTTP/1.1 409 " else "HTTP/1.1 500 "));
+                try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), refusal orelse "\"SessionDamaged\"") != null);
             }
             try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
             try std.testing.expect((try storage.inspectSessionForTesting(good.slice())).found);
@@ -1577,10 +1589,10 @@ test "damaged content refuses only the affected read or ends its started body" {
         }
     };
 
+    for ([_]Damage{ .missing_part, .invalid_range, .inflated_length }) |damage| try Case.check(.part, damage, false);
     for (std.enums.values(Route)) |route| {
         for ([_]bool{ false, true }) |later| {
-            for (std.enums.values(Damage)) |damage| {
-                if (damage == .missing_part and (route != .part or later)) continue;
+            for ([_]Damage{ .digest, .short, .missing_content }) |damage| {
                 if (damage == .missing_content and !later and route != .activity and route != .part) continue;
                 try Case.check(route, damage, later);
             }
