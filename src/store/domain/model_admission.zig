@@ -2188,12 +2188,15 @@ pub const AdmitModel = struct {
             var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
-                .failed => |err| if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
-                    lane.dropDamaged(inputs[i].session, err, "AdmitModel");
-                    stale.damaged[stale.damaged_len] = inputs[i].session;
-                    stale.damaged_len += 1;
-                } else if (failure == null) {
-                    failure = err;
+                .failed => |raised| {
+                    const err = if (raised == error.ProjectionFailed) error.CorruptStore else raised;
+                    if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
+                        lane.dropDamaged(inputs[i].session, err, "AdmitModel");
+                        stale.damaged[stale.damaged_len] = inputs[i].session;
+                        stale.damaged_len += 1;
+                    } else if (failure == null) {
+                        failure = err;
+                    }
                 },
                 .gone, .declined => {
                     stale.sessions[stale.len] = inputs[i].session;
@@ -2748,6 +2751,7 @@ pub const AdmitRetry = struct {
     };
     pub const Input = struct { id: u64, session: change_ring.Id, now_ms: u64 };
     pub const Identities = struct {};
+    pub const Guards = error{CorruptStore};
     pub const Failure = error{ CorruptStore, SessionPositionExhausted };
     pub const Effect = void;
     pub const Result = AttemptAdmission;

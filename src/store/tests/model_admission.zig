@@ -4126,8 +4126,11 @@ test "L1 T01 retry routes take each home's due call once" {
 
 test "model admission returns exactly the healthy sibling saved by the final run in either order" {
     try store_testing.forEachEngine(struct {
+        const Damage = enum { detail, retry_detail, retry_ordinal, retry_state };
+
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ false, true }) |retry| for (0..2) |bad| {
+            for ([_]Damage{ .detail, .retry_detail, .retry_ordinal, .retry_state }) |damage| for (0..2) |bad| for ([_]usize{ 1, 2 }) |capacity| for ([_]bool{ false, true }) |cold| {
+                const retry = damage != .detail;
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -4147,24 +4150,31 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 if (retry) try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
                 storage.testingLane().ready.distrust();
                 _ = try storage.dispatchWork(false, .fromFree(2, true));
-                try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{peers[bad].slice()});
+                switch (damage) {
+                    .detail, .retry_detail => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{peers[bad].slice()}),
+                    .retry_ordinal => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL", .{peers[bad].slice()}),
+                    .retry_state => try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{peers[bad].slice()}),
+                }
                 storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+                if (cold) storage.testingLane().ready.distrust();
                 const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
                 defer mapped.unmap();
                 mapped.value.init();
                 defer mapped.value.deinit();
                 var out: [2]ModelOracle.Admission = undefined;
-                var batch: Store.ModelAdmissions = .{ .out = &out };
+                var batch: Store.ModelAdmissions = .{ .out = out[0..capacity] };
                 var view: TestingPage = undefined;
                 view.page = .{ .binding = undefined, .active = false };
                 var settings: HistoricalSettings = undefined;
                 const start: historical_domain.RequestStart = .{ .view = view.pageFor(&storage), .settings = &settings };
                 const result = if (retry) storage.admitRetryBatch(.empty(), .{}, null, &batch) else storage.admitModelBatch(.message, .{}, start, mapped.value, &batch);
                 defer if (view.page.isActive()) view.close();
+                var count = try result;
+                if (count == 0) count = if (retry) try storage.admitRetryBatch(.empty(), .{}, null, &batch) else try storage.admitModelBatch(.message, .{}, start, mapped.value, &batch);
                 const healthy = peers[1 - bad].slice();
                 const ordinal = try store_testing.queryU64(&storage, "SELECT coalesce(max(attempt_ordinal),0) FROM model_call WHERE session_ref=?1 AND resolution_code IS NULL", .{healthy});
                 try std.testing.expectEqual(if (retry) @as(u64, 2) else 1, ordinal);
-                try std.testing.expectEqual(1, try result);
+                try std.testing.expectEqual(1, count);
                 try std.testing.expect(!storage.isFenced());
                 try std.testing.expectEqual(1, batch.items().len);
                 try std.testing.expectEqual(batch.len == 1 and out[0].request_started, view.page.isActive());
@@ -4185,23 +4195,24 @@ test "model admission returns exactly the healthy sibling saved by the final run
     }.run);
 }
 
-test "model admission sets aside the Session whose rows are gone and admits the rest of its set" {
+test "damaged rows drop only their chat from admission on every path" {
     try store_testing.forEachEngine(struct {
-        const Missing = enum { session_revision, session_state, model_call, admission, conversation_entry, content };
+        const Missing = enum { session_revision, session_state, model_call, admission, conversation_entry, content, context_capture };
+        const Path = enum { warm, one, cold, unit };
         const Bad = enum { first, middle, only };
 
         fn run(case: *store_testing.Case) !void {
             var wrong: usize = 0;
-            for (std.enums.values(Missing)) |missing| for (std.enums.values(Bad)) |bad| {
-                check(case, missing, bad) catch |err| {
-                    std.debug.print("missing {t} from the {t} member: {t}\n", .{ missing, bad, err });
+            for (std.enums.values(Missing)) |missing| for (std.enums.values(Bad)) |bad| for (std.enums.values(Path)) |path| {
+                check(case, missing, bad, path) catch |err| {
+                    std.debug.print("missing {t} from the {t} member on {t}: {t}\n", .{ missing, bad, path, err });
                     wrong += 1;
                 };
             };
             try std.testing.expectEqual(0, wrong);
         }
 
-        fn check(case: *store_testing.Case, missing: Missing, bad: Bad) !void {
+        fn check(case: *store_testing.Case, missing: Missing, bad: Bad, path: Path) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4211,12 +4222,14 @@ test "model admission sets aside the Session whose rows are gone and admits the 
             var first: [3]AttemptBinding = undefined;
             const peers = all[0..if (bad == .only) 1 else 3];
             try ModelOracle.seed(&storage, &tmp, peers, first[0..peers.len]);
+            const broken: usize = if (bad == .middle) 1 else 0;
             for (first[0..peers.len], 0..) |binding, i| {
                 try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
-                try ModelOracle.submit(&storage, &tmp, peers[i], "next", i);
+                if (missing == .context_capture and i == broken) {
+                    try store_testing.submitTestMessageBound(&storage, &tmp, "skilled", "skilled", peers[i].slice(), "next", .{ .skills = &.{.{ .name = "skill-a", .bytes = "a skill" }} });
+                } else try ModelOracle.submit(&storage, &tmp, peers[i], "next", i);
             }
             _ = try storage.dispatchWork(false, .fromFree(peers.len, true));
-            const broken: usize = if (bad == .middle) 1 else 0;
             const session = peers[broken].slice();
             switch (missing) {
                 .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1 AND turn_id IS NULL)", .{session}),
@@ -4231,7 +4244,13 @@ test "model admission sets aside the Session whose rows are gone and admits the 
             var admitted: usize = 0;
             var bad_admitted: usize = 0;
             for (0..2 * all.len) |_| {
-                const count = try storage.admitModels(.message, .{}, null, mapped.value, &out);
+                if (path == .cold) storage.testingLane().ready.distrust();
+                var batch: Store.ModelAdmissions = .{ .out = out[0..1] };
+                const count = switch (path) {
+                    .warm => try storage.admitModels(.message, .{}, null, mapped.value, &out),
+                    .one, .cold => try storage.admitModels(.message, .{}, null, mapped.value, out[0..1]),
+                    .unit => try admitUnit(storage.testingLane(), .message, .{}, mapped.value, &batch),
+                };
                 for (out[0..count]) |answer| {
                     if (std.mem.eql(u8, &answer.session, session)) bad_admitted += 1 else admitted += 1;
                 }
