@@ -28,6 +28,12 @@ pub fn unite(buffer: []u8, scopes: []const []const u8) error{TooLong}![]const u8
     return buffer[0..used];
 }
 
+pub fn isShellSafe(scope: []const u8) bool {
+    if (scope.len == 0 or scope[0] == '-') return false;
+    for (scope) |byte| if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_-.:/", byte) == null) return false;
+    return true;
+}
+
 test "MCP sign-in challenge: a scope is space separated RFC 6749 scope-tokens" {
     for ([_]struct { []const u8, bool }{
         .{ "files:write", true },

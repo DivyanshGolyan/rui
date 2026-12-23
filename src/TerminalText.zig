@@ -110,31 +110,6 @@ pub fn writeShellWord(out: *std.Io.Writer, value: []const u8) !void {
     try out.writeByte('\'');
 }
 
-pub fn writeShortestShellWord(out: *std.Io.Writer, value: []const u8) !void {
-    const bare = value.len != 0 and value[0] != '-' and for (value) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_-.:/", byte) == null) break false;
-    } else true;
-    return if (bare) out.writeAll(value) else writeShellWord(out, value);
-}
-
-test "the shortest shell word is bare only when every byte is safe" {
-    for ([_][2][]const u8{
-        .{ "files:write", "files:write" },
-        .{ "a/b.c_d-e", "a/b.c_d-e" },
-        .{ "a b", "$'a b'" },
-        .{ "-x", "$'-x'" },
-        .{ "$(id);`x`", "$'$(id);`x`'" },
-        .{ "it's", "$'it\\'s'" },
-        .{ "*", "$'*'" },
-        .{ "", "$''" },
-    }) |case| {
-        var buffer: [64]u8 = undefined;
-        var out: std.Io.Writer = .fixed(&buffer);
-        try writeShortestShellWord(&out, case[0]);
-        try std.testing.expectEqualStrings(case[1], out.buffered());
-    }
-}
-
 pub fn writeShellSession(out: *std.Io.Writer, value: []const u8, comptime positional: bool) !void {
     try out.writeAll(if (positional) " " else " --session ");
     try out.writeAll(value);

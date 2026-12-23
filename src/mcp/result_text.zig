@@ -70,7 +70,7 @@ fn writeSignIn(out: *std.Io.Writer, server: []const u8, scope: ?[]const u8) std.
     if (!option_like) try out.print(" {s}", .{server});
     if (scope) |value| {
         try out.writeAll(" --scope ");
-        try @import("../TerminalText.zig").writeShortestShellWord(out, value);
+        if (scopes.isShellSafe(value)) try out.writeAll(value) else try @import("../TerminalText.zig").writeShellWord(out, value);
     }
     if (option_like) try out.print(" -- {s}", .{server});
 }
@@ -361,6 +361,7 @@ test "MCP sign-in challenge: a call refused for permission names the command tha
         .{ .scope = "files:write", .want = signs_in ++ "files:write" },
         .{ .scope = "files:write  files:read files:write", .want = signs_in ++ "$'files:write files:read'" },
         .{ .scope = "-x", .want = signs_in ++ "$'-x'" },
+        .{ .scope = "$(id);`x`*", .want = signs_in ++ "$'$(id);`x`*'" },
         .{ .scope = "a';rm", .want = signs_in ++ "$'a\\';rm'" },
         .{ .scope = &long, .want = signs_in ++ long },
         .{ .scope = null, .want = unnamed },
