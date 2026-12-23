@@ -596,8 +596,8 @@ const exhausted_attempts = rsql.Read(.{
     .sql = "SELECT o.turn_id,o.operation_id,s.created_seq," ++ rsql.session_head_columns ++ "," ++
         open_call_sql ++ " AS turn_open " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " ORDER BY o.operation_id",
-    .Args = struct {},
+        "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " AND o.operation_id>?1 ORDER BY o.operation_id LIMIT ?2",
+    .Args = struct { after: u64, limit: u64 },
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, created_seq: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
     .cardinality = .each,
 });
@@ -612,11 +612,13 @@ const resolve_exhausted = model_attempt.Write(.{
 });
 
 const ExhaustedChoice = struct {
+    page: *action_domain.RecoveryPage,
     active: ActiveOperationFilter,
     chosen: ?exhausted_attempts.Row = null,
 
     pub fn visit(choice: *ExhaustedChoice, row: *const exhausted_attempts.Row) bool {
-        if (choice.active.contains(row.operation_id.get())) return true;
+        if (!choice.page.accepts(row.session.ref, row.operation_id.get())) return true;
+        if (choice.active.excludes(&row.session.ref, row.operation_id.get())) return true;
         choice.chosen = row.*;
         return false;
     }
@@ -628,7 +630,7 @@ pub const RecoverExhausted = struct {
     pub const commit: transition.Commit = .transaction;
     pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { active: ActiveOperationFilter };
+    pub const Input = struct { active: ActiveOperationFilter, page: *action_domain.RecoveryPage };
     pub const Result = transition.Routed(bool);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{SelectionChanged};
@@ -639,8 +641,10 @@ pub const RecoverExhausted = struct {
 
     pub fn step(t: *RecoverExhausted, r: *transition.Round(RecoverExhausted), ran: ?rounds.At) !transition.Next(RecoverExhausted) {
         if (ran == null) {
-            t.choice = .{ .active = t.input.active };
-            r.readEach(exhausted_attempts, .{}, try std.math.add(u64, t.input.active.maximum_exclusions, 1), &t.choice);
+            const page = t.input.page;
+            page.len = 0;
+            t.choice = .{ .active = t.input.active, .page = page };
+            r.readEach(exhausted_attempts, .{ .after = page.after, .limit = page.limit() }, page.limit(), &t.choice);
             return .{ .round = .scan };
         }
         const chosen = t.choice.chosen orelse return .{ .done = .{ .done = false } };

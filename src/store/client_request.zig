@@ -68,6 +68,7 @@ pub const Result = union(enum) {
     start,
     redirected,
     exists: bool,
+    child: ?[]const u8,
     preflight: ?[]const u8,
     agents,
     skills: *const core.Store.SkillsState,
@@ -102,7 +103,8 @@ pub fn collect(self: *Self) !Result {
             .agents => .agents,
             .skills => |j| .{ .skills = j.out },
             .latest => |*j| .{ .latest = try j.list.result() },
-            .inspect, .permission => unreachable,
+            .hint => |j| .{ .child = if (j.row.replay) null else j.row.workspace.slice() },
+            .inspect, .permission, .choice, .birth => unreachable,
         },
         inline .configure, .message => |job, tag| @unionInit(Result, @tagName(tag), job.input.reply.*),
         inline else => |job, tag| @unionInit(Result, @tagName(tag), job.reply),
@@ -112,6 +114,7 @@ pub fn collect(self: *Self) !Result {
 const Target = struct { key: []const u8, session: []const u8 };
 pub const Read = union(enum) {
     exists: Target,
+    child: Target,
     preflight: Target,
     agents: struct { session: []const u8, query: *core.Store.AgentsMdQuery },
     skills: []const u8,
@@ -120,6 +123,11 @@ pub const Read = union(enum) {
 
 pub fn submitRead(self: *Self, input: Read) !void {
     switch (input) {
+        .child => |q| {
+            const workspace = try self.arena().create(@import("../bounded.zig").Bounded(@import("../workspace_path.zig").max_bytes));
+            workspace.* = .{};
+            try self.readJob(q.key, q.session, .{ .hint = .{ .key = q.key, .parent = q.session, .row = .{ .replay = false, .workspace = workspace } } });
+        },
         .exists => |q| try self.readJob(q.key, q.session, .{ .exists = .{ .key = q.key } }),
         .preflight => |q| try self.preflight(q.key, q.session),
         .agents => |q| try self.readJob("", q.session, .{ .agents = .{ .session = q.session, .query = q.query } }),
@@ -172,7 +180,7 @@ pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: any
             .initial_skills = input.initial,
             .reload_capture = input.reload,
             .allocator = alloc,
-            .committed = null,
+            .committed = input.committed,
             .reply = try alloc.create(replies.ConfigureReply),
             .receipt = input.receipt,
         },
@@ -193,5 +201,18 @@ pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: any
             } else null,
         },
     } };
-    try self.post(@unionInit(Job, @tagName(kind), job), command.key.slice(), command.session.slice());
+    const submitted = @unionInit(Job, @tagName(kind), job);
+    if (kind == .configure or kind == .message) {
+        const Form = if (kind == .configure) commands.Configure else commands.SubmitMessage;
+        if (@import("mail_pump.zig").clientBirth(self.store, Form, job.input, faults)) |pending| {
+            const birth = try alloc.create(@TypeOf(pending));
+            birth.* = pending;
+            birth.loan.wake = self.wake;
+            self.job = submitted;
+            if (!try birth.enqueue(self.store)) return error.MultiLaneDispatchUnavailable;
+            self.waiting = &birth.loan;
+            return;
+        }
+    }
+    try self.post(submitted, command.key.slice(), command.session.slice());
 }

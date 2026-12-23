@@ -1487,3 +1487,28 @@ test "skills catalog decode retains owned metadata without encoded or parser cop
     try std.testing.expectEqual(entries.len, decoded.entries.len);
     try std.testing.expectEqual(owned_bytes, requested.allocated_bytes);
 }
+
+pub const Selection = struct {
+    allocator: std.mem.Allocator,
+    found: Catalog,
+    selected: std.ArrayList(Entry) = .empty,
+    seen: std.DynamicBitSetUnmanaged = .{},
+
+    pub fn deinit(self: *Selection) void {
+        self.selected.deinit(self.allocator);
+        self.seen.deinit(self.allocator);
+    }
+
+    pub fn visit(self: *Selection, name: []const u8) !bool {
+        const index = std.sort.binarySearch(Entry, self.found.entries, name, struct {
+            fn order(key: []const u8, entry: Entry) std.math.Order {
+                return std.mem.order(u8, key, entry.name);
+            }
+        }.order) orelse return true;
+        if (self.seen.bit_length == 0) self.seen = try .initEmpty(self.allocator, self.found.entries.len);
+        if (self.seen.isSet(index)) return true;
+        self.seen.set(index);
+        try self.selected.append(self.allocator, self.found.entries[index]);
+        return true;
+    }
+};

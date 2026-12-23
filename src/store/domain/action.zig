@@ -287,7 +287,7 @@ pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane)
         "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
 }
 
-pub const ready_call_from_sql = "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+pub const ready_call_from_sql = "FROM action_operation action @index(action_operation_open) JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
     "JOIN turn active ON active.turn_id=operation.turn_id " ++
     "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
     content_domain.Field.join("arguments", "tool_call.arguments_content_id");
@@ -625,10 +625,45 @@ pub const ActionExecutionInput = struct {
     },
 };
 
+pub const RecoveryPage = struct {
+    pub const width = 64;
+    pub const Item = struct { session: change_ring.Id, id: u64 };
+    after: u64 = 0,
+    mode: union(enum) { first, discover, recheck: Item } = .first,
+    rows: [width]Item = undefined,
+    len: usize = 0,
+
+    pub fn limit(page: *const RecoveryPage) u64 {
+        return if (page.mode == .recheck) 1 else width;
+    }
+
+    pub fn accepts(page: *RecoveryPage, session: change_ring.Id, id: u64) bool {
+        const item = Item{ .session = session, .id = id };
+        page.rows[page.len] = item;
+        page.len += 1;
+        return switch (page.mode) {
+            .first => true,
+            .discover => false,
+            .recheck => |wanted| std.meta.eql(item, wanted),
+        };
+    }
+
+    pub fn advance(page: *RecoveryPage) bool {
+        if (page.len < width) return false;
+        page.after = page.rows[page.len - 1].id;
+        page.len = 0;
+        return true;
+    }
+};
+
 pub const ActiveOperationFilter = struct {
     context: *const anyopaque,
     containsFn: *const fn (*const anyopaque, u64) bool,
     maximum_exclusions: usize,
+
+    pub fn excludes(self: ActiveOperationFilter, _: *const change_ring.Id, id: u64) bool {
+        return self.contains(id);
+    }
 
     pub fn contains(self: ActiveOperationFilter, operation_id: u64) bool {
         return self.containsFn(self.context, operation_id);
@@ -1322,25 +1357,25 @@ pub const SettleAttempt = struct {
 
 const uncertain_actions = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action @index(action_operation_ready) " ++
+    .sql = "SELECT action.action_id,action.sender_handle,action.session_ref AS session FROM action_operation action @index(action_operation_ready) " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.resolved_at=0 AND action." ++ action_attempted_sql ++
         " AND NOT (action.sender_handle IS NOT NULL AND action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
-        " AND action.task_handed_at IS NULL ORDER BY action.action_id",
-    .Args = struct { live_low: []const u8, live_high: []const u8 },
+        " AND action.task_handed_at IS NULL AND action.action_id>?3 ORDER BY action.action_id LIMIT ?4",
+    .Args = struct { live_low: []const u8, live_high: []const u8, after: u64, limit: u64 },
     .Row = HeldRow,
     .cardinality = .each,
 });
 
-const HeldRow = struct { action_id: rsql.Positive, sender_handle: ?Bounded(app_call.handle_bytes) };
+const HeldRow = struct { action_id: rsql.Positive, sender_handle: ?Bounded(app_call.handle_bytes), session: Bounded(change_ring.id_bytes) };
 
 const line_claims = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action " ++
+    .sql = "SELECT action.action_id,action.sender_handle,action.session_ref AS session FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
-        " AND " ++ builtinCallSql(.app) ++ " ORDER BY action.action_id",
-    .Args = struct { low: []const u8, high: []const u8 },
+        " AND " ++ builtinCallSql(.app) ++ " AND action.action_id>?3 ORDER BY action.action_id LIMIT ?4",
+    .Args = struct { low: []const u8, high: []const u8, after: u64, limit: u64 },
     .Row = HeldRow,
     .cardinality = .each,
 });
@@ -1415,12 +1450,14 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
 }
 
 const UncertainChoice = struct {
+    page: *RecoveryPage,
     active: ActiveOperationFilter,
     open: ?app_call.OpenLine = null,
     chosen: ?u64 = null,
 
     pub fn visit(choice: *UncertainChoice, row: *const HeldRow) bool {
-        if (choice.active.contains(row.action_id.get())) return true;
+        if (!choice.page.accepts(row.session.bytes, row.action_id.get())) return true;
+        if (choice.active.excludes(&row.session.bytes, row.action_id.get())) return true;
         if (choice.open) |open| {
             const handle = row.sender_handle orelse return true;
             if (open.holds(handle.slice())) return true;
@@ -1438,7 +1475,7 @@ pub const RecoverUncertain = struct {
     pub const begin: ?rounds.At = .facts;
     pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
     pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
-    pub const Input = struct { active: ActiveOperationFilter, scope: Scope };
+    pub const Input = struct { active: ActiveOperationFilter, scope: Scope, page: *RecoveryPage };
     pub const Result = transition.Routed(bool);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -1454,13 +1491,15 @@ pub const RecoverUncertain = struct {
 
     pub fn step(t: *RecoverUncertain, r: *transition.Round(RecoverUncertain), ran: ?rounds.At) !transition.Next(RecoverUncertain) {
         const at = ran orelse {
-            t.choice = .{ .active = t.input.active };
-            const limit = try std.math.add(u64, t.input.active.maximum_exclusions, 1);
+            const page = t.input.page;
+            page.len = 0;
+            t.choice = .{ .active = t.input.active, .page = page };
+            const limit = page.limit();
             switch (t.input.scope) {
-                .host => |*live| r.readEach(uncertain_actions, .{ .live_low = &live.low, .live_high = &live.high }, limit, &t.choice),
+                .host => |*live| r.readEach(uncertain_actions, .{ .live_low = &live.low, .live_high = &live.high, .after = page.after, .limit = limit }, limit, &t.choice),
                 .closed => |*closed| {
                     t.choice.open = closed.open;
-                    r.readEach(line_claims, .{ .low = &closed.instance.low, .high = &closed.instance.high }, std.math.maxInt(u64), &t.choice);
+                    r.readEach(line_claims, .{ .low = &closed.instance.low, .high = &closed.instance.high, .after = page.after, .limit = limit }, limit, &t.choice);
                 },
             }
             return .{ .round = .scan };
@@ -1773,4 +1812,19 @@ test "a pick misses only when the ready set picked it and its read found nothing
     try std.testing.expectEqual(Picks.Miss{ .call = true }, call_only.missed(none, none));
     const nothing: Picks = .{ .call = null, .declined = null };
     try std.testing.expect(!nothing.missed(none, none).any());
+}
+
+test "recovery pages advance past excluded rows and reject displaced candidates" {
+    var page: RecoveryPage = .{ .mode = .discover };
+    for (0..RecoveryPage.width) |i| try std.testing.expect(!page.accepts("000001".*, @intCast(2 * i + 1)));
+    try std.testing.expect(page.advance());
+    try std.testing.expectEqual(2 * RecoveryPage.width - 1, page.after);
+    try std.testing.expect(!page.accepts("000002".*, 150));
+    try std.testing.expect(!page.advance());
+    const wanted = page.rows[0];
+    for ([_]RecoveryPage.Item{ .{ .session = wanted.session, .id = 151 }, .{ .session = "000003".*, .id = 150 }, wanted }, 0..) |item, i| {
+        var check: RecoveryPage = .{ .after = wanted.id - 1, .mode = .{ .recheck = wanted } };
+        try std.testing.expectEqual(1, check.limit());
+        try std.testing.expectEqual(i == 2, check.accepts(item.session, item.id));
+    }
 }

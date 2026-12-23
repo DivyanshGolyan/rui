@@ -114,8 +114,23 @@ const Arguments = struct {
 const Survey = struct {
     entry: core.Entry,
     reader: @import("access.zig").Access(.survey, error{}),
-    queued: @import("domain/readiness.zig").Ready.Queued,
+    reading: union(enum) {
+        ready: @import("domain/readiness.zig").Ready.Queued,
+        crossings: struct { clock: *Unit.Crossings, now: u64, rows: @import("domain/session_list_read.zig").RetryCrossings = .{} },
+    },
     result: anyerror!void,
+
+    fn finish(s: *Survey, lane: *Lane) !void {
+        switch (s.reading) {
+            .ready => |*queued| try lane.finishSurvey(&s.reader, queued),
+            .crossings => |*cross| {
+                defer cross.clock.reading = false;
+                try s.reader.receiveRound();
+                try lane.publishCrossings(&cross.rows);
+                cross.clock.through = cross.now;
+            },
+        }
+    }
 };
 
 const Bash = struct {
@@ -199,6 +214,99 @@ const Terminal = struct {
     }
 };
 
+const Restart = struct {
+    const Kind = enum { actions, models };
+    const Pending = struct { kind: Kind, item: action.RecoveryPage.Item };
+    scanning: ?Kind = .actions,
+    page: action.RecoveryPage = .{ .mode = .discover },
+    queue: std.ArrayList(Pending) = .empty,
+    selected: usize = undefined,
+
+    fn next(self: *Restart, lane: *Lane) ?Kind {
+        if (self.scanning) |kind| return kind;
+        for (self.queue.items, 0..) |pending, index| {
+            const item = pending.item;
+            if (!lane.recoveryTurn(item.session)) continue;
+            self.selected = index;
+            self.page = .{ .after = item.id - 1, .mode = .{ .recheck = item } };
+            return pending.kind;
+        }
+        return null;
+    }
+
+    fn finish(self: *Restart, lane: *Lane, active: action.ActiveOperationFilter, answer: transition.Routed(bool)) !bool {
+        if (answer == .routed) return error.WrongRecoveryHome;
+        if (self.scanning) |kind| {
+            for (self.page.rows[0..self.page.len]) |item| {
+                if (!lane.homes(&item.session) or lane.reserved(item.session) or active.contains(item.id)) continue;
+                try lane.orderRecovery(item.session);
+                try self.queue.append(std.heap.page_allocator, .{ .kind = kind, .item = item });
+            }
+            if (!self.page.advance()) {
+                self.scanning = if (kind == .actions) .models else null;
+                self.page = .{ .mode = .discover };
+            }
+        } else {
+            const done = self.queue.swapRemove(self.selected);
+            lane.recovered(done.item.session);
+            if (self.queue.items.len == 0) self.queue.clearAndFree(std.heap.page_allocator);
+        }
+        return answer.done;
+    }
+};
+
+fn Recovery(comptime T: type) type {
+    return struct { t: T, run: transition.Run(T) };
+}
+
+const Retry = struct {
+    const T = admission.AdmitRetry;
+    const Plan = transition.Plan(T);
+    entry: core.Entry,
+    run: Plan.Resumable,
+    input: [1]T.Input,
+    answer: [1]Plan.Answer,
+    faults: core.Faults,
+    saved: [1]admission.AttemptAdmission = undefined,
+    result: anyerror!usize = 0,
+
+    fn claim(retry: *Retry, lane: *Lane) bool {
+        retry.entry = core.enter(lane, .none) catch |err| {
+            retry.result = err;
+            return false;
+        };
+        retry.run.start(&retry.entry, &retry.input, &retry.answer, .{ .credit = 1, .faults = retry.faults, .before_commit = if (retry.faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null });
+        return true;
+    }
+
+    fn end(retry: *Retry) void {
+        retry.run.deinit();
+        defer retry.entry.release();
+        retry.result = retry.entry.finish(error{}, retry.gather());
+    }
+
+    fn proven(retry: *Retry, lost: bool) ?*admission.AttemptAdmission {
+        if (lost) retry.result = Queue.lostAnswer(@TypeOf(retry.result), retry.result);
+        if ((retry.result catch 0) != 1) return null;
+        return &retry.saved[0];
+    }
+
+    fn gather(retry: *Retry) !usize {
+        const selected = try retry.run.outcome;
+        if (selected.slice().len == 0) return 0;
+        switch (retry.answer[0].verdict) {
+            .committed => |saved| retry.saved[0] = saved,
+            .failed => |err| return if (err == error.SetCountMiss) 0 else err,
+            .gone, .declined => return 0,
+            .deferred => unreachable,
+        }
+        return 1;
+    }
+};
+
+const Freeze = admission.AdmitModel.InsertOffer;
+const Preparation = admission.AdmissionPreparation;
+
 pub const Unit = struct {
     lane: *Lane,
     phase: Lane.Phase = .idle,
@@ -210,6 +318,7 @@ pub const Unit = struct {
     failures: std.DoublyLinkedList = .{},
     saving_failure: bool = false,
     retained: Group = .{},
+    restart: Restart = .{},
 
     pub const Failure = union(enum) {
         action: Store.ActionSettleItem,
@@ -296,6 +405,7 @@ pub const Unit = struct {
         }
 
         fn answered(g: *Group, work: *const Work, lane: *Lane) bool {
+            if (g.len == 0) return false;
             const last = &g.entries[g.len - 1];
             return switch (work.*) {
                 .mutation => |*m| {
@@ -339,10 +449,17 @@ pub const Unit = struct {
         standing: struct { t: Standing, run: transition.Run(Standing) },
         promote: struct { t: Control, run: transition.Run(Control) },
         preflight: Client.Read,
+        mail: *@import("mail_round.zig").Hop,
+        proof,
         mutation: Mutation,
         read: struct { t: core.LaneRead.Query, run: transition.Run(core.LaneRead.Query) },
         bash: Bash,
         arguments: Arguments,
+        prepare: struct { task: Preparation.Query, run: transition.Run(Preparation.Query) },
+        freeze: struct { prep: *Preparation, t: Freeze, run: transition.Run(Freeze) },
+        retry: Retry,
+        uncertain: Recovery(action.RecoverUncertain),
+        exhausted: Recovery(@import("domain/model_settlement.zig").RecoverExhausted),
         admission: Store.AdmissionUnit,
         page: history.PageUnit,
         query: struct { t: history.PageQuery, scratch: history.PageQuery.Scratch, run: transition.Run(history.PageQuery) },
@@ -352,11 +469,22 @@ pub const Unit = struct {
         action: Store.ActionUnit,
     };
 
+    pub const Crossings = struct { through: u64 = 0, reading: bool = false };
+
+    pub fn publishDue(u: *Unit, clock: *Crossings, now: u64) !bool {
+        if (clock.reading or !u.lane.current() or !u.lane.ready.crossed(clock.through, now)) return false;
+        return u.submit(.{ .crossings = .{ .clock = clock, .now = now } });
+    }
+
     pub const Request = union(enum) {
+        crossings: struct { clock: *Crossings, now: u64 },
         survey: struct { paused: bool, capacity: action.Capacity },
         client,
         arguments: struct { reader: *ContentReader, start: u64, into: []u8 },
         bash: struct { reservation: action.BashReservation, faults: core.Faults },
+        prepare: *Preparation,
+        retry: struct { now_ms: u64, active: action.ActiveOperationFilter, faults: core.Faults },
+        recover: struct { actions: action.ActiveOperationFilter, models: action.ActiveOperationFilter },
         admit: struct { kind: admission.ModelAdmissionKind, preparation: *admission.AdmissionPreparation, width: usize, first: ?history.RequestStart, faults: core.Faults },
         page: *history.RequestPage,
         model: Store.SettleItem,
@@ -366,19 +494,67 @@ pub const Unit = struct {
     pub fn submit(u: *Unit, request: Request) !bool {
         assert(u.idle() or (u.held() and (request == .model or request == .action)));
         switch (request) {
-            .survey => |input| {
+            .survey, .crossings => {
                 const lane = u.lane;
                 u.select(.survey);
                 const s = &u.work.survey;
                 s.entry = try core.enter(lane, .none);
                 s.reader.initResumable(&s.entry);
-                s.queued = lane.beginSurvey(&s.reader, input.paused, input.capacity);
+                switch (request) {
+                    .survey => |input| s.reading = .{ .ready = lane.beginSurvey(&s.reader, input.paused, input.capacity) },
+                    .crossings => |input| {
+                        input.clock.reading = true;
+                        s.reading = .{ .crossings = .{ .clock = input.clock, .now = input.now } };
+                        s.reading.crossings.rows.queue(&s.reader, input.clock.through, input.now);
+                    },
+                    else => unreachable,
+                }
                 s.reader.sendRound();
                 u.enterPhase(.survey);
             },
             .client => return u.receive(),
             .arguments => |input| try u.readArguments(input.reader, input.start, input.into),
             .bash => |input| return u.pickBash(input.reservation, input.faults),
+            .prepare => |prep| {
+                if (prep.next() == .idle) return false;
+                assert(u.lane.homes(&prep.owner()));
+                if (prep.next() == .freeze) {
+                    u.select(.freeze);
+                    const f = &u.work.freeze;
+                    f.prep = prep;
+                    f.t = .{ .input = Freeze.inputFor(u.lane, prep.freezing.?) };
+                    u.beginWrite(f, .{});
+                } else {
+                    u.select(.prepare);
+                    const q = &u.work.prepare;
+                    q.task = .{ .prep = prep };
+                    u.running(q.run.beginUnit(u.lane, &q.task, .{}));
+                }
+            },
+            .recover => |active| switch (u.restart.next(u.lane) orelse return false) {
+                .actions => {
+                    u.select(.uncertain);
+                    const job = &u.work.uncertain;
+                    job.t = .{ .input = .{ .page = &u.restart.page, .active = active.actions, .scope = .{ .host = @import("domain/app_call.zig").Claimant.instanceRange(u.lane.host.instance) } } };
+                    u.beginWrite(job, .{});
+                },
+                .models => {
+                    u.select(.exhausted);
+                    const job = &u.work.exhausted;
+                    job.t = .{ .input = .{ .page = &u.restart.page, .active = active.models } };
+                    u.beginWrite(job, .{});
+                },
+            },
+            .retry => |input| {
+                const lane = u.lane;
+                if (!lane.current()) return false;
+                const due = try lane.reserveRetry(input.now_ms, input.active) orelse return false;
+                u.select(.retry);
+                const retry = &u.work.retry;
+                retry.* = .{ .entry = undefined, .run = undefined, .answer = undefined, .faults = input.faults, .input = .{.{ .id = due.operation, .session = due.session, .now_ms = input.now_ms }} };
+                Lane.startBatch(lane);
+                u.running(retry.claim(lane));
+            },
             .admit => |input| return u.admit(input.kind, input.preparation, input.width, input.first, input.faults),
             .page => |page| try u.read(page),
             .model => |item| try u.settleModel(item),
@@ -394,6 +570,8 @@ pub const Unit = struct {
         client,
         failure: struct { binding: LaunchBinding, result: anyerror!void },
         arguments: struct { reader: *ContentReader, start: u64, length: usize, result: anyerror!void },
+        preparation: anyerror!void,
+        recovery: anyerror!bool,
         admission: struct { saved: []admission.AttemptAdmission, result: anyerror!usize, fallback: bool },
         page,
         model: struct { binding: core.AttemptBinding, result: Store.BashAdmissions.Answer },
@@ -418,9 +596,13 @@ pub const Unit = struct {
             .survey => |*s| .{ .survey = s.result },
             .standing => |*s| .{ .standing = .{ .check = s.t.check, .result = s.run.answer } },
             .promote => |*p| .{ .promote = p.run.provenAnswer(u.lost()) },
-            .preflight, .mutation, .read => .client,
+            .mail, .proof, .preflight, .mutation, .read => .client,
             .model, .action => u.retained.members()[0].result(),
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
+            .prepare => |*q| .{ .preparation = q.run.answer },
+            .freeze => |*f| .{ .preparation = f.prep.frozen(f.run.provenAnswer(u.lost())) },
+            inline .uncertain, .exhausted => |*r| .{ .recovery = if (r.run.provenAnswer(u.lost())) |answer| u.restart.finish(u.lane, r.t.input.active, answer) else |err| err },
+            .retry => |*r| .{ .admission = .{ .saved = r.saved[0 .. r.result catch 0], .result = r.result, .fallback = false } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
             .bash => |*b| .{ .bash = if (u.lost()) Queue.lostAnswer(@TypeOf(b.result), b.result) else b.result },
@@ -438,6 +620,8 @@ pub const Unit = struct {
     pub fn detach(u: *Unit) void {
         assert(u.idle());
         while (u.failures.popFirst()) |node| Terminal.destroy(node);
+        u.restart.queue.deinit(std.heap.page_allocator);
+        u.restart = .{};
         u.lane.detach();
     }
 
@@ -456,6 +640,15 @@ pub const Unit = struct {
         if (u.idle()) u.retained = .{};
         u.settlement = null;
         u.work = @unionInit(Work, @tagName(tag), undefined);
+    }
+
+    pub fn discovering(u: *const Unit) bool {
+        return u.restart.scanning != null;
+    }
+
+    pub fn retryDeadline(u: *Unit, ms: u64) ?u64 {
+        if (!u.idle() or !u.lane.current()) return null;
+        return u.lane.nextAdmittedRetry(ms);
     }
 
     pub fn idle(u: *const Unit) bool {
@@ -498,11 +691,30 @@ pub const Unit = struct {
         u.beginWrite(p, .{});
     }
 
+    fn startMail(u: *Unit, hop: *@import("mail_round.zig").Hop) void {
+        const lane = u.lane;
+        if (hop.writes()) Lane.startBatch(lane);
+        switch (hop.work) {
+            inline else => |*job| u.running(job.run.beginUnit(lane, &job.t, hop.faults)),
+        }
+    }
+
     pub fn receive(u: *Unit) bool {
         assert(u.idle() or u.continuation(true) == .mutation);
         const lane = u.lane;
         const caller = lane.takeLoan() orelse return false;
         switch (caller.kind) {
+            .mail => {
+                u.select(.mail);
+                const hop: *@import("mail_round.zig").Hop = @alignCast(@fieldParentPtr("loan", caller));
+                u.work.mail = hop;
+                u.startMail(hop);
+            },
+            .proof => {
+                u.select(.proof);
+                lane.finishLoan(caller, {});
+            },
+
             .read => {
                 u.select(.read);
                 const query = &u.work.read;
@@ -592,7 +804,11 @@ pub const Unit = struct {
 
     pub fn selectedCount(u: *const Unit) usize {
         assert(u.phase == .running);
-        return u.work.admission.width;
+        return switch (u.work) {
+            .admission => |*batch| batch.width,
+            .retry => |*retry| retry.input.len,
+            else => unreachable,
+        };
     }
 
     pub fn read(u: *Unit, page: *history.RequestPage) !void {
@@ -669,7 +885,10 @@ pub const Unit = struct {
 
     fn poll(u: *Unit, comptime op: Poll) bool {
         return switch (u.work) {
-            .survey, .preflight, .arguments => unreachable,
+            .proof, .survey, .preflight, .arguments => unreachable,
+            .mail => |hop| switch (hop.work) {
+                inline else => |*p| pollRun(&p.run, op),
+            },
             .mutation => |*mutation| switch (mutation.*) {
                 inline else => |*w| pollRun(&w.run, op),
             },
@@ -693,13 +912,17 @@ pub const Unit = struct {
         if (u.work == .admission) return u.work.admission.finish(u.lane, u.began);
         if (!u.began) return;
         switch (u.work) {
-            .survey, .preflight, .arguments, .admission => unreachable,
+            .proof, .survey, .preflight, .arguments, .admission => unreachable,
+            .mail => |hop| switch (hop.work) {
+                inline else => |*p| p.run.finishUnit(),
+            },
             .page => |*page| switch (page.unit) {
                 inline else => |*p| p.run.finishUnit(),
             },
             .mutation => |*mutation| switch (mutation.*) {
                 inline else => |*w| w.run.finishUnit(),
             },
+            .retry => |*retry| retry.end(),
             .model => |*m| m.finish(),
             .bash => |*b| b.finish(),
             inline else => |*job| job.run.finishUnit(),
@@ -731,10 +954,11 @@ pub const Unit = struct {
         };
     }
 
-    fn readOnly(u: *const Unit) bool {
+    fn afterRun(u: *Unit) enum { continue_mail, read, save } {
         return switch (u.work) {
-            .page, .query, .standing, .read => true,
-            else => false,
+            .mail => |hop| if (hop.writes()) .save else if (hop.continueLoan()) .continue_mail else .read,
+            .page, .query, .standing, .read, .prepare => .read,
+            else => .save,
         };
     }
 
@@ -758,7 +982,7 @@ pub const Unit = struct {
         if (u.phase == .survey) {
             const s = &u.work.survey;
             if (!s.reader.answered()) return false;
-            s.result = s.entry.finish(error{}, lane.finishSurvey(&s.reader, &s.queued));
+            s.result = s.entry.finish(error{}, s.finish(lane));
             s.reader.deinit();
             s.entry.release();
             u.enterPhase(.idle);
@@ -790,13 +1014,25 @@ pub const Unit = struct {
         if (u.phase == .running) {
             if (u.began and !u.poll(.advance)) return false;
             u.finishRun();
-            if (u.readOnly()) {
-                u.enterPhase(.idle);
-                if (u.work == .read) lane.finishLoan(&u.work.read.t.job.loan, u.work.read.run.answer);
-                return true;
+            switch (u.afterRun()) {
+                .continue_mail => {
+                    u.enterPhase(.idle);
+                    u.startMail(u.work.mail);
+                    return false;
+                },
+                .read => {
+                    u.enterPhase(.idle);
+                    switch (u.work) {
+                        .mail => |hop| hop.finish(lane, false),
+                        .read => |*q| lane.finishLoan(&q.t.job.loan, q.run.answer),
+                        else => {},
+                    }
+                    return true;
+                },
+                .save => {},
             }
             if (u.retained.ticket == null) u.retained.ticket = lane.groupTicket();
-            const settled = u.retained.len != 0 and u.retained.answered(&u.work, lane);
+            const settled = u.retained.answered(&u.work, lane);
             const extend = settled and u.mayExtend(may_hold);
             u.group = executor.beginGroup(if (extend) lane.groupFacts() else null, .pass_idle, &u.closing);
             if (u.group.plan.result == .hold) {
@@ -821,11 +1057,16 @@ pub const Unit = struct {
         u.enterPhase(.idle);
         u.retained.resolve(lane, u.lost());
         switch (u.work) {
+            .mail => |hop| hop.finish(lane, u.lost()),
             .mutation => |*mutation| switch (mutation.*) {
                 .message => {},
                 inline else => |*w| w.finish(lane, u.lost()),
             },
             .failure => |*f| if (!u.lost()) lane.finishAttempt(.of(f.t.input.binding), null),
+            .retry => |*r| if (r.proven(u.lost())) |saved| {
+                saved.* = Store.watchedFrom(lane, saved.*).?;
+                lane.authorize(saved.*);
+            } else lane.rejectRetry(r.input[0].session),
             .admission => |*slot| slot.resolve(lane, u.lost()),
             .bash => |*b| if (b.result catch null) |saved| {
                 if (!u.lost()) lane.authorize(saved);

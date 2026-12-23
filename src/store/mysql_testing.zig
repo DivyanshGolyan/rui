@@ -3459,7 +3459,10 @@ fn proveIndependent(comptime fast: u8) !void {
         if (!unit.lane.current()) try surveyIndependent(&unit);
         try std.testing.expect(unit.lane.current());
         try std.testing.expect(try unit.admit(.message, &prep, 4, null, .{}));
+        storage.changePauses(.{ .pause = .{ .name = "codex", .until_ms = 200 } });
+        try std.testing.expect(!held.lane.admissionGate().admits("codex"));
         try finishIndependent(&unit);
+        storage.changePauses(.{ .release = 200 });
         const cohort = unit.completion().admission;
         try std.testing.expectEqual(4, cohort.saved.len);
         try std.testing.expect(!cohort.fallback);
@@ -3777,10 +3780,14 @@ test "store.mysql lane group proves sixteen model responses and an Action before
     try std.testing.expectEqual(1, unit.retained.members().len);
     const second = unit.retained.ticket.?;
     try std.testing.expect(second.serial > first.serial);
+    try unit.lane.orderRecovery(bindings[0].session);
+    var blocked: store_core.LaneLoan = .{ .kind = .message };
+    try std.testing.expect(try unit.lane.enqueue(&blocked, &bindings[0].session, .fixture));
     var workspace: Bounded(@import("../workspace_path.zig").max_bytes) = undefined;
     var read: Store.PreflightRead = .{ .key = "response-16", .session = &bindings[16].session, .row = .{ .workspace = &workspace } };
     try std.testing.expect(try unit.lane.enqueue(&read.loan, read.session, .fixture));
     try std.testing.expect(unit.continuation(true) == .advance);
+    try std.testing.expect(unit.lane.takeLoan() == null);
     try std.testing.expect(!unit.advanceGrouped(true));
     try std.testing.expect(!read.loan.done.isSet());
     try finishIndependent(&unit);
@@ -3790,6 +3797,10 @@ test "store.mysql lane group proves sixteen model responses and an Action before
     try finishIndependent(&unit);
     try read.loan.result;
     try std.testing.expect(read.loan.done.isSet() and read.saved != null);
+    try std.testing.expect(!blocked.returned());
+    unit.lane.recovered(bindings[0].session);
+    try std.testing.expect(unit.lane.takeLoan() == &blocked);
+    unit.lane.finishLoan(&blocked, {});
     try action_tests.expectResolution(&storage, action.action_id, "succeeded", "also saved");
 }
 
@@ -4734,3 +4745,437 @@ pub const HostSchedule = struct {
         storage.close() catch unreachable;
     }
 };
+
+const restart_request: LaneUnit.Request = .{ .recover = .{ .actions = .empty(), .models = .empty() } };
+
+fn discoverIndependent(unit: *LaneUnit) !void {
+    while (unit.discovering()) {
+        try std.testing.expect(try unit.submit(restart_request));
+        try finishIndependent(unit);
+        try std.testing.expect(!try unit.completion().recovery);
+    }
+}
+
+fn recoverIndependent(unit: *LaneUnit) !void {
+    try std.testing.expect(try unit.submit(restart_request));
+    try finishIndependent(unit);
+    try std.testing.expect(try unit.completion().recovery);
+}
+
+test "store.mysql independent lane restart recovers only its own abandoned work and guards retry time and ordinal" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |served| try restartWithProvider(served);
+}
+
+fn restartWithProvider(served: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const inactive = action_domain.ActiveOperationFilter.empty();
+    const count = store_core.compiled_lanes;
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = count });
+    const name = engineOf(storage.testingLane()).mysql.state.testing_database;
+    var path: [protocol.max_store_bytes]u8 = undefined;
+    const selector = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const actions = try admitSettleLanes(&storage, &tmp, "restart");
+    const exhausted = try testing.configureTestSessionHomedOn(&storage, 0, count, "spent");
+    try testing.submitTestMessage(&storage, &tmp, "spent", "spent", exhausted.slice(), "first");
+    _ = (try storage.admitModelAttempt(.message, .{})).?;
+    for (1..@import("../retry_policy.zig").maximum_attempts) |_| _ = (try storage.tryAdmitNextModelRetry(inactive, .{}, null)).?;
+    const session = try testing.configureTestSessionHomedOn(&storage, 1, count, "later");
+    try testing.submitTestMessage(&storage, &tmp, "later", "later", session.slice(), "second");
+    const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{
+        .waits_ms = @import("../retry_policy.zig").default_waits_ms,
+        .retry_after_ms = 7000,
+        .retry_after_deadline_ms = null,
+    } }, .{});
+    const due = try testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call WHERE operation_id=?1", .{binding.operation_id});
+    try storage.close();
+    try testing.openMysqlDatabase(&storage, std.testing.io, std.mem.sliceTo(&name, 0), selector, .{ .lanes = count, .served = if (served) protocol.servedBuiltIns(.endpoint) else .{} });
+    defer storage.close() catch unreachable;
+    var wake = try Wake.init();
+    defer wake.deinit();
+    {
+        var home: LaneUnit = .{ .lane = &storage.lanes()[1] };
+        home.attach(wake.sender());
+        defer detachIndependent(&home);
+        try std.testing.expect(try home.lane.beginAdmission(1));
+        home.lane.selectSession(actions.actions[1].session);
+        home.lane.endAdmission();
+        try discoverIndependent(&home);
+        try std.testing.expect(!try home.submit(restart_request));
+        home.lane.releaseSession(actions.actions[1].session);
+        detachIndependent(&home);
+        home.attach(wake.sender());
+        try discoverIndependent(&home);
+        try recoverIndependent(&home);
+        try std.testing.expect(!try home.submit(restart_request));
+        try std.testing.expect(try home.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(0, false) } }));
+        try finishIndependent(&home);
+        try home.completion().survey;
+        const host_drain = @import("../host_drain.zig");
+        const start = due - 2000;
+        var watch: host_drain.Watch = .{};
+        for ([_]u64{ 0, host_drain.settle_ns }) |elapsed| {
+            const now = start + elapsed / std.time.ns_per_ms;
+            var deadline: @import("../execution_turn.zig").HomeDeadline = .{ .observed = now };
+            deadline.consider(&home);
+            const decision = watch.observe(.{ .now_ns = elapsed, .until_ns = 5 * host_drain.settle_ns, .idle = true, .running = 0, .retry = deadline.wait(now).outlook });
+            if (!served and elapsed == host_drain.settle_ns) {
+                try std.testing.expectEqual(host_drain.Decision{ .stop = .finished }, decision);
+            } else try std.testing.expect(decision == .wait_at_most_ns);
+        }
+        var clock: LaneUnit.Crossings = .{};
+        const before = storage.commitGeneration();
+        try std.testing.expect(!try home.publishDue(&clock, due - 1));
+        try std.testing.expect(try home.publishDue(&clock, due));
+        try finishIndependent(&home);
+        try home.completion().survey;
+        try std.testing.expectEqual(before + 1, storage.commitGeneration());
+        {
+            const changes = storage.lockChanges();
+            defer storage.unlockChanges();
+            var visits = changes.walk(before).entries;
+            try std.testing.expectEqualDeep(binding.session, visits.next().?.session);
+            try std.testing.expect(visits.next() == null);
+        }
+        if (!home.lane.current()) try surveyIndependent(&home);
+        try std.testing.expect(!try home.publishDue(&clock, due));
+        const request: LaneUnit.Request = .{ .retry = .{ .now_ms = due, .active = inactive, .faults = .{} } };
+        if (!served) return std.testing.expect(!try home.submit(request));
+        storage.changePauses(.{ .pause = .{ .name = "codex", .until_ms = @intCast(due) } });
+        try std.testing.expect(!try home.submit(request));
+        storage.changePauses(.{ .release = @intCast(due) });
+        try std.testing.expect(!try home.submit(.{ .retry = .{ .now_ms = due - 1, .active = inactive, .faults = .{} } }));
+        transition.Delay.watch(store_core.GroupCommit);
+        defer _ = transition.Delay.stop();
+        try std.testing.expect(try home.submit(request));
+        var replacement = binding;
+        replacement.attempt_ordinal += 1;
+        while (home.phase == .running) try std.testing.expect(!home.advance());
+        try std.testing.expect(home.phase == .closing and !home.lane.authorized(replacement));
+        try finishIndependent(&home);
+        const result = home.completion().admission;
+        try std.testing.expectEqual(1, try result.result);
+        const claimed = result.saved[0].permit.binding;
+        try std.testing.expectEqualDeep(replacement, claimed);
+        try std.testing.expect(home.lane.authorized(claimed));
+        if (!home.lane.current()) try surveyIndependent(&home);
+        try std.testing.expect(!try home.submit(request));
+    }
+    {
+        var other: LaneUnit = .{ .lane = &storage.lanes()[0] };
+        other.attach(wake.sender());
+        defer detachIndependent(&other);
+        try discoverIndependent(&other);
+        try recoverIndependent(&other);
+        try recoverIndependent(&other);
+        try std.testing.expect(!try other.submit(restart_request));
+    }
+    try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT attempt_ordinal FROM model_call WHERE operation_id=?1", .{binding.operation_id}));
+}
+
+test "store.mysql independent lane restart keeps its FIFO place through a claimed command and continuously refilled inspections" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const commands = @import("domain/command.zig");
+    const reads = @import("domain/reads.zig");
+    const inactive = action_domain.ActiveOperationFilter.empty();
+    const count = store_core.compiled_lanes;
+    for (std.enums.values(enum { action, exhausted, retry })) |kind| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = count });
+        const name = engineOf(storage.testingLane()).mysql.state.testing_database;
+        var path: [protocol.max_store_bytes]u8 = undefined;
+        const selector = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        const owner = try testing.configureTestSessionHomedOn(&storage, 0, count, "key-owner");
+        const session = try testing.configureTestSessionHomedOn(&storage, 1, count, "recover");
+        var abandoned: store_core.AttemptBinding = undefined;
+        if (kind == .action) {
+            _ = try action_tests.admitTestBash(&storage, &tmp, session.slice(), "abandoned");
+        } else {
+            try testing.submitTestMessage(&storage, &tmp, "recover", "interrupted", session.slice(), "first");
+            abandoned = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            if (kind == .exhausted) {
+                for (1..@import("../retry_policy.zig").maximum_attempts) |_| _ = (try storage.tryAdmitNextModelRetry(inactive, .{}, null)).?;
+            } else {
+                const sibling = try testing.configureTestSessionHomedOn(&storage, 1, count, "sibling");
+                try testing.submitTestMessage(&storage, &tmp, "sibling", "another", sibling.slice(), "second");
+                _ = (try storage.admitModelAttempt(.message, .{})).?;
+            }
+        }
+        const fresh = try testing.configureTestSessionHomedOn(&storage, 1, count, "fresh");
+        try testing.submitTestMessage(&storage, &tmp, "fresh", "fresh-input", fresh.slice(), "unrelated");
+        try storage.close();
+        try testing.openMysqlDatabase(&storage, std.testing.io, std.mem.sliceTo(&name, 0), selector, .{ .lanes = count });
+        defer storage.close() catch unreachable;
+        var wake = try Wake.init();
+        defer wake.deinit();
+        const units = try std.testing.allocator.alloc(LaneUnit, 2);
+        defer std.testing.allocator.free(units);
+        var requests: [2]@import("../command_input.zig").SessionStopCommand = @splat(.{});
+        var stops: [2]store_core.Mutation(commands.StopSession) = undefined;
+        var scratch: [2]commands.CancellationBatch = undefined;
+        for (units, [_][]const u8{ owner.slice(), session.slice() }, &requests, &stops, &scratch) |*unit, chat, *request, *stop, *batch| {
+            unit.* = .{ .lane = storage.bindToRef(chat) };
+            unit.attach(wake.sender());
+            try request.key.set("ordered-stop");
+            try request.session.set(chat);
+            stop.* = .{ .input = .ofStop(request, batch), .faults = .{} };
+            try std.testing.expect(try unit.lane.enqueue(&stop.loan, chat, .fixture));
+        }
+        defer for (units) |*unit| detachIndependent(unit);
+        const home = &units[1];
+        try std.testing.expect(units[0].receive());
+        defer if (!units[0].idle()) finishIndependent(&units[0]) catch unreachable;
+        try std.testing.expect(!home.receive());
+        var out: reads.SessionObservation = undefined;
+        var inspection: reads.Inspection = .{ .session = session.slice(), .out = &out };
+        var queue: [4]store_core.LaneRead = undefined;
+        for (&queue) |*read| {
+            read.* = .{ .query = .{ .inspect = &inspection } };
+            try std.testing.expect(try home.lane.enqueue(&read.loan, session.slice(), .fixture));
+        }
+        try discoverIndependent(home);
+        try surveyIndependent(home);
+        const scan: LaneUnit.Request = if (kind == .retry) .{ .retry = .{ .now_ms = 0, .active = inactive, .faults = .{} } } else restart_request;
+        if (kind == .retry) {
+            try std.testing.expect(try home.submit(scan));
+            try finishIndependent(home);
+            const other = home.completion().admission;
+            try std.testing.expectEqual(1, try other.result);
+            try std.testing.expect(other.saved[0].permit.binding.operation_id != abandoned.operation_id);
+        } else {
+            try std.testing.expect(!try home.submit(scan));
+            try std.testing.expect(!home.receive());
+            var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+            defer prep.deinit();
+            try std.testing.expect(try home.admit(.message, &prep, 1, null, .{}));
+            try finishIndependent(home);
+            const unrelated = home.completion().admission;
+            try std.testing.expectEqual(1, try unrelated.result);
+            try std.testing.expectEqualStrings(fresh.slice(), &unrelated.saved[0].permit.binding.session);
+        }
+        try finishIndependent(&units[0]);
+        try stops[0].loan.result;
+        try driveClient(home, &stops[1].loan);
+        try std.testing.expect(stops[1].reply == .conflict);
+        if (kind == .retry) {
+            try requests[1].key.set("stop-before-retry");
+            stops[1] = .{ .input = .ofStop(&requests[1], &scratch[1]), .faults = .{} };
+            try std.testing.expect(try home.lane.enqueue(&stops[1].loan, session.slice(), .fixture));
+            for (&queue) |*read| try driveClient(home, &read.loan);
+            try driveClient(home, &stops[1].loan);
+            try std.testing.expect(stops[1].reply == .accepted);
+            continue;
+        }
+        for (&queue) |*read| {
+            if (!home.lane.current()) try surveyIndependent(home);
+            try std.testing.expect(!try home.submit(scan));
+            try driveClient(home, &read.loan);
+            try std.testing.expect(out.found);
+            read.* = .{ .query = .{ .inspect = &inspection } };
+            try std.testing.expect(try home.lane.enqueue(&read.loan, session.slice(), .fixture));
+        }
+        try std.testing.expect(!home.receive());
+        try recoverIndependent(home);
+        try std.testing.expect(!try home.submit(scan));
+        for (&queue) |*read| try driveClient(home, &read.loan);
+    }
+}
+
+test "store.mysql independent lane lost retry proof returns no launch" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for ([_]Drop{ .before_commit, .after_commit }) |drop| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch {};
+        const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "lost-retry");
+        try testing.submitTestMessage(&storage, &tmp, "lost-retry", "interrupted", session.slice(), "first");
+        const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+        unit.attach(wake.sender());
+        defer detachIndependent(&unit);
+        try surveyIndependent(&unit);
+        engineOf(unit.lane).mysql.state.testing_drop = drop;
+        try std.testing.expect(try unit.submit(.{ .retry = .{ .now_ms = 0, .active = .empty(), .faults = .{} } }));
+        while (!unit.advance()) unit.awaitForTesting();
+        try std.testing.expect(unit.lost() and storage.isFenced());
+        const result = unit.completion().admission;
+        try std.testing.expectError(error.StoreFenced, result.result);
+        try std.testing.expectEqual(0, result.saved.len);
+        try std.testing.expect(!unit.lane.reserved(binding.session));
+    }
+}
+
+test "store.mysql independent lane reselects after compound pressure and a stale tool offer" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "compound");
+    var patch: @import("../wire_request.zig").ConfigureCommand = .{};
+    try patch.key.set("compound-policy");
+    try patch.session.set(session.slice());
+    patch.configuration.compaction_trigger.state = .value;
+    try patch.configuration.compaction_trigger.value.set("1000");
+    patch.configuration.output_reservation.state = .value;
+    try patch.configuration.output_reservation.value.set("0");
+    try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+    try testing.submitTestMessage(&storage, &tmp, "first", "first", session.slice(), "first");
+    const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+    const text: [39]u8 = @splat('t');
+    try testing.submitTestMessageParts(&storage, &tmp, "compound-input", session.slice(), &.{
+        .{ .bytes = &text },
+        .{ .bytes = @embedFile("../codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
+    });
+    try @import("tests.zig").settleCallsForTestingWithFaults(&storage, &tmp, first, "answer", &.{}, .{}, "{\"input_tokens\":990,\"output_tokens\":0}");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+    defer prep.deinit();
+    var home: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    home.attach(wake.sender());
+    defer detachIndependent(&home);
+    var previous: ?u64 = null;
+    var reweighed = false;
+    var froze = false;
+    for (0..64) |_| {
+        if (!home.lane.current()) try surveyIndependent(&home);
+        const work = prep.next();
+        if (try home.submit(.{ .prepare = &prep })) {
+            if (previous) |revision| if (work == .pressure) {
+                try std.testing.expect(prep.revision > revision);
+                reweighed = true;
+            };
+            froze = froze or work == .freeze;
+            try finishIndependent(&home);
+            try home.completion().preparation;
+            if (previous == null and prep.pendingReady()) {
+                previous = prep.revision;
+                try patch.key.set("compound-revised");
+                try patch.configuration.output_reservation.value.set("1");
+                var reply: @import("../command_reply.zig").ConfigureReply = undefined;
+                var change: store_core.Mutation(@import("domain/command.zig").Configure) = .{ .input = .{
+                    .io = std.testing.io,
+                    .served = storage.servedSet(),
+                    .tools = storage.hostTools(),
+                    .command = &patch,
+                    .preset = null,
+                    .initial_skills = null,
+                    .reload_capture = null,
+                    .allocator = std.testing.allocator,
+                    .committed = null,
+                    .reply = &reply,
+                    .receipt = null,
+                }, .faults = .{} };
+                try std.testing.expect(try home.lane.enqueue(&change.loan, session.slice(), .fixture));
+                try driveClient(&home, &change.loan);
+                try std.testing.expect(reply == .accepted);
+                try exec(&storage, "UPDATE session_state SET offer_key=0", .{});
+            }
+            continue;
+        }
+        try std.testing.expect(try home.admit(.message, &prep, 1, null, .{}));
+        try finishIndependent(&home);
+        const answer = home.completion().admission;
+        if (try answer.result == 0) continue;
+        try std.testing.expectEqualSlices(u8, session.slice(), &answer.saved[0].session);
+        try std.testing.expect(reweighed and froze);
+        return;
+    }
+    return error.NoProgress;
+}
+
+fn sendOfferClaim(unit: *LaneUnit) !void {
+    const task = &unit.work.freeze.run;
+    while (task.waiting != .round or task.waiting.round != .claim) {
+        try std.testing.expect(!unit.advance());
+        if (task.waiting == .round and task.waiting.round == .claim) break;
+        unit.awaitForTesting();
+    }
+}
+
+test "store.mysql independent lanes freeze the same unseen offer while the first COMMIT is withheld" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const tools = @import("../tools.zig");
+    const records = comptime testing.hostToolRecordsWith(&.{
+        .{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Fetch a page.", .input_schema = "{\"type\":\"object\"}" },
+        .{ .name = "write_page", .owner = .mcp, .server = "docs", .description = "Write a page.", .input_schema = "{\"type\":\"object\"}" },
+    });
+    var digests: [records.len][32]u8 = undefined;
+    for (&records, &digests) |*record, *digest| digest.* = tools.recordDigest(record);
+    const offered: tools.HostToolSet = .{ .records = &records, .digests = &digests };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const count = store_core.compiled_lanes;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = count, .host_tool_set = &offered });
+    defer storage.close() catch unreachable;
+    for ([_][]const u8{ "left", "right" }, 0..) |key, index| {
+        const session = try testing.configureTestSessionHomedOn(&storage, @intCast(index), count, key);
+        var patch: @import("../wire_request.zig").ConfigureCommand = .{};
+        try patch.key.set(key);
+        try patch.session.set(session.slice());
+        patch.configuration.tools = try .of(&.{ "fetch_page", "write_page" });
+        try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+        try testing.submitTestMessage(&storage, &tmp, key, if (index == 0) "send-left" else "send-right", session.slice(), "hello");
+    }
+    const fixtures = @import("tests.zig");
+    var kept: [fixtures.membership_records.len][32]u8 = undefined;
+    const reduced = fixtures.membershipToolSet(&kept);
+    try @import("opening.zig").saveHostToolSet(&storage, &reduced);
+    const before = try queryU64(&storage, "SELECT count(*) FROM tool_set", .{});
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var units: [2]LaneUnit = undefined;
+    var preparations: [2]@import("domain/model_admission.zig").AdmissionPreparation = .{ .{}, .{} };
+    var attached: usize = 0;
+    defer for (units[0..attached], preparations[0..attached]) |*unit, *prep| {
+        if (!unit.idle()) finishIndependent(unit) catch {};
+        detachIndependent(unit);
+        prep.deinit();
+    };
+    transition.Delay.watch(store_core.GroupCommit);
+    defer _ = transition.Delay.stop();
+    for (&units, &preparations, 0..) |*unit, *prep, index| {
+        unit.* = .{ .lane = &storage.lanes()[index] };
+        unit.attach(wake.sender());
+        attached += 1;
+        try surveyIndependent(unit);
+        try std.testing.expect(try unit.admit(.message, prep, 1, null, .{}));
+        try finishIndependent(unit);
+        try std.testing.expectEqual(0, try unit.completion().admission.result);
+        try std.testing.expect(prep.next() == .freeze);
+        try std.testing.expect(try unit.submit(.{ .prepare = prep }));
+        try sendOfferClaim(unit);
+        if (index == 0) while (!unit.ready()) unit.awaitForTesting();
+    }
+    try std.testing.expect(!units[1].ready());
+    try std.testing.expectEqual(before, try queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
+    for (&units) |*unit| {
+        try finishIndependent(unit);
+        try unit.completion().preparation;
+    }
+    const winner = preparations[0].offer.set;
+    try std.testing.expectEqual(winner, preparations[1].offer.set);
+    try std.testing.expectEqual(before + 1, try queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
+    for (&units, &preparations) |*unit, *prep| {
+        if (!unit.lane.current()) try surveyIndependent(unit);
+        try std.testing.expect(try unit.admit(.message, prep, 1, null, .{}));
+        try finishIndependent(unit);
+        const answer = unit.completion().admission;
+        try std.testing.expectEqual(1, try answer.result);
+        const operation = answer.saved[0].permit.binding.operation_id;
+        try std.testing.expectEqual(winner, try queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{operation}));
+    }
+    try std.testing.expect(!storage.isFenced());
+}

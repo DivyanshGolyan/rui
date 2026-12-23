@@ -1511,9 +1511,9 @@ test "the plain reads and the admission rule select what the scoped selection st
             try std.testing.expect(found[10][message].?.first_admission.get() > try store_testing.queryU64(&storage, "SELECT max(admission_cutoff) FROM command WHERE session_ref=?1", .{stopped.slice()}));
             for (found[11..]) |each| for (each) |answer| try std.testing.expect(answer == null);
 
-            storage.connectionPauses().pause("codex", std.math.maxInt(i64));
+            storage.changePauses(.{ .pause = .{ .name = "codex", .until_ms = std.math.maxInt(i64) } });
             for (&sessions) |*session| for (kinds) |kind| try std.testing.expect(try agreedSelection(&storage, kind, session) == null);
-            storage.connectionPauses().lift("codex");
+            storage.changePauses(.{ .lift = "codex" });
         }
     }.run);
 }

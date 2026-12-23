@@ -68,8 +68,8 @@ test "Store entry points queue and fence only through canonical access" {
         const enter = "enter" ++ "(lane, ";
         if (std.mem.eql(u8, file.name, "lane_unit.zig")) {
             const count = std.mem.count(u8, source, enter);
-            try std.testing.expectEqual(3, count);
-            inline for (.{ "b", "s", "a" }) |owner| {
+            try std.testing.expectEqual(4, count);
+            inline for (.{ "b", "retry", "s", "a" }) |owner| {
                 try std.testing.expectEqual(1, std.mem.count(u8, source, owner ++ ".entry.finish("));
                 try std.testing.expectEqual(1, std.mem.count(u8, source, owner ++ ".entry.release()"));
             }
@@ -90,7 +90,7 @@ test "Store entry points queue and fence only through canonical access" {
         }
     }
     try std.testing.expectEqual(@as(usize, 5), locks);
-    try std.testing.expectEqual(@as(usize, 13), inbox_locks);
+    try std.testing.expectEqual(@as(usize, 19), inbox_locks);
     try std.testing.expectEqual(@as(usize, 1), fence_stores);
     try std.testing.expectEqual(@as(usize, 1), fence_loads);
     try std.testing.expect(entered > 0);

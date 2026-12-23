@@ -173,13 +173,27 @@ pub fn with(skills: ?storage.MessageCapture, agents_md: []const storage.AgentsMd
 }
 
 pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog.Catalog) !?storage.MessageCapture {
-    var binder: Binder = .{ .allocator = allocator, .found = found };
+    var binder: catalog.Selection = .{ .allocator = allocator, .found = found };
     defer binder.deinit();
     try eachReference(allocator, io, text, &binder);
-    if (binder.selected.items.len == 0) return null;
-    const bound = try allocator.alloc(storage.BoundSkill, binder.selected.items.len);
+    return readSelected(allocator, io, binder.selected.items);
+}
+
+pub const mail_files: @FieldType(storage.MailLoop, "files") = .{ .directories = mailDirectories, .capture = mailCapture };
+
+fn mailDirectories(arena: std.mem.Allocator, io: std.Io, workspace: []const u8) ![]const []const u8 {
+    return agents_md_chain.directoriesWithFiles(arena, io, &.{workspace});
+}
+
+fn mailCapture(arena: std.mem.Allocator, io: std.Io, entries: []const catalog.Entry, unseen: []const []const u8) !?storage.MessageCapture {
+    return with(try readSelected(arena, io, entries), try agents_md_chain.read(arena, io, unseen, .{}));
+}
+
+fn readSelected(allocator: std.mem.Allocator, io: std.Io, selected: []const catalog.Entry) !?storage.MessageCapture {
+    if (selected.len == 0) return null;
+    const bound = try allocator.alloc(storage.BoundSkill, selected.len);
     var total: usize = 0;
-    for (binder.selected.items, bound) |entry, *skill| {
+    for (selected, bound) |entry, *skill| {
         const bytes = catalog.invocation(allocator, io, entry) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return .{ .failed = .{ .skill = try bindFailure(allocator, entry.name, err) } },
@@ -207,31 +221,6 @@ const AnyReference = struct {
     fn visit(self: *AnyReference, _: []const u8) !bool {
         self.found = true;
         return false;
-    }
-};
-
-const Binder = struct {
-    allocator: std.mem.Allocator,
-    found: catalog.Catalog,
-    selected: std.ArrayList(catalog.Entry) = .empty,
-    seen: std.DynamicBitSetUnmanaged = .{},
-
-    fn deinit(self: *Binder) void {
-        self.selected.deinit(self.allocator);
-        self.seen.deinit(self.allocator);
-    }
-
-    fn visit(self: *Binder, name: []const u8) !bool {
-        const index = std.sort.binarySearch(catalog.Entry, self.found.entries, name, struct {
-            fn order(key: []const u8, entry: catalog.Entry) std.math.Order {
-                return std.mem.order(u8, key, entry.name);
-            }
-        }.order) orelse return true;
-        if (self.seen.bit_length == 0) self.seen = try .initEmpty(self.allocator, self.found.entries.len);
-        if (self.seen.isSet(index)) return true;
-        self.seen.set(index);
-        try self.selected.append(self.allocator, self.found.entries[index]);
-        return true;
     }
 };
 
@@ -456,7 +445,7 @@ test "inline skills bind the complete catalog beyond a truncated suggestion prev
 }
 
 fn expectBound(text: *const wire_request.ContentField, found: catalog.Catalog, expected: []const []const u8) !void {
-    var binder: Binder = .{ .allocator = std.testing.allocator, .found = found };
+    var binder: catalog.Selection = .{ .allocator = std.testing.allocator, .found = found };
     defer binder.deinit();
     try eachReference(std.testing.allocator, std.testing.io, .{ .field = text }, &binder);
     try std.testing.expectEqual(expected.len, binder.selected.items.len);
@@ -575,7 +564,7 @@ test "inline skills bind in time linear in the text's references" {
         used += " /s00000".len;
     }
     @memset(text[used..], ' ');
-    var binder: Binder = .{ .allocator = std.testing.allocator, .found = .{ .entries = &entries } };
+    var binder: catalog.Selection = .{ .allocator = std.testing.allocator, .found = .{ .entries = &entries } };
     defer binder.deinit();
     const started = std.Io.Clock.awake.now(std.testing.io);
     try eachReference(std.testing.allocator, std.testing.io, .{ .bytes = text }, &binder);

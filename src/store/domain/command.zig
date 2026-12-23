@@ -878,7 +878,7 @@ fn reachTarget(target: []const u8, key: []const u8, receiver: ?*const target_ses
 
 pub const SendResult = union(enum) { stopped, failed, queued: protocol.Address };
 
-const session_birth = rsql.Read(.{
+pub const session_birth = rsql.Read(.{
     .sql = "SELECT birth_id FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { birth_id: u64 },
@@ -1316,7 +1316,7 @@ fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8,
     }) catch unreachable;
 }
 
-const Ending = struct {
+pub const Ending = struct {
     text: Bounded(256 + @import("../../outcome_code.zig").max_report_bytes) = .{},
     answer: ?@import("../../command_reply.zig").ContentReference = null,
     content_id: ?u64 = null,
