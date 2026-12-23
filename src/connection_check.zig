@@ -13,7 +13,7 @@ const protocol = @import("protocol.zig");
 const pages = @import("os/pages.zig");
 const listing_slot = @import("listing_slot.zig");
 const frame = @import("connection_check_frame.zig");
-const form = @import("connection_form.zig");
+const connection_rules = @import("connection_rules.zig");
 
 pub const Result = frame.Result;
 pub const Listing = frame.Listing;
@@ -33,9 +33,9 @@ const Sample = struct {
 
     fn include(self: *Sample, id: []const u8) void {
         if (self.count == self.models.len or !connection.Models.literalId(id)) return;
-        const group = form.Rule.group(id);
+        const group = connection_rules.Rule.group(id);
         for (self.models[0..self.count]) |*previous| {
-            if (std.mem.eql(u8, form.Rule.group(previous.slice()).prefix, group.prefix)) return;
+            if (std.mem.eql(u8, connection_rules.Rule.group(previous.slice()), group)) return;
         }
         self.models[self.count].set(id) catch unreachable;
         self.count += 1;
@@ -68,7 +68,7 @@ const Attempts = struct {
         for (std.enums.values(connection.Family)) |family| {
             if (self.tried.contains(family)) continue;
             if (self.policy.?.endpointFor(family)) |endpoint| return endpoint.dialect;
-            return form.RequestFormat.first(family).dialect();
+            return connection_rules.RequestFormat.first(family).dialect();
         }
         return null;
     }

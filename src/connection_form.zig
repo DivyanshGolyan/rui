@@ -2,6 +2,9 @@ const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const frame = @import("connection_check_frame.zig");
 const connection = @import("connection.zig");
+const connection_rules = @import("connection_rules.zig");
+const RequestFormat = connection_rules.RequestFormat;
+const Rule = connection_rules.Rule;
 const Bounded = @import("bounded.zig").Bounded;
 const endpoint_bytes = @import("endpoint_value.zig").max_endpoint_bytes;
 
@@ -95,63 +98,6 @@ pub const Authentication = enum {
 
     pub fn masked(self: Authentication) bool {
         return self == .pasted_key or self == .command;
-    }
-};
-
-pub const RequestFormat = enum {
-    open_responses,
-    openai_responses,
-    anthropic_messages,
-    openai_chat_completions,
-
-    pub const labels = [_][]const u8{ "Open Responses", "OpenAI Responses", "Anthropic Messages", "OpenAI Chat Completions" };
-
-    pub fn of(saved: connection.Codec) RequestFormat {
-        return switch (saved) {
-            .@"open-responses/1" => .open_responses,
-            .@"openai-client-clock/1", .@"openai-plan-clock/1", .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => .openai_responses,
-            .@"anthropic-messages/1" => .anthropic_messages,
-            .@"openai-chat-completions/1" => .openai_chat_completions,
-        };
-    }
-
-    pub fn dialect(self: RequestFormat) connection.Codec {
-        return switch (self) {
-            .open_responses => .@"open-responses/1",
-            .openai_responses => .@"openai-responses/2",
-            .anthropic_messages => .@"anthropic-messages/1",
-            .openai_chat_completions => .@"openai-chat-completions/1",
-        };
-    }
-
-    pub fn first(which: connection.Family) RequestFormat {
-        for (std.enums.values(RequestFormat)) |format| if (format.family() == which) return format;
-        unreachable;
-    }
-
-    pub fn label(self: RequestFormat) []const u8 {
-        return labels[@backingInt(self)];
-    }
-
-    pub fn family(self: RequestFormat) connection.Family {
-        return connection.codecFamily(self.dialect());
-    }
-};
-
-pub const Rule = struct {
-    pattern: []const u8,
-    dialect: connection.Codec,
-    assignment: ?usize = null,
-
-    pub fn group(id: []const u8) struct { prefix: []const u8, exact: bool } {
-        const separator = std.mem.indexOfAny(u8, id, "-:/") orelse return .{ .prefix = id, .exact = true };
-        return .{ .prefix = id[0 .. separator + 1], .exact = false };
-    }
-
-    pub fn copy(a: std.mem.Allocator, source: []const Rule) ![]Rule {
-        const rules = try a.dupe(Rule, source);
-        for (rules) |*rule| rule.pattern = try a.dupe(u8, rule.pattern);
-        return rules;
     }
 };
 
@@ -376,8 +322,7 @@ pub const State = struct {
             for (result.rows(), 0..) |*request, i| {
                 if (owners[i] != owner or RequestFormat.of(request.codec) == format) continue;
                 const id = request.model.slice();
-                const group = Rule.group(id);
-                const pattern = if (!fallback or group.exact) try a.dupe(u8, id) else try std.fmt.allocPrint(a, "{s}*", .{group.prefix});
+                const pattern = if (fallback) try Rule.groupPattern(a, id) else try a.dupe(u8, id);
                 try rules.append(a, .{ .pattern = pattern, .dialect = self.codec(RequestFormat.of(request.codec)) });
             }
             if (fallback) {
@@ -596,9 +541,9 @@ test "connection discovery corrects only the first route reached by each accepte
             const i = State.route(state.rules, id);
             try std.testing.expectEqual(request.codec, if (i == state.rules.len) state.format.?.dialect() else state.rules[i].dialect);
             if (State.route(case.saved, id) != case.saved.len or i == state.rules.len) continue;
-            try std.testing.expectEqualStrings(Rule.group(id).prefix, Rule.group(peers[index]).prefix);
+            try std.testing.expectEqualStrings(Rule.group(id), Rule.group(peers[index]));
             for (ids ++ peers) |other| {
-                const same = std.mem.eql(u8, Rule.group(id).prefix, Rule.group(other).prefix);
+                const same = std.mem.eql(u8, Rule.group(id), Rule.group(other));
                 try std.testing.expectEqual(same, connection.globMatch(state.rules[i].pattern, other));
             }
         }

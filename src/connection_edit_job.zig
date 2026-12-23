@@ -33,7 +33,7 @@ pub const Request = struct {
                 .base_url = try a.dupe(u8, add.base_url),
                 .credential = try cloneCredential(a, add.credential),
                 .dialect = add.dialect,
-                .rules = if (add.rules) |rules| try @import("connection_form.zig").Rule.copy(a, rules) else null,
+                .rules = if (add.rules) |rules| try @import("connection_rules.zig").Rule.copy(a, rules) else null,
                 .catalog_provider = if (add.catalog_provider) |provider| try a.dupe(u8, provider) else null,
             } },
             .edit => |edit| .{ .edit = .{ .expected = edit.expected, .patch = .{
@@ -41,7 +41,7 @@ pub const Request = struct {
                 .base_url = if (edit.patch.base_url) |base_url| try a.dupe(u8, base_url) else null,
                 .credential = if (edit.patch.credential) |credential| try cloneCredential(a, credential) else null,
                 .dialect = edit.patch.dialect,
-                .rules = if (edit.patch.rules) |rules| try @import("connection_form.zig").Rule.copy(a, rules) else null,
+                .rules = if (edit.patch.rules) |rules| try @import("connection_rules.zig").Rule.copy(a, rules) else null,
                 .catalog_provider = switch (edit.patch.catalog_provider) {
                     .set => |provider| .{ .set = try a.dupe(u8, provider) },
                     .keep, .clear => edit.patch.catalog_provider,

@@ -435,7 +435,7 @@ pub const SavedCredentialKind = enum {
     }
 };
 
-const FormatRule = @import("connection_form.zig").Rule;
+const FormatRule = @import("connection_rules.zig").Rule;
 
 pub const SavedConnectionDetail = struct {
     rules: []const FormatRule = &.{},

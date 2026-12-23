@@ -42,7 +42,9 @@ pub const Look = struct { style: Panel.Style = .{}, failure: vaxis.Style = .{}, 
 const Field = form_core.Field;
 const Row = form_core.Row;
 const Authentication = form_core.Authentication;
-const RequestFormat = form_core.RequestFormat;
+const connection_rules = @import("connection_rules.zig");
+const RequestFormat = connection_rules.RequestFormat;
+const Rule = connection_rules.Rule;
 const Action = enum { save, check, find, ask_removal, cancel_removal, remove, file, open, copy };
 const Submission = enum { save, check, find, save_open };
 
@@ -96,7 +98,7 @@ pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend
     }
     if (screen == .edit) {
         const a = self.memory.allocator();
-        self.form.screen.edit.rules = try form_core.Rule.copy(a, screen.edit.rules);
+        self.form.screen.edit.rules = try Rule.copy(a, screen.edit.rules);
         try self.loadPatterns(self.form.screen.edit.rules);
         const url = self.form.screen.edit.base_url.slice();
         if (self.url.set(url, url.len) != null) return error.InvalidConnectionUrl;
@@ -121,11 +123,11 @@ pub fn reject(self: *Self, failure: Failure) void {
     self.file.step(.close);
 }
 
-fn loadPatterns(self: *Self, source: []const form_core.Rule) !void {
+fn loadPatterns(self: *Self, source: []const Rule) !void {
     var memory: std.heap.ArenaAllocator = .init(self.gpa);
     errdefer memory.deinit();
     const a = memory.allocator();
-    const rules = try a.dupe(form_core.Rule, source);
+    const rules = try a.dupe(Rule, source);
     const patterns = try a.alloc(Editor, rules.len);
     for (patterns, rules) |*input, *rule| {
         input.* = .initLocked(try a.alloc(u8, @max(@import("protocol.zig").max_model_bytes + 1, rule.pattern.len)), .pastes_only);
