@@ -1095,7 +1095,10 @@ test "model admission keeps a saved sibling across observation and refresh error
                 try std.testing.expectEqual(1, try result);
                 try std.testing.expect(!storage.isFenced() and storage.isDamaged(other.slice()[0..@import("../../change_ring.zig").id_bytes].*));
             },
-            .rollback => try std.testing.expectError(error.CorruptStore, result),
+            .rollback => {
+                try std.testing.expectError(error.StoreFenced, result);
+                try std.testing.expect(storage.isFenced());
+            },
             .refresh => try std.testing.expectError(error.StatementFailed, result),
         }
         try std.testing.expectEqual(@intFromBool(fault == .refresh), read.failed);

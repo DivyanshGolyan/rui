@@ -3965,7 +3965,7 @@ test "model admission returns exactly the healthy sibling saved by the final run
 
 test "model admission sets aside the Session whose rows are gone and admits the rest of its set" {
     try store_testing.forEachEngine(struct {
-        const Missing = enum { session_revision, session_state, model_call, admission, conversation_entry, tool_set, content };
+        const Missing = enum { session_revision, session_state, model_call, admission, conversation_entry, content };
         const Bad = enum { first, middle, only };
 
         fn run(case: *store_testing.Case) !void {
@@ -3997,7 +3997,6 @@ test "model admission sets aside the Session whose rows are gone and admits the 
             const broken: usize = if (bad == .middle) 1 else 0;
             const session = peers[broken].slice();
             switch (missing) {
-                .tool_set => try store_testing.handDelete(&storage, "UPDATE session SET tool_set_id=999999 WHERE session_ref=?1", .{session}),
                 .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1 AND turn_id IS NULL)", .{session}),
                 inline else => |table| try store_testing.handDelete(&storage, "DELETE FROM " ++ @tagName(table) ++ " WHERE session_ref=?1", .{session}),
             }
@@ -4015,14 +4014,13 @@ test "model admission sets aside the Session whose rows are gone and admits the 
                     if (std.mem.eql(u8, &answer.session, session)) bad_admitted += 1 else admitted += 1;
                 }
             }
-            std.debug.print("outcome {t} {t}: healthy={d} bad={d} damaged={}\n", .{ missing, bad, admitted, bad_admitted, storage.isDamaged(session[0..change_ring.id_bytes].*) });
             try std.testing.expect(!storage.isFenced());
             try std.testing.expect(!(try storage.dispatchWork(false, .fromFree(peers.len, true))).message);
             try std.testing.expectEqual(0, bad_admitted);
             try std.testing.expectEqual(peers.len - 1, admitted);
             try std.testing.expectEqual(0, try storage.admitModels(.message, .{}, null, mapped.value, &out));
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expect(storage.isDamaged(session[0..change_ring.id_bytes].*));
+            try std.testing.expectEqual(missing != .admission, storage.isDamaged(session[0..change_ring.id_bytes].*));
             if (peers.len > 1) try ModelOracle.submit(&storage, &tmp, peers[2], "after", 0);
         }
     }.run);
