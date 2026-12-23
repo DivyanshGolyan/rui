@@ -52,7 +52,6 @@ scattered-transition store/domain/content_parts.Cursor.pending
 scattered-transition store/domain/content_parts.Saving.stage
 scattered-transition store/domain/model_admission.AdmissionPreparation.phase
 scattered-transition store/domain/model_admission.PartsPressure.Read.stream
-scattered-transition store/domain/public_parts.Reader.phase
 scattered-transition store/engine/Mysql.State.begin
 scattered-transition store/engine/Mysql.State.inline_commit
 scattered-transition store/wire/mysql.Client.state
@@ -73,7 +72,6 @@ shallow-module session_chrome
 shallow-module stderr
 shallow-module store/domain/content
 shallow-module store/domain/session_facts
-shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
 core-read marks.Say.words

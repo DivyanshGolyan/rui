@@ -95,14 +95,14 @@ pub fn list(init: std.process.Init, store: []const u8, directory: []const u8, fi
 
 const Target = @import("host_mcp_auth.zig").Target;
 
-pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, directory: []const u8, paste: loopback.Paste, cancelled: *const fn () bool) !void {
+pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, scope: ?[]const u8, directory: []const u8, paste: loopback.Paste, cancelled: *const fn () bool) !void {
     var target: Target = .{};
     defer std.crypto.secureZero(u8, std.mem.asBytes(&target));
     try find(init, .sign_in, store, name, directory, &target);
     const rooms = try init.gpa.create(flow.Rooms);
     defer init.gpa.destroy(rooms);
     std.debug.print("Sign in to MCP server {s}.\n", .{name});
-    flow.run(init.io, target.endpoint(), target.client(), target.recordPath(), target.net(), .{
+    flow.run(init.io, target.endpoint(), target.client(), target.recordPath(), scope, target.net(), .{
         .paste = paste,
         .cancelled = cancelled,
         .wait_ns = wait_minutes * std.time.ns_per_min,
@@ -198,7 +198,7 @@ pub fn configuration(io: std.Io, gpa: std.mem.Allocator, command: Command, targe
     return value.written();
 }
 
-pub fn writeCommand(writer: *std.Io.Writer, command: Command, name: ?[]const u8, config: ?[]const u8) !void {
+pub fn writeCommand(writer: *std.Io.Writer, command: Command, name: ?[]const u8, config: ?[]const u8, scope: ?[]const u8) !void {
     try writer.print("{{\"operation\":\"{s}\"", .{@tagName(command)});
     if (name) |server| {
         try writer.writeAll(",\"name\":");
@@ -207,6 +207,10 @@ pub fn writeCommand(writer: *std.Io.Writer, command: Command, name: ?[]const u8,
     if (config) |value| {
         try writer.writeAll(",\"config\":");
         try writer.writeAll(value);
+    }
+    if (scope) |value| {
+        try writer.writeAll(",\"scope\":");
+        try std.json.Stringify.value(value, .{}, writer);
     }
     try writer.writeAll("}");
 }
@@ -269,6 +273,8 @@ fn failureText(buffer: []u8, name: []const u8, err: flow.RunError) []const u8 {
         error.Unreachable, error.Unanswered, error.Unavailable => std.fmt.bufPrint(buffer, "could not reach MCP server {s}'s sign-in server." ++ again, .{name}),
         error.InvalidGrant, error.InvalidClient, error.Refused => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server refused the sign-in code." ++ again, .{name}),
         error.InvalidAnswer => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server answered with tokens Rui cannot keep." ++ again, .{name}),
+        error.InvalidScope => std.fmt.bufPrint(buffer, "--scope takes space-separated OAuth scope names. Nothing was saved.", .{}),
+        error.Unreadable => "could not read the sign-in file. Nothing was saved.",
         error.TooLong, error.LinkTooLong, error.OutOfMemory => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in addresses or answers are longer than Rui holds. Nothing was saved.", .{name}),
         error.NotStored => std.fmt.bufPrint(buffer, "could not save the sign-in in its private directory." ++ again, .{}),
     } catch "the sign-in failed. Nothing was saved.";
@@ -329,14 +335,17 @@ test "mcp management emits just the operation for list, names for actions and ne
     const config = try configuration(std.testing.io, arena.allocator(), .update, "node", &.{ "a b", "--json" }, null);
     var buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try writeCommand(&writer, .update, "docs", config);
+    try writeCommand(&writer, .update, "docs", config, null);
     try std.testing.expectEqualStrings(
         \\{"operation":"update","name":"docs","config":{"stdio":{"command":"node","args":["a b","--json"]}}}
     , writer.buffered());
     writer = std.Io.Writer.fixed(&buffer);
-    try writeCommand(&writer, .list, null, null);
+    try writeCommand(&writer, .list, null, null, null);
     try std.testing.expectEqualStrings("{\"operation\":\"list\"}", writer.buffered());
     writer = std.Io.Writer.fixed(&buffer);
-    try writeCommand(&writer, .sign_in, "docs", null);
+    try writeCommand(&writer, .sign_in, "docs", null, null);
     try std.testing.expectEqualStrings("{\"operation\":\"sign_in\",\"name\":\"docs\"}", writer.buffered());
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeCommand(&writer, .sign_in, "docs", null, "a b");
+    try std.testing.expectEqualStrings("{\"operation\":\"sign_in\",\"name\":\"docs\",\"scope\":\"a b\"}", writer.buffered());
 }

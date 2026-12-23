@@ -53,12 +53,15 @@ pub const Observation = control.StopObservation;
 fn observation(row: saved_request.Row) !Observation {
     return .{ .action_id = try command.requestId(row.action_id), .resolution = if (row.resolution_position) |p| p.get() else null };
 }
-pub fn readSaved(a: anytype, key: []const u8) !Observation {
-    var row: saved_request.Row = undefined;
-    a.read(saved_request, .{ .key = key }, &row);
-    try a.run();
-    return observation(row);
-}
+pub const Saved = struct {
+    row: saved_request.Row,
+    pub fn queue(self: *Saved, a: anytype, key: []const u8) void {
+        a.read(saved_request, .{ .key = key }, &self.row);
+    }
+    pub fn result(self: *const Saved) !Observation {
+        return observation(self.row);
+    }
+};
 pub const Reply = control.StopReply;
 pub const Source = union(enum) {
     model: struct { binding: action.ActionAttemptBinding, target: u64 },
