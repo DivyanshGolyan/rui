@@ -49,7 +49,7 @@ const Trial = struct {
     fn refused(status: u16, configured: ?@import("error_response.zig").ErrorResponse, refusal: ?codec_abi.Refusal, report: failure_report.Report) Trial {
         return .{
             .answer = .{ .rejected = .{ .status = status, .report = report } },
-            .next = if (status == 401 or (configured != null and configured.? == .credential)) .stop else if (configured != null or refusal == .quota) .done else switch (status) {
+            .next = if (configured) |meaning| (if (meaning == .credential) .stop else .done) else if (status == 401) .stop else if (refusal == .quota) .done else switch (status) {
                 400, 404, 405, 415, 422 => .another_family,
                 else => .done,
             },
@@ -566,11 +566,14 @@ test "connection attempts follow status and refusal, stopping only for credentia
         .{ .status = 429 },
         .{ .status = 500 },
         .{ .status = 404, .line = "restricted: unknown path" },
+        .{ .status = 401, .line = "restricted model" },
+        .{ .status = 401, .line = "no key", .stop = true },
         .{ .status = 400, .line = "bad key", .stop = true },
         .{ .status = 403, .line = "expired", .stop = true },
     }) |case| {
         const refusal = try readRejection(std.testing.allocator, .@"open-responses/1", case.status, case.line, &.{
             .{ .status = 404, .body_contains = "restricted", .means = .refused_for_access },
+            .{ .status = 401, .body_contains = "restricted", .means = .refused_for_access },
             .{ .status = 400, .body_contains = "bad key", .means = .key_rejected },
             .{ .status = 403, .body_contains = "expired", .means = .sign_in_required },
         });

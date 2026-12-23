@@ -711,7 +711,7 @@ const Status = struct {
             var out: std.Io.Writer.Allocating = .init(a);
             for (form.rules) |rule| try out.writer.print("{s} uses {s}. ", .{ rule.pattern, form.dialects.formatFor(rule.family).label() });
             try out.writer.print("{s} models use {s}.", .{ if (form.rules.len == 0) "All" else "Other", form.dialects.formatFor(form.fallback.?).label() });
-            try self.add(out.written(), style.ground);
+            try self.add(try self.fitted(out.written(), self.width() * 3), style.ground);
         }
         if (result.listing != .available) {
             if (self.spans.items.len != 0) try self.add("\n", style.quiet);
@@ -1794,6 +1794,29 @@ test "Connection results keep action positions, shorten long names and paint onl
         try std.testing.expect(shown.readCell(3, @intCast(failed.row)).style.eql(page.look.style.ground));
         try std.testing.expectEqualStrings(glyphs.of(true).ellipsis, shown.readCell(if (width == 40) 14 else 16, @intCast(failed.row)).char.grapheme);
         try std.testing.expect(!try drive.previewDraws(width, "Other models use"));
+    }
+}
+
+test "Connection results stay in view under many saved rules" {
+    var backend: TestBackend = .{ .want = undefined };
+    var rules: [24]Rule = @splat(.{ .pattern = "some-longer-group-name-*", .family = .messages });
+    rules[23].pattern = "late-*";
+    for ([_]u16{ 40, 72 }) |width| {
+        var drive = try TestDriver.init(.{ .edit = .{ .target = try testTarget(), .base_url = try .from("https://gateway.example"), .rules = &rules } }, &backend);
+        defer drive.deinit();
+        const page = drive.editor;
+        page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+        var result: check_frame.Result = .{ .listing = .available };
+        result.append(.{ .model = try .from("late-one"), .codec = .@"open-responses/1", .answer = .accepted });
+        for ([_][]const u8{ "a", "b", "c", "d", "e" }) |id| {
+            result.append(.{ .model = try .from(id), .codec = .@"open-responses/1", .answer = .{ .rejected = .{ .status = 404, .report = .{} } } });
+        }
+        _ = page.form.updateCheck(.finding);
+        page.observed(result);
+        const shown = try drive.frame(width, 26);
+        _ = try TestDriver.clickOn(shown, "HTTP 404");
+        _ = try TestDriver.clickOn(shown, "Accepted");
+        _ = try TestDriver.clickOn(shown, "Save changes");
     }
 }
 
