@@ -161,8 +161,10 @@ fn applyResults(self: *Self, result: @import("connection_check_frame.zig").Resul
     defer scratch.deinit();
     var next = self.form;
     try next.observe(scratch.allocator(), result);
+    const choosing = self.panel.choosing() and (next.rules.len == self.form.rules.len or self.panel.selectedIndex() < form_core.first_rule);
     try self.applyForm(next);
     self.drawn_actions = null;
+    if (choosing) return;
     self.panel.place(Row.count(&self.form) + self.actionIndex(if (form_core.Check.canFind(&self.form)) .find else .save));
 }
 
@@ -569,6 +571,9 @@ pub fn fileEdit(self: *const Self) ?FileEdit {
 pub fn showFile(self: *Self, notice: ?[]const u8) void {
     self.prepareFile() catch {
         self.issue = "Could not show the settings file.";
+        self.file.step(.close);
+        self.form.submitted = false;
+        self.drawn_actions = null;
         return;
     };
     self.updateCheck(.invalidate);
@@ -1628,9 +1633,28 @@ test "Connection editor keeps a refused pattern paste blocked when another rule 
     try std.testing.expectEqual(1, backend.submitted);
 }
 
+test "Connection editor keeps an open picker when a test finishes" {
+    const target = try testTarget();
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example") } }, &backend);
+    defer drive.deinit();
+    const page = drive.editor;
+    page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+    try drive.row("Test connection");
+    try drive.row("Authentication");
+    try std.testing.expect(page.panel.choosing());
+    var result: check_frame.Result = .{ .listing = .available };
+    result.append(.{ .model = try .from("a-one"), .codec = .@"open-responses/1", .answer = .accepted });
+    result.append(.{ .model = try .from("b-two"), .codec = .@"anthropic-messages/1", .answer = .accepted });
+    page.observed(result);
+    try std.testing.expectEqual(1, page.form.rules.len);
+    try std.testing.expect(page.panel.choosing());
+    try std.testing.expectEqual(@backingInt(Field.authentication), page.panel.selectedIndex());
+}
+
 test "Connection editor opens and keeps a saved pattern its input cannot hold" {
     const target = try testTarget();
-    const rules = [_]Rule{ .{ .pattern = "odd\u{200b}-*", .family = .messages, .assignment = 0 }, .{ .pattern = "plain-*", .family = .messages, .assignment = 1 } };
+    const rules = [_]Rule{ .{ .pattern = "odd\u{200b}-*", .family = .messages, .assignment = 0 }, .{ .pattern = " ", .family = .messages, .assignment = 1 } };
     var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .label = "Gateway v2" } } } };
     var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &rules } }, &backend);
     defer drive.deinit();

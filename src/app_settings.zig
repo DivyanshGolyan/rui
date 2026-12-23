@@ -808,32 +808,35 @@ pub fn openingFile(self: *const Self) bool {
 }
 
 pub fn editFile(self: *Self) void {
+    self.reloadFile(runEditor(self.connection_editor.?.fileEdit().?.config) catch "Could not open the settings editor.");
+}
+
+fn reloadFile(self: *Self, notice: ?[]const u8) void {
     const form = self.connection_editor.?;
     const edit = form.fileEdit().?;
     const config = edit.config;
     const name = edit.name;
-    const notice = runEditor(config) catch "Could not open the settings editor.";
     form.showFile(notice);
     var failure: Failure = undefined;
-    const saved = host_settings.inspectSavedConnections(config.init, config.store, &failure) catch {
-        form.showFile("Could not reload Host settings.");
-        return;
-    };
+    const saved = host_settings.inspectSavedConnections(config.init, config.store, &failure) catch return self.unloadedFile(edit.revision, "Could not reload Host settings.");
     self.updateConnections(.{ .saved = saved });
     for (saved.slice()) |item| {
         if (!item.name.eql(name)) continue;
         if (edit.revision) |version| if (std.mem.eql(u8, &version, &item.revision)) return;
-        var detail = host_settings.inspectSavedConnection(config.init, config.store, name, config.init.gpa, &failure) catch {
-            form.showFile("Could not reload the connection.");
-            return;
-        };
+        var detail = host_settings.inspectSavedConnection(config.init, config.store, name, config.init.gpa, &failure) catch return self.unloadedFile(edit.revision, "Could not reload the connection.");
         defer if (detail) |*read| read.deinit(config.init.gpa);
         self.closeConnectionEditor();
         self.connectionDetail(.{ .ticket = 0, .target = .{ .name = item.name, .label = item.label, .revision = item.revision } }, .{ .found = detail });
         if (self.connection_editor) |fresh| fresh.showFile(notice);
         return;
     }
-    form.showFile("Connection removed from Host settings.");
+    self.unloadedFile(edit.revision, "Connection removed from Host settings.");
+}
+
+fn unloadedFile(self: *Self, revision: ?host_settings.SavedRevision, words: []const u8) void {
+    if (revision != null) return self.connection_editor.?.showFile(words);
+    self.closeConnectionEditor();
+    self.connection_notice = words;
 }
 
 fn runEditor(config: ConnectionEditor.SettingsFile) !?[]const u8 {
@@ -3098,6 +3101,49 @@ test "Connection draft Test reports unavailable listings and setup failures" {
     try std.testing.expectEqualStrings("Review the connection settings and try again.", draftCheckWords(.invalid).?);
     try std.testing.expectEqualStrings("No model list to check. Enter a model ID manually.", draftCheckWords(.{ .observed = .{ .listing = .unlisted } }).?);
     try std.testing.expectEqualStrings("Model list request rejected (401 or 403).", draftCheckWords(.{ .observed = .{ .listing = .{ .failed = .unauthorized } } }).?);
+}
+
+test "a saved draft whose settings file cannot be reloaded leaves its form, so it cannot be added twice" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host = try tmp.dir.createDirPathOpen(std.testing.io, "host-dir", .{ .permissions = .fromMode(0o700) });
+    defer host.close(std.testing.io);
+    try host.writeFile(std.testing.io, .{ .sub_path = "host.json", .data = "{" });
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buffer[0..try host.realPath(std.testing.io, &buffer)];
+    const name = connection.Name.parse("work").?;
+    for ([_][]const u8{ dir, "" }) |store| for ([_]@import("connection_form.zig").Screen{ .add, .{ .edit = .{
+        .target = .{ .name = name, .label = try .from("Work"), .revision = @splat(1) },
+        .base_url = try .from("https://gateway.example"),
+    } } }) |screen| {
+        var fixture: Fixture = .{};
+        var backend = fixture.backend();
+        backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
+        var page: Self = .{ .backend = backend };
+        page.openConnectionEditor(screen);
+        defer page.closeConnectionEditor();
+        const form = page.connection_editor.?;
+        form.backend.file = .{
+            .init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &env, .preopens = .empty },
+            .home = dir,
+            .store = store,
+            .clipboard = &.{},
+        };
+        form.file = .{ .opening = name };
+        page.reloadFile(null);
+        try std.testing.expect(!page.openingFile());
+        try std.testing.expectEqual(screen == .edit, page.connection_editor != null);
+        const kept = page.connection_editor orelse {
+            try std.testing.expectEqualStrings("Could not reload Host settings.", page.connection_notice.?);
+            continue;
+        };
+        if (kept.file == .dialog) try std.testing.expectEqualStrings("Could not reload Host settings.", kept.file.dialog.?);
+        try std.testing.expectEqual(store.ptr != dir.ptr, kept.file == .hidden);
+    };
 }
 
 test "a saved connection change restarts the Host so it is usable right away; anything else leaves the Host alone" {

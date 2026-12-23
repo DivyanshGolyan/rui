@@ -288,7 +288,7 @@ pub const State = struct {
     }
 
     pub fn blank(self: *const State) ?usize {
-        for (self.rules, 0..) |rule, i| if (std.mem.trim(u8, rule.pattern, " \t").len == 0) return first_rule + i;
+        for (self.rules, 0..) |rule, i| if (rule.pattern.len == 0) return first_rule + i;
         return null;
     }
 
