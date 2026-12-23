@@ -80,15 +80,13 @@ pub const DiscoverHome = Discovery(true);
 
 fn Discovery(comptime directed: bool) type {
     const columns = "target_ref,sender_ref,outbox_id" ++ (if (directed) ",kind" else "");
-    const available = "NOT EXISTS(SELECT 1 FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref " ++
-        "WHERE s.session_ref=session_mail.target_ref AND s.birth_id=session_mail.target_birth AND state.session_ref IS NULL)";
     const pairs = rsql.Read(.{
         .compound = true,
         .loop_debt = true,
         .sql = "WITH remaining AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
-            "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 AND " ++ available ++ " ORDER BY sender_ref,outbox_id LIMIT 16)," ++
+            "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 ORDER BY sender_ref,outbox_id LIMIT 16)," ++
             "later AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
-            "WHERE delivered IS NULL AND target_ref>?1 AND " ++ available ++ " ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
+            "WHERE delivered IS NULL AND target_ref>?1 ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
             "page AS (SELECT " ++ columns ++ " FROM remaining UNION ALL SELECT " ++ columns ++ " FROM later) " ++
             "SELECT target_ref,sender_ref" ++ (if (directed) ",kind" else "") ++ " FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
         .Args = struct { target: Ref, sender: Ref },
@@ -135,10 +133,10 @@ fn Discovery(comptime directed: bool) type {
 
 const heads = rsql.Read(.{
     .sql = "SELECT k.slot,m.sender_birth,m.target_birth,m.outbox_id,m.kind,m.inline_value," ++ content.Field.columns("c", "m.content_id") ++
-        ",w.through_id,s.birth_id AS installed FROM @rows(?1) k JOIN session_mail m ON m.sender_ref=k.sender AND m.target_ref=k.session " ++
+        ",w.through_id,CASE WHEN m.kind='create' OR state.session_ref IS NOT NULL THEN s.birth_id END AS installed FROM @rows(?1) k JOIN session_mail m ON m.sender_ref=k.sender AND m.target_ref=k.session " ++
         "AND m.outbox_id=(SELECT p.outbox_id FROM session_mail p @index(session_mail_target) WHERE p.delivered IS NULL AND p.sender_ref=k.sender AND p.target_ref=k.session ORDER BY p.outbox_id LIMIT 1) " ++
         "LEFT JOIN session_received w ON w.target_ref=m.target_ref AND w.target_birth=m.target_birth AND w.sender_ref=m.sender_ref AND w.sender_birth=m.sender_birth " ++
-        "LEFT JOIN session s ON s.session_ref=m.target_ref " ++ content.Field.join("c", "m.content_id"),
+        "LEFT JOIN session s ON s.session_ref=m.target_ref LEFT JOIN session_state state ON state.session_ref=s.session_ref " ++ content.Field.join("c", "m.content_id"),
     .Args = rsql.RowList(struct { slot: u64, sender: Ref, session: Id }),
     .Row = struct {
         slot: u64,

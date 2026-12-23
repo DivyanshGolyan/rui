@@ -919,10 +919,10 @@ test "Session mail Message to self or crossed uses ordinary replies and settles 
     }.run);
 }
 
-test "Session mail Message answers occupied keys, failed skill and wrong birth without admission" {
+test "Session mail Message answers occupied keys, failed skill and unavailable recipients without admission" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            for ([_]enum { occupied, skill, replaced }{ .occupied, .skill, .replaced }) |reason| {
+            for ([_]enum { occupied, skill, replaced, missing_state }{ .occupied, .skill, .replaced, .missing_state }) |reason| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -939,6 +939,7 @@ test "Session mail Message answers occupied keys, failed skill and wrong birth w
                 const key = try std.fmt.bufPrint(&buffer, "rui.core/message_agent/{d}", .{binding.action_id});
                 switch (reason) {
                     .occupied => try testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,1,'',0,0,1000000)", .{ key, two.slice(), testing.Blob{ .bytes = &digest("taken") } }),
+                    .missing_state => try testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{two.slice()}),
                     .replaced => try testing.exec(&storage, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{two.slice()}),
                     .skill => {},
                 }
@@ -952,7 +953,7 @@ test "Session mail Message answers occupied keys, failed skill and wrong birth w
                 const expected = switch (reason) {
                     .occupied => "Rui could not send this Message: its command key is already taken. Nothing was sent.",
                     .skill => @as([120]u8, @splat('x')) ++ " Nothing was sent.",
-                    .replaced => try std.fmt.bufPrint(&text, "No Session {s} in this Store; nothing was sent.", .{two.slice()}),
+                    .replaced, .missing_state => try std.fmt.bufPrint(&text, "No Session {s} in this Store; nothing was sent.", .{two.slice()}),
                 };
                 try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.peer_outbox_id=?1 AND a.resolution_code='failed' AND c.digest=?2", .{ claim, testing.Blob{ .bytes = &digest(expected) } }));
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
@@ -1162,10 +1163,11 @@ test "opening skips missing Session state while delivering mail to other recipie
             try storage.close();
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            for (0..8) |_| {
-                if (!try storage.pollCapturedForTesting(null, .{})) break;
-            } else return error.TestUnexpectedResult;
-            try std.testing.expectEqual(1, try undelivered(&storage));
+            try drainMail(&storage);
+            const next = try storage.admitModelAttempt(.tool_continuation, .{}) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(first.turn_id, next.permit.binding.turn_id);
+            try std.testing.expectEqual(0, try undelivered(&storage));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{missing.slice()}));
             try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
             try std.testing.expect(!storage.isFenced());
         }

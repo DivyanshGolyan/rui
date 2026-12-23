@@ -85,6 +85,38 @@ fn appCallDue(storage: *Store) !u64 {
     return (try storage.nextAppCallDue()) orelse error.TestUnexpectedResult;
 }
 
+fn startServerTask(storage: *Store, tmp: *std.testing.TmpDir, home: u8, comptime key: []const u8) !action_domain.ActionAttemptBinding {
+    const session = try sessionHomedOn(storage, home, key, false);
+    try submitTestMessage(storage, tmp, key ++ "-input", key ++ "-message", session.slice(), "fetch");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleCallsForTesting(storage, tmp, model, key ++ "-calls", &.{
+        .{ .item_id = "lane-read-task-item", .name = "fetch_page", .encoded_call_id = "lane-read-task-call", .decoded_call_id = "lane-read-task-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    });
+    const capacity: DispatchCapacity = .{ .free_credit = .one, .mcp_open = true };
+    return (try storage.admitActionAttempt((try storage.nextCoreWork(capacity)).?.mcp, 1000, .{})).?.permit.binding;
+}
+
+test "opening skips missing Session state when restoring server tasks" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &mcp_tool_set);
+            const missing = try startServerTask(&storage, &tmp, 0, "missing");
+            const healthy = try startServerTask(&storage, &tmp, 0, "healthy");
+            for ([_]action_domain.ActionAttemptBinding{ missing, healthy }) |binding| {
+                try storage.handActionToServer(binding, .{ .server = "docs", .task_id = &binding.session, .ttl_ms = null, .poll_interval_ms = null }, .{});
+            }
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{&missing.session});
+            try storage.close();
+            try openLanes(case, &storage, &tmp, &mcp_tool_set);
+            defer storage.close() catch unreachable;
+            try expectOneServerTask(&storage, healthy, &healthy.session);
+        }
+    }.run);
+}
+
 test "readServerTasks returns a task handed on lane 1 inside an open group and after commit" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -95,14 +127,7 @@ test "readServerTasks returns a task handed on lane 1 inside an open group and a
             try openLanes(case, &storage, &tmp, &mcp_tool_set);
             defer storage.close() catch unreachable;
             if (storage.lanes().len < 2) return;
-            const session = try sessionHomedOn(&storage, 1, "lane-read-task", false);
-            try submitTestMessage(&storage, &tmp, "lane-read-task-input", "lane-read-task-message", session.slice(), "fetch");
-            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try settleCallsForTesting(&storage, &tmp, model, "lane-read-task-calls", &.{
-                .{ .item_id = "lane-read-task-item", .name = "fetch_page", .encoded_call_id = "lane-read-task-call", .decoded_call_id = "lane-read-task-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-            });
-            const capacity: DispatchCapacity = .{ .free_credit = .one, .mcp_open = true };
-            const held = (try storage.admitActionAttempt((try storage.nextCoreWork(capacity)).?.mcp, 1000, .{})).?.permit.binding;
+            const held = try startServerTask(&storage, &tmp, 1, "lane-read-task");
             const handle: action_task.Handle = .{ .server = "docs", .task_id = "lane-read-task-1", .ttl_ms = 1_800_000, .poll_interval_ms = null };
             {
                 const deferral = storage.queue().deferOnThisThread();
