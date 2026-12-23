@@ -546,7 +546,7 @@ pub const Home = struct {
     pub fn revoke(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, stopped: bool) !enum { absent, retired, settling } {
         for (h.calls.entries.items, 0..) |active, i| {
             if (!std.meta.eql(active.attempt.binding, binding)) continue;
-            if (active.attempt.stage == .launched) {
+            if (active.attempt.stage == .began) {
                 return .retired;
             }
             _ = h.calls.entries.swapRemove(i);

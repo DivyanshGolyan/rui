@@ -196,13 +196,13 @@ const Call = struct {
         call.runner.destroy(results);
     }
 
-    const Event = union(enum) { admitted, read, launched: ?Resolution, stopped, resolved: Resolution };
+    const Event = union(enum) { admitted, read, began: ?Resolution, stopped, resolved: Resolution };
 
     fn apply(call: *Call, event: Event) void {
         const next: @FieldType(Call, "state") = switch (event) {
             .admitted => .{ .arguments = call.state.selected },
             .read => .{ .launch = call.state.arguments },
-            .launched => |failure| if (failure) |value| .{ .resolving = value } else .running,
+            .began => |failure| if (failure) |value| .{ .resolving = value } else .running,
             .stopped => .{ .resolving = switch (call.runner) {
                 .timer => Timer.stopped,
                 .read_image => server_read_image.stopped,
@@ -391,7 +391,7 @@ pub const Local = struct {
                         else => return err,
                     };
                     results.allocator.destroy(prep);
-                    call.apply(.{ .launched = failure });
+                    call.apply(.{ .began = failure });
                 }
             },
             .publish => |answer| {

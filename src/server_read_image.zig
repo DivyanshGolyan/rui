@@ -186,7 +186,7 @@ const Source = struct {
 };
 
 fn openSource(context: anytype) !void {
-    if (context.local) std.debug.assert(context.active.attempt.stage == .launched);
+    if (context.local) std.debug.assert(context.active.attempt.stage == .began);
     context.active.source = source_file.open(context.io, context.active.input.runner.read_image.workspace.slice(), context.active.path.slice()) catch |err| return context.active.recordFailure(.{ .source = err });
 }
 

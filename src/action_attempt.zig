@@ -169,7 +169,7 @@ pub const Attempt = struct {
     admission: ?store.MessageCutoff = null,
     stage: Stage = .admitted,
 
-    const Stage = enum { admitted, opened, launched };
+    const Stage = enum { admitted, opened, began };
 
     pub fn wakeDispatch(self: *const Attempt) void {
         self.parts.lifecycle.wakeDispatch();
@@ -211,7 +211,7 @@ pub const Attempt = struct {
             else => .{ .handoff = err },
         };
         self.stage = switch (start) {
-            .effect => .launched,
+            .effect => .began,
             .channel => .opened,
         };
         return .started;
