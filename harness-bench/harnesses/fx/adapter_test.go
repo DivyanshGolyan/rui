@@ -92,6 +92,22 @@ func TestProcessDeathFailsTheTurn(t *testing.T) {
 	}
 }
 
+func TestProcessDeathBetweenTurnsStopsTheRun(t *testing.T) {
+	a, g, users := running()
+	if err := a.exited(g, errors.New("signal: killed")); err == nil || !strings.Contains(err.Error(), "agent 3, between turns: fx exited: signal: killed") {
+		t.Errorf("open agent: %v", err)
+	}
+	if _, err := a.handle(request{Type: "close", Agent: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.exited(g, nil); err != nil {
+		t.Errorf("closed agent: %v", err)
+	}
+	if users.Len() != 0 {
+		t.Errorf("sent %q", users.String())
+	}
+}
+
 func TestEarlyExitReportsItsStderr(t *testing.T) {
 	root := t.TempDir()
 	c := config{StateDir: root}

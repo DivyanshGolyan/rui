@@ -52,7 +52,6 @@ type agent struct {
 	accepted bool
 	failure  string
 	closed   bool
-	dead     error
 	done     chan struct{}
 }
 
@@ -147,9 +146,6 @@ func (a *adapter) submit(m request) error {
 	if g == nil || g.session == "" || g.running {
 		return fmt.Errorf("submit for agent %d, which is not open and idle", m.Agent)
 	}
-	if g.dead != nil {
-		return writeLine(a.users, reply{Type: "error", Agent: m.Agent, Turn: &m.Turn, Reason: g.dead.Error()})
-	}
 	g.nextID++
 	g.turn, g.running, g.accepted, g.failure = m.Turn, true, false, ""
 	err := g.call(g.nextID, "session/prompt", map[string]any{
@@ -201,18 +197,18 @@ func (a *adapter) exited(g *agent, status error) error {
 	if status != nil {
 		how = status.Error()
 	}
-	g.dead = fmt.Errorf("fx exited: %s: %s", how, g.process.lastWords())
+	dead := fmt.Errorf("fx exited: %s: %s", how, g.process.lastWords())
 	if g.session == "" {
-		return fmt.Errorf("agent %d did not open: %w", g.number, g.dead)
+		return fmt.Errorf("agent %d did not open: %w", g.number, dead)
 	}
 	if !g.running {
-		return nil
+		return fmt.Errorf("agent %d, between turns: %w", g.number, dead)
 	}
 	g.running = false
 	if !g.accepted {
-		return writeLine(a.users, reply{Type: "error", Agent: g.number, Turn: &g.turn, Reason: g.dead.Error()})
+		return writeLine(a.users, reply{Type: "error", Agent: g.number, Turn: &g.turn, Reason: dead.Error()})
 	}
-	return writeLine(a.users, reply{Type: "settled", Agent: g.number, Turn: &g.turn, Status: "failed", Reason: g.dead.Error()})
+	return writeLine(a.users, reply{Type: "settled", Agent: g.number, Turn: &g.turn, Status: "failed", Reason: dead.Error()})
 }
 
 func (a *adapter) receive(g *agent, line []byte) error {

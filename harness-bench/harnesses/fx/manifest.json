@@ -4,7 +4,7 @@
  "adapter": ["{adapter}", "--fx", "{fx}"],
  "build": [["go", "build", "-o", "{adapter}", "."], "."],
  "defaults": {"fx": "fx"},
- "harness_programs": ["fx"],
+ "harness_programs": ["{fx}"],
  "persistence": "Each fx acp session is kept under HOME/.fx/sessions/v2 on local disk: an append-only <session>/log.jsonl, content-addressed files in <session>/blobs, and a shared index.jsonl. fx calls fsync while a turn runs, on log.jsonl, on each new blob and its directory, and on new session directories (observed with strace on 0.0.21).",
  "settings": [
   {"setting": "one fx acp process per agent", "why": "fx's ACP server runs one session and one prompt at a time on a connection."},
