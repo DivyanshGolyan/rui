@@ -2589,24 +2589,12 @@ pub const Store = struct {
         return self.queue().run(advancePartsPressureHeld, self.bindTo(read.owner()), .{read});
     }
 
-    pub fn advanceReportPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
-        return self.queue().run(advanceReportPressureHeld, self.bindTo(read.owner()), .{read});
-    }
-
-    fn advanceReportPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finishSessionRead(Ordinary.none, "session report pressure", read.step(&access));
-    }
-
     fn advancePartsPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
         const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finishSessionRead(Ordinary.none, "AdmitModel", read.step(&access));
+        return entry.finishSessionRead(Ordinary.none, "Session size read", read.step(&access));
     }
 
     noinline fn admitModelsWatched(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
@@ -2723,6 +2711,7 @@ pub const Store = struct {
     fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
         const ready = &entry.lane.ready;
         if (!ready.trusted() or stale.len == 0) return;
+        entry.lane.survey.kept = .none;
         var reader = ReadAccess.open(entry);
         defer reader.deinit();
         errdefer ready.distrust();

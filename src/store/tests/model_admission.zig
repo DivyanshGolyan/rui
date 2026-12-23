@@ -4259,6 +4259,7 @@ test "damaged rows drop only their chat from admission on every path" {
                         .one, .cold => try storage.admitModels(.message, .{}, null, mapped.value, out[0..1]),
                         .unit => try admitUnit(lane, .message, .{}, mapped.value, &batch),
                     };
+                    lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
                     for (out[0..count]) |answer| {
                         if (std.mem.eql(u8, &answer.session, session)) bad_admitted += 1 else admitted += 1;
                     }
