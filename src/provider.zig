@@ -29,6 +29,7 @@ pub const PreparedRequest = struct {
     length: u64,
     charged: u64,
     structured_output: bool,
+    effort_input: ?u32 = null,
     provider: connection.Name,
     codec: protocol.Codec,
     headers: codec_abi.Headers,
@@ -935,6 +936,7 @@ pub const Transfer = struct {
         file: std.Io.File,
         charged: u64,
         structured_output: bool,
+        effort_input: ?u32 = null,
         codec: protocol.Codec,
     };
 
@@ -969,7 +971,7 @@ pub const Transfer = struct {
             .stream = .idle,
             .reactor = reactor,
             .observe = &codecs.manifest(request.codec).observe,
-            .request = .{ .file = request.file, .charged = request.charged, .structured_output = request.structured_output, .codec = request.codec },
+            .request = .{ .file = request.file, .charged = request.charged, .structured_output = request.structured_output, .effort_input = request.effort_input, .codec = request.codec },
             .response = response,
             .headers = .{},
             .credential = options.credential,

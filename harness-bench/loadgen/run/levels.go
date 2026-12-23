@@ -43,8 +43,17 @@ type (
 
 type windowRow struct {
 	callRow
-	NextReceivedNs int64  `json:"next_received_ns,omitempty"`
-	Owed           string `json:"owed,omitempty"`
+	NextNs int64  `json:"next_ns,omitempty"`
+	Owed   string `json:"owed,omitempty"`
+}
+
+type messageRow struct {
+	Agent   int    `json:"agent"`
+	Turn    int    `json:"turn"`
+	Kind    string `json:"kind"`
+	SleepNs int64  `json:"sleep_ns"`
+	SentNs  int64  `json:"sent_ns"`
+	NextNs  int64  `json:"next_ns,omitempty"`
 }
 
 type levelRun struct {
@@ -53,11 +62,17 @@ type levelRun struct {
 	calls    []*callRow
 	users    []*userRow
 	previous []*callRow
+	asked    []*userRow
 	measured []measuredMsg
 }
 
 func newLevelRun(agents int) *levelRun {
-	return &levelRun{level: -1, previous: make([]*callRow, agents)}
+	return &levelRun{level: -1, previous: make([]*callRow, agents), asked: make([]*userRow, agents)}
+}
+
+func (l *levelRun) submitted(row *userRow) {
+	l.users = append(l.users, row)
+	l.asked[row.Agent] = row
 }
 
 func (l *levelRun) received(row *callRow, at int64) {
@@ -66,15 +81,23 @@ func (l *levelRun) received(row *callRow, at int64) {
 		p.nextNs = at
 	}
 	l.previous[row.Agent] = row
+	if u := l.asked[row.Agent]; u != nil && u.Turn == row.Turn && row.Call == 0 {
+		u.calledNs = at
+	}
 	l.calls = append(l.calls, row)
 }
 
-func (l *levelRun) snapshot(begin, end int64) ([]windowRow, []userRow) {
+func (l *levelRun) settled(agent, turn int, at int64) {
+	if p := l.previous[agent]; p != nil && p.Turn == turn && p.Kind == nil {
+		p.nextNs = at
+	}
+}
+
+func (l *levelRun) snapshot(begin, end int64) ([]windowRow, []messageRow, []userRow) {
 	rows := make([]windowRow, 0, len(l.calls))
 	calls := l.calls[:0]
 	for _, c := range l.calls {
-		tool := c.Kind != nil
-		if c.SentNs == 0 || c.SentNs >= begin || (tool && (c.nextNs == 0 || c.nextNs >= begin)) {
+		if c.SentNs == 0 || c.SentNs >= begin || c.nextNs == 0 || c.nextNs >= begin {
 			calls = append(calls, c)
 			if c.ReceivedNs < end {
 				rows = append(rows, rowAt(*c, end))
@@ -83,19 +106,32 @@ func (l *levelRun) snapshot(begin, end int64) ([]windowRow, []userRow) {
 	}
 	clear(l.calls[len(calls):])
 	l.calls = calls
+	var messages []messageRow
 	var users []userRow
 	waiting := l.users[:0]
 	for _, u := range l.users {
-		if u.ReadyNs == 0 || u.ReadyNs >= begin {
+		owed := u.calledNs == 0 || u.calledNs >= begin
+		if owed || u.ReadyNs == 0 || u.ReadyNs >= begin {
 			waiting = append(waiting, u)
 			if u.ReadyNs >= begin && u.ReadyNs < end {
 				users = append(users, *u)
+			}
+			if m := messageAt(*u, end); owed && !u.History && m.SentNs < end {
+				messages = append(messages, m)
 			}
 		}
 	}
 	clear(l.users[len(waiting):])
 	l.users = waiting
-	return rows, users
+	return rows, messages, users
+}
+
+func messageAt(u userRow, end int64) messageRow {
+	m := messageRow{Agent: u.Agent, Turn: u.Turn, Kind: "message", SentNs: u.DueNs}
+	if u.calledNs < end {
+		m.NextNs = u.calledNs
+	}
+	return m
 }
 
 func rowAt(c callRow, end int64) windowRow {
@@ -103,11 +139,12 @@ func rowAt(c callRow, end int64) windowRow {
 	switch {
 	case c.SentNs == 0 || c.SentNs >= end:
 		r.SentNs, r.Owed = 0, "reply"
+	case c.nextNs != 0 && c.nextNs < end:
+		r.NextNs = c.nextNs
 	case c.Kind == nil:
-	case c.nextNs == 0 || c.nextNs >= end:
-		r.Owed = "request"
+		r.Owed = "settled"
 	default:
-		r.NextReceivedNs = c.nextNs
+		r.Owed = "request"
 	}
 	return r
 }
@@ -135,7 +172,7 @@ func (d *driver) measuring(e core.Measuring) {
 func (d *driver) closeWindow(e core.Measured) {
 	sampled := d.lv.window
 	sampled.finish()
-	rows, users := d.lv.snapshot(e.BeginNs, e.EndNs)
+	rows, messages, users := d.lv.snapshot(e.BeginNs, e.EndNs)
 	msg := measuredMsg{Type: "measured", Level: e.Level, Agents: e.Agents, BeginNs: e.BeginNs, EndNs: e.EndNs,
 		IdealCalls: e.IdealCalls, Rows: fmt.Sprintf("levels/%d-%d.ndjson", e.Level, e.Repeat)}
 	path := filepath.Join(d.out, msg.Rows)
@@ -154,7 +191,14 @@ func (d *driver) closeWindow(e core.Measured) {
 		msg.Health = assess(sent, ready, sampled, d.limits())
 		err := os.MkdirAll(filepath.Dir(path), 0o755)
 		if err == nil {
-			err = writeNDJSON(path, rows)
+			all := make([]any, 0, len(rows)+len(messages))
+			for _, r := range rows {
+				all = append(all, r)
+			}
+			for _, m := range messages {
+				all = append(all, m)
+			}
+			err = writeNDJSON(path, all)
 		}
 		d.post(windowEvent{msg: msg, err: err})
 	}()

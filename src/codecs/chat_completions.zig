@@ -31,6 +31,7 @@ pub fn requestHeaders(settings: *const codec_abi.Settings, out: *codec_abi.Heade
     out.add(RequestHeader.accept, "text/event-stream");
 }
 
+pub const carries_effort = false;
 pub const compacts = false;
 pub const summarizes = true;
 pub const text_before_calls = true;
@@ -43,8 +44,7 @@ pub fn declaresTools() bool {
 pub const ClassifyScratch = responses.ClassifyScratch;
 pub const classify = responses.classify;
 
-pub fn effortChangeRefused(scratch: *const ClassifyScratch, status: u16, body: []const u8) bool {
-    _ = .{ scratch, status, body };
+pub fn effortChangeRefused(_: *const ClassifyScratch, _: u16, _: []const u8, _: ?u32) bool {
     return false;
 }
 
@@ -87,7 +87,7 @@ pub const Encoder = struct {
     item: enum(u8) { none, reasoning, message, call } = .none,
 
     pub fn encodeItem(self: *Encoder, header: *const codec_abi.ItemHeader, out: *codec_abi.Pieces) error{Declined}!void {
-        out.len = 0;
+        out.* = .{ .len = 0 };
         switch (header.item) {
             .settings => {
                 out.literal("{\"model\":\"");
@@ -131,7 +131,7 @@ pub const Encoder = struct {
                     out.literal("\"}}");
                     self.item = .call;
                 },
-                .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => return error.Declined,
+                .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => return error.Declined,
             },
             .output_part => |output| switch (self.item) {
                 .reasoning => {},
@@ -1116,7 +1116,7 @@ test "CC-5 the widest items fit the piece budget, and what the wire cannot take 
     try encoder.encodeItem(&.{ .item = .output_close, .handles = 0 }, &pieces);
     try encoder.encodeItem(&.{ .item = openedOutput(.message), .handles = 0 }, &pieces);
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .{ .output_part = .{ .array = .content, .kind = .output_text } }, .handles = 0b1 }, &pieces));
-    for ([_]codec_abi.Item{ .compaction_trigger, .web_search, .declare_open, openedOutput(.compaction), openedOutput(.web_search_call), openedOutput(.reasoning_deadline), openedOutput(.current_time_reminder), openedOutput(.clock_call), openedOutput(.clock_call_output) }) |item| {
+    for ([_]codec_abi.Item{ .compaction_trigger, .web_search, .declare_open, openedOutput(.compaction), openedOutput(.web_search_call), openedOutput(.reasoning_deadline), openedOutput(.current_time_reminder), openedOutput(.clock_call), openedOutput(.clock_call_output), openedOutput(.configuration_update) }) |item| {
         try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = item, .handles = 0 }, &pieces));
     }
     for ([_]codec_abi.Item{ .{ .operation = .persistent }, .{ .effort_update = .persistent } }) |effort| {

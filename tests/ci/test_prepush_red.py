@@ -326,7 +326,7 @@ AssertionError
                     self.assertRaises(SystemExit) as result:
                 prepush.main()
             self.assertEqual(result.exception.code, 0)
-            self.assertEqual(commands, [], "default feedback compiles no Zig")
+            self.assertEqual(commands, [], "default feedback re-runs no red Zig build")
             receipt = json.loads(receipt_path.read_text())
             self.assertIn("PR CI re-runs it", receipt["results"][0]["skipped"])
             self.assertTrue(receipt["red"]["runs"])
