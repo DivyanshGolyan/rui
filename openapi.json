@@ -9477,7 +9477,6 @@
                       "enable",
                       "disable",
                       "remove",
-                      "sign_in",
                       "sign_out"
                     ]
                   },
@@ -9485,6 +9484,27 @@
                     "type": "string",
                     "maxLength": 64,
                     "x-maxBytes": 64
+                  }
+                },
+                "required": [
+                  "operation",
+                  "name"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "operation": {
+                    "const": "sign_in"
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "x-maxBytes": 64
+                  },
+                  "scope": {
+                    "type": "string"
                   }
                 },
                 "required": [

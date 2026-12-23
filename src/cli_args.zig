@@ -179,7 +179,7 @@ pub const Command = enum {
             .mcp_enable => mcpNamed("enable", "Enable saved MCP server NAME and connect it on a running Host."),
             .mcp_disable => mcpNamed("disable", "Disable MCP server NAME and withdraw its tools on a running Host. Keep the configuration and sign-in."),
             .mcp_remove => mcpNamed("remove", "Remove MCP server NAME from saved settings and the running Host. To end the sign-in too, run rui mcp sign-out NAME before removing it."),
-            .mcp_sign_in => mcpNamed("sign-in", "Sign in to HTTP MCP server NAME. With a running Host, open authorization_url from the JSON reply in your browser and check progress with rui mcp get NAME. Offline, follow the prompts to complete sign-in locally."),
+            .mcp_sign_in => mcpSignIn("Sign in to HTTP MCP server NAME. With a running Host, open authorization_url from the JSON reply in your browser and check progress with rui mcp get NAME. Offline, follow the prompts to complete sign-in locally. --scope adds space-separated OAuth scopes to those already granted and those the server asks for."),
             .mcp_sign_out => mcpNamed("sign-out", "End the sign-in to HTTP MCP server NAME through the running Host or locally when offline. Rui requests revocation and keeps the app registration for the next sign-in."),
             .mcp_reload => .{ .resource = .mcp, .name = "reload", .description = "Ask the running Host to list the MCP server NAME, or every configured server with no NAME, again, and wait until each list lands. Prints one JSON line with each server's outcome (listed or failed), its tool count and how many of its tools were left out. Gives up after 60 seconds.", .options = destination, .positional = "NAME" },
             .defaults_inspect => .{ .resource = .defaults, .name = "inspect", .description = "Read future-Session defaults without writing preferences or changing Sessions." },
@@ -262,6 +262,12 @@ const message_operands = &[_]Option{
 };
 fn mcpNamed(name: []const u8, description: []const u8) Definition {
     return .{ .resource = .mcp, .name = name, .description = description, .options = destination, .positional = "NAME", .requires = &.{&.{""}} };
+}
+
+fn mcpSignIn(description: []const u8) Definition {
+    var definition = mcpNamed("sign-in", description);
+    definition.options = destination ++ &[_]Option{value("scope", "SCOPE")};
+    return definition;
 }
 
 fn mcpConfig(name: []const u8, description: []const u8) Definition {
@@ -936,6 +942,8 @@ test "mcp reload takes an optional server name, and sign-in and sign-out require
     try std.testing.expectEqualStrings("docs", named.positional.?);
     const all = try testParse(Command.mcp_reload.definition(), &.{}, &storage);
     try std.testing.expect(all.positional == null);
+    const scoped = try testParse(Command.mcp_sign_in.definition(), &.{ "docs", "--scope", "-x y" }, &storage);
+    try std.testing.expectEqualStrings("-x y", scoped.get("scope").?);
     const sign_in = try testParse(Command.mcp_sign_in.definition(), &.{ "docs", "--store", "/s" }, &storage);
     try std.testing.expectEqualStrings("docs", sign_in.positional.?);
 }

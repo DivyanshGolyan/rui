@@ -3,7 +3,6 @@ const api = @import("../../diagnostic_read.zig");
 const Evidence = @import("../../diagnostic.zig").Evidence;
 const session_id = @import("../../session_id.zig");
 const rsql = @import("../rsql.zig");
-const access = @import("../access.zig");
 const facts = @import("diagnostic.zig");
 
 const incarnation = rsql.Read(.{
@@ -107,33 +106,59 @@ fn append(out: *api.Page, row: *const Saved) !void {
     out.count += 1;
 }
 
-pub fn read(a: anytype, request: *const api.Request, out: *api.Page) !void {
-    out.* = .{};
-    const session = request.session.slice();
-    if (!session_id.valid(session)) return error.SessionNotFound;
-    var head: incarnation.Result = undefined;
-    a.read(incarnation, .{ .session = session }, &head);
-    try access.runAs(a, error.SessionReadFailed);
-    const seq = (head orelse return error.SessionNotFound).created_seq.get();
-    const key: Key = switch (request.selector) {
-        .one => |subject| .last(subject),
-        .list => |after| if (after) |cursor| blk: {
-            if (!std.mem.eql(u8, &cursor.session, session) or cursor.created_seq != seq) return error.InvalidCursor;
-            break :blk .last(cursor.after);
-        } else .{ .owner = 0, .id = 0, .occurrence = 0, .edge = 0 },
-    };
-    const args: Args = .{ .session = session, .seq = seq, .owner = key.owner, .id = key.id, .occurrence = key.occurrence, .edge = key.edge };
-    if (request.selector == .one) {
-        var result: exact.Result = undefined;
-        a.read(exact, args, &result);
-        try access.runAs(a, error.OperationReadFailed);
-        if (result) |*row| try append(out, row);
-        return;
+pub const Reading = struct {
+    request: *const api.Request,
+    out: *api.Page,
+    head: incarnation.Result = undefined,
+    single: exact.Result = undefined,
+    page: following.Result = undefined,
+
+    pub const Stage = enum { session, operations };
+
+    pub fn step(self: *Reading, r: anytype, ran: ?Stage) !?Stage {
+        const request = self.request;
+        const session = request.session.slice();
+        const out = self.out;
+        if (ran == null) {
+            try request.validate();
+            out.* = .{};
+            if (!session_id.valid(session)) return error.SessionNotFound;
+            r.read(incarnation, .{ .session = session }, &self.head);
+            return .session;
+        }
+        if (ran == .session) {
+            const seq = (self.head orelse return error.SessionNotFound).created_seq.get();
+            const key: Key = switch (request.selector) {
+                .one => |subject| .last(subject),
+                .list => |after| if (after) |cursor| blk: {
+                    if (!std.mem.eql(u8, &cursor.session, session) or cursor.created_seq != seq) return error.InvalidCursor;
+                    break :blk .last(cursor.after);
+                } else .{ .owner = 0, .id = 0, .occurrence = 0, .edge = 0 },
+            };
+            const args: Args = .{ .session = session, .seq = seq, .owner = key.owner, .id = key.id, .occurrence = key.occurrence, .edge = key.edge };
+            if (request.selector == .one) r.read(exact, args, &self.single) else r.read(following, args, &self.page);
+            return .operations;
+        }
+        if (request.selector == .one) {
+            if (self.single) |*row| try append(out, row);
+            return null;
+        }
+        const rows = self.page.slice();
+        for (rows[0..@min(rows.len, api.Page.capacity)]) |*row| try append(out, row);
+        if (rows.len > api.Page.capacity) out.next = .{ .session = session[0..session_id.bytes].*, .created_seq = self.head.?.created_seq.get(), .after = try rows[api.Page.capacity - 1].subject() };
+        return null;
     }
-    var result: following.Result = undefined;
-    a.read(following, args, &result);
-    try access.runAs(a, error.OperationReadFailed);
-    const rows = result.slice();
-    for (rows[0..@min(rows.len, api.Page.capacity)]) |*row| try append(out, row);
-    if (rows.len > api.Page.capacity) out.next = .{ .session = session[0..session_id.bytes].*, .created_seq = seq, .after = try rows[api.Page.capacity - 1].subject() };
+};
+
+pub fn read(a: anytype, request: *const api.Request, out: *api.Page) !void {
+    const access = @import("../access.zig");
+    var reading: Reading = .{ .request = request, .out = out };
+    var stage: ?Reading.Stage = null;
+    while (try reading.step(a, stage)) |next| {
+        switch (next) {
+            .session => try access.runAs(a, error.SessionReadFailed),
+            .operations => try access.runAs(a, error.OperationReadFailed),
+        }
+        stage = next;
+    }
 }

@@ -36,25 +36,7 @@ const WorkRead = report_domain.WorkRead;
 const archive_state = report_domain.archive_state;
 const Code = Bounded(outcome_code.max_bytes);
 
-pub fn Watched(comptime Visitor: type) type {
-    return struct {
-        visitor: Visitor,
-        failed: bool = false,
-
-        const Child = @typeInfo(Visitor).pointer.child;
-
-        pub fn Result(comptime method: []const u8) type {
-            return @typeInfo(@TypeOf(@field(Child, method))).@"fn".return_type.?;
-        }
-
-        pub fn call(w: *@This(), comptime method: []const u8, args: anytype) Result(method) {
-            return @call(.auto, @field(Child, method), .{w.visitor} ++ args) catch |err| {
-                w.failed = true;
-                return err;
-            };
-        }
-    };
-}
+pub const Watched = report_domain.Watched;
 
 const PressureRead = model_admission_domain.PartsPressure.Read;
 
@@ -594,14 +576,14 @@ const Stream = struct {
     send: *const fn (*anyopaque, Event) anyerror!void,
     failed: bool = false,
 
-    fn init(visitor: anytype) Stream {
+    fn init(visitor: anytype, comptime profile: cli_value.ReportProfile) Stream {
         const Adapter = struct {
             fn send(context: *anyopaque, event: Event) !void {
                 const target: @TypeOf(visitor) = @ptrCast(@alignCast(context));
                 switch (event) {
                     .restart => if (@hasDecl(@TypeOf(target.*), "restartCurrent")) try target.restartCurrent() else return error.StoreConnectionLost,
-                    .missing => try target.missing(.current),
-                    .current => |values| try target.current(.current, values),
+                    .missing => try target.missing(profile),
+                    .current => |values| try target.current(profile, values),
                     .open => |list| try target.open(list),
                     .row => |value| try target.row(value),
                     .end => try target.end(),
@@ -630,17 +612,19 @@ pub const CurrentPage = struct {
     current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } },
     found: store_access.Found = undefined,
     scratch: CurrentScratch = undefined,
-    stream: Stream,
+    stream: Stream = undefined,
+    failed: ?report_domain.FailedBinding = null,
+    full: ?*report_domain.ReportReply = null,
     lists: ListStream(*Stream) = undefined,
     pressure: Pressure = .{},
     weighing: ?@import("../../os/pages.zig").Mapped(PressureRead) = null,
     stage: Stage = .settings,
     step: PressureRead.Step = .local,
 
-    const Stage = enum { settings, metadata, sources, head, pending, pressure, lists };
+    const Stage = enum { settings, metadata, sources, head, pending, pressure, lists, full };
 
     pub fn init(self: *CurrentPage, session: []const u8, visitor: anytype) void {
-        self.* = .{ .session = session, .stream = .init(visitor) };
+        self.* = .{ .session = session, .stream = .init(visitor, .current) };
     }
 
     pub fn deinit(self: *CurrentPage) void {
@@ -651,12 +635,17 @@ pub const CurrentPage = struct {
     }
 
     pub fn visitorFailed(self: *const CurrentPage) bool {
-        return self.stream.failed;
+        return self.failed == null and self.stream.failed;
     }
 
     pub fn advance(self: *CurrentPage, a: anytype, loan: anytype, comptime event: enum { start, reply }) !bool {
         if (event == .start) {
-            if (self.stage == .lists) try self.stream.call("restart", .{});
+            if (self.failed) |*read| {
+                read.queue(a);
+                return false;
+            }
+            if (self.full) |reply| self.stream = .init(reply, .full);
+            if (self.stage == .lists or self.stage == .full) try self.stream.call("restart", .{});
             self.deinit();
             self.weighing = null;
             self.pressure = .{};
@@ -665,9 +654,12 @@ pub const CurrentPage = struct {
             return false;
         }
         loan.receiveAnswer() catch |err| {
+            if (err == error.StatementFailed and self.stage == .full) return loan.full.?.failure();
+            if (err == error.StatementFailed and self.failed != null) return error.OperationReadFailed;
             if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse err;
             return err;
         };
+        if (self.failed != null) return true;
         const facts = &self.scratch.facts;
         const current = &self.current;
         switch (self.stage) {
@@ -714,8 +706,19 @@ pub const CurrentPage = struct {
             .lists => {
                 try self.lists.finish();
                 try self.stream.call("end", .{});
+                if (loan.full) |*pages| {
+                    self.stage = .full;
+                    defer self.stream.failed = pages.watched.failed;
+                    try pages.start(a);
+                    return false;
+                }
                 try self.stream.call("tail", .{});
                 return true;
+            },
+            .full => {
+                const pages = &loan.full.?;
+                defer self.stream.failed = pages.watched.failed;
+                return pages.receive(loan);
             },
         }
         return false;
