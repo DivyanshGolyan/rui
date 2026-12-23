@@ -1262,6 +1262,34 @@ test "an Attempt check reads no Session" {
     }.run);
 }
 
+test "damaged content distinguishes a missing identity from a failed lookup" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const attempt = try TestingAttempt.admit(&storage, &tmp);
+            var missing = attempt.content;
+            missing.digest[0] ^= 1;
+            try std.testing.expectError(error.SessionDamaged, storage.openSessionContent(storage.bind(), missing));
+            try std.testing.expect(!storage.isFenced());
+            const location = try storage.openSessionContent(storage.bind(), attempt.content);
+            try store_testing.zeroContent(&storage, "SELECT content_id FROM admission WHERE command_key='attempt-message'");
+            var reader: @import("../domain/content.zig").ContentReader = undefined;
+            reader.openReply(location, true);
+            defer reader.close();
+            var buffer: [16]u8 = undefined;
+            try std.testing.expectError(error.SessionDamaged, reader.read(0, &buffer));
+            try std.testing.expect(!storage.isFenced());
+            try store_testing.failReadsOf(&storage, "content");
+            try std.testing.expectError(error.StatementFailed, storage.openSessionContent(storage.bind(), attempt.content));
+            try std.testing.expect(storage.isFenced());
+        }
+    }.run);
+}
+
 test "a content lookup's failed step answers CorruptStore, as on main" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
