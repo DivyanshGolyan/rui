@@ -28,9 +28,9 @@ Check the finding against the approved design and the code that owns the behavio
 Fix the cause across the affected sites or record in the PR why the behavior should stay.
 
 When a later review finds another case, compare it with the earlier one before editing.
-For inline feedback, run `python3 tests/ci/pr_timeline.py --repeat-findings N` with your PR number in place of `N`.
-It links the first two threads on each file that refer to different commits.
-Check for a shared cause even when paths differ. Use the reviews directly for prose feedback or if the lookup fails.
+Run `python3 tests/ci/pr_timeline.py --repeat-findings N` with your PR number in place of `N`.
+It links the first two findings on each file, from posted reviews and inline threads, that refer to different commits.
+Check for a shared cause even when paths differ. Read the reviews directly if the lookup fails.
 
 If the cases share an assumption, name it and test it with a failing input and a nearby input that should still work.
 For example, if collapsing a sidebar hides the selected chat, check which chat Enter opens after unpinning or refreshing the list too.

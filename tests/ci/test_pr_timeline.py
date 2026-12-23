@@ -154,7 +154,10 @@ class TimelineTest(unittest.TestCase):
 
     def test_malformed_marker_is_dropped_with_a_warning_and_the_report_carries_on(self):
         bad_interim = ('<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":<true|false>} -->',
-                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd"} -->')
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd"} -->',
+                       '<!-- interim-review-state:v1 ["commit_sha","has_unresolved_findings"] -->',
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":true,'
+                       '"answered":true,"no_race":true} -->\n### Reasons\nwhy\n---\n')
         bad_summary = ("<!-- codex-review-state:v1 not-json -->",
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed"}} -->',
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed",'
@@ -433,19 +436,78 @@ class TimelineTest(unittest.TestCase):
             {"path": "b.zig", "first": other["html_url"], "second": third["html_url"]},
         ])
 
-    def test_repeat_findings_reads_only_inline_comments_across_pages_and_never_gates(self):
-        comment = {"path": "a.zig", "original_commit_id": "old", "html_url": "first"}
+    def test_repeat_findings_reads_both_comment_lists_across_pages_and_never_gates(self):
+        comment = {"path": "a.zig", "original_commit_id": "old", "html_url": "first",
+                   "created_at": "2026-12-22T01:00:00Z"}
+        later = dict(comment, original_commit_id="new", html_url="second", created_at="2026-12-22T02:00:00Z")
+        inline = f"repos/{timeline.REPO}/pulls/42/comments?sort=created&direction=asc&per_page=100&page="
+        issue = f"repos/{timeline.REPO}/issues/42/comments?&per_page=100&page="
+        replies = {inline + "1": [comment] * 100, inline + "2": [later],
+                   issue + "1": [{"author_association": "OWNER", "body": "chat"}] * 100, issue + "2": []}
         calls = []
 
         def api(method, path):
             calls.append((method, path))
-            return [comment] * 100 if len(calls) == 1 else [dict(comment, original_commit_id="new", html_url="second")]
+            return replies[path]
 
         with contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(timeline.main(["--repeat-findings", "42"], api), 0)
-        self.assertEqual(calls, [("GET", f"repos/{timeline.REPO}/pulls/42/comments?sort=created&direction=asc&per_page=100&page={page}")
-                                 for page in (1, 2)])
+        self.assertEqual(calls, [("GET", path) for path in replies])
         self.assertEqual(json.loads(output.getvalue()), [{"path": "a.zig", "first": "first", "second": "second"}])
+
+    def test_repeat_findings_reads_posted_reviews(self):
+        def review(number, text, sha="old", findings=True, association="OWNER", prefix="", **state):
+            marker = json.dumps({"commit_sha": sha, "has_unresolved_findings": findings, **state})
+            return {"author_association": association, "html_url": f"r{number}",
+                    "created_at": f"2026-12-22T0{number}:00:00Z",
+                    "body": f"{prefix}<!-- interim-review-state:v1 {marker} -->\n## Review\n{text}"}
+
+        def inline(number, path, sha):
+            return {"path": path, "original_commit_id": sha, "html_url": f"i{number}",
+                    "created_at": f"2026-12-22T0{number}:00:00Z"}
+
+        def pair(path, first="r1", second="r2"):
+            return {"path": path, "first": first, "second": second}
+
+        first = review(1, "P1 `src/a.zig:274\u2013285` leaks")
+        again = review(2, "`src/a.zig:9,12-14` still", "new")
+        def broken(marker):
+            return dict(review(2, "", "new"), body=f"<!-- interim-review-state:v1 {marker} -->\n`src/a.zig`")
+
+        answered = review(2, "### Reasons\n`src/a.zig` is intended\n---\n", "new", answered=True, no_race=True)
+        roots = "`build.zig:42` `README.md` `CODING_STANDARDS.md` `Request.deinit` `tools/list`"
+        cases = (
+            ("later head", [first, again], [], [pair("src/a.zig")]),
+            ("same head", [first, review(2, "`src/a.zig`")], [], []),
+            ("fixed", [first, review(2, "`src/a.zig`", "new", False, fixed=True)], [], []),
+            ("answered", [first, review(2, "### Reasons\n`src/a.zig`\n---\n", "new", False, answered=True, no_race=True)], [], []),
+            ("clean", [first, review(2, "`src/a.zig`", "new", False)], [], []),
+            ("not a maintainer", [first, review(2, "`src/a.zig`", "new", association="NONE")], [], []),
+            ("quoted marker", [first, review(2, "`src/a.zig`", "new", prefix="> ")], [], []),
+            ("several paths", [review(1, "`src/a.zig:1,3 docs/b.md:2-4` `Request.deinit` `tools/list` `c.zig`"),
+                               review(2, "`src/a.zig, docs/b.md` `Request.deinit` `tools/list` `c.zig`", "new")], [],
+             [pair("src/a.zig"), pair("docs/b.md"), pair("c.zig")]),
+            ("root files", [review(1, roots), review(2, roots, "new")], [],
+             [pair("build.zig"), pair("README.md"), pair("CODING_STANDARDS.md")]),
+            ("inline then posted", [again], [inline(1, "src/a.zig", "old")], [pair("src/a.zig", "i1")]),
+            ("posted then inline", [first], [inline(2, "src/a.zig", "new")], [pair("src/a.zig", second="i2")]),
+            ("malformed", [first, broken("{}")], [], []),
+            ("malformed array", [first, broken('["commit_sha","has_unresolved_findings"]')], [], []),
+            ("malformed answer", [first, answered], [], []),
+        )
+        for name, posted, threads, expected in cases:
+            with self.subTest(name):
+                def api(method, path):
+                    return threads if "/pulls/" in path else posted
+
+                with contextlib.redirect_stdout(io.StringIO()) as output, \
+                        contextlib.redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(timeline.main(["--repeat-findings", "42"], api), 0)
+                self.assertEqual(json.loads(output.getvalue()), expected)
+                if name.startswith("malformed"):
+                    self.assertIn("PR #42: ignoring malformed interim marker in r2", errors.getvalue())
+                else:
+                    self.assertEqual(errors.getvalue(), "")
 
     def test_repeat_findings_distinguishes_no_pair_from_unavailable_history(self):
         def unavailable(method, path):
