@@ -1,4 +1,5 @@
 {"name": "pi-durable",
+ "embedded": true,
  "version_command": ["{adapter}", "--version"],
  "adapter": ["{adapter}", "--sessions-per-harness", "{sessions_per_harness}"],
  "build": [["sh", "build.sh", "{adapter}", "{node}"], "."],

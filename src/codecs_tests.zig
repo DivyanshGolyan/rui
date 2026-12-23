@@ -87,7 +87,7 @@ test "a tool entry escapes its name and description as JSON strings" {
 }
 
 test "hosted web search follows the function tools and asks for live pages" {
-    var encoder = codecs.resumeFrom(.{ .@"openai-responses/1" = .{ .version = .one, .input = .first } });
+    var encoder = codecs.resumeFrom(.{ .@"openai-responses/1" = .{ .version = .one, .input = .{ .state = .first } } });
     var buffer: [512]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buffer);
     try encodeForTesting(&encoder, null, &.{
@@ -116,7 +116,7 @@ test "a resumed encoder writes what an uninterrupted one writes" {
     const tail = [_]TestItem{ .{ .item = .history_end }, .{ .item = .compaction_trigger }, .{ .item = .tools_start }, .{ .item = .text_format }, .{ .item = .request_end } };
     var whole_buffer: [2048]u8 = undefined;
     var whole: std.Io.Writer = .fixed(&whole_buffer);
-    var uninterrupted = codecs.resumeFrom(.{ .@"openai-responses/1" = .{ .version = .one, .input = .comma } });
+    var uninterrupted = codecs.resumeFrom(.{ .@"openai-responses/1" = .{ .version = .one, .input = .{ .state = .comma } } });
     try encodeForTesting(&uninterrupted, null, &history, &whole);
     try encodeForTesting(&uninterrupted, null, &tail, &whole);
     for (0..history.len + 1) |cut| {
@@ -126,7 +126,7 @@ test "a resumed encoder writes what an uninterrupted one writes" {
         }
         var resumed_buffer: [2048]u8 = undefined;
         var resumed: std.Io.Writer = .fixed(&resumed_buffer);
-        var carry: Carry = .{ .@"openai-responses/1" = .{ .version = .one, .input = .comma } };
+        var carry: Carry = .{ .@"openai-responses/1" = .{ .version = .one, .input = .{ .state = .comma } } };
         var first = codecs.resumeFrom(carry);
         try encodeForTesting(&first, &carry, history[0..cut], &resumed);
         var second = codecs.resumeFrom(responses_initial);
@@ -440,7 +440,7 @@ test "additive typed image pieces stay bounded over the new value domain" {
                     .image_message_close,
                     .image_tool_close,
                 }) |item| {
-                    var encoder: responses.Encoder = .{ .carry = .{ .version = version, .input = if (comma) .comma else .first }, .input_part_comma = comma };
+                    var encoder: responses.Encoder = .{ .carry = .{ .version = version, .input = .{ .state = if (comma) .comma else .first } }, .input_part_comma = comma };
                     var pieces: codec_abi.Pieces = .{ .len = 0 };
                     const header: codec_abi.ItemHeader = .{ .item = item, .handles = 0b1 };
                     try encoder.encodeItem(&header, &pieces);
@@ -460,7 +460,7 @@ fn fragmentCarry(codec: Codec) Carry {
     return switch (codecs.initialCarry(codec, null)) {
         inline else => |initial, tag| reader: {
             if (comptime tag == .@"anthropic-messages/1" or tag == .@"openai-chat-completions/1") unreachable;
-            break :reader @unionInit(Carry, @tagName(tag), .{ .version = initial.version, .input = .first });
+            break :reader @unionInit(Carry, @tagName(tag), .{ .version = initial.version, .input = .{ .state = .first } });
         },
     };
 }
