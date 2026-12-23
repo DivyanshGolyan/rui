@@ -1508,6 +1508,7 @@ fn keyOf(comptime texts: []const []const u8, comptime rendered: []const []const 
         for (tokens, 0..) |token, at| {
             if (token.is("WITH")) with = true;
             if (token.kind != .marker) continue;
+            if (std.mem.eql(u8, token.text, "@mysql_unique")) continue;
             const hint = isIndexHint(token.text[1..]);
             if (!hint and !std.mem.eql(u8, token.text, "@in_index")) continue;
             const end = closingToken(tokens, at + 1, tokens.len).?;
@@ -2309,7 +2310,17 @@ fn isTable(name: []const u8) bool {
 }
 
 fn isIndexHint(name: []const u8) bool {
-    return std.mem.eql(u8, name, "index") or std.mem.eql(u8, name, "sqlite_index");
+    return std.mem.eql(u8, name, "index") or std.mem.eql(u8, name, "sqlite_index") or std.mem.eql(u8, name, "mysql_unique");
+}
+
+fn inlineUnique(table: []const u8, column: []const u8) bool {
+    for (schema.tables) |candidate| {
+        if (!std.mem.eql(u8, candidate.name, table)) continue;
+        for (candidate.uniques) |key| {
+            if (std.mem.eql(u8, key[0], column)) return true;
+        }
+    }
+    return false;
 }
 
 fn indexHintRefusal(comptime hint: []const u8, comptime name: []const u8) ?[]const u8 {
@@ -2621,10 +2632,14 @@ const Parser = struct {
     fn tableIndex(p: *Parser, written: []const u8, defined: bool) Refused!?[]const u8 {
         if (p.peek().kind != .marker) return null;
         const hint = p.next().text;
-        if (!isIndexHint(hint[1..])) return p.refuseWith("rsql: only @index(name) or @sqlite_index(name) follows a table");
+        if (!isIndexHint(hint[1..])) return p.refuseWith("rsql: only @index(name), @sqlite_index(name) or @mysql_unique(column) follows a table");
         try p.expectSymbol("(");
         const named = try p.name();
         try p.expectSymbol(")");
+        if (std.mem.eql(u8, hint, "@mysql_unique")) {
+            if (defined or !inlineUnique(written, named)) return p.refuseWith("rsql: @mysql_unique needs a UNIQUE beginning with " ++ written ++ "." ++ named);
+            return named;
+        }
         if (defined or !isIndexOf(written, named)) return p.refuseWith("rsql: " ++ hint ++ " names an index of its own table, and " ++ written ++ " has no index " ++ named);
         if (indexHintRefusal(hint[1..], named)) |message| return p.refuseWith(message);
         return named;
@@ -3346,7 +3361,10 @@ fn renderStatement(comptime sql: []const u8, comptime Args: type) [:0]const u8 {
             if (name_end >= sql.len or sql[name_end] != '(') @compileError("rsql: @" ++ name ++ " needs its argument in parentheses: " ++ sql);
             const close = closingParenthesis(sql, name_end);
             const argument = std.mem.trim(u8, sql[name_end + 1 .. close], " \n");
-            if (isIndexHint(name)) {
+            if (std.mem.eql(u8, name, "mysql_unique")) {
+                pieces[count] = sql[start..index];
+                count += 1;
+            } else if (isIndexHint(name)) {
                 if (!schema.hasIndex(argument)) @compileError("rsql: no index named " ++ argument ++ " in the schema: " ++ sql);
                 pieces[count..][0..3].* = .{ sql[start..index], "INDEXED BY ", argument };
                 count += 3;
@@ -3585,7 +3603,7 @@ fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles, compti
             const where = for (tokens[from..], from..) |token, i| {
                 if (token.is("WHERE")) break i;
             } else return .{ .refused = "an @rows update names its key" };
-            const hinted = tokens[2].kind == .marker and std.mem.eql(u8, tokens[2].text, "@index");
+            const hinted = tokens[2].kind == .marker and isIndexHint(tokens[2].text[1..]);
             const hint_end: usize = if (hinted) (closingToken(tokens, 3, from) orelse return .{ .refused = "rsql: @index needs its arguments in parentheses" }) + 1 else 2;
             renderer.emit("UPDATE ");
             renderer.range(from + 1, where) catch return .{ .refused = renderer.message };
@@ -3842,8 +3860,10 @@ const MysqlRenderer = struct {
             if (isIndexHint(name)) {
                 if (arguments[0][1] != arguments[0][0] + 1 or r.tokens[arguments[0][0]].kind != .word) return r.refuse("rsql: @" ++ name ++ " takes one index name");
                 const index_name = r.tokens[arguments[0][0]].text;
-                if (indexHintRefusal(name, index_name)) |message| return r.refuse(message);
-                if (std.mem.eql(u8, name, "index")) r.emit("FORCE INDEX (" ++ index_name ++ ")");
+                if (!std.mem.eql(u8, name, "mysql_unique")) {
+                    if (indexHintRefusal(name, index_name)) |message| return r.refuse(message);
+                }
+                if (!std.mem.eql(u8, name, "sqlite_index")) r.emit("FORCE INDEX (" ++ index_name ++ ")");
             }
             return end + 1;
         }
@@ -5636,6 +5656,18 @@ test "@index forces only named real-column MySQL indexes, after the table or ali
         try std.testing.expectEqualStrings(case[1], comptime actual.prepared());
         try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 1 } }), actual.slots);
     }
+}
+
+test "MySQL unique hints use the owning table's inline key and leave SQLite to choose its autoindex" {
+    const Range = Read(.{
+        .sql = "SELECT created_seq FROM session @mysql_unique(created_seq) WHERE created_seq>?1 ORDER BY created_seq LIMIT 9",
+        .Args = struct { start: u64 },
+        .Row = struct { created_seq: Positive },
+        .cardinality = .each,
+    });
+    try std.testing.expectEqualStrings("SELECT created_seq FROM session FORCE INDEX (created_seq) WHERE created_seq>? ORDER BY created_seq LIMIT 9", comptime Range.mysql.prepared());
+    try std.testing.expectEqualStrings("SELECT created_seq FROM session  WHERE created_seq>?1 ORDER BY created_seq LIMIT 9", Range.sql);
+    try std.testing.expectEqualStrings("rsql: @mysql_unique needs a UNIQUE beginning with session.workspace", comptime statementError(.read, "SELECT created_seq FROM session @mysql_unique(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
 }
 
 test "index hints require the right engine and owning table, including Page arms" {
