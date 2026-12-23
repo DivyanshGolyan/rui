@@ -7,7 +7,6 @@ const reply = @import("reply.zig");
 const Challenge = @import("../oauth/challenge.zig").Challenge;
 
 const Request = @This();
-const Missing = @import("result_text.zig").Missing;
 const Refusal = enum { unauthorized, insufficient_scope };
 const AnswerCapture = @import("AnswerCapture.zig");
 
@@ -43,7 +42,6 @@ id: u64,
 reading: Reading,
 stream: EventStream,
 challenge: ?Challenge,
-missing: ?Missing,
 answer: std.Io.Writer,
 capture: ?*AnswerCapture,
 received: usize,
@@ -56,7 +54,6 @@ pub fn init(self: *Request, server: Transport.Server, request: post.Request, id:
     self.reading = .head;
     self.stream = .{};
     self.challenge = null;
-    self.missing = null;
     self.answer = .fixed(buffer);
     self.capture = null;
     self.pending = null;
@@ -123,9 +120,6 @@ fn takeHead(self: *Request, head: Exchange.Head) void {
     self.reading = switch (reply.reading(head.status, head.content_type)) {
         .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
         .failed => |status| .{ .failed = status },
-    };
-    if (self.auth != null and head.status == 403) if (head.challenge) |challenge| {
-        if (challenge.refusal == .insufficient_scope) self.missing = .of(challenge.scope);
     };
 }
 

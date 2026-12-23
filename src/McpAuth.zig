@@ -4,6 +4,7 @@ const Target = @import("host_mcp_auth.zig").Target;
 const flow = @import("mcp/sign_in_flow.zig");
 const registration = @import("oauth/registration.zig");
 const loopback = @import("oauth/loopback.zig");
+const scopes = @import("oauth/scope.zig");
 const signal_stack = @import("signal_stack.zig");
 const Failure = @import("start_report.zig").Failure;
 const Auth = @This();
@@ -79,6 +80,7 @@ const Work = struct {
 
 pub fn signIn(self: *Auth, allocator: std.mem.Allocator, name: []const u8, server: *hs.McpServer, scope: ?[]const u8, ca_file: ?[]const u8) ![]const u8 {
     const gpa = self.init.gpa;
+    if (scope) |given| if (!scopes.valid(given)) return error.InvalidScope;
     if (self.capacity) |capacity| try capacity.acquire(.auth);
     errdefer if (self.capacity) |capacity| capacity.release(.auth);
     const work = try gpa.create(Work);

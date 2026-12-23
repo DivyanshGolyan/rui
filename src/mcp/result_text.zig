@@ -4,6 +4,7 @@ const document = @import("../codecs/json_document.zig");
 const json = @import("../codecs/json.zig");
 const result_parts = @import("result_parts.zig");
 const auth_machine = @import("auth_machine.zig");
+const auth_record = @import("auth_record.zig");
 const scopes = @import("../oauth/scope.zig");
 const Bounded = @import("../bounded.zig").Bounded;
 
@@ -36,26 +37,49 @@ fn answerCode(code: reply.Code) Code {
     };
 }
 
-pub const max_command_scope_bytes = 1024;
-
-pub const Missing = struct {
-    scope: Bounded(max_command_scope_bytes) = .{},
+pub const Missing = union(enum) {
+    unnamed,
+    unwritable,
+    scope: Bounded(auth_record.max_scope_bytes),
 
     pub fn of(challenged: ?[]const u8) Missing {
-        var missing: Missing = .{};
-        const scope = challenged orelse return missing;
-        if (!scopes.valid(scope)) return missing;
-        var buffer: [max_command_scope_bytes]u8 = undefined;
-        missing.scope.set(scopes.unite(&buffer, &.{scope}) catch return missing) catch unreachable;
+        const scope = challenged orelse return .unnamed;
+        if (std.mem.trim(u8, scope, " ").len == 0) return .unnamed;
+        if (!scopes.valid(scope)) return .unwritable;
+        var buffer: [auth_record.max_scope_bytes]u8 = undefined;
+        var missing: Missing = .{ .scope = .{} };
+        missing.scope.set(scopes.unite(&buffer, &.{scope}) catch return .unwritable) catch unreachable;
         return missing;
     }
 
     fn write(self: *const Missing, out: *std.Io.Writer, server: []const u8) std.Io.Writer.Error!void {
         try out.print("MCP server {s} refused this for lack of permission (mcp_sign_in_required). ", .{server});
-        if (self.scope.len == 0) return out.print("It did not name the permission. The person can sign in again with rui mcp sign-in {s}\n", .{server});
-        try out.print("The person signs in again with rui mcp sign-in {s} --scope ", .{server});
-        try scopes.writeShellWord(out, self.scope.slice());
+        try out.writeAll(switch (self.*) {
+            .unnamed => "It did not name the permission. The person can sign in again with ",
+            .unwritable => "It named a permission that cannot be written as a command. The person can sign in again with ",
+            .scope => "The person signs in again with ",
+        });
+        try writeSignIn(out, server, if (self.* == .scope) self.scope.slice() else null);
         try out.writeByte('\n');
+    }
+};
+
+fn writeSignIn(out: *std.Io.Writer, server: []const u8, scope: ?[]const u8) std.Io.Writer.Error!void {
+    const option_like = std.mem.startsWith(u8, server, "-");
+    try out.writeAll("rui mcp sign-in");
+    if (!option_like) try out.print(" {s}", .{server});
+    if (scope) |value| {
+        try out.writeAll(" --scope ");
+        try scopes.writeShellWord(out, value);
+    }
+    if (option_like) try out.print(" -- {s}", .{server});
+}
+
+const SignInCommand = struct {
+    server: []const u8,
+
+    pub fn format(self: SignInCommand, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writeSignIn(out, self.server, null);
     }
 };
 
@@ -298,7 +322,7 @@ pub const NotRun = union(enum) {
             .unavailable => std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{server}),
             .renewing => std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} is renewing its sign-in; try again shortly (mcp_sign_in_renewing).", .{server}),
             .load_failed => |err| std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} could not load its saved sign-in ({s}) (mcp_server_unavailable).", .{ server, @errorName(err) }),
-            .sign_in => |reason| std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} needs a new sign-in: {s}. The person signs in again with rui mcp sign-in {s} (mcp_sign_in_required).", .{ server, why(reason), server }),
+            .sign_in => |reason| std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} needs a new sign-in: {s}. The person signs in again with {f} (mcp_sign_in_required).", .{ server, why(reason), SignInCommand{ .server = server } }),
         };
     }
 
@@ -328,24 +352,56 @@ test "an MCP call that is not run names its server, why, and the code for each r
 }
 
 test "MCP sign-in challenge: a call refused for permission names the command that asks for it" {
-    const long: [max_command_scope_bytes + 1]u8 = @splat('s');
+    const long: [auth_record.max_scope_bytes]u8 = @splat('s');
+    const oversized: [auth_record.max_scope_bytes + 1]u8 = @splat('s');
+    const signs_in = "The person signs in again with rui mcp sign-in docs --scope ";
     const unnamed = "It did not name the permission. The person can sign in again with rui mcp sign-in docs";
+    const unwritable = "It named a permission that cannot be written as a command. The person can sign in again with rui mcp sign-in docs";
     for ([_]struct { scope: ?[]const u8, want: []const u8 }{
-        .{ .scope = "files:write", .want = "The person signs in again with rui mcp sign-in docs --scope files:write" },
-        .{ .scope = "files:write  files:read files:write", .want = "The person signs in again with rui mcp sign-in docs --scope 'files:write files:read'" },
-        .{ .scope = "-x", .want = "The person signs in again with rui mcp sign-in docs --scope '-x'" },
-        .{ .scope = "a';rm", .want = "The person signs in again with rui mcp sign-in docs --scope 'a'\\'';rm'" },
+        .{ .scope = "files:write", .want = signs_in ++ "files:write" },
+        .{ .scope = "files:write  files:read files:write", .want = signs_in ++ "'files:write files:read'" },
+        .{ .scope = "-x", .want = signs_in ++ "'-x'" },
+        .{ .scope = "a';rm", .want = signs_in ++ "'a'\\'';rm'" },
+        .{ .scope = &long, .want = signs_in ++ long },
         .{ .scope = null, .want = unnamed },
         .{ .scope = "", .want = unnamed },
-        .{ .scope = "a\nb", .want = unnamed },
-        .{ .scope = "a\"b", .want = unnamed },
-        .{ .scope = &long, .want = unnamed },
+        .{ .scope = "a\nb", .want = unwritable },
+        .{ .scope = "a\"b", .want = unwritable },
+        .{ .scope = &oversized, .want = unwritable },
     }) |case| {
-        var buffer: [2048]u8 = undefined;
+        var buffer: [4096]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
         _ = try renderText(&out, .{ .server_name = "docs", .ended = .{ .outcome = .{ .refused = .{ .status = 403, .body = "no" } } }, .missing = .of(case.scope) });
-        var want: [2048]u8 = undefined;
+        var want: [4096]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "MCP server docs refused this for lack of permission (mcp_sign_in_required). {s}\nThe MCP server answered HTTP 403: no", .{case.want}), out.buffered());
+    }
+}
+
+test "MCP sign-in challenge: the CLI parses the command for a server named like an option" {
+    const gpa = std.testing.allocator;
+    for ([_]?[]const u8{ "files:write", null }) |scope| {
+        var buffer: [512]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        _ = try renderText(&out, .{ .server_name = "-docs", .ended = .{ .outcome = .{ .refused = .{ .status = 403, .body = "no" } } }, .missing = .of(scope) });
+        const refused = try (NotRun{ .sign_in = .refused }).text(gpa, "-docs");
+        defer gpa.free(refused);
+        for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+            .{ out.buffered(), "\n", scope },
+            .{ refused, " (mcp_", null },
+        }) |case| {
+            const start = (std.mem.indexOf(u8, case[0], "rui mcp sign-in ") orelse return error.NoCommand) + "rui mcp sign-in ".len;
+            const end = std.mem.indexOfPos(u8, case[0], start, case[1]).?;
+            var words = std.mem.tokenizeScalar(u8, case[0][start..end], ' ');
+            var args: [8][]const u8 = undefined;
+            var count: usize = 0;
+            while (words.next()) |word| : (count += 1) args[count] = word;
+            var memory: [1024]u8 = undefined;
+            var fixed: std.heap.FixedBufferAllocator = .init(&memory);
+            var problem: @import("../cli_grammar.zig").Refusal = undefined;
+            const parsed = try @import("../cli_args.zig").Command.mcp_sign_in.definition().parse(args[0..count], fixed.allocator(), &problem);
+            try std.testing.expectEqualStrings("-docs", parsed.positional.?);
+            if (case[2]) |want| try std.testing.expectEqualStrings(want, parsed.get("scope").?) else try std.testing.expectEqual(null, parsed.get("scope"));
+        }
     }
 }
 

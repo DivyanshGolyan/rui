@@ -274,6 +274,7 @@ fn failureText(buffer: []u8, name: []const u8, err: flow.RunError) []const u8 {
         error.InvalidGrant, error.InvalidClient, error.Refused => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server refused the sign-in code." ++ again, .{name}),
         error.InvalidAnswer => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server answered with tokens Rui cannot keep." ++ again, .{name}),
         error.InvalidScope => std.fmt.bufPrint(buffer, "--scope takes space-separated OAuth scope names. Nothing was saved.", .{}),
+        error.Unreadable => "could not read the sign-in file. Nothing was saved.",
         error.TooLong, error.LinkTooLong, error.OutOfMemory => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in addresses or answers are longer than Rui holds. Nothing was saved.", .{name}),
         error.NotStored => std.fmt.bufPrint(buffer, "could not save the sign-in in its private directory." ++ again, .{}),
     } catch "the sign-in failed. Nothing was saved.";

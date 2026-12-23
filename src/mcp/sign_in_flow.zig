@@ -105,6 +105,7 @@ pub const More = struct { scope: ?[]const u8 = null, record: ?[]const u8 = null 
 
 pub const BeginError = discovery.MetadataError || error{
     InvalidScope,
+    Unreadable,
     NoMetadata,
     NoRegistration,
     RegistrationRefused,
@@ -167,13 +168,17 @@ fn discoverResource(io: std.Io, configured: []const u8, more: More, net: Net, ro
     try fill(&pending.resource, resource.resource);
     try fill(&pending.issuer, resource.issuer);
     var scope_writer: std.Io.Writer = .fixed(&room.form);
-    discovery.firstScope(&scope_writer, challenge.scope, resource.scopes_supported) catch return error.TooLong;
+    discovery.firstScope(&scope_writer, challenge.scope, if (more.scope == null) resource.scopes_supported else null) catch return error.TooLong;
     var buffer: [auth_record.max_scope_bytes]u8 = undefined;
-    try fill(&pending.scope, try scopes.unite(&buffer, &.{ grantedScope(more.record, room), more.scope orelse "", scope_writer.buffered() }));
+    try fill(&pending.scope, try scopes.unite(&buffer, &.{ try grantedScope(more.record, room), more.scope orelse "", scope_writer.buffered() }));
 }
 
-fn grantedScope(path: ?[]const u8, room: *Room) []const u8 {
-    const record = (auth_file.read(path orelse return "", &room.file) catch return "") orelse return "";
+fn grantedScope(path: ?[]const u8, room: *Room) error{Unreadable}![]const u8 {
+    const saved = auth_file.read(path orelse return "", &room.file) catch |err| switch (err) {
+        error.InvalidRecord => return "",
+        else => return error.Unreadable,
+    };
+    const record = saved orelse return "";
     return if (record.signedOut()) "" else record.scope.slice();
 }
 
@@ -787,6 +792,46 @@ test "MCP sign-in challenge: a refused call names its command, leaves other call
     try std.testing.expectError(error.InvalidScope, prepare(io, url, null, .{ .scope = "a\"b" }, 33418, .{}, rooms));
 }
 
+test "MCP sign-in challenge: --scope asks for what was granted, given and challenged, never the supported list, and reads the grant or stops" {
+    const gpa = std.testing.allocator;
+    const fixture = try gpa.create(Fixture);
+    defer gpa.destroy(fixture);
+    const rooms = try gpa.create(Rooms);
+    defer gpa.destroy(rooms);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(rooms));
+    var record = try auth_record.testing("old", "", 0, "http://127.0.0.1/mcp");
+    try record.scope.set("files:read");
+    const Saved = enum { none, granted, invalid, unsupported };
+    for ([_]struct { saved: Saved, scope: ?[]const u8, challenged: bool = false, want: []const u8 = "", failure: ?BeginError = null }{
+        .{ .saved = .none, .scope = null, .want = "files%3Aread" },
+        .{ .saved = .none, .scope = "files:write", .want = "files%3Awrite" },
+        .{ .saved = .granted, .scope = "files:write", .want = "files%3Aread%20files%3Awrite" },
+        .{ .saved = .none, .scope = "files:write", .challenged = true, .want = "files%3Awrite%20mail%3Asend" },
+        .{ .saved = .invalid, .scope = "files:write", .want = "files%3Awrite" },
+        .{ .saved = .unsupported, .scope = "files:write", .failure = error.Unreadable },
+    }) |case| {
+        try fixture.start(&.{ .resource, .server });
+        defer fixture.stop();
+        if (case.challenged) fixture.unauthorized = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer scope=\"mail:send\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const path = try fixture.recordPath();
+        if (case.saved != .none) {
+            _ = try auth_file.signIn(path, &rooms.flow.file, &record);
+            if (case.saved != .granted) {
+                const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{ .mode = .write_only });
+                defer file.close(std.testing.io);
+                try file.writePositionalAll(std.testing.io, if (case.saved == .invalid) "version=1\nx" else "version=9\n", 0);
+            }
+        }
+        const result = prepare(std.testing.io, try fixture.url(), .{ .id = "test" }, .{ .scope = case.scope, .record = path }, 33418, .{}, rooms);
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, result);
+        } else {
+            var want: [128]u8 = undefined;
+            try std.testing.expect(std.mem.endsWith(u8, try result, try std.fmt.bufPrint(&want, "&scope={s}", .{case.want})));
+        }
+    }
+}
+
 fn browserAnswer(auth: *@import("../McpAuth.zig"), url: []const u8, link: []const u8, issuer_port: u16, answer: []const u8, status: u16) !void {
     const io = std.testing.io;
     var buffer: [1024]u8 = undefined;
@@ -903,6 +948,8 @@ test "Host sign-in returns a browser link, stores the callback, revokes and canc
     vtable.netListenIp = Callback.isolated;
     const link = try auth.signIn(gpa, "local", &server, null, null);
     defer gpa.free(link);
+    try std.testing.expectEqual(Auth.Status.pending, auth.status(url));
+    try std.testing.expectError(error.InvalidScope, auth.signIn(gpa, "local", &server, "a\"b", null));
     try std.testing.expectEqual(Auth.Status.pending, auth.status(url));
     try browserAnswer(&auth, url, link, fixture.script.port, "code=code-1", 200);
     try std.testing.expectEqual(Auth.Status.succeeded, auth.status(url));
