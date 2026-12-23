@@ -2267,8 +2267,7 @@ pub const Store = struct {
         if (preparation.phase == .weighing) {
             if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
         } else {
-            const owner = &preparation.floor_session;
-            _ = try self.queue().run(advanceHistoryFloorHeld, self.bindTo(owner), .{ owner, preparation.floor.?.value });
+            _ = try self.advanceHistoryFloorFor(&preparation.floor_session, preparation.floor.?.value);
         }
     }
 
