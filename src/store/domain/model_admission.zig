@@ -281,7 +281,7 @@ const open_retry_sql = "o.resolved_at=0 AND " ++ rules.render(store_schema.retry
 
 pub const retry_admission_page_rows: usize = 101;
 const retry_admission_select_text = std.fmt.comptimePrint(
-    "SELECT o.operation_id,o.retry_due_at_ms,o.session_ref AS session " ++
+    "SELECT o.operation_id,o.retry_due_at_ms,@bytes(o.session_ref) AS session " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE " ++ open_retry_sql ++ " " ++
         "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
