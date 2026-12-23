@@ -282,7 +282,7 @@ test "compound Action Resolution background final yields and certifies maximum p
                     const part = view.page.nextMessagePart() catch |err| {
                         try std.testing.expectEqual(error.PageRead, err);
                         readBounded(&storage, &view.page, false) catch |read_error| {
-                            try std.testing.expectEqual(error.CorruptStore, read_error);
+                            try std.testing.expectEqual(error.SessionDamaged, read_error);
                             break :consume true;
                         };
                         part_reads += 1;
@@ -295,7 +295,7 @@ test "compound Action Resolution background final yields and certifies maximum p
                 try std.testing.expectEqual(damage_last, corrupt);
                 try std.testing.expectEqual(@as(usize, if (damage_last) 0 else parts.len), emitted);
                 try std.testing.expect(part_reads > 1);
-                try std.testing.expectEqual(damage_last, storage.isFenced());
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);
