@@ -4780,9 +4780,9 @@ test "store.mysql saved read loans return action pages, proposal bytes and resul
     const original = @import("../protocol.zig").contentDigest("original");
     inline for (.{
         "UPDATE content SET form=1 WHERE digest=?1",
-        "UPDATE content SET form=0,byte_length=0,head='' WHERE digest=?1",
+        "UPDATE content SET form=0,byte_length=0,head=NULL WHERE digest=?1",
     }) |damage| {
-        try testing.exec(&storage, damage, .{&original});
+        try testing.exec(&storage, damage, .{testing.Blob{ .bytes = &original }});
         var used = std.atomic.Value(u64).init(0);
         var capture: @import("domain/report.zig").SessionReportCapture = .{ .writer = null, .io = std.testing.io, .budget = .{ .used = &used, .limit = 4096 } };
         defer capture.deinit();
@@ -4828,7 +4828,7 @@ test "store.mysql damaged bytes read through an active lane refuse a reply and f
         };
         for (locations, [_][]const u8{ "PLAIN TEXT", "SECOND" }) |location, changed| switch (damage) {
             .digest => try testing.exec(&storage, "UPDATE content SET head=?2 WHERE content_id=?1", .{ @as(u64, @intCast(location.content_id)), changed }),
-            .missing => try testing.exec(&storage, "DELETE FROM content WHERE content_id=?1", .{@as(u64, @intCast(location.content_id))}),
+            .missing => try testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{@as(u64, @intCast(location.content_id))}),
         };
         var wake = try Wake.init();
         defer wake.deinit();
@@ -4847,8 +4847,8 @@ test "store.mysql damaged bytes read through an active lane refuse a reply and f
                 while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
             }
             if (consumer == .host) {
-                try std.testing.expect(std.meta.isError(client.result));
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectError(if (damage == .digest) error.CorruptStore else error.ContentNotFound, client.result);
+                try std.testing.expectEqual(damage == .digest, storage.isFenced());
                 break;
             }
             try std.testing.expectError(error.SessionDamaged, client.result);
