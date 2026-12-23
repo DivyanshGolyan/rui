@@ -272,6 +272,160 @@ test "observation since leaves absent and non Session targets untokened and repo
     }.run);
 }
 
+const Serving = struct {
+    const Unit = @import("../lane_unit.zig").Unit;
+    units: [store_core.compiled_lanes]Unit = undefined,
+    wakes: [store_core.compiled_lanes]@import("../../DispatchWake.zig") = undefined,
+    count: usize = 0,
+
+    fn attach(serving: *Serving, storage: *Store) !void {
+        for (storage.lanes(), 0..) |*lane, index| {
+            serving.wakes[index] = try .init();
+            serving.units[index] = .{ .lane = lane };
+            serving.units[index].attach(serving.wakes[index].sender());
+            serving.count += 1;
+        }
+    }
+
+    fn detach(serving: *Serving) void {
+        for (serving.units[0..serving.count], serving.wakes[0..serving.count]) |*unit, *wake| {
+            unit.stop();
+            unit.detach();
+            wake.deinit();
+        }
+    }
+
+    fn sweep(serving: *Serving) usize {
+        var loans: usize = 0;
+        for (serving.units[0..serving.count]) |*unit| {
+            if (!unit.receive(false)) continue;
+            loans += 1;
+            while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
+        }
+        return loans;
+    }
+};
+
+const Reader = struct {
+    storage: *Store,
+    key: []const u8,
+    observed: store_core.Observed = undefined,
+    result: anyerror!void = error.NoReply,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(reader: *Reader) void {
+        reader.result = reader.storage.observeCommand(reader.key, null, &reader.observed);
+        reader.done.store(true, .release);
+    }
+
+    fn serve(reader: *Reader, serving: *Serving) !usize {
+        const thread = try std.Thread.spawn(.{}, run, .{reader});
+        defer thread.join();
+        var loans: usize = 0;
+        while (!reader.done.load(.acquire)) {
+            const moved = serving.sweep();
+            loans += moved;
+            if (moved == 0) try std.Thread.yield();
+        }
+        try reader.result;
+        return loans;
+    }
+};
+
+test "a serving observation reads on where the Session lives" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionWithMode(&storage, "observe-home", "bypass");
+            var serving: Serving = .{};
+            try serving.attach(&storage);
+            defer serving.detach();
+            var reader: Reader = .{ .storage = &storage, .key = "observe-home" };
+            try std.testing.expectEqual(1, try reader.serve(&serving));
+            try std.testing.expectEqualSlices(u8, session.slice(), &reader.observed.full.token.?.session);
+            var absent: Reader = .{ .storage = &storage, .key = "observe-nothing" };
+            try std.testing.expectEqual(1, try absent.serve(&serving));
+            try std.testing.expect(absent.observed.full.observation.status == .absent);
+            try std.testing.expect(absent.observed.full.token == null);
+        }
+    }.run);
+}
+
+test "a serving observation waits for a mutation of its Session queued before it" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionWithMode(&storage, "observe-held", "bypass");
+            try submitTestMessage(&storage, &tmp, "observe-held-input", "observe-held-message", session.slice(), "question");
+            var serving: Serving = .{};
+            try serving.attach(&storage);
+            defer serving.detach();
+            const home = storage.bindToRef(session.slice());
+            const id = session.slice()[0..change_ring.id_bytes].*;
+            try home.orderRecovery(id);
+            var command: protocol.SessionStopCommand = .{};
+            try command.key.set("observe-held-stop");
+            try command.session.set(session.slice());
+            var cancelled: command_domain.CancellationBatch = undefined;
+            var stop: store_core.Mutation(command_domain.StopSession) = .{ .input = .ofStop(&command, &cancelled), .faults = .{} };
+            try std.testing.expect(try home.enqueue(&stop.loan, session.slice(), .fixture));
+            var reader: Reader = .{ .storage = &storage, .key = "observe-held-message" };
+            const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+            var recovered = false;
+            defer {
+                if (!recovered) home.recovered(id);
+                while (!reader.done.load(.acquire)) _ = serving.sweep();
+                thread.join();
+            }
+            var loans: usize = 0;
+            while (loans == 0) loans += serving.sweep();
+            for (0..100) |_| {
+                loans += serving.sweep();
+                try std.Thread.yield();
+            }
+            try std.testing.expectEqual(1, loans);
+            try std.testing.expect(!reader.done.load(.acquire) and !stop.loan.returned());
+            home.recovered(id);
+            recovered = true;
+            while (!reader.done.load(.acquire)) _ = serving.sweep();
+            try reader.result;
+            try std.testing.expect(stop.loan.returned() and stop.reply == .accepted);
+            try std.testing.expectEqual(protocol.MessageRequestState.cancelled, reader.observed.full.observation.requestState().?);
+        }
+    }.run);
+}
+
+test "store.mysql a serving observation takes a second trip only for a Session on another lane" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer storage.close() catch unreachable;
+    const keys = [_][]const u8{ "observe-lane-zero", "observe-lane-one" };
+    var sessions: [keys.len]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    for (keys, &sessions, 0..) |key, *session, home| session.* = try store_testing.configureTestSessionHomedOn(&storage, @intCast(home), 2, key);
+    var serving: Serving = .{};
+    try serving.attach(&storage);
+    defer serving.detach();
+    for (keys, &sessions) |key, *session| {
+        var reader: Reader = .{ .storage = &storage, .key = key };
+        const trips: usize = if (storage.bindRoot(key) == storage.bindToRef(session.slice())) 1 else 2;
+        try std.testing.expectEqual(trips, try reader.serve(&serving));
+        const full = &reader.observed.full;
+        try std.testing.expect(full.observation.status == .accepted);
+        try std.testing.expectEqualSlices(u8, session.slice(), &full.token.?.session);
+    }
+}
+
 test "activity since sibling commit preserves end and own commit returns new items" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

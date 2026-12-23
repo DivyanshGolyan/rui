@@ -1951,24 +1951,19 @@ pub const Store = struct {
             return;
         };
         {
-            var lookup: LaneRead = .{ .query = .{ .exists = .{ .key = key } } };
-            if (try self.bindRoot(key).post(&lookup.loan, "", .direct)) {
-                out.* = .{ .full = .{ .token = null } };
-                const saved = lookup.query.exists.saved orelse {
-                    out.full.observation = .{ .status = .absent };
-                    return;
-                };
-                const target = saved.target.slice();
-                const session = if (session_id.valid(target)) target else "";
-                const lane = if (session.len != 0) self.bindToRef(session) else self.bindRoot(key);
-                var read: command_domain.Observe = .{ .key = key, .observation = &out.full.observation };
-                var job: LaneRead = .{ .query = .{ .observe = &read } };
-                const generation = self.settledGeneration();
-                if (!try lane.post(&job.loan, session, .direct)) return error.StoreFenced;
-                if (out.full.observation.status != .absent and session.len != 0) {
-                    if (!out.full.observation.target.eql(session)) return error.SessionDamaged;
-                    out.full.token = .{ .instance = self.instance, .generation = generation, .session = session[0..session_id.bytes].* };
+            out.* = .{ .full = .{ .token = null } };
+            var read: command_domain.Observe = .{ .key = key, .observation = &out.full.observation };
+            var job: LaneRead = .{ .query = .{ .observe = .{ .read = &read } } };
+            var generation = self.settledGeneration();
+            if (try self.bindRoot(key).post(&job.loan, "", .direct)) {
+                if (job.query.observe.elsewhere) |session| {
+                    read = .{ .key = key, .observation = &out.full.observation };
+                    var homed: LaneRead = .{ .query = .{ .observe = .{ .read = &read } } };
+                    generation = self.settledGeneration();
+                    if (!try self.bindToRef(&session).post(&homed.loan, &session, .direct)) return error.StoreFenced;
+                    if (out.full.observation.status != .absent and !out.full.observation.target.eql(&session)) return error.SessionDamaged;
                 }
+                out.full.token = self.observedToken(generation, &out.full.observation);
                 return;
             }
         }
@@ -1988,10 +1983,12 @@ pub const Store = struct {
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         try entry.finishSessionRead(Ordinary.none, "command observation", command_domain.observeCommand(&access, key, &out.full.observation));
-        const observation = &out.full.observation;
-        if (observation.status != .absent and session_id.valid(observation.target.slice())) {
-            out.full.token = .{ .instance = self.instance, .generation = generation, .session = observation.target.slice()[0..session_id.bytes].* };
-        }
+        out.full.token = self.observedToken(generation, &out.full.observation);
+    }
+
+    fn observedToken(self: *const Store, generation: u64, observation: *const command_domain.CommandObservation) ?change_ring.SessionToken {
+        if (observation.status == .absent or !session_id.valid(observation.target.slice())) return null;
+        return .{ .instance = self.instance, .generation = generation, .session = observation.target.slice()[0..session_id.bytes].* };
     }
 
     pub fn commandResult(self: *Store, key: []const u8) !ContentReference {
@@ -4484,7 +4481,7 @@ pub const LaneRead = struct {
         permission: struct { command: *const command_input.PermissionDecisionCommand, target: command_domain.PermissionTarget = null },
         inspect: *reads_domain.Inspection,
         list: session_list_read.Reading,
-        observe: *command_domain.Observe,
+        observe: struct { read: *command_domain.Observe, elsewhere: ?change_ring.Id = null },
         diagnostics: *DiagnosticReading,
         catalog: *model_facts_domain.Reading,
         catalog_source: ?model_facts_domain.Source,
@@ -4515,7 +4512,10 @@ pub const LaneRead = struct {
             .action_page => |*action_page| action_page.restart(),
             .parts => |read| read.restart(),
             .activity => |read| read.restart(),
-            .observe => |read| read.* = .{ .key = read.key, .observation = read.observation },
+            .observe => |*observe| {
+                observe.read.* = .{ .key = observe.read.key, .observation = observe.read.observation };
+                observe.elsewhere = null;
+            },
             .list => |*read| {
                 read.deinit();
                 read.* = .{ .request = read.request, .scratch = read.scratch };
@@ -4638,7 +4638,16 @@ pub const LaneRead = struct {
                     else => {},
                 },
                 .catalog => |read| if (try read.next(r)) return .{ .round = .catalog },
-                .observe => |read| if (try read.step(t.db.io, r)) return .{ .round = .observe },
+                .observe => |*observe| {
+                    if (observe.read.stage == .facts and t.job.loan.order == .root) if (observe.read.saved) |*saved| {
+                        const target = saved.target.slice();
+                        if (session_id.valid(target) and !t.lane.readsSession(target[0..session_id.bytes].*)) {
+                            observe.elsewhere = target[0..session_id.bytes].*;
+                            return .{ .done = {} };
+                        }
+                    };
+                    if (try observe.read.step(t.db.io, r)) return .{ .round = .observe };
+                },
                 .list => |*read| {
                     t.listing = try read.step(r, t.db, t.listing);
                     if (t.listing != null) return .{ .round = .listing };
@@ -4887,7 +4896,7 @@ pub const LaneLoan = struct {
             const read: *const LaneRead = @fieldParentPtr("loan", client);
             return switch (read.query) {
                 .exists => |lookup| .{ .root = lookup.key },
-                .observe => |observation| .{ .root = observation.key },
+                .observe => |observation| .{ .root = observation.read.key },
                 .catalog, .catalog_source, .fact => .{ .root = catalog_key },
                 .raw, .records, .prefixes, .tool_head, .parts, .corpus, .saved_content, .publication, .held_call, .import_home => .discovery,
                 else => error.SessionNotFound,
@@ -5142,6 +5151,13 @@ pub const Lane = struct {
 
     pub fn pendingMutationHeld(lane: *const Lane, session: change_ring.Id) bool {
         return lane.inbox.pendingHeld(session, null);
+    }
+
+    fn readsSession(lane: *Lane, session: change_ring.Id) bool {
+        if (!lane.homes(&session)) return false;
+        lane.inbox.mutex.lockUncancelable(lane.host.io);
+        defer lane.inbox.mutex.unlock(lane.host.io);
+        return !lane.pendingMutationHeld(session);
     }
 
     pub fn orderRecovery(lane: *Lane, session: change_ring.Id) !void {
