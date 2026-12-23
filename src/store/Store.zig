@@ -846,7 +846,9 @@ pub const Store = struct {
 
     fn readToolWindow(self: *Store, id: u64, start: usize, into: []u8) !void {
         var job: LaneRead = .{ .query = .{ .raw = .{ .id = id, .start = start, .into = into } } };
-        if (try self.bind().post(&job.loan, "", .direct)) return;
+        const posted = self.bind().post(&job.loan, "", .direct) catch |err|
+            return if (err == error.SessionDamaged) fence(self, error.CorruptStore) else err;
+        if (posted) return;
         try self.queue().run(readHostToolSetTextHeld, self.bind(), .{ id, start, into });
     }
 
@@ -3794,7 +3796,7 @@ pub const Store = struct {
                 var first = true;
                 while (true) {
                     switch (try read.step(access, first)) {
-                        .rows => try store_access.runAs(access, error.CorruptStore),
+                        .rows => try access.run(),
                         .raw => {},
                         .done => return,
                     }
@@ -4187,7 +4189,12 @@ pub const Store = struct {
 
     pub fn openContent(self: *Store, lane: *Lane, reference: ContentReference) !ContentLocation {
         std.debug.assert(lane.host == self);
-        return content_domain.openContentIdentity(lane, reference, false);
+        return content_domain.openContentIdentity(lane, reference, .host);
+    }
+
+    pub fn openSessionContent(self: *Store, lane: *Lane, reference: ContentReference) !ContentLocation {
+        std.debug.assert(lane.host == self);
+        return content_domain.openContentIdentity(lane, reference, .reply);
     }
 
     pub fn locate(self: *Store, lane: *Lane, stored: content_domain.StoredContent) ContentLocation {
@@ -4536,7 +4543,7 @@ pub const LaneRead = struct {
 
         pub fn storeWideDamage(t: *const Query) bool {
             return switch (t.job.query) {
-                .list, .raw, .tool_head, .records, .prefixes => true,
+                .list, .tool_head, .records, .prefixes => true,
                 else => false,
             };
         }
@@ -5198,7 +5205,10 @@ pub const Lane = struct {
     }
 
     pub fn readContentWindow(lane: *Lane, window: *content_domain.ContentWindow, start: u64, into: []u8, witness: ?content_domain.DigestWitness) !void {
-        window.readHeld(lane, start, into) catch |err| return if (err == error.CorruptStore) fence(lane.host, err) else err;
+        window.readHeld(lane, start, into) catch |err| return switch (window.consumer) {
+            .host => if (err == error.CorruptStore or err == error.SessionDamaged) fence(lane.host, error.CorruptStore) else err,
+            .reply => if (sessionDamaged(Ordinary.none, err)) error.SessionDamaged else err,
+        };
         if (witness) |check| check.verify(start, into) catch |err| return fence(lane.host, err);
     }
 
@@ -6045,8 +6055,12 @@ pub const CorpusVisit = enum {
     }
 };
 
-pub fn sessionDamaged(err: anyerror) bool {
-    return err == error.CorruptStore;
+pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
+    return switch (err) {
+        error.CorruptStore => true,
+        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts => !Ordinary.contains(Expected, err),
+        else => false,
+    };
 }
 
 pub const Entry = struct {
@@ -6113,7 +6127,7 @@ pub const Entry = struct {
     pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
-            if (sessionDamaged(err)) return error.SessionDamaged;
+            if (sessionDamaged(Expected, err)) return error.SessionDamaged;
             return self.finish(Expected, @as(Result, err));
         }
     }
@@ -6803,6 +6817,22 @@ const Survey = packed struct(u16) {
         return .{ .core = survey.core, .mcp = survey.mcp, .bash = survey.bash, .message = survey.message, .tool_continuation = survey.tool_continuation, .retry = survey.retry, .retry_waiting = survey.retry_waiting };
     }
 };
+
+test "damaged content distinguishes missing stored bytes from engine failures" {
+    const Case = struct { err: anyerror, resolved: bool, lookup: bool = false };
+    for ([_]Case{
+        .{ .err = error.CorruptStore, .resolved = true, .lookup = true },
+        .{ .err = error.ContentNotFound, .resolved = true },
+        .{ .err = error.ContentIsParts, .resolved = true, .lookup = true },
+        .{ .err = error.StatementFailed, .resolved = false },
+        .{ .err = error.ContentReadFailed, .resolved = false },
+        .{ .err = error.StoreConnectionLost, .resolved = false },
+        .{ .err = error.CanonicalStorageFull, .resolved = false },
+    }) |case| {
+        try std.testing.expectEqual(case.resolved, sessionDamaged(Ordinary.none, case.err));
+        try std.testing.expectEqual(case.lookup, sessionDamaged(Ordinary.content, case.err));
+    }
+}
 
 test "only the last recovered lane releases the launch veto" {
     var gate: RecoveryGate = .{};

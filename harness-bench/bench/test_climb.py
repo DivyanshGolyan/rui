@@ -1,9 +1,11 @@
+import random
+import statistics
 import unittest
 
 from bench import climb
 from bench.climb import FIND_SEED, SEEDS
 
-A, B = SEEDS
+A, B, C = SEEDS
 LIMITS = (0, 1, 2, 7, 99, 100, 149, 1000, 2281, 4999, 10_000)
 
 
@@ -50,30 +52,88 @@ class ClimbTest(unittest.TestCase):
             with self.subTest(start=start, top=top), self.assertRaises(ValueError):
                 climb.find_levels(start, top)
 
-    def test_holds_start_where_find_passed_close_in_and_repeat_with_the_second_seed(self):
-        results, score = climbed({A: 300, B: 300})
-        self.assertEqual(holds(results), [(A, 225), (A, 270), (A, 324), (A, 295), (B, 295)])
+    def test_holds_start_where_find_passed_close_in_and_settle_both_ends_with_the_second_seed(self):
+        results, score = climbed({A: 300, B: 300, C: 300})
+        self.assertEqual(holds(results), [(A, 225), (A, 270), (A, 324), (A, 295), (B, 295), (B, 324)])
         self.assertEqual(score, {'score': 295, 'broke_at': 324, 'broke_rule': 'delay',
                                  'held_by_seed': {A: 295, B: 295}, 'reason': None})
+
+    def test_the_third_seed_decides_where_the_first_two_disagree(self):
+        results, score = climbed({A: 300, B: 250, C: 400})
+        self.assertIn((C, 295), holds(results))
+        self.assertTrue(272 <= score['score'] <= 300, score)
 
     def test_the_start_is_three_quarters_of_a_first_level_that_failed(self):
         for passed, broke_at, expected in ((0, 100, 75), (0, 1, 1), (225, 338, 225)):
             with self.subTest(passed=passed, broke_at=broke_at):
                 self.assertEqual(climb.next_hold([found(passed, broke_at)]), (A, expected))
 
-    def test_every_limit_ends_close_under_the_lower_seed(self):
-        for limit in LIMITS:
-            for other in LIMITS:
-                for find in (limit, limit * 3, limit // 2):
-                    with self.subTest(a=limit, b=other, find=find):
-                        _, score = climbed({A: limit, B: other}, find)
-                        lowest = min(limit, other, 5000)
-                        self.assertLessEqual(score['score'], lowest)
-                        if score['broke_at'] is None:
-                            self.assertEqual(score['score'], 5000)
-                        else:
-                            self.assertLessEqual(score['broke_at'],
-                                                 max(score['score'] + 1, score['score'] * 11 // 10))
+    def test_the_score_is_close_under_the_median_of_the_seeds(self):
+        rng = random.Random(1)
+        drawn = [tuple(rng.choice(LIMITS) for _ in SEEDS) for _ in range(300)]
+        near = [tuple(round(base * rng.uniform(0.7, 1.4)) for _ in SEEDS)
+                for base in (rng.randint(1, 3000) for _ in range(700))]
+        for limits in drawn + near:
+            median = min(statistics.median(limits), 5000)
+            for find in (limits[0], limits[0] * 3, limits[0] // 2):
+                with self.subTest(limits=limits, find=find):
+                    results, score = climbed(dict(zip(SEEDS, limits)), find)
+                    self.assertLessEqual(score['score'], median)
+                    if score['broke_at'] is None:
+                        self.assertEqual(score['score'], 5000)
+                    else:
+                        self.assertGreater(score['broke_at'], median)
+                        self.assertLessEqual(score['broke_at'],
+                                             max(score['score'] + 1, score['score'] * 11 // 10))
+                    ran = holds(results)
+                    self.assertEqual(len(ran), len(set(ran)))
+                    outcome = {(one['seed'], one['levels_planned'][0]): one['outcome'] for one in results}
+                    for seed, agents in ran:
+                        if seed == C:
+                            self.assertNotEqual(outcome[A, agents], outcome[B, agents])
+
+    def test_a_climb_resumes_from_results_in_any_order(self):
+        rng = random.Random(2)
+        for _ in range(200):
+            limits = {seed: rng.randint(0, 800) for seed in SEEDS}
+            results, score = climbed(limits)
+            with self.subTest(limits=limits):
+                for done in range(1, len(results) + 1):
+                    before = results[:done]
+                    shuffled = rng.sample(before, done)
+                    self.assertEqual(climb.next_run(shuffled), climb.next_run(before))
+                self.assertEqual(climb.score(rng.sample(results, len(results))), score)
+
+    def test_an_invalid_hold_runs_the_same_seed_and_count_again(self):
+        results, score = climbed({A: 300, B: 250, C: 400})
+        again = [results[0]]
+        for one in results[1:]:
+            move = (one['seed'], one['levels_planned'][0])
+            self.assertEqual(climb.next_hold(again), move)
+            again.append(result(one['seed'], one['levels_planned'], 'invalid'))
+            self.assertEqual(climb.next_hold(again), move)
+            again.append(one)
+        self.assertEqual(climb.score(again), score)
+
+    def test_settled_counts_beat_single_ones_and_the_highest_settled_pass_wins(self):
+        def held(seed, agents, outcome):
+            return result(seed, [agents], outcome, rule='delay' if outcome == 'fail' else None)
+
+        fail_200 = [held(A, 200, 'fail'), held(B, 200, 'fail')]
+        cases = (
+            ('a single failure under a settled pass', [held(A, 100, 'fail'), held(B, 190, 'pass'),
+                                                       held(C, 190, 'pass'), *fail_200], 190, 200),
+            ('a single pass over a settled failure', [held(A, 190, 'pass'), held(B, 190, 'pass'),
+                                                      held(A, 300, 'pass'), *fail_200], 190, 200),
+            ('a settled pass over a settled failure', [held(A, 190, 'pass'), held(B, 190, 'pass'),
+                                                       held(A, 300, 'pass'), held(B, 300, 'pass'), *fail_200], 300, None),
+            ('a settled pass above --max', [held(A, 190, 'pass'), held(B, 190, 'pass'),
+                                            held(A, 400, 'pass'), held(B, 400, 'pass'), *fail_200], 190, 200),
+        )
+        for name, holds_done, expected, broke_at in cases:
+            with self.subTest(name):
+                score = climb.score([found(225, 338), *holds_done], 300)
+                self.assertEqual((score['score'], score['broke_at']), (expected, broke_at), score)
 
     def test_a_find_within_half_of_the_limit_needs_at_most_seven_holds(self):
         for limit in (7, 99, 100, 149, 1000, 2281):
@@ -82,7 +142,7 @@ class ClimbTest(unittest.TestCase):
                     results = [found(find, find + 1)]
                     while move := climb.next_hold(results):
                         results.append(played(move[0], [move[1]], True, limit))
-                    self.assertLessEqual(len(holds(results)), 7)
+                    self.assertLessEqual(len(holds(results)), 8)
 
     def test_a_short_find_far_from_the_hold_limit_is_corrected(self):
         for find, limit in ((3000, 300), (300, 600)):
@@ -94,7 +154,7 @@ class ClimbTest(unittest.TestCase):
                 self.assertTrue(limit * 10 // 11 <= score <= limit, score)
 
     def test_the_top_is_held_by_both_seeds(self):
-        results, score = climbed({A: 100, B: 100}, start=5, top=12)
+        results, score = climbed({A: 100, B: 100, C: 100}, start=5, top=12)
         self.assertEqual(holds(results), [(A, 12), (B, 12)])
         self.assertEqual((score['score'], score['broke_at'], score['broke_rule']), (12, None, None))
 

@@ -1229,7 +1229,7 @@ pub fn Watched(comptime Visitor: type) type {
         const Child = @typeInfo(Visitor).pointer.child;
 
         pub fn damage(w: *const @This(), err: anyerror) ?error{SessionDamaged} {
-            return if (!w.failed and store_core.sessionDamaged(err)) error.SessionDamaged else null;
+            return if (!w.failed and store_core.sessionDamaged(error{}, err)) error.SessionDamaged else null;
         }
 
         pub fn Result(comptime method: []const u8) type {
