@@ -1,8 +1,9 @@
 import unittest
 
-from bench.box import MEMORY_BYTES
+from bench import box
 from bench.ledger import NS
-from bench.verdict import RULES, judge, tool_delays
+from bench.report import shown_share
+from bench.verdict import RULES, judge, step_delays
 
 BEGIN, END = 100, 140
 
@@ -19,7 +20,7 @@ def measured(**changes):
 def call(sent, arrived=None, kind='shell', sleep=0, agent=0):
     row = {'agent': agent, 'kind': kind, 'sleep_ns': ns(sleep), 'sent_ns': ns(sent)}
     if arrived is not None:
-        row['next_received_ns'] = ns(arrived)
+        row['next_ns'] = ns(arrived)
     return row
 
 
@@ -33,24 +34,36 @@ def memory(peak=2 ** 30, kills=0, own=2 ** 20):
 
 class JudgeTest(unittest.TestCase):
     def test_each_rule_fails_on_its_own_and_they_are_listed_in_rule_order(self):
+        limit = box.DEFAULT_SIZE.memory_bytes
         good, slow = calls([.1] * 50), calls([1.5] * 50)
         cases = (
             ('all hold', measured(), good, memory(), (), []),
             ('a failure', measured(), good, memory(), ('boom',), ['correct']),
-            ('below 97 percent', measured(calls=96), good, memory(), (), ['throughput']),
-            ('at 97 percent', measured(calls=97), good, memory(), (), []),
+            ('few of the ideal calls', measured(calls=10), good, memory(), (), []),
             ('slow', measured(), slow, memory(), (), ['delay']),
-            ('file cache at the limit without a kill', measured(), good, memory(MEMORY_BYTES + 8192), (), []),
-            ('own memory at the limit', measured(), good, memory(own=MEMORY_BYTES), (), []),
-            ('own memory over the limit', measured(), good, memory(own=MEMORY_BYTES + 1), (), ['memory']),
+            ('file cache at the limit without a kill', measured(), good, memory(limit + 8192), (), []),
+            ('own memory at the limit', measured(), good, memory(own=limit), (), []),
+            ('own memory over the limit', measured(), good, memory(own=limit + 1), (), ['memory']),
             ('oom killed', measured(), good, memory(kills=1), (), ['memory']),
-            ('everything', measured(calls=10), slow, memory(own=MEMORY_BYTES + 1), ('x',), list(RULES)),
+            ('everything', measured(), slow, memory(own=limit + 1), ('x',), list(RULES)),
         )
         for name, made, rows, held, correct, failed in cases:
             with self.subTest(name):
                 verdict = judge(made, rows, held, correct)
                 self.assertEqual((verdict['outcome'], verdict['failed']), ('fail' if failed else 'pass', failed))
                 self.assertEqual(len(verdict['reasons']), len(failed))
+
+    def test_the_shown_share_of_ideal_calls_never_rounds_up(self):
+        for calls_made, ideal, shown in ((2078, 2099, '98.9%'), (99, 100, '99.0%'), (100, 100, '100.0%')):
+            with self.subTest(calls=calls_made, ideal=ideal):
+                verdict = judge(measured(calls=calls_made, ideal_calls=ideal), calls([.1] * 50), memory())
+                self.assertEqual((verdict['share'], shown_share(calls_made, ideal)), (calls_made / ideal, shown))
+
+    def test_own_memory_is_judged_against_the_selected_size(self):
+        for gib, failed in ((8, ['memory']), (10, []), (32, [])):
+            with self.subTest(gib=gib):
+                verdict = judge(measured(), [], memory(own=10 << 30), size=box.Size(gib))
+                self.assertEqual(verdict['failed'], failed)
 
     def test_an_unhealthy_generator_makes_the_level_invalid_unless_memory_was_killed(self):
         late = {'verdict': 'invalid', 'reasons': ['frame_late_p99 late']}
@@ -87,20 +100,55 @@ class JudgeTest(unittest.TestCase):
             ('arrived early in the window', call(99, 101), [2]),
             ('reply not sent', {'agent': 0, 'kind': 'shell', 'sleep_ns': 0}, []),
             ('reply after the window', call(141, 142), []),
-            ('an answer owes nothing', call(110, kind=None), []),
             ('arrived before the flush returned', call(110, 109.5), [0]),
         )
         for name, row, delays in cases:
             with self.subTest(name):
-                self.assertEqual(tool_delays([row], ns(BEGIN), ns(END))[0], delays)
+                self.assertEqual(step_delays([row], ns(BEGIN), ns(END))[0],
+                                 {'tool_calls': delays, 'messages': [], 'finishes': []})
 
-    def test_sensitivity_moves_one_threshold_at_a_time(self):
-        verdict = judge(measured(calls=96), calls([.7] * 48), memory())
-        self.assertEqual(verdict['sensitivity'], {'throughput': {.95: True, .97: False, .99: False},
-                                                  'delay_s': {.5: False, 1.0: False, 2.0: False}})
+    def test_a_finished_turn_is_a_step_from_its_last_reply_until_it_is_reported(self):
+        def answer(sent, settled=None, **changes):
+            return {**call(sent, settled, kind=None), **changes}
+        cases = (
+            ('settled in the window', answer(110, 112), [2]),
+            ('settled early in the window', answer(99, 101), [2]),
+            ('settled before the window', answer(90, 95), []),
+            ('waiting at the end', answer(137), [3]),
+            ('settled after the window', answer(137, 150), [3]),
+            ('history', answer(110, 112, history=True), []),
+            ('reply not sent', {'agent': 0, 'kind': None, 'sleep_ns': 0}, []),
+        )
+        for name, row, delays in cases:
+            with self.subTest(name):
+                self.assertEqual(step_delays([row], ns(BEGIN), ns(END))[0],
+                                 {'tool_calls': [], 'messages': [], 'finishes': delays})
+
+    def test_every_kind_of_step_is_judged_together_and_reported_apart(self):
+        def steps(kind, delays):
+            return [call(110, 110 + delay, kind=kind) for delay in delays]
+        cases = (
+            ('all quick', calls([.1] * 50), steps('message', [.2] * 25), steps(None, [.3] * 25), True),
+            ('one slow message in a hundred steps', calls([.1] * 99), steps('message', [9]), [], True),
+            ('two slow messages in a hundred steps', calls([.1] * 98), steps('message', [9] * 2), [], False),
+            ('two slow finishes in a hundred steps', calls([.1] * 98), [], steps(None, [9] * 2), False),
+            ('a message still waiting', calls([.1] * 50), [call(137, kind='message')], [], False),
+        )
+        for name, tools, asked, finished, passes in cases:
+            with self.subTest(name):
+                verdict = judge(measured(), tools + asked + finished, memory())
+                self.assertEqual((verdict['outcome'] == 'pass', verdict['steps']),
+                                 (passes, len(tools + asked + finished)))
+                for kind, rows in (('tool_calls', tools), ('messages', asked), ('finishes', finished)):
+                    alone = judge(measured(), rows, memory())['delay_s']
+                    self.assertEqual(verdict['delay_s_by_kind'][kind], alone)
+
+    def test_sensitivity_moves_the_delay_threshold(self):
+        verdict = judge(measured(), calls([.7] * 48), memory())
+        self.assertEqual(verdict['sensitivity'], {'delay_s': {.5: False, 1.0: True, 2.0: True}})
 
     def test_calls_per_agent_counts_the_agents_that_made_none(self):
-        rows = [call(110), call(111), call(112, agent=1), call(99, agent=1)]
+        rows = [call(110), call(111), call(112, agent=1), call(99, agent=1), call(113, kind='message', agent=2)]
         verdict = judge(measured(agents=3), rows, memory())
         self.assertEqual((verdict['calls_per_agent']['min'], verdict['calls_per_agent']['max']), (0, 2))
 

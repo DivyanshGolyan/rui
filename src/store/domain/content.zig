@@ -254,6 +254,13 @@ pub const ContentWindow = struct {
         try self.verifyRange(start, destination);
     }
 
+    pub fn finishRead(self: *const ContentWindow, entry: store_core.Entry, comptime HostExpected: type, result: anytype) !void {
+        return switch (self.consumer) {
+            .host => entry.finish(HostExpected, result),
+            .reply => entry.finishSessionRead(Ordinary.none, result),
+        };
+    }
+
     pub fn recordPrefetch(self: *ContentWindow, start: u64, length: usize) void {
         self.prefetch_source = self.content_id;
         self.prefetch_start = start;
@@ -548,7 +555,7 @@ noinline fn readContentId(entry: *const store_core.Entry, reference: ContentRefe
     const result = contentIdOf(&a, reference, false);
     return switch (consumer) {
         .host => entry.finish(error{ContentIsParts}, result),
-        .reply => entry.finishSessionRead(error{ContentIsParts}, if (a.failure) |err| err else result),
+        .reply => entry.finishSessionRead(Ordinary.none, if (a.failure) |err| err else result),
     };
 }
 
@@ -596,11 +603,7 @@ fn readOwnedContentHeld(lane: *store_core.Lane, window: *ContentWindow, start: u
     defer entry.release();
     var a: Access(.read, error{}) = .open(&entry);
     defer a.deinit();
-    const result = window.readHeld(&a, start, destination);
-    switch (window.consumer) {
-        .host => try entry.finish(Ordinary.content, result),
-        .reply => try entry.finishSessionRead(Ordinary.none, result),
-    }
+    try window.finishRead(entry, Ordinary.content, window.readHeld(&a, start, destination));
     if (witness) |check| try entry.finish(Ordinary.none, check.verify(start, destination));
 }
 

@@ -52,8 +52,17 @@ pub const Positions = struct {
 
     pub fn operationOpened(self: *Positions, turn: u64, operation: u64, response: bool, effort: effort_facts.Plan) void {
         self.opened_call = operation;
-        if (effort == .known) self.effort = .{ .set = effort.known.next };
+        self.effortMoved(.{ .opened = effort });
         self.event(.{ .operation_opened = .{ .turn = turn, .operation = operation, .response = response } });
+    }
+
+    pub fn effortMoved(self: *Positions, how: union(enum) { opened: effort_facts.Plan, uncertain }) void {
+        switch (how) {
+            .opened => |plan| if (plan == .known) {
+                self.effort = .{ .set = plan.known.next };
+            },
+            .uncertain => self.effort = .forget,
+        }
     }
 
     pub fn actionBound(self: *Positions, operation: u64, action: u64, runner: tool_record.Runner, authorized: bool, started: bool) void {
