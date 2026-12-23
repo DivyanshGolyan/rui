@@ -4157,11 +4157,12 @@ test "model admission returns exactly the healthy sibling saved by the final run
                     .detail, .retry_detail => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{peers[bad].slice()}),
                     .retry_ordinal, .retry_negative, .retry_position => {
                         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-                        try store_testing.handDelete(&storage, switch (damage) {
-                            .retry_ordinal => "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL",
-                            .retry_negative => "UPDATE model_call SET attempt_ordinal=-1 WHERE session_ref=?1 AND resolution_code IS NULL",
-                            else => "UPDATE session_state SET next_position=0 WHERE session_ref=?1",
-                        }, .{peers[bad].slice()});
+                        const bad_chat = .{peers[bad].slice()};
+                        switch (damage) {
+                            .retry_ordinal => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL", bad_chat),
+                            .retry_negative => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=-1 WHERE session_ref=?1 AND resolution_code IS NULL", bad_chat),
+                            else => try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=0 WHERE session_ref=?1", bad_chat),
+                        }
                         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
                     },
                     .retry_state => try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{peers[bad].slice()}),
