@@ -1356,19 +1356,14 @@ def provider_line_cases():
                         assert "connection=codex\n" in (config / "preferences").read_text()
                     else:
                         assert not (config / "preferences").exists()
-                        entry = next(item for item in json.loads((selected_store / "host.json").read_text())["connections"] if item["name"] == "openai")
-                        assert entry["credential"]["kind"] == "key" and entry["credential"]["source"]["kind"] == "file", entry
-                        key_path = pathlib.Path(entry["credential"]["source"]["path"])
-                        assert key_path.is_absolute() and key_path.is_relative_to(selected_store)
-                        assert key_path.read_text() == "fixture-provider-choice-key\n"
-                        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+                        assert not (selected_store / "host.json").exists()
                     assert (key_file.read_bytes(), key_file.stat().st_mtime_ns) == key_before
                 else:
                     offered = provider_prompt(master)
                     assert "OpenAI API key" in offered and "Custom connection" in offered and "Provider: [c]" not in offered, offered
                     sign_in_focus(master, b"\x1b[C", "ChatGPT", "OpenAI API key")
                     os.write(master, b"\r")
-                    await_screen(master, "Connect with an API key")
+                    assert "Base URL" not in await_screen(master, "Connect with an API key")
                     sign_in_focus(master, b"\t\t", "API key", "[ Connect ]")
                     os.write(master, b"\r")
                     read_terminal(master, "Enter one API key")
@@ -1379,6 +1374,7 @@ def provider_line_cases():
                     os.write(master, b"\r")
                     overview_frame(master, overview_title)
                     entry = next(item for item in json.loads((selected_store / "host.json").read_text())["connections"] if item["name"] == "openai")
+                    assert entry["base_url"] == "https://api.openai.com/v1"
                     assert entry["credential"]["kind"] == "key" and entry["credential"]["source"]["kind"] == "file", entry
                     key_path = pathlib.Path(entry["credential"]["source"]["path"])
                     assert key_path.is_absolute() and key_path.is_relative_to(selected_store)

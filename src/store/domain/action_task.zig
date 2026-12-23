@@ -136,6 +136,26 @@ const Page = struct {
     }
 };
 
+pub const OpenPage = struct {
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .tasks = .{.always} });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Result = usize;
+    pub const Ordinary = store_core.Ordinary.none;
+    after: u64,
+    page: Page,
+    pub fn owner(_: *const OpenPage) transition.Owner {
+        return .host;
+    }
+    pub fn step(t: *OpenPage, r: *transition.Round(OpenPage), ran: ?rounds.At) !transition.Next(OpenPage) {
+        if (ran != null) return .{ .done = t.page.count };
+        r.readEach(open_tasks, .{ .after = t.after }, t.page.out.len, &t.page);
+        return .{ .round = .tasks };
+    }
+};
+
 pub fn readOpen(a: anytype, after: u64, out: []Open) !usize {
     std.debug.assert(out.len > 0);
     var page: Page = .{ .out = out };

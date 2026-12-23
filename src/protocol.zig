@@ -1271,7 +1271,7 @@ fn ParserOf(comptime Custody: type) type {
                     self.part_format = null;
                 } else if (self.part_image) {
                     if (!seen.contains(.data) or seen.contains(.text) or !seen.contains(.mime)) return error.InvalidMessage;
-                    self.part_format = if (mime.eql("image/png")) .png else if (mime.eql("image/jpeg")) .jpeg else return error.UnsupportedImage;
+                    self.part_format = @import("input_media.zig").Format.fromApiMime(mime.slice()) orelse return error.UnsupportedImage;
                 } else return error.InvalidMessage;
                 if (ordinal >= self.part_finished) return error.NeedPartEnd;
                 if (self.parts_progress) |progress| progress.* = .{ .start = start, .end = self.source.start, .count = self.part_ordinal };

@@ -2514,7 +2514,7 @@
     },
     {
       "name": "first-run-key",
-      "note": "Focusable masked key, editable base URL and model, no publication",
+      "note": "Masked OpenAI key and editable model at the standard endpoint",
       "open": "overview",
       "first_run": true,
       "steps": [
@@ -2539,7 +2539,6 @@
       ],
       "expect": [
         "Connect with an API key",
-        "Base URL",
         "API key",
         "Model ID",
         "*********",
@@ -2548,6 +2547,7 @@
       ],
       "absent": [
         "sk-secret",
+        "Base URL",
         "Provider: [c]"
       ]
     },

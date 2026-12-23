@@ -13,6 +13,7 @@ const protocol = @import("protocol.zig");
 const pages = @import("os/pages.zig");
 const listing_slot = @import("listing_slot.zig");
 const frame = @import("connection_check_frame.zig");
+const connection_rules = @import("connection_rules.zig");
 
 pub const Result = frame.Result;
 pub const Listing = frame.Listing;
@@ -26,19 +27,88 @@ pub const instruction = "This request checks a new connection. Reply with one wo
 pub const user_message = "hi";
 const tool = [_][]const u8{ "check", "Not used.", "{\"type\":\"object\",\"properties\":{}}" };
 
-pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) error{Cancelled}!Result {
-    var model: ModelId = .{};
-    const listing: Listing = discover(allocator, io, served, ca_file, deadline, cancel, &model) catch |err| switch (err) {
+const Sample = struct {
+    models: [frame.max_groups]ModelId = @splat(.{}),
+    count: usize = 0,
+
+    fn include(self: *Sample, id: []const u8) void {
+        if (self.count == self.models.len or !connection.Models.literalId(id)) return;
+        const group = connection_rules.Rule.group(id);
+        for (self.models[0..self.count]) |*previous| {
+            if (std.mem.eql(u8, connection_rules.Rule.group(previous.slice()), group)) return;
+        }
+        self.models[self.count].set(id) catch unreachable;
+        self.count += 1;
+    }
+};
+
+const Trial = struct {
+    answer: frame.Answer,
+    next: enum { done, another_family, stop } = .done,
+
+    fn refused(status: u16, configured: ?@import("error_response.zig").ErrorResponse, refusal: ?codec_abi.Refusal, report: failure_report.Report) Trial {
+        return .{
+            .answer = .{ .rejected = .{ .status = status, .report = report } },
+            .next = if (configured) |meaning| (if (meaning == .credential) .stop else .done) else if (status == 401) .stop else if (refusal == .quota) .done else switch (status) {
+                400, 404, 405, 415, 422 => .another_family,
+                else => .done,
+            },
+        };
+    }
+};
+
+const Attempts = struct {
+    policy: ?*const connection.Connection,
+    tried: std.EnumSet(connection.Family) = .empty,
+    find: bool,
+
+    fn next(self: *Attempts, last: protocol.Codec, trial: Trial) ?protocol.Codec {
+        if (!self.find or trial.next != .another_family) return null;
+        self.tried.insert(connection.codecFamily(last));
+        for (std.enums.values(connection.Family)) |family| {
+            if (self.tried.contains(family)) continue;
+            if (self.policy.?.endpointFor(family)) |endpoint| return endpoint.dialect;
+            return connection_rules.RequestFormat.first(family).dialect();
+        }
+        return null;
+    }
+};
+
+pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), find: bool) error{Cancelled}!Result {
+    var sample: Sample = .{};
+    const listing: Listing = discover(allocator, io, served, ca_file, deadline, cancel, &sample) catch |err| switch (err) {
         error.Cancelled => return error.Cancelled,
         else => .{ .failed = provider.listingFailure(err) },
     };
-    if (model.len == 0) if (namedModel(served.policy)) |named| model.set(named) catch {};
-    if (model.len == 0) return .{ .listing = listing };
-    const request: Request = send(allocator, io, served, ca_file, deadline, cancel, model.slice()) catch |err| switch (err) {
-        error.Cancelled => return error.Cancelled,
-        else => .no_answer,
-    };
-    return .{ .listing = listing, .request = request };
+    var result: Result = .{ .listing = listing };
+    if (listing == .failed and listing.failed == .unauthorized) return result;
+    if (sample.count == 0) if (namedModel(served.policy)) |named| sample.include(named);
+    for (sample.models[0..sample.count]) |*model| {
+        if (spent(io, deadline)) return result;
+        var attempts: Attempts = .{ .policy = served.policy, .find = find and served.policy != null };
+        var codec = if (served.policy) |policy| connection.formatFor(policy, model.slice()).dialect else served.formats.only().codec;
+        var first: ?frame.Request = null;
+        while (true) {
+            const trial: Trial = send(allocator, io, served, ca_file, deadline, cancel, model.slice(), codec) catch |err| switch (err) {
+                error.Cancelled => return error.Cancelled,
+                else => .{ .answer = .no_answer },
+            };
+            const request: frame.Request = .{ .model = model.*, .codec = codec, .answer = trial.answer };
+            if (first == null) first = request;
+            if (if (spent(io, deadline)) null else attempts.next(codec, trial)) |other| {
+                codec = other;
+                continue;
+            }
+            result.append(if (trial.next == .another_family) first.? else request);
+            if (trial.next == .stop) return result;
+            break;
+        }
+    }
+    return result;
+}
+
+fn spent(io: std.Io, deadline: std.Io.Clock.Timestamp) bool {
+    return deadline.durationFromNow(io).raw.toMilliseconds() <= 0;
 }
 
 fn namedModel(policy: ?*const connection.Connection) ?[]const u8 {
@@ -50,12 +120,12 @@ fn namedModel(policy: ?*const connection.Connection) ?[]const u8 {
 }
 
 pub fn firstListedModel(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !ModelId {
-    var model: ModelId = .{};
-    if (try discover(allocator, io, served, ca_file, deadline, cancel, &model) != .available) return error.NoModels;
-    return model;
+    var sample: Sample = .{};
+    if (try discover(allocator, io, served, ca_file, deadline, cancel, &sample) != .available) return error.NoModels;
+    return sample.models[0];
 }
 
-fn discover(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), model: *ModelId) !Listing {
+fn discover(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), sample: *Sample) !Listing {
     if (cancel.load(.acquire)) return error.Cancelled;
     const discovery = served.modelDiscovery() orelse return .unlisted;
     if (served.credential.leased()) return error.ListingUnavailable;
@@ -77,7 +147,7 @@ fn discover(allocator: std.mem.Allocator, io: std.Io, served: *const providers.S
     defer isolated.reactor.endListing(isolated.slot);
     const finished = try isolated.reactor.waitForListing(isolated.slot, deadline, cancel);
     const body = try finished.answer(response, false);
-    return listEvidence(allocator, discovery.listing, served.policy, body, model);
+    return listEvidence(allocator, discovery.listing, served.policy, body, sample);
 }
 
 const Isolated = struct {
@@ -112,27 +182,33 @@ const Isolated = struct {
     }
 };
 
-fn send(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), model: []const u8) !Request {
+fn send(allocator: std.mem.Allocator, io: std.Io, source: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), model: []const u8, codec: protocol.Codec) !Trial {
     if (cancel.load(.acquire)) return error.Cancelled;
+    var served = source.*;
+    const family = connection.codecFamily(codec);
+    var buffer: [@import("endpoint_value.zig").max_endpoint_bytes]u8 = undefined;
+    if (served.formats.url(family) == null) {
+        served.formats.put(try connection.resolveEndpoint(served.policy.?, .{ .family = family, .dialect = codec, .web_search = false }, &buffer));
+        try served.validate(ca_file);
+    }
     if (served.credential.leased()) return error.ListingUnavailable;
     var body: std.Io.Writer.Allocating = .init(allocator);
     defer body.deinit();
-    const format = served.formats.only();
-    try encodeRequest(format.codec, model, &body.writer);
+    try encodeRequest(codec, model, &body.writer);
 
     var credentials: provider.Credentials = .{ .allocator = allocator, .io = io };
     defer credentials.deinit();
     var headers: providers.Headers = .{};
     defer headers.deinit();
-    try served.requestHeaders(format.codec, ca_file, null, &credentials, &headers);
+    try served.requestHeaders(codec, ca_file, null, &credentials, &headers);
     var settings = requestSettings(model);
     var codec_headers: codec_abi.Headers = .{ .count = 0 };
-    codecs.requestHeaders(format.codec, &settings, &codec_headers);
+    codecs.requestHeaders(codec, &settings, &codec_headers);
     var fields: [http.max_fields]http.Field = undefined;
-    const sent = try provider.requestFields(format.codec, &codec_headers, headers.fields(), &fields);
+    const sent = try provider.requestFields(codec, &codec_headers, headers.fields(), &fields);
 
     var isolated: Isolated = undefined;
-    try isolated.start(allocator, io, ca_file, request_slot_index, format.url, &credentials);
+    try isolated.start(allocator, io, ca_file, request_slot_index, try served.requestUrl(codec), &credentials);
     defer isolated.stop();
     const response = try allocator.alloc(u8, max_error_bytes);
     defer @import("secret_value.zig").wipeAndFree(allocator, response, .of(u8), @returnAddress());
@@ -140,18 +216,19 @@ fn send(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Serve
     try isolated.reactor.startProbe(isolated.slot, &fetch, sent, body.written(), response);
     defer isolated.reactor.endListing(isolated.slot);
     const answered = try isolated.reactor.waitForProbe(isolated.slot, deadline, cancel);
-    const status = answered.stream.status() orelse return .no_answer;
-    if (status / 100 == 2) return .accepted;
-    if (answered.stream.end() == null) return .no_answer;
-    return .{ .rejected = .{ .status = status, .report = try readRejection(allocator, format.codec, response[0..@intCast(answered.stream.responseLength())]) } };
+    const status = answered.stream.status() orelse return error.NoAnswer;
+    if (status / 100 == 2) return .{ .answer = .accepted };
+    if (answered.stream.end() == null) return error.NoAnswer;
+    const bytes = response[0..@intCast(answered.stream.responseLength())];
+    return readRejection(allocator, codec, status, bytes, if (served.policy) |policy| policy.refusals else &.{});
 }
 
-fn readRejection(allocator: std.mem.Allocator, codec: protocol.Codec, body: []const u8) !failure_report.Report {
+fn readRejection(allocator: std.mem.Allocator, codec: protocol.Codec, status: u16, body: []const u8, rules: []const connection.RefusalRule) !Trial {
     const scratch = try allocator.create(codecs.ClassifyScratch);
     defer allocator.destroy(scratch);
     var report: failure_report.Report = .{};
-    output_decode.errorReport(codec, scratch, body, &report);
-    return report;
+    const refusal = output_decode.errorReport(codec, scratch, body, &report);
+    return .refused(status, @import("error_response.zig").configured(rules, status, body), refusal, report);
 }
 
 const output_limit: u32 = 1024;
@@ -229,7 +306,7 @@ fn writeContent(bytes: []const u8, escape: codec_abi.Escape, out: *std.Io.Writer
     }
 }
 
-fn listEvidence(allocator: std.mem.Allocator, listing: providers.Listing, policy: ?*const connection.Connection, body: []const u8, model: *ModelId) !Listing {
+fn listEvidence(allocator: std.mem.Allocator, listing: providers.Listing, policy: ?*const connection.Connection, body: []const u8, sample: *Sample) !Listing {
     var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = allocator };
     var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer arena.deinit();
@@ -238,10 +315,10 @@ fn listEvidence(allocator: std.mem.Allocator, listing: providers.Listing, policy
     var each = ids.iterator();
     while (each.next()) |id| {
         if (policy) |candidate| if (!connection.allows(candidate, id)) continue;
-        model.set(id) catch continue;
-        return .available;
+        sample.include(id);
+        if (sample.count == frame.max_groups) break;
     }
-    return .empty;
+    return if (sample.count == 0) .empty else .available;
 }
 
 test "a draft's test request is the codec's own request with one instruction, one user message and one tool" {
@@ -329,12 +406,12 @@ test "Draft model discovery reports only usable list evidence and the model a te
         .{ .body = "{\"data\":[]}", .result = .empty, .model = "" },
     };
     for (cases) |row| {
-        var model: ModelId = .{};
-        try std.testing.expectEqual(row.result, try listEvidence(allocator, .openai, &candidate, row.body, &model));
-        try std.testing.expectEqualStrings(row.model, model.slice());
+        var sample: Sample = .{};
+        try std.testing.expectEqual(row.result, try listEvidence(allocator, .openai, &candidate, row.body, &sample));
+        try std.testing.expectEqualStrings(row.model, sample.models[0].slice());
     }
-    var model: ModelId = .{};
-    try std.testing.expectError(error.InvalidModelList, listEvidence(allocator, .openai, &candidate, "{\"data\":[{\"error\":\"a provider message\"}]}", &model));
+    var sample: Sample = .{};
+    try std.testing.expectError(error.InvalidModelList, listEvidence(allocator, .openai, &candidate, "{\"data\":[{\"error\":\"a provider message\"}]}", &sample));
 }
 
 pub fn runPeerCheck(comptime T: type, comptime work: anytype, peer: *http.testing.Peer, context: anytype) !T {
@@ -371,6 +448,10 @@ test "Draft Test lists models, sends one test request, and reports the provider'
             request_body: []const u8 = "data: {}\n\n",
             listing: Listing,
             request: Expected,
+            legacy: bool = false,
+            allow: ?[]const []const u8 = null,
+            model: []const u8 = "draft-model",
+            codec: protocol.Codec = .@"open-responses/1",
         };
 
         fn respond(peer: *Peer, stream: *Peer.Stream) void {
@@ -383,12 +464,16 @@ test "Draft Test lists models, sends one test request, and reports the provider'
 
         fn work(served: *const providers.Served, deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) error{Cancelled}!Result {
             defer done.store(true, .release);
-            return probe(std.testing.allocator, std.testing.io, served, null, deadline, cancel);
+            return probe(std.testing.allocator, std.testing.io, served, null, deadline, cancel, false);
         }
 
-        fn expectRequest(expected: Expected, actual: Request) !void {
+        fn expectRequest(expected: Expected, observed: ?Request, codec: protocol.Codec) !void {
+            if (expected == .untried) return std.testing.expect(observed == null);
+            const sent = observed orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(codec, sent.codec);
+            const actual = sent.answer;
             switch (expected) {
-                .untried => try std.testing.expect(actual == .untried),
+                .untried => unreachable,
                 .accepted => try std.testing.expect(actual == .accepted),
                 .rejected => |rejected| {
                     try std.testing.expect(actual == .rejected);
@@ -401,6 +486,8 @@ test "Draft Test lists models, sends one test request, and reports the provider'
     };
     const meta_refusal = "{\"error\":{\"code\":null,\"message\":\"`input[3]` did not match any supported type\",\"param\":\"input[3]\",\"type\":\"invalid_request_error\"}}";
     for ([_]Fixture.Answer{
+        .{ .listing_status = 200, .listing_body = "{\"data\":[{\"id\":\"alternate-one\"}]}", .listing = .available, .request = .accepted, .model = "alternate-one", .codec = .@"anthropic-messages/1" },
+        .{ .listing_status = 200, .listing_body = "{\"data\":[{\"id\":\"draft-model\"}]}", .listing = .available, .request = .accepted, .legacy = true },
         .{ .listing_status = 200, .listing_body = "{\"data\":[{\"id\":\"draft-model\"}]}", .listing = .available, .request = .accepted },
         .{
             .listing_status = 200,
@@ -413,16 +500,37 @@ test "Draft Test lists models, sends one test request, and reports the provider'
         .{ .listing_status = 200, .listing_body = "{\"data\":[{\"id\":\"draft-model\"}]}", .request_status = 401, .request_body = "not json", .listing = .available, .request = .{ .rejected = .{ .status = 401, .line = "" } } },
         .{ .listing_status = 200, .listing_body = "{\"data\":[]}", .listing = .empty, .request = .untried },
         .{ .listing_status = 200, .listing_body = "{\"data\":{}}", .listing = .{ .failed = .unreadable }, .request = .untried },
+        .{ .listing_status = 403, .listing_body = "", .listing = .{ .failed = .unauthorized }, .allow = &.{"draft-model"}, .request = .untried },
+        .{ .listing_status = 404, .listing_body = "", .listing = .{ .failed = .not_found }, .allow = &.{ "other-*", "draft-model" }, .request = .accepted },
+        .{ .listing_status = 429, .listing_body = "", .listing = .{ .failed = .refused }, .allow = &.{"draft-model"}, .request = .accepted },
         .{ .listing_status = 403, .listing_body = "private response", .listing = .{ .failed = .unauthorized }, .request = .untried },
         .{ .listing_status = 404, .listing_body = "private response", .listing = .{ .failed = .not_found }, .request = .untried },
         .{ .listing_status = 429, .listing_body = "private response", .listing = .{ .failed = .refused }, .request = .untried },
     }) |answer| {
         const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond, .context = @constCast(&answer) });
         defer peer.stop();
-        const served: providers.Served = .{ .formats = .one(.{ .url = peer.url(), .codec = .@"open-responses/1" }), .credential = .none, .list = .openai };
+        const policy: connection.Connection = .{
+            .name = connection.Name.parse("alpha").?,
+            .label = "Alpha",
+            .base_url = std.mem.cutSuffix(u8, peer.url(), "/responses").?,
+            .credential = .none,
+            .headers = &.{},
+            .refusals = &.{},
+            .formats = &.{
+                .{ .family = .responses, .dialect = .@"open-responses/1", .web_search = false },
+                .{ .family = .messages, .dialect = .@"anthropic-messages/1", .web_search = false, .path = "/custom" },
+            },
+            .assign = &.{.{ .models = &.{"alternate-*"}, .family = .messages }},
+            .models = .{ .list = .openai, .allow = answer.allow },
+        };
+        var served: providers.Served = .{ .policy = &policy, .formats = .{}, .credential = .none, .list = .openai };
+        var urls: [2][2048]u8 = undefined;
+        for (policy.formats, &urls) |endpoint, *buffer| served.formats.put(try connection.resolveEndpoint(&policy, endpoint, buffer));
+        if (answer.legacy) served = .{ .formats = .one(.{ .url = peer.url(), .codec = .@"open-responses/1" }), .credential = .none, .list = .openai };
         const observed = try runPeerCheck(Result, Fixture.work, peer, &served);
         try std.testing.expectEqual(answer.listing, observed.listing);
-        try Fixture.expectRequest(answer.request, observed.request);
+        try std.testing.expectEqual(@as(usize, @intFromBool(answer.request != .untried)), observed.count);
+        try Fixture.expectRequest(answer.request, if (observed.count == 0) null else observed.requests[0], answer.codec);
         const sent: usize = if (answer.request == .untried) 1 else 2;
         try std.testing.expectEqual(sent, peer.streams.items.len);
         const listing = peer.streams.items[0];
@@ -433,11 +541,134 @@ test "Draft Test lists models, sends one test request, and reports the provider'
         if (sent == 2) {
             const request = peer.streams.items[1];
             try std.testing.expectEqualStrings("POST", request.method.items);
-            try std.testing.expectEqualStrings("/v1/responses", request.path.items);
+            try std.testing.expectEqualStrings(if (answer.codec == .@"anthropic-messages/1") "/v1/custom" else "/v1/responses", request.path.items);
             var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
             defer expected.deinit();
-            try encodeRequest(.@"open-responses/1", "draft-model", &expected.writer);
+            try encodeRequest(answer.codec, answer.model, &expected.writer);
             try std.testing.expectEqualStrings(expected.written(), request.body.items);
         }
     }
+}
+
+test "a check that ran out of time leaves out the models it never asked" {
+    const policy: connection.Connection = .{
+        .name = connection.Name.parse("alpha").?,
+        .label = "Alpha",
+        .base_url = "http://127.0.0.1:1/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"open-responses/1", .web_search = false }},
+        .assign = &.{},
+        .models = .{ .list = .openai, .allow = &.{"draft-model"} },
+    };
+    var served: providers.Served = .{ .policy = &policy, .formats = .{}, .credential = .none, .list = .openai };
+    var url: [2048]u8 = undefined;
+    served.formats.put(try connection.resolveEndpoint(&policy, policy.formats[0], &url));
+    const io = std.testing.io;
+    const cancel: std.atomic.Value(bool) = .init(false);
+    const observed = try probe(std.testing.allocator, io, &served, null, .fromNow(io, .{ .raw = .fromSeconds(-1), .clock = .awake }), &cancel, true);
+    try std.testing.expect(observed.listing == .failed);
+    try std.testing.expectEqual(@as(usize, 0), observed.count);
+}
+
+test "a search that finds no format reports the first refusal, or the refusal that ended it" {
+    const Peer = @import("http").testing.Peer;
+    const Fixture = struct {
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const other: *const u16 = @ptrCast(@alignCast(peer.options.context.?));
+            const path = stream.path.items;
+            if (std.mem.eql(u8, stream.method.items, "GET")) return peer.respond(stream, 200, "{\"data\":[{\"id\":\"draft-model\"},{\"id\":\"second-model\"}]}");
+            if (std.mem.eql(u8, path, "/v1/responses")) return peer.respond(stream, 400, "{\"error\":{\"message\":\"own words\",\"type\":\"invalid_request_error\"}}");
+            peer.respond(stream, if (std.mem.eql(u8, path, "/v1/chat/completions")) other.* else 404, "{}");
+        }
+
+        fn work(served: *const providers.Served, deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) error{Cancelled}!Result {
+            defer done.store(true, .release);
+            return probe(std.testing.allocator, std.testing.io, served, null, deadline, cancel, true);
+        }
+    };
+    for ([_]u16{ 404, 200, 401 }) |other| {
+        const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond, .context = @constCast(&other) });
+        defer peer.stop();
+        const policy: connection.Connection = .{
+            .name = connection.Name.parse("alpha").?,
+            .label = "Alpha",
+            .base_url = std.mem.cutSuffix(u8, peer.url(), "/responses").?,
+            .credential = .none,
+            .headers = &.{},
+            .refusals = &.{},
+            .formats = &.{.{ .family = .responses, .dialect = .@"open-responses/1", .web_search = false }},
+            .assign = &.{},
+            .models = .{ .list = .openai, .allow = null },
+        };
+        var served: providers.Served = .{ .policy = &policy, .formats = .{}, .credential = .none, .list = .openai };
+        var url: [2048]u8 = undefined;
+        served.formats.put(try connection.resolveEndpoint(&policy, policy.formats[0], &url));
+        const observed = try runPeerCheck(Result, Fixture.work, peer, &served);
+        try std.testing.expectEqual(@as(usize, if (other == 401) 1 else 2), observed.count);
+        const request = observed.requests[0];
+        if (other != 404) {
+            try std.testing.expectEqual(protocol.Codec.@"openai-chat-completions/1", request.codec);
+            if (other == 200) try std.testing.expect(request.answer == .accepted) else try std.testing.expectEqual(other, request.answer.rejected.status);
+            continue;
+        }
+        try std.testing.expectEqual(protocol.Codec.@"open-responses/1", request.codec);
+        try std.testing.expectEqual(@as(u16, 400), request.answer.rejected.status);
+        var line: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
+        try std.testing.expectEqualStrings("invalid_request_error: own words", request.answer.rejected.report.joined(&line));
+    }
+}
+
+test "connection samples keep the first allowed id per group in listing order up to the limit" {
+    var sample: Sample = .{};
+    const ids = [_][]const u8{ "a-x", "a-y", "b:1", "a/other", "b:2", "a:other", "a", "d/z", "d:2", "e-a" };
+    for (ids) |id| sample.include(id);
+    const want = [_][]const u8{ "a-x", "b:1", "a/other", "a:other", "a", "d/z" };
+    try std.testing.expectEqual(want.len, sample.count);
+    for (sample.models[0..sample.count], want) |*model, expected| try std.testing.expectEqualStrings(expected, model.slice());
+}
+
+test "connection attempts follow status and refusal, stopping only for credentials" {
+    const policy: connection.Connection = .{ .name = connection.Name.parse("work").?, .label = "Work", .base_url = "http://localhost", .credential = .none, .headers = &.{}, .refusals = &.{}, .formats = &.{}, .assign = &.{}, .models = .{ .list = .openai, .allow = null } };
+    const Case = struct { status: u16, line: []const u8 = "", tries: usize = 1, stop: bool = false };
+    for ([_]Case{
+        .{ .status = 400, .line = "invalid body", .tries = 3 },
+        .{ .status = 404, .line = "model unavailable", .tries = 3 },
+        .{ .status = 404, .line = "{\"error\":{\"code\":\"model_not_found\",\"message\":\"Not found\"}}", .tries = 3 },
+        .{ .status = 405, .tries = 3 },
+        .{ .status = 415, .tries = 3 },
+        .{ .status = 422, .tries = 3 },
+        .{ .status = 401, .stop = true },
+        .{ .status = 403 },
+        .{ .status = 429 },
+        .{ .status = 500 },
+        .{ .status = 404, .line = "restricted: unknown path" },
+        .{ .status = 401, .line = "restricted model" },
+        .{ .status = 401, .line = "no key", .stop = true },
+        .{ .status = 400, .line = "bad key", .stop = true },
+        .{ .status = 403, .line = "expired", .stop = true },
+    }) |case| {
+        const refusal = try readRejection(std.testing.allocator, .@"open-responses/1", case.status, case.line, &.{
+            .{ .status = 404, .body_contains = "restricted", .means = .refused_for_access },
+            .{ .status = 401, .body_contains = "restricted", .means = .refused_for_access },
+            .{ .status = 400, .body_contains = "bad key", .means = .key_rejected },
+            .{ .status = 403, .body_contains = "expired", .means = .sign_in_required },
+        });
+        try std.testing.expectEqual(case.stop, refusal.next == .stop);
+        var current: protocol.Codec = .@"open-responses/1";
+        var attempts: Attempts = .{ .policy = &policy, .find = false };
+        try std.testing.expectEqual(null, attempts.next(current, refusal));
+        attempts.find = true;
+        var tries: usize = 1;
+        while (attempts.next(current, refusal)) |codec| {
+            tries += 1;
+            try std.testing.expect(tries <= case.tries);
+            try std.testing.expect(!attempts.tried.contains(connection.codecFamily(codec)));
+            current = codec;
+        }
+        try std.testing.expectEqual(case.tries, tries);
+        try std.testing.expectEqual(null, attempts.next(current, .{ .answer = .accepted }));
+    }
+    try std.testing.expect(Trial.refused(400, null, .quota, .{}).next == .done);
 }

@@ -5,7 +5,7 @@ pub const Calls = CallsFor(@import("mcp_management.zig").Manager);
 const store = @import("store.zig");
 const settings = @import("host_settings.zig");
 
-const labels: action_attempt.Labels = .{
+pub const labels: action_attempt.Labels = .{
     .admission = "MCP management admission",
     .custody = "MCP management custody",
     .stop = "MCP management stop",
@@ -33,34 +33,55 @@ fn execute(manager: anytype, arena: std.mem.Allocator, list: bool, arguments: []
 fn CallsFor(comptime Manager: type) type {
     return struct {
         const Self = @This();
-        const Job = struct {
-            next: ?*Job,
+        pub const Worker = struct {
+            lifecycle: *@import("server_host.zig").Lifecycle,
             manager: *Manager,
             arena: std.heap.ArenaAllocator,
-            attempt: action_attempt.Attempt = undefined,
             list: bool,
-            arguments: []const u8,
+            arguments: []u8,
             thread: ?std.Thread = null,
             done: std.atomic.Value(bool) = .init(false),
             result: Result = .{ .text = "Unable to start the MCP management worker." },
 
-            fn start(self: *Job) !void {
+            pub fn start(self: *Worker) !void {
                 self.thread = try @import("signal_stack.zig").spawn(.{}, work, .{self});
             }
 
-            fn work(self: *Job) void {
+            fn work(self: *Worker) void {
                 self.result = execute(self.manager, self.arena.allocator(), self.list, self.arguments);
                 self.done.store(true, .release);
-                self.attempt.wakeDispatch();
+                self.lifecycle.wakeDispatch();
             }
 
-            fn finish(self: *Job) void {
+            pub fn release(self: *Worker) void {
                 if (self.thread) |thread| thread.join();
-                _ = self.attempt.settle(.{ .text = .{ .code = self.result.code, .text = self.result.text } });
-                const closing = self.attempt.close();
                 const allocator = self.arena.child_allocator;
                 self.arena.deinit();
                 allocator.destroy(self);
+            }
+            pub fn ready(self: *Worker) ?action_attempt.Resolution {
+                if (!self.done.load(.acquire)) return null;
+                return .{ .text = .{ .code = self.result.code, .text = self.result.text } };
+            }
+            pub fn create(allocator: std.mem.Allocator, manager: *Manager, parts: action_attempt.Parts, list: bool, len: usize) !*Worker {
+                const worker = try allocator.create(Worker);
+                worker.* = .{ .manager = manager, .lifecycle = parts.lifecycle, .arena = .init(allocator), .list = list, .arguments = &.{} };
+                errdefer worker.release();
+                worker.arguments = try worker.arena.allocator().alloc(u8, len);
+                return worker;
+            }
+        };
+        const Job = struct {
+            next: ?*Job,
+            attempt: action_attempt.Attempt,
+            worker: *Worker,
+            fn finish(self: *Job) void {
+                const worker = self.worker;
+                if (worker.thread) |thread| thread.join();
+                worker.thread = null;
+                _ = self.attempt.settle(.{ .text = .{ .code = worker.result.code, .text = worker.result.text } });
+                const closing = self.attempt.close();
+                worker.release();
                 closing.finish();
             }
         };
@@ -81,7 +102,7 @@ fn CallsFor(comptime Manager: type) type {
             var progress = false;
             var current = &self.first;
             while (current.*) |job| {
-                if (shutdown or job.done.load(.acquire)) {
+                if (shutdown or job.worker.ready() != null) {
                     current.* = job.next;
                     job.finish();
                     progress = true;
@@ -94,28 +115,24 @@ fn CallsFor(comptime Manager: type) type {
             const call: store.ReadyAction = .{ .session = input.binding.session, .action_id = input.binding.action_id, .runner = .core };
             const service_manager = manager orelse return refuse(parts, call, "MCP management is unavailable on this Host.");
             if (input.arguments.reference.length > settings.max_document_bytes) return refuse(parts, call, "MCP arguments exceed the settings document size limit.");
-            const job = allocator.create(Job) catch return .retry_later;
+            const worker = Worker.create(allocator, service_manager, parts, input.tool == .list_mcp_servers, @intCast(input.arguments.reference.length)) catch return .retry_later;
             var owned = true;
-            defer if (owned) {
-                job.arena.deinit();
-                allocator.destroy(job);
-            };
-            job.* = .{ .next = self.first, .manager = service_manager, .arena = .init(allocator), .list = input.tool == .list_mcp_servers, .arguments = "" };
-            const bytes = job.arena.allocator().alloc(u8, @intCast(input.arguments.reference.length)) catch return .retry_later;
-            parts.store.readCoreArguments(input, bytes) catch |err| {
-                parts.lifecycle.fenceDispatch("MCP management arguments", err);
+            defer if (owned) worker.release();
+            const job = worker.arena.allocator().create(Job) catch return .retry_later;
+            job.* = .{ .next = self.first, .attempt = undefined, .worker = worker };
+            parts.store.readCoreArguments(input, worker.arguments) catch |err| {
+                parts.lifecycle.fenceDispatch(labels.failure, err);
                 return .retry_later;
             };
-            job.arguments = bytes;
             job.attempt = switch (action_attempt.admit(parts, call, 300_000, labels)) {
                 .attempt => |attempt| attempt,
                 .declined => |declined| return declined.answer(.hosted_call),
             };
             owned = false;
             job.attempt.background_after_ms = null;
-            switch (job.attempt.launch(.effect, .now(io, .awake), job, Job.start)) {
+            switch (job.attempt.launch(.effect, .now(io, .awake), worker, Worker.start)) {
                 .started => self.first = job,
-                .authority, .handoff => if (job.thread != null) {
+                .authority, .handoff => if (worker.thread != null) {
                     self.first = job;
                 } else job.finish(),
             }

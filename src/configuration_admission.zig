@@ -87,12 +87,7 @@ pub const Destination = struct {
     change: enum { created, unchanged, model, connection },
 
     pub fn runsTool(self: *const Destination, name: []const u8) bool {
-        if (std.mem.eql(u8, name, "web_search")) {
-            const family = connection.codecFamily(self.codec);
-            if (self.binding.policy) |policy| return (policy.endpointFor(family) orelse return false).web_search;
-            if (family != .responses) return false;
-        }
-        return self.binding.runsTool(name);
+        return self.binding.runsTool(self.codec, name);
     }
 
     pub fn toolsRejection(self: *const Destination, host_tool_set: *const tool_record.HostToolSet, tools: *const ToolsField) ?Rejection {
@@ -144,7 +139,7 @@ pub fn connectionBasis(creation: Creation, served: *const provider_route.Served)
         connection.Name.parse(creation.provider.value.slice()) orelse return .{ .rejected = .unknown_connection }
     else
         null;
-    if (explicit) |name| if (served.protocols(name.slice()).configured == null) return .{ .rejected = .connection_unserved };
+    if (explicit) |name| if (served.protocols(name.slice()).formats == null) return .{ .rejected = .connection_unserved };
     return switch (required_settings.check(.{
         .model = creation.model,
         .workspace = creation.workspace,
@@ -191,11 +186,16 @@ pub fn chooseProvider(
     const codec = chosen: {
         if (basis == .saved) {
             const saved = basis.saved.codec;
-            if (change == .connection and protocols.configured == null) return .{ .rejected = .connection_unserved };
+            if (change == .connection and protocols.formats == null) return .{ .rejected = .connection_unserved };
             if (!protocols.servesSaved(saved)) return .{ .rejected = .connection_wire_differs };
-            if (change == .unchanged or saved.clientClock()) break :chosen saved;
+            if (change == .unchanged) break :chosen saved;
         }
         const selected = protocols.creation(requested.model, requested.effort) orelse return .{ .rejected = .connection_unserved };
+        if (basis == .saved and basis.saved.codec.clientClock()) {
+            const saved = basis.saved.codec;
+            if (connection.codecFamily(selected) != connection.codecFamily(saved)) return .{ .rejected = .connection_wire_differs };
+            break :chosen saved;
+        }
         if (basis == .saved and selected.clientClock()) return .{ .rejected = .effort_requires_new_session };
         break :chosen selected;
     };
@@ -354,16 +354,16 @@ test "a Session selects the creation codec across every ordered pair of formats 
     for (connection.configurable_codecs, 0..) |codec, index| {
         var text: [16]u8 = undefined;
         const name = connection.Name.parse(try std.fmt.bufPrint(&text, "route{d}", .{index})).?;
-        try served.put(.{ .name = name, .label = .{}, .route = .endpoint, .codec = codec, .web_search = false });
+        try served.put(.{ .name = name, .label = .{}, .route = .endpoint, .formats = .{ .fixed = .{ .codec = codec, .web_search = false } } });
     }
     const tokens: command_input.OptionalBounded(20) = .{};
     var provider: command_input.OptionalBounded(command_input.max_connection_bytes) = .{ .state = .value };
     var request: ProviderRequest = .{ .compaction_trigger = &tokens, .output_reservation = &tokens, .provider = &provider, .model = "model", .effort = null };
     for (served.items()) |from| for (served.items()) |to| {
         try provider.value.set(to.name.slice());
-        const basis: Basis = .{ .saved = .{ .provider = from.name, .model = "model", .codec = from.codec } };
+        const basis: Basis = .{ .saved = .{ .provider = from.name, .model = "model", .codec = from.formats.fixed.codec } };
         const result = chooseProvider(request, basis, &served).chosen;
-        try std.testing.expectEqual(to.codec, result.codec);
+        try std.testing.expectEqual(to.formats.fixed.codec, result.codec);
         try std.testing.expectEqual(!from.name.eql(to.name), result.change == .connection);
     };
     try provider.value.set("openai");
@@ -373,6 +373,65 @@ test "a Session selects the creation codec across every ordered pair of formats 
     try std.testing.expectEqual(provider_name.Codec.@"openai-responses/2", chooseProvider(request, pin, &served).chosen.codec);
 }
 
+test "a new, changed or child Session chooses by model while a saved revision ignores assignment edits" {
+    const name = connection.Name.parse("gateway").?;
+    const responses: connection.Endpoint = .{ .family = .responses, .dialect = .@"openai-responses/3", .web_search = true };
+    const chat: connection.Endpoint = .{ .family = .chat_completions, .dialect = .@"openai-chat-completions/1", .web_search = false };
+    const alternate = @import("model_catalog.zig").persistent_reasoning_ids[0];
+    const rule: connection.Assignment = .{ .models = &.{alternate}, .family = chat.family };
+    var policy: connection.Connection = .{
+        .name = name,
+        .label = "Gateway",
+        .base_url = "https://gateway.example/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{ responses, chat },
+        .assign = &.{rule},
+        .models = .{ .list = .catalog, .allow = null },
+    };
+    var served = provider_route.builtIns(.endpoint);
+    try served.put(.{ .name = name, .label = .{}, .route = .key_file, .formats = .{ .policy = &policy } });
+    const tokens: command_input.OptionalBounded(20) = .{};
+    const omitted: command_input.OptionalBounded(command_input.max_connection_bytes) = .{};
+    const explicit: @TypeOf(omitted) = .{ .state = .value, .value = try .from(name.slice()) };
+    var request: ProviderRequest = .{ .compaction_trigger = &tokens, .output_reservation = &tokens, .provider = &omitted, .model = alternate, .effort = null };
+    for ([_]bool{ false, true }) |child| {
+        const basis = connectionBasis(.{ .saved = null, .provider = if (child) &omitted else &explicit, .model = true, .workspace = !child, .parent = if (child) name else null }, &served).basis;
+        for ([_]struct { id: []const u8, format: connection.Endpoint, next: []const u8, changed: connection.Codec }{
+            .{ .id = "other", .format = responses, .next = alternate, .changed = chat.dialect },
+            .{ .id = alternate, .format = chat, .next = "other", .changed = responses.dialect },
+        }) |case| {
+            request.model = case.id;
+            const created = chooseProvider(request, basis, &served).chosen;
+            try std.testing.expectEqual(case.format.dialect, created.codec);
+            try std.testing.expectEqual(case.format.web_search, created.runsTool("web_search"));
+            const saved: Basis = .{ .saved = .{ .provider = name, .model = created.model, .codec = created.codec } };
+            request.model = case.next;
+            const changed = chooseProvider(request, saved, &served).chosen;
+            try std.testing.expectEqual(case.changed, changed.codec);
+        }
+    }
+    request.model = alternate;
+    const first = chooseProvider(request, .{ .created = name }, &served).chosen;
+    const pinned: Basis = .{ .saved = .{ .provider = first.provider, .model = first.model, .codec = first.codec } };
+    policy.assign = &.{};
+    const kept = chooseProvider(request, pinned, &served).chosen;
+    try std.testing.expectEqual(chat.dialect, kept.codec);
+    try std.testing.expect(!kept.runsTool("web_search"));
+    request.effort = .persistent;
+    const clock = chooseProvider(request, .{ .created = name }, &served).chosen.codec;
+    try std.testing.expect(clock.clientClock());
+    policy.assign = &.{rule};
+    const persistent: SavedConnection = .{ .provider = name, .model = alternate, .codec = clock };
+    try std.testing.expectEqual(clock, chooseProvider(request, .{ .saved = persistent }, &served).chosen.codec);
+    try std.testing.expectEqual(chat.dialect, chooseProvider(request, .{ .created = name }, &served).chosen.codec);
+    request.model = "other";
+    policy.assign = &.{.{ .models = &.{"other"}, .family = chat.family }};
+    try std.testing.expectEqual(Rejection.connection_wire_differs, chooseProvider(request, .{ .saved = persistent }, &served).rejected);
+    try std.testing.expectEqual(Rejection.connection_wire_differs, chooseProvider(request, .{ .saved = persistent }, &.{}).rejected);
+}
+
 test "a persistent Session can move only to a connection serving its saved client clock" {
     const served = provider_route.builtIns(.key_file);
     const tokens: command_input.OptionalBounded(20) = .{};
@@ -380,9 +439,9 @@ test "a persistent Session can move only to a connection serving its saved clien
     const request: ProviderRequest = .{ .compaction_trigger = &tokens, .output_reservation = &tokens, .provider = &provider, .model = "gpt-6.3-astra", .effort = .persistent };
     for (served.items()) |from| for (served.items()) |to| {
         try provider.value.set(to.name.slice());
-        const clock = served.protocols(from.name.slice()).persistent.?;
+        const clock = served.protocols(from.name.slice()).creation(request.model, .persistent).?;
         const result = chooseProvider(request, .{ .saved = .{ .provider = from.name, .model = request.model, .codec = clock } }, &served);
-        if (clock == served.protocols(to.name.slice()).persistent) {
+        if (clock == served.protocols(to.name.slice()).creation(request.model, .persistent)) {
             try std.testing.expectEqual(clock, result.chosen.codec);
         } else {
             try std.testing.expectEqual(Rejection.connection_wire_differs, result.rejected);
@@ -452,8 +511,8 @@ test "a new Session takes its connection from the request, its parent or the one
 
 test "a configuration chooses its connection after its token fields, and refuses a switch or a tool that connection cannot take" {
     var served = provider_route.builtIns(.endpoint);
-    try served.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
-    try served.put(.{ .name = connection.Name.parse("plain").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = false });
+    try served.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .formats = .{ .fixed = .{ .codec = .@"openai-responses/3", .web_search = true } } });
+    try served.put(.{ .name = connection.Name.parse("plain").?, .label = .{}, .route = .key_file, .formats = .{ .fixed = .{ .codec = .@"openai-responses/3", .web_search = false } } });
     const host = tool_record.built_in_tool_set;
     var servers = host;
     servers.configured_servers = &.{"docs"};

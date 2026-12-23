@@ -388,7 +388,6 @@ test "provider interpretation closes failure variants without granting settlemen
         .{ .bytes = "data: " ++ overflow ++ "\n\n", .code = "malformed_provider_output" },
         .{ .bytes = "data: {\"type\":\"error\",\"code\":\"context_length_exceeded\"}\n\n", .code = "provider_context_overflow", .overflow = true },
         .{ .bytes = "data: {\"type\":\"response.output_item.future\"}\n\n", .code = "unsupported_provider_output" },
-        .{ .bytes = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"encrypted_content\":\"\"}}\n\n", .code = "continuation_unavailable" },
         .{ .bytes = item, .fault = true, .code = "response_metadata_failed" },
         .{ .bytes = item, .limit = 0, .code = "response_metadata_exhausted" },
     };
@@ -507,9 +506,16 @@ test "provider interpretation retries clean close but not incomplete framing or 
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":\"slow_down\",\"code\":\"future\"}\n\n", .permanent, "malformed_provider_output");
 }
 
+fn checkSavedModel(routes: *const protocol.Served, name: []const u8, codec: protocol.Codec, model: []const u8) !void {
+    if (!routes.protocols(name).servesSaved(codec)) return error.IncompatibleConnection;
+    if (codec.clientClock() and !routes.binding(name).allowsModel(model)) return error.ModelNotAllowed;
+}
+
 pub fn preparationEvidence(err: anyerror, preparation: ?*const Preparation) diagnostics.Evidence {
     var fact: diagnostics.Fact = .{ .effect = .excluded };
     fact.cause = switch (err) {
+        error.ModelNotAllowed => .{ .codec = .model_not_allowed },
+        error.IncompatibleConnection => .{ .codec = .incompatible_connection },
         error.UnsupportedOutputSchemaRoute => .{ .codec = .unsupported_feature },
         error.RequestScratchExhausted => .{ .storage = .capacity },
         error.RequestSealFailed, error.InjectedRequestWriteFailure, error.InjectedRequestSealFailure => .{ .storage = .unavailable },
@@ -533,6 +539,7 @@ pub fn preparationFailureCode(err: anyerror) []const u8 {
         error.OrderedInputLimit => @import("failure_class.zig").ordered_input_limit,
         error.ResourceExceeded => "resource_exceeded",
         error.ContinuationUnavailable => "continuation_unavailable",
+        error.ModelNotAllowed => "model_not_allowed",
         error.IncompatibleConnection => "incompatible_saved_connection",
         error.UnsupportedOutputSchemaRoute => "unsupported_output_schema_route",
         error.CodecDeclined => "provider_codec_failed",
@@ -1144,9 +1151,7 @@ pub const Preparation = struct {
         if (self.settings.output_schema != null and !providers.acceptsOutputSchema(self.state.routes.route(self.settings.provider.slice())))
             return error.UnsupportedOutputSchemaRoute;
         const codec = self.settings.codec;
-        const routes = &self.state.routes;
-        const name = self.settings.provider.slice();
-        if (!routes.protocols(name).servesSaved(codec) or (codec.clientClock() and !routes.binding(name).allowsModel(self.settings.model.slice()))) return error.IncompatibleConnection;
+        try checkSavedModel(&self.state.routes, self.settings.provider.slice(), codec, self.settings.model.slice());
         self.page.expectTools(if (codecs.declaresTools(codec)) .declared else .all);
         self.carry = codecs.initialCarry(codec, effortOf(self.settings.starting_effort));
         self.encoder = codecs.resumeFrom(self.carry);
@@ -1299,7 +1304,7 @@ pub const Preparation = struct {
                 }
                 if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
                 self.state.replayed_images += 1;
-                break :image self.loadItemHeader(.{ .input_image = contractValue(codec_abi.ImageMime, image.media.format) }, 0b1);
+                break :image self.loadItemHeader(.{ .input_image = image.media.format }, 0b1);
             },
         };
     }
@@ -1759,7 +1764,7 @@ pub const Preparation = struct {
                 return error.RequestSealFailed;
             if (self.state.memo_write) |*write| {
                 std.debug.assert(write.written == check.hashed);
-                history_memo.Table.appendChunk(self.writer.io, write, window) catch self.abandonMemoWrite();
+                self.state.memos.?.appendChunk(self.writer.io, write, window) catch self.abandonMemoWrite();
             }
             check.take(window);
             bytes_left.* -= count;
@@ -3837,12 +3842,10 @@ fn replayTextAfterCallForTesting(codec: protocol.Codec, effort: EffortForTesting
     policy.name = connection.Name.parse(provider_name).?;
     if (effort == .model_default) try setup.storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = null, .output_limit = 4321, .efforts = .{}, .provider = "anthropic" }}, null, null);
     try setup.storage.servedSet().put(.{
-        .policy = if (effort == .model_default) &policy else null,
         .name = connection.Name.parse(provider_name).?,
         .label = provider_route.Label.parse("Replay order").?,
         .route = .endpoint,
-        .codec = codec,
-        .web_search = false,
+        .formats = if (effort == .model_default) .{ .policy = &policy } else .{ .fixed = .{ .codec = codec, .web_search = false } },
     });
     var command: wire_request.ConfigureCommand = .{};
     try command.key.set("replay-order-config");
@@ -4323,6 +4326,9 @@ test "a persistent reasoning compaction replays the items after its last anchor,
 
 test "request preparation replays reasoning continuation without its private reasoning text" {
     const cases = [_]struct { saved: []const u8, replayed: []const u8 }{
+        .{ .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}]}", .replayed = "" },
+        .{ .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"encrypted_content\":null}", .replayed = "" },
+        .{ .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"\"}", .replayed = "" },
         .{
             .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"REASONING-TEXT\"},{\"type\":\"reasoning_text\",\"text\":\"more REASONING-TEXT\"}],\"encrypted_content\":\"opaque\",\"status\":\"completed\"}",
             .replayed = "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}],\"id\":\"r\",\"encrypted_content\":\"opaque\",\"status\":\"completed\"}",
@@ -4362,7 +4368,8 @@ test "request preparation replays reasoning continuation without its private rea
             "{\"model\":\"model-a\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"low\"},\"instructions\":\"\",\"input\":[",
             "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"original\"}]}," ++ declared_bash_json ++ ",",
             case.replayed,
-            ",{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"next\"}]}],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}",
+            if (case.replayed.len == 0) "" else ",",
+            "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"next\"}]}],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}",
         });
         defer std.testing.allocator.free(body);
         const expected = try requestGolden(setup.workspace, session.slice(), body);
@@ -5961,6 +5968,29 @@ test "CM-46 a full rebuild replaces a prefix seal its span no longer begins with
     try std.testing.expectEqual(@as(usize, @intCast(length)), hit.copied);
 }
 
+test "one saved codec distinguishes a removed format from a model excluded by models.allow" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var policy = (try connection.parse(arena.allocator(), @embedFile("connection_presets/openai.json"), noHostFieldsForTesting)).ok;
+    var routes: protocol.Served = .{};
+    var entry = provider_route.builtIn(.openai, .key_file);
+    entry.formats = .{ .policy = &policy };
+    try routes.put(entry);
+    const codec = protocol.Codec.@"openai-client-clock/1";
+    try checkSavedModel(&routes, "openai", codec, "model-a");
+    const cases = [_]struct { err: anyerror, code: []const u8, cause: diagnostics.Cause }{
+        .{ .err = error.ModelNotAllowed, .code = "model_not_allowed", .cause = .{ .codec = .model_not_allowed } },
+        .{ .err = error.IncompatibleConnection, .code = "incompatible_saved_connection", .cause = .{ .codec = .incompatible_connection } },
+    };
+    for (cases) |case| {
+        policy.models.allow = if (case.err == error.ModelNotAllowed) &.{"model-b"} else null;
+        if (case.err == error.IncompatibleConnection) policy.formats = &.{.{ .family = .messages, .dialect = .@"anthropic-messages/1", .web_search = false }};
+        try std.testing.expectError(case.err, checkSavedModel(&routes, "openai", codec, "model-a"));
+        try std.testing.expectEqualStrings(case.code, preparationFailureCode(case.err));
+        try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = case.cause, .effect = .excluded }, preparationEvidence(case.err, null).primary);
+    }
+}
+
 test "codec evidence names only a verified web search or frozen tool ordinal" {
     var preparation: Preparation = undefined;
     const unknown = preparationEvidence(error.CodecDeclined, null);
@@ -6090,6 +6120,8 @@ test "a history memo file that changed on disk is dropped and rebuilt in full" {
         }
         try std.testing.expectEqual(held, try expectMemoRebuildEqual(&setup, binding, &memos, .{}));
     }
+    memos.refresh_s = std.math.maxInt(u32);
+    memos.maintain(std.testing.io, 0);
     try std.testing.expectEqual(@as(u64, heldMemoLength(&memos, session.slice())), memos.bytes);
     memos.deinit(std.testing.io);
     var name_buffer: [64]u8 = undefined;
@@ -7216,7 +7248,8 @@ fn expectOrderedPartsForTesting(actual: []const std.json.Value, expected: []cons
         .image => {
             try std.testing.expectEqualStrings("input_image", value.object.get("type").?.string);
             const url = value.object.get("image_url").?.string;
-            const prefix = if (std.mem.startsWith(u8, part.bytes, "\x89PNG")) "data:image/png;base64," else "data:image/jpeg;base64,";
+            var buffer: [64]u8 = undefined;
+            const prefix = try std.fmt.bufPrint(&buffer, "data:{s};base64,", .{part.kind.image.assertion.?.mime()});
             try std.testing.expectStringStartsWith(url, prefix);
             const encoded = url[prefix.len..];
             const decoder = std.base64.standard.Decoder;
@@ -7231,18 +7264,20 @@ fn expectOrderedPartsForTesting(actual: []const std.json.Value, expected: []cons
 
 const responses_image_codecs = [_]protocol.Codec{ .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" };
 
-test "canonical ordered Message lowers original PNG JPEG and Text parts on every Responses codec" {
+test "canonical ordered Message lowers original images and Text parts on every Responses codec" {
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     const jpeg = @embedFile("testing/fixtures/input-baseline.jpg");
     const progressive = @embedFile("testing/fixtures/input-progressive.jpg");
     const mixed = [_]OrderedTestPart{
         .{ .bytes = "before \"quoted\"\n雪\x00" },
-        .{ .bytes = png, .kind = .{ .image = .{} } },
+        .{ .bytes = png, .kind = .{ .image = .{ .assertion = .png } } },
         .{ .bytes = "between" },
-        .{ .bytes = jpeg, .kind = .{ .image = .{} } },
+        .{ .bytes = jpeg, .kind = .{ .image = .{ .assertion = .jpeg } } },
+        .{ .bytes = @import("input_media.zig").gif_fixture, .kind = .{ .image = .{ .assertion = .gif } } },
+        .{ .bytes = @import("input_media.zig").webp_fixture, .kind = .{ .image = .{ .assertion = .webp } } },
         .{ .bytes = "after" },
     };
-    const image_only = [_]OrderedTestPart{.{ .bytes = progressive, .kind = .{ .image = .{} } }};
+    const image_only = [_]OrderedTestPart{.{ .bytes = progressive, .kind = .{ .image = .{ .assertion = .jpeg } } }};
     const text_only = [_]OrderedTestPart{ .{ .bytes = "first" }, .{ .bytes = "" }, .{ .bytes = "last" } };
     for (responses_image_codecs) |codec| {
         for ([_][]const OrderedTestPart{ &mixed, &image_only, &text_only }) |parts| {
@@ -7566,15 +7601,17 @@ test "canonical ordered Message rejects invalid forms behind warm and cold Text 
     };
 }
 
-test "canonical ordered Action Resolution lowers Text PNG JPEG and one Text on every Responses codec" {
+test "canonical ordered Action Resolution lowers images and Text on every Responses codec" {
     const mixed = [_]OrderedTestPart{
         .{ .bytes = "before \"quoted\"\n雪\x00" },
-        .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
+        .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{ .assertion = .png } } },
         .{ .bytes = "between" },
-        .{ .bytes = @embedFile("testing/fixtures/input-baseline.jpg"), .kind = .{ .image = .{} } },
+        .{ .bytes = @embedFile("testing/fixtures/input-baseline.jpg"), .kind = .{ .image = .{ .assertion = .jpeg } } },
+        .{ .bytes = @import("input_media.zig").gif_fixture, .kind = .{ .image = .{ .assertion = .gif } } },
+        .{ .bytes = @import("input_media.zig").webp_fixture, .kind = .{ .image = .{ .assertion = .webp } } },
         .{ .bytes = "after" },
     };
-    const image_only = [_]OrderedTestPart{.{ .bytes = @embedFile("testing/fixtures/input-progressive.jpg"), .kind = .{ .image = .{} } }};
+    const image_only = [_]OrderedTestPart{.{ .bytes = @embedFile("testing/fixtures/input-progressive.jpg"), .kind = .{ .image = .{ .assertion = .jpeg } } }};
     const text_only = [_]OrderedTestPart{ .{ .bytes = "first" }, .{ .bytes = "" }, .{ .bytes = "last" } };
     for (responses_image_codecs) |codec| {
         for ([_][]const OrderedTestPart{ &mixed, &image_only, &text_only }) |parts| {
@@ -7784,7 +7821,7 @@ test "canonical ordered Action Resolution background final prefixes the same par
         try std.testing.expect(setup.storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
         const continuation = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         try store.testing.settleItemsForTesting(&setup.storage, &setup.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"background-answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
-        const parts = [_]OrderedTestPart{ .{ .bytes = image_test_png, .kind = .{ .image = .{} } }, .{ .bytes = "final description" } };
+        const parts = [_]OrderedTestPart{ .{ .bytes = image_test_png, .kind = .{ .image = .{ .assertion = .png } } }, .{ .bytes = "final description" } };
         try settleOrderedForTesting(&setup, action, &parts);
         const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         const result = try prepareMemoForTesting(&setup, binding, null, .{});

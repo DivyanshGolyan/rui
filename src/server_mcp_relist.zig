@@ -30,6 +30,9 @@ pub const Relist = struct {
     rows: []Row = &.{},
     starting: bool = false,
     current: ?Backing = null,
+    publication: ?Publication = null,
+    names: Names = .{},
+
     catalog_storage: Listing.Backing = if (@import("builtin").is_test) Listing.testingBacking() else undefined,
 
     io: ?std.Io = null,
@@ -39,6 +42,50 @@ pub const Relist = struct {
     growth: Growth = .{},
     capacity: ?*@import("McpCapacity.zig") = null,
 
+    const Names = struct {
+        const Item = struct { server: []const u8, name: []const u8 };
+        items: []const Item = &.{},
+        arena: ?std.heap.ArenaAllocator = null,
+
+        fn init(allocator: std.mem.Allocator, set: *const tools.HostToolSet) !Names {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            errdefer arena.deinit();
+            const memory = arena.allocator();
+            var items: std.ArrayList(Item) = .empty;
+            for (set.records) |record| if (record.owner == .mcp) {
+                try items.append(memory, .{ .server = try memory.dupe(u8, record.server), .name = try memory.dupe(u8, record.name) });
+            };
+            return .{ .arena = arena, .items = items.items };
+        }
+        fn deinit(names: *Names) void {
+            if (names.arena) |*arena| arena.deinit();
+        }
+    };
+    pub fn publishedNames(self: *Relist, allocator: std.mem.Allocator, server: []const u8) ![]const []const u8 {
+        self.lock();
+        defer self.unlock();
+        var names: std.ArrayList([]const u8) = .empty;
+        for (self.names.items) |item| if (std.mem.eql(u8, server, item.server)) {
+            try names.append(allocator, try allocator.dupe(u8, item.name));
+        };
+        return names.items;
+    }
+    const Publication = struct {
+        scratch: std.heap.ArenaAllocator,
+        view: Backing.View,
+        next: []Kept,
+        backing: Backing,
+        report: offered.Report,
+        landed: ?usize,
+        catalog: store_module.LaneUnit.Catalog,
+        names: Names,
+        fn discard(p: *Publication) void {
+            p.backing.deinit();
+            p.names.deinit();
+            p.view.deinit();
+            p.scratch.deinit();
+        }
+    };
     const Row = struct {
         slot: relist.Slot = .{},
         ask_generation: std.atomic.Value(u64) = .init(0),
@@ -186,7 +233,7 @@ pub const Relist = struct {
         }
     }
 
-    fn applyEdits(self: *Relist, store: *store_module.Store, now_ms: u64) !bool {
+    fn applyEdits(self: *Relist, store: ?*store_module.Store, now_ms: u64) !bool {
         if (self.io == null) return false;
         var changed = false;
         {
@@ -306,6 +353,8 @@ pub const Relist = struct {
     }
 
     pub fn deinit(self: *Relist) void {
+        if (self.publication) |*p| p.discard();
+        self.names.deinit();
         for (0..self.servers.len) |index| self.cancelListing(index);
         if (self.current) |*publication| publication.deinit();
         self.current = null;
@@ -447,7 +496,29 @@ pub const Relist = struct {
     }
 
     pub fn service(self: *Relist, store: *store_module.Store, now_ms: u64, failure: *?anyerror) bool {
-        var progress = self.applyEdits(store, now_ms) catch |err| {
+        return self.serviceListings(store, now_ms, failure);
+    }
+
+    pub fn serviceShared(self: *Relist, now_ms: u64) !bool {
+        var failure: ?anyerror = null;
+        const moved = self.serviceListings(null, now_ms, &failure);
+        if (failure) |err| return err;
+        return moved;
+    }
+
+    pub fn saveCatalog(self: *Relist, unit: *store_module.LaneUnit) !bool {
+        const publication = if (self.publication) |*p| p else return false;
+        return unit.submit(.{ .mcp_catalog = &publication.catalog });
+    }
+
+    pub fn catalogSaved(self: *Relist, done: bool, now_ms: u64) void {
+        if (!done) return;
+        const landed = self.publication.?.landed;
+        self.install();
+        if (landed) |index| self.settle(index, .listed, now_ms);
+    }
+    fn serviceListings(self: *Relist, store: ?*store_module.Store, now_ms: u64, failure: *?anyerror) bool {
+        var progress = if (self.publication != null) false else self.applyEdits(store, now_ms) catch |err| {
             failure.* = err;
             return false;
         };
@@ -458,6 +529,7 @@ pub const Relist = struct {
             progress = true;
         }
         self.servers.serviceRetired(self.allocator, now_ms);
+        if (self.publication != null) return progress;
         for (self.rows[0..self.servers.len]) |*row| {
             const want = row.ask_generation.load(.acquire);
             if (want != row.reprobed) {
@@ -498,6 +570,7 @@ pub const Relist = struct {
                         self.settle(index, .failed, now_ms);
                         return progress;
                     };
+                    if (result == .listed and self.publication != null) return true;
                     self.settle(index, result, now_ms);
                 },
                 .failed => {
@@ -582,18 +655,12 @@ pub const Relist = struct {
         stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers.entries[index].name()});
     }
 
-    const Publication = struct {
-        view: Backing.View,
-        set: tools.HostToolSet,
-        counts: []const offered.Report.Counts,
-        kept: []const Kept,
-        backing: Backing,
-    };
-
-    fn prepare(self: *Relist, arena: std.mem.Allocator, base: ?*const tools.HostToolSet, landed: ?usize) !Publication {
+    fn compose(self: *Relist, named: bool, base: ?*const tools.HostToolSet, landed: ?usize) !Publication {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer scratch.deinit();
         const view: Backing.View = if (self.current) |old| try old.view() else .{};
         errdefer view.deinit();
-        const sources = try arena.alloc(offered.Source, self.servers.len);
+        const sources = try scratch.allocator().alloc(offered.Source, self.servers.len);
         for (self.servers.slice(), sources, 0..) |server, *source, index| {
             const row = &self.rows[index];
             const pending = if (row.held or landed == index) row.pending else null;
@@ -621,36 +688,115 @@ pub const Relist = struct {
             const entries = source.listed orelse restored.items;
             kept.* = .{ .left_out = source.listed_left_out, .source = if (entries.len == 0) .empty else .{ .listed = try builder.append(entries) } };
         }
-        return .{ .view = view, .set = published, .counts = report.servers, .kept = next, .backing = try builder.finish() };
+        const backing = try builder.finish();
+        errdefer backing.deinit();
+        var names = if (named) try Names.init(self.allocator, &published) else Names{};
+        errdefer names.deinit();
+        const catalog = try store_module.LaneUnit.Catalog.init(published);
+        return .{ .scratch = scratch, .view = view, .next = next, .backing = backing, .report = report, .landed = landed, .catalog = catalog, .names = names };
     }
 
-    noinline fn publish(self: *Relist, store: *store_module.Store, base: ?*const tools.HostToolSet, landed: ?usize) !Result {
-        var scratch = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch.deinit();
-        const next = self.prepare(scratch.allocator(), base, landed) catch |err| {
+    noinline fn publish(self: *Relist, store: ?*store_module.Store, base: ?*const tools.HostToolSet, landed: ?usize) !Result {
+        const named = if (store) |db| db.lanes().len > 1 else true;
+        self.publication = self.compose(named, base, landed) catch |err| {
             if (err != error.OutOfMemory and err != error.WriteFailed) return err;
             const index = landed orelse return err;
             self.diagnoseFailure(index);
             return .failed;
         };
-        defer next.view.deinit();
-        errdefer next.backing.deinit();
-        try store_module.opening.saveHostToolSet(store, &next.set);
-        for (self.rows[0..self.servers.len], next.kept) |*row, kept| row.kept = kept;
+        const db = store orelse return .listed;
+        store_module.opening.saveHostToolSet(db, &self.publication.?.catalog.offered) catch |err| {
+            self.publication.?.discard();
+            self.publication = null;
+            return err;
+        };
+        self.install();
+        return .listed;
+    }
+
+    fn install(self: *Relist) void {
+        const p = &self.publication.?;
+        const next = p.next;
+        const report = p.report;
+        const backing = p.backing;
+        p.view.deinit();
+        for (self.rows[0..self.servers.len], next) |*row, kept| row.kept = kept;
         self.lock();
-        for (next.counts, 0..) |counts, index| {
+        self.names.deinit();
+        self.names = p.names;
+        for (report.servers, 0..) |counts, index| {
             self.rows[index].view.status.tools = counts.tools;
             self.rows[index].view.status.left_out = counts.left_out;
             self.publishViewLocked(index);
         }
         self.unlock();
         if (self.current) |*previous| previous.deinit();
-        self.current = next.backing;
-        return .listed;
+        self.current = backing;
+        p.scratch.deinit();
+        self.publication = null;
     }
 };
 
 const listReply = @import("mcp/test_server.zig").listReply;
+
+test "MCP relist publishes names only after the lane saves the complete tool set" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var client: Transport = undefined;
+    try client.init(gpa, io, .{});
+    defer client.deinit();
+    var server: @import("mcp/test_server.zig") = .{ .reply = listReply(&.{"read_docs"}) };
+    try server.start();
+    defer server.stop();
+    var buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/mcp", .{server.port});
+    var servers = [_]Server{try .testingHttp(&client, "docs", url, "secret", 10_000)};
+    var owner = try Relist.init(gpa, &servers, 1);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: store_module.Store = undefined;
+    try store_module.testing.openLiveMysqlLanes(&db, &tmp);
+    defer db.close() catch unreachable;
+    var wake = try @import("DispatchWake.zig").init();
+    defer wake.deinit();
+    const unit = try gpa.create(store_module.LaneUnit);
+    defer gpa.destroy(unit);
+    unit.* = .{ .lane = db.bind() };
+    unit.attach(wake.sender());
+    defer {
+        unit.stop();
+        unit.detach();
+    }
+    _ = owner.ask(0);
+    const Drive = struct {
+        unit: *store_module.LaneUnit,
+        owner: *Relist,
+        steps: usize = 0,
+        fn step(self: *@This()) !bool {
+            _ = try self.owner.serviceShared(0);
+            if (self.unit.idle()) _ = try self.owner.saveCatalog(self.unit);
+            if (!self.unit.idle() and self.unit.advance()) {
+                try std.testing.expectEqual(0, self.owner.status(0).tools);
+                const done = try self.unit.completion().mcp_catalog;
+                self.steps += 1;
+                self.owner.catalogSaved(done, 0);
+                return done;
+            }
+            return false;
+        }
+    };
+    var drive: Drive = .{ .owner = &owner, .unit = unit };
+    const poll = @import("test_poll");
+    try poll.waitUntil(io, poll.after(io, .fromSeconds(20)), &drive, Drive.step);
+    try std.testing.expect(drive.steps > 1);
+    try std.testing.expectEqual(1, owner.status(0).tools);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const names = try owner.publishedNames(arena.allocator(), "docs");
+    try std.testing.expectEqual(1, names.len);
+    try std.testing.expectEqualStrings("read_docs", names[0]);
+}
 
 test "a re-list of one server decides every server's names from the lists now in force" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;

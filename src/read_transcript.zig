@@ -33,18 +33,426 @@ pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storag
 }
 
 fn fail(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, reason: []const u8, faults: storage.Faults) !void {
-    const text = try std.fmt.allocPrint(arena, "Rui could not read the transcript: {s}.", .{reason});
+    const text = try refusal(arena, reason);
     _ = try tool_delivery.deliver(store, .{ .core = input.binding }, .failed, .{ .text = text }, faults);
 }
 
-fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, arguments: *const core.ReadTranscript) ![]const u8 {
-    const request = try arena.create(protocol.ActivityPage);
+pub fn refusal(arena: std.mem.Allocator, reason: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "Rui could not read the transcript: {s}.", .{reason});
+}
+
+pub const Reading = struct {
+    arguments: core.ReadTranscript = .{},
+    request: protocol.ActivityPage = .{},
+    page: protocol.ActivityFacts = undefined,
+    previews: [protocol.ActivityPage.items]storage.LaneUnit.Transcript.Preview = undefined,
+    walk: ?*storage.LaneUnit.Parts = null,
+    index: usize = 0,
+    collected: [protocol.ActivityPage.items]?PartsView = @splat(null),
+    full_text: ?struct { text: []const u8, total: u64 } = null,
+    windows: std.ArrayList(Window) = .empty,
+    pending: usize = 0,
+    workspace: *storage.LaneUnit.Transcript.Workspace = undefined,
+    search: ?*Search = null,
+
+    const Search = struct {
+        output: std.Io.Writer.Allocating,
+        remaining: usize = storage.LaneUnit.Transcript.search_budget,
+        matches: usize = 0,
+        hits: usize = 0,
+        field: usize = 0,
+        offset: u64 = 0,
+        length: usize = 0,
+        joined: bool = false,
+        stopped: bool = false,
+        matcher: @import("word_search.zig").Matcher = undefined,
+        buffer: [storage.ContentReader.content_window_bytes]u8 = undefined,
+
+        fn collect(q: *Search, self: *Reading, part: ?u32) !void {
+            const out = &q.output.writer;
+            for (q.matcher.finishHits()) |*hit| {
+                if (q.hits == 3) break;
+                if (q.hits == 0) {
+                    try self.writeItem(out, self.index);
+                    q.matches += 1;
+                }
+                q.hits += 1;
+                if (part) |ordinal| try out.print("part {d}: ", .{ordinal});
+                try std.json.Stringify.value(hit.snippet.slice(), .{}, out);
+                try out.writeByte('\n');
+            }
+        }
+
+        fn scan(q: *Search, self: *Reading) !?Window {
+            const saved = &self.previews[self.index];
+            const body = self.page.items[self.index].body();
+            const parts = body == .value and body.value == .parts;
+            const query = self.arguments.query.?.slice();
+            if (q.length != 0) {
+                q.matcher.feed(q.buffer[0..q.length]);
+                q.offset += q.length;
+                q.remaining -= q.length;
+                q.length = 0;
+            } else {
+                q.matcher.init(query);
+                if (body == .report) {
+                    var line: [outcome_code.max_report_bytes]u8 = undefined;
+                    const bytes = body.report.joined(&line);
+                    const count = @min(bytes.len, q.remaining);
+                    q.matcher.feed(bytes[0..count]);
+                    q.remaining -= count;
+                }
+                if (body == .value and !parts) saved.fields[0] = saved.stored orelse return error.CorruptStore;
+            }
+            const count: usize = if (parts) self.walk.?.slice().len else switch (body) {
+                .value => 1,
+                .hosted, .call => saved.fields.len,
+                else => 0,
+            };
+            while (q.field < count) : (q.field += 1) {
+                const source: storage.StoredContent = if (parts) blk: {
+                    const part = self.walk.?.slice()[q.field];
+                    if (part.kind != .text) continue;
+                    break :blk .{ .content_id = part.content_id, .reference = part.reference };
+                } else saved.fields[q.field] orelse continue;
+                if (q.offset == 0) {
+                    if (q.remaining == 0 or q.hits == 3) break;
+                    if (parts) q.matcher.init(query) else if (q.joined) q.matcher.feed("\n");
+                    q.joined = true;
+                }
+                if (q.offset < source.reference.length and q.remaining != 0) {
+                    q.length = @intCast(@min(q.buffer.len, source.reference.length - q.offset, q.remaining));
+                    return .{ .source = source, .start = q.offset, .into = q.buffer[0..q.length], .continues = q.offset != 0 };
+                }
+                if (parts) try q.collect(self, self.walk.?.slice()[q.field].ordinal);
+                q.offset = 0;
+            }
+            if (!parts) try q.collect(self, null);
+            q.field = 0;
+            q.hits = 0;
+            q.joined = false;
+            return null;
+        }
+    };
+
+    const Window = struct {
+        source: storage.StoredContent,
+        start: u64,
+        into: []u8,
+        continues: bool = false,
+
+        pub fn request(win: Window, db: *storage.Store, lane: *storage.Store.WaitingLane, active: *?storage.ContentReader) storage.LaneUnit.Request {
+            if (!win.continues) {
+                if (active.*) |*reader| reader.close();
+                active.* = @as(storage.ContentReader, undefined);
+                active.*.?.open(db.locate(lane, win.source));
+            }
+            return .{ .arguments = .{ .reader = &active.*.?, .start = win.start, .into = win.into } };
+        }
+    };
+    const PartsView = struct { count: usize, images: usize, shown: []const u8 };
+
+    const PartSource = struct {
+        walk: *storage.LaneUnit.Parts,
+        index: usize = 0,
+        pub const Stop = void;
+
+        pub fn next(src: *PartSource) !?content_value.Part {
+            if (src.index == src.walk.slice().len) return null;
+            const part = src.walk.slice()[src.index];
+            src.index += 1;
+            return .{ .ordinal = part.ordinal, .reference = part.reference, .kind = part.kind };
+        }
+
+        pub fn text(src: *PartSource, part: content_value.Part, start_at: u64, count: u64, sink: *Sink) !?void {
+            const saved = src.walk.slice()[part.ordinal];
+            try sink.read(.{ .content_id = saved.content_id, .reference = part.reference }, start_at, @intCast(count));
+            return null;
+        }
+    };
+
+    const Sink = struct {
+        self: *Reading,
+        arena: std.mem.Allocator,
+        bytes: []u8,
+        used: usize = 0,
+
+        pub fn feed(sink: *Sink, bytes: []const u8) !void {
+            @memcpy(sink.bytes[sink.used..][0..bytes.len], bytes);
+            sink.used += bytes.len;
+        }
+
+        fn read(sink: *Sink, source: storage.StoredContent, start_at: u64, count: usize) !void {
+            if (count == 0) return;
+            try sink.self.windows.append(sink.arena, .{ .source = source, .start = start_at, .into = sink.bytes[sink.used..][0..count] });
+            sink.used += count;
+        }
+    };
+
+    pub fn nextWindow(self: *Reading) !?Window {
+        if (self.pending == self.windows.items.len) {
+            if (self.search) |q| {
+                if (q.stopped) return null;
+                while (self.index < self.page.count) {
+                    if (try q.scan(self)) |win| return win;
+                    self.index += 1;
+                    if (q.remaining == 0 or q.matches == self.arguments.limit) break;
+                    if (self.index < self.page.count) {
+                        const body = self.page.items[self.index].body();
+                        if (body == .value and body.value == .parts) break;
+                    }
+                }
+            }
+            return null;
+        }
+        defer self.pending += 1;
+        return self.windows.items[self.pending];
+    }
+
+    pub fn afterWindows(self: *Reading, arena: std.mem.Allocator) !?storage.LaneUnit.Request {
+        const q = self.search orelse return null;
+        if (q.stopped) return null;
+        self.windows.clearRetainingCapacity();
+        self.pending = 0;
+        if (self.index == self.page.count and !self.page.more) {
+            try q.output.writer.writeAll("Start of the Session.\n");
+            return null;
+        }
+        const last = &self.page.items[self.index - 1];
+        if (q.remaining == 0 or q.matches == self.arguments.limit) {
+            try self.arguments.writeContinuation(&q.output.writer, self.request.session.slice(), last.position, last.ordinal);
+            return null;
+        }
+        if (self.index < self.page.count) return self.advance(arena);
+        self.request.end = self.page.end;
+        self.request.position = last.position;
+        self.request.ordinal = last.ordinal;
+        self.index = 0;
+        self.collected = @splat(null);
+        return .{ .transcript = self.input() };
+    }
+
+    pub fn partsRead(self: *Reading, arena: std.mem.Allocator) !void {
+        const walk = self.walk.?;
+        var src: PartSource = .{ .walk = walk };
+        var images: usize = 0;
+        for (walk.slice()) |part| images += @intFromBool(part.kind == .image);
+        const total = try part_text.length(&src);
+        const offset = self.arguments.offset;
+        if (offset > total) return error.InvalidOffset;
+        const max: usize = if (self.arguments.full != null) window_bytes else if (self.page.items[self.index].value == .tool_result) 0 else 100;
+        const bytes = try arena.alloc(u8, @intCast(@min(total - offset, max)));
+        var sink: Sink = .{ .self = self, .arena = arena, .bytes = bytes };
+        src.index = 0;
+        _ = try part_text.write(&src, .{ .start = offset, .length = bytes.len }, &sink);
+        if (sink.used != bytes.len) return error.ShortCanonicalRead;
+        if (self.arguments.full != null) self.full_text = .{ .text = bytes, .total = total };
+        self.collected[self.index] = .{ .count = walk.slice().len, .images = images, .shown = bytes };
+    }
+
+    pub fn acceptRound(self: *Reading, arena: std.mem.Allocator, completed: storage.LaneUnit.Result) !?storage.LaneUnit.Request {
+        switch (completed) {
+            .transcript => |result| {
+                try result;
+                if (self.search) |q| if (q.stopped) return null;
+            },
+            .parts => |result| {
+                if (try result == .more) return .{ .parts = self.walk.? };
+                try self.partsRead(arena);
+            },
+            else => unreachable,
+        }
+        return self.advance(arena);
+    }
+
+    pub fn advance(self: *Reading, arena: std.mem.Allocator) !?storage.LaneUnit.Request {
+        if (self.arguments.full orelse self.arguments.diagnostic) |address| {
+            while (self.index < self.page.count) : (self.index += 1) {
+                const item = &self.page.items[self.index];
+                switch (transcript_read.entryOrder(item.position, item.ordinal, address.position, address.ordinal.?)) {
+                    .lt => continue,
+                    .gt => return error.EntryNotFound,
+                    .eq => break,
+                }
+            } else {
+                if (!self.page.more) return error.EntryNotFound;
+                const last = &self.page.items[self.page.count - 1];
+                self.request.end = self.page.end;
+                self.request.position = last.position;
+                self.request.ordinal = last.ordinal;
+                self.index = 0;
+                return .{ .transcript = self.input() };
+            }
+            if (self.arguments.diagnostic != null) return null;
+        }
+        while (self.index < self.page.count) : (self.index += 1) {
+            const body = self.page.items[self.index].body();
+            if (body == .value and body.value == .parts) {
+                if (self.collected[self.index] == null) {
+                    if (self.search) |q| {
+                        const length = body.value.parts.identity.length;
+                        if (length > q.remaining) {
+                            const prev = if (self.index == 0) null else &self.page.items[self.index - 1];
+                            const position = if (prev) |item| item.position else if (self.request.position == 0) self.page.end else self.request.position;
+                            const ordinal = if (prev) |item| item.ordinal else self.request.ordinal orelse if (self.request.position == 0) @as(u64, std.math.maxInt(i64)) else 0;
+                            try self.arguments.writeContinuation(&q.output.writer, self.request.session.slice(), position, ordinal);
+                            q.stopped = true;
+                            return null;
+                        }
+                        q.remaining -= @intCast(length);
+                    }
+                    if (self.walk == null) {
+                        self.walk = try arena.create(storage.LaneUnit.Parts);
+                        self.walk.?.* = .{ .arena = arena };
+                    }
+                    self.walk.?.start(self.previews[self.index].stored orelse return error.CorruptStore);
+                    return .{ .parts = self.walk.? };
+                }
+            } else if (self.arguments.full != null) try self.planFull(arena);
+            if (self.arguments.full != null or self.search != null) break;
+        }
+        return null;
+    }
+
+    fn planFull(self: *Reading, arena: std.mem.Allocator) !void {
+        const body = self.page.items[self.index].body();
+        const saved = &self.previews[self.index];
+        const offset = self.arguments.offset;
+        var lengths: [max_hosted_texts]u64 = undefined;
+        const count: usize = switch (body) {
+            .value => |value| blk: {
+                saved.fields[0] = saved.stored orelse return error.CorruptStore;
+                lengths[0] = value.text.length;
+                break :blk 1;
+            },
+            .call => |call| blk: {
+                lengths[0] = CallField.of(call.name, unavailable_name).length();
+                lengths[1] = CallField.of(call.arguments, unavailable_arguments).length();
+                break :blk 2;
+            },
+            .hosted => |hosted| blk: {
+                for (hosted.refs(), 0..) |ref, i| lengths[i] = ref.length;
+                break :blk hosted.len;
+            },
+            .report => |report| {
+                var line: [outcome_code.max_report_bytes]u8 = undefined;
+                const text = report.joined(&line);
+                const win = try transcript_read.Joined.window(.{ .lengths = &.{text.len} }, offset, window_bytes);
+                self.full_text = .{ .text = try arena.dupe(u8, text[@intCast(offset)..][0..win.bytes]), .total = text.len };
+                return;
+            },
+            .none, .unavailable => return if (offset == 0) {} else error.InvalidOffset,
+        };
+        const joined: transcript_read.Joined = .{ .lengths = lengths[0..count] };
+        var win = try joined.window(offset, window_bytes);
+        const bytes = try arena.alloc(u8, win.bytes);
+        self.full_text = .{ .text = bytes, .total = joined.total() };
+        var sink: Sink = .{ .self = self, .arena = arena, .bytes = bytes };
+        while (win.next()) |segment| switch (segment) {
+            .separator => try sink.feed("\n"),
+            .piece => |at| if (saved.fields[at.index]) |source| {
+                try sink.read(source, at.start, at.length);
+            } else {
+                if (body != .call) return error.CorruptStore;
+                const missing: []const u8 = if (at.index == 0) unavailable_name else unavailable_arguments;
+                try sink.feed(missing[@intCast(at.start)..][0..at.length]);
+            },
+        };
+    }
+
+    pub fn failure(self: *const Reading, arena: std.mem.Allocator, err: anyerror) !struct { succeeded: bool, text: []const u8 } {
+        if (self.arguments.diagnostic != null and (err == error.EntryNotFound or err == error.InvalidCursor)) return .{ .succeeded = true, .text = no_diagnostic };
+        const reason = transcript_read.failure(err, self.arguments.full != null) orelse return err;
+        return .{ .succeeded = false, .text = try refusal(arena, reason) };
+    }
+
+    pub fn start(self: *Reading, arena: std.mem.Allocator, session: []const u8) !storage.LaneUnit.Transcript {
+        self.workspace = try arena.create(storage.LaneUnit.Transcript.Workspace);
+        try prepare(&self.request, if (self.arguments.id) |*id| id.slice() else session, &self.arguments);
+        if (self.arguments.query != null) {
+            const q = try arena.create(Search);
+            q.* = .{ .output = .init(arena) };
+            try q.output.writer.print("Session {s}, newest first: search matches.\n", .{self.request.session.slice()});
+            self.search = q;
+            self.request.limit = protocol.ActivityPage.items;
+            self.request.kinds.setIntersection(protocol.ActivitySearch.searchable);
+            if (self.request.kinds.count() == 0) {
+                self.request.kinds = self.arguments.kinds;
+                self.request.limit = 1;
+                try q.output.writer.writeAll("Start of the Session.\n");
+                q.stopped = true;
+            }
+        }
+        if (self.arguments.full orelse self.arguments.diagnostic) |address| {
+            if (self.arguments.diagnostic != null) self.request.end = address.position;
+            setAddress(&self.request, address);
+        }
+        return self.input();
+    }
+
+    fn input(self: *Reading) storage.LaneUnit.Transcript {
+        return .{ .workspace = self.workspace, .request = &self.request, .page = &self.page, .previews = &self.previews };
+    }
+
+    pub fn finish(self: *Reading, arena: std.mem.Allocator) ![]const u8 {
+        if (self.search) |q| return q.output.written();
+        var output: std.Io.Writer.Allocating = .init(arena);
+        const out = &output.writer;
+        const session = self.request.session.slice();
+        if (self.arguments.diagnostic != null) return explainEntry(arena, session, &self.page.items[self.index]);
+        if (self.full_text) |result| {
+            try writeFull(out, session, &self.page.items[self.index], self.arguments.offset, result.text, result.total);
+            return output.written();
+        }
+        const only = self.arguments.full != null;
+        if (!only) try writeHeading(out, session, &self.page);
+        for (0..self.page.count) |i| {
+            if (only and self.index != i) continue;
+            try self.writeItem(out, i);
+        }
+        if (!only) try continuation(out, session, &self.arguments, &self.page);
+        return output.written();
+    }
+    fn writeItem(self: *Reading, out: *std.Io.Writer, i: usize) !void {
+        const item = &self.page.items[i];
+        const preview = &self.previews[i];
+        const bytes = preview.bytes[0..preview.len];
+        const note = switch (try transcript_outline.writeHead(out, item)) {
+            .done => |note| note,
+            .tool => note: {
+                try transcript_outline.writeName(out, if (preview.reference) |ref| .{ .read = bytes, .length = ref.length } else null);
+                if (item.value == .call) break :note item.value.call.description;
+                const line = item.value.tool_result.presentation.line orelse break :note null;
+                break :note line.description();
+            },
+        };
+        try entry_text.writeFacts(out, item);
+        if (item.body() == .value) {
+            const value = item.body().value;
+            if (self.collected[i]) |parts| {
+                try out.print(" {d} parts, {d} images", .{ parts.count, parts.images });
+                if (item.value != .tool_result) try writePreview(out, parts.shown);
+            } else {
+                try out.print(" {d} bytes", .{value.text.length});
+                if (item.value != .tool_result) try writePreview(out, bytes);
+            }
+        } else if (item.body() == .unavailable) try out.writeAll(" content unavailable");
+        try transcript_outline.writeEnd(out, note);
+    }
+};
+
+fn prepare(request: *protocol.ActivityPage, session: []const u8, arguments: *const core.ReadTranscript) !void {
     request.* = .{ .direction = .backward, .limit = arguments.limit, .kinds = arguments.kinds };
     try request.session.set(session);
     if (arguments.before) |before| {
         request.position = before.position;
         request.ordinal = before.ordinal;
     }
+}
+
+fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, arguments: *const core.ReadTranscript) ![]const u8 {
+    const request = try arena.create(protocol.ActivityPage);
+    try prepare(request, session, arguments);
     const page = try arena.create(protocol.ActivityFacts);
     var output: std.Io.Writer.Allocating = .init(arena);
     const out = &output.writer;
@@ -84,20 +492,33 @@ fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, 
         try full(store, arena, session, item, arguments.offset, out);
     } else {
         try store.activityPage(request, page);
-        if (page.count == 0) {
-            try out.print("Session {s}, newest first: empty selection.\n", .{session});
-        } else {
-            const first = &page.items[0];
-            const last = &page.items[page.count - 1];
-            try out.print("Session {s}, newest first, entries {d}.{d} to {d}.{d}:\n", .{ session, first.position, first.ordinal, last.position, last.ordinal });
-            for (page.items[0..page.count]) |*item| try outline(store, arena, session, item, out);
-        }
-        if (page.more) {
-            const last = &page.items[page.count - 1];
-            try arguments.writeContinuation(out, session, last.position, last.ordinal);
-        } else try out.writeAll("Start of the Session.\n");
+        try writeHeading(out, session, page);
+        for (page.items[0..page.count]) |*item| try outline(store, arena, session, item, out);
+        try continuation(out, session, arguments, page);
     }
     return output.written();
+}
+
+fn writeHeading(out: *std.Io.Writer, session: []const u8, page: *const protocol.ActivityFacts) !void {
+    if (page.count == 0) {
+        try out.print("Session {s}, newest first: empty selection.\n", .{session});
+    } else {
+        const first = &page.items[0];
+        const last = &page.items[page.count - 1];
+        try out.print("Session {s}, newest first, entries {d}.{d} to {d}.{d}:\n", .{ session, first.position, first.ordinal, last.position, last.ordinal });
+    }
+}
+
+fn continuation(out: *std.Io.Writer, session: []const u8, arguments: *const core.ReadTranscript, page: *const protocol.ActivityFacts) !void {
+    if (page.more) {
+        const last = &page.items[page.count - 1];
+        try arguments.writeContinuation(out, session, last.position, last.ordinal);
+    } else try out.writeAll("Start of the Session.\n");
+}
+
+fn writePreview(out: *std.Io.Writer, bytes: []const u8) !void {
+    try out.writeAll(": ");
+    try std.json.Stringify.value(transcript_outline.preview(bytes), .{}, out);
 }
 
 const no_diagnostic = "No diagnostic is available for this entry.";
@@ -118,12 +539,16 @@ fn explainEntry(arena: std.mem.Allocator, session: []const u8, item: *const prot
     return output.written();
 }
 
-fn findEntry(store: *storage.Store, page: *protocol.ActivityFacts, request: *protocol.ActivityPage, address: core.TranscriptAddress) !*const protocol.ActivityItem {
+fn setAddress(request: *protocol.ActivityPage, address: core.TranscriptAddress) void {
     request.direction = .forward;
     request.position = address.position - 1;
     request.ordinal = null;
     request.limit = protocol.ActivityPage.items;
     request.kinds = .full;
+}
+
+fn findEntry(store: *storage.Store, page: *protocol.ActivityFacts, request: *protocol.ActivityPage, address: core.TranscriptAddress) !*const protocol.ActivityItem {
+    setAddress(request, address);
     while (true) {
         try store.activityPage(request, page);
         request.end = page.end;
@@ -297,9 +722,7 @@ fn outline(store: *storage.Store, arena: std.mem.Allocator, session: []const u8,
         }
         if (item.value != .tool_result) {
             var shown = parts orelse try Shown.open(store, arena, session, item, value);
-            const line = transcript_outline.preview(try shown.read(arena, 0, 100));
-            try out.writeAll(": ");
-            try std.json.Stringify.value(line, .{}, out);
+            try writePreview(out, try shown.read(arena, 0, 100));
         }
     } else if (item.body() == .unavailable) try out.writeAll(" content unavailable");
     try transcript_outline.writeEnd(out, note);
@@ -386,11 +809,64 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
             return outline(store, arena, session, item, out);
         },
     }
-    text = try transcript_read.wholeText(text);
+    try writeFull(out, session, item, offset, text, total);
+}
+
+fn writeFull(out: *std.Io.Writer, session: []const u8, item: *const protocol.ActivityItem, offset: u64, raw: []const u8, total: u64) !void {
+    const text = try transcript_read.wholeText(raw);
     const end = offset + text.len;
     try out.print("Entry {d}.{d} {s}, bytes {d} to {d} of {d}:\n", .{ item.position, item.ordinal, @tagName(item.value), offset, end, total });
     try out.writeAll(text);
     if (end < total) try out.print("\nMore: call read_transcript with {{\"id\":\"{s}\",\"full\":\"{d}.{d}\",\"offset\":{d}}}.\n", .{ session, item.position, item.ordinal, end });
+}
+
+fn checkLaneTranscript(database: *storage.Store, caller: []const u8, args: []const u8) !void {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const snapshot = try arena.create(Reading);
+    snapshot.* = .{};
+    try std.testing.expect(try core.checkReadTranscript(arena, args, &snapshot.arguments) == .accepted);
+    const question = try snapshot.start(arena, caller);
+    var unit: storage.LaneUnit = .{ .lane = database.bindToRef(question.request.session.slice()) };
+    var active: ?storage.ContentReader = null;
+    defer if (active) |*reader| reader.close();
+    var request: ?storage.LaneUnit.Request = .{ .transcript = question };
+    while (true) {
+        while (request) |next| {
+            try std.testing.expect(try unit.submit(next));
+            while (!unit.advance()) unit.awaitForTesting();
+            request = try snapshot.acceptRound(arena, unit.completion());
+        }
+        while (try snapshot.nextWindow()) |win| {
+            try std.testing.expect(try unit.submit(win.request(database, unit.lane, &active)));
+            while (!unit.advance()) {}
+            try unit.completion().arguments.result;
+        }
+        request = try snapshot.afterWindows(arena) orelse break;
+    }
+    try std.testing.expectEqualStrings(try render(database, arena, question.request.session.slice(), &snapshot.arguments), try snapshot.finish(arena));
+}
+
+test "read_transcript query spans a page and a content window" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var database: storage.Store = undefined;
+    try storage.testing.testingSqliteStore(&database, &tmp, std.testing.io);
+    defer database.close() catch unreachable;
+    const session = try storage.testing.configureTestSession(&database, "query-window");
+    const size = storage.ContentReader.content_window_bytes;
+    const text = try std.testing.allocator.alloc(u8, size + 5);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'x');
+    @memcpy(text[size - 3 ..], "boundary");
+    try storage.testingSubmitMessage(&database, &tmp, "window", "window", session.slice(), text);
+    for (0..protocol.ActivityPage.items) |i| {
+        var buf: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "later-{d}", .{i});
+        try storage.testingSubmitMessage(&database, &tmp, id, id, session.slice(), "newer");
+    }
+    try checkLaneTranscript(&database, session.slice(), "{\"query\":\"boundary\",\"kinds\":[\"admission\"]}");
 }
 
 test "read_transcript core runner reads other Session outlines before full windows unknown id and self" {
@@ -464,6 +940,7 @@ test "read_transcript core runner reads other Session outlines before full windo
     for (args, 0..) |_, index| {
         const work = (try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
         try std.testing.expect(work.tool == .read_transcript);
+        if (index < 4 or index == 5 or index >= 9) try checkLaneTranscript(&database, caller.slice(), args[index]);
         try run(&database, arena, &work, .{});
         const result_id = try storage.testing.sqlite_only.queryU64(&database, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{work.binding.action_id});
         const reference = try testingContentReference(&database, result_id);
@@ -616,6 +1093,7 @@ test "EXR-66 read_transcript renders parts entries" {
     try storage.settleCallsForTesting(&database, &tmp, model, "parts-reads", &calls);
     for (cases) |case| {
         const work = (try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+        try checkLaneTranscript(&database, caller.slice(), case.arguments);
         try run(&database, arena, &work, .{});
         const result_id = try storage.testing.sqlite_only.queryU64(&database, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{work.binding.action_id});
         const reference = try storage.testingContentReference(&database, result_id);
@@ -793,10 +1271,15 @@ test "searchActivity finds start_agent call names and stored JSON arguments not 
         .{ .item_id = "read", .name = "read_transcript", .encoded_call_id = "read", .decoded_call_id = "read", .encoded_arguments = query_quoted[1 .. query_quoted.len - 1], .decoded_arguments = query_args },
     });
     const result = try arena.create(protocol.ActivitySearchFacts);
+    try checkLaneTranscript(&database, session.slice(), query_args);
+    try checkLaneTranscript(&database, session.slice(), "{\"query\":\"start_agent\",\"kinds\":[\"reasoning\",\"compacted\"]}");
     var request: protocol.ActivitySearch = .{ .session = session, .kinds = .initOne(.call) };
     try request.query.set("start_agent");
     try database.searchActivity(&request, result);
     try std.testing.expectEqual(@as(usize, 2), result.count);
+    for (result.items[0..result.count]) |*match| {
+        try checkLaneTranscript(&database, session.slice(), try std.fmt.allocPrint(arena, "{{\"full\":\"{d}.{d}\"}}", .{ match.position, match.ordinal }));
+    }
     try std.testing.expectEqualStrings("start_agent\n{\"text\":\"find\\nthis\"}", result.items[1].hits[0].snippet.slice());
     try request.query.set("find\\nthis");
     try database.searchActivity(&request, result);
@@ -854,6 +1337,8 @@ test "read_transcript hosted call uses its recorded provider presentation" {
             try std.testing.expect(std.mem.indexOf(u8, output.written(), " code=succeeded ") != null);
             try std.testing.expect(std.mem.indexOf(u8, output.written(), " action.kind=search action.targets_total=2") != null);
             try std.testing.expect(std.mem.endsWith(u8, output.written(), ": Search “recorded provider query”\n"));
+            try checkLaneTranscript(&database, session.slice(), "{\"query\":\"recorded\",\"kinds\":[\"hosted_call\"]}");
+            try checkLaneTranscript(&database, session.slice(), try std.fmt.allocPrint(arena, "{{\"full\":\"{d}.0\"}}", .{item.position}));
             const joined = "recorded provider query\nsecond\nline";
             for ([_]u64{ 0, 9, 23, 24 }) |offset| {
                 var window: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1052,6 +1537,7 @@ test "read_transcript diagnostic reads only the addressed failure in the caller'
             try database.activityPage(&.{ .session = session, .kinds = .initOne(.turn_ended) }, page);
             try std.testing.expectEqual(1, page.count);
             const entry = &page.items[0];
+            try checkLaneTranscript(&database, session.slice(), try std.fmt.allocPrint(arena, "{{\"diagnostic\":\"{d}.{d}\"}}", .{ entry.position, entry.ordinal }));
             var args: core.ReadTranscript = .{ .diagnostic = .{ .position = entry.position, .ordinal = entry.ordinal } };
             const text = try render(&database, arena, session.slice(), &args);
             try std.testing.expect(std.mem.indexOf(u8, text, "No model request was sent") != null);

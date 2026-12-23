@@ -3,14 +3,47 @@ const std = @import("std");
 pub const Format = enum(u8) {
     png = 1,
     jpeg = 2,
+    gif = 3,
+    webp = 4,
+
+    pub const all = std.enums.values(Format);
+    pub const original_before_preview = [_]Format{ .gif, .webp, .png, .jpeg };
+
+    pub const max_label_bytes = blk: {
+        var size: usize = 0;
+        for (all) |format| size = @max(size, format.label().len);
+        break :blk size;
+    };
+
+    pub fn label(self: Format) []const u8 {
+        return switch (self) {
+            .png => "PNG",
+            .jpeg => "JPEG",
+            .gif => "GIF",
+            .webp => "WebP",
+        };
+    }
 
     pub fn mime(self: Format) []const u8 {
         return switch (self) {
-            .png => "image/png",
-            .jpeg => "image/jpeg",
+            inline else => |format| "image/" ++ @tagName(format),
         };
     }
+
+    pub fn fromApiMime(text: []const u8) ?Format {
+        for (all) |format| if (std.mem.eql(u8, text, format.mime())) return format;
+        return null;
+    }
+
+    pub fn fromMime(text: []const u8) ?Format {
+        for (all) |format| if (std.ascii.eqlIgnoreCase(text, format.mime())) return format;
+        return null;
+    }
 };
+
+pub fn failureReason(err: anyerror) []const u8 {
+    return if (err == error.AnimatedImage) "animated images are not supported" else @errorName(err);
+}
 
 pub const Metadata = struct {
     format: Format,
@@ -23,7 +56,14 @@ pub const Limits = struct {
     max_dimension: u32 = std.math.maxInt(u32),
 };
 
-pub const Error = error{ UnsupportedImage, MalformedImage, TruncatedImage, ImageMimeMismatch, ImageResourceLimit };
+pub const Error = error{ AnimatedImage, UnsupportedImage, MalformedImage, TruncatedImage, ImageMimeMismatch, ImageResourceLimit };
+
+pub fn inspect(bytes: []const u8, assertion: ?Format, limits: Limits) Error!Metadata {
+    var scanner = try Scanner.init(bytes.len, assertion, limits);
+    var allowance = bytes.len;
+    _ = try scanner.advance(bytes, &allowance);
+    return scanner.finish();
+}
 
 pub const Scanner = struct {
     length: u64,
@@ -32,9 +72,11 @@ pub const Scanner = struct {
     position: u64 = 0,
     metadata: ?Metadata = null,
     state: union(enum) {
-        signature: struct { bytes: [8]u8 = undefined, len: u4 = 0 },
+        signature: struct { bytes: [12]u8 = undefined, len: u4 = 0 },
         png: Png,
         jpeg: Jpeg,
+        gif: Gif,
+        webp: Webp,
     } = .{ .signature = .{} },
 
     pub fn init(length: u64, assertion: ?Format, limits: Limits) Error!Scanner {
@@ -55,17 +97,24 @@ pub const Scanner = struct {
                     if (signature.len == 2 and std.mem.eql(u8, signature.bytes[0..2], "\xff\xd8")) {
                         try self.checkFormat(.jpeg);
                         self.state = .{ .jpeg = .{} };
-                    } else if (signature.len == 8) {
-                        if (!std.mem.eql(u8, &signature.bytes, "\x89PNG\r\n\x1a\n")) return error.UnsupportedImage;
+                    } else if (signature.len == 6 and (std.mem.eql(u8, signature.bytes[0..6], "GIF87a") or std.mem.eql(u8, signature.bytes[0..6], "GIF89a"))) {
+                        try self.checkFormat(.gif);
+                        self.state = .{ .gif = .{} };
+                    } else if (signature.len == 8 and !std.mem.eql(u8, signature.bytes[0..4], "RIFF")) {
+                        if (!std.mem.eql(u8, signature.bytes[0..8], "\x89PNG\r\n\x1a\n")) return error.UnsupportedImage;
                         try self.checkFormat(.png);
                         self.state = .{ .png = .{} };
+                    } else if (signature.len == 12) {
+                        if (!std.mem.eql(u8, signature.bytes[8..12], "WEBP")) return error.UnsupportedImage;
+                        try self.checkFormat(.webp);
+                        const size = std.mem.readInt(u32, signature.bytes[4..8], .little);
+                        if (size < 4 or size & 1 != 0) return error.MalformedImage;
+                        self.state = .{ .webp = .{ .remaining = size - 4 } };
                     }
                 },
-                .png => |*png| if (try png.feed(byte)) |image_dimensions| {
-                    try self.dimensions(.png, image_dimensions[0], image_dimensions[1]);
-                },
-                .jpeg => |*jpeg| if (try jpeg.feed(byte)) |image_dimensions| {
-                    try self.dimensions(.jpeg, image_dimensions[0], image_dimensions[1]);
+                inline else => |*parser, tag| if (try parser.feed(byte)) |size| {
+                    const format = comptime std.meta.stringToEnum(Format, @tagName(tag)).?;
+                    try self.dimensions(format, size[0], size[1]);
                 },
             }
         }
@@ -86,13 +135,170 @@ pub const Scanner = struct {
 
     pub fn finish(self: *const Scanner) Error!Metadata {
         if (self.position != self.length) return error.TruncatedImage;
-        const complete = switch (self.state) {
-            .signature => false,
-            .png => |png| png.stage == .done,
-            .jpeg => |jpeg| jpeg.stage == .done,
-        };
-        if (!complete) return error.TruncatedImage;
+        switch (self.state) {
+            .signature => return error.TruncatedImage,
+            .webp => |webp| {
+                if (webp.remaining != 0 or webp.header_len != 0) return error.TruncatedImage;
+                if (!webp.image) return error.MalformedImage;
+            },
+            inline else => |parser| if (parser.stage != .done) return error.TruncatedImage,
+        }
         return self.metadata orelse error.MalformedImage;
+    }
+};
+
+const Gif = struct {
+    const Stage = enum { screen, palette, block, extension, descriptor, code_size, size, data, done };
+
+    stage: Stage = .screen,
+    header: [9]u8 = undefined,
+    at: u8 = 0,
+    remaining: u16 = 0,
+    screen: [2]u32 = undefined,
+    frame: enum { absent, reading, complete } = .absent,
+    first: bool = false,
+    extension: u8 = 0,
+
+    fn paletteBytes(flags: u8) u16 {
+        return if (flags & 0x80 != 0) @as(u16, 6) << @intCast(flags & 7) else 0;
+    }
+
+    fn afterPalette(self: *const Gif) Stage {
+        return if (self.frame == .reading) .code_size else .block;
+    }
+
+    fn feed(self: *Gif, byte: u8) Error!?[2]u32 {
+        switch (self.stage) {
+            .done => return error.MalformedImage,
+            .screen, .descriptor => {
+                self.header[self.at] = byte;
+                self.at += 1;
+                if (self.at < (if (self.stage == .screen) @as(u8, 7) else 9)) return null;
+                self.at = 0;
+                const x = std.mem.readInt(u16, self.header[0..2], .little);
+                const y = std.mem.readInt(u16, self.header[2..4], .little);
+                const opening = self.stage == .screen;
+                self.remaining = paletteBytes(self.header[if (opening) 4 else 8]);
+                self.stage = if (self.remaining > 0) .palette else self.afterPalette();
+                if (opening) {
+                    self.screen = .{ x, y };
+                    return self.screen;
+                }
+                const width: u32 = std.mem.readInt(u16, self.header[4..6], .little);
+                const height: u32 = std.mem.readInt(u16, self.header[6..8], .little);
+                if (width == 0 or height == 0 or x + width > self.screen[0] or y + height > self.screen[1]) return error.MalformedImage;
+            },
+            .palette, .data => {
+                self.remaining -= 1;
+                if (self.remaining == 0) self.stage = if (self.stage == .data) .size else self.afterPalette();
+            },
+            .block => switch (byte) {
+                0x2c => {
+                    if (self.frame == .complete) return error.AnimatedImage;
+                    self.frame = .reading;
+                    self.stage = .descriptor;
+                },
+                0x21 => self.stage = .extension,
+                0x3b => if (self.frame == .complete) {
+                    self.stage = .done;
+                } else return error.MalformedImage,
+                else => return error.MalformedImage,
+            },
+            .extension => {
+                if (byte == 0x01 and self.frame == .complete) return error.AnimatedImage;
+                self.extension = byte;
+                self.first = true;
+                self.stage = .size;
+            },
+            .code_size => {
+                if (byte < 2 or byte > 8) return error.MalformedImage;
+                self.first = true;
+                self.stage = .size;
+            },
+            .size => {
+                if (self.frame == .reading) {
+                    if (self.first and byte == 0) return error.MalformedImage;
+                } else switch (self.extension) {
+                    0xf9 => if (byte != (if (self.first) @as(u8, 4) else 0)) return error.MalformedImage,
+                    0xff => if (self.first and byte != 11) return error.MalformedImage,
+                    0x01 => if (self.first and byte != 12) return error.MalformedImage,
+                    else => {},
+                }
+                self.first = false;
+                if (byte == 0) {
+                    if (self.frame == .reading or self.extension == 0x01) self.frame = .complete;
+                    self.stage = .block;
+                } else {
+                    self.remaining = byte;
+                    self.stage = .data;
+                }
+            },
+        }
+        return null;
+    }
+};
+
+const Webp = struct {
+    remaining: u32,
+    header: [8]u8 = undefined,
+    header_len: u8 = 0,
+    prefix: [10]u8 = undefined,
+    at: u32 = 0,
+    size: u32 = 0,
+    canvas: ?[2]u32 = null,
+    image: bool = false,
+
+    fn chunk(self: *const Webp, name: *const [4]u8) bool {
+        return std.mem.eql(u8, self.header[0..4], name);
+    }
+
+    fn feed(self: *Webp, byte: u8) Error!?[2]u32 {
+        if (self.remaining == 0) return error.MalformedImage;
+        self.remaining -= 1;
+        if (self.header_len < 8) {
+            self.header[self.header_len] = byte;
+            self.header_len += 1;
+            if (self.header_len < 8) return null;
+            self.size = std.mem.readInt(u32, self.header[4..8], .little);
+            if (self.size > self.remaining or self.size + (self.size & 1) > self.remaining) return error.MalformedImage;
+            if (self.chunk("VP8X")) {
+                if (self.image or self.canvas != null or self.size != 10) return error.MalformedImage;
+            } else if (self.chunk("VP8 ") or self.chunk("VP8L")) {
+                if (self.image or self.size <= (if (self.chunk("VP8 ")) @as(u32, 10) else 5)) return error.MalformedImage;
+            } else if (self.canvas == null and !self.image) return error.MalformedImage;
+            self.at = 0;
+            if (self.size == 0) self.header_len = 0;
+            return null;
+        }
+        if (self.at == self.size and byte != 0) return error.MalformedImage;
+        if (self.at < self.prefix.len) self.prefix[self.at] = byte;
+        self.at += 1;
+        if (self.at == self.size + (self.size & 1)) self.header_len = 0;
+        if (self.at == 10 and self.chunk("VP8X")) {
+            if (self.prefix[0] & 2 != 0) return error.AnimatedImage;
+            const width = @as(u32, std.mem.readInt(u24, self.prefix[4..7], .little)) + 1;
+            const height = @as(u32, std.mem.readInt(u24, self.prefix[7..10], .little)) + 1;
+            if (@as(u64, width) * height > std.math.maxInt(u32)) return error.MalformedImage;
+            self.canvas = .{ width, height };
+            return self.canvas;
+        }
+        if (self.at == 10 and self.chunk("VP8 ")) {
+            const tag = std.mem.readInt(u24, self.prefix[0..3], .little);
+            if (tag & 0x19 != 0x10 or tag >> 5 >= self.size - 10 or !std.mem.eql(u8, self.prefix[3..6], "\x9d\x01\x2a")) return error.MalformedImage;
+            return self.frame(.{ std.mem.readInt(u16, self.prefix[6..8], .little) & 0x3fff, std.mem.readInt(u16, self.prefix[8..10], .little) & 0x3fff });
+        }
+        if (self.at == 5 and self.chunk("VP8L")) {
+            const bits = std.mem.readInt(u32, self.prefix[1..5], .little);
+            if (self.prefix[0] != 0x2f or bits >> 29 != 0) return error.MalformedImage;
+            return self.frame(.{ (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1 });
+        }
+        return null;
+    }
+
+    fn frame(self: *Webp, dimensions: [2]u32) Error!?[2]u32 {
+        if (self.canvas) |canvas| if (!std.mem.eql(u32, &canvas, &dimensions)) return error.MalformedImage;
+        self.image = true;
+        return dimensions;
     }
 };
 
@@ -601,7 +807,7 @@ test "static image scanners reject every incomplete prefix and trailing bytes" {
 test "static image scanners enforce asserted format and parameterized resource bounds" {
     try std.testing.expectError(error.ImageMimeMismatch, scan(png_fixture, .jpeg, .{}, 1));
     try std.testing.expectError(error.ImageMimeMismatch, scan(jpeg_fixture, .png, .{}, 1));
-    try std.testing.expectError(error.UnsupportedImage, scan("GIF89a00", null, .{}, 1));
+    try std.testing.expectError(error.TruncatedImage, scan("GIF89a00", null, .{}, 1));
     for (0..3) |delta| {
         const max_bytes = png_fixture.len - 1 + delta;
         if (delta == 0) try std.testing.expectError(error.ImageResourceLimit, scan(png_fixture, null, .{ .max_bytes = max_bytes }, 1)) else _ = try scan(png_fixture, null, .{ .max_bytes = max_bytes }, 1);
@@ -751,4 +957,113 @@ test "auto image estimates use model sizing and patch refusal" {
     try std.testing.expectEqual(ImageEstimate{ .tokens = 2458 }, astraAuto(65536, 1));
     try std.testing.expectEqual(ImageEstimate{ .tokens = 765 }, gpt41Auto(1024, 1024));
     try std.testing.expectEqual(ImageEstimate{ .tokens = 255 }, gpt41Auto(1, 1));
+}
+
+pub fn fixtureBase64(comptime bytes: []const u8) *const [std.base64.standard.Encoder.calcSize(bytes.len)]u8 {
+    return comptime blk: {
+        var text: [std.base64.standard.Encoder.calcSize(bytes.len)]u8 = undefined;
+        _ = std.base64.standard.Encoder.encode(&text, bytes);
+        const final = text;
+        break :blk &final;
+    };
+}
+
+pub const webp_fixture = @embedFile("testing/fixtures/input-vp8.webp");
+const lossless_webp = @embedFile("testing/fixtures/input-vp8l.webp");
+const extended_webp = @embedFile("testing/fixtures/input-vp8x.webp");
+pub const animated_webp = @embedFile("testing/fixtures/input-animated.webp");
+const gif_screen = "\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+const gif_frame = "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+pub const gif_fixture = "GIF87a" ++ gif_screen ++ gif_frame ++ ";";
+const gif_control = "\x21\xf9\x04\x01\x05\x00\x00\x00";
+const gif89 = "GIF89a" ++ gif_screen ++ gif_control ++ gif_frame;
+pub const animated_gif = gif89 ++ gif_control ++ gif_frame ++ ";";
+
+test "still image formats count image and plain text graphics but skip GIF comments" {
+    const text = "\x21\x01\x0c\x00\x00\x00\x00\x01\x00\x01\x00\x01\x01\x01\x00\x01X\x00";
+    const comment = "\x21\xfe\x03\x2c\x3b\x21\x00";
+    const header = "GIF89a" ++ gif_screen ++ gif_control;
+    inline for (.{ gif_frame, text }) |first| {
+        _ = try scan(header ++ first ++ comment ++ ";", null, .{}, 1);
+        inline for (.{ gif_frame, text }) |second| {
+            try std.testing.expectError(error.AnimatedImage, scan(header ++ first ++ gif_control ++ second ++ ";", null, .{}, 1));
+        }
+    }
+}
+
+test "still image formats retain dimensions, MIME and framing across input windows" {
+    const ignored_anim = "RIFF\x6c\x00\x00\x00" ++ extended_webp[8..30] ++ animated_webp[30..44] ++ extended_webp[30..];
+    const Row = struct { bytes: []const u8, mime: []const u8, width: u32, height: u32 };
+    for ([_]Row{
+        .{ .bytes = png_fixture, .mime = "image/png", .width = 1, .height = 1 },
+        .{ .bytes = jpeg_fixture, .mime = "image/jpeg", .width = 3, .height = 2 },
+        .{ .bytes = gif_fixture, .mime = "image/gif", .width = 1, .height = 1 },
+        .{ .bytes = gif89 ++ ";", .mime = "image/gif", .width = 1, .height = 1 },
+        .{ .bytes = webp_fixture, .mime = "image/webp", .width = 3, .height = 2 },
+        .{ .bytes = lossless_webp, .mime = "image/webp", .width = 3, .height = 2 },
+        .{ .bytes = ignored_anim, .mime = "image/webp", .width = 3, .height = 2 },
+        .{ .bytes = extended_webp, .mime = "image/webp", .width = 3, .height = 2 },
+    }) |row| {
+        for (1..row.bytes.len + 1) |window| {
+            const actual = try scan(row.bytes, null, .{}, window);
+            try std.testing.expectEqualStrings(row.mime, actual.format.mime());
+            try std.testing.expectEqual(row.width, actual.width);
+            try std.testing.expectEqual(row.height, actual.height);
+        }
+    }
+}
+
+test "still image formats reject animations, false headers and incomplete containers" {
+    const Row = struct { bytes: []const u8, err: anyerror = error.MalformedImage };
+    for ([_]Row{
+        .{ .bytes = animated_gif, .err = error.AnimatedImage },
+        .{ .bytes = animated_webp, .err = error.AnimatedImage },
+        .{ .bytes = animated_webp[0..20] ++ "\x00" ++ animated_webp[21..] },
+        .{ .bytes = "GIF88a" ++ gif_screen ++ gif_frame ++ ";", .err = error.UnsupportedImage },
+        .{ .bytes = gif_fixture[0..6] ++ "\x00" ++ gif_fixture[7..] },
+        .{ .bytes = gif_fixture[0..20] ++ "\x01" ++ gif_fixture[21..] },
+        .{ .bytes = gif_fixture[0..24] ++ "\x00" ++ gif_fixture[25..] },
+        .{ .bytes = "GIF89a" ++ gif_screen ++ ";" },
+        .{ .bytes = gif_fixture ++ "x" },
+        .{ .bytes = webp_fixture[0..8] ++ "WAVE" ++ webp_fixture[12..], .err = error.UnsupportedImage },
+        .{ .bytes = webp_fixture[0..4] ++ "\x08" ++ webp_fixture[5..] },
+        .{ .bytes = webp_fixture[0..16] ++ "\xff\xff\xff\xff" ++ webp_fixture[20..] },
+        .{ .bytes = webp_fixture[0..23] ++ "\x00" ++ webp_fixture[24..] },
+        .{ .bytes = webp_fixture[0..26] ++ "\x00" ++ webp_fixture[27..] },
+        .{ .bytes = lossless_webp[0..20] ++ "\x00" ++ lossless_webp[21..] },
+        .{ .bytes = lossless_webp[0..24] ++ "\x20" ++ lossless_webp[25..] },
+        .{ .bytes = extended_webp[0..24] ++ "\x03" ++ extended_webp[25..] },
+        .{ .bytes = extended_webp[0..4] ++ "\x16" ++ extended_webp[5..30] },
+    }) |row| try std.testing.expectError(row.err, scan(row.bytes, null, .{}, 1));
+    for ([_][]const u8{ gif_fixture, gif89 ++ ";", webp_fixture, lossless_webp, extended_webp }) |bytes| {
+        for (0..bytes.len) |end| {
+            if (scan(bytes[0..end], null, .{}, 1)) |_| return error.AcceptedTruncatedImage else |_| {}
+        }
+        try std.testing.expectError(error.ImageMimeMismatch, scan(bytes, .png, .{}, 1));
+        const actual = try scan(bytes, null, .{ .max_bytes = bytes.len }, 1);
+        _ = try scan(bytes, actual.format, .{ .max_dimension = actual.width }, 1);
+        try std.testing.expectError(error.ImageResourceLimit, scan(bytes, null, .{ .max_dimension = actual.width - 1 }, 1));
+        try std.testing.expectError(error.ImageResourceLimit, scan(bytes, null, .{ .max_bytes = bytes.len - 1 }, 1));
+    }
+}
+
+test "still image formats keep canonical wire MIME and accept case-insensitive assertions" {
+    const rows = [_]struct { format: Format, mime: []const u8, mixed: []const u8 }{
+        .{ .format = .png, .mime = "image/png", .mixed = "IMAGE/PNG" },
+        .{ .format = .jpeg, .mime = "image/jpeg", .mixed = "image/JPEG" },
+        .{ .format = .gif, .mime = "image/gif", .mixed = "Image/gIf" },
+        .{ .format = .webp, .mime = "image/webp", .mixed = "iMaGe/WeBP" },
+    };
+    try std.testing.expectEqual(Format.all.len, rows.len);
+    try std.testing.expectEqual(Format.all.len, std.enums.EnumSet(Format).initMany(&Format.original_before_preview).count());
+    for (rows) |row| {
+        try std.testing.expectEqualStrings(row.mime, row.format.mime());
+        try std.testing.expectEqual(row.format, Format.fromMime(row.mime));
+        try std.testing.expectEqual(row.format, Format.fromMime(row.mixed));
+        try std.testing.expectEqual(row.format, Format.fromApiMime(row.mime));
+        try std.testing.expectEqual(null, Format.fromApiMime(row.mixed));
+    }
+    for ([_][]const u8{ "image/jpg", "image/pngx", "image/", "text/gif", "image/bmp" }) |mime| {
+        try std.testing.expectEqual(null, Format.fromMime(mime));
+    }
 }

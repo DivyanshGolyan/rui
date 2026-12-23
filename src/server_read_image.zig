@@ -13,7 +13,8 @@ const tool_result = @import("tool_result.zig");
 const image_intake = @import("image_intake.zig");
 const FileSource = @import("image_file_source.zig").FileSource;
 
-const labels: action_attempt.Labels = .{
+pub const timeout_ms = 300_000;
+pub const labels: action_attempt.Labels = .{
     .admission = "image read admission",
     .custody = "image read custody",
     .stop = "image read stop",
@@ -23,7 +24,8 @@ const labels: action_attempt.Labels = .{
 
 const PreparationFailure = union(enum) { ordinary: result_fault.Failure, result_creation: result_fault.Failure };
 
-const Active = struct {
+pub const Active = struct {
+    failure_text: [256]u8 = undefined,
     attempt: action_attempt.Attempt = undefined,
     store: *store.Store = undefined,
     profile: @import("tool_record.zig").Profile = undefined,
@@ -48,7 +50,7 @@ const Active = struct {
         return err;
     }
 
-    fn destroy(self: *Active, results: tool_result.Results) void {
+    pub fn destroy(self: *Active, results: tool_result.Results) void {
         const closing = self.attempt.close();
         if (self.result) |result| result.destroy();
         if (self.source) |source| source.close(results.io);
@@ -72,7 +74,7 @@ pub const Calls = struct {
         self.tracked.reserveOne(results.allocator) catch return .retry_later;
         const active = results.allocator.create(Active) catch return .retry_later;
         active.* = .{ .store = parts.store };
-        active.attempt = switch (action_attempt.admit(parts, call, 300_000, labels)) {
+        active.attempt = switch (action_attempt.admit(parts, call, timeout_ms, labels)) {
             .attempt => |attempt| attempt,
             .declined => |declined| {
                 results.allocator.destroy(active);
@@ -80,10 +82,7 @@ pub const Calls = struct {
             },
         };
         prepare(results, active) catch |err| {
-            switch (active.preparation_failure orelse PreparationFailure{ .ordinary = .{ .source = err } }) {
-                .ordinary => |fault| settleFailure(active, fault, .fails_call),
-                .result_creation => |fault| settleFailure(active, fault, .fences_host),
-            }
+            if (preparationFailure(active, err)) |resolution| _ = active.attempt.settle(resolution);
             active.destroy(results);
             return .admitted;
         };
@@ -96,21 +95,12 @@ pub const Calls = struct {
     }
 
     fn advance(active: *Active, results: tool_result.Results) hosted_calls.Step {
-        switch (active.attempt.stopped()) {
+        const resolution = switch (active.attempt.stopped()) {
             .fenced => return .halt,
-            .stopped => settleText(active, .cancelled, "Stopped before this image read completed."),
-            .running => if (std.Io.Clock.Timestamp.now(results.io, .awake).raw.nanoseconds >= active.deadline.raw.nanoseconds) {
-                settleText(active, .timed_out, "Image read timed out before its result was saved.");
-            } else switch (active.result.?.stepImage()) {
-                .pending => return .progressed,
-                .failed => |fault| settleFailure(active, fault, .fences_host),
-                .kept => publish(active),
-                .rejected => |rejection| switch (rejection) {
-                    .failure => |fault| settleFailure(active, fault, .fences_host),
-                    .reason => unreachable,
-                },
-            },
-        }
+            .stopped => stopped,
+            .running => step(active, results) orelse return .progressed,
+        };
+        _ = active.attempt.settle(resolution);
         active.destroy(results);
         return .retired;
     }
@@ -121,42 +111,53 @@ pub const Calls = struct {
     }
 };
 
-fn publish(active: *Active) void {
+const Resolution = action_attempt.Resolution;
+pub const stopped: Resolution = .{ .text = .{ .code = .cancelled, .text = "Stopped before this image read completed." } };
+
+pub fn step(active: *Active, results: tool_result.Results) ?Resolution {
+    if (std.Io.Clock.Timestamp.now(results.io, .awake).raw.nanoseconds >= active.deadline.raw.nanoseconds)
+        return .{ .text = .{ .code = .timed_out, .text = "Image read timed out before its result was saved." } };
     const result = active.result.?;
-    const value = switch (result.finish()) {
-        .value => |value| value,
-        .failed => |failure| {
-            if (failure.seal) {
-                _ = active.attempt.settle(.{ .fence = .{ .phase = "image snapshot sealing", .fault = failure.failure } });
-            } else {
-                settleFailure(active, failure.failure, .fences_host);
-            }
-            return;
+    switch (result.stepImage()) {
+        .pending => return null,
+        .failed => |fault| return failureResolution(active, fault, .fences_host),
+        .kept => {},
+        .rejected => |rejection| switch (rejection) {
+            .failure => |fault| return failureResolution(active, fault, .fences_host),
+            .reason => unreachable,
         },
-    };
-    _ = active.attempt.settle(.{ .result = .{ .code = .succeeded, .value = value, .retained = result } });
+    }
+    return finish(active);
 }
 
-fn settleText(active: *Active, code: store.ActionResolutionCode, text: []const u8) void {
-    _ = active.attempt.settle(.{ .text = .{ .code = code, .text = text } });
+fn finish(active: *Active) ?Resolution {
+    const result = active.result.?;
+    return switch (result.finish()) {
+        .value => |value| .{ .result = .{ .code = .succeeded, .value = value, .retained = result } },
+        .failed => |failure| if (failure.seal) .{ .fence = .{ .phase = "image snapshot sealing", .fault = failure.failure } } else failureResolution(active, failure.failure, .fences_host),
+    };
+}
+
+fn preparationFailure(active: *Active, err: anyerror) ?Resolution {
+    return switch (active.preparation_failure orelse PreparationFailure{ .ordinary = .{ .source = err } }) {
+        .ordinary => |fault| failureResolution(active, fault, .fails_call),
+        .result_creation => |fault| failureResolution(active, fault, .fences_host),
+    };
 }
 
 fn failedText(buffer: *[256]u8, err: anyerror) []const u8 {
-    return std.fmt.bufPrint(buffer, "Image read failed: {s}.", .{@errorName(err)}) catch unreachable;
+    return std.fmt.bufPrint(buffer, "Image read failed: {s}.", .{@import("input_media.zig").failureReason(err)}) catch unreachable;
 }
 
-fn settleFailure(active: *Active, fault: result_fault.Failure, unproven: result_fault.Unproven) void {
-    switch (result_fault.settlement(active.store.isFenced(), fault, unproven)) {
-        .fence => _ = active.attempt.settle(.{ .fence = .{ .phase = "image read canonical input", .fault = fault } }),
-        .uncertain => _ = active.attempt.settle(.{ .fence = .{ .phase = "image snapshot capture", .fault = fault } }),
-        .unsettled => {},
-        .stopped => settleText(active, .cancelled, "Stopped before this image read completed."),
-        .storage_full => _ = active.attempt.settle(.storage_full),
-        .failed => |err| {
-            var buffer: [256]u8 = undefined;
-            settleText(active, .failed, failedText(&buffer, err));
-        },
-    }
+fn failureResolution(active: *Active, fault: result_fault.Failure, unproven: result_fault.Unproven) ?Resolution {
+    return switch (result_fault.settlement(active.store.isFenced(), fault, unproven)) {
+        .fence => .{ .fence = .{ .phase = "image read canonical input", .fault = fault } },
+        .uncertain => .{ .fence = .{ .phase = "image snapshot capture", .fault = fault } },
+        .unsettled => null,
+        .stopped => stopped,
+        .storage_full => .storage_full,
+        .failed => |err| .{ .text = .{ .code = .failed, .text = failedText(&active.failure_text, err) } },
+    };
 }
 
 const Source = struct {
@@ -185,6 +186,7 @@ const Source = struct {
 };
 
 fn openSource(context: anytype) !void {
+    if (context.local) std.debug.assert(context.active.attempt.stage == .began);
     context.active.source = source_file.open(context.io, context.active.input.runner.read_image.workspace.slice(), context.active.path.slice()) catch |err| return context.active.recordFailure(.{ .source = err });
 }
 
@@ -196,12 +198,32 @@ noinline fn prepare(results: tool_result.Results, active: *Active) !void {
     defer reader.close();
     var source: Source = .{ .reader = &reader, .length = active.input.arguments.length };
     if (!(arguments.parse(&source, &active.path) catch |err| return active.recordFailure(.{ .store = err }))) return active.recordFailure(.{ .source = error.InvalidImageArguments });
+    try start(results, active, null);
+}
+
+pub fn startLocal(results: tool_result.Results, active: *Active, input: *const store.ActionExecutionInput, bytes: []const u8, ticket: store.Ticket) !?Resolution {
+    active.input = input.*;
+    active.profile = @import("tool_record.zig").Runner.read_image.resultProfile(false);
+    var source: @import("core_tools.zig").SliceSource = .{ .bytes = bytes };
+    if (!try arguments.parse(&source, &active.path)) return preparationFailure(active, error.InvalidImageArguments);
+    start(results, active, ticket) catch |err| return if (err == error.LaunchDeferred) err else preparationFailure(active, err) orelse return err;
+    return null;
+}
+
+fn start(results: tool_result.Results, active: *Active, ticket: ?store.Ticket) !void {
     const now = std.Io.Clock.Timestamp.now(results.io, .awake);
     active.deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(active.input.timeout_ms)), .clock = .awake });
-    switch (active.attempt.launch(.effect, now, .{ .io = results.io, .active = active }, openSource)) {
+    const context = .{ .io = results.io, .active = active, .local = ticket != null };
+    const launch = active.attempt.launchDurable(.effect, now, ticket, context, struct {
+        fn begin(c: @TypeOf(context)) !void {
+            if (!c.local) try openSource(c);
+        }
+    }.begin);
+    switch (launch) {
         .started => {},
-        .authority, .handoff => |err| return if (active.preparation_failure != null) err else active.recordFailure(.{ .store = err }),
+        .authority, .handoff => |err| return if (err == error.LaunchDeferred or active.preparation_failure != null) err else active.recordFailure(.{ .store = err }),
     }
+    if (context.local) try openSource(context);
     active.length = (active.source.?.stat(results.io) catch |err| return active.recordFailure(.{ .source = err })).size;
     _ = image_intake.preflight(active.length, null, .{}) catch |err| return active.recordFailure(.{ .source = err });
     active.file_source = .{ .io = results.io, .file = active.source.?, .length = active.length };
@@ -217,13 +239,17 @@ noinline fn prepare(results: tool_result.Results, active: *Active) !void {
     }
 }
 
-const TestCase = enum { snapshot, missing, invalid, oversized, stop, stop_between_ticks, background, source_io, result_allocation, empty_allocation, oversized_allocation, capture, seal, publication, shutdown, payload_capacity, index_capacity };
+const TestCase = enum { snapshot, gif, webp, animated, missing, invalid, oversized, stop, stop_between_ticks, background, source_io, result_allocation, empty_allocation, oversized_allocation, capture, seal, publication, shutdown, payload_capacity, index_capacity };
 
 fn unreachableOpen(_: anytype) !void {
     @panic("launch authority was already spent");
 }
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
+
+test "still image formats from read_image survive Store publication and animation is explained" {
+    try testReadImage(&.{ .gif, .webp, .animated });
+}
 
 test "read_image custody owns snapshot publication stop background and recovery" {
     try testReadImage(&.{ .snapshot, .missing, .invalid, .oversized, .stop, .background, .source_io, .capture, .seal, .publication, .shutdown });
@@ -276,8 +302,18 @@ fn testReadImage(cases: []const TestCase) !void {
             .encoded_arguments = "{\\\"path\\\":\\\"image.png\\\"}",
             .decoded_arguments = "{\"path\":\"image.png\"}",
         }});
+        const media = @import("input_media.zig");
+        const bytes: []const u8 = switch (case) {
+            .gif => media.gif_fixture,
+            .webp => media.webp_fixture,
+            .animated => media.animated_webp,
+            .invalid => "not an image",
+            .empty_allocation => "",
+            .payload_capacity, .stop_between_ticks => multi_png,
+            else => png,
+        };
         if (case != .missing) {
-            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.png", .data = if (case == .invalid) "not an image" else if (case == .empty_allocation) "" else if (case == .payload_capacity or case == .stop_between_ticks) multi_png else png });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.png", .data = bytes });
             if (case == .oversized or case == .oversized_allocation) {
                 const file = try tmp.dir.openFile(std.testing.io, "image.png", .{ .mode = .read_write });
                 defer file.close(std.testing.io);
@@ -355,14 +391,14 @@ fn testReadImage(cases: []const TestCase) !void {
                 const outcome = active.result.?.stepImage();
                 try std.testing.expect(outcome == .failed);
                 try std.testing.expect(outcome.failed == .source);
-                settleFailure(active, outcome.failed, .fences_host);
+                _ = active.attempt.settle(failureResolution(active, outcome.failed, .fences_host).?);
                 calls.shutdown(results);
                 try std.testing.expect(parts.lifecycle.launchAllowed());
             } else if (case == .seal) {
                 const complete = active.result.?.stepImage();
                 try std.testing.expect(complete == .kept);
                 try active.result.?.capture.?.resources.?.index.setLength(std.testing.io, 0);
-                publish(active);
+                _ = active.attempt.settle(finish(active).?);
                 calls.shutdown(results);
             } else if (case == .shutdown) {
                 _ = parts.lifecycle.advance(.stopping);
@@ -386,7 +422,14 @@ fn testReadImage(cases: []const TestCase) !void {
         if (case == .empty_allocation or case == .oversized_allocation) {
             try std.testing.expect(!failing.has_induced_failure);
             try std.testing.expect(parts.lifecycle.launchAllowed());
-            const text = if (case == .empty_allocation) "Image read failed: TruncatedImage." else "Image read failed: ImageResourceLimit.";
+        }
+        const failure_text: ?[]const u8 = switch (case) {
+            .empty_allocation => "Image read failed: TruncatedImage.",
+            .oversized_allocation => "Image read failed: ImageResourceLimit.",
+            .animated => "Image read failed: animated images are not supported.",
+            else => null,
+        };
+        if (failure_text) |text| {
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code='failed' AND c.form=0 AND c.byte_length=?2 AND c.digest=?3", .{ selected.action_id, text.len, testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
         }
         if (case == .result_allocation) try std.testing.expect(failing.has_induced_failure);
@@ -398,15 +441,15 @@ fn testReadImage(cases: []const TestCase) !void {
             try std.testing.expect(!(try storage.recoverOneUncertainAction(.empty())));
         }
         const code = switch (case) {
-            .snapshot, .background => "succeeded",
+            .snapshot, .background, .gif, .webp => "succeeded",
             .stop, .stop_between_ticks => "cancelled",
             .payload_capacity, .index_capacity => "storage_failed",
             .result_allocation, .capture, .seal, .publication, .shutdown => "indeterminate",
             else => "failed",
         };
         try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2 AND attempt_ordinal=1", .{ selected.action_id, code }));
-        if (case == .snapshot or case == .background) {
-            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND byte_length=?2", .{ testing.Blob{ .bytes = &protocol.contentDigest(png) }, png.len }));
+        if (std.mem.eql(u8, code, "succeeded")) {
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND byte_length=?2", .{ testing.Blob{ .bytes = &protocol.contentDigest(bytes) }, bytes.len }));
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN content result ON result.content_id=action.resolution_content_id WHERE action.action_id=?1 AND result.form=1", .{selected.action_id}));
         }
         try std.testing.expect(try storage.nextAction(.read_image, .{ .free_credit = .one, .mcp_open = true }) == null);

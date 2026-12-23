@@ -2,8 +2,9 @@
 import fnmatch
 import sys
 
-STRICT = (
-    "src/store*", "src/store/", "src/*schema*", "src/server*", "src/execution*", "src/*recovery*",
+STORE_AND_MIGRATIONS = ("src/store*", "src/store/")
+STRICT = STORE_AND_MIGRATIONS + (
+    "src/*schema*", "src/server*", "src/execution*", "src/*recovery*",
     "tests/integration/*recovery*", "tests/integration/bash*",
     "build.zig", "build.zig.zon", "install.sh",
 )
@@ -16,8 +17,8 @@ def matches(path, pattern):
     return fnmatch.fnmatchcase(path, pattern) and path.count("/") == pattern.count("/")
 
 
-def strict(paths):
-    return sorted({path for path in paths for pattern in STRICT if matches(path, pattern)})
+def strict(paths, patterns=STRICT):
+    return sorted({path for path in paths for pattern in patterns if matches(path, pattern)})
 
 
 if __name__ == "__main__":

@@ -95,6 +95,11 @@ fn deriveHeadsHeld(lane: *store_core.Lane, after: []const u8, derived: *head_der
 }
 
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
+    var host = try hostSummary(offered);
+    _ = try saveToolSet(self, offered, saveHostToolSetHeld, &host);
+}
+
+pub fn hostSummary(offered: *const tool_record.HostToolSet) !store_core.HostTools {
     if (!offered.valid()) return error.InvalidHostToolSet;
     for (offered.records) |*record| if (record.owner == .imported) return error.InvalidHostToolSet;
     const built_ins = tool_record.built_in_tool_set;
@@ -102,8 +107,7 @@ pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !v
         const index = offered.find(record.name) orelse return error.InvalidHostToolSet;
         if (!std.mem.eql(u8, &offered.digests[index], digest)) return error.InvalidHostToolSet;
     }
-    var host: store_core.HostTools = .{ .set_id = 0, .verified_builtins = true, .member_count = offered.records.len, .unavailable = offered.unavailableServers() };
-    _ = try saveToolSet(self, offered, saveHostToolSetHeld, &host);
+    return .{ .set_id = 0, .verified_builtins = true, .member_count = offered.records.len, .unavailable = offered.unavailableServers() };
 }
 
 pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {

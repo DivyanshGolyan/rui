@@ -1563,11 +1563,14 @@ const image_limit = (input_media.Limits{}).max_bytes;
 pub const clipboard_options: vxfw.clipboard.Options = .{
     .currentTarget = Root.clipboardGeneration,
     .idle_timeout = .fromSeconds(5),
-    .choices = &.{
-        .{ .read = .{ .mime = input_media.Format.png.mime(), .max_bytes = image_limit } },
-        .{ .read = .{ .mime = input_media.Format.jpeg.mime(), .max_bytes = image_limit } },
-        .{ .read = .{ .mime = "text/plain", .max_bytes = Input.capacity + 1 } },
-        .{ .delegate = "image/tiff" },
+    .choices = choices: {
+        const formats = input_media.Format.original_before_preview;
+        var choices: [formats.len + 2]vxfw.clipboard.Choice = undefined;
+        for (formats, 0..) |format, i| choices[i] = .{ .read = .{ .mime = format.mime(), .max_bytes = image_limit } };
+        choices[formats.len] = .{ .read = .{ .mime = "text/plain", .max_bytes = Input.capacity + 1 } };
+        choices[formats.len + 1] = .{ .delegate = "image/tiff" };
+        const result = choices;
+        break :choices &result;
     },
 };
 
@@ -1607,7 +1610,7 @@ fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipbo
 fn pasteLocalImage(self: *Self) !void {
     const bytes = clipboard_image.read(self.init.io, self.init.environ_map) catch |err| {
         if (err == error.OutOfMemory) return err;
-        self.notice.update(.{ .post = Say.attention("Could not read a clipboard image") });
+        self.notice.update(.{ .post = if (err == error.AnimatedImage) Say.attention("Animated images are not supported") else Say.attention("Could not read a clipboard image") });
         return;
     } orelse {
         self.notice.update(.{ .post = Say.attention("No supported clipboard image") });
@@ -1619,8 +1622,8 @@ fn pasteLocalImage(self: *Self) !void {
 fn attachImage(self: *Self, bytes: []u8) !void {
     defer std.heap.page_allocator.free(bytes);
     self.viewer.settle(self.input.images().len);
-    const attachment = Input.Image.validate(bytes) catch {
-        self.notice.update(.{ .post = Say.attention("Clipboard image is invalid or too large") });
+    const attachment = Input.Image.validate(bytes) catch |err| {
+        self.notice.update(.{ .post = if (err == error.AnimatedImage) Say.attention("Animated images are not supported") else Say.attention("Clipboard image is invalid or too large") });
         return;
     };
     const keep = self.app_hooks.keep_image orelse {
@@ -2577,6 +2580,29 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
     };
     if (self.submission.facts().running) admission = self.joinAdmission();
     return .{ .restored = restored, .reader = reader, .admission_error = admission.failure(), .skills_error = skills_error };
+}
+
+test "still image formats offered by the terminal paste as labelled originals" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    var ctx = held.context();
+    const root = held.root.widget();
+    inline for (.{ .{ "image/gif", input_media.gif_fixture }, .{ "image/webp", input_media.webp_fixture }, .{ "image/gif", input_media.animated_gif } }, 0..) |row, i| {
+        const mime = for (clipboard_options.choices) |choice| {
+            if (choice == .read and std.mem.eql(u8, choice.read.mime, row[0])) break choice.read.mime;
+        } else return error.TestExpectedClipboardChoice;
+        var result: vxfw.clipboard.Result = .{
+            .generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination,
+            .outcome = .{ .binary = .{ .mime = mime, .bytes = try std.heap.page_allocator.dupe(u8, row[1]) } },
+        };
+        defer if (result.takeBinary()) |bytes| std.heap.page_allocator.free(bytes);
+        try root.handleEvent(&ctx, .{ .clipboard_read = &result });
+        if (i < 2) try std.testing.expectEqual(protocol.contentDigest(row[1]), held.self.input.images()[i].digest());
+    }
+    try std.testing.expectEqual(2, held.self.input.images().len);
+    try std.testing.expect((try rowWith(held, "Animated images")) != null);
+    try std.testing.expect((try rowWith(held, "[Image 2]")) != null);
 }
 
 test "SUI-113 clipboard paste stays in its originating composer until Enter" {

@@ -1,5 +1,4 @@
 const std = @import("std");
-const action = @import("action.zig");
 const content_domain = @import("content.zig");
 const agents_md = @import("agents_md.zig");
 const rsql = @import("../rsql.zig");
@@ -17,6 +16,10 @@ const rules = @import("../rules/rule.zig");
 const session_state = @import("../../session_state.zig");
 const operation_effort = @import("operation_effort.zig");
 const model_capability = @import("../../model_capability.zig");
+
+pub const active_turn_selected_sql = "((SELECT 1 FROM command source_stop @index(command_stop_turn) " ++
+    "WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id IS NOT NULL " ++
+    "AND source_stop.selected_turn_id=active.turn_id LIMIT 1) IS NOT NULL)";
 
 pub const batch = 8;
 
@@ -105,7 +108,7 @@ fn SessionFacts() type {
             "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++
             "initial.admitted_at AS turn_admitted_at," ++ @import("session_obligation.zig").treeSql() ++ " AS tree," ++
             "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce(state.turn_continues,0)=1 AS continues," ++
-            "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
+            active_turn_selected_sql ++ " AS selected," ++
             "initial.retry_turn_id IS NOT NULL AS retry_start," ++
             "EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0) AS responded," ++
             "current.operation_id IS NOT NULL AND current.session_ref=active.session_ref AS own,current.resolution_code,current.retry_due_at_ms,current.attempt_ordinal," ++

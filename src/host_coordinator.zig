@@ -311,8 +311,8 @@ test "coordinator transfers every batch outcome and progress without reduction" 
     inline for (std.enums.values(HostLifecycle.TargetStep)) |step| {
         try expectRoundTrip(outcomeEvent(.{ .target_unusable = step }));
     }
-    try expectRoundTrip(outcomeEvent(.{ .ready = .{ .pid = 123, .instance = @splat(42) } }));
-    try expectRoundTrip(outcomeEvent(.{ .already_ready = .{ .pid = 456, .instance = @splat(17) } }));
+    try expectRoundTrip(outcomeEvent(.{ .ready = .{ .pid = 123, .instance = @splat(42), .settings_matched = true } }));
+    try expectRoundTrip(outcomeEvent(.{ .already_ready = .{ .pid = 456, .instance = @splat(17), .settings_matched = false } }));
     try expectRoundTrip(outcomeEvent(.{ .client_incompatible = 789 }));
     inline for (std.enums.values(host_restart_report.Stage)) |stage| {
         try expectRoundTrip(Event{ .entry = .{ .socket = "/socket", .state = .{ .failed = .of(stage, error.HostSocketStoreMismatch) } } });
@@ -476,7 +476,7 @@ test "coordinator keeps every confirmed Host visible through upgrade across stre
             var lines: std.Io.Writer.Allocating = .init(allocator);
             defer lines.deinit();
             const events = [_]Event{
-                .{ .entry = .{ .directory = "/selected-host", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(7), .pid = 321 } } } } },
+                .{ .entry = .{ .directory = "/selected-host", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(7), .pid = 321, .settings_matched = true } } } } },
                 .{ .entry = .{ .socket = "/other.sock", .directory = "/other-host", .store = "/store", .state = .{ .outcome = .{ .refused = .{ .stage = .starting, .failure = .init(.settings_invalid, "typed refusal") } } } } },
             };
             for (events[0..count]) |value| {

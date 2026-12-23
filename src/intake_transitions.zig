@@ -4,7 +4,7 @@ const host_request = @import("host_request.zig");
 const mutation_answer = @import("mutation_answer.zig");
 
 pub const Exchange = struct {
-    pub const State = enum { header, body, ready, working, reply, retired, closed };
+    pub const State = enum { header, body, ready, working, parked, returned, reply, retired, closed };
     pub const body_inactivity_ns = 60 * 1_000_000_000;
 
     pub const Refusal = struct {
@@ -29,6 +29,9 @@ pub const Exchange = struct {
                 error.RequestIdentityExhausted => invocation(500, "request_identity_exhausted"),
                 error.ScratchCapacityExhausted => invocation(507, @errorName(err)),
                 error.EnvironmentTooLarge => invocation(413, "environment_too_large"),
+                error.MultiLaneDispatchUnavailable => .{ .status = 503, .kind = .host_unavailable, .code = "multi_lane_dispatch_unavailable" },
+                error.UnsupportedMultiLaneCapture => .{ .status = 501, .kind = .unsupported, .code = "multi_lane_message_capture_unsupported" },
+                error.UnsupportedMultiLaneRequest => .{ .status = 501, .kind = .unsupported, .code = "multi_lane_requires_preconfigured_message" },
                 error.UnsupportedControl => .{ .status = 501, .kind = .unsupported, .code = "control_surface_enters_in_later_slice" },
                 error.RequestTooLarge => invocation(400, switch (asked) {
                     .discovery => "DiscoveryRequestTooLarge",
@@ -60,6 +63,8 @@ pub const Exchange = struct {
         stop_unhanded: struct { host_stop_route: bool },
         prepare,
         worked,
+        park,
+        returned,
         refusal_pending,
         refusal_done,
         reply_done,
@@ -84,9 +89,11 @@ pub const Exchange = struct {
             .stop_unhanded => |stop| switch (state) {
                 .header, .body => .retired,
                 .ready => if (stop.host_stop_route) .ready else .retired,
-                .working, .reply, .retired, .closed => state,
+                .working, .parked, .returned, .reply, .retired, .closed => state,
             },
             .prepare => if (state == .ready) .reply else null,
+            .park => if (state == .working) .parked else null,
+            .returned => if (state == .parked) .returned else null,
             .worked => if (state == .working) .reply else null,
             .refusal_pending => switch (state) {
                 .header, .body, .working, .reply => .reply,
@@ -104,7 +111,7 @@ pub const Exchange = struct {
             },
             .retire => .retired,
             .hand_off => switch (state) {
-                .ready, .retired => .working,
+                .ready, .returned, .retired => .working,
                 else => null,
             },
         };
@@ -224,6 +231,15 @@ test "EXR-110 each intake state table moves only by its listed transitions" {
         .{ .from = .closed, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .closed },
         .{ .from = .closed, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .closed },
         .{ .from = .ready, .event = .prepare, .want = .reply },
+        .{ .from = .working, .event = .park, .want = .parked },
+        .{ .from = .parked, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .parked },
+        .{ .from = .parked, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .parked },
+        .{ .from = .parked, .event = .retire, .want = .retired },
+        .{ .from = .parked, .event = .returned, .want = .returned },
+        .{ .from = .returned, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .returned },
+        .{ .from = .returned, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .returned },
+        .{ .from = .returned, .event = .retire, .want = .retired },
+        .{ .from = .returned, .event = .hand_off, .want = .working },
         .{ .from = .working, .event = .worked, .want = .reply },
         .{ .from = .header, .event = .refusal_pending, .want = .reply },
         .{ .from = .body, .event = .refusal_pending, .want = .reply },
@@ -256,6 +272,8 @@ test "EXR-110 each intake state table moves only by its listed transitions" {
         .{ .stop_unhanded = .{ .host_stop_route = true } },
         .prepare,
         .worked,
+        .park,
+        .returned,
         .refusal_pending,
         .refusal_done,
         .reply_done,
@@ -336,6 +354,9 @@ test "a refused exchange names its status, error type and code by its failure an
         .{ .err = error.RequestIdentityExhausted, .status = 500, .kind = .invocation_error, .code = "request_identity_exhausted" },
         .{ .err = error.ScratchCapacityExhausted, .status = 507, .kind = .invocation_error, .code = "ScratchCapacityExhausted" },
         .{ .err = error.EnvironmentTooLarge, .status = 413, .kind = .invocation_error, .code = "environment_too_large" },
+        .{ .err = error.MultiLaneDispatchUnavailable, .status = 503, .kind = .host_unavailable, .code = "multi_lane_dispatch_unavailable" },
+        .{ .err = error.UnsupportedMultiLaneCapture, .status = 501, .kind = .unsupported, .code = "multi_lane_message_capture_unsupported" },
+        .{ .err = error.UnsupportedMultiLaneRequest, .status = 501, .kind = .unsupported, .code = "multi_lane_requires_preconfigured_message" },
         .{ .err = error.UnsupportedControl, .status = 501, .kind = .unsupported, .code = "control_surface_enters_in_later_slice" },
         .{ .err = error.RequestTooLarge, .asked = .discovery, .status = 400, .kind = .invocation_error, .code = "DiscoveryRequestTooLarge" },
         .{ .err = error.RequestTooLarge, .asked = .publish, .status = 400, .kind = .invocation_error, .code = "too_large" },

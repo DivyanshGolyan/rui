@@ -58,56 +58,6 @@ const accepted_resolutions = store_schema.accepted_resolutions;
 pub const ModelAdmissionKind = admission_rule.Kind;
 pub const AdmissionProgress = union(enum) { progress, done: ?AttemptAdmission };
 
-pub const SetLanes = struct {
-    joined: usize = 0,
-    fallbacks: usize = 0,
-
-    pub const Facts = struct { rejected: bool, began: bool, fallback: bool };
-
-    pub fn count(self: *SetLanes, lane: Facts) void {
-        if (lane.rejected) return;
-        if (lane.fallback) {
-            self.fallbacks += 1;
-        } else if (lane.began) {
-            self.joined += 1;
-        }
-    }
-};
-
-test "a set lane joins only when it began and did not fall back" {
-    const joined: SetLanes.Facts = .{ .rejected = false, .began = true, .fallback = false };
-    const idle: SetLanes.Facts = .{ .rejected = false, .began = false, .fallback = false };
-    const rejected: SetLanes.Facts = .{ .rejected = true, .began = true, .fallback = false };
-    const rejected_after_fallback: SetLanes.Facts = .{ .rejected = true, .began = true, .fallback = true };
-    const fallback_before_begin: SetLanes.Facts = .{ .rejected = false, .began = false, .fallback = true };
-    const began_then_fallback: SetLanes.Facts = .{ .rejected = false, .began = true, .fallback = true };
-    const rows = [_]struct { lane: SetLanes.Facts, joined: usize, fallbacks: usize }{
-        .{ .lane = joined, .joined = 1, .fallbacks = 0 },
-        .{ .lane = idle, .joined = 0, .fallbacks = 0 },
-        .{ .lane = rejected, .joined = 0, .fallbacks = 0 },
-        .{ .lane = rejected_after_fallback, .joined = 0, .fallbacks = 0 },
-        .{ .lane = fallback_before_begin, .joined = 0, .fallbacks = 1 },
-        .{ .lane = began_then_fallback, .joined = 0, .fallbacks = 1 },
-    };
-    for (rows) |row| {
-        var tally: SetLanes = .{};
-        tally.count(row.lane);
-        try std.testing.expectEqual(row.joined, tally.joined);
-        try std.testing.expectEqual(row.fallbacks, tally.fallbacks);
-    }
-}
-
-test "a set totals its lanes across a mix of joined, idle, rejected and fallen-back lanes" {
-    var tally: SetLanes = .{};
-    tally.count(.{ .rejected = false, .began = true, .fallback = false });
-    tally.count(.{ .rejected = false, .began = true, .fallback = false });
-    tally.count(.{ .rejected = false, .began = false, .fallback = false });
-    tally.count(.{ .rejected = true, .began = true, .fallback = false });
-    tally.count(.{ .rejected = false, .began = true, .fallback = true });
-    tally.count(.{ .rejected = false, .began = false, .fallback = true });
-    try std.testing.expectEqual(2, tally.joined);
-    try std.testing.expectEqual(2, tally.fallbacks);
-}
 const complete_tool_results_sql =
     store_schema.resolutionIs("current.resolution_code", .tool_proposals) ++ " AND EXISTS(" ++
     " SELECT 1 FROM model_output_item item WHERE item.operation_id=current.operation_id AND item.item_ordinal>=0 AND item.session_ref=current.session_ref AND item.item_kind=3" ++
@@ -216,12 +166,12 @@ fn oldestInputSql(comptime session: []const u8, comptime eligibility: []const u8
 }
 
 pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
-    return "(SELECT min(active.operation_id) FROM turn active WHERE active.session_ref=" ++ session ++ " AND " ++ continuation_ready_sql ++
+    return "(SELECT min(active.operation_id) FROM turn active @index(turn_open) WHERE active.session_ref=" ++ session ++ " AND " ++ continuation_ready_sql ++
         " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
 const continuation_ready_sql = "active.outcome_at=0 AND " ++ continues_sql ++
-    " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
+    " AND NOT " ++ session_facts.active_turn_selected_sql ++
     " AND NOT EXISTS(SELECT 1 FROM admission m " ++
     "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
 
@@ -351,6 +301,10 @@ pub const Admissions = struct {
         return self.out[0..self.len];
     }
 };
+
+fn messageCutoff(state: @import("../../session_state.zig").State, taken: u64) u64 {
+    return if (state.queue) |queue| @max(queue.last, taken) else taken;
+}
 
 pub const AttemptAdmission = struct {
     permit: DispatchPermit,
@@ -1192,6 +1146,13 @@ pub const PartsPressure = struct {
             self.ready = false;
         }
 
+        pub fn initReport(self: *Read, span: Coverage, boundary: u64, rule: ?ImageCostRule) void {
+            self.deinit();
+            self.init(span.session, span.covered, span.frontier, span.results, std.math.maxInt(i64));
+            self.boundary = boundary;
+            self.rule = rule;
+        }
+
         pub fn deinit(self: *Read) void {
             if (self.cursor) |mapped| mapped.unmap();
             self.cursor = null;
@@ -1202,12 +1163,34 @@ pub const PartsPressure = struct {
         }
 
         pub fn step(self: *Read, a: anytype) !bool {
-            if (self.ready) return true;
+            const next = try self.queueStep(a);
+            switch (next) {
+                .bound, .page, .rows => try store_access.runAs(a, error.CorruptStore),
+                .raw, .local => {},
+            }
+            self.received(next);
+            return self.ready;
+        }
+
+        pub const Step = enum { bound, page, rows, raw, local };
+
+        pub fn received(self: *Read, next: Step) void {
+            switch (next) {
+                .bound => self.pending_cutoff = self.bound.cutoff,
+                .page => {
+                    self.row = 0;
+                    self.loaded = true;
+                    if (self.rows.len == 0) self.finishPage();
+                },
+                .raw, .rows, .local => {},
+            }
+        }
+
+        pub fn queueStep(self: *Read, a: anytype) !Step {
+            if (self.ready) return .local;
             if (self.pending_cutoff == null) {
                 a.read(pressure_pending_bound, .{ .session = &self.session }, &self.bound);
-                try store_access.runAs(a, error.CorruptStore);
-                self.pending_cutoff = self.bound.cutoff;
-                return false;
+                return .bound;
             }
             if (!self.loaded) {
                 switch (self.stream) {
@@ -1215,16 +1198,12 @@ pub const PartsPressure = struct {
                     .results => a.read(pressure_results, .{ .session = &self.session, .after = self.after, .boundary = self.boundary }, &self.rows),
                     .pending => a.read(pressure_pending, .{ .session = &self.session, .after = self.after, .cutoff = self.pending_cutoff.? }, &self.rows),
                 }
-                try store_access.runAs(a, error.CorruptStore);
-                self.row = 0;
-                self.loaded = true;
-                if (self.rows.len == 0) self.finishPage();
-                return self.ready;
+                return .page;
             }
             const row = &self.rows.items[self.row];
             const found = try row.weighed() orelse {
                 self.finishRow(row.position);
-                return self.ready;
+                return .local;
             };
             if (self.cursor == null) {
                 const value = try found.value();
@@ -1235,8 +1214,9 @@ pub const PartsPressure = struct {
             }
             const cursor = self.cursor.?.value;
             switch (try cursor.step(a)) {
-                .raw, .certified => {},
-                .rows => try store_access.runAs(a, error.CorruptStore),
+                .raw => return .raw,
+                .rows => return .rows,
+                .certified => {},
                 .part, .done => unreachable,
             }
             if (cursor.certified) {
@@ -1251,7 +1231,7 @@ pub const PartsPressure = struct {
                 self.deinit();
                 self.finishRow(row.position);
             }
-            return self.ready;
+            return .local;
         }
 
         fn finishRow(self: *Read, admission: u64) void {
@@ -1293,8 +1273,134 @@ pub const AdmissionPreparation = struct {
     floor: ?@import("../../os/pages.zig").Mapped(history_floor_domain.Preparation) = null,
     floor_operation: u64 = 0,
     floor_session: change_ring.Id = undefined,
+    measuring: ?PressureKey = null,
+    freezing: ?tool_offer.Offered = null,
+    target: ?change_ring.Id = null,
+    measurement: ?Measurement = null,
+    chosen: ?AdmitModel.ChosenFloor = null,
+    floor_revision: u64 = 0,
+    offer: tool_offer.Stored = .{},
+
+    pub fn next(self: *const AdmissionPreparation) enum { idle, pressure, floor, dropped, measure, freeze } {
+        if (self.freezing != null) return .freeze;
+        if (self.measuring != null) return .measure;
+        if (self.phase == .weighing) return .pressure;
+        if (self.floor) |floor| if (self.chosen == null) return if (floor.value.ready) .dropped else .floor;
+        return .idle;
+    }
+
+    pub fn frozen(self: *AdmissionPreparation, result: anyerror!tool_offer.Stored) !void {
+        self.offer = try result;
+        self.freezing = null;
+    }
+
+    pub fn prepareFloor(self: *AdmissionPreparation, operation: u64) !void {
+        if (self.floor) |mapped| mapped.value.deinit() else self.floor = try @import("../../os/pages.zig").Mapped(history_floor_domain.Preparation).map();
+        self.floor.?.value.init(operation);
+        self.chosen = null;
+    }
+
+    pub fn deferPick(self: *AdmissionPreparation, member: *AdmitModel.Input, answer: *const AdmitModel.Group.Answer, entry: ?*const store_core.Entry) !?AdmitModel.Pass {
+        if (self.target) |target| if (!std.mem.eql(u8, &target, &member.session)) self.deinit();
+        switch (answer.verdict.deferred) {
+            .pressure => |candidate| self.capture(member.kind, candidate),
+            .floor => |key| {
+                const operation = key.operation;
+                self.floor_operation = operation;
+                self.floor_revision = key.revision;
+                self.floor_session = member.session;
+                if (entry) |e| {
+                    member.floor = try AdmitModel.chooseFloor(e, operation, self);
+                    return null;
+                }
+                try self.prepareFloor(operation);
+            },
+            .measure => |key| if (entry) |e| {
+                self.measurement = try key.read(e);
+                member.measurement = &self.measurement.?;
+                return null;
+            } else {
+                self.measuring = key;
+            },
+            .offer => |offered| {
+                if (entry != null) return .{ .next = .{ .freeze = .{ .session = member.session, .offered = offered } } };
+                self.freezing = offered;
+            },
+        }
+        self.target = member.session;
+        self.kind = member.kind;
+        return .{ .done = 0 };
+    }
+
+    pub const Query = struct {
+        pub const rounds = transition.rounds(.{ .fields = .{ .branch, error.CorruptStore }, .window = .{.raw} });
+        pub const round_budget = 0;
+        pub const begin: ?rounds.At = null;
+        pub const commit: transition.Commit = .none;
+        pub const Result = void;
+        pub const Ordinary = store_core.Ordinary.none;
+
+        prep: *AdmissionPreparation,
+        pending: history_floor_domain.ReadStep = .local,
+        pressure: PartsPressure.Read.Step = .local,
+        measured: context_bytes.Result = undefined,
+        dropped: history_floor_domain.DroppedEntries = .{},
+
+        pub fn step(q: *Query, r: *transition.Round(Query), ran: ?rounds.At) !transition.Next(Query) {
+            const prep = q.prep;
+            const work = prep.next();
+            if (ran == null) {
+                q.pending = switch (work) {
+                    .pressure => blk: {
+                        q.pressure = try prep.read.queueStep(r);
+                        break :blk switch (q.pressure) {
+                            .raw => .raw,
+                            .local => .local,
+                            else => .rows,
+                        };
+                    },
+                    .floor => try prep.floor.?.value.queue(r),
+                    .dropped => blk: {
+                        const room = prep.floor.?.value.prepared.?.room orelse return error.CorruptStore;
+                        q.dropped.queue(r, prep.floor_operation, room);
+                        break :blk .rows;
+                    },
+                    .measure => blk: {
+                        prep.measuring.?.queue(r, &q.measured);
+                        break :blk .rows;
+                    },
+                    else => unreachable,
+                };
+                switch (q.pending) {
+                    .raw => return .{ .round = .window },
+                    .local => {},
+                    else => return .{ .round = .fields },
+                }
+            }
+            switch (work) {
+                .pressure => {
+                    prep.read.received(q.pressure);
+                    if (prep.read.ready) prep.phase = .ready;
+                },
+                .floor => {
+                    const floor = prep.floor.?.value;
+                    floor.accept(q.pending);
+                },
+                .dropped => {
+                    prep.chosen = .{ .operation = prep.floor_operation, .choice = prep.floor.?.value.prepared.?.room.?.choice, .dropped = q.dropped.dropped() };
+                },
+                .measure => {
+                    prep.measurement = .{ .key = prep.measuring.?, .bytes = q.measured.uncovered_bytes };
+                    prep.measuring = null;
+                },
+                else => unreachable,
+            }
+            return .{ .done = {} };
+        }
+    };
 
     pub fn owner(self: *const AdmissionPreparation) change_ring.Id {
+        if (self.target) |target| return target;
         std.debug.assert(self.pending());
         return if (self.floor != null) self.floor_session else self.read.session;
     }
@@ -1304,6 +1410,12 @@ pub const AdmissionPreparation = struct {
         self.phase = .idle;
         self.floor = null;
         self.floor_operation = 0;
+        self.target = null;
+        self.measuring = null;
+        self.freezing = null;
+        self.measurement = null;
+        self.chosen = null;
+        self.offer = .{};
     }
 
     pub fn deinit(self: *AdmissionPreparation) void {
@@ -1316,11 +1428,14 @@ pub const AdmissionPreparation = struct {
     }
 
     pub fn pending(self: *const AdmissionPreparation) bool {
-        return self.phase == .weighing or self.phase == .ready or self.floor != null;
+        return self.phase != .idle or self.floor != null;
     }
 
     pub fn pendingReady(self: *const AdmissionPreparation) bool {
-        return self.pending() and self.phase != .weighing and (if (self.floor) |mapped| mapped.value.ready else true);
+        return self.pending() and switch (self.next()) {
+            .idle, .dropped => true,
+            else => false,
+        };
     }
 
     fn capture(self: *AdmissionPreparation, kind: ModelAdmissionKind, candidate: AdmitModel.Candidate) void {
@@ -1361,12 +1476,16 @@ const PressureKey = struct {
     first: u64,
     prepared: bool = false,
 
+    fn queue(key: *const PressureKey, reader: anytype, result: *context_bytes.Result) void {
+        const args: candidate_bytes.Args = .{ .session = &key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .cutoff = key.cutoff, .first = key.first };
+        if (key.prepared) reader.read(prepared_bytes, args, result) else reader.read(candidate_bytes, args, result);
+    }
+
     fn read(key: *const PressureKey, entry: *const store_core.Entry) !Measurement {
         var reader = store_access.Access(.read, error{}).open(entry);
         defer reader.deinit();
         var result: context_bytes.Result = undefined;
-        const args: candidate_bytes.Args = .{ .session = &key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .cutoff = key.cutoff, .first = key.first };
-        if (key.prepared) reader.read(prepared_bytes, args, &result) else reader.read(candidate_bytes, args, &result);
+        key.queue(&reader, &result);
         try reader.run();
         return .{ .key = key.*, .bytes = result.uncovered_bytes };
     }
@@ -1976,7 +2095,7 @@ pub const AdmitModel = struct {
     pub const Failure = Guards || error{SessionPositionExhausted};
     pub const Result = AttemptAdmission;
     pub const Identities = struct { turn_id: ?u64, operation_id: u64 };
-    pub const Deferred = union(enum) { floor: u64, offer: tool_offer.Offered, pressure: Candidate, measure: PressureKey };
+    pub const Deferred = union(enum) { floor: struct { operation: u64, revision: u64 }, offer: tool_offer.Offered, pressure: Candidate, measure: PressureKey };
     pub const ReadBuffer = ?StoredContext.Text;
     pub const Context = error{CorruptStore}!Summary;
     const Summary = struct {
@@ -2034,8 +2153,21 @@ pub const AdmitModel = struct {
         pub fn cohort(lane: *store_core.Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, preparation: ?*const AdmissionPreparation, starting: ?*Starting, picks: []ready_set.Pick, inputs: []Input, contexts: []Context) []Input {
             const run = lane.oldestAdmissionPicks(kind, skip, picks);
             for (run, 0..) |pick, i| inputs[i] = input(lane, kind, pick.session, i, if (i == 0 and skip == null) preparation else null, &contexts[i]);
-            if (run.len != 0) inputs[0].starting = starting;
+            if (run.len != 0) {
+                inputs[0].starting = starting;
+                if (inputs[0].preparation) |prep| if (prep.target) |target| {
+                    if (std.mem.eql(u8, &target, &inputs[0].session)) {
+                        inputs[0].floor = prep.chosen;
+                        inputs[0].offer = prep.offer;
+                        if (prep.measurement) |*measurement| inputs[0].measurement = measurement;
+                    }
+                };
+            }
             return inputs[0..run.len];
+        }
+
+        pub fn usePauses(inputs: []Input, snapshot: *const connection_pause.Pauses) void {
+            for (inputs) |*member| member.gate.pauses = snapshot;
         }
 
         pub fn options(inputs: []const Input, faults: Faults) Group.Options {
@@ -2101,7 +2233,7 @@ pub const AdmitModel = struct {
             };
         }
     };
-    pub const Values = struct { opening: Opening, weighed: ?pressure_oracle.Args.Row };
+    pub const Values = struct { message_cutoff: u64, opening: Opening, weighed: ?pressure_oracle.Args.Row };
 
     pub fn input(lane: *store_core.Lane, kind: ModelAdmissionKind, session: change_ring.Id, id: u64, preparation: ?*const AdmissionPreparation, context: *Context) Input {
         return .{
@@ -2217,7 +2349,9 @@ pub const AdmitModel = struct {
         switch (compaction_floor.of(purpose, compaction.previous)) {
             .deepen => {
                 const latest = (facts.latest_operation orelse return error.CorruptStore).get();
-                if (member.floor == null or member.floor.?.operation != latest) return .{ .deferred = .{ .floor = latest } };
+                const revision = facts.revision.get();
+                if (member.floor == null or member.floor.?.operation != latest or member.preparation.?.floor_revision != revision)
+                    return .{ .deferred = .{ .floor = .{ .operation = latest, .revision = revision } } };
                 deeper = member.floor;
                 floor = deeper.?.choice.floor;
             },
@@ -2234,7 +2368,7 @@ pub const AdmitModel = struct {
         const offer = try offered.decided(facts.offer_key, facts.offer_set, facts.offer_stale) orelse
             if (member.offer.key == offered.key()) member.offer.set else return .{ .deferred = .{ .offer = offered } };
         const compact = purpose == .compaction;
-        return .{ .proceed = .{ .weighed = weighed, .opening = .{
+        return .{ .proceed = .{ .message_cutoff = messageCutoff(state, selection.cutoff.get()), .weighed = weighed, .opening = .{
             .offer = .{ .stored_key = facts.offer_key, .stored_set = facts.offer_set, .key = offered.key(), .set = offer },
             .session = facts.head,
             .pending = if (compact) .{} else pending,
@@ -2275,7 +2409,7 @@ pub const AdmitModel = struct {
             .permit = .{ .binding = batch.opened.binding },
             .opened_turn = ids.turn_id != null,
             .session = values.opening.session.ref,
-            .watch = .{ .session = values.opening.session.ref },
+            .watch = .{ .session = values.opening.session.ref, .cutoff = values.message_cutoff },
         } };
     }
 
@@ -2314,9 +2448,7 @@ pub const AdmitModel = struct {
         return found.session.bytes;
     }
 
-    fn chooseFloor(entry: *const store_core.Entry, session: change_ring.Id, operation: u64, slot: *AdmissionPreparation) !ChosenFloor {
-        slot.floor_operation = operation;
-        slot.floor_session = session;
+    fn chooseFloor(entry: *const store_core.Entry, operation: u64, slot: *AdmissionPreparation) !ChosenFloor {
         const search = entry.lane.reportScratch(history_floor_domain.FloorSearch);
         search.* = .{ .operation = operation, .prepared = if (slot.floor) |mapped| if (mapped.value.ready) &mapped.value.prepared.? else null else null };
         var reader = store_access.Access(.read, error{}).open(entry);
@@ -2339,43 +2471,57 @@ pub const AdmitModel = struct {
 
     pub const FreezeOffer = struct {
         pub fn run(entry: *const store_core.Entry, offered: tool_offer.Offered, faults: Faults) !tool_offer.Stored {
-            const freeze = entry.lane.reportScratch(tool_offer.Freeze);
-            var reader = store_access.Access(.read, error{}).open(entry);
-            defer reader.deinit();
-            freeze.project(&reader, offered.allowed, offered.loaded, offered.app, offered.mode);
-            try reader.run();
-            try freeze.intern(&reader);
-            try reader.run();
-            var insert: InsertOffer = .{ .freeze = freeze };
-            const set = if (freeze.interning.saved) |found| found.tool_set_id.get() else try transition.run(entry, InsertOffer, &insert, faults);
-            return .{ .key = offered.key(), .set = set };
+            var task: InsertOffer = .{ .input = InsertOffer.inputFor(entry.lane, offered) };
+            return transition.run(entry, InsertOffer, &task, faults);
         }
     };
 
-    const InsertOffer = struct {
+    pub const InsertOffer = struct {
         pub const pass: transition.Pass = .wide;
-        pub const rounds = transition.rounds(.{});
-        pub const begin: ?rounds.At = null;
-        pub const round_budget = 1;
+        pub const rounds = transition.rounds(.{ .project = .{.always}, .lookup = .{.always}, .claim = .{.branch} });
+        pub const begin: ?InsertOffer.rounds.At = .claim;
+        pub const round_budget = 3;
         pub const commit: transition.Commit = .transaction;
+        pub const Guards = error{CorruptStore};
+        pub const Declined = error{};
+        pub const Ordinary = store_core.Ordinary.none;
+        pub const Result = tool_offer.Stored;
+        pub const Input = struct { freeze: *tool_offer.Freeze, offered: tool_offer.Offered, concurrent: bool };
+        input: InsertOffer.Input,
+        set: u64 = undefined,
+
         pub fn owner(_: *const InsertOffer) transition.Owner {
             return .host;
         }
-        pub const Guards = error{CorruptStore};
-        pub const Declined = error{};
-        pub const Result = u64;
 
-        freeze: *tool_offer.Freeze,
-        set: u64 = undefined,
-
-        pub fn step(plan: *InsertOffer, writer: *transition.Round(InsertOffer), ran: ?rounds.At) !transition.Next(InsertOffer) {
-            std.debug.assert(ran == null);
-            plan.set = try plan.freeze.set(writer);
-            return .commit;
+        pub fn inputFor(lane: *store_core.Lane, offered: tool_offer.Offered) InsertOffer.Input {
+            return .{ .freeze = lane.reportScratch(tool_offer.Freeze), .offered = offered, .concurrent = lane.count > 1 };
         }
 
-        pub fn committed(plan: *const InsertOffer) u64 {
-            return plan.set;
+        pub fn step(plan: *InsertOffer, r: *transition.Round(InsertOffer), ran: ?InsertOffer.rounds.At) !transition.Next(InsertOffer) {
+            const freeze = plan.input.freeze;
+            const offered = plan.input.offered;
+            switch (ran orelse {
+                freeze.project(r, offered.allowed, offered.loaded, offered.app, offered.mode);
+                return .{ .round = .project };
+            }) {
+                .project => {
+                    try freeze.intern(r);
+                    return .{ .round = .lookup };
+                },
+                .lookup, .claim => {
+                    if (freeze.interning.saved) |saved| {
+                        plan.set = saved.tool_set_id.get();
+                        return .{ .done = plan.committed() };
+                    }
+                    plan.set = try freeze.save(r, plan.input.concurrent) orelse return .{ .round = .claim };
+                    return .commit;
+                },
+            }
+        }
+
+        pub fn committed(plan: *const InsertOffer) InsertOffer.Result {
+            return .{ .key = plan.input.offered.key(), .set = plan.set };
         }
     };
 
@@ -2389,28 +2535,13 @@ pub const AdmitModel = struct {
         var answers: [rsql.HeadsRead.capacity]Group.Answer = undefined;
         var options = Input.options(inputs, faults);
         const oldest = &inputs[0];
-        var measurement: Measurement = undefined;
         while (true) {
             const selected = try Group.run(entry, inputs, &answers, options);
             options.cap = 1;
-            if (options.stop_on_first_deferred) switch (answers[0].verdict) {
-                .deferred => |reason| {
-                    switch (reason) {
-                        .pressure => |candidate| {
-                            slot.capture(oldest.kind, candidate);
-                            return .{ .done = 0 };
-                        },
-                        .measure => |key| {
-                            measurement = try key.read(entry);
-                            oldest.measurement = &measurement;
-                        },
-                        .floor => |operation| oldest.floor = try chooseFloor(entry, oldest.session, operation, slot),
-                        .offer => |offered| return .{ .next = .{ .freeze = .{ .session = oldest.session, .offered = offered } } },
-                    }
-                    continue;
-                },
-                else => {},
-            };
+            if (options.stop_on_first_deferred and answers[0].verdict == .deferred) {
+                if (try slot.deferPick(oldest, &answers[0], entry)) |pass| return pass;
+                continue;
+            }
             return .{ .done = try Input.gather(inputs, &answers, selected, batch, stale) };
         }
     }
@@ -2575,12 +2706,12 @@ pub fn surveyDueRetries(a: anytype, active: ActiveOperationFilter, now_ms: u64, 
 pub const AdmitRetry = struct {
     const facts_writer = @import("diagnostic.zig");
     pub const Read = rsql.Read(.{
-        .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.retry_due_at_ms,s.created_seq," ++
+        .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.retry_due_at_ms,s.created_seq,o.input_cutoff," ++
             open_retry_sql ++ " AS open," ++ rsql.session_head_columns ++
             " FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.id AND o.session_ref=k.session " ++
             "JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
         .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
-        .Row = struct { id: u64, turn_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: ?u64, created_seq: rsql.Positive, open: bool, head: rsql.SessionHead },
+        .Row = struct { id: u64, turn_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: ?u64, created_seq: rsql.Positive, input_cutoff: u64, open: bool, head: rsql.SessionHead },
         .cardinality = .each,
     });
     const Started = struct { id: u64, session: change_ring.Id, turn_id: u64, attempt_ordinal: u64, replacement: u64, now_ms: u64 };
@@ -2604,6 +2735,8 @@ pub const AdmitRetry = struct {
 
     pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
         const due = row.retry_due_at_ms orelse return .declined;
+        const head = found orelse return .{ .failed = error.CorruptStore };
+        const state = head.state orelse return .{ .failed = error.CorruptStore };
         if (!row.open or due > input.now_ms) return .declined;
         const operation = row.id;
         const ordinal = row.attempt_ordinal.get();
@@ -2620,7 +2753,7 @@ pub const AdmitRetry = struct {
                 .payload = facts_writer.interrupted.encode(),
             } else null,
             .change = store_access.HeadChange.of(&positions) catch |err| return .{ .failed = err },
-            .admission = .{ .session = input.session, .permit = .{ .binding = .{ .session = input.session, .turn_id = turn, .operation_id = operation, .attempt_ordinal = ordinal + 1 } } },
+            .admission = .{ .session = input.session, .watch = .{ .session = input.session, .cutoff = messageCutoff(state, row.input_cutoff) }, .permit = .{ .binding = .{ .session = input.session, .turn_id = turn, .operation_id = operation, .attempt_ordinal = ordinal + 1 } } },
         } };
     }
 

@@ -495,13 +495,12 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
         break :startup app.run(self.root.widget(), .{
             .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake },
             .clipboard = SessionFrontend.clipboard_options,
-        });
+        }, .{ .context = self, .release = releaseForEditor, .edit = editSettings, .restore = restoreAfterEditor });
     };
     self.stopApp();
     DiagramRuntime.destroy(self.diagram_runtime, init.gpa);
     self.diagram_runtime = null;
-    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention.images(), StoredImages{ .overview = self });
-    if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
+    if (app.app != null) self.clearTerminal();
     return self.finishApp(app.deinit(ended));
 }
 
@@ -539,6 +538,29 @@ fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     try frontend.readerWake(ctx);
     self.root.keepBackgroundFocus(ctx, checkpoint);
     try self.root.restoreSwitchFocus(ctx);
+}
+
+fn releaseForEditor(raw: *anyopaque) bool {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (!self.root.openingFile()) return false;
+    if (self.diagram_runtime) |runtime| runtime.detach();
+    self.clearTerminal();
+    return true;
+}
+
+fn editSettings(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.root.editFile();
+}
+
+fn restoreAfterEditor(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.app_session) |left| if (left.diagrams) |d| self.diagram_runtime.?.attach(d);
+}
+
+fn clearTerminal(self: *Self) void {
+    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention.images(), StoredImages{ .overview = self });
+    if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
 }
 
 fn stopApp(self: *Self) void {
@@ -2209,7 +2231,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .profiling = .{ .io = self.init.io, .home = self.options.home }, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .ask_models = askModels, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .clipboard = &self.clipboard, .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .profiling = .{ .io = self.init.io, .home = self.options.home }, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .ask_models = askModels, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .clipboard = &self.clipboard, .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .file = .{ .init = self.init, .named = self.options.selectors.store != null or self.init.environ_map.contains("RUI_STORE"), .store = self.options.store, .clipboard = &self.clipboard }, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -7876,7 +7898,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                             .installation = if (outcome == .unchanged) .{ .unchanged = receipt } else .{ .installed = receipt },
                             .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = try a.dupe(@import("host_restart_report.zig").Entry, &.{.{ .socket = try a.dupe(u8, ""), .store = try a.dupe(u8, "/store"), .state = .{ .outcome = switch (outcome) {
                                 .unchanged => .not_needed,
-                                .compatible => .{ .ready = .{ .instance = @splat(1), .pid = 42 } },
+                                .compatible => .{ .ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = true } },
                                 .incompatible => .{ .client_incompatible = 42 },
                             } } }}) },
                             .store = try a.dupe(u8, "/store"),

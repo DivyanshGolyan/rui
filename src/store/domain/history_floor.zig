@@ -271,15 +271,16 @@ pub const Prepared = struct {
     }
 };
 
+pub const ReadStep = enum { local, raw, rows, facts, results };
+
 pub const Preparation = struct {
     search: FloorSearch = undefined,
-    facts: floor_facts.Row = undefined,
+    facts: ?floor_facts.Row = null,
     cursor: ?@import("../../os/pages.zig").Mapped(content_parts.Cursor) = null,
     results: result_parts.Result = undefined,
     result_row: usize = 0,
     result_after: u64 = 0,
     results_loaded: bool = false,
-    stage: enum { start, walk, done } = .start,
     ready: bool = false,
     prepared: ?Prepared = null,
 
@@ -287,12 +288,16 @@ pub const Preparation = struct {
         self.* = .{ .search = .{ .operation = operation } };
     }
 
+    pub fn completedFloor(self: *const Preparation) *const Prepared {
+        return &self.prepared.?;
+    }
+
     pub fn deinit(self: *Preparation) void {
         if (self.cursor) |cursor| cursor.unmap();
         self.cursor = null;
     }
 
-    fn weigh(self: *Preparation, a: anytype, value: content_domain.Value) !?content_parts.Cursor.Weight {
+    fn weigh(self: *Preparation, a: anytype, value: content_domain.Value, pending: *ReadStep) !?content_parts.Cursor.Weight {
         if (self.cursor == null) {
             const cursor = try @import("../../os/pages.zig").Mapped(content_parts.Cursor).map();
             cursor.value.init(value);
@@ -300,8 +305,9 @@ pub const Preparation = struct {
         }
         const cursor = self.cursor.?.value;
         switch (try cursor.step(a)) {
-            .raw, .certified => {},
-            .rows => try store_access.runAs(a, error.CorruptStore),
+            .raw => pending.* = .raw,
+            .rows => pending.* = .rows,
+            .certified => {},
             .part, .done => unreachable,
         }
         if (!cursor.certified) return null;
@@ -311,37 +317,55 @@ pub const Preparation = struct {
     }
 
     pub fn step(self: *Preparation, a: anytype) !bool {
-        if (self.ready) return true;
-        if (self.stage == .start) {
+        const pending = try self.queue(a);
+        switch (pending) {
+            .local, .raw => {},
+            else => try store_access.runAs(a, error.CorruptStore),
+        }
+        self.accept(pending);
+        return self.ready;
+    }
+
+    pub fn accept(self: *Preparation, pending: ReadStep) void {
+        switch (pending) {
+            .facts => {
+                self.facts = self.search.read.facts;
+            },
+            .results => {
+                self.result_row = 0;
+                self.results_loaded = true;
+            },
+            else => {},
+        }
+    }
+
+    pub fn queue(self: *Preparation, a: anytype) !ReadStep {
+        var pending: ReadStep = .local;
+        if (self.ready) return .local;
+        if (self.facts == null) {
             self.search.start(a);
-            try store_access.runAs(a, error.CorruptStore);
-            self.facts = self.search.read.facts;
-            self.stage = .walk;
-            return false;
+            return .facts;
         }
         if (self.search.compound) |row| {
             if (self.search.weight == null) {
                 if (row.content_id == null) {
                     if (!self.results_loaded) {
                         a.read(result_parts, .{ .operation = self.search.operation, .position = row.start.get(), .after = self.result_after }, &self.results);
-                        try store_access.runAs(a, error.CorruptStore);
-                        self.result_row = 0;
-                        self.results_loaded = true;
-                        return false;
+                        return .results;
                     }
                     if (self.result_row < self.results.len) {
                         const result = self.results.items[self.result_row];
                         const value = try content_domain.Value.of(result.content_id, result.form, result.byte_length, result.digest);
-                        if (try self.weigh(a, value)) |weight| {
+                        if (try self.weigh(a, value, &pending)) |weight| {
                             self.search.compound.?.size = row.size - result.byte_length +| weight.bytes;
                             self.result_after = result.action_id;
                             self.result_row += 1;
                         }
-                        return false;
+                        return pending;
                     }
                     if (self.results.len == 16) {
                         self.results_loaded = false;
-                        return false;
+                        return pending;
                     }
                     self.results_loaded = false;
                     self.result_after = 0;
@@ -349,19 +373,15 @@ pub const Preparation = struct {
                     self.search.weight = .{};
                 } else {
                     const value = try content_domain.Value.of(row.content_id.?, row.form.?, row.byte_length.?, row.digest.?);
-                    if (try self.weigh(a, value)) |weight| self.search.weight = weight;
-                    return false;
+                    if (try self.weigh(a, value, &pending)) |weight| self.search.weight = weight;
+                    return pending;
                 }
             }
         }
-        if (try self.search.next(a)) {
-            try store_access.runAs(a, error.CorruptStore);
-            return false;
-        }
-        self.prepared = .{ .operation = self.search.operation, .facts = self.facts, .room = self.search.room() };
+        if (try self.search.next(a)) return .rows;
+        self.prepared = .{ .operation = self.search.operation, .facts = self.facts.?, .room = self.search.room() };
         self.ready = true;
-        self.stage = .done;
-        return true;
+        return .local;
     }
 };
 

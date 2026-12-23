@@ -1,9 +1,9 @@
 import unittest
 
+from bench.box import MEMORY_BYTES
 from bench.ledger import NS
 from bench.verdict import RULES, judge, tool_delays
 
-LIMIT = 4 << 30
 BEGIN, END = 100, 140
 
 
@@ -40,15 +40,15 @@ class JudgeTest(unittest.TestCase):
             ('below 97 percent', measured(calls=96), good, memory(), (), ['throughput']),
             ('at 97 percent', measured(calls=97), good, memory(), (), []),
             ('slow', measured(), slow, memory(), (), ['delay']),
-            ('file cache at the limit without a kill', measured(), good, memory(LIMIT + 8192), (), []),
-            ('own memory at the limit', measured(), good, memory(own=LIMIT), (), []),
-            ('own memory over the limit', measured(), good, memory(own=LIMIT + 1), (), ['memory']),
+            ('file cache at the limit without a kill', measured(), good, memory(MEMORY_BYTES + 8192), (), []),
+            ('own memory at the limit', measured(), good, memory(own=MEMORY_BYTES), (), []),
+            ('own memory over the limit', measured(), good, memory(own=MEMORY_BYTES + 1), (), ['memory']),
             ('oom killed', measured(), good, memory(kills=1), (), ['memory']),
-            ('everything', measured(calls=10), slow, memory(own=5 << 30), ('x',), list(RULES)),
+            ('everything', measured(calls=10), slow, memory(own=MEMORY_BYTES + 1), ('x',), list(RULES)),
         )
         for name, made, rows, held, correct, failed in cases:
             with self.subTest(name):
-                verdict = judge(made, rows, held, LIMIT, correct)
+                verdict = judge(made, rows, held, correct)
                 self.assertEqual((verdict['outcome'], verdict['failed']), ('fail' if failed else 'pass', failed))
                 self.assertEqual(len(verdict['reasons']), len(failed))
 
@@ -57,10 +57,10 @@ class JudgeTest(unittest.TestCase):
         for name, made in (('late', measured(health=late, calls=1)), ('no health', measured(health=None)),
                            ('nothing to do', measured(ideal_calls=0))):
             with self.subTest(name):
-                verdict = judge(made, calls([5]), memory(), LIMIT)
+                verdict = judge(made, calls([5]), memory())
                 self.assertEqual((verdict['outcome'], verdict['failed'], verdict['sensitivity']), ('invalid', [], {}))
                 self.assertTrue(verdict['reasons'])
-                killed = judge(made, calls([5]), memory(kills=1), LIMIT)
+                killed = judge(made, calls([5]), memory(kills=1))
                 self.assertEqual((killed['outcome'], killed['failed']), ('fail', ['memory']))
 
     def test_delay_is_the_99th_of_100_tool_calls_less_the_planned_sleep(self):
@@ -73,7 +73,7 @@ class JudgeTest(unittest.TestCase):
         )
         for name, delays, sleep, p99, passes in cases:
             with self.subTest(name):
-                verdict = judge(measured(), calls(delays, sleep), memory(), LIMIT)
+                verdict = judge(measured(), calls(delays, sleep), memory())
                 self.assertAlmostEqual(verdict['delay_s']['p99'], p99)
                 self.assertEqual(verdict['outcome'] == 'pass', passes)
 
@@ -95,13 +95,13 @@ class JudgeTest(unittest.TestCase):
                 self.assertEqual(tool_delays([row], ns(BEGIN), ns(END))[0], delays)
 
     def test_sensitivity_moves_one_threshold_at_a_time(self):
-        verdict = judge(measured(calls=96), calls([.7] * 48), memory(), LIMIT)
+        verdict = judge(measured(calls=96), calls([.7] * 48), memory())
         self.assertEqual(verdict['sensitivity'], {'throughput': {.95: True, .97: False, .99: False},
                                                   'delay_s': {.5: False, 1.0: False, 2.0: False}})
 
     def test_calls_per_agent_counts_the_agents_that_made_none(self):
         rows = [call(110), call(111), call(112, agent=1), call(99, agent=1)]
-        verdict = judge(measured(agents=3), rows, memory(), LIMIT)
+        verdict = judge(measured(agents=3), rows, memory())
         self.assertEqual((verdict['calls_per_agent']['min'], verdict['calls_per_agent']['max']), (0, 2))
 
 

@@ -470,9 +470,9 @@ test "SUI-254 the Host's group sits under every connection after a blank row, it
     const ascii = rows.withTail(buildServed(&rows, &facts, &.{}, now, false), .{ .host = .running }, false);
     for (ascii[plain + 2].value) |byte| try std.testing.expect(byte < 0x80);
     const outcomes = [_]activation.Outcome{
-        .not_needed,                                        .superseded,                   .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } },
-        .{ .ready = .{ .instance = @splat(0), .pid = 1 } }, .{ .client_incompatible = 1 }, .replacement_observed,
-        .cancelled,                                         .{ .failed = .stopping },      .{ .unconfirmed = .verifying },
+        .not_needed,                                                                  .superseded,                   .{ .already_ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = false } },
+        .{ .ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = true } }, .{ .client_incompatible = 1 }, .replacement_observed,
+        .cancelled,                                                                   .{ .failed = .stopping },      .{ .unconfirmed = .verifying },
     };
     for (outcomes) |outcome| {
         const done = rows.withTail(buildServed(&rows, &facts, &.{}, now, true), .{ .host = .{ .done = activation.words(outcome) } }, true);

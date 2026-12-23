@@ -1,6 +1,6 @@
 # Land a change
 
-[AGENTS.md](../../AGENTS.md#authority) owns authorization and the [standing landing grant](../../AGENTS.md#landing).
+[AGENTS.md](../../AGENTS.md#limits) says what needs approval.
 [Landing cadence](../verification/release.md#landing-cadence) owns candidate admission, promotion, releases, strict paths and recovery.
 
 ## Publish and merge
@@ -38,9 +38,9 @@ A PR that merely trails `main` merges as it is.
 Run the command printed by `open` for one GPT-6.3 Astra review in a fresh Rui Session that did not write the code. Only if Rui is unreachable, run the Claude [pr-reviewer](../../.claude/agents/pr-reviewer.md) agent. Give either reviewer just the PR number.
 
 1. Post the reported full head and base SHAs with `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA --base SHA`. Include `--findings FILE` for findings. The latest completed verdict decides. Never retry a head with findings for a clean verdict.
-2. [Address findings](../../CODING_STANDARDS.md#responding-to-findings) and push the fixes. Immediately after a posted verdict with findings, use `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA --fixed` on a descendant that fixes them all. A newer head can also get a fresh review. Two reviews per PR is the default limit. If the second still finds problems, rethink the design before asking for a third.
+2. [Address findings](../../CODING_STANDARDS.md#responding-to-findings) and push any fixes. Immediately after a posted verdict with findings, use `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA --fixed` on a descendant that fixes them all. To answer that review on the same head or a descendant with partial fixes, replace `--fixed` with `--answered FILE --no-race` and give the author's reason for each unfixed finding in `FILE`. `--no-race` confirms that no answered finding concerns a race, and PRs touching the Store or migrations cannot use `--answered`. A newer head can also get a fresh review. Two reviews per PR is the default limit. If the second still finds problems, rethink the design before asking for a third.
 3. Resolve answered threads from the published head with `python3 tests/ci/open_pr.py resolve THREAD_ID…`. Retry after interruption. This wakes the merge workflow on ready PRs into `main`. Dispatch it on `main` if you resolve on GitHub.
-4. Check coverage with `python3 tests/ci/merge_review.py N` on a ready PR into `main`. A clean verdict or correction covers its head and descendants with the identical Git tree and merge base with `main`. Get fresh review for other changes, or when the reviewed head has a different merge base with the current base than with the reviewed one. A correction needs this of the original review too. Merge also requires successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).
+4. Check coverage with `python3 tests/ci/merge_review.py N` on a ready PR into `main`. A clean verdict, fix or answer covers its head and descendants with the identical Git tree and merge base with `main`. Get fresh review for other changes, or when the reviewed head has a different merge base with the current base than with the reviewed one. A fix or answer needs this of the original review too. Merge also requires successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).
 
 To request Codex, use `open --codex` or comment `@codex review` on the PR.
 

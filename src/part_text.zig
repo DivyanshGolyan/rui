@@ -9,7 +9,7 @@ pub const ImageMode = enum { none, labelled, tiled };
 
 pub const Labels = enum { compact, detailed, hidden };
 
-pub const max_placeholder_bytes = "[image ".len + 10 + ": ".len + "JPEG".len + " ".len + 10 + "x".len + 10 + ", ".len + byte_size.max_text_bytes + "]".len;
+pub const max_placeholder_bytes = "[image ".len + 10 + ": ".len + Format.max_label_bytes + " ".len + 10 + "x".len + 10 + ", ".len + byte_size.max_text_bytes + "]".len;
 
 pub fn placeholder(number: u32, image: input_parts.Image, bytes: u64, out: *[max_placeholder_bytes]u8) []const u8 {
     return displayPlaceholder(.detailed, number, image, bytes, out);
@@ -26,10 +26,7 @@ pub fn displayPlaceholder(labels: Labels, number: u32, image: input_parts.Image,
     if (labels == .hidden) return out[0..0];
     if (labels == .compact) return compactLabel(number, out);
     var size: [byte_size.max_text_bytes]u8 = undefined;
-    const format = switch (image.media.format) {
-        .png => "PNG",
-        .jpeg => "JPEG",
-    };
+    const format = image.media.format.label();
     return std.fmt.bufPrint(out, "[image {d}: {s} {d}x{d}, {s}]", .{ number, format, image.media.width, image.media.height, byte_size.text(bytes, &size) }) catch unreachable;
 }
 
@@ -222,6 +219,8 @@ test "SUI-59 parts display layout" {
     for ([_]struct { u32, content_value.Part, []const u8 }{
         .{ 1, imagePart(0, .png, 1, 1, null, 999), "[image 1: PNG 1x1, 999 B]" },
         .{ 2, imagePart(0, .jpeg, max, 1, "a", 1024), "[image 2: JPEG 4294967295x1, 1.0 KB]" },
+        .{ 1, imagePart(0, .webp, 3, 2, null, 68), "[image 1: WebP 3x2, 68 B]" },
+        .{ 2, imagePart(0, .gif, 1, 1, null, 35), "[image 2: GIF 1x1, 35 B]" },
         .{ 3, imagePart(0, .png, 1, max, long_name, 1_500_000), "[image 3: PNG 1x4294967295, 1.4 MB]" },
         .{ 1500, imagePart(0, .png, 1024, 768, "cat.png", 245_012), "[image 1500: PNG 1024x768, 239 KB]" },
         .{ max, imagePart(0, .jpeg, max, max, long_name, std.math.maxInt(u64)), "[image 4294967295: JPEG 4294967295x4294967295, 16 EB]" },

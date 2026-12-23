@@ -1,4 +1,5 @@
 const std = @import("std");
+const github_target = @import("github_target.zig");
 
 pub const page_size = 100;
 
@@ -39,34 +40,30 @@ pub const Continuation = union(enum) {
     sequential: usize,
 };
 
-pub fn validate(header: []const u8, request_path: []const u8, repository_id: ?u64, continuation: Continuation) error{InvalidLink}!bool {
-    const named_path = std.mem.cutPrefix(u8, request_path, "/repos/") orelse return error.InvalidLink;
-    const request_query = std.mem.indexOfScalar(u8, named_path, '?') orelse return error.InvalidLink;
-    const owner_end = std.mem.indexOfScalar(u8, named_path[0..request_query], '/') orelse return error.InvalidLink;
-    const repo_end = std.mem.indexOfScalarPos(u8, named_path[0..request_query], owner_end + 1, '/') orelse return error.InvalidLink;
-    const repository = named_path[0..repo_end];
-    const operation = named_path[repo_end..request_query];
-    const filters = named_path[request_query + 1 ..];
-    var id_buffer: [20]u8 = undefined;
-    const canonical_id = if (repository_id) |id|
-        if (id != 0) std.fmt.bufPrint(&id_buffer, "{d}", .{id}) catch unreachable else null
-    else
-        null;
+fn resource(path: []const u8) error{InvalidLink}![]const u8 {
+    if (std.mem.cutPrefix(u8, path, "/repositories/")) |numeric| {
+        const id, const suffix = std.mem.cutScalar(u8, numeric, '/') orelse return error.InvalidLink;
+        _ = github_target.positiveId(id) catch return error.InvalidLink;
+        return suffix;
+    }
+    const named = std.mem.cutPrefix(u8, path, "/repos/") orelse return error.InvalidLink;
+    const owner, const rest = std.mem.cutScalar(u8, named, '/') orelse return error.InvalidLink;
+    const repo, const suffix = std.mem.cutScalar(u8, rest, '/') orelse return error.InvalidLink;
+    if (!github_target.validRepository(owner, repo)) return error.InvalidLink;
+    return suffix;
+}
 
+pub fn validate(header: []const u8, request_path: []const u8, continuation: Continuation) error{InvalidLink}!bool {
+    const path, const filters = std.mem.cutScalar(u8, request_path, '?') orelse return error.InvalidLink;
+    const operation = try resource(path);
+    if (operation.len == 0) return error.InvalidLink;
     var entries: Iterator = .{ .remaining = header };
     var has_next = false;
     var later_last = false;
     while (try entries.next()) |entry| {
-        const query = std.mem.indexOfScalar(u8, entry.target, '?') orelse return error.InvalidLink;
-        const linked_repo = std.mem.cutSuffix(u8, entry.target[0..query], operation) orelse return error.InvalidLink;
-        const same_repo = if (std.mem.cutPrefix(u8, linked_repo, "/repos/")) |name|
-            std.ascii.eqlIgnoreCase(name, repository)
-        else if (std.mem.cutPrefix(u8, linked_repo, "/repositories/")) |id|
-            if (canonical_id) |expected| std.mem.eql(u8, id, expected) else false
-        else
-            false;
-        if (!same_repo) return error.InvalidLink;
-        const number = matchingPage(entry.target[query + 1 ..], filters) orelse return error.InvalidLink;
+        const linked, const query = std.mem.cutScalar(u8, entry.target, '?') orelse return error.InvalidLink;
+        if (!std.mem.eql(u8, try resource(linked), operation)) return error.InvalidLink;
+        const number = matchingPage(query, filters) orelse return error.InvalidLink;
         switch (continuation) {
             .bounded_probe => {
                 if (number > std.math.maxInt(u16)) return error.InvalidLink;
@@ -139,16 +136,16 @@ fn queryByte(value: *[]const u8) ?u8 {
 
 const test_sha = "0123456789abcdef0123456789abcdef01234567";
 
-fn expectLink(operation: []const u8, serialized: []const u8, continuation: Continuation, id: ?u64, origin: []const u8, repo: []const u8, query: []const u8, relation: []const u8, expected: error{InvalidLink}!bool) !void {
+fn expectLink(operation: []const u8, serialized: []const u8, continuation: Continuation, origin: []const u8, repo: []const u8, query: []const u8, relation: []const u8, expected: error{InvalidLink}!bool) !void {
     const a = std.testing.allocator;
     const request = try std.fmt.allocPrint(a, "/repos/org/repo{s}?{s}", .{ operation, serialized });
     defer a.free(request);
     const header = try std.fmt.allocPrint(a, "<{s}{s}{s}?{s}>; rel=\"{s}\"", .{ origin, repo, operation, query, relation });
     defer a.free(header);
-    try std.testing.expectEqual(expected, validate(header, request, id, continuation));
+    try std.testing.expectEqual(expected, validate(header, request, continuation));
 }
 
-test "PRW-6 every REST pagination endpoint requires the request origin, repository, operation and filters" {
+test "PRW-6 every REST pagination endpoint requires the request origin, resource and filters" {
     const origin = "https://api.github.com";
     const named = "/repos/Org/RePo";
     const canonical = "/repositories/123456789012";
@@ -201,32 +198,30 @@ test "PRW-6 every REST pagination endpoint requires the request origin, reposito
             .continuation = .{ .sequential = 1 },
         },
     };
-    const id = 123456789012;
     const reject = error.InvalidLink;
     const a = std.testing.allocator;
     for (cases) |case| {
-        try expectLink(case.operation, case.serialized, case.continuation, null, origin, named, case.query, "next", true);
-        try expectLink(case.operation, case.serialized, case.continuation, id, origin, canonical, case.query, "next", true);
-        try expectLink(case.operation, case.serialized, case.continuation, null, origin, canonical, case.query, "next", reject);
-        try expectLink(case.operation, case.serialized, case.continuation, 0, origin, "/repositories/0", case.query, "next", reject);
-        for ([_][]const u8{ "/repos/org/other", "/repositories/20", "/repositories/0123456789012" }) |other_repo| {
-            try expectLink(case.operation, case.serialized, case.continuation, id, origin, other_repo, case.query, "next", reject);
+        for ([_][]const u8{ named, "/repos/new/name", canonical }) |repo| {
+            try expectLink(case.operation, case.serialized, case.continuation, origin, repo, case.query, "next", true);
+        }
+        for ([_][]const u8{ "/repos//repo", "/repos/org/..", "/repos/org/repo/extra", "/repositories/0", "/repositories/0123", "/repositories/abc" }) |invalid_repo| {
+            try expectLink(case.operation, case.serialized, case.continuation, origin, invalid_repo, case.query, "next", reject);
         }
         for ([_][]const u8{ "http://api.github.com", "https://evil.example", "https://api.github.com.evil.example", "https://api.github.com:443" }) |other_origin| {
-            try expectLink(case.operation, case.serialized, case.continuation, id, other_origin, named, case.query, "next", reject);
+            try expectLink(case.operation, case.serialized, case.continuation, other_origin, named, case.query, "next", reject);
         }
-        try expectLink(case.operation, case.serialized, case.continuation, id, origin, named, case.query, "other", reject);
-        for (case.wrong_queries) |wrong| try expectLink(case.operation, case.serialized, case.continuation, id, origin, named, wrong, "next", reject);
+        try expectLink(case.operation, case.serialized, case.continuation, origin, named, case.query, "other", reject);
+        for (case.wrong_queries) |wrong| try expectLink(case.operation, case.serialized, case.continuation, origin, named, wrong, "next", reject);
         for ([_][]const u8{ "access_token=x", "page=3", "per_page=100", "", "x=#fragment" }) |extra| {
             const repeated = try std.fmt.allocPrint(a, "{s}&{s}", .{ case.query, extra });
             defer a.free(repeated);
-            try expectLink(case.operation, case.serialized, case.continuation, id, origin, named, repeated, "next", reject);
+            try expectLink(case.operation, case.serialized, case.continuation, origin, named, repeated, "next", reject);
         }
         const before_page = std.mem.indexOf(u8, case.query, "page=2").?;
         for ([_][]const u8{ "", "0", "+2", "-2", "2x", "999999999999999999999999999999" }) |number| {
             const invalid = try std.fmt.allocPrint(a, "{s}page={s}{s}", .{ case.query[0..before_page], number, case.query[before_page + "page=2".len ..] });
             defer a.free(invalid);
-            try expectLink(case.operation, case.serialized, case.continuation, id, origin, named, invalid, "next", reject);
+            try expectLink(case.operation, case.serialized, case.continuation, origin, named, invalid, "next", reject);
         }
         const wrong_operation = try std.fmt.allocPrint(a, "{s}/other", .{case.operation});
         defer a.free(wrong_operation);
@@ -234,7 +229,7 @@ test "PRW-6 every REST pagination endpoint requires the request origin, reposito
         defer a.free(request);
         const link = try std.fmt.allocPrint(a, "<{s}{s}{s}?{s}>; rel=\"next\"", .{ origin, named, case.operation, case.query });
         defer a.free(link);
-        try std.testing.expectError(reject, validate(link, request, id, case.continuation));
+        try std.testing.expectError(reject, validate(link, request, case.continuation));
     }
 }
 
@@ -245,7 +240,7 @@ test "PRW-6 bounded probes and sequential reads interpret continuation within th
     const previous_last = prefix ++ "3>; rel=\"last\"";
     const same_last = prefix ++ "4>; rel=\"last\"";
     const later_last = prefix ++ "6>; rel=\"last\"";
-    const tail_other_repo = "<https://api.github.com/repositories/20/pulls/5/reviews?per_page=100&page=1>; rel=\"first\"";
+    const tail_other_resource = "<https://api.github.com/repositories/20/pulls/6/reviews?per_page=100&page=1>; rel=\"first\"";
     const cases = [_]struct { links: []const u8, probe: error{InvalidLink}!bool, sequential: error{InvalidLink}!bool }{
         .{ .links = next, .probe = true, .sequential = true },
         .{ .links = same_last, .probe = false, .sequential = false },
@@ -255,14 +250,14 @@ test "PRW-6 bounded probes and sequential reads interpret continuation within th
         .{ .links = previous_last, .probe = false, .sequential = error.InvalidLink },
         .{ .links = later_last ++ ", " ++ next, .probe = true, .sequential = true },
         .{ .links = next ++ ", " ++ next, .probe = true, .sequential = error.InvalidLink },
-        .{ .links = next ++ ", " ++ tail_other_repo, .probe = error.InvalidLink, .sequential = error.InvalidLink },
+        .{ .links = next ++ ", " ++ tail_other_resource, .probe = error.InvalidLink, .sequential = error.InvalidLink },
         .{ .links = prefix ++ "6>; rel=\"next\"", .probe = true, .sequential = error.InvalidLink },
         .{ .links = prefix ++ "65535>; rel=\"last\"", .probe = false, .sequential = error.InvalidLink },
         .{ .links = next ++ ", " ++ prefix ++ "65536>; rel=\"last\"", .probe = error.InvalidLink, .sequential = true },
         .{ .links = "", .probe = error.InvalidLink, .sequential = error.InvalidLink },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.probe, validate(case.links, request, 10, .bounded_probe));
-        try std.testing.expectEqual(case.sequential, validate(case.links, request, 10, .{ .sequential = 4 }));
+        try std.testing.expectEqual(case.probe, validate(case.links, request, .bounded_probe));
+        try std.testing.expectEqual(case.sequential, validate(case.links, request, .{ .sequential = 4 }));
     }
 }

@@ -155,30 +155,71 @@ fn requestPage(bytes: []u8, need: catalog.Selection, start: usize, count: usize)
     return requests.args();
 }
 
-pub fn readSelected(a: anytype, arena: std.mem.Allocator, need: catalog.Selection) ![]const catalog.Entry {
-    var single: [Requests.bufferBytes(1)]u8 = undefined;
-    const count = need.providers.len + need.keys.len;
-    const bytes = if (count == 1) &single else try std.heap.page_allocator.alloc(u8, Requests.bufferBytes(@min(count, page_size)));
-    defer if (count != 1) std.heap.page_allocator.free(bytes);
-    var selection: Selection = .{ .arena = arena };
-    var offset: usize = 0;
-    var limit: usize = page_size;
-    while (offset < count) {
-        const n = @min(count - offset, limit);
-        const page = requestPage(bytes, need, offset, n);
-        if (!try a.readFits(selected, page)) {
-            if (n == 1) return error.StatementFailed;
-            limit = n / 2;
-            continue;
-        }
-        a.readEach(selected, page, std.math.maxInt(u64), &selection);
-        try a.run();
-        if (selection.failed) return error.OutOfMemory;
-        offset += n;
+pub const ReadSelected = struct {
+    pub const rounds = transition.rounds(.{ .page = .{.paged} });
+    pub const round_budget = 0;
+    pub const begin: ?rounds.At = null;
+    pub const commit: transition.Commit = .none;
+    pub const path: transition.Path = .edge;
+    pub const Ordinary = error{OutOfMemory};
+    pub const Result = []const catalog.Entry;
+
+    pages: *Reading,
+
+    pub fn step(t: *ReadSelected, r: *transition.Round(ReadSelected), _: ?rounds.At) !transition.Next(ReadSelected) {
+        if (try t.pages.next(r)) return .{ .round = .page };
+        return .{ .done = t.pages.result() };
     }
-    const entries = selection.entries.items;
-    std.mem.sortUnstable(catalog.Entry, entries, {}, Selection.lessThan);
-    return entries;
+};
+
+pub const Reading = struct {
+    need: catalog.Selection,
+    selection: Selection,
+    offset: usize = 0,
+    limit: usize = page_size,
+    single: [Requests.bufferBytes(1)]u8 = undefined,
+    buffer: ?[]u8 = null,
+    scratch: ?std.mem.Allocator = null,
+
+    pub fn init(arena: std.mem.Allocator, need: catalog.Selection) Reading {
+        return .{ .need = need, .selection = .{ .arena = arena }, .scratch = std.heap.page_allocator };
+    }
+
+    pub fn deinit(self: *Reading) void {
+        if (self.buffer) |bytes| (self.scratch orelse self.selection.arena).free(bytes);
+    }
+
+    pub fn next(self: *Reading, a: anytype) !bool {
+        if (self.selection.failed) return error.OutOfMemory;
+        const count = self.need.providers.len + self.need.keys.len;
+        if (self.offset == count) return false;
+        if (count > 1 and self.buffer == null) self.buffer = try (self.scratch orelse self.selection.arena).alloc(u8, Requests.bufferBytes(@min(count, page_size)));
+        while (true) {
+            const n = @min(count - self.offset, self.limit);
+            const page = requestPage(self.buffer orelse &self.single, self.need, self.offset, n);
+            if (!try a.readFits(selected, page)) {
+                if (n == 1) return error.StatementFailed;
+                self.limit = n / 2;
+                continue;
+            }
+            a.readEach(selected, page, std.math.maxInt(u64), &self.selection);
+            self.offset += n;
+            return true;
+        }
+    }
+
+    pub fn result(self: *Reading) []const catalog.Entry {
+        const entries = self.selection.entries.items;
+        std.mem.sortUnstable(catalog.Entry, entries, {}, Selection.lessThan);
+        return entries;
+    }
+};
+
+pub fn readSelected(a: anytype, arena: std.mem.Allocator, need: catalog.Selection) ![]const catalog.Entry {
+    var read = Reading.init(arena, need);
+    defer read.deinit();
+    while (try read.next(a)) try a.run();
+    return read.result();
 }
 
 const existing = rsql.Read(.{

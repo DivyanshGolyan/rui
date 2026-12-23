@@ -281,8 +281,7 @@ pub const Encoder = struct {
             .input_image => |mime| {
                 self.partSeparator(out);
                 out.literal(switch (mime) {
-                    .png => "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"",
-                    .jpeg => "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"",
+                    inline else => |format| comptime "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"" ++ format.mime() ++ "\",\"data\":\"",
                 });
                 out.base64(0);
                 out.literal("\"}}");

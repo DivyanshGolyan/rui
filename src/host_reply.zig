@@ -384,6 +384,22 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
             return longest;
         }
 
+        fn cause(comptime Cause: type) Cause {
+            var widest: ?Cause = null;
+            var bytes: usize = 0;
+            inline for (comptime std.meta.tags(std.meta.Tag(Cause))) |kind| {
+                const Detail = @FieldType(Cause, @tagName(kind));
+                if (@typeInfo(Detail) != .@"enum") continue;
+                const detail = tag(Detail);
+                const length = @tagName(kind).len + @tagName(detail).len;
+                if (length > bytes) {
+                    bytes = length;
+                    widest = @unionInit(Cause, @tagName(kind), detail);
+                }
+            }
+            return widest.?;
+        }
+
         fn reply(render: anytype, subject: anytype, results: anytype) !usize {
             var bytes: usize = 0;
             inline for (results) |result| {
@@ -495,7 +511,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     var full: [provider_route.max_served]provider_route.Entry = undefined;
     for (&full, 0..) |*entry, index| {
         const name = std.fmt.bufPrint(&connection_names[index], "c{d:0>15}", .{index}) catch unreachable;
-        entry.* = .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(&@as([connection.max_label_bytes]u8, @splat('L'))).?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
+        entry.* = .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(&@as([connection.max_label_bytes]u8, @splat('L'))).?, .route = .chatgpt_device, .formats = .{ .fixed = .{ .codec = .@"openai-responses/2", .web_search = true } } };
     }
     var host_info: protocol.ResponseBuffer = .{};
     const worst_info: HostInfo = .{ .store = &escaped_store, .instance = @splat(0xff), .active_capacity = max, .intake_capacity = max, .descriptor_soft_limit = max, .started_at = max, .custody_occupied = max, .paused = false, .connections = &.{}, .doublewrite = null, .settings_digest = null };
@@ -602,7 +618,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     try worst_report.code.text.set(&@as([@import("failure_report.zig").max_part_bytes]u8, @splat(1)));
     try worst_report.message.text.set(&@as([@import("failure_report.zig").max_stored_bytes]u8, @splat(1)));
     const diagnostics = @import("diagnostic.zig");
-    const fact: diagnostics.Fact = .{ .cause = .{ .provider = .unsupported_output }, .effect = Worst.tag(diagnostics.Effect), .status = std.math.maxInt(u16), .declaration = std.math.maxInt(u16) };
+    const fact: diagnostics.Fact = .{ .cause = Worst.cause(diagnostics.Cause), .effect = Worst.tag(diagnostics.Effect), .status = std.math.maxInt(u16), .declaration = std.math.maxInt(u16) };
     const widest_row: @import("diagnostic_read.zig").Row = .{
         .decoder_reason = Worst.tag(@import("diagnostic_read.zig").DecoderReason),
         .subject = .{ .action = .{ .id = max, .occurrence = max, .edge = Worst.tag(@import("diagnostic_read.zig").ActionEdge) } },

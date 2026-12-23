@@ -38,12 +38,16 @@ pub const Input = struct {
 };
 
 const State = union(enum) {
+    prepared,
     active,
     init_failed: anyerror,
     done,
 
     const Event = union(enum) {
-        init_ok,
+        allocate_http,
+        prepared,
+        activate,
+        prepared_stdio: Ticket,
         init_failed: anyerror,
         ended,
         dropped,
@@ -51,7 +55,10 @@ const State = union(enum) {
 
     fn next(state: State, event: Event) State {
         return switch (event) {
-            .init_ok => if (state == .done) .active else state,
+            .allocate_http => .done,
+            .prepared => .prepared,
+            .activate => if (state == .prepared) .active else state,
+            .prepared_stdio => .prepared,
             .init_failed => |err| if (state == .done) .{ .init_failed = err } else state,
             .ended, .dropped => .done,
         };
@@ -79,6 +86,13 @@ pub const Ended = union(enum) { answer: result_text.Ended, stopped: bool };
 pub const Step = union(enum) { waiting, progress, ended: Ended };
 
 pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{OutOfMemory}!void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try self.prepare(gpa, arena.allocator(), input, now_ms);
+    self.activate(now_ms);
+}
+
+pub fn prepare(self: *Running, gpa: Allocator, arena: Allocator, input: Input, now_ms: u64) error{OutOfMemory}!void {
     self.* = .{
         .gpa = gpa,
         .request = &.{},
@@ -91,16 +105,10 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
         .task = if (input.request == .task) input.request.task else null,
     };
     errdefer self.deinit();
-    try self.open(input);
-}
-
-fn open(self: *Running, input: Input) error{OutOfMemory}!void {
-    var scratch: []u8 = &.{};
-    defer self.gpa.free(scratch);
     const prepared: ?Call.Prepared = switch (input.request) {
         .task => null,
         .call => |call| prepared: {
-            scratch = try self.gpa.alloc(u8, call.arguments.len);
+            const scratch = try arena.alloc(u8, call.arguments.len);
             break :prepared Call.prepare(.{ .name = call.name, .input_schema = call.input_schema, .arguments = call.arguments, .caller = call.caller }, scratch) catch |err| {
                 self.transition(.{ .init_failed = err });
                 return;
@@ -121,7 +129,7 @@ fn open(self: *Running, input: Input) error{OutOfMemory}!void {
                 }
             }
             try self.allocateHttp(input.storage, payload_bytes);
-            self.channel = .{ .http = undefined };
+            self.transition(.allocate_http);
             const http = &self.channel.http;
             const begun = switch (input.request) {
                 .call => http.init(.{ .server = server, .client = input.client, .id = input.id, .prepared = prepared.?, .request = self.request, .answer = self.answer }),
@@ -139,14 +147,24 @@ fn open(self: *Running, input: Input) error{OutOfMemory}!void {
                 .call => .{ .call = .{ .name = prepared.?.call.name, .arguments = prepared.?.call.arguments, .caller = prepared.?.call.caller } },
                 .task => |task| .{ .task = task },
             };
-            const ticket = connection.queueWithStorage(request, input.storage) catch |err| {
+            const ticket = connection.prepare(request, input.storage) catch |err| {
                 self.transition(.{ .init_failed = err });
                 return;
             };
-            self.channel = .{ .stdio = .{ .connection = connection, .id = ticket } };
+            return self.transition(.{ .prepared_stdio = .{ .connection = connection, .id = ticket } });
         },
     }
-    self.transition(.init_ok);
+    self.transition(.prepared);
+}
+
+pub fn activate(self: *Running, now_ms: u64) void {
+    self.deadline_ms = now_ms +| self.timeout_ms;
+    self.observed_ms = now_ms;
+    if (self.state == .prepared and self.channel == .stdio) {
+        const stream = self.channel.stdio;
+        stream.connection.activate(stream.id);
+    }
+    self.transition(.activate);
 }
 
 fn allocateHttp(self: *Running, storage: ?AnswerCapture.Storage, payload_bytes: usize) error{OutOfMemory}!void {
@@ -158,7 +176,12 @@ fn allocateHttp(self: *Running, storage: ?AnswerCapture.Storage, payload_bytes: 
 
 fn transition(self: *Running, event: State.Event) void {
     const next = State.next(self.state, event);
-    if (self.state == .active and next != .active) switch (self.channel) {
+    switch (event) {
+        .allocate_http => self.channel = .{ .http = undefined },
+        .prepared_stdio => |ticket| self.channel = .{ .stdio = ticket },
+        else => {},
+    }
+    if ((self.state == .active or self.state == .prepared) and next == .done) switch (self.channel) {
         .http => |*http| http.deinit(),
         .stdio => |stream| stream.connection.discard(stream.id, self.observed_ms),
     };
@@ -188,6 +211,11 @@ fn ready(descriptor: std.posix.pollfd) bool {
     return (std.posix.poll(&fds, 0) catch 0) != 0;
 }
 
+pub fn dispatch(self: *Running, now_ms: u64, outcome: *Step) bool {
+    outcome.* = self.step(now_ms, .write);
+    return outcome.* != .waiting or (self.channel == .http and self.channel.http.launched());
+}
+
 pub fn mayWrite(self: *const Running) bool {
     if (self.state != .active or self.task != null) return false;
     return switch (self.channel) {
@@ -207,7 +235,7 @@ fn deliveryLoss(self: *Running, cause: Cause, sent: bool, err: anyerror) Step {
 pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     self.observed_ms = now_ms;
     switch (self.state) {
-        .done => return .waiting,
+        .done, .prepared => return .waiting,
         .init_failed => |err| return self.deliveryLoss(if (trigger == .stop) .stop else .arrival, false, err),
         .active => {},
     }
@@ -286,6 +314,21 @@ fn finishAnswer(self: *Running, ending: result_text.Ending) Step {
 fn finish(self: *Running, ending: Ended) Step {
     self.transition(.ended);
     return .{ .ended = ending };
+}
+
+test "EXR-118 launch arbitration keeps an HTTP call inert until activation and releases a revoked preparation" {
+    const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const running = try gpa.create(Running);
+    defer gpa.destroy(running);
+    try running.prepare(gpa, arena.allocator(), testInput(transport, 1), 0);
+    defer running.deinit();
+    try std.testing.expect(!running.mayWrite());
+    try std.testing.expect(running.step(1, .write) == .waiting);
+    try std.testing.expect(!running.channel.http.launched());
 }
 
 test "EXR-118 a call dropped while active is released: the peer sees it close and the stream is done" {

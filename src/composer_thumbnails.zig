@@ -156,7 +156,7 @@ fn testImage(format: @import("input_media.zig").Format, seed: u8) Held {
     return .{ .digest = @splat(seed), .media = .{ .format = format, .width = 3, .height = 2 } };
 }
 
-test "composer thumbnails upload each held PNG once, skip JPEG and plain terminals, and forget what is no longer held" {
+test "composer thumbnails upload each held PNG once, skip other formats and plain terminals, and forget what is no longer held" {
     const gpa = std.testing.allocator;
     var terminal: FakeTerminal = .{};
     defer terminal.forgotten.deinit(gpa);
@@ -165,12 +165,13 @@ test "composer thumbnails upload each held PNG once, skip JPEG and plain termina
     const b = testImage(.png, 2);
     const jpeg = testImage(.jpeg, 3);
 
-    const first = thumbnails.reconcile(gpa, &.{ a, jpeg, a }, &terminal, good_files);
+    const first = thumbnails.reconcile(gpa, &.{ a, jpeg, a, testImage(.gif, 4), testImage(.webp, 5) }, &terminal, good_files);
     try std.testing.expectEqual(1, terminal.uploads);
     try std.testing.expectEqual(1, first[0].?.id);
     try std.testing.expectEqual(null, first[1]);
     try std.testing.expectEqual(1, first[2].?.id);
     try std.testing.expectEqual(null, first[3]);
+    try std.testing.expectEqual(null, first[4]);
 
     _ = thumbnails.reconcile(gpa, &.{ a, jpeg, a }, &terminal, good_files);
     const second = thumbnails.reconcile(gpa, &.{ a, b }, &terminal, good_files);

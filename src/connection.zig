@@ -60,14 +60,8 @@ pub const Endpoint = struct {
     }
 };
 
-pub const Match = union(enum) {
-    all,
-    native,
-    ids: []const []const u8,
-};
-
 pub const Assignment = struct {
-    models: Match,
+    models: []const []const u8,
     family: Family,
 };
 
@@ -397,10 +391,12 @@ fn validPath(text: []const u8) bool {
     return true;
 }
 
-pub const ModelFacts = struct {
-    id: []const u8,
-    native_family: ?Family,
-};
+pub fn formatFor(c: *const Connection, model: []const u8) Endpoint {
+    for (c.assign) |rule| {
+        if (matches(rule.models, model)) return c.endpointFor(rule.family).?;
+    }
+    return c.formats[0];
+}
 
 pub const Resolved = struct {
     codec: Codec,
@@ -412,16 +408,7 @@ pub const Resolved = struct {
     }
 };
 
-pub fn resolve(c: *const Connection, model: ModelFacts, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
-    return resolveEndpoint(c, choose(c, model), buffer);
-}
-
-pub fn resolveOnly(c: *const Connection, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
-    return resolveEndpoint(c, c.only(), buffer);
-}
-
-fn resolveEndpoint(c: *const Connection, selected: ?Endpoint, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
-    const endpoint = selected orelse return error.AmbiguousFormat;
+pub fn resolveEndpoint(c: *const Connection, endpoint: Endpoint, buffer: []u8) error{ NoSpaceLeft, InvalidBaseUrl }!Resolved {
     return .{
         .codec = endpoint.dialect,
         .web_search = endpoint.web_search,
@@ -435,26 +422,6 @@ pub fn previewRequestUrl(buffer: []u8, base: []const u8, path: []const u8, keyle
     return joinUnder(buffer, base, path, cleartext) catch null;
 }
 
-fn choose(c: *const Connection, model: ModelFacts) ?Endpoint {
-    for (c.assign) |assignment| {
-        if (covers(assignment.models, model, assignment.family)) return c.endpointFor(assignment.family);
-    }
-    if (model.native_family) |native| {
-        if (c.endpointFor(native)) |endpoint| return endpoint;
-    }
-    return c.only();
-}
-
-fn covers(models: Match, model: ModelFacts, family: Family) bool {
-    return switch (models) {
-        .all => true,
-        .native => model.native_family == family,
-        .ids => |patterns| for (patterns) |pattern| {
-            if (globMatch(pattern, model.id)) break true;
-        } else false,
-    };
-}
-
 fn joinUnder(buffer: []u8, base: []const u8, path: []const u8, cleartext: endpoint_value.Cleartext) error{ NoSpaceLeft, InvalidBaseUrl }![]const u8 {
     var fixed: std.heap.FixedBufferAllocator = .init(buffer);
     return endpoint_value.endpointUnder(fixed.allocator(), base, path, cleartext) catch |err| switch (err) {
@@ -464,7 +431,10 @@ fn joinUnder(buffer: []u8, base: []const u8, path: []const u8, cleartext: endpoi
 }
 
 pub fn allows(c: *const Connection, id: []const u8) bool {
-    const patterns = c.models.allow orelse return true;
+    return matches(c.models.allow orelse return true, id);
+}
+
+fn matches(patterns: []const []const u8, id: []const u8) bool {
     for (patterns) |pattern| {
         if (globMatch(pattern, id)) return true;
     }
@@ -778,14 +748,13 @@ const Parser = struct {
         };
     }
 
-    fn match(self: *Parser, value: std.json.Value) Error!Match {
+    fn match(self: *Parser, value: std.json.Value) Error![]const []const u8 {
         switch (value) {
             .string => |string| {
-                if (std.mem.eql(u8, string, "all")) return .all;
-                if (std.mem.eql(u8, string, "native")) return .native;
+                if (std.mem.eql(u8, string, "all")) return &.{"*"};
                 return self.refuse(.unknown_value, "models");
             },
-            .array => return .{ .ids = try self.listOf([]const u8, value, "models", pattern) },
+            .array => return self.listOf([]const u8, value, "models", pattern),
             else => return self.refuse(.wrong_type, "models"),
         }
     }
@@ -912,6 +881,7 @@ test "parse refuses each malformed field with its reason and field" {
         .{ .from = "\"headers\": []", .to = "\"headers\": [{\"name\": \"x-team\", \"from\": {\"kind\": \"literal\", \"value\": \"\"}}]", .reason = .invalid_text, .field = "value" },
         .{ .from = "\"headers\": []", .to = "\"headers\": [{\"name\": \"x-team\", \"from\": {\"kind\": \"env\"}}]", .reason = .unknown_value, .field = "kind" },
         .{ .from = "\"assign\": []", .to = "\"assign\": [{\"models\": \"everything\", \"family\": \"responses\"}]", .reason = .unknown_value, .field = "models" },
+        .{ .from = "\"assign\": []", .to = "\"assign\": [{\"models\": \"native\", \"family\": \"responses\"}]", .reason = .unknown_value, .field = "models" },
         .{ .from = "\"assign\": []", .to = "\"assign\": [{\"models\": [\"claude-*\"], \"family\": \"messages\", \"x\": 1}]", .reason = .unknown_field, .field = "x" },
         .{ .from = "\"assign\": []", .to = "\"assign\": [", .reason = .malformed_json, .field = "" },
     };
@@ -1092,7 +1062,7 @@ test "a keyless connection is served only at a loopback base URL" {
     connection.credential = .none;
     connection.base_url = "http://localhost:42069/v1";
     var buffer: [256]u8 = undefined;
-    const resolved = try resolve(&connection, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
+    const resolved = try resolveEndpoint(&connection, connection.only().?, &buffer);
     try std.testing.expectEqualStrings("http://localhost:42069/v1/responses", resolved.url);
 }
 
@@ -1223,7 +1193,7 @@ test "validate refuses an assignment to a family the connection does not speak" 
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var connection = try testOk(arena.allocator(), base_document);
-    connection.assign = &.{.{ .models = .all, .family = .messages }};
+    connection.assign = &.{.{ .models = &.{"*"}, .family = .messages }};
     try std.testing.expectEqual(Refusal.Reason.assignment_without_format, validate(&connection, noHostFields).?.reason);
 }
 
@@ -1257,97 +1227,50 @@ test "validate refuses reserved and repeated headers" {
     try std.testing.expectEqual(Refusal.Reason.duplicate_header, validate(&connection, noHostFields).?.reason);
 }
 
-test "resolve takes the first assignment that covers the model" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var connection = try testOk(arena.allocator(), base_document);
-    connection.formats = &.{
-        .{ .family = .responses, .dialect = .@"openai-responses/3", .web_search = false },
-        .{ .family = .messages, .dialect = .@"anthropic-messages/1", .web_search = false },
-    };
-    const rule_ids = [_][]const u8{ "gpt-5.1", "claude-*" };
-    connection.assign = &.{
-        .{ .models = .{ .ids = &rule_ids }, .family = .messages },
-        .{ .models = .all, .family = .responses },
-    };
-    var buffer: [256]u8 = undefined;
-
-    const gpt = try resolve(&connection, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
-    try std.testing.expectEqual(Family.messages, gpt.family());
-    const claude = try resolve(&connection, .{ .id = "claude-x", .native_family = null }, &buffer);
-    try std.testing.expectEqual(Family.messages, claude.family());
-    const other = try resolve(&connection, .{ .id = "other", .native_family = .messages }, &buffer);
-    try std.testing.expectEqual(Family.responses, other.family());
-    try std.testing.expectEqual(Codec.@"openai-responses/3", other.codec);
-}
-
-test "resolve uses the model's own family when this connection speaks it" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var connection = try testOk(arena.allocator(), base_document);
-    connection.formats = &.{
-        .{ .family = .responses, .dialect = .@"openai-responses/2", .web_search = true },
-        .{ .family = .messages, .dialect = .@"anthropic-messages/1", .web_search = false },
-    };
-    connection.assign = &.{.{ .models = .native, .family = .messages }};
-    var buffer: [256]u8 = undefined;
-
-    const claude = try resolve(&connection, .{ .id = "claude-sonnet-4.5", .native_family = .messages }, &buffer);
-    try std.testing.expectEqual(Family.messages, claude.family());
-    try std.testing.expectEqualStrings("https://gateway.example/v1/messages", claude.url);
-    const gpt = try resolve(&connection, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
-    try std.testing.expectEqual(Family.responses, gpt.family());
-    try std.testing.expectEqual(Codec.@"openai-responses/2", gpt.codec);
-}
-
-test "resolveOnly preserves a custom messages path and refuses model-dependent routing" {
+test "formatFor takes the first matching assignment or the first listed format" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var connection = try testOk(arena.allocator(), base_document);
     const responses = connection.formats[0];
+    const messages: Endpoint = .{ .family = .messages, .dialect = .@"anthropic-messages/1", .web_search = false };
+    const formats = [_]Endpoint{ messages, responses };
+    const rules = [_]Assignment{
+        .{ .models = &.{ "exact", "group-*" }, .family = .responses },
+        .{ .models = &.{"group-special"}, .family = .messages },
+    };
+    const Case = struct { model: []const u8, want: Endpoint, listed: []const Endpoint, assign: []const Assignment };
+    for ([_]Case{
+        .{ .model = "exact", .want = responses, .listed = &formats, .assign = &rules },
+        .{ .model = "exactly", .want = messages, .listed = &formats, .assign = &rules },
+        .{ .model = "group-x", .want = responses, .listed = &formats, .assign = &rules },
+        .{ .model = "group-special", .want = responses, .listed = &formats, .assign = &rules },
+        .{ .model = "other", .want = messages, .listed = &formats, .assign = &.{} },
+        .{ .model = "other", .want = responses, .listed = formats[1..], .assign = &.{} },
+    }) |case| {
+        connection.formats = case.listed;
+        connection.assign = case.assign;
+        try std.testing.expectEqualDeep(case.want, formatFor(&connection, case.model));
+    }
+}
+
+test "resolveEndpoint preserves a custom messages path" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const connection = try testOk(arena.allocator(), base_document);
     const messages: Endpoint = .{ .family = .messages, .dialect = .@"anthropic-messages/1", .path = "/custom/messages", .web_search = false };
-    connection.formats = &.{messages};
     var buffer: [256]u8 = undefined;
-    const served = try resolveOnly(&connection, &buffer);
+    const served = try resolveEndpoint(&connection, messages, &buffer);
     try std.testing.expectEqual(Family.messages, served.family());
     try std.testing.expectEqual(messages.dialect, served.codec);
     try std.testing.expectEqualStrings("https://gateway.example/v1/custom/messages", served.url);
-    try std.testing.expectError(error.NoSpaceLeft, resolveOnly(&connection, buffer[0..1]));
-
-    connection.formats = &.{ messages, responses };
-    try std.testing.expectError(error.AmbiguousFormat, resolveOnly(&connection, &buffer));
-    const routed = try resolve(&connection, .{ .id = "example", .native_family = .responses }, &buffer);
-    try std.testing.expectEqual(Family.responses, routed.family());
+    try std.testing.expectError(error.NoSpaceLeft, resolveEndpoint(&connection, messages, buffer[0..1]));
 }
 
-test "resolve uses the only family a connection speaks, for any model" {
+test "resolveEndpoint joins the base URL and the family path with and without /v1" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var connection = try testOk(arena.allocator(), base_document);
     var buffer: [256]u8 = undefined;
-    const resolved = try resolve(&connection, .{ .id = "unknown-model", .native_family = null }, &buffer);
-    try std.testing.expectEqual(Family.responses, resolved.family());
-    try std.testing.expectEqual(Codec.@"openai-responses/3", resolved.codec);
-}
-
-test "resolve refuses a model with no rule, no known family and two families spoken" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var connection = try testOk(arena.allocator(), base_document);
-    connection.formats = &.{
-        .{ .family = .responses, .dialect = .@"openai-responses/3", .web_search = false },
-        .{ .family = .messages, .dialect = .@"anthropic-messages/1", .web_search = false },
-    };
-    var buffer: [256]u8 = undefined;
-    try std.testing.expectError(error.AmbiguousFormat, resolve(&connection, .{ .id = "unknown-model", .native_family = null }, &buffer));
-}
-
-test "resolve joins the base URL and the family path with and without /v1" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var connection = try testOk(arena.allocator(), base_document);
-    var buffer: [256]u8 = undefined;
-    const model: ModelFacts = .{ .id = "gpt-5.1", .native_family = .responses };
 
     for ([_]struct { base: []const u8, url: []const u8 }{
         .{ .base = "https://gateway.example/v1", .url = "https://gateway.example/v1/responses" },
@@ -1356,17 +1279,17 @@ test "resolve joins the base URL and the family path with and without /v1" {
         .{ .base = "https://gateway.example/openai/v1/", .url = "https://gateway.example/openai/v1/responses" },
     }) |case| {
         connection.base_url = case.base;
-        const resolved = try resolve(&connection, model, &buffer);
+        const resolved = try resolveEndpoint(&connection, connection.only().?, &buffer);
         try std.testing.expectEqualStrings(case.url, resolved.url);
     }
 
     connection.base_url = "https://gateway.example";
     connection.formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/3", .path = "/openai/responses", .web_search = false }};
-    const overridden = try resolve(&connection, model, &buffer);
+    const overridden = try resolveEndpoint(&connection, connection.only().?, &buffer);
     try std.testing.expectEqualStrings("https://gateway.example/openai/responses", overridden.url);
 
     var small: [8]u8 = undefined;
-    try std.testing.expectError(error.NoSpaceLeft, resolve(&connection, model, &small));
+    try std.testing.expectError(error.NoSpaceLeft, resolveEndpoint(&connection, connection.only().?, &small));
 }
 
 test "globs match whole ids, with * for any run of bytes" {
@@ -1469,17 +1392,12 @@ pub const Connections = struct {
     pub fn unserved(self: *const Connections) ?Unserved {
         for (self.entries) |*entry| {
             const name = entry.value.name.slice();
-            const format = entry.value.only() orelse return .{ .name = name, .field = "formats", .why = "this Rui version serves exactly one format" };
-            if (format.web_search and format.family != .responses) return .{ .name = name, .field = "formats", .why = "web search is served only with a responses format" };
+            for (entry.value.formats) |format| {
+                if (format.web_search and format.family != .responses) return .{ .name = name, .field = "formats", .why = "web search is served only with a responses format" };
+            }
             if (entry.value.headers.len > max_extra_headers) return .{ .name = name, .field = "headers", .why = "this Rui version serves at most 4 extra headers" };
             for (entry.value.headers) |header| {
                 if (header.from == .claim) return .{ .name = name, .field = "headers", .why = "this Rui version serves only literal extra headers" };
-            }
-            switch (entry.value.credential) {
-                .key => {},
-                .oauth => if (format.dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential", .why = "an oauth sign-in is served only with the openai-responses/3 dialect" },
-                .@"openai-device" => if (format.dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential", .why = "an openai-device sign-in is served only with the openai-responses/2 dialect" },
-                .none => {},
             }
         }
         return null;
