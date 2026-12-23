@@ -9,7 +9,7 @@ const ContentCopy = @import("domain/content.zig").ContentCopy;
 const Faults = store_core.Faults;
 const rsql = @import("rsql.zig");
 const metrics = @import("engine/mysql_metrics.zig");
-const engine = @import("engine.zig");
+
 const creation = @import("domain/creation.zig");
 const Queue = @import("queue.zig").Queue;
 
@@ -112,6 +112,12 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
 
         fn transacts(comptime what: []const u8) void {
             if (commit != .transaction) @compileError("only a transaction " ++ what);
+        }
+
+        pub fn readFits(r: *Self, comptime S: type, args: S.Args) !bool {
+            const core = r.get();
+            std.debug.assert(!core.inside());
+            return core.reader.readFits(S, args);
         }
 
         pub fn read(r: *Self, comptime S: type, args: S.Args, destination: *S.Result) void {
@@ -298,6 +304,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         pub fn settlementBatch(r: *Self) @typeInfo(@TypeOf(Lane.settlementBatch)).@"fn".return_type.? {
             transacts("leases the settlement scratch");
             return r.get().writer.lane.settlementBatch();
+        }
+
+        pub fn pendingLaunch(r: *Self, session: []const u8) ?@import("../attempt.zig").LaunchBinding {
+            transacts("checks pending launch");
+            return r.get().writer.lane.pendingLaunch(session);
         }
 
         pub fn canStartBash(r: *Self, capacity: @typeInfo(@TypeOf(Lane.canStartBash)).@"fn".param_types[1].?) bool {
@@ -572,75 +583,26 @@ pub fn Run(comptime T: type) type {
             return outcome;
         }
 
-        pub fn setItem(r: *Self, target: *store_core.Lane, t: *T, input: *const T.Input, faults: Faults) Queue.SetItem {
-            t.* = .{ .input = input.* };
-            r.answer = error.StoreFenced;
-            r.t = t;
-            r.core.faults = faults;
-            const Hooks = struct {
-                fn enter(item: *Queue.SetItem) bool {
-                    const self: *Self = @ptrCast(@alignCast(item.run));
-                    const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
-                    const item_t = self.t;
-                    const item_faults = self.core.faults;
-                    self.enter(lane, item_t, item_faults) catch |err| {
-                        self.answer = err;
-                        return false;
-                    };
-                    return true;
-                }
-
-                fn end(item: *Queue.SetItem) void {
-                    const self: *Self = @ptrCast(@alignCast(item.run));
-                    if (item.began) self.answer = self.leave(self.outcome);
-                }
-
-                fn rerun(item: *Queue.SetItem) void {
-                    const self: *Self = @ptrCast(@alignCast(item.run));
-                    const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
-                    const item_input: *const T.Input = @ptrCast(@alignCast(item.input.?));
-                    const item_faults = self.core.faults;
-                    self.answer = apply(lane, T, item_input.*, item_faults);
-                }
+        pub fn beginUnit(r: *Self, lane: *store_core.Lane, t: *T, faults: Faults) bool {
+            r.enter(lane, t, faults) catch |err| {
+                r.answer = err;
+                return false;
             };
-            const m: engine.Member = .of(Self, r, &target.engine);
-            return .{ .context = target, .run = r, .input = input, .begin = &Hooks.enter, .end = &Hooks.end, .rerun = &Hooks.rerun, .advance = m.advance, .answered = m.answered, .awaitAnswer = m.awaitAnswer };
+            return true;
         }
 
-        pub fn setAnswer(r: *const Self, item: Queue.SetItem) Answer {
-            return if (item.completion.lost()) Queue.lostAnswer(Answer, r.answer) else r.answer;
+        pub fn finishUnit(r: *Self) void {
+            if (T.commit != .none) {
+                r.answer = r.leave(r.outcome);
+            } else {
+                r.deinit();
+                r.answer = r.entry.finishRead(T, r.t, r.outcome);
+                r.entry.release();
+            }
         }
 
-        pub fn readItem(r: *Self, target: *store_core.Lane, t: *T) Queue.SetItem {
-            comptime std.debug.assert(T.commit == .none);
-            const Hooks = struct {
-                fn enter(item: *Queue.SetItem) bool {
-                    const self: *Self = @ptrCast(@alignCast(item.run));
-                    const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
-                    const item_t = self.t;
-                    self.enter(lane, item_t, .{}) catch |err| {
-                        self.answer = err;
-                        return false;
-                    };
-                    return true;
-                }
-
-                fn end(item: *Queue.SetItem) void {
-                    const self: *Self = @ptrCast(@alignCast(item.run));
-                    if (!item.began) return;
-                    self.deinit();
-                    self.answer = self.entry.finishRead(T, self.t, self.outcome);
-                    self.entry.release();
-                }
-            };
-            r.t = t;
-            r.core.faults = .{};
-            const m: engine.Member = .of(Self, r, &target.engine);
-            return .{ .context = target, .run = r, .begin = &Hooks.enter, .end = &Hooks.end, .advance = m.advance, .answered = m.answered, .awaitAnswer = m.awaitAnswer };
-        }
-
-        pub fn member(r: *Self) engine.Member {
-            return .of(Self, r, &r.laneOf().engine);
+        pub fn provenAnswer(r: *const Self, lost: bool) Answer {
+            return if (lost) Queue.lostAnswer(Answer, r.answer) else r.answer;
         }
 
         pub fn settled(r: *Self) bool {

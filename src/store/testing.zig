@@ -377,6 +377,10 @@ pub const HistoryStats = enum {
         try mysql_testing.analyzeTables(storage);
     }
 
+    pub fn reopenPublications(storage: *Store) !void {
+        if (storage.kind() == .mysql) try mysql_testing.reopenPublications(storage);
+    }
+
     pub fn restore(storage: *Store) void {
         if (storage.kind() == .mysql) mysql_testing.historyStatistics(storage, false) catch @panic("failed to restore table statistics defaults");
     }
@@ -520,6 +524,18 @@ pub const TestingStoreOptions = struct {
 
 pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
+pub const LaneMessage = store_core.LaneMessage;
+
+pub fn openLiveMysqlLanes(storage: *Store, tmp: *std.testing.TmpDir) !void {
+    if (store_core.compiled_lanes < 2 or !try mysql_testing.available()) return error.SkipZigTest;
+    try testingStoreLanes(&.{ .engine = .mysql }, storage, tmp, std.testing.io);
+}
+
+pub fn loseMysqlGroupOn(storage: *Store, lane: *store_core.Lane) !void {
+    try interruptMysqlGroupOn(storage, lane, 9000500);
+    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(mysql_testing.insertHeld, lane, .{@as(u64, 9000501)}));
+    try std.testing.expect(storage.redoPending());
+}
 
 pub fn interruptMysqlGroup(storage: *Store) !void {
     try interruptMysqlGroupOn(storage, storage.testingLane(), 9000500);
@@ -1800,6 +1816,16 @@ pub fn configureTestSession(
 
 pub fn homeDraws(count: u8) usize {
     return 64 * @as(usize, count);
+}
+
+pub fn pickHomeTool(unit: *@import("lane_unit.zig").Unit) !?action_domain.CoreWork {
+    const capacity = action_domain.Capacity.fromFree(1, true);
+    try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = capacity } }));
+    while (!unit.advance()) unit.awaitForTesting();
+    try unit.completion().survey;
+    try std.testing.expect(try unit.submit(.{ .pick_core = capacity }));
+    while (!unit.advance()) unit.awaitForTesting();
+    return unit.completion().core_pick;
 }
 
 pub fn configureTestSessionHomedOn(storage: *Store, home: u8, count: u8, prefix: []const u8) !protocol.Bounded(protocol.max_session_bytes) {

@@ -443,6 +443,46 @@ fn runningInput(connection: *Connection, args: []const u8) Running.Input {
     };
 }
 
+test "launch arbitration keeps prepared stdio inert and revokes blocked writes without retaining frames" {
+    const connection = try begin(probe_script ++
+        \\IFS= read -r call || exit 13
+        \\case "$call" in *'"id":5,"method":"tools/call"'*) ;; *) exit 14 ;; esac
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"ok":true}}'
+    , null, 21);
+    defer connection.deinit();
+    try ready(connection);
+    var used: std.atomic.Value(u64) = .init(0);
+    var input = runningInput(connection, "{}");
+    input.storage = .{ .io = testing.io, .directory = ".", .action = 1, .budget = .{ .used = &used, .limit = 65536 } };
+    for ([_]bool{ false, true }) |activate| {
+        const blocker = if (activate) try queueCall(connection, "{}") else null;
+        var running: Running = undefined;
+        {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            try running.prepare(testing.allocator, arena.allocator(), input, 0);
+        }
+        errdefer running.deinit();
+        const charge = used.load(.acquire);
+        try testing.expect(charge > 0);
+        try testing.expect(!connection.mayAdvanceCall(running.channel.stdio.id));
+        connection.step(0);
+        if (blocker) |ticket| {
+            running.activate(1);
+            try testing.expectEqual(charge, used.load(.acquire));
+            try testing.expectEqual(Running.Step.waiting, running.step(1, .write));
+            try testing.expectEqualDeep(Running.Ended{ .stopped = false }, running.step(1, .stop).ended);
+            connection.discard(ticket, 1);
+        }
+        running.deinit();
+        try testing.expectEqual(0, used.load(.acquire));
+        try testing.expect(!connection.hasTickets());
+    }
+    const next = try queueCall(connection, "{}");
+    try dispatch(connection, next);
+    try expectReply(connection, next, "{\"ok\":true}");
+}
+
 test "MCP shared call settles unsent stop, partial stop, and a reply already received before stop" {
     const connection = try begin(probe_script ++
         \\IFS= read -r call && IFS= read -r list || exit 13

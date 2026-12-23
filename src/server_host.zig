@@ -309,6 +309,7 @@ pub const Lifecycle = struct {
     turns_paused: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(Stop) = .init(.unasked),
     drain_until_ns: std.atomic.Value(u64) = .init(0),
+    homes_started: std.Io.Event = .unset,
     dispatch_wake: DispatchWake = .{},
     testing_wait: if (@import("builtin").is_test) ?struct { context: *anyopaque, run: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     intake_wake: ?std.posix.fd_t = null,
@@ -459,6 +460,16 @@ pub const Lifecycle = struct {
         self.lease.recordStop(record.text()) catch |err| stderr.print("rui: stop record not written: {s}\n", .{@errorName(err)});
     }
 
+    pub fn tryLaunch(self: *Lifecycle) !void {
+        if (!self.launch_mutex.tryLock()) return error.LaunchDeferred;
+        errdefer self.endLaunch();
+        if (!self.launchAllowed()) return error.HostDispatchSuppressed;
+    }
+
+    pub fn endLaunch(self: *Lifecycle) void {
+        self.launch_mutex.unlock(self.io);
+    }
+
     pub fn withEffectLaunch(self: *Lifecycle, context: anytype, comptime launch: anytype) !void {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
@@ -521,6 +532,16 @@ pub const Lifecycle = struct {
 
     pub fn setTurnsPaused(self: *Lifecycle, paused: bool) void {
         self.turns_paused.store(paused, .release);
+    }
+
+    pub fn finishHomeStartup(self: *Lifecycle) void {
+        if (!self.homes_started.isSet()) self.homes_started.set(self.io);
+    }
+
+    pub fn awaitHomes(self: *Lifecycle, storage: *store_module.Store) !void {
+        if (storage.lanes().len == 1) return;
+        self.homes_started.waitUncancelable(self.io);
+        for (storage.lanes()) |*lane| if (!lane.acceptsClients()) return error.MultiLaneDispatchUnavailable;
     }
 
     pub fn dispatchSender(self: *Lifecycle) DispatchWake.Sender {
@@ -1687,8 +1708,12 @@ test "SH-125 an effect launch runs only while open, is refused in every other ph
         try std.testing.expectEqual(row.runs, lifecycle.launchAllowed());
         var calls: usize = 0;
         if (row.runs) {
+            try lifecycle.tryLaunch();
+            try std.testing.expectError(error.LaunchDeferred, lifecycle.tryLaunch());
+            lifecycle.endLaunch();
             try lifecycle.withEffectLaunch(&calls, Launch.run);
         } else {
+            try std.testing.expectError(error.HostDispatchSuppressed, lifecycle.tryLaunch());
             try std.testing.expectError(error.HostDispatchSuppressed, lifecycle.withEffectLaunch(&calls, Launch.run));
         }
         try std.testing.expectEqual(@as(usize, if (row.runs) 1 else 0), calls);

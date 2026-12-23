@@ -11,8 +11,8 @@ const tree = @import("domain/tree_mail.zig");
 const creation = @import("domain/creation_mail.zig");
 const commands = @import("domain/command.zig");
 const mail_seat = @import("mail_seat.zig");
-const codec = @import("domain/frozen_creation.zig");
 const content = @import("domain/content.zig");
+const capture = @import("domain/mail_capture.zig");
 const Capture = @import("domain/skills.zig").MessageCapture;
 const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
@@ -37,6 +37,13 @@ pub const Round = struct {
     pass: ready.Pass = .{},
     work: Work = .{},
 };
+
+const Route = enum { edge, child, peer };
+fn classify(head: anytype) Route {
+    if (head.kind == .owed or (head.kind == .reply and head.value == .small and head.value.small == .gone)) return .edge;
+    if (head.kind == .create or (head.kind == .reply and head.value == .small and head.value.small == .bytes and !commands.MessageDelivery.isReply(head.value.small.bytes))) return .child;
+    return .peer;
+}
 
 pub const Work = struct {
     outcomes: [ready.credit]ready.Outcome = @splat(.empty),
@@ -72,18 +79,22 @@ pub const Work = struct {
             const slot = base + i;
             const head = preview[i] orelse continue;
             const one = keys[i..][0..1];
-            if (head.kind == .owed or (head.kind == .reply and head.value == .small and head.value.small == .gone)) {
-                slots[edges.len] = slot;
-                edges.keys[edges.len] = key;
-                edges.len += 1;
-            } else if (head.kind == .create or (head.kind == .reply and head.value == .small and head.value.small == .bytes and !commands.MessageDelivery.isReply(head.value.small.bytes))) {
-                self.record(slot, (try receiveWrite(db, creation.Hook, one, &self.create, faults))[0]);
-                wrote = true;
-            } else {
-                const captured = if (bind != null and bindings[i] != null) try bind.?(arena.allocator(), db, &key.target, bindings[i].?) else null;
-                var hook: tree.Hook = .{ .served = db.servedSet(), .captured = if (captured) |*value| value else prepared };
-                self.record(slot, (try receiveWrite(db, tree.Hook, one, &hook, faults))[0]);
-                wrote = true;
+            switch (classify(head)) {
+                .edge => {
+                    slots[edges.len] = slot;
+                    edges.keys[edges.len] = key;
+                    edges.len += 1;
+                },
+                .child => {
+                    self.record(slot, (try receiveWrite(db, creation.Hook, one, &self.create, faults))[0]);
+                    wrote = true;
+                },
+                .peer => {
+                    const captured = if (bind != null and bindings[i] != null) try bind.?(arena.allocator(), db, &key.target, bindings[i].?) else null;
+                    var hook: tree.Hook = .{ .served = db.servedSet(), .captured = if (captured) |*value| value else prepared };
+                    self.record(slot, (try receiveWrite(db, tree.Hook, one, &hook, faults))[0]);
+                    wrote = true;
+                },
             }
         }
         if (edges.len != 0) {
@@ -95,17 +106,14 @@ pub const Work = struct {
         return wrote;
     }
 
+    pub fn delivered(self: *const Work) !@FieldType(Birth.Event, "delivered") {
+        if (self.outcomes[0] == .blocked) return error.CorruptStore;
+        return .{ .token = if (self.count == 0) null else self.tokens[0], .result = self.create.result };
+    }
+
     pub fn forget(self: *Work, db: *Store) !void {
         if (self.count == 0) return;
         try forgetWrite(db, self.tokens[0..self.count]);
-    }
-
-    pub fn headBlocked(self: *const Work) bool {
-        return self.outcomes[0] == .blocked;
-    }
-
-    pub fn headMatches(self: *const Work, id: u64) bool {
-        return self.count != 0 and self.tokens[0].address.id == id;
     }
 };
 
@@ -148,6 +156,11 @@ fn enterStage(db: *Store, round: *Round, next: Stage, prove: bool) !void {
     round.stage = next;
 }
 
+fn noteDrain(state: *core.MailState, result: tree.Drain.Result) bool {
+    if (result == .blocked) state.results_waiting = true;
+    return result == .admitted;
+}
+
 fn discover(db: *Store, round: *Round) !void {
     const self = db.mailState();
     const generation = db.settledGeneration();
@@ -167,7 +180,7 @@ fn discover(db: *Store, round: *Round) !void {
             const binding = if (round.bind != null) try db.queue().run(heldBindingHeld, db.bindTo(&target.ref), .{ target, arena.allocator() }) else null;
             const captured = if (binding) |value| try round.bind.?(arena.allocator(), db, &target.ref, value) else null;
             const result = try db.queue().write(drainResultHeld, db.bindTo(&target.ref), .{ target, if (captured) |*value| value else round.prepared, round.faults });
-            if (result == .admitted) round.drained = true else self.results_waiting = true;
+            if (noteDrain(self, result)) round.drained = true;
         }
         self.held = if (count < page.len) page.targets[count - 1].ref else page.after;
     }
@@ -326,13 +339,9 @@ pub fn heldBindingHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Alloc
 }
 
 fn resultBinding(a: *Reader, handle: content.Field.Present, arena: std.mem.Allocator) !?Store.MailBinding {
-    const meta = handle.metadata;
-    if (!meta.private or meta.form != 0 or meta.byte_length == 0 or meta.byte_length > 2048) return error.CorruptStore;
-    const bytes = try arena.alloc(u8, meta.byte_length);
+    const bytes = try arena.alloc(u8, try capture.resultLength(handle));
     try a.readRaw(handle.content_id, 0, bytes);
-    if (!std.mem.eql(u8, &@import("../content_string.zig").digest(bytes), &meta.digest)) return error.CorruptStore;
-    const frame = try codec.decode(arena, bytes, commands.FrozenResult);
-    const payload = try commands.endingPayload(&frame.facts);
+    const payload = try capture.result(arena, handle, bytes);
     if (!payload.wakes) return null;
     const answer = payload.answer orelse return .workspace_only;
     var saved: content.Import = .{ .length = answer.length, .digest = answer.digest, .private = false };
@@ -352,8 +361,7 @@ pub fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Sc
         if (!item.fresh) continue;
         switch (item.kind) {
             .message => {
-                if (item.value != .small or item.value.small != .bytes) return error.CorruptStore;
-                const request = try codec.decode(arena, item.value.small.bytes, commands.MessagePost);
+                const request = try capture.message(arena, item);
                 binding.* = .{ .stored = .{ .length = request.length, .digest = request.digest } };
             },
             .ending, .input => {
@@ -397,3 +405,429 @@ fn forgetWrite(db: *Store, tokens: []const mail.DeliveryToken) !void {
         try db.queue().write(forgetMailHeld, lane, .{batch[0..len]});
     }
 }
+
+const Delivery = struct {
+    child: creation.Hook = .{},
+    served: *const @import("../provider_route.zig").Served,
+    peer: tree.Hook = undefined,
+    creating: bool = false,
+
+    pub fn cleanupGone(_: *Delivery, kind: protocol.Kind) bool {
+        return kind == .message or kind == .reply;
+    }
+
+    pub fn decide(self: *Delivery, envelope: mail.Envelope) !mail.Effect {
+        self.creating = classify(envelope) == .child;
+        if (self.creating) return self.child.decide(envelope);
+        if (envelope.gone and !self.peer.cleanupGone(envelope.kind)) return .{ .apply = null };
+        return self.peer.decide(envelope);
+    }
+
+    pub fn stage(self: *Delivery, r: anytype, batch: mail.Batch, ran: ?mail.Stage) !mail.Stage {
+        if (self.creating) return self.child.stage(r, batch, ran);
+        const item = &batch.items()[0];
+        if (item.gone and !self.peer.cleanupGone(item.kind)) return .done;
+        return self.peer.stage(r, batch, ran);
+    }
+
+    pub fn announced(self: *const Delivery, envelope: *const mail.Envelope) ?core.Announcement {
+        return self.child.announced(envelope);
+    }
+
+    pub fn committed(self: *Delivery, count: usize) void {
+        if (self.creating) self.child.committed(count) else self.peer.committed(count);
+    }
+};
+
+fn MailJob(comptime T: type) type {
+    return struct {
+        t: T,
+        run: transition.Run(T) = undefined,
+    };
+}
+
+pub const Hop = struct {
+    faults: core.Faults = .{},
+    loan: core.LaneLoan = .{ .kind = .mail },
+    delivery: ?*Delivery = null,
+    birth: ?*Birth = null,
+    failed: ?anyerror = null,
+    work: union(enum) {
+        prepare: MailJob(capture.Prepare),
+        pairs: MailJob(mail.DiscoverHome),
+        held: MailJob(tree.DiscoverHeld),
+        drain: MailJob(tree.Drain),
+        receive: MailJob(mail.Receive(Delivery)),
+        forget: MailJob(mail.Forget),
+        select: MailJob(@import("domain/birth_claim.zig").Select),
+        configure: MailJob(commands.Configure),
+        message: MailJob(commands.SubmitMessage),
+        agent: MailJob(commands.StartAgent),
+        send: MailJob(commands.SendAgentMessage),
+    },
+
+    fn commandKey(loan: *const core.LaneLoan) []const u8 {
+        const hop: *const Hop = @alignCast(@fieldParentPtr("loan", loan));
+        return hop.birth.?.request.key;
+    }
+
+    pub fn send(lane: *Lane, input: commands.SendAgentMessage.Input, faults: core.Faults) !?commands.SendResult {
+        var hop: Hop = .{ .faults = faults, .work = .{ .send = .{ .t = .{ .input = input } } } };
+        const sender = hop.work.send.t.owner().session;
+        if (!try lane.post(&hop.loan, &sender, .direct)) return null;
+        return try hop.work.send.run.answer;
+    }
+
+    pub fn continueLoan(hop: *Hop) bool {
+        if (hop.work == .select) {
+            const birth = hop.birth.?;
+            birth.step(.{ .selected = hop.work.select.run.answer catch return false }) catch |err| {
+                hop.failed = err;
+                return false;
+            };
+            if (birth.state != .reservation) return false;
+            hop.faults = birth.faults;
+            hop.work = switch (birth.command) {
+                inline else => |input, kind| @unionInit(@FieldType(Hop, "work"), @tagName(kind), .{ .t = .{ .input = input } }),
+            };
+            return true;
+        }
+        if (hop.work != .prepare) return false;
+        const job = &hop.work.prepare;
+        job.run.answer catch return false;
+        const p = job.t.input;
+        const bound = if (p.captured) |*value| value else null;
+        hop.work = switch (p.source) {
+            .pair => |pair| blk: {
+                const hook = hop.delivery.?;
+                hook.peer = .{ .served = hook.served, .captured = bound };
+                break :blk .{ .receive = .{ .t = .{ .input = .{ .keys = pair.key[0..1], .hook = hook, .scratch = pair.scratch } } } };
+            },
+            .held => |target| .{ .drain = .{ .t = .{ .input = .{ .target = target, .captured = bound } } } },
+        };
+        return true;
+    }
+
+    pub fn writes(hop: *const Hop) bool {
+        return switch (hop.work) {
+            inline else => |*job| @TypeOf(job.t).commit != .none,
+        };
+    }
+
+    pub fn finish(hop: *Hop, lane: *Lane, lost: bool) void {
+        if (hop.failed) |err| return lane.finishLoan(&hop.loan, err);
+        switch (hop.work) {
+            inline else => |*job| {
+                _ = job.run.provenAnswer(lost) catch |err| return lane.finishLoan(&hop.loan, err);
+                lane.finishLoan(&hop.loan, {});
+            },
+        }
+    }
+};
+
+const claims = @import("domain/birth_claim.zig");
+
+pub const Birth = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    loan: core.LaneLoan = .{ .kind = .mail },
+    request: claims.Select.Input,
+    command: union(enum) { configure: commands.Configure.Input, message: commands.SubmitMessage.Input, agent: commands.StartAgent.Input },
+    agent: ?commands.AgentStart = null,
+    faults: core.Faults,
+    plan: ?commands.CreatePlan = null,
+    state: State = .selection,
+    const Leg = struct { address: protocol.Address, fresh: bool };
+    const State = union(enum) { selection, reservation, forward: Leg, reverse: Leg, completed };
+    pub const Event = union(enum) { selected: claims.Selection, reserved: ?commands.AgentStart, delivered: struct { token: ?mail.DeliveryToken, result: ?commands.CreationResult } };
+
+    pub fn step(b: *Birth, event: Event) !void {
+        b.state = switch (event) {
+            .selected => |selection| switch (selection) {
+                .existing_command => .reservation,
+                .conflict, .aborted => rejected: {
+                    switch (b.command) {
+                        .agent => return error.StaleActionAttemptBinding,
+                        inline else => |input| input.reply.* = .conflict,
+                    }
+                    break :rejected .completed;
+                },
+                .join => |address| .{ .forward = .{ .address = address, .fresh = false } },
+                .fresh => |choice| reserve: {
+                    b.plan = .{ .selected = choice, .offer = choice.offer };
+                    switch (b.command) {
+                        inline else => |*input| input.plan = &b.plan.?,
+                    }
+                    break :reserve .reservation;
+                },
+            },
+            .reserved => |agent| ready_to_send: {
+                std.debug.assert(b.state == .reservation);
+                if (b.plan) |plan| if (plan.posted) |address| break :ready_to_send .{ .forward = .{ .address = address, .fresh = true } };
+                b.agent = agent;
+                break :ready_to_send .completed;
+            },
+            .delivered => |delivery| switch (b.state) {
+                .forward => |leg| sent: {
+                    if (delivery.token) |sent| {
+                        if (!std.meta.eql(sent.address, leg.address)) return;
+                    } else if (leg.fresh) return error.CorruptStore;
+                    break :sent .{ .reverse = leg };
+                },
+                .reverse => |leg| received: {
+                    if (delivery.token == null) return error.CorruptStore;
+                    const result = delivery.result orelse return;
+                    switch (b.command) {
+                        .agent => b.agent = if (result == .agent) result.agent else return error.CorruptStore,
+                        inline .configure, .message => |input, kind| {
+                            if (!std.mem.eql(u8, @tagName(result), @tagName(kind))) return error.CorruptStore;
+                            input.reply.* = .{ .accepted = @field(result, @tagName(kind)) };
+                            input.reply.accepted.replayed = !leg.fresh;
+                        },
+                    }
+                    break :received .completed;
+                },
+                else => unreachable,
+            },
+        };
+    }
+
+    pub fn next(b: *const Birth) ?ready.Key {
+        return switch (b.state) {
+            .forward => |leg| ready.Key.of(leg.address.pair),
+            .reverse => |leg| ready.Key.of(leg.address.pair.reversed()),
+            .completed => null,
+            else => unreachable,
+        };
+    }
+
+    pub fn hook(b: *const Birth) creation.Hook {
+        const fresh = b.state == .forward and b.state.forward.fresh;
+        return .{
+            .projection = switch (b.command) {
+                .agent => null,
+                inline else => |input| input.receipt,
+            },
+            .installation = if (fresh) .{
+                .id = b.state.forward.address.id,
+                .callback = switch (b.command) {
+                    .configure => |input| if (input.committed) |cb| .{ .creation = cb } else .none,
+                    inline .agent, .message => |input, kind| if (input.committed) |cb| .{ .message = .{ .callback = cb, .from_peer = kind == .agent } } else .none,
+                },
+            } else null,
+        };
+    }
+
+    pub fn enqueue(b: *Birth, db: *Store) !bool {
+        return db.bindTo(&b.request.parent).queueBirth(&b.node);
+    }
+
+    pub fn submit(b: *Birth, db: *Store) !bool {
+        for (db.lanes()) |*lane| if (lane.ownsCurrentThread()) return error.RecursiveLaneRequest;
+        if (!try b.enqueue(db)) return false;
+        try b.loan.wait(db.io);
+        return true;
+    }
+
+    fn finish(b: *Birth, db: *Store, result: anyerror!void) void {
+        b.loan.finish(db.io, result);
+    }
+};
+
+pub const MailLoop = struct {
+    birth: ?*Birth = null,
+    db: *Store,
+    faults: core.Faults,
+    waiting: bool = false,
+    hop: Hop = undefined,
+    key: ?ready.Key = null,
+    hook: Delivery = undefined,
+    scratch: mail.Scratch = undefined,
+    token: mail.DeliveryToken = undefined,
+    results: tree.DiscoverHeld.Result = .{ .len = 0 },
+    next: usize = 0,
+    scanning: bool = false,
+    prefer_mail: bool = false,
+    files: capture.Files,
+    preparation: ?capture.Input = null,
+
+    home: *Lane,
+    page: mail.DiscoverHome.Result = .{},
+    pair: usize = 0,
+    generation: ?u64 = null,
+    blocked: bool = false,
+
+    pub fn init(db: *Store, home: *Lane, faults: core.Faults, files: capture.Files) MailLoop {
+        return .{ .db = db, .home = home, .faults = faults, .files = files };
+    }
+
+    fn startBirth(loop: *MailLoop) !bool {
+        const node = loop.home.nextBirth() orelse return false;
+        const birth: *Birth = @fieldParentPtr("node", node);
+        loop.birth = birth;
+        loop.prefer_mail = true;
+        const parent = &birth.request.parent;
+        return loop.post(loop.home, parent, .{ .select = .{ .t = .{ .input = birth.request } } });
+    }
+
+    fn endBirth(loop: *MailLoop, result: anyerror!void) bool {
+        const b = loop.birth.?;
+        loop.birth = null;
+        loop.key = null;
+        b.finish(loop.db, result);
+        return true;
+    }
+
+    fn continueBirth(loop: *MailLoop) !bool {
+        loop.key = loop.birth.?.next() orelse return loop.endBirth({});
+        return loop.receive();
+    }
+
+    fn afterDelivery(loop: *MailLoop, token: ?mail.DeliveryToken) !bool {
+        const b = loop.birth orelse {
+            loop.finishKey(if (token != null) .cleaned else .empty);
+            return true;
+        };
+        try b.step(.{ .delivered = .{ .token = token, .result = loop.hook.child.result } });
+        return loop.continueBirth();
+    }
+
+    fn prove(loop: *MailLoop) !bool {
+        const db = loop.db;
+        const sender = &loop.key.?.sender;
+        loop.hop = .{ .loan = .{ .kind = .proof, .wake = .{ .context = loop.home, .notify = Lane.notifyMail } }, .work = undefined };
+        return loop.enqueue(db.bindTo(sender), sender);
+    }
+
+    fn post(loop: *MailLoop, lane: *Lane, session: []const u8, work: @FieldType(Hop, "work")) !bool {
+        const birth = if (work == .select) loop.birth else null;
+        loop.hop = .{ .birth = birth, .loan = .{ .kind = .mail, .command_key = if (birth != null and birth.?.command != .agent) Hop.commandKey else null, .wake = .{ .context = loop.home, .notify = Lane.notifyMail } }, .work = work, .faults = if (work == .prepare and loop.birth == null) loop.faults else .{} };
+        if (work == .prepare) loop.hop.delivery = &loop.hook;
+        return loop.enqueue(lane, session);
+    }
+
+    fn enqueue(loop: *MailLoop, lane: *Lane, session: []const u8) !bool {
+        if (!try lane.enqueue(&loop.hop.loan, session, .internal)) return error.StoreFenced;
+        loop.waiting = true;
+        return true;
+    }
+
+    fn receive(loop: *MailLoop) !bool {
+        const db = loop.db;
+        const key = &loop.key.?;
+        loop.hook = .{ .child = if (loop.birth) |birth| birth.hook() else .{}, .served = db.servedSet() };
+        return loop.prepare(&key.target, .{ .pair = .{ .key = key, .scratch = &loop.scratch } });
+    }
+
+    fn prepare(loop: *MailLoop, session: *const Id, source: @FieldType(capture.Input, "source")) !bool {
+        std.debug.assert(loop.preparation == null);
+        loop.preparation = .{ .io = loop.db.io, .files = loop.files, .source = source };
+        const p = &loop.preparation.?;
+        p.start(session);
+        return loop.post(loop.db.bindTo(session), session, .{ .prepare = .{ .t = .{ .input = p } } });
+    }
+
+    fn releaseInput(loop: *MailLoop) void {
+        if (loop.preparation) |*p| p.deinit();
+        loop.preparation = null;
+    }
+
+    fn finishKey(loop: *MailLoop, outcome: ready.Outcome) void {
+        switch (outcome) {
+            .blocked => loop.blocked = true,
+            .cleaned => loop.home.noticeMail(),
+            else => {},
+        }
+        loop.key = null;
+    }
+
+    fn complete(loop: *MailLoop) !bool {
+        const db = loop.db;
+        const hop = &loop.hop;
+        loop.waiting = false;
+        loop.releaseInput();
+        hop.loan.result catch |err| {
+            if (loop.birth != null) return loop.endBirth(err);
+            return err;
+        };
+        if (hop.loan.kind == .proof) return loop.receive();
+        switch (hop.work) {
+            .select => return loop.continueBirth(),
+            .configure, .message, .agent => {
+                try loop.birth.?.step(.{ .reserved = if (hop.work == .agent) try hop.work.agent.run.answer else null });
+                return loop.continueBirth();
+            },
+            .pairs => |*job| {
+                loop.page = try job.run.answer;
+                loop.pair = 0;
+            },
+            .held => |*job| {
+                loop.results = try job.run.answer;
+                loop.next = 0;
+                loop.scanning = false;
+            },
+            .drain => |*job| {
+                const result = try job.run.answer;
+                if (result == .blocked) loop.finishKey(.blocked);
+                if (result == .admitted) db.peerCommitted();
+                loop.next += 1;
+            },
+            .receive => |*job| switch ((try job.run.answer)[0]) {
+                .empty => return loop.afterDelivery(null),
+                .blocked => if (loop.birth != null) return error.CorruptStore else loop.finishKey(.blocked),
+                .delivered => |done| {
+                    loop.token = done.token;
+                    const sender = &loop.token.address.pair.from.ref;
+                    return loop.post(db.bindTo(sender), sender, .{ .forget = .{ .t = .{ .input = (&loop.token)[0..1] } } });
+                },
+            },
+            .forget => return loop.afterDelivery(loop.token),
+            else => unreachable,
+        }
+        return true;
+    }
+
+    pub fn advance(loop: *MailLoop) !bool {
+        const db = loop.db;
+        if (loop.waiting) {
+            if (!loop.hop.loan.returned()) return false;
+            return loop.complete();
+        }
+        if (!loop.prefer_mail and try loop.startBirth()) return true;
+        loop.prefer_mail = false;
+        while (loop.next < loop.results.len) {
+            const target = &loop.results.targets[loop.next];
+            if (loop.home.homes(&target.ref)) return loop.prepare(&target.ref, .{ .held = target.* });
+            loop.next += 1;
+        }
+        if (loop.results.after) |after| return loop.post(loop.home, "", .{ .held = .{ .t = .{ .input = after } } });
+        while (loop.pair < loop.page.len) {
+            const i = loop.pair;
+            loop.pair += 1;
+            const key = loop.page.keys[i];
+            if (!loop.home.homes(if (loop.page.creating[i]) &key.sender else &key.target)) continue;
+            loop.key = key;
+            return loop.prove();
+        }
+        if (loop.scanning and loop.page.after == null) return loop.post(loop.home, "", .{ .held = .{ .t = .{ .input = null } } });
+        if (!loop.scanning) {
+            const generation = db.commitGeneration();
+            if (!loop.home.takeMailNotice() and !(loop.blocked and loop.generation != generation)) return loop.startBirth();
+            loop.generation = generation;
+            loop.blocked = false;
+            loop.scanning = true;
+        }
+        return loop.post(loop.home, "", .{ .pairs = .{ .t = .{ .input = loop.page.after } } });
+    }
+
+    pub fn drain(loop: *MailLoop) bool {
+        while (loop.home.nextBirth()) |node| {
+            const birth: *Birth = @fieldParentPtr("node", node);
+            birth.finish(loop.db, error.StoreFenced);
+        }
+        if (loop.waiting and !loop.hop.loan.returned()) return false;
+        loop.releaseInput();
+        if (loop.birth != null) _ = loop.endBirth(error.StoreFenced);
+        if (loop.key != null) loop.finishKey(.retry);
+        return true;
+    }
+};

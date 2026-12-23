@@ -225,6 +225,7 @@ const Intake = struct {
         header: Header = undefined,
         profile_id: u64 = 0,
         queued_ns: u64 = 0,
+        handler_start_ns: u64 = 0,
         number: ?u64 = null,
         ingress: ?*wire_request.Ingress = null,
         request: ?*wire_request.Request = null,
@@ -233,6 +234,21 @@ const Intake = struct {
         cleanup_retry_at: i128 = 0,
         environment: ?SessionEnvironments.Offer = null,
         environment_received: usize = 0,
+        client: ?server_replies.Client = null,
+
+        fn returnLoan(self: *Exchange) void {
+            if (self.state == .parked and self.client.?.ready()) self.apply(.returned);
+        }
+
+        fn releaseClient(self: *Exchange) void {
+            if (self.client) |*client| client.deinit();
+            self.client = null;
+        }
+
+        fn notifyIntake(context: *anyopaque) void {
+            const intake: *Intake = @ptrCast(@alignCast(context));
+            intake.notify();
+        }
 
         fn retireUnhanded(self: *Exchange) void {
             if (self.job == .fill or self.job == .cleanup) return;
@@ -286,6 +302,7 @@ const Intake = struct {
                 facts.allocator.destroy(reply);
                 self.reply = null;
             }
+            self.releaseClient();
             self.releaseRequest();
             self.releaseIngress();
             self.input.deinit(facts.allocator);
@@ -398,7 +415,7 @@ const Intake = struct {
             self.header = try HeaderReader.parseFields(self.header_bytes.items, self.route.?);
             if (self.route == .unsupported_control) return error.UnsupportedControl;
             if (!self.owner.replies.supportsGeneralRequests()) switch (self.route.?) {
-                .message, .host_info, .host_pause, .host_stop => {},
+                .message, .configure, .session_stop, .session_archive, .model_interruption, .permission_decision, .inspect, .host_info, .host_pause, .host_stop => {},
                 else => return error.UnsupportedMultiLaneRequest,
             };
             if (self.route == .line) {
@@ -506,14 +523,20 @@ const Intake = struct {
         }
 
         fn prepare(self: *Exchange) !void {
-            defer self.releaseRequest();
             const reply = try self.ensureReply();
-            defer self.releaseEnvironment();
+            if (!self.owner.replies.supportsGeneralRequests() and self.client == null) {
+                self.client = .init(self.owner.replies, .{ .context = self.owner, .notify = notifyIntake });
+            }
+            defer if (self.client == null or !self.client.?.pending()) {
+                self.releaseClient();
+                self.releaseEnvironment();
+                self.releaseRequest();
+            };
             var store_time: store_module.QueueMeasurement = .{};
-            const start = if (self.profile_id != 0) nowNs(self.owner.facts.io) else 0;
+            if (self.profile_id != 0 and self.handler_start_ns == 0) self.handler_start_ns = nowNs(self.owner.facts.io);
             if (self.profile_id != 0) store_time.start();
             defer if (self.profile_id != 0) store_time.stop();
-            try self.owner.replies.prepare(reply, .{
+            const prepared: server_replies.Prepared = .{
                 .socket = self.fd,
                 .drop = self.header.drop,
                 .instance = self.header.instance,
@@ -524,10 +547,12 @@ const Intake = struct {
                 .environment = if (self.environment) |*offer| offer else null,
                 .parts = if (self.ingress) |ingress| ingress.parts_loan else null,
                 .retained_scratch = &self.retained_scratch,
-            });
+            };
+            if (self.client) |*client| try client.prepare(self.owner.replies, reply, prepared) else try self.owner.replies.prepare(reply, prepared);
+            if (self.client != null and self.client.?.pending()) return;
             if (self.profile_id != 0) reply.addTiming(self.profile_id, .{
-                .queue_ns = start -| self.queued_ns,
-                .handler_ns = nowNs(self.owner.facts.io) -| start,
+                .queue_ns = self.handler_start_ns -| self.queued_ns,
+                .handler_ns = nowNs(self.owner.facts.io) -| self.handler_start_ns,
                 .store_ns = store_time.ns,
             });
         }
@@ -541,6 +566,7 @@ const Intake = struct {
                 },
                 .prepare => blk: {
                     try self.prepare();
+                    if (self.client != null) break :blk .park;
                     if (self.profile_id != 0 and self.header.profile_request.memory) {
                         if (self.owner.lifecycle.sampleMemory()) |sample| self.reply.?.addMemory(self.profile_id, sample);
                     }
@@ -646,6 +672,7 @@ const Intake = struct {
             if (worker.state != .idle) continue;
             const now = nowNs(self.facts.io);
             const next = for (self.exchanges.items) |exchange| {
+                exchange.returnLoan();
                 const claim: intake_worker.Claim = .{
                     .control = if (exchange.route) |route| route.isControl() else false,
                     .state = exchange.state,
@@ -1199,10 +1226,7 @@ fn serveOpened(
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
 ) !server_host.Stop {
-    try execution_lanes.validateStartup(storage.lanes().len, .{
-        .provider = served.anySignIn(),
-        .mcp = mcp_servers.anySignIn(),
-    });
+    try execution_lanes.validateStartup(storage.lanes().len, served.anySignIn());
     try lease.prepareScratch(hooks.fails(.startup_cleanup));
     const scratch_used = mcp_relist.catalog_storage.budget.used;
     try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
@@ -1352,6 +1376,7 @@ fn serveOpened(
         execution_thread.join();
         if (comptime test_pause.enabled) pause_owner.close();
     }
+    try lifecycle.awaitHomes(storage);
     try writeReadiness(&lease.paths, instance, active_capacity, intake_capacity, descriptor_requirement, descriptor_limit_text, retention_entries.len, served.any());
     stderr.release();
     readiness_owned.* = false;
@@ -1425,7 +1450,7 @@ test "a search indexing failure during shutdown leaves a normal stop successful"
     var storage: store_module.Store = undefined;
     try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    try testing.exec(&storage, "UPDATE store SET corpus_initial=1", .{});
+    try testing.sqliteExec(storage.sqliteDatabase(), "DROP TABLE corpus_publication", .{});
     try server_execution.finishCorpus(&storage, .normal);
     try std.testing.expect(storage.isFenced());
 }
@@ -3236,9 +3261,9 @@ test "shutdown fences every unhanded route while preserving request and reply cu
     const State = @TypeOf(exchange.state);
     for (std.enums.values(Route)) |route| {
         for ([_][2]State{
-            .{ .header, .retired },  .{ .body, .retired }, .{ .ready, .retired },
-            .{ .working, .working }, .{ .reply, .reply },  .{ .retired, .retired },
-            .{ .closed, .closed },
+            .{ .header, .retired },  .{ .body, .retired },    .{ .ready, .retired },
+            .{ .working, .working }, .{ .parked, .parked },   .{ .returned, .returned },
+            .{ .reply, .reply },     .{ .retired, .retired }, .{ .closed, .closed },
         }) |states| {
             exchange.route = route;
             exchange.state = states[0];
@@ -5619,7 +5644,7 @@ const LaneMessageTest = struct {
             }
         }
         try self.result;
-        try std.testing.expectEqual(window == .submission, preflight);
+        try std.testing.expectEqual(window == .submission or race == .reserve, preflight);
         const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &self.reply);
         defer std.testing.allocator.free(wire);
         try std.testing.expect(std.mem.startsWith(u8, wire, status));
@@ -5637,7 +5662,8 @@ const LaneMessageTest = struct {
         const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
         var storage: store_module.Store = undefined;
         try store_module.testing.hostSchedule.open(&storage, &tmp);
-        defer store_module.testing.hostSchedule.close(&storage);
+        var is_open = true;
+        defer if (is_open) store_module.testing.hostSchedule.close(&storage);
         var sessions: [2]?Session = .{ null, null };
         for (0..store_module.testing.homeDraws(store_module.compiled_lanes)) |draw| {
             var buffer: [64]u8 = undefined;
@@ -5677,12 +5703,14 @@ const LaneMessageTest = struct {
                 unit.stop();
                 unit.detach();
             };
+            parts.lifecycle.finishHomeStartup();
+            if (storage.lanes().len == units.len) try parts.lifecycle.awaitHomes(&storage);
             try client.send(&units[0], a, "skill", "use /demo", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
             (try tmp.dir.createFile(io, "AGENTS.md", .{})).close(io);
             try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
             try tmp.dir.deleteFile(io, "AGENTS.md");
-            for ([_]Window{ .submission, .preflight }, [_][]const u8{ "late-busy", "early-busy" }, [_][]const u8{ "first", "second" }) |window, key, sibling| {
-                try client.send(&units[0], a, key, "hello", .reserve, window, "HTTP/1.1 409 ", "multi_lane_session_busy");
+            for ([_]Window{ .submission, .preflight }, [_][]const u8{ "late-reserve", "early-reserve" }, [_][]const u8{ "first", "second" }) |window, key, sibling| {
+                try client.send(&units[0], a, key, "hello", .reserve, window, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
                 try client.send(&units[1], b, sibling, "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
                 units[0].lane.releaseSession(a.slice()[0..change_ring.id_bytes].*);
             }
@@ -5691,12 +5719,87 @@ const LaneMessageTest = struct {
             try client.send(&units[0], a, "early-stop", "hello", .shutdown, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
             try client.send(&units[1], b, "fourth", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
         }
+        try std.testing.expectError(error.MultiLaneDispatchUnavailable, parts.lifecycle.awaitHomes(&storage));
         try client.send(&units[0], a, "detached", "hello", .none, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
-        for ([_][]const u8{ "skill", "governing", "late-busy", "early-busy", "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
+        store_module.testing.hostSchedule.close(&storage);
+        is_open = false;
+        try store_module.testing.hostSchedule.open(&storage, &tmp);
+        is_open = true;
+        try std.testing.expect(try storage.commandExistsFor("fourth", b.slice()));
+        for ([_][]const u8{ "skill", "governing", "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
     }
 };
 
 test "store.mysql Host Message refusals at both enqueues keep sibling service available" {
     if (store_module.compiled_lanes < 2) return error.SkipZigTest;
     try LaneMessageTest.run();
+}
+
+fn awaitIntakeState(intake: *Intake, exchanges: []const *Intake.Exchange, state: Intake.Exchange.State) !void {
+    for (0..5000) |_| {
+        intake.serviceWorkers();
+        for (exchanges) |exchange| {
+            if (exchange.state != state) break;
+        } else return;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.IntakeTimeout;
+}
+
+test "store.mysql intake finishes a committed Configure and a queued refusal once during shutdown" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try store_module.testing.hostSchedule.open(&storage, &tmp);
+    defer store_module.testing.hostSchedule.close(&storage);
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    var path: [platform.max_scratch_path_bytes]u8 = undefined;
+    const root = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    try lease.paths.store_identity.set(root);
+    try lease.paths.scratch.set(root);
+    const initial = try store_module.testingCompleteConfiguration("initial", "", root, "model-a");
+    const session = (try storage.configure(&initial, .{})).accepted.session;
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, &lease);
+    var state: execution_owner.Execution = undefined;
+    state.init(&.{}, null, &parts.lifecycle, &host.scratch_used, null);
+    const shared = server_replies.testing_parts.sharedOf(&host);
+    const facts = server_replies.testing_parts.factsOf(&host);
+    var replies = Replies.init(shared, facts, &state);
+    var wake = try LaneMessageTest.Wake.init();
+    defer wake.deinit();
+    var unit: store_module.LaneUnit = .{ .lane = storage.bindToRef(session.slice()) };
+    unit.attach(wake.sender());
+    defer unit.detach();
+    var intake: Intake = undefined;
+    try intake.init(shared, facts, null, &replies, try Intake.openIntakeWake());
+    defer intake.deinit(.intake);
+    errdefer unit.stop();
+    for ([_][]const u8{ "committed", "refused" }, 1..) |key, number| {
+        const exchange = try host.allocator.create(Intake.Exchange);
+        exchange.* = .{ .owner = &intake, .fd = -1, .route = .configure, .number = number, .state = .ready, .accepted_at_ns = nowNs(host.io), .deadline = 0, .header = .{ .route = .configure, .content_length = 0 } };
+        try intake.exchanges.append(host.allocator, exchange);
+        var command = try store_module.testingCompleteConfiguration(key, session.slice(), root, "model-b");
+        try command.store.set(root);
+        try adoptRequestForTest(exchange, host.io, host.allocator, .{ .configure = command });
+    }
+    const exchanges = intake.exchanges.items;
+    try awaitIntakeState(&intake, exchanges, .parked);
+    try std.testing.expect(unit.receive());
+    _ = parts.lifecycle.advance(.stopping);
+    unit.stop();
+    while (!unit.advance()) unit.awaitForTesting();
+    for (exchanges) |exchange| exchange.retireUnhanded();
+    try awaitIntakeState(&intake, exchanges, .reply);
+    intake.serviceWorkers();
+    for (exchanges, [_][]const u8{ "\"status\":\"accepted\"", "multi_lane_dispatch_unavailable" }) |exchange, code| {
+        try std.testing.expect(exchange.state == .reply and exchange.client == null and exchange.request == null);
+        const wire = try server_reply.sentWire(host.io, host.allocator, exchange.reply.?);
+        defer host.allocator.free(wire);
+        try std.testing.expectEqual(1, std.mem.count(u8, wire, code));
+    }
+    try std.testing.expect(!unit.receive());
 }

@@ -2802,6 +2802,64 @@ test "grouped Activity rejects a publication pointing to an earlier operation in
     }.run);
 }
 
+test "Activity reports missing publication payloads in a migrated Store" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try old_format.openBeforeMail(case, &storage, &tmp);
+            defer storage.close() catch unreachable;
+            const session = try settleHostedItems(&storage, &tmp, &.{"{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"query\":\"zig\"}}"});
+            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+            var update = try completeConfiguration("payload-update", session.slice(), try canonicalCwd(std.testing.io, &workspace), "model-a");
+            update.configuration.instructions = try testingBytesContent(&tmp, "payload-instructions", "instructions");
+            try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+            try store_testing.submitTestMessageBound(&storage, &tmp, "payload-input", "payload-input", session.slice(), "propose", .{
+                .skills = &.{.{ .name = "payload-skill", .bytes = "skill" }},
+                .agents_md = &.{.{ .directory = "/payload", .text = "# AGENTS.md instructions for /payload\n\n<INSTRUCTIONS>\nRead this\n</INSTRUCTIONS>" }},
+            });
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, binding, "payload-call", &.{.{ .item_id = "call", .name = "unknown", .encoded_call_id = "id", .decoded_call_id = "id", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+            var stop = try completeSessionStop("payload-stop", session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            const next = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
+            try store_testing.exec(&storage, "UPDATE session_revision SET refused_position=?1,refused_operation_id=?2,refused_at=1 WHERE revision=1", .{ next, binding.operation_id });
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+1", .{});
+            inline for (.{
+                .{ .user, "conversation_entry", "content_id", "entry_kind=1 AND source_admission_id=(SELECT min(admission_id) FROM admission)" },
+                .{ .assistant, "conversation_entry", "content_id", "entry_kind=3" },
+                .{ .hosted_call, "model_output_item", "hosted_action", "item_kind=5" },
+                .{ .stop, "command", "stopped_at", "stop_position IS NOT NULL" },
+                .{ .instruction, "conversation_entry", "content_id", "entry_kind=2" },
+                .{ .skill, "conversation_entry", "content_id", "entry_kind=4" },
+                .{ .agents_md, "conversation_entry", "content_id", "entry_kind=5" },
+                .{ .call, "model_output_item", "call_ordinal", "item_kind=3" },
+                .{ .session_changed, "session_revision", "refused_at", "refused_position IS NOT NULL" },
+            }) |row| {
+                const kind, const table, const column, const predicate = row;
+                const saved = try store_testing.queryU64(&storage, "SELECT " ++ column ++ " FROM " ++ table ++ " WHERE " ++ predicate, .{});
+                try store_testing.exec(&storage, "UPDATE " ++ table ++ " SET " ++ column ++ "=NULL WHERE " ++ predicate, .{});
+                for ([_]protocol.ActivityPage.View{ .grouped, .raw }) |view| {
+                    const conversation = @import("../../activity_read.zig").conversation;
+                    if (view == .grouped and (kind == .session_changed or !conversation.contains(kind))) continue;
+                    const reads = @import("../domain/reads.zig");
+                    const entry = try store_core.enter(storage.testingLane(), .none);
+                    defer entry.release();
+                    const request: protocol.ActivityPage = .{ .session = session, .view = view, .kinds = if (view == .raw) .initOne(kind) else conversation };
+                    var page: protocol.ActivityFacts = undefined;
+                    var scratch: reads.ActivityQuery.Scratch = undefined;
+                    var query: reads.ActivityQuery = .{ .io = std.testing.io, .item_reads = storage.testingLane().reportScratch(reads.ActivityItemReads), .request = &request, .page = &page, .scratch = &scratch };
+                    defer query.deinit();
+                    try std.testing.expectError(error.CorruptStore, @import("../transition.zig").run(&entry, reads.ActivityQuery, &query, .{}));
+                    if (view == .grouped) try std.testing.expect(scratch.publication_failure != null);
+                }
+                try store_testing.exec(&storage, "UPDATE " ++ table ++ " SET " ++ column ++ "=?1 WHERE " ++ predicate, .{saved});
+            }
+        }
+    }.run);
+}
+
 test "grouped Activity batch work stays bounded when one publication has many ordinals" {
     try store_testing.forEachEngine(struct {
         fn run(engine: *store_testing.Case) !void {
@@ -2811,6 +2869,8 @@ test "grouped Activity batch work stays bounded when one publication has many or
                 var storage: Store = undefined;
                 try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
+                if (engine.rerun) try store_testing.HistoryStats.beforeSeed(&storage);
+                defer if (engine.rerun) store_testing.HistoryStats.restore(&storage);
                 const session = try configureTestSession(&storage, "batch-config");
                 const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
                 const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
@@ -2825,23 +2885,30 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     "SELECT 1001,value-1,?2,?3+value,3,1,substr(?5,32*(value-1)+1,32),0,?4,0,value-1,?4,10000+value,?4,zeroblob(120),'unknown_tool',?4,?3+?1+value FROM sequence", .{ calls, session.slice(), start, content, store_testing.Blob{ .bytes = std.mem.sliceAsBytes(digests) } });
                 const end = start + 2 * calls;
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) VALUES(1001,?1,1001,1001,1001,'cancelled',?2,1)", .{ session.slice(), end + 1 });
-                try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + 2, session.slice() });
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
+                    sequence_to_first_argument ++
+                    "SELECT value+1000000,3,?2,zeroblob(32),1,'accepted',0,0,value+1000000,?2,1,0,?3+value,1,0 FROM sequence", .{ calls, session.slice(), end + 1 });
+                try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + calls + 2, session.slice() });
                 try store_testing.reloadIdentities(&storage);
-                var folded: protocol.ActivityPage = .{ .view = .grouped, .limit = 1, .kinds = @import("../../activity_read.zig").conversation, .end = end };
-                try folded.session.set(session.slice());
-                for ([_]u64{ end - 1, end }) |from| {
-                    folded.position = from;
+                if (engine.rerun) try store_testing.HistoryStats.reopenPublications(&storage);
+                const conversation = @import("../../activity_read.zig").conversation;
+                for ([_]protocol.ActivityPage{
+                    .{ .session = session, .view = .grouped, .limit = 1, .kinds = conversation, .position = end - 1, .end = end },
+                    .{ .session = session, .view = .grouped, .limit = 1, .kinds = conversation, .position = end, .end = end },
+                    .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .call, .hosted_call, .compacted, .stop }) },
+                    .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .assistant, .instruction, .skill, .agents_md, .admission, .received, .approval_requested, .session_changed }) },
+                }) |request| {
                     var work: store_testing.ReadWork = .{};
                     try work.begin(engine, &storage);
                     defer work.cancel();
-                    const page = try store_core.activityPageForTesting(&storage, folded);
+                    const page = try store_core.activityPageForTesting(&storage, request);
                     const units = try work.finish();
                     const ceiling: u64 = switch (engine.engine) {
                         .sqlite => 2_000,
                         .mysql => 120,
                     };
                     try std.testing.expect(units > 0 and units <= ceiling);
-                    if (from == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
+                    if (request.view == .raw or request.position == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
                         try std.testing.expectEqual(1, ActivityRow.count(&page));
                         try std.testing.expectEqual(calls, ActivityRow.at(&page, 0).steps.count);
                     }

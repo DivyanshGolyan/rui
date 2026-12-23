@@ -1392,17 +1392,12 @@ pub const Connections = struct {
     pub fn unserved(self: *const Connections) ?Unserved {
         for (self.entries) |*entry| {
             const name = entry.value.name.slice();
-            const format = entry.value.only() orelse return .{ .name = name, .field = "formats", .why = "this Rui version serves exactly one format" };
-            if (format.web_search and format.family != .responses) return .{ .name = name, .field = "formats", .why = "web search is served only with a responses format" };
+            for (entry.value.formats) |format| {
+                if (format.web_search and format.family != .responses) return .{ .name = name, .field = "formats", .why = "web search is served only with a responses format" };
+            }
             if (entry.value.headers.len > max_extra_headers) return .{ .name = name, .field = "headers", .why = "this Rui version serves at most 4 extra headers" };
             for (entry.value.headers) |header| {
                 if (header.from == .claim) return .{ .name = name, .field = "headers", .why = "this Rui version serves only literal extra headers" };
-            }
-            switch (entry.value.credential) {
-                .key => {},
-                .oauth => if (format.dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential", .why = "an oauth sign-in is served only with the openai-responses/3 dialect" },
-                .@"openai-device" => if (format.dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential", .why = "an openai-device sign-in is served only with the openai-responses/2 dialect" },
-                .none => {},
             }
         }
         return null;

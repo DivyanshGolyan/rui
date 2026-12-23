@@ -378,7 +378,7 @@ pub const columnNullable = rsql.schema.columnNullable;
 pub fn mysqlCanForceIndex(comptime name: []const u8) bool {
     comptime {
         @setEvalBranchQuota(objects_quota);
-        return canForceMysqlIndex(&tables, &indexes, name);
+        return canForceMysqlIndex(&tables, &catalog.mysql_indexes, name);
     }
 }
 
@@ -490,7 +490,7 @@ pub fn objectsIn(comptime dialect: rsql.Dialect, comptime form: Form) []const Ob
 
 fn renderedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const Object {
     comptime {
-        if (dialect == .mysql) return switch (mysqlObjects(&tables, &indexes, form)) {
+        if (dialect == .mysql) return switch (mysqlObjects(&tables, &catalog.mysql_indexes, form)) {
             .refused => |message| @compileError(message),
             .objects => |result| result,
         };
@@ -626,7 +626,7 @@ pub fn catalogDigest(comptime form: Form) u64 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
         var sum: u64 = 0;
-        for (catalogLines(&tables, &indexes, form)) |line| sum +%= catalogLineDigest(line);
+        for (catalogLines(&tables, &catalog.mysql_indexes, form)) |line| sum +%= catalogLineDigest(line);
         break :blk sum;
     };
 }
@@ -724,7 +724,7 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
 pub fn catalogLinesForTesting(comptime form: Form) []const []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
-        break :blk catalogLines(&tables, &indexes, form);
+        break :blk catalogLines(&tables, &catalog.mysql_indexes, form);
     };
 }
 
@@ -1561,9 +1561,9 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "turn", .step = 141 },
     .{ .name = "session", .step = 173 },
     .{ .name = "session_revision", .step = 154 },
-    .{ .name = "conversation_entry", .step = 181 },
+    .{ .name = "conversation_entry", .step = 182 },
     .{ .name = "model_call", .step = 154 },
-    .{ .name = "model_output_item", .step = 181 },
+    .{ .name = "model_output_item", .step = 182 },
     .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 157 },
     .{ .name = "session_inbox", .step = 176 },
@@ -2514,7 +2514,7 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
             table.foreign_keys = created_keys;
         }
         var kept: []const Index = &.{};
-        for (indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
+        for (catalog.mysql_indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
             kept = kept ++ .{index};
         };
         if (dialect == .mysql) return switch (mysqlObjects(&created, kept, form)) {

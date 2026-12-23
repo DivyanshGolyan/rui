@@ -31,7 +31,7 @@ pub fn judge(body: Body) Verdict {
     return .{ .response = .{ .refusal = refusal }, .refusal = refusal };
 }
 
-fn configured(rules: []const connection.RefusalRule, status: u16, bytes: []const u8) ?ErrorResponse {
+pub fn configured(rules: []const connection.RefusalRule, status: u16, bytes: []const u8) ?ErrorResponse {
     for (rules) |rule| {
         if (rule.status != status or std.mem.indexOf(u8, bytes, rule.body_contains) == null) continue;
         return switch (rule.means) {

@@ -344,7 +344,7 @@ pub const ReadSpec = struct {
     loop_debt: bool = false,
     plan_debt: PlanDebt = .none,
 };
-pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect, loop_debt: bool = false, plan_debt: PlanDebt = .none };
+pub const WriteSpec = struct { keep_existing: bool = false, sql: []const u8, Args: type, expect: Expect, loop_debt: bool = false, plan_debt: PlanDebt = .none };
 
 pub const PlanDebt = enum {
     none,
@@ -365,6 +365,38 @@ pub fn Read(comptime spec: ReadSpec) type {
 }
 
 pub fn Write(comptime spec: WriteSpec) type {
+    @setEvalBranchQuota(100_000);
+    const each_rows = " FROM @each(?1) ";
+    if (comptime std.mem.indexOf(u8, spec.sql, each_rows)) |at| {
+        const batch = comptime blk: {
+            var normal = spec;
+            normal.sql = spec.sql[0..at] ++ " FROM @rows(?1) " ++ spec.sql[at + each_rows.len ..];
+            break :blk WriteFrom(statement_table, normal);
+        };
+        if (spec.expect != .at_most or !std.mem.startsWith(u8, spec.sql, "UPDATE ") or sqliteOne(batch) == null)
+            @compileError("@each needs a bounded UPDATE with a single-row form");
+        return struct {
+            pub const Batch = batch;
+            pub const sql = Batch.sql;
+            pub const Args = struct {
+                buffer: *Buffer,
+
+                pub const Buffer = struct {
+                    rows: Rows(batch.Args.Row, @intCast(spec.expect.at_most)) = .{},
+                    encoded: batch.Args.Buffer = .{},
+
+                    pub fn add(buffer: *Buffer, row: batch.Args.Row) void {
+                        buffer.rows.items[buffer.rows.len] = row;
+                        buffer.rows.len += 1;
+                    }
+
+                    pub fn args(buffer: *Buffer) Args {
+                        return .{ .buffer = buffer };
+                    }
+                };
+            };
+        };
+    }
     return WriteFrom(statement_table, spec);
 }
 
@@ -685,7 +717,13 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const guarded = facts.shape != .insert_row;
         pub const bound_columns = facts.bound;
         pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(written_sqlite, Args));
-        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(written, parsed.?.roles, Args);
+        const base: Template = if (hit) |found| found.mysql else typedTemplate(written, parsed.?.roles, Args);
+        pub const mysql = if (spec.keep_existing) blk: {
+            if (facts.shape != .insert_row or schema.ownerOf(target) != .interned or spec.expect != .at_most or spec.expect.at_most != 1)
+                @compileError("keep_existing requires an interned row and an at-most-one insert");
+            const key = schema.tables[schema.tableAt(target)].primary_key[0];
+            break :blk base.suffix(" ON DUPLICATE KEY UPDATE " ++ key ++ "=" ++ key);
+        } else base;
         pub const uses_now = facts.uses_now;
         pub const sqlite_uses_now = marksNow(written_sqlite);
         pub const simple = facts.simple;
@@ -695,7 +733,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const session_fields: []const []const u8 = sessionFields(Args);
         pub const target: []const u8 = targetOf(spec.sql);
     };
-    if (collecting()) collect(.write, spec.sql, signature(.write, spec.Args, void, false), Made.sql, Made.mysql, facts);
+    if (collecting()) collect(.write, spec.sql, signature(.write, spec.Args, void, false), Made.sql, Made.base, facts);
     return Made;
 }
 
@@ -2492,6 +2530,7 @@ const Parser = struct {
 
     fn core(p: *Parser) Refused!Core {
         try p.expect("SELECT");
+        if (std.mem.eql(u8, p.peek().text, "@ordered")) _ = p.next();
         const opened = p.open();
         if (p.accept("DISTINCT")) p.notSimple("DISTINCT") else _ = p.accept("ALL");
         var results: []const Result = &.{};
@@ -3226,6 +3265,13 @@ fn renderStatement(comptime sql: []const u8, comptime Args: type) [:0]const u8 {
             }
             const name_end = wordEnd(sql, index + 1);
             const name = sql[index + 1 .. name_end];
+            if (std.mem.eql(u8, name, "ordered")) {
+                pieces[count] = sql[start..index];
+                count += 1;
+                index = name_end;
+                start = index;
+                continue;
+            }
             if (std.mem.eql(u8, name, "now")) {
                 pieces[count..][0..2].* = .{ sql[start..index], std.fmt.comptimePrint("?{d}", .{fieldCount(Args) + 1}) };
                 count += 2;
@@ -3436,6 +3482,11 @@ pub const Slot = union(enum) {
 pub const Template = struct {
     parts: []const []const u8,
     slots: []const Slot,
+
+    fn suffix(comptime template: Template, comptime clause: []const u8) Template {
+        const last = template.parts.len - 1;
+        return .{ .parts = template.parts[0..last] ++ .{template.parts[last] ++ clause}, .slots = template.slots };
+    }
 
     pub fn prepared(comptime template: Template) [:0]const u8 {
         comptime {
@@ -3697,6 +3748,10 @@ const MysqlRenderer = struct {
 
     fn marker(r: *MysqlRenderer, at: usize, to: usize) Refused!usize {
         const name = r.tokens[at].text[1..];
+        if (std.mem.eql(u8, name, "ordered")) {
+            r.emit("STRAIGHT_JOIN");
+            return at + 1;
+        }
         if (std.mem.eql(u8, name, "now")) {
             r.slot(.now);
             return at + 1;

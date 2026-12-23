@@ -14,9 +14,10 @@ jobs:
   merge:
     if: >-
       github.event.repository.private == false && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') &&
       (github.event_name != 'issue_comment' ||
        (github.event.issue.pull_request &&
-        ((github.event.comment.user.login == 'chatgpt-codex-connector[bot]' && contains(github.event.comment.body, 'codex-review-state:v1')) ||
+        ((github.event.comment.user.login == 'chatgpt-codex-connector[bot]' && contains(github.event.comment.body, 'codex-review-state:v1') && !contains(github.event.comment.body, '"status":"failed"')) ||
          (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && contains(github.event.comment.body, 'interim-review-state:v1')))))
     concurrency:
       group: arm-reviewed

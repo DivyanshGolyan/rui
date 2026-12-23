@@ -143,6 +143,34 @@ pub noinline fn read(a: anytype, allocator: std.mem.Allocator, session: []const 
     };
 }
 
+pub const ToolContext = struct {
+    pub const rounds = transition.rounds(.{ .latest = .{.always}, .window = .{.raw} });
+    pub const round_budget = 1;
+    pub const begin: ?rounds.At = null;
+    pub const commit: transition.Commit = .none;
+    pub const Ordinary = error{ SessionNotFound, OutOfMemory };
+    pub const Result = struct { workspace: []const u8, catalog: catalog.Catalog, latest: []const agents_md.Latest };
+
+    reading: Reading,
+    instructions: ?*agents_md.LatestList,
+
+    pub fn step(t: *ToolContext, r: *transition.Round(ToolContext), ran: ?rounds.At) !transition.Next(ToolContext) {
+        if (ran == null) {
+            if (t.instructions) |list| r.readEach(agents_md.latest, .{ .session = t.reading.session }, std.math.maxInt(u64), list);
+        } else if (ran == .latest and !t.reading.found.get()) return error.SessionNotFound;
+        return switch (try t.reading.step(r, if (ran) |at| switch (at) {
+            .latest => .latest,
+            .window => .window,
+        } else null)) {
+            .round => |at| .{ .round = switch (at) {
+                .latest => .latest,
+                .window => .window,
+            } },
+            .read => |found| .{ .done = .{ .workspace = t.reading.row.workspace.slice(), .catalog = found, .latest = if (t.instructions) |list| try list.result() else &.{} } },
+        };
+    }
+};
+
 pub const ReadRound = enum { latest, window };
 
 pub const Reading = struct {
@@ -157,6 +185,8 @@ pub const Reading = struct {
 
     pub fn step(reading: *Reading, a: anytype, ran: ?ReadRound) !Step {
         const at = ran orelse {
+            reading.deinit();
+            reading.offset = 0;
             const workspace = try reading.allocator.create(Bounded(workspace_path.max_bytes));
             reading.row = .{ .workspace = workspace, .session = undefined };
             a.readInto(latest, .{ .session = reading.session }, &reading.row, &reading.found);
@@ -190,6 +220,10 @@ pub const Reading = struct {
         return .{ .read = decoded };
     }
 
+    pub fn workspacePath(reading: *const Reading) []const u8 {
+        return reading.row.workspace.slice();
+    }
+
     pub fn deinit(reading: *Reading) void {
         std.heap.c_allocator.free(reading.bytes);
         reading.bytes = &.{};
@@ -220,7 +254,7 @@ pub const Reloading = struct {
                 return reloading.advance(a, .{ .settled = .{ .bytes = "Skills catalog reloaded.", .succeeded = true, .reload_status = .reloaded } });
             },
             .capture => {
-                if (!try reloading.phase.capturing.saving.save(a, faults)) return .{ .round = .capture };
+                if (!try reloading.phase.capturing.saving.saveBounded(a, faults, null)) return .{ .round = .capture };
                 return reloading.nextCapture(a);
             },
         } else null;

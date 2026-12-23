@@ -5,9 +5,16 @@ For a first conversation, see Start a conversation.
 
 ## Sign in
 
-On first run, choose **ChatGPT**, **OpenAI API key**, **Anthropic API key** or **Custom connection** on the **Welcome to Rui** screen. This sets your initial connection for new chats.
+On first run, choose **ChatGPT**, **OpenAI API key**, **Anthropic API key** or **Custom connection** on the **Welcome to Rui** screen. This sets your initial connection for new chats. OpenAI and custom setup select a model for new chats in this terminal and keep your global defaults unchanged.
+
 Choose **Anthropic API key**, paste your API key in the masked field and select **Connect**. Rui lists models at `api.anthropic.com` and uses the first available model for new chats. Choose another model in the model picker. If listing fails, Rui leaves the key unsaved.
-Choose **OpenAI API key** to start in the masked key field. For a custom Responses API, choose **Custom connection** to start in **Base URL**, then enter your key and model ID.
+
+Choose **OpenAI API key** for the standard OpenAI endpoint. Paste your key in the masked field or leave it blank to reuse a working saved key. Enter a **Model ID** or keep the recommended model, then select **Connect**.
+
+For a server that supports OpenAI Responses (`openai-responses/2`), choose **Custom connection**. Enter the HTTPS **Base URL**, paste the server's key, and enter its **Model ID**. Select **Connect**. Rui adds a new connection named `custom`, `custom-2`, or the next available name. It never reuses your OpenAI key for this server.
+
+Guided API key setup restarts a running Host when its settings have changed, interrupting work in that Store.
+
 For ChatGPT, choose browser or device-code sign-in, then press Enter.
 Browser sign-in shows a link and an explicit Open browser action; if the browser cannot reach back, paste the address it ends on or change to the device-code method.
 The separate `rui auth login chatgpt` command still opens a browser automatically; add `--device-code` to that command to sign in with a code instead.
@@ -16,9 +23,15 @@ The [Host guide](host.md#run-in-the-foreground) covers signing in from scripts.
 
 ## Connections and usage
 
-Open **Settings › Connections › Add connection** to choose a provider. Signing in with a built-in method replaces that method’s shared login. Saving an OpenAI key updates the OpenAI connection for this Store.
-Choose **Anthropic API key**, paste the key and select **Save connection**. Restart the Host when prompted to activate the connection. Existing chats keep their original connection and model. **Test connection** sends a small model request that may incur a charge.
-Choose **Custom connection** here to name and configure an endpoint. **Add connection** and **Sign in again** both preserve your existing defaults.
+Open **Settings › Connections › Add connection** to choose a provider. Signing in with ChatGPT replaces the shared login for that sign-in method.
+
+Rui saves a new OpenAI key under `openai` when that name is available. If `openai` already uses Responses at the standard OpenAI endpoint, Rui updates only its credential. If a gateway or another format uses that name, Rui leaves it unchanged and picks a free name such as `openai-2`.
+
+Choose **Anthropic API key**, paste the key and select **Save connection**. Restart the Host when prompted to activate the connection. Existing chats keep their original connection and model.
+
+Choose **Custom connection** to name and configure an endpoint. Under **Request format › By model**, add, edit or remove model patterns. Rui uses the first match and sends unmatched models to **Other models**. **Add connection** and **Sign in again** both preserve your existing defaults.
+
+**Test connection** samples up to six groups of models. Each model request may incur a charge. Testing existing rules or an Anthropic key sends up to six requests. If a rule fails, **Find formats** can try other formats. Testing a custom connection without rules does this automatically. Either search can send up to **18 model requests** (six groups × three format families). Review the suggested rules before saving.
 
 Open **Settings › Connections** to check usage and reset times.
 Open a ChatGPT connection to choose **Check**, **Sign in again** or **Sign out**. `codex` is the device-code sign-in and `chatgpt` is the browser sign-in. Each local sign-in is shared by the Hosts that use its credential file.

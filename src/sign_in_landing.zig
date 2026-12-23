@@ -4,7 +4,7 @@ const Failure = core.Failure;
 const Input = core.Input;
 
 pub const Connection = enum { saved, uncertain, failed, failed_uncleaned };
-pub const Host = enum { failed, pending, active };
+pub const Host = enum { failed, active };
 pub const Facts = struct { connection: ?Connection, default_failed: bool, host: Host, saved: bool };
 
 pub const Landing = struct {
@@ -21,7 +21,6 @@ pub const Landing = struct {
         } else false;
         return switch (facts.host) {
             .failed => .{ .input = if (facts.saved or keep) .pending else .{ .failed = Failure.hostDown(facts.default_failed) }, .keep_connection = keep, .issue = null },
-            .pending => .{ .input = .pending, .keep_connection = keep, .issue = null },
             .active => .{ .input = .connected, .keep_connection = keep, .issue = null },
         };
     }
@@ -36,8 +35,6 @@ test "a published sign-in keeps a saved or unconfirmed connection, fails on an u
         .{ .facts = .{ .connection = null, .default_failed = false, .host = .active, .saved = false }, .want = .{ .input = .connected, .keep_connection = false, .issue = null } },
         .{ .facts = .{ .connection = null, .default_failed = true, .host = .active, .saved = true }, .want = .{ .input = .connected, .keep_connection = false, .issue = null } },
         .{ .facts = .{ .connection = .saved, .default_failed = false, .host = .active, .saved = false }, .want = .{ .input = .connected, .keep_connection = true, .issue = null } },
-        .{ .facts = .{ .connection = null, .default_failed = false, .host = .pending, .saved = false }, .want = .{ .input = .pending, .keep_connection = false, .issue = null } },
-        .{ .facts = .{ .connection = .saved, .default_failed = true, .host = .pending, .saved = false }, .want = .{ .input = .pending, .keep_connection = true, .issue = null } },
         .{ .facts = .{ .connection = null, .default_failed = false, .host = .failed, .saved = false }, .want = .{ .input = .{ .failed = .host }, .keep_connection = false, .issue = null } },
         .{ .facts = .{ .connection = null, .default_failed = true, .host = .failed, .saved = false }, .want = .{ .input = .{ .failed = .defaults_and_host }, .keep_connection = false, .issue = null } },
         .{ .facts = .{ .connection = null, .default_failed = true, .host = .failed, .saved = true }, .want = .{ .input = .pending, .keep_connection = false, .issue = null } },
@@ -47,7 +44,7 @@ test "a published sign-in keeps a saved or unconfirmed connection, fails on an u
         .{ .facts = .{ .connection = .uncertain, .default_failed = true, .host = .failed, .saved = true }, .want = .{ .input = .pending, .keep_connection = true, .issue = uncertain } },
         .{ .facts = .{ .connection = .failed, .default_failed = false, .host = .active, .saved = true }, .want = .{ .input = .{ .failed = .settings }, .keep_connection = false, .issue = unsaved } },
         .{ .facts = .{ .connection = .failed, .default_failed = true, .host = .failed, .saved = false }, .want = .{ .input = .{ .failed = .settings }, .keep_connection = false, .issue = unsaved } },
-        .{ .facts = .{ .connection = .failed_uncleaned, .default_failed = false, .host = .pending, .saved = false }, .want = .{ .input = .{ .failed = .settings }, .keep_connection = false, .issue = uncleaned } },
+        .{ .facts = .{ .connection = .failed_uncleaned, .default_failed = false, .host = .failed, .saved = false }, .want = .{ .input = .{ .failed = .settings }, .keep_connection = false, .issue = uncleaned } },
     };
     for (rows) |row| {
         const landing = Landing.of(row.facts);

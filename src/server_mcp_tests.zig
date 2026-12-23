@@ -648,7 +648,7 @@ fn runTask(case: TaskCase) !void {
     try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE task_handed_at IS NOT NULL", .{}));
     try std.testing.expectEqual(@as(u64, 0), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
     if (case == .stop_poll or case == .expire_poll) {
-        const entry = active.tasks.held.items[0];
+        const entry = active.tasks.held.values()[0];
         entry.due_ms = 0;
         try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), drive, Drive.polling);
         try std.testing.expectEqual(1, execution_state.custody.occupied());

@@ -3369,6 +3369,13 @@ pub const steps = [_]Step{
         },
     },
     .{
+        .sqlite = &.{
+            "CREATE INDEX app_lane ON session(app_lane) WHERE app_lane IS NOT NULL",
+            "CREATE INDEX interrupted_by_command_key ON model_call(interrupted_by_command_key) WHERE interrupted_by_command_key IS NOT NULL",
+        },
+        .mysql = &.{},
+    },
+    .{
         .sqlite_strict_only = true,
         .sqlite = &.{
             "ALTER TABLE model_call ADD COLUMN returned_effort TEXT CHECK(returned_effort IS NULL OR (returned_effort='none' OR returned_effort='low' OR returned_effort='medium' OR returned_effort='high' OR returned_effort='xhigh' OR returned_effort='max' OR returned_effort='persistent' OR returned_effort='other'))",

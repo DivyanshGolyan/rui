@@ -7,6 +7,18 @@ pub const reserved = @import("reserved.zig");
 
 pub const tag = builtin.os.tag;
 
+pub const ScratchSpace = struct { available: u64, memory: bool };
+
+extern "c" fn rui_scratch_space(path: [*:0]const u8, available: *u64, memory: *c_int) c_int;
+
+pub fn scratchSpace(path: []const u8) ?ScratchSpace {
+    const terminated = std.posix.toPosixPath(path) catch return null;
+    var available: u64 = undefined;
+    var memory: c_int = undefined;
+    if (rui_scratch_space(&terminated, &available, &memory) != 0) return null;
+    return .{ .available = available, .memory = memory != 0 };
+}
+
 pub const Semantics = struct {
     supported: bool,
     full_fsync: bool,

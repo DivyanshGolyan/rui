@@ -168,6 +168,45 @@ test "tool continuation admission surveys its Session key once" {
 
 const survey_capacity: @import("../domain/action.zig").Capacity = .{ .free_credit = .one, .mcp_open = true };
 
+test "dispatch reads one Session in constant work as other Sessions wait for Bash" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+
+    const Id = @import("../../change_ring.zig").Id;
+    var target: Id = undefined;
+    var costs: [2]u64 = undefined;
+    var count: usize = 0;
+    for (&costs, [_]usize{ 1, 32 }) |*cost, population| {
+        while (count < population) : (count += 1) {
+            var key: [32]u8 = undefined;
+            const session = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "config-{d}", .{count}));
+            if (count == 0) target = session.slice()[0..target.len].*;
+            const input = try std.fmt.bufPrint(&key, "input-{d}", .{count});
+            try submitTestMessage(&storage, &tmp, input, input, session.slice(), "run");
+            const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&key, "calls-{d}", .{count}));
+        }
+        const entry = try store_core.enter(storage.testingLane(), .none);
+        defer entry.release();
+        var reader: @import("../domain/reads.zig").ReadAccess = .open(&entry);
+        defer reader.deinit();
+        var probe: @import("../domain/readiness.zig").Probe = .{};
+        probe.queue(&reader, &.{target});
+        var steps: shared_fixtures.TestingSteps = .{};
+        steps.begin(storage.sqliteDatabase());
+        defer steps.end(storage.sqliteDatabase());
+        try reader.run();
+        const found = probe.answers(0, storage.servedSet());
+        try std.testing.expect(found.plain.?.actions.get(.bash) != null);
+        try std.testing.expectEqualDeep(found.plain, found.statement);
+        cost.* = steps.steps;
+    }
+    try std.testing.expect(costs[1] <= costs[0] + costs[0] / 100);
+}
+
 fn twoOpenTurns(storage: *Store, tmp: *std.testing.TmpDir) ![2]protocol.Bounded(protocol.max_session_bytes) {
     const sessions: [2]protocol.Bounded(protocol.max_session_bytes) = .{ try configureTestSession(storage, "marked-config"), try configureTestSession(storage, "other-config") };
     try submitTestMessage(storage, tmp, "marked-start", "marked-start", sessions[0].slice(), "start");
