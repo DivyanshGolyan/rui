@@ -4780,7 +4780,7 @@ test "store.mysql saved read loans return action pages, proposal bytes and resul
     const original = @import("../protocol.zig").contentDigest("original");
     inline for (.{
         "UPDATE content SET form=1 WHERE digest=?1",
-        "UPDATE content SET form=0,byte_length=0,payload='' WHERE digest=?1",
+        "UPDATE content SET form=0,byte_length=0,head='' WHERE digest=?1",
     }) |damage| {
         try testing.exec(&storage, damage, .{&original});
         var used = std.atomic.Value(u64).init(0);
@@ -4827,7 +4827,7 @@ test "store.mysql damaged bytes read through an active lane refuse a reply and f
             try storage.openPublicPart(session.slice(), .{ .message = owner }, 1, 0),
         };
         for (locations, [_][]const u8{ "PLAIN TEXT", "SECOND" }) |location, changed| switch (damage) {
-            .digest => try testing.exec(&storage, "UPDATE content SET payload=?2 WHERE content_id=?1", .{ @as(u64, @intCast(location.content_id)), changed }),
+            .digest => try testing.exec(&storage, "UPDATE content SET head=?2 WHERE content_id=?1", .{ @as(u64, @intCast(location.content_id)), changed }),
             .missing => try testing.exec(&storage, "DELETE FROM content WHERE content_id=?1", .{@as(u64, @intCast(location.content_id))}),
         };
         var wake = try Wake.init();

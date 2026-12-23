@@ -105,8 +105,12 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
             try sql.exec(&storage, "UPDATE model_call SET admission_position=0 WHERE operation_id=?1", .{opened.operation_id});
         }
         if (kind == .configure) try sql.exec(&storage, "CREATE TABLE kept AS SELECT * FROM " ++ "session_state", .{});
-        const table = if (kind == .saved_key_replay) "session_revision" else "session_state";
-        try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_state WHERE session_ref=?1 AND ?2<>'session_revision'", .{ bad.slice(), table });
+        const table = switch (kind) {
+            .saved_key_replay => "session_revision",
+            .import_settle => "model_call",
+            else => "session_state",
+        };
+        try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_state WHERE session_ref=?1 AND ?2='session_state'", .{ bad.slice(), table });
         try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_revision WHERE session_ref=?1 AND ?2='session_revision'", .{ bad.slice(), table });
         const commands = try sql.queryU64(&storage, "SELECT count(*) FROM command", .{});
         switch (kind) {
