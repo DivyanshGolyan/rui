@@ -3413,7 +3413,7 @@ pub const steps = [_]Step{
     .{
         .sqlite = &.{"CREATE INDEX tool_record_id ON tool_set_member(tool_record_id)"},
         .mysql = &.{
-            "SET @rui_drop_gcml=@@SESSION.group_concat_max_len",
+            "SET @rui_drop_gcml=COALESCE(@rui_drop_gcml,@@SESSION.group_concat_max_len)",
             "SET SESSION group_concat_max_len=1048576",
             "SET @rui_drop=(SELECT COALESCE(CONCAT('ALTER TABLE action_operation ',GROUP_CONCAT(CONCAT('DROP INDEX `',REPLACE(INDEX_NAME,'`','``'),'`') ORDER BY INDEX_NAME),', ALGORITHM=INPLACE, LOCK=NONE'),'DO 0') FROM (SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='action_operation' GROUP BY INDEX_NAME HAVING MIN(NON_UNIQUE)=1 AND MIN(INDEX_TYPE='BTREE' AND IS_VISIBLE='YES' AND COALESCE(COLLATION,'')='A' AND SUB_PART IS NULL AND COLUMN_NAME IS NOT NULL)=1 AND GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) IN ('background_content_id','parent_operation_id,session_ref','parent_operation_id,call_ordinal,tool_kind','resolution_content_id','session_ref,permission_revision')) retired)",
             "PREPARE rui_drop FROM @rui_drop",
