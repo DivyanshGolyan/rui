@@ -46,7 +46,7 @@ test "a fresh Store creates a Session with instructions, an output schema and th
 
 test "a request that finds its Session damaged answers SessionDamaged, saves nothing and leaves other Sessions working" {
     const sql = store_testing.sqlite_only;
-    const Kind = enum { stop, pin, retry, archive, configure, saved_key_replay, read, activity_read, history_import, content_read, search_candidate };
+    const Kind = enum { stop, pin, retry, archive, configure, saved_key_replay, read, activity_read, history_import, content_read, search_candidate, permission, background, action_stop, delivery, import_seal, import_settle, import_call };
     for (std.enums.values(Kind)) |kind| {
         errdefer std.debug.print("request {t}\n", .{kind});
         var tmp = std.testing.tmpDir(.{});
@@ -65,6 +65,42 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
             while (try storage.catchUpCorpus()) {}
             try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{bad.slice()});
         }
+        const imports = kind == .import_seal or kind == .import_settle or kind == .import_call;
+        const step: @import("../domain/history_import.zig").Step = .{ .import_id = if (imports) (try storage.beginHistoryImport(bad.slice(), .{ .system = "codex", .version = "1", .id = "x" }, 1, .{})).begun.import_id else 0, .ordinal = if (kind == .import_seal) 0 else 1 };
+        const record: @import("../../tool_record.zig").Record = .{ .name = "read_file", .owner = .imported };
+        const imported_set: @import("../../tool_record.zig").HostToolSet = .{ .records = &.{record}, .digests = &.{@import("../../tool_record.zig").recordDigest(&record)} };
+        var opened: store_core.AttemptBinding = undefined;
+        if (kind == .import_settle or kind == .import_call) {
+            const file = try tmp.dir.createFile(std.testing.io, "imported-item", .{ .read = true });
+            try file.writeStreamingAll(std.testing.io, "imported");
+            try file.sync(std.testing.io);
+            var key: [@TypeOf(step).max_key_bytes]u8 = undefined;
+            const first: @TypeOf(step) = .{ .import_id = step.import_id, .ordinal = 0 };
+            var message = try completeMessage(first.key(&key), bad.slice(), file, "imported");
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(try storage.appendImportedMessage(&message, null, first, .{}) == .accepted);
+            const set = try @import("../opening.zig").saveImportedToolSet(&storage, &imported_set);
+            opened = (try storage.openImportedOperation(bad.slice(), step, set, .{})).opened;
+        }
+        const imported_calls = [_]tests.TestingCall{.{ .item_id = "item", .name = "read_file", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+        const item: @import("../domain/model_settlement.zig").ImportedItem = .{ .session = bad.slice(), .step = step, .dropped_reasoning = 0 };
+        if (kind == .import_call) try tests.settleImportedCallsForTesting(&storage, &tmp, opened, "imported-calls", &imported_calls, item);
+        var sender: @import("../domain/action.zig").ActionAttemptBinding = undefined;
+        if (kind == .delivery) {
+            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+            var config = try completeConfiguration("sender", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            config.configuration.tools = try .of(&.{"message_agent"});
+            const from = (try storage.configure(&config, .{})).accepted.session;
+            try submitTestMessage(&storage, &tmp, "sender-input", "sender-input", from.slice(), "send");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            try tests.settleCallsForTesting(&storage, &tmp, model, "sender-calls", &.{try tests.messageCall(arena.allocator(), "one", .{ .id = bad.slice(), .text = "hi" })});
+            sender = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action.binding;
+        }
+        if (kind == .delivery) try std.testing.expect(try storage.sendAgentMessage(sender, bad.slice(), .{}) == .queued);
+        if (kind == .import_settle) try sql.exec(&storage, "UPDATE model_call SET admission_position=0 WHERE operation_id=?1", .{opened.operation_id});
+        if (kind == .configure) try sql.exec(&storage, "CREATE TABLE kept AS SELECT * FROM " ++ "session_state", .{});
         const table = if (kind == .saved_key_replay) "session_revision" else "session_state";
         try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_state WHERE session_ref=?1 AND ?2<>'session_revision'", .{ bad.slice(), table });
         try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_revision WHERE session_ref=?1 AND ?2='session_revision'", .{ bad.slice(), table });
@@ -81,6 +117,13 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
                 try std.testing.expectError(error.SessionDamaged, storage.activityPage(&.{ .session = bad, .kinds = .initOne(.turn_ended) }, &page));
             },
             .history_import => try std.testing.expectError(error.SessionDamaged, storage.beginHistoryImport(bad.slice(), .{ .system = "codex", .version = "1", .id = "x" }, 1, .{})),
+            .permission => try std.testing.expect(storage.decidePermission(&.{ .session = bad, .key = try .from("failed"), .action_id = 1 }, .{}) == .session_damaged),
+            .background => try std.testing.expect(storage.backgroundAction(.{ .command = &.{ .session = bad, .key = try .from("failed"), .action_id = 1 } }, .{}) == .session_damaged),
+            .action_stop => try std.testing.expect(storage.requestActionStop(&.{ .session = bad, .key = try .from("failed"), .action_id = 1 }, .{}) == .session_damaged),
+            .delivery => try store_testing.drainPeerMail(&storage),
+            .import_seal => try std.testing.expectError(error.SessionDamaged, storage.sealHistoryImport(step.import_id, 0, .{})),
+            .import_settle => try std.testing.expectError(error.SessionDamaged, tests.settleImportedCallsForTesting(&storage, &tmp, opened, "imported-calls", &imported_calls, item)),
+            .import_call => try std.testing.expectError(error.SessionDamaged, storage.resolveImportedCall(bad.slice(), step, "call", .lost, .{})),
             .content_read => try std.testing.expectError(error.SessionDamaged, storage.openSessionContent(storage.bind(), .{ .digest = @splat(0), .length = 1 })),
             .search_candidate => {
                 const out = try std.testing.allocator.create(@import("../../session_search.zig").Page);
@@ -90,12 +133,34 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
             },
         }
         try std.testing.expect(!storage.isFenced());
-        try std.testing.expectEqual(commands, try sql.queryU64(&storage, "SELECT count(*) FROM command", .{}));
+        if (kind != .delivery) try std.testing.expectEqual(commands, try sql.queryU64(&storage, "SELECT count(*) FROM command", .{}));
+        if (kind == .configure) {
+            try sql.exec(&storage, "INSERT INTO " ++ "session_state SELECT * FROM kept WHERE session_ref=?1", .{bad.slice()});
+            try std.testing.expect(try storage.configure(&edit, .{}) == .accepted);
+            try std.testing.expectEqual(commands + 1, try sql.queryU64(&storage, "SELECT count(*) FROM command", .{}));
+        }
         try std.testing.expect(storage.stopSession(&.{ .session = good, .key = try .from("healthy") }, .{}) == .accepted);
         var unknown: wire_request.ConfigureCommand = .{};
         try unknown.session.set("ffffff");
         try std.testing.expect(storage.stopSession(&.{ .session = unknown.session, .key = try .from("unknown") }, .{}).rejected.code == .unknown_session);
     }
+}
+
+test "a read whose statement the database interrupts stops the Host" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configureTestSession(&storage, "victim");
+    c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, struct {
+        fn interrupt(_: ?*anyopaque) callconv(.c) c_int {
+            return 1;
+        }
+    }.interrupt, null);
+    defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
+    if (storage.inspectSessionForTesting(session.slice())) |_| return error.TestUnexpectedResult else |err| try std.testing.expect(err != error.SessionDamaged);
+    try std.testing.expect(storage.isFenced());
 }
 
 test "a command whose write the database refuses stops the Host" {
