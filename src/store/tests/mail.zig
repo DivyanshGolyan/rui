@@ -2158,7 +2158,119 @@ const Independent = struct {
         const first = try self.drive(0);
         return try self.drive(1) or first;
     }
+
+    fn run(self: *Independent, creator: anytype) !void {
+        const thread = try std.Thread.spawn(.{}, @TypeOf(creator.*).run, .{creator});
+        defer thread.join();
+        while (!creator.done.load(.acquire)) {
+            if (!try self.sweep()) std.Thread.yield() catch {};
+        }
+        if (creator.err) |err| return err;
+        while (try self.sweep()) {}
+    }
 };
+
+const Listing = struct {
+    const lists = @import("../../session_list.zig");
+    db: *Store,
+    disconnected: bool,
+    request: lists.ListSessions = .{},
+    heads: usize = 0,
+    rows: usize = 0,
+    done: std.atomic.Value(bool) = .init(false),
+    result: anyerror!void = error.NoReply,
+
+    fn run(self: *Listing) void {
+        defer self.done.store(true, .release);
+        const pages = std.testing.allocator.create(@import("../domain/session_list_read.zig").Scratch) catch |err| {
+            self.result = err;
+            return;
+        };
+        defer std.testing.allocator.destroy(pages);
+        self.result = self.db.readSessionList(&self.request, self, pages);
+    }
+    pub fn head(self: *Listing) !void {
+        self.heads += 1;
+    }
+    pub fn row(self: *Listing, value: *const lists.Row) !void {
+        if (self.disconnected) return error.Disconnected;
+        try std.testing.expectEqual(self.db.settledGeneration(), value.read_version.generation);
+        self.rows += 1;
+    }
+    pub fn archivedRow(_: *Listing, _: *const lists.ArchivedRow) !void {
+        return error.WrongWindow;
+    }
+    pub fn tail(_: *Listing, _: lists.Tail) !void {}
+};
+
+test "store.mysql cross home overlapping lists release markers before a visitor disconnects" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    _ = try testing.configureTestSessionHomedOn(&db, 0, 2, "list-one");
+    _ = try testing.configureTestSessionHomedOn(&db, 1, 2, "list-two");
+    const total = try settledSessionCount(&db);
+    var homes: Independent = .{};
+    homes.attach(&db);
+    defer homes.detach();
+    var first: Listing = .{ .db = &db, .disconnected = true };
+    var second: Listing = .{ .db = &db, .disconnected = false };
+    const a = try std.Thread.spawn(.{}, Listing.run, .{&first});
+    defer a.join();
+    const b = try std.Thread.spawn(.{}, Listing.run, .{&second});
+    defer b.join();
+    while (!first.done.load(.acquire) or !second.done.load(.acquire)) if (!try homes.sweep()) {
+        std.Thread.yield() catch {};
+    };
+    while (try homes.sweep()) {}
+    try std.testing.expectError(error.Disconnected, first.result);
+    try second.result;
+    try std.testing.expectEqual(@min(total, Listing.lists.session_list_page_size), second.rows);
+    for (&homes.units) |*unit| try std.testing.expect(!unit.lane.snapshotHeld());
+    try std.testing.expect(!db.isFenced());
+}
+
+test "store.mysql cross home list of a damaged row fences the Store before the visitor starts" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |archived| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db: Store = undefined;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        defer db.close() catch {};
+        const session = try testing.configureTestSessionHomedOn(&db, 0, 2, "list-damaged");
+        try testing.submitTestMessage(&db, &tmp, "list-damaged-input", "list-damaged-message", session.slice(), "question");
+        if (archived) {
+            var archive: @import("../../protocol.zig").SessionArchiveCommand = .{ .archived = true };
+            try archive.key.set("list-damaged-archive");
+            try archive.session.set(session.slice());
+            try std.testing.expect(db.archiveSession(&archive, .{}) == .accepted);
+        }
+        try testing.exec(&db, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM admission WHERE command_key='list-damaged-message')", .{});
+        var homes: Independent = .{};
+        homes.attach(&db);
+        defer homes.detach();
+        var listing: Listing = .{ .db = &db, .disconnected = false };
+        if (archived) listing.request = .{ .archive = .archived, .window = .{ .cursor = .head, .rows = 5 } };
+        {
+            const thread = try std.Thread.spawn(.{}, Listing.run, .{&listing});
+            defer thread.join();
+            while (!listing.done.load(.acquire)) for (&homes.units) |*unit| {
+                if (!unit.receive()) {
+                    std.Thread.yield() catch {};
+                    continue;
+                }
+                while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
+            };
+        }
+        try std.testing.expectError(error.CorruptStore, listing.result);
+        try std.testing.expectEqual(0, listing.heads);
+        try std.testing.expect(db.isFenced());
+    }
+}
 
 test "store.mysql cross home child creation returns after reverse proof and replays one birth" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
@@ -2641,4 +2753,48 @@ test "store.mysql cross home child creation is announced once at its installatio
         if (db.bindToRef(child.slice()) != owner) return;
     }
     return error.NoRemoteChild;
+}
+
+const Observer = struct {
+    db: *Store,
+    key: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    err: ?anyerror = null,
+    reply: store_core.Observed = undefined,
+
+    fn run(self: *Observer) void {
+        defer self.done.store(true, .release);
+        self.db.observeCommand(self.key, null, &self.reply) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+test "store.mysql cross home observation discovers the child by key and reads at its home" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    const parent = try parentSession(&db);
+    var homes: Independent = .{};
+    homes.attach(&db);
+    defer homes.detach();
+    var missing: Observer = .{ .db = &db, .key = "absent" };
+    try homes.run(&missing);
+    try std.testing.expect(missing.reply.full.observation.status == .absent);
+    for ([_]Kind{ .configure, .message }) |kind| {
+        var creator: Creator = .{ .storage = &db, .kind = kind, .key = @tagName(kind), .parent = parent, .arena = .init(std.testing.allocator) };
+        defer creator.deinit();
+        try creator.prepare(&tmp);
+        try homes.run(&creator);
+        var reader: Observer = .{ .db = &db, .key = creator.key };
+        try homes.run(&reader);
+        const full = &reader.reply.full;
+        try std.testing.expect(full.observation.status == .accepted);
+        try std.testing.expect(full.observation.target.eql(creator.outcome.session.slice()));
+        try std.testing.expectEqualSlices(u8, creator.outcome.session.slice(), &full.token.?.session);
+        if (kind == .message) try std.testing.expect(full.observation.kind.message.?.queue.?.state == .queued);
+    }
 }

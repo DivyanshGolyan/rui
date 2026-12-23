@@ -1448,173 +1448,300 @@ pub const ActivityQuery = struct {
 
 pub const activity_search_budget = 8 * 1024 * 1024;
 
-const SearchScratch = struct {
-    window: [content_domain.ContentReader.content_window_bytes]u8 = undefined,
+pub const activity_failures = .{ .{ page_session, error.SessionReadFailed }, .{ activity_sequence_guard, error.StatementFailed } } ++ read_failures;
+
+pub const ActivitySearchState = struct {
+    request: *const activity_read.ActivitySearch,
+    out: *activity_facts.Search,
+    session: page_session.Row = undefined,
+    workspace: Bounded(workspace_path.max_bytes) = undefined,
+    found: store_access.Found = undefined,
+    rows: Collected(ActivityPageRow, 17) = .{},
+    index: usize = 0,
+    position: u64 = undefined,
+    ordinal: u64 = undefined,
+    missing: missing_assistant_entry.Result = null,
+    budget: usize = activity_search_budget,
+    read_bytes: usize = 0,
+    buffer: [content_domain.Windows.max_bytes]u8 = undefined,
+    windows: content_domain.Windows = undefined,
+    fields: [activity_facts.Item.HostedAction.Targets.max_served + 1]content_domain.StoredContent = undefined,
+    count: usize = 0,
+    next: usize = 0,
     matcher: word_search.Matcher = undefined,
     hits: [3]activity_facts.Search.Hit = undefined,
     hit_count: usize = 0,
     cursor: content_parts.Cursor = undefined,
-    item: activity_facts.Item = undefined,
-    workspace: Bounded(workspace_path.max_bytes) = undefined,
+    part: ?u32 = null,
     report_line: [outcome_code.max_report_bytes]u8 = undefined,
 };
 
-pub fn searchActivity(a: *EdgeReadAccess, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
-    out.count = 0;
-    out.next = null;
-    const mapped = try pages.Mapped(SearchScratch).map();
-    defer mapped.unmap();
-    const scratch = mapped.value;
-    const session_ref = request.session.slice();
-    var session: page_session.Row = undefined;
-    session.workspace = &scratch.workspace;
-    var found: store_access.Found = undefined;
-    var guard: activity_sequence_guard.Result = undefined;
-    a.readInto(page_session, .{ .session = session_ref }, &session, &found);
-    a.read(activity_sequence_guard, .{ .session = session_ref }, &guard);
-    try store_access.runNamed(a, .{.{ page_session, error.SessionReadFailed }}, error.CorruptStore);
-    if (!found.get()) return error.SessionNotFound;
-    if (guard != null or session.compaction_trigger == @as(?u64, 0)) return error.CorruptStore;
-    const end = session.next_position.get() - 1;
-    if ((request.before_position orelse 0) > end) return error.InvalidCursor;
-    if (request.before_ordinal) |ordinal| {
-        readItem(a, session_ref, end, .{ .position = request.before_position.?, .ordinal = ordinal }, &scratch.item, null) catch |err| switch (err) {
-            error.ContentNotFound => return error.InvalidCursor,
-            else => return err,
+pub const ActivityRead = struct {
+    pub const Step = enum { rows, raw, done };
+    pub const Input = union(enum) {
+        search: *ActivitySearchState,
+        body: struct { request: *const activity_read.ReadActivityContent, result: ActivityBody = undefined },
+    };
+    input: Input,
+    scan: ReasoningScan.Storage = .{},
+    items: Items = undefined,
+    item: activity_facts.Item = undefined,
+    guard: activity_sequence_guard.Result = null,
+    phase: enum { start, session, cursor, fetch, rows, item, fields, parts, window, complete, missing } = .start,
+    end: u64 = std.math.maxInt(i64),
+
+    pub fn deinit(t: *ActivityRead) void {
+        t.scan.deinit();
+    }
+
+    pub fn restart(t: *ActivityRead) void {
+        t.deinit();
+        switch (t.input) {
+            .search => |s| s.* = .{ .request = s.request, .out = s.out },
+            .body => {},
+        }
+        t.* = .{ .input = t.input };
+    }
+
+    pub fn step(t: *ActivityRead, scratch: *ActivityItemReads, r: anytype) !Step {
+        const session = switch (t.input) {
+            .search => |search| search.request.session.slice(),
+            .body => |body| body.request.session.slice(),
+        };
+        if (t.phase == .start) {
+            t.phase = .session;
+            if (t.input == .search) {
+                const s = t.input.search;
+                s.out.count = 0;
+                s.out.next = null;
+                s.session.workspace = &s.workspace;
+                r.readInto(page_session, .{ .session = session }, &s.session, &s.found);
+            }
+            r.read(activity_sequence_guard, .{ .session = session }, &t.guard);
+            return .rows;
+        }
+        if (t.input == .body) {
+            const request = t.input.body.request;
+            if (t.phase == .session) {
+                if (t.guard != null) return error.CorruptStore;
+                try t.startItem(scratch, session, .{ .position = request.position, .ordinal = request.ordinal, .field = request.field });
+                t.phase = .item;
+            }
+            if (try t.items.advance(r, &t.scan)) return .rows;
+            t.input.body.result = try projectedBody(request, &t.item, t.items.reads[0].projected());
+            return .done;
+        }
+        const s = t.input.search;
+        const request = s.request;
+        const out = s.out;
+        while (true) switch (t.phase) {
+            .start => unreachable,
+            .session => {
+                if (!s.found.get()) return error.SessionNotFound;
+                if (t.guard != null or s.session.compaction_trigger == @as(?u64, 0)) return error.CorruptStore;
+                t.end = s.session.next_position.get() - 1;
+                s.position = request.before_position orelse t.end;
+                if (s.position > t.end) return error.InvalidCursor;
+                s.ordinal = request.before_ordinal orelse if (request.before_position == null) @as(u64, std.math.maxInt(i64)) else 0;
+                if (request.before_ordinal == null) {
+                    t.phase = .fetch;
+                    continue;
+                }
+                try t.startItem(scratch, session, .{ .position = s.position, .ordinal = s.ordinal });
+                t.phase = .cursor;
+            },
+            .cursor => {
+                if (t.items.advance(r, &t.scan) catch |err| return if (err == error.ContentNotFound) error.InvalidCursor else err) return .rows;
+                t.phase = .fetch;
+            },
+            .fetch => {
+                t.phase = .rows;
+                return t.queueRows(r);
+            },
+            .rows => {
+                if (s.index == 16 and s.rows.len > 16) {
+                    t.phase = .fetch;
+                    continue;
+                }
+                if (s.index == s.rows.len) {
+                    t.phase = .missing;
+                    return t.finish(r, 0);
+                }
+                const row = s.rows.items[s.index];
+                try t.startItem(scratch, session, .{ .position = row.position.get(), .ordinal = row.ordinal });
+                t.phase = .item;
+            },
+            .item => {
+                if (try t.items.advance(r, &t.scan)) return .rows;
+                switch (t.project(request)) {
+                    .budget => {
+                        out.next = .{ .position = s.position, .ordinal = s.ordinal };
+                        t.phase = .missing;
+                        return t.finish(r, s.position);
+                    },
+                    .parts => t.phase = .parts,
+                    .fields => t.phase = .fields,
+                }
+            },
+            .fields => {
+                t.phase = .window;
+                if (try t.queueField(r)) return .raw;
+                t.collect();
+                t.phase = if (s.part != null) .parts else .complete;
+            },
+            .parts => switch (try s.cursor.step(r)) {
+                .raw => return .raw,
+                .rows => return .rows,
+                .certified => {},
+                .part => |part| {
+                    if (part.kind != .text) continue;
+                    if (s.budget != 0 and s.hit_count < s.hits.len) {
+                        s.matcher.init(request.query.slice());
+                        s.part = part.ordinal;
+                        s.count = 0;
+                        s.next = 0;
+                        t.add(part.content_id, part.reference);
+                        t.phase = .fields;
+                    } else t.phase = .complete;
+                },
+                .done => t.phase = .complete,
+            },
+            .window => {
+                const bytes = try s.windows.window();
+                s.read_bytes += bytes.len;
+                s.matcher.feed(bytes);
+                s.budget -= bytes.len;
+                if (try s.windows.nextWithin(r, s.budget)) return .raw;
+                t.phase = .fields;
+            },
+            .complete => {
+                if (t.completeItem()) {
+                    t.phase = .missing;
+                    return t.finish(r, s.position);
+                }
+                t.phase = .rows;
+            },
+            .missing => return if (s.missing != null) error.CorruptStore else .done,
         };
     }
-    var position = request.before_position orelse end;
-    var ordinal = request.before_ordinal orelse if (request.before_position == null) @as(u64, std.math.maxInt(i64)) else 0;
-    const text_kinds = activityKinds(activity_read.ActivitySearch.searchable);
-    const kinds = activityKinds(request.kinds) & text_kinds;
-    var budget: usize = activity_search_budget;
-    var lower: u64 = 0;
-    scan: while (true) {
-        var rows: Collected(ActivityPageRow, 17) = .{};
-        a.readEach(activity_backward, .{ .session = session_ref, .position = position, .ordinal = ordinal, .kinds = kinds, .lower = 0 }, 17, &rows);
-        try runRows(a);
-        const count = @min(rows.len, 16);
-        for (rows.slice()[0..count], 0..) |row, index| {
-            const at: ItemAt = .{ .position = row.position.get(), .ordinal = row.ordinal };
-            var projection: ItemProjection = undefined;
-            try readItem(a, session_ref, end, at, &scratch.item, &projection);
-            scratch.hit_count = 0;
-            scratch.matcher.init(request.query.slice());
-            switch (scratch.item.body()) {
-                .none, .unavailable => {},
-                .call => |call| {
-                    var fields: [2]ContentReference = undefined;
-                    var present: usize = 0;
-                    for ([_]?activity_read.ProposalFieldReference{ call.name, call.arguments }) |field| if (field) |saved| {
-                        fields[present] = fieldReference(saved);
-                        present += 1;
-                    };
-                    try searchFields(a, scratch, fields[0..present], &budget);
-                    collectHits(scratch, null);
+
+    fn project(t: *ActivityRead, request: *const activity_read.ActivitySearch) enum { fields, parts, budget } {
+        const s = t.input.search;
+        s.hit_count = 0;
+        s.count = 0;
+        s.next = 0;
+        s.part = null;
+        s.matcher.init(request.query.slice());
+        const read = &t.items.reads[0];
+        switch (t.item.body()) {
+            .none, .unavailable => {},
+            .call => {
+                const call = &read.state.call.proposal;
+                if (call.name) |name| t.add(call.name_content_id, name);
+                if (call.arguments) |args| t.add(call.arguments_content_id, args);
+            },
+            .hosted => {
+                for (0..s.fields.len) |i| if (read.state.hosted.content(@intCast(i))) |field| {
+                    t.add(field.id, field.reference);
+                };
+            },
+            .report => |report| {
+                const line = report.joined(&s.report_line);
+                const searched = line[0..@min(line.len, s.budget)];
+                s.matcher.feed(searched);
+                s.budget -= searched.len;
+            },
+            .value => if (read.content) |content| switch (content.value) {
+                .text => |reference| t.add(content.id, reference),
+                .parts => |value| {
+                    if (value.identity.length > s.budget) {
+                        return .budget;
+                    }
+                    s.budget -= @intCast(value.identity.length);
+                    s.cursor.init(.{ .content_id = content.id, .reference = .{ .parts = value.identity } });
+                    return .parts;
                 },
-                .hosted => |text| {
-                    try searchFields(a, scratch, text.refs(), &budget);
-                    collectHits(scratch, null);
-                },
-                .report => |report| {
-                    const line = report.joined(&scratch.report_line);
-                    const searched = line[0..@min(line.len, budget)];
-                    scratch.matcher.feed(searched);
-                    budget -= searched.len;
-                    collectHits(scratch, null);
-                },
-                .value => if (projection.content) |content| switch (content.value) {
-                    .text => |reference| {
-                        try searchContent(a, scratch, .{ .lane = a.lane, .content_id = content.id, .reference = reference }, &budget);
-                        collectHits(scratch, null);
-                    },
-                    .parts => |value| {
-                        if (value.identity.length > budget) {
-                            lower = position;
-                            out.next = .{ .position = position, .ordinal = ordinal };
-                            break :scan;
-                        }
-                        budget -= @intCast(value.identity.length);
-                        try searchParts(a, scratch, request.query.slice(), .{ .content_id = @intCast(content.id), .reference = .{ .parts = value.identity } }, &budget);
-                    },
-                },
-            }
-            if (scratch.hit_count != 0) {
-                const item = &out.items[out.count];
-                item.position = at.position;
-                item.ordinal = at.ordinal;
-                item.kind = std.meta.stringToEnum(activity_facts.Item.Kind, @tagName(scratch.item.value)).?;
-                item.count = scratch.hit_count;
-                @memcpy(item.hits[0..item.count], scratch.hits[0..item.count]);
-                out.count += 1;
-            }
-            position = at.position;
-            ordinal = at.ordinal;
-            if (budget == 0 or out.count == request.limit) {
-                lower = position;
-                if (index + 1 < rows.len) out.next = .{ .position = position, .ordinal = ordinal };
-                break :scan;
-            }
+            },
         }
-        if (rows.len <= 16) break;
+        return .fields;
     }
-    if (request.kinds.contains(.assistant)) {
-        var missing: missing_assistant_entry.Result = null;
-        const upper = if (request.before_position) |before| before - @intFromBool((request.before_ordinal orelse 0) == 0) else end;
-        if (lower <= upper) {
-            a.read(missing_assistant_entry, .{ .session = session_ref, .lower = lower, .upper = upper }, &missing);
-            try runRows(a);
-            if (missing != null) return error.CorruptStore;
+
+    fn startItem(t: *ActivityRead, scratch: *ActivityItemReads, session: []const u8, at: ItemAt) !void {
+        try t.items.start(scratch, session, t.end, &.{at}, (&t.item)[0..1], null);
+    }
+
+    fn queueRows(t: *ActivityRead, r: anytype) Step {
+        const s = t.input.search;
+        const request = s.request;
+        const kinds = activityKinds(request.kinds) & activityKinds(activity_read.ActivitySearch.searchable);
+        s.index = 0;
+        s.rows.len = 0;
+        r.readEach(activity_backward, .{ .session = request.session.slice(), .position = s.position, .ordinal = s.ordinal, .kinds = kinds, .lower = 0 }, 17, &s.rows);
+        return .rows;
+    }
+
+    fn add(t: *ActivityRead, id: u64, reference: ContentReference) void {
+        const s = t.input.search;
+        s.fields[s.count] = .{ .content_id = id, .reference = reference };
+        s.count += 1;
+    }
+
+    fn queueField(t: *ActivityRead, r: anytype) !bool {
+        const s = t.input.search;
+        while (s.next < s.count and s.budget != 0) {
+            if (s.next != 0) s.matcher.feed("\n");
+            const field = s.fields[s.next];
+            s.next += 1;
+            s.windows = .{ .content_id = field.content_id, .reference = field.reference, .buffer = &s.buffer };
+            if (try s.windows.nextWithin(r, s.budget)) return true;
+        }
+        return false;
+    }
+
+    fn collect(t: *ActivityRead) void {
+        const s = t.input.search;
+        for (s.matcher.finishHits()) |*hit| {
+            if (s.hit_count == s.hits.len) return;
+            s.hits[s.hit_count] = .{ .snippet = hit.snippet, .offset = hit.offset, .length = hit.length, .part = s.part };
+            s.hit_count += 1;
         }
     }
-}
+
+    fn completeItem(t: *ActivityRead) bool {
+        const s = t.input.search;
+        const out = s.out;
+        const row = s.rows.items[s.index];
+        s.position = row.position.get();
+        s.ordinal = row.ordinal;
+        s.index += 1;
+        if (s.hit_count != 0) {
+            const item = &out.items[out.count];
+            item.position = s.position;
+            item.ordinal = s.ordinal;
+            item.kind = std.meta.stringToEnum(activity_facts.Item.Kind, @tagName(t.item.value)).?;
+            item.count = s.hit_count;
+            @memcpy(item.hits[0..item.count], s.hits[0..item.count]);
+            out.count += 1;
+        }
+        if (s.budget == 0 or out.count == s.request.limit) {
+            if (s.index < s.rows.len) out.next = .{ .position = s.position, .ordinal = s.ordinal };
+            return true;
+        }
+        return false;
+    }
+
+    fn finish(t: *ActivityRead, r: anytype, lower: u64) Step {
+        const s = t.input.search;
+        const request = s.request;
+        const upper = if (request.before_position) |before| before - @intFromBool((request.before_ordinal orelse 0) == 0) else t.end;
+        if (!request.kinds.contains(.assistant) or lower > upper) return .done;
+        r.read(missing_assistant_entry, .{ .session = request.session.slice(), .lower = lower, .upper = upper }, &s.missing);
+        return .rows;
+    }
+};
 
 fn fieldReference(field: activity_read.ProposalFieldReference) ContentReference {
     return .{ .length = field.length, .digest = field.digest };
-}
-
-fn searchFields(a: anytype, scratch: *SearchScratch, fields: []const ContentReference, budget: *usize) !void {
-    for (fields, 0..) |reference, index| {
-        if (budget.* == 0) return;
-        if (index != 0) scratch.matcher.feed("\n");
-        const id = content_domain.contentIdOf(a, reference, false) catch |err| switch (err) {
-            error.ContentIsParts => return error.CorruptStore,
-            else => return err,
-        };
-        try searchContent(a, scratch, .{ .lane = a.lane, .content_id = id, .reference = reference }, budget);
-    }
-}
-
-fn collectHits(scratch: *SearchScratch, part: ?u32) void {
-    for (scratch.matcher.finishHits()) |*hit| {
-        if (scratch.hit_count == scratch.hits.len) return;
-        scratch.hits[scratch.hit_count] = .{ .snippet = hit.snippet, .offset = hit.offset, .length = hit.length, .part = part };
-        scratch.hit_count += 1;
-    }
-}
-
-fn searchParts(a: anytype, scratch: *SearchScratch, query: []const u8, value: content_domain.Value, budget: *usize) !void {
-    scratch.cursor.init(value);
-    while (try scratch.cursor.next(a)) |part| {
-        if (part.kind != .text) continue;
-        if (budget.* == 0 or scratch.hit_count == scratch.hits.len) return;
-        scratch.matcher.init(query);
-        try searchContent(a, scratch, .{ .lane = a.lane, .content_id = @intCast(part.content_id), .reference = part.reference }, budget);
-        collectHits(scratch, part.ordinal);
-    }
-}
-
-fn searchContent(a: anytype, scratch: *SearchScratch, location: ContentLocation, budget: *usize) !void {
-    var reader: content_domain.ContentReader = undefined;
-    reader.open(location);
-    defer reader.close();
-    var offset: u64 = 0;
-    while (offset < location.reference.length and budget.* != 0) {
-        const count = try reader.readWithAccess(a, offset, scratch.window[0..@min(scratch.window.len, budget.*)]);
-        scratch.matcher.feed(scratch.window[0..count]);
-        offset += count;
-        budget.* -= count;
-    }
 }
 
 const ActivityPageRow = struct { position: rsql.Positive, ordinal: u64, kind: u8 };
@@ -2987,14 +3114,7 @@ pub const ActivityBody = union(enum) {
     tool_set: activity_facts.Item.ToolSet,
 };
 
-pub fn openActivityBody(a: *EdgeReadAccess, request: *const activity_read.ReadActivityContent) !ActivityBody {
-    var guard: activity_sequence_guard.Result = undefined;
-    a.read(activity_sequence_guard, .{ .session = request.session.slice() }, &guard);
-    try a.run();
-    if (guard != null) return error.CorruptStore;
-    var item: activity_facts.Item = undefined;
-    var projection: ItemProjection = undefined;
-    try readItem(a, request.session.slice(), std.math.maxInt(i64), .{ .position = request.position, .ordinal = request.ordinal, .field = request.field }, &item, &projection);
+fn projectedBody(request: *const activity_read.ReadActivityContent, item: *const activity_facts.Item, projection: ItemProjection) !ActivityBody {
     if (request.field != 0 and item.value != .hosted_call) return error.ContentNotFound;
     if (item.value == .model_call) return .{ .tool_set = item.value.model_call.tools orelse return error.ContentNotFound };
     const content = projection.content orelse return error.ContentNotFound;

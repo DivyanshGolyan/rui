@@ -84,6 +84,10 @@ test "INS-4 conversation rows hold a fixed end, leave out settings and continue 
             try std.testing.expectEqual("é中"[0], lead[0]);
             try std.testing.expectEqualStrings("é中"[1..], &rest);
             unicode_reader.close();
+            const pages = @import("../../os/pages.zig");
+            const mapped_before = pages.maps_for_testing;
+            _ = try storage.openActivityContent(&.{ .session = request.session, .position = 41 });
+            try std.testing.expectEqual(mapped_before, pages.maps_for_testing);
 
             var later: wire_request.ConfigureCommand = .{};
             try later.key.set("public-instructions");

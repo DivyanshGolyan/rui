@@ -25,6 +25,7 @@ pub const CreditRotation = struct {
 
 pub const Sweep = struct {
     progress: bool = false,
+    marked: bool = false,
     waiting: [store.max_lanes]*store.Store.WaitingLane = undefined,
     count: usize = 0,
 
@@ -33,7 +34,14 @@ pub const Sweep = struct {
     }
 
     pub fn busy(sweep: *const Sweep) bool {
-        return sweep.progress or sweep.count != 0;
+        return sweep.progress or sweep.marked or sweep.count != 0;
+    }
+
+    pub fn canFinish(sweep: *Sweep, unit: *const store.LaneUnit) bool {
+        if (!unit.idle()) return false;
+        if (!unit.lane.snapshotHeld()) return true;
+        sweep.marked = true;
+        return false;
     }
 
     pub fn resumeUnit(sweep: *Sweep, unit: anytype) bool {

@@ -90,7 +90,7 @@ test "Store entry points queue and fence only through canonical access" {
         }
     }
     try std.testing.expectEqual(@as(usize, 5), locks);
-    try std.testing.expectEqual(@as(usize, 19), inbox_locks);
+    try std.testing.expectEqual(@as(usize, 20), inbox_locks);
     try std.testing.expectEqual(@as(usize, 1), fence_stores);
     try std.testing.expectEqual(@as(usize, 1), fence_loads);
     try std.testing.expect(entered > 0);

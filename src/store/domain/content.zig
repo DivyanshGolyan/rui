@@ -178,6 +178,8 @@ pub noinline fn streamVerified(a: anytype, content_id: u64, reference: ContentRe
 }
 
 pub const Windows = struct {
+    pub const max_bytes = 64 * 1024;
+
     content_id: u64,
     reference: ContentReference,
     buffer: []u8,
@@ -186,12 +188,20 @@ pub const Windows = struct {
     length: usize = 0,
 
     pub fn next(windows: *Windows, a: anytype) !bool {
+        return windows.nextWithin(a, windows.buffer.len);
+    }
+
+    pub fn nextWithin(windows: *Windows, a: anytype, remaining: usize) !bool {
         windows.offset += windows.length;
         windows.length = 0;
-        if (windows.offset >= windows.reference.length) return false;
-        windows.length = @intCast(@min(windows.buffer.len, windows.reference.length - windows.offset));
-        try a.readRaw(windows.content_id, windows.offset, windows.buffer[0..windows.length]);
+        if (remaining == 0 or windows.offset >= windows.reference.length) return false;
+        windows.length = @intCast(@min(remaining, windows.buffer.len, windows.reference.length - windows.offset));
+        try windows.repeat(a);
         return true;
+    }
+
+    pub fn repeat(windows: *Windows, a: anytype) !void {
+        try a.readRaw(windows.content_id, windows.offset, windows.buffer[0..windows.length]);
     }
 
     pub fn window(windows: *Windows) ![]const u8 {
@@ -269,7 +279,7 @@ pub const ContentWindow = struct {
 };
 
 pub const ContentReader = struct {
-    pub const content_window_bytes = 64 * 1024;
+    pub const content_window_bytes = Windows.max_bytes;
 
     window: ContentWindow,
     lane: *store_core.Lane,
@@ -547,20 +557,31 @@ const lookup_public = rsql.Read(.{
     .cardinality = .each,
 });
 
+pub const Lookup = struct {
+    row: ?lookup_public.Row = null,
+
+    pub fn visit(self: *Lookup, row: *const lookup_public.Row) bool {
+        self.row = row.*;
+        return false;
+    }
+
+    pub fn queue(self: *Lookup, a: anytype, reference: ContentReference, private: bool) void {
+        self.row = null;
+        a.readEach(lookup_public, .{ .digest = reference.digest, .length = reference.length, .private = private }, 1, self);
+    }
+
+    pub fn id(self: Lookup) !u64 {
+        const row = self.row orelse return error.CorruptStore;
+        if (try parts.Form.decode(row.form) == .parts) return error.ContentIsParts;
+        return row.content_id.get();
+    }
+};
+
 pub fn contentIdOf(a: anytype, reference: ContentReference, private: bool) !i64 {
-    const First = struct {
-        row: ?lookup_public.Row = null,
-        pub fn visit(self: *@This(), row: *const lookup_public.Row) bool {
-            self.row = row.*;
-            return false;
-        }
-    };
-    var found: First = .{};
-    a.readEach(lookup_public, .{ .digest = reference.digest, .length = reference.length, .private = private }, 1, &found);
+    var found: Lookup = .{};
+    found.queue(a, reference, private);
     try store_access.runAs(a, error.CorruptStore);
-    const row = found.row orelse return error.CorruptStore;
-    if (try parts.Form.decode(row.form) == .parts) return error.ContentIsParts;
-    return @intCast(row.content_id.get());
+    return @intCast(try found.id());
 }
 
 pub const DigestWitness = struct {
@@ -574,7 +595,9 @@ pub const DigestWitness = struct {
 };
 
 pub fn readContent(lane: *store_core.Lane, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
-    try lane.host.queue().run(readOwnedContentHeld, lane, .{ window, start, destination, witness });
+    if (lane.acceptsClients()) {
+        try lane.readContentWindow(window, start, destination, witness);
+    } else try lane.host.queue().run(readOwnedContentHeld, lane, .{ window, start, destination, witness });
     lane.noteContentRead(destination.len);
     return destination.len;
 }
@@ -802,3 +825,23 @@ pub const ContentCopy = struct {
 
 const content_prefetch_bytes = 128 * 1024;
 pub const import_window_bytes = 512;
+
+test "repeating an unanswered content window preserves earlier bytes and the final short window" {
+    const source = "1234567";
+    const Reader = struct {
+        pub fn readRaw(_: *@This(), id: u64, offset: u64, destination: []u8) !void {
+            try std.testing.expectEqual(1, id);
+            @memcpy(destination, source[@intCast(offset)..][0..destination.len]);
+        }
+    };
+    var reader: Reader = .{};
+    var buffer: [3]u8 = undefined;
+    var windows: Windows = .{ .content_id = 1, .reference = .{ .length = source.len, .digest = content_string.digest(source) }, .buffer = &buffer };
+    for ([_][]const u8{ "123", "456", "7" }) |expected| {
+        try std.testing.expect(try windows.next(&reader));
+        @memset(&buffer, 0);
+        try windows.repeat(&reader);
+        try std.testing.expectEqualStrings(expected, try windows.window());
+    }
+    try std.testing.expect(!try windows.next(&reader));
+}

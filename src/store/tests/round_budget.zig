@@ -111,6 +111,13 @@ test "every function that enters the Store has a round budget" {
                 fixtures[listed] = true;
                 continue;
             }
+            if (std.mem.eql(u8, name, "readPublic")) {
+                for ([_]EntryPoint{ .openActivityBody, .searchActivity, .readPublicParts, .openPublicPart }) |point| {
+                    try std.testing.expect(!found.contains(point));
+                    found.insert(point);
+                }
+                continue;
+            }
             if (std.mem.eql(u8, name, "readHistoricalQuestion")) {
                 for ([_]EntryPoint{ .readTools, .readProviderTool, .validateHistoricalOutputsStep, .readAttemptField, .readHistoricalParts, .readHistoricalMessagePart, .readHistoricalToolResult }) |question| {
                     try std.testing.expect(!found.contains(question));
