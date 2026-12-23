@@ -1624,6 +1624,7 @@ test "a Bash cohort member that fails fences the Store and still answers every c
                 const digest: store_testing.Blob = .{ .bytes = &bad_digest };
                 try store_testing.exec(&storage, "UPDATE content SET form=1 WHERE digest=?1", .{digest});
                 try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND form=1", .{digest}));
+                for (storage.lanes()) |*lane| lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
                 var inputs: [3]action_domain.ActionExecutionInput = undefined;
                 var admissions: Store.BashAdmissions = .{ .outs = &.{ &inputs[0], &inputs[1], &inputs[2] } };
                 try std.testing.expectError(error.CorruptStore, storage.admitBash(capacity, 30_000, .{}, &admissions));
