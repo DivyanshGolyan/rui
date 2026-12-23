@@ -3746,17 +3746,18 @@ pub const Store = struct {
         const width = @min(batch.out.len - batch.len, picked.len);
         if (width == 0) return batch.len;
         const ready = &entry.lane.ready;
+        var chosen_len = route.chosen_len;
+        var next_scheduled = scheduled;
         while (true) {
             const cold = !entry.lane.current();
-            route.routed_len = 0;
-            const sessions = if (route.chosen_len != 0) route.chosen[0..route.chosen_len] else if (!cold) ready: {
+            const sessions = if (chosen_len != 0) route.chosen[0..chosen_len] else if (!cold) ready: {
                 const admitted = readiness_domain.admitted(entry.lane.admissionGate());
-                if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
+                if (next_scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
                 break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
             } else surveyed: {
                 var access: ReadAccess = .open(entry);
                 defer access.deinit();
-                const found = try model_admission_domain.surveyDueRetries(&access, active, now_ms, scheduled, picked[0..width]);
+                const found = try model_admission_domain.surveyDueRetries(&access, active, now_ms, next_scheduled, picked[0..width]);
                 var kept: usize = 0;
                 for (found) |due| {
                     if (entry.lane.homes(&due.session)) {
@@ -3769,6 +3770,8 @@ pub const Store = struct {
                 }
                 break :surveyed picked[0..kept];
             };
+            chosen_len = 0;
+            next_scheduled = null;
             if (sessions.len == 0) return batch.len;
             var inputs: [transition.cohort_max]T.Input = undefined;
             for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };

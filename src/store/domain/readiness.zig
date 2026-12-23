@@ -513,7 +513,7 @@ pub const Ready = struct {
     }
 
     pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {
-        ready.left.put(allocator, session, null) catch return ready.distrust();
+        ready.left.put(allocator, session, ready.set.heldRow(session)) catch return ready.distrust();
         ready.set.apply(allocator, session, null) catch return ready.distrust();
     }
 
@@ -1630,20 +1630,20 @@ test "a Session left out stays out of a rebuilt set until its facts change" {
     const id = "s00001".*;
     const waiting: ready_set.Readiness = .{ .provider = null, .message = 5 };
     const answered: ready_set.Readiness = .{ .provider = null, .message = 6 };
-    for ([_]enum { rebuild, change }{ .rebuild, .change }) |back| {
+    for ([_]enum { first_rebuild, rebuild, change }{ .first_rebuild, .rebuild, .change }) |back| {
         var ready: Ready = .{ .through = 7 };
         defer ready.deinit();
         try ready.rebuilt(id, waiting);
         try std.testing.expectEqual(1, ready.set.len());
         ready.leaveOut(id);
-        for (0..2) |_| {
+        for (0..if (back == .first_rebuild) 0 else 2) |_| {
             ready.distrust();
             ready.set.clear();
             try ready.rebuilt(id, waiting);
             try std.testing.expectEqual(0, ready.set.len());
         }
         switch (back) {
-            .rebuild => try ready.rebuilt(id, answered),
+            .first_rebuild, .rebuild => try ready.rebuilt(id, answered),
             .change => try ready.changed(id, waiting),
         }
         try std.testing.expectEqual(1, ready.set.len());
