@@ -338,7 +338,7 @@ test "skills a creating Message saves the skills its text bound with its admissi
     }.run);
 }
 
-test "a Message's replay whose admission names other content fences the Store" {
+test "a Message's replay whose admission names other content answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -358,8 +358,8 @@ test "a Message's replay whose admission names other content fences the Store" {
             try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}).accepted.replayed);
             const other = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{"replay-content-second"});
             try store_testing.exec(&storage, "UPDATE admission SET content_id=?2 WHERE command_key=?1", .{ "replay-content-first", other });
-            try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}) == .infrastructure_failure);
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}) == .session_damaged);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

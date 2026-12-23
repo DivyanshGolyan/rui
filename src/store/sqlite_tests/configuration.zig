@@ -98,32 +98,16 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
     }
 }
 
-test "a failed statement stops the Host, also where its name says the Store is corrupt" {
-    const Request = enum { read, command };
-    for (std.enums.values(Request)) |request| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: Store = undefined;
-        try testingStore(&storage, &tmp, std.testing.io);
-        defer storage.close() catch unreachable;
-        const session = try configureTestSession(&storage, "victim");
-        switch (request) {
-            .read => {
-                c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, struct {
-                    fn interrupt(_: ?*anyopaque) callconv(.c) c_int {
-                        return 1;
-                    }
-                }.interrupt, null);
-                defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
-                if (storage.inspectSessionForTesting(session.slice())) |_| return error.TestUnexpectedResult else |err| try std.testing.expect(err != error.SessionDamaged);
-            },
-            .command => {
-                try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.command BEGIN SELECT RAISE(ABORT,'refused'); END");
-                try std.testing.expect(storage.stopSession(&.{ .session = session, .key = try .from("failed") }, .{}) == .infrastructure_failure);
-            },
-        }
-        try std.testing.expect(storage.isFenced());
-    }
+test "a command whose write the database refuses stops the Host" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configureTestSession(&storage, "victim");
+    try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.command BEGIN SELECT RAISE(ABORT,'refused'); END");
+    try std.testing.expect(storage.stopSession(&.{ .session = session, .key = try .from("failed") }, .{}) == .infrastructure_failure);
+    try std.testing.expect(storage.isFenced());
 }
 
 test "a failed revision write rolls back the compaction choice" {

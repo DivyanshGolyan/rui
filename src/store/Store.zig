@@ -4999,7 +4999,6 @@ pub const Lane = struct {
         lane.unit = null;
     }
 
-    database_failed: bool = false,
     host: *Store,
     index: u8,
     count: u8 = 1,
@@ -5650,7 +5649,7 @@ pub const CorpusVisit = enum {
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
         error.CorruptStore => true,
-        error.StoreFenced => false,
+        error.StoreFenced, error.InjectedCommitFailure, error.InjectedContentImportFailure => false,
         error.ContentNotFound, error.RangeOutOfBounds => !Ordinary.contains(Expected, err),
         else => !Ordinary.contains(Expected, err) and !Ordinary.contains(EngineFailure, err),
     };
@@ -5712,7 +5711,6 @@ pub const Entry = struct {
         const Result = @TypeOf(result);
         return result catch |err| {
             rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
-            if (faults.before_commit) self.lane.database_failed = true;
             return self.finishSessionRead(Expected, request, @as(Result, err));
         };
     }
@@ -5726,7 +5724,7 @@ pub const Entry = struct {
     pub fn finishSessionRead(self: Entry, comptime Expected: type, request: []const u8, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
-            if (!self.lane.database_failed and sessionDamaged(Expected, err)) {
+            if (sessionDamaged(Expected, err)) {
                 stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ request, @errorName(err) });
                 return error.SessionDamaged;
             }
@@ -5803,7 +5801,6 @@ pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
     lane.shard.touched = .{};
-    lane.database_failed = false;
     lane.ready.entering();
     if (@import("builtin").is_test) {
         lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);
