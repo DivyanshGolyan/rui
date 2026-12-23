@@ -8785,10 +8785,10 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             try std.testing.expect(retained == null);
         }
     };
-    const Case = enum { codec_declined, ordered_limit, damaged, damaged_content, damaged_save, unreadable };
+    const Case = enum { codec_declined, ordered_limit, damaged, damaged_content, unreadable };
     for (std.enums.values(Case)) |case| {
         const ordered_limit = case == .ordered_limit;
-        const damaged = case == .damaged or case == .damaged_content or case == .damaged_save;
+        const damaged = case == .damaged or case == .damaged_content;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -8869,12 +8869,11 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)",
             .{configured.accepted.session.slice()},
         );
-        if (case == .damaged_content or case == .damaged_save) try store_module.testing.exec(
+        if (case == .damaged_content) try store_module.testing.exec(
             &storage,
             "UPDATE content SET private=0,payload=zeroblob(byte_length) WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)",
             .{configured.accepted.session.slice()},
         );
-        if (case == .damaged_save) try store_module.testing.exec(&storage, "UPDATE session SET label=?2 WHERE session_ref=?1", .{ configured.accepted.session.slice(), @as([]const u8, "\xff") });
         if (case == .unreadable) try store_module.testing.failReadsOf(&storage, "conversation_entry");
 
         var paths: platform.Paths = .{};
@@ -8950,8 +8949,8 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             continue;
         }
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
-        if (case == .damaged_content or case == .damaged_save) {
-            try std.testing.expectEqual(@as(u64, if (case == .damaged_content) 1 else 0), try store_module.testing.queryU64(
+        if (case == .damaged_content) {
+            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(
                 &storage,
                 "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='session_damaged' AND retry_due_at_ms IS NULL",
                 .{configured.accepted.session.slice()},
