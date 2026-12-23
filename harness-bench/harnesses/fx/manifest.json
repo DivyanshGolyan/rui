@@ -1,0 +1,16 @@
+{"name": "fx",
+ "embedded": false,
+ "version_command": ["{fx}", "--version"],
+ "adapter": ["{adapter}", "--fx", "{fx}"],
+ "build": [["go", "build", "-o", "{adapter}", "."], "."],
+ "defaults": {"fx": "fx"},
+ "harness_programs": ["fx"],
+ "persistence": "Each fx acp session is kept under HOME/.fx/sessions/v2 on local disk: an append-only <session>/log.jsonl, content-addressed files in <session>/blobs, and a shared index.jsonl. fx calls fsync while a turn runs, on log.jsonl, on each new blob and its directory, and on new session directories (observed with strace on 0.0.21).",
+ "settings": [
+  {"setting": "one fx acp process per agent", "why": "fx's ACP server runs one session and one prompt at a time on a connection."},
+  {"setting": "permission_mode full-access", "why": "Commands run without approval or sandbox, as the rules require."},
+  {"setting": "a custom openai-responses provider with no auth, and SSL_CERT_FILE set to ca_file", "why": "The fake model is the only model server and has its own certificate."},
+  {"setting": "session_titles false", "why": "A title is an extra model call outside the plan."},
+  {"setting": "auto_upgrade false, FX_AUTO_UPGRADE=0", "why": "No request leaves the machine."},
+  {"setting": "own HOME and TMPDIR, one HOME for all agents", "why": "No settings or skills from the machine; agents share a HOME as one user's would on a server."},
+  {"setting": "model retries left on: fx has no setting for them", "why": "A retried call is unplanned, so the adapter fails a turn in which fx reports a retry."}]}
