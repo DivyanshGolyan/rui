@@ -1358,7 +1358,8 @@ const Recovery = struct {
         while (true) switch (r.phase) {
             .backoff => {
                 if (DispatchWake.nowNs() < r.deadline) return null;
-                const now = awakeNs(s.io) + if (is_test) s.testing_elapsed_ns else 0;
+                const boot_ns: u64 = @intCast(std.Io.Clock.boot.now(s.io).toNanoseconds());
+                const now = boot_ns + if (is_test) s.testing_elapsed_ns else 0;
                 s.recent = nextAttempt(s.recent, now) orelse return error.ReconnectLimit;
                 r.attempts += 1;
                 if (comptime @TypeOf(lane) == void) {
