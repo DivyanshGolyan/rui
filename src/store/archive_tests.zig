@@ -1541,7 +1541,7 @@ test "MySQL seeks archived window pages in both directions" {
             defer storage.close() catch unreachable;
             _ = try PlanStore.populate(&storage, &tmp);
             const window_pages = .{
-                .{ .source = session_list_read.archived_newest_source, .anchor = @as(u64, 1000), .range = "(NULL < archive_seq < 1000) (reverse)" },
+                .{ .source = session_list_read.archived_newest_source, .anchor = @as(u64, 1000), .range = "(0 < archive_seq < 1000) (reverse)" },
                 .{ .source = session_list_read.archived_oldest_source, .anchor = @as(u64, 0), .range = "(0 < archive_seq)" },
             };
             inline for (window_pages) |page| {
