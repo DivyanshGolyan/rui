@@ -13,8 +13,6 @@ pub const Bearer = union(enum) {
     refused: auth_machine.Reason,
 };
 
-pub const Refusal = auth_machine.Refusal;
-
 pub const SignIn = struct {
     path: Bounded(max_path_bytes) = .{},
     slot: auth_machine.Slot = .{},
@@ -56,12 +54,9 @@ pub const SignIn = struct {
         };
     }
 
-    pub fn refused(self: *SignIn, scratch: *auth_file.Scratch, generation: u64, refusal: Refusal, now_seconds: i64) !void {
+    pub fn refused(self: *SignIn, scratch: *auth_file.Scratch, generation: u64, now_seconds: i64) !void {
         _ = try self.load(scratch, now_seconds);
-        self.apply(switch (refusal) {
-            .unauthorized => .{ .unauthorized = generation },
-            .insufficient_scope => .{ .insufficient_scope = generation },
-        }, now_seconds);
+        self.apply(.{ .unauthorized = generation }, now_seconds);
     }
 
     pub fn refreshEnded(self: *SignIn, scratch: *auth_file.Scratch, ended: auth_machine.Ended, now_seconds: i64) !void {
@@ -116,7 +111,7 @@ test "a server's sign-in follows its record file: token, refusal, refresh and si
     try std.testing.expectEqualStrings("access.one", first.bytes);
     try std.testing.expectEqual(@as(u64, 1), first.generation);
 
-    try sign_in.refused(scratch, first.generation, .unauthorized, 0);
+    try sign_in.refused(scratch, first.generation, 0);
     try std.testing.expectEqual(Bearer.hold, sign_in.bearer(0));
     const generation = sign_in.takeRefresh().?;
     try std.testing.expectEqual(@as(?u64, null), sign_in.takeRefresh());
@@ -128,7 +123,7 @@ test "a server's sign-in follows its record file: token, refusal, refresh and si
     try std.testing.expectEqualStrings("access.two", second.bytes);
     try std.testing.expectEqual(@as(u64, 3), second.generation);
 
-    try sign_in.refused(scratch, second.generation, .unauthorized, 0);
+    try sign_in.refused(scratch, second.generation, 0);
     try std.testing.expectEqual(Bearer{ .refused = .refused }, sign_in.bearer(0));
     try std.testing.expectEqual(@as(?u64, null), sign_in.takeRefresh());
 

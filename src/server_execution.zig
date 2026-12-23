@@ -2787,7 +2787,7 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     var record = try auth_record.testing("access.one", "refresh-one", 0, try std.fmt.bufPrint(&endpoint, "http://127.0.0.1:{d}/token", .{token_server.port}));
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
     const first = servers[0].httpTarget().?.ready;
-    first.auth.?.report(.unauthorized);
+    first.auth.?.report();
     try std.testing.expectEqual(server_mcp_settings.Server.HttpTarget.hold, servers[0].httpTarget().?);
 
     var worker: AuthWorker = .{ .io = io };

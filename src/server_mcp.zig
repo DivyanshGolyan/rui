@@ -1115,9 +1115,7 @@ test "MCP sign-in after a call or listing depends on the refusal even when the b
                 } else return error.TimedOut;
                 try std.testing.expectEqual(challenge.len != 0, list.needsAuthentication());
             }
-            if (challenge.len == 0) {
-                try std.testing.expectEqualStrings("access.one", server.sendable().?.bearer_token);
-            } else try std.testing.expectEqual(Server.HttpTarget{ .sign_in = .more_scope }, server.httpTarget().?);
+            try std.testing.expectEqualStrings("access.one", server.sendable().?.bearer_token);
         }
     }
 }

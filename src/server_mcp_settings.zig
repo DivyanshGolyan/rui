@@ -205,9 +205,9 @@ pub const Server = struct {
             return @intCast(@divTrunc(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
         }
 
-        fn refused(context: *anyopaque, generation: u64, refusal: server_mcp_auth.Refusal) void {
+        fn refused(context: *anyopaque, generation: u64) void {
             const self: *SignedIn = @ptrCast(@alignCast(context));
-            self.state.refused(self.scratch, generation, refusal, self.nowSeconds()) catch |err| diagnoseLoadFailure(err);
+            self.state.refused(self.scratch, generation, self.nowSeconds()) catch |err| diagnoseLoadFailure(err);
         }
 
         fn diagnoseLoadFailure(err: anyerror) void {
@@ -790,7 +790,7 @@ fn checkSignInFile(failure: ?anyerror) !void {
     try std.testing.expectEqualStrings("access.one", after.bearer_token);
     try std.testing.expectEqual(1, after.auth.?.generation);
 
-    after.auth.?.report(.unauthorized);
+    after.auth.?.report();
     try std.testing.expectEqual(Server.HttpTarget{ .sign_in = .refused }, server.httpTarget().?);
     try std.testing.expectEqual(@as(?Transport.Server, null), server.sendable());
 }

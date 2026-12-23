@@ -4,6 +4,8 @@ const document = @import("../codecs/json_document.zig");
 const json = @import("../codecs/json.zig");
 const result_parts = @import("result_parts.zig");
 const auth_machine = @import("auth_machine.zig");
+const scopes = @import("../oauth/scope.zig");
+const Bounded = @import("../bounded.zig").Bounded;
 
 pub const excerpt_bytes = 10_000;
 pub const Code = enum { succeeded, failed, spawn_failed, indeterminate, cancelled };
@@ -34,7 +36,30 @@ fn answerCode(code: reply.Code) Code {
     };
 }
 
-pub const Ended = struct { server_name: []const u8, ended: Ending };
+pub const max_command_scope_bytes = 1024;
+
+pub const Missing = struct {
+    scope: Bounded(max_command_scope_bytes) = .{},
+
+    pub fn of(challenged: ?[]const u8) Missing {
+        var missing: Missing = .{};
+        const scope = challenged orelse return missing;
+        if (!scopes.valid(scope)) return missing;
+        var buffer: [max_command_scope_bytes]u8 = undefined;
+        missing.scope.set(scopes.unite(&buffer, &.{scope}) catch return missing) catch unreachable;
+        return missing;
+    }
+
+    fn write(self: *const Missing, out: *std.Io.Writer, server: []const u8) std.Io.Writer.Error!void {
+        try out.print("MCP server {s} refused this for lack of permission (mcp_sign_in_required). ", .{server});
+        if (self.scope.len == 0) return out.print("It did not name the permission. The person can sign in again with rui mcp sign-in {s}\n", .{server});
+        try out.print("The person signs in again with rui mcp sign-in {s} --scope ", .{server});
+        try scopes.writeShellWord(out, self.scope.slice());
+        try out.writeByte('\n');
+    }
+};
+
+pub const Ended = struct { server_name: []const u8, ended: Ending, missing: ?Missing = null };
 
 const JsonFingerprint = struct {
     hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
@@ -128,6 +153,7 @@ pub fn render(sink: anytype, ended: Ended) !Code {
     const out = sink.out;
     const name = ended.server_name;
     const code = classify(ended.ended);
+    if (ended.missing) |*missing| try missing.write(out, name);
     switch (ended.ended) {
         .outcome => |outcome| switch (outcome) {
             .waiting => unreachable,
@@ -276,7 +302,6 @@ pub const NotRun = union(enum) {
         return switch (reason) {
             .none, .refused => "it refused the saved sign-in",
             .expired => "the saved sign-in expired",
-            .more_scope => "it needs more access than the saved sign-in grants",
         };
     }
 };
@@ -290,12 +315,33 @@ test "an MCP call that is not run names its server, why, and the code for each r
         .{ .not_run = .{ .sign_in = .none }, .text = "Failed, not run: MCP server docs needs a new sign-in: it refused the saved sign-in. The person signs in again with rui mcp sign-in docs (mcp_sign_in_required)." },
         .{ .not_run = .{ .sign_in = .refused }, .text = "Failed, not run: MCP server docs needs a new sign-in: it refused the saved sign-in. The person signs in again with rui mcp sign-in docs (mcp_sign_in_required)." },
         .{ .not_run = .{ .sign_in = .expired }, .text = "Failed, not run: MCP server docs needs a new sign-in: the saved sign-in expired. The person signs in again with rui mcp sign-in docs (mcp_sign_in_required)." },
-        .{ .not_run = .{ .sign_in = .more_scope }, .text = "Failed, not run: MCP server docs needs a new sign-in: it needs more access than the saved sign-in grants. The person signs in again with rui mcp sign-in docs (mcp_sign_in_required)." },
     };
     for (rows) |row| {
         const written = try row.not_run.text(std.testing.allocator, "docs");
         defer std.testing.allocator.free(written);
         try std.testing.expectEqualStrings(row.text, written);
+    }
+}
+
+test "MCP sign-in challenge: a call refused for permission names the command that asks for it" {
+    const long: [max_command_scope_bytes + 1]u8 = @splat('s');
+    const unnamed = "It did not name the permission. The person can sign in again with rui mcp sign-in docs";
+    for ([_]struct { scope: ?[]const u8, want: []const u8 }{
+        .{ .scope = "files:write", .want = "The person signs in again with rui mcp sign-in docs --scope files:write" },
+        .{ .scope = "files:write  files:read files:write", .want = "The person signs in again with rui mcp sign-in docs --scope 'files:write files:read'" },
+        .{ .scope = "-x", .want = "The person signs in again with rui mcp sign-in docs --scope '-x'" },
+        .{ .scope = "a';rm", .want = "The person signs in again with rui mcp sign-in docs --scope 'a'\\'';rm'" },
+        .{ .scope = null, .want = unnamed },
+        .{ .scope = "", .want = unnamed },
+        .{ .scope = "a\nb", .want = unnamed },
+        .{ .scope = "a\"b", .want = unnamed },
+        .{ .scope = &long, .want = unnamed },
+    }) |case| {
+        var buffer: [2048]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        _ = try renderText(&out, .{ .server_name = "docs", .ended = .{ .outcome = .{ .refused = .{ .status = 403, .body = "no" } } }, .missing = .of(case.scope) });
+        var want: [2048]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "MCP server docs refused this for lack of permission (mcp_sign_in_required). {s}\nThe MCP server answered HTTP 403: no", .{case.want}), out.buffered());
     }
 }
 
