@@ -518,7 +518,7 @@ fn pendingAfterSql(comptime columns: []const u8, comptime session: []const u8, c
 
 fn excludedByCutoffSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
     return "SELECT " ++ columns ++ " FROM admission @index(admission_session_order) WHERE session_ref=" ++ session ++
-        " AND turn_id IS NULL AND admission_id<=" ++ cutoff ++ " ORDER BY admission_id DESC LIMIT 1";
+        " AND turn_id IS NULL AND admission_id<=" ++ cutoff ++ " ORDER BY admission.admission_id DESC LIMIT 1";
 }
 
 fn stopAfterSql(comptime columns: []const u8, comptime session: []const u8, comptime admission: []const u8) []const u8 {
@@ -661,18 +661,16 @@ const pending_actions = WorkActions(PendingArgs, pending_operation_sql, pending_
 const pending_oldest = WorkOldest(PendingArgs, pending_operation_sql);
 
 const work_queued = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT a.admitted_at,CASE WHEN a.retry_turn_id IS NULL THEN coalesce(a.admission_position,0) END AS admission_position FROM admission a " ++
-        "WHERE a.admission_id=(" ++ pendingAfterSql("admission_id", "?1", "?2") ++ ")",
+    .sql = pendingAfterSql("admitted_at,CASE WHEN retry_turn_id IS NULL THEN coalesce(admission_position,0) END AS admission_position", "?1", "?2"),
     .Args = struct { session: []const u8, cutoff: u64 },
     .Row = struct { admitted_at: rsql.Positive, admission_position: ?rsql.Positive },
     .cardinality = .each,
 });
 
 const work_excluded = rsql.Read(.{
-    .sql = excludedByCutoffSql("admission_id", "?1", "?2"),
+    .sql = excludedByCutoffSql("admission_id,admitted_at", "?1", "?2"),
     .Args = struct { session: []const u8, cutoff: u64 },
-    .Row = struct { admission_id: rsql.Positive },
+    .Row = struct { admission_id: rsql.Positive, admitted_at: rsql.Positive },
     .cardinality = .each,
 });
 
@@ -702,7 +700,7 @@ pub fn workColumns() []const u8 {
         reads_domain.call_line_columns("work_running_call", "work_running_name", "work_running_subject", "running_") ++ ",work_running.call_ordinal AS running_call," ++
         rules.render(command_domain.newestStopCutoff(rules.of(work_session_ref, .{}))) ++ " AS stop_cutoff," ++
         "work_queued.admitted_at AS queued_at,CASE WHEN work_queued.retry_turn_id IS NULL THEN coalesce(work_queued.admission_position,0) END AS queued_position," ++
-        "work_excluded.admission_id AS excluded_admission," ++
+        "work_excluded.admission_id AS excluded_admission,work_excluded.admitted_at AS excluded_at," ++
         "work_stop.command_key IS NOT NULL AS stop_found,work_stop.stop_position AS stop_position,work_stop.stopped_at AS stop_at," ++
         "work_session.obligation_since AS owed_since," ++ obligation.backgroundSql(work_session_ref) ++ " AS background";
 }
@@ -796,6 +794,7 @@ pub const WorkRow = struct {
     queued_at: ?u64,
     queued_position: ?u64,
     excluded_admission: ?u64,
+    excluded_at: ?u64,
     stop_found: bool,
     stop_position: ?u64,
     stop_at: ?u64,
@@ -1150,7 +1149,10 @@ pub const WorkRead = struct {
     }
 
     fn excludedRow(row: anytype) error{CorruptStore}!work_excluded.Row {
-        return .{ .admission_id = try requiredPositive(row.excluded_admission) };
+        return .{
+            .admission_id = try requiredPositive(row.excluded_admission),
+            .admitted_at = try requiredPositive(row.excluded_at),
+        };
     }
 
     fn stopRow(row: anytype) error{CorruptStore}!work_stop.Row {

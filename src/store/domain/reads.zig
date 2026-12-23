@@ -166,8 +166,8 @@ fn runRows(a: anytype) !void {
 }
 
 fn toolGroupCompletesAtLast(comptime operation: []const u8, comptime position: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM model_call op WHERE op.operation_id=" ++ operation ++ " AND op.session_ref=?1 AND " ++
-        store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ ") " ++
+    return "(SELECT 1 FROM model_call op WHERE op.operation_id=" ++ operation ++ " AND op.session_ref=?1 AND " ++
+        store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ ")=1 " ++
         "AND " ++ callsWrittenSql(operation, "?1") ++ " " ++
         "AND (SELECT 1 FROM model_output_item c @index(model_output_compaction_anchor) LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal " ++
         "WHERE c.operation_id=" ++ operation ++ " AND c.item_kind=3 AND (" ++ rules.render(tool_fulfillment.position("c", "a")) ++ " IS NULL " ++
@@ -178,7 +178,7 @@ const ActivityRange = fn (comptime []const u8, comptime ?[]const u8) []const u8;
 
 fn activityToolSources(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     const enabled = kindOn(kinds, 5);
-    return "completed_groups AS (SELECT last.acceptance_position AS position,last.operation_id FROM model_output_item last @sqlite_index(model_output_call_acceptance) " ++
+    return "completed_groups AS (SELECT last.acceptance_position AS position,last.operation_id FROM model_output_item last @index(model_output_call_acceptance) " ++
         "WHERE last.session_ref=?1 AND last.call_ordinal IS NOT NULL AND " ++ enabled ++ " AND " ++ range("last.acceptance_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.operation_id", "last.acceptance_position") ++
         " UNION ALL SELECT last.acceptance_position,last.parent_operation_id FROM action_operation last @index(action_operation_acceptance) " ++
         "WHERE last.session_ref=?1 AND last.background_position IS NULL AND " ++ enabled ++ " AND " ++ range("last.acceptance_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.acceptance_position") ++
@@ -255,10 +255,11 @@ fn activitySources(comptime range: ActivityRange, comptime kinds: []const u8, co
             "WHERE session_ref=?1 AND item_kind=5 AND " ++ on(10) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT approval_position,1,CASE WHEN parent_operation_id>0 THEN 12 END,action_id FROM action_operation @index(action_operation_approval) " ++
             "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++
-            " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @sqlite_index(model_call_compaction_bases) " ++
-            "JOIN model_output_item summary ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
-            "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWroteSql("o", null) ++
-            " AND " ++ on(14) ++ " AND " ++ range("summary.session_position", "0") ++ order,
+            " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @index(model_call_compaction_bases) " ++
+            "LEFT JOIN model_output_item summary @index(model_output_compaction_anchor) ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
+            "AND summary.session_ref=o.session_ref AND " ++ range("summary.session_position", "0") ++ " " ++
+            "WHERE o.session_ref=?1 AND @in_index(o, model_call_compaction_bases) AND " ++ on(14) ++ " AND " ++ compaction_writer.hostWroteSql("o", null) ++
+            " AND @same(summary.operation_id,o.operation_id)" ++ order,
         "SELECT position,ordinal,kind,id FROM setting_changes" ++
             " UNION ALL SELECT session_position,0,CASE WHEN attempt_ordinal>0 THEN 14 END,operation_id FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
@@ -608,11 +609,11 @@ const answer_entry = blk: {
 
 pub const missing_assistant_entry = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT 1 AS missing FROM model_output_item item @index(model_output_kind_history) JOIN model_call op ON op.operation_id=item.operation_id " ++
+    .sql = "SELECT 1 AS missing FROM model_output_item item @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=item.operation_id " ++
+        "AND op.purpose=0 AND " ++ store_schema.oneOf("op.resolution_code", &accepted_resolutions) ++ " " ++
         "LEFT JOIN conversation_entry e ON e.session_ref=item.session_ref AND e.session_position=item.session_position " ++
         "WHERE item.session_ref=?1 AND item.session_position>=?2 AND item.session_position<=?3 AND item.item_kind=2 " ++
-        "AND op.purpose=0 AND " ++ store_schema.oneOf("op.resolution_code", &accepted_resolutions) ++
-        " AND CASE WHEN e.entry_kind=3 AND e.source_operation_id=item.operation_id AND e.source_item_ordinal=item.item_ordinal " ++
+        "AND @same(op.operation_id,item.operation_id) AND CASE WHEN e.entry_kind=3 AND e.source_operation_id=item.operation_id AND e.source_item_ordinal=item.item_ordinal " ++
         "AND e.content_id=item.message_content_id AND e.turn_id=op.turn_id AND op.session_ref=item.session_ref " ++
         "AND item.attempt_ordinal=op.attempt_ordinal THEN 0 ELSE 1 END=1 LIMIT 1",
     .Args = struct { session: []const u8, lower: u64, upper: u64 },
@@ -678,7 +679,7 @@ fn codeSql(comptime call: []const u8, comptime action: []const u8) []const u8 {
 
 const public_tool_result = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH last AS (SELECT session_ref,operation_id FROM model_output_item @sqlite_index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 " ++
+    .sql = "WITH last AS (SELECT session_ref,operation_id FROM model_output_item @index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 AND call_ordinal IS NOT NULL " ++
         "UNION ALL SELECT session_ref,parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 AND background_position IS NULL UNION ALL SELECT session_ref,parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position=?2) " ++
         "SELECT " ++ rules.render(tool_fulfillment.content("tool_call", "action")) ++ " AS content_id,NOT EXISTS(SELECT 1 FROM model_output_item linked " ++
         "LEFT JOIN turn t ON t.turn_id=op.turn_id " ++
@@ -691,10 +692,10 @@ const public_tool_result = rsql.Read(.{
         "(SELECT " ++ timeSql("a", "op") ++ " FROM model_output_item c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal " ++
         "WHERE c.operation_id=op.operation_id AND c.item_kind=3 ORDER BY " ++ rules.render(tool_fulfillment.position("c", "a")) ++ " DESC LIMIT 1) AS at," ++
         resolutionActionSql("tool_call", "action") ++ " AS resolution_action " ++
-        "FROM last CROSS JOIN model_call op ON op.operation_id=last.operation_id " ++
-        "JOIN model_output_item tool_call ON tool_call.operation_id=op.operation_id " ++
+        "FROM last LEFT JOIN model_call op ON op.operation_id=last.operation_id AND op.session_ref=last.session_ref AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " " ++
+        "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=op.operation_id AND tool_call.call_ordinal+1=?3 " ++
         "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
-        "WHERE op.session_ref=last.session_ref AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " AND tool_call.call_ordinal+1=?3 " ++
+        "WHERE @same(tool_call.operation_id,last.operation_id) " ++
         "AND (SELECT max(" ++ rules.render(tool_fulfillment.position("c", "a")) ++ ") FROM model_output_item c " ++
         "LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal WHERE c.operation_id=op.operation_id AND c.item_kind=3)=?2 " ++
         "AND " ++ callsWrittenSql("op.operation_id", "op.session_ref") ++ " " ++
@@ -1623,19 +1624,21 @@ const ItemAt = struct {
     const Reasoning = struct { resolved_at: u64, id: u64, value: activity_facts.Item.Reasoning };
 };
 
+const candidate_operations = "FROM ops LEFT JOIN model_call op ON op.operation_id=ops.operation_id AND op.session_ref=?1 AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " ";
+
 const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND background_position IS NULL " ++
-    "UNION SELECT operation_id FROM model_output_item @sqlite_index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 AND call_ordinal IS NOT NULL " ++
+    "UNION SELECT operation_id FROM model_output_item @index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 AND call_ordinal IS NOT NULL " ++
     "UNION SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 AND background_position IS NULL UNION SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position>=?4), " ++
     "tool_groups AS (SELECT op.operation_id,max(" ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ ") AS position " ++
-    "FROM ops CROSS JOIN model_call op ON op.operation_id=ops.operation_id LEFT JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=op.operation_id AND tool_call.item_kind=3 " ++
+    candidate_operations ++ "LEFT JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=op.operation_id AND tool_call.item_kind=3 " ++
     "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
-    "WHERE op.session_ref=?1 AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++
+    "WHERE @same(op.operation_id,ops.operation_id)" ++
     " AND " ++ callsWrittenSql("op.operation_id", "op.session_ref") ++ " GROUP BY op.operation_id " ++
     "HAVING count(" ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ ")=count(*) " ++
     "AND count(" ++ rules.render(tool_fulfillment.content("tool_call", "action")) ++ ")=count(*)), " ++
-    "candidates AS (SELECT op.operation_id,tool_call.call_ordinal,tool_groups.position FROM ops CROSS JOIN model_call op ON op.operation_id=ops.operation_id " ++
+    "candidates AS (SELECT op.operation_id,tool_call.call_ordinal,tool_groups.position " ++ candidate_operations ++
     "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=op.operation_id AND tool_call.item_kind=3 " ++
-    "LEFT JOIN tool_groups ON tool_groups.operation_id=op.operation_id WHERE op.session_ref=?1 AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " " ++
+    "LEFT JOIN tool_groups ON tool_groups.operation_id=op.operation_id WHERE @same(op.operation_id,ops.operation_id) " ++
     "AND (tool_groups.position IS NULL OR tool_groups.position>?2 OR (tool_groups.position=?2 AND ?3 IS NOT NULL AND tool_call.call_ordinal+1>?3)))";
 
 const CallArgs = struct { session: []const u8, position: u64, ordinal: ?u64, first: u64 };

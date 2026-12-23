@@ -689,7 +689,7 @@ test "creation receipt corruption work is bounded by ordinal range in SQLite ste
 }
 
 test "SL-7: a damaged work stage is refused the same way by the one-statement and staged reads" {
-    const Damage = enum { resolved_without_code, in_flight_without_attempt, waiting_without_schedule, ended_without_outcome_time, unknown_outcome, running_without_call, excluded_without_position, queued_with_zero_admission_time, owed_zero_behind_queued, running_unauthorized };
+    const Damage = enum { resolved_without_code, in_flight_without_attempt, waiting_without_schedule, ended_without_outcome_time, unknown_outcome, running_without_call, excluded_without_position, stopped_with_zero_admission_time, queued_with_zero_admission_time, owed_zero_behind_queued, running_unauthorized };
     for (std.enums.values(Damage)) |damage| {
         errdefer std.debug.print("SL-7 damage {t} failed\n", .{damage});
         var tmp = std.testing.tmpDir(.{});
@@ -770,6 +770,11 @@ fn damaged(storage: *Store, tmp: *std.testing.TmpDir, damage: anytype) !protocol
         .excluded_without_position => {
             const session = try TestingWorkShape.stopped.make(storage, tmp, "sl7-excluded");
             try store_testing.sqlite_only.exec(storage, "UPDATE command SET stop_position=NULL WHERE session_ref=?1", .{session.slice()});
+            return session;
+        },
+        .stopped_with_zero_admission_time => {
+            const session = try TestingWorkShape.stopped.make(storage, tmp, "sl7-stopped");
+            try store_testing.sqlite_only.exec(storage, "UPDATE admission SET admitted_at=0 WHERE session_ref=?1 AND turn_id IS NULL", .{session.slice()});
             return session;
         },
         .queued_with_zero_admission_time => {
