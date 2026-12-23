@@ -6095,7 +6095,10 @@ pub const Entry = struct {
         comptime Ordinary.produced(Expected, @TypeOf(result));
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
-            rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
+            rollbackAfterError(self.lane, faults) catch |rollback_err| {
+                stderr.print("rui: Store rollback failed: {s} after {s}\n", .{ @errorName(rollback_err), @errorName(err) });
+                return self.lane.classify(rollback_err);
+            };
             if (Ordinary.contains(Expected, err)) return err;
             return self.lane.classify(err);
         };
