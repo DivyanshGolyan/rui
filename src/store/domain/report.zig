@@ -109,7 +109,7 @@ pub const SessionReportCapture = struct {
     }
 
     pub fn append(self: *SessionReportCapture, bytes: []const u8) !void {
-        if (self.deferred) |fragments| return fragments.appendSlice(std.heap.page_allocator, bytes);
+        if (self.deferred) |fragments| return fragments.appendSlice(page_memory, bytes);
         var remaining = bytes;
         while (remaining.len != 0) {
             if (self.buffered == self.buffer.len) try self.flush();
@@ -1242,6 +1242,8 @@ pub fn Watched(comptime Visitor: type) type {
     };
 }
 
+const page_memory = if (@import("builtin").is_test) std.testing.allocator else std.heap.page_allocator;
+
 pub const FullPages = struct {
     const Watcher = *Watched(*FullPages);
     const lists = blk: {
@@ -1269,8 +1271,8 @@ pub const FullPages = struct {
 
     pub fn deinit(self: *FullPages) void {
         self.reply.capture.deferred = null;
-        self.fragments.deinit(std.heap.page_allocator);
-        self.texts.deinit(std.heap.page_allocator);
+        self.fragments.deinit(page_memory);
+        self.texts.deinit(page_memory);
     }
 
     pub fn fullOpen(self: *FullPages, list: session_report.FullList) !void {
@@ -1283,7 +1285,7 @@ pub const FullPages = struct {
 
     pub fn stream(self: *FullPages, value: session_report.Text, _: anytype) !void {
         if (value.length == 0) return;
-        try self.texts.append(std.heap.page_allocator, .{ .offset = self.fragments.items.len, .value = value });
+        try self.texts.append(page_memory, .{ .offset = self.fragments.items.len, .value = value });
         self.reply.capture.deferred = &self.fragments;
     }
 

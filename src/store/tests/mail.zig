@@ -2240,7 +2240,7 @@ test "store.mysql cross home list of a damaged row fences the Store before the v
         defer tmp.cleanup();
         var db: Store = undefined;
         try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
-        defer db.close() catch {};
+        defer db.close() catch unreachable;
         const session = try testing.configureTestSessionHomedOn(&db, 0, 2, "list-damaged");
         try testing.submitTestMessage(&db, &tmp, "list-damaged-input", "list-damaged-message", session.slice(), "question");
         if (archived) {
