@@ -4340,7 +4340,8 @@ test "a saved Responses Session applies its effort after replay" {
         for ([_]struct { ?protocol.ReasoningEffort, []const u8 }{
             .{ .low, automaticCompactionForTesting("low") },
             .{ .high, automaticCompactionForTesting("high") },
-            .{ .persistent, automaticCompactionForTesting("persistent") },
+            .{ .persistent, compactionReturningForTesting(persistent_setting_for_testing) },
+            .{ null, automaticCompactionForTesting("persistent") },
             .{ null, automaticCompactionForTesting("disabled") },
         }) |case| {
             const returned, const stream = case;
@@ -4369,8 +4370,13 @@ test "a saved Responses Session applies its effort after replay" {
     };
 }
 
+const persistent_setting_for_testing = "\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}";
+
 fn automaticCompactionForTesting(comptime effort: []const u8) []const u8 {
-    const setting = comptime if (std.mem.eql(u8, effort, "persistent")) "\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}" else "\"reasoning\":{\"effort\":\"" ++ effort ++ "\"}";
+    return compactionReturningForTesting("\"reasoning\":{\"effort\":\"" ++ effort ++ "\"}");
+}
+
+fn compactionReturningForTesting(comptime setting: []const u8) []const u8 {
     return "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"summary\"}}\n\n" ++
         "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"configuration_update\",\"text\":{\"format\":{\"type\":\"json_object\"}}," ++ setting ++ "}}\n\n" ++
         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
@@ -5290,7 +5296,7 @@ test "Persistent keeps the same local clock through two compactions on every Ope
         .{ .provider = .openai, .route = .key_file },
         .{ .provider = .codex, .route = .chatgpt_device },
         .{ .provider = .chatgpt, .route = .chatgpt_plan },
-    }) |case| for ([_][]const u8{ automaticCompactionForTesting("high"), automaticCompactionForTesting("persistent") }) |first_update| {
+    }) |case| for ([_][]const u8{ automaticCompactionForTesting("high"), compactionReturningForTesting(persistent_setting_for_testing) }) |first_update| {
         var setup: PreparationTestSetup = undefined;
         try setup.init();
         defer setup.close();
