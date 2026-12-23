@@ -166,6 +166,16 @@ pub const SessionReportCapture = struct {
         self.buffered = 0;
     }
 
+    pub fn rewind(self: *SessionReportCapture) !void {
+        const file = self.writer.?;
+        if (self.length != 0) {
+            try file.setLength(self.io, 0);
+            try self.io.vtable.fileSeekTo(self.io.userdata, file, 0);
+        }
+        self.budget.release(self.charged);
+        self.* = .{ .io = self.io, .writer = file, .budget = self.budget };
+    }
+
     pub fn seal(self: *SessionReportCapture) !SessionReport {
         try self.flush();
         const file = self.writer orelse unreachable;
@@ -233,7 +243,7 @@ pub const first_pick_content_join = " " ++ content_domain.Field.join("first_cont
 
 pub fn personMessageSql(comptime session: []const u8) []const u8 {
     return "SELECT m.admitted_at FROM admission m @index(admission_activity) " ++
-        "WHERE m.session_ref=" ++ session ++ " AND " ++ rules.render(sourced_input.person("m")) ++ " ORDER BY m.admission_position DESC LIMIT 1";
+        "WHERE m.session_ref=" ++ session ++ " AND " ++ rules.render(sourced_input.person("m")) ++ " ORDER BY m.session_ref DESC,m.source_kind DESC,m.admission_position DESC LIMIT 1";
 }
 
 pub const person_message = rsql.Read(.{
@@ -477,7 +487,7 @@ const running_action = unresolved_action ++ " AND " ++ action_read.inFlight("a")
 const decided_action = unresolved_action ++ " AND r.permission_mode=0";
 
 fn actionProbeSql(comptime select: []const u8, comptime operation: []const u8, comptime predicate: []const u8) []const u8 {
-    return "(SELECT " ++ select ++ " FROM action_operation a WHERE a.parent_operation_id=" ++ operation ++ " AND " ++ predicate ++ ")";
+    return "(SELECT " ++ select ++ " FROM action_operation a @mysql_unique(parent_operation_id) WHERE a.parent_operation_id=" ++ operation ++ " AND " ++ predicate ++ ")";
 }
 
 fn resultBranchSql(comptime columns: []const u8, comptime session: []const u8, comptime operation: []const u8, comptime background: bool) []const u8 {
@@ -507,18 +517,18 @@ fn runningAt(comptime alias: []const u8) []const u8 {
 }
 
 fn oldestRunningSql(comptime columns: []const u8, comptime joins: []const u8, comptime operation: []const u8) []const u8 {
-    return "SELECT " ++ columns ++ " FROM action_operation a JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++ joins ++
+    return "SELECT " ++ columns ++ " FROM action_operation a @mysql_unique(parent_operation_id) JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++ joins ++
         "WHERE a.parent_operation_id=" ++ operation ++ " AND " ++ running_action ++ " ORDER BY " ++ runningAt("a") ++ ",a.action_id LIMIT 1";
 }
 
 fn pendingAfterSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
     return "SELECT " ++ columns ++ " FROM admission @index(admission_session_order) WHERE session_ref=" ++ session ++
-        " AND turn_id IS NULL AND admission_id>" ++ cutoff ++ " ORDER BY admission_id LIMIT 1";
+        " AND turn_id IS NULL AND admission_id>" ++ cutoff ++ " ORDER BY session_ref,admission_id LIMIT 1";
 }
 
 fn excludedByCutoffSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
     return "SELECT " ++ columns ++ " FROM admission @index(admission_session_order) WHERE session_ref=" ++ session ++
-        " AND turn_id IS NULL AND admission_id<=" ++ cutoff ++ " ORDER BY admission.admission_id DESC LIMIT 1";
+        " AND turn_id IS NULL AND admission_id<=" ++ cutoff ++ " ORDER BY session_ref DESC,admission_id DESC LIMIT 1";
 }
 
 fn stopAfterSql(comptime columns: []const u8, comptime session: []const u8, comptime admission: []const u8) []const u8 {
@@ -579,12 +589,14 @@ const WorkLatestRow = struct {
 };
 
 pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
-    return "SELECT approval.action_id FROM action_operation approval " ++
+    return "SELECT approval.action_id FROM action_operation approval @index(action_operation_open) " ++
         "JOIN model_call source_operation ON source_operation.operation_id=approval.parent_operation_id " ++
         "JOIN turn source_turn ON source_turn.turn_id=source_operation.turn_id " ++
         "WHERE approval.session_ref=" ++ session ++ " AND " ++
         rules.render(action_domain.externalDecisionEligible("approval", "source_turn")) ++ " AND " ++
-        "NOT " ++ rules.render(action_domain.actionStopped("approval", "source_operation")) ++ " ORDER BY approval.action_id LIMIT 1";
+        "CASE WHEN " ++ rules.render(action_domain.directStop("approval")) ++ " THEN 0 " ++
+        "WHEN source_turn.first_admission_id<=coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of("approval.session_ref", .{}))) ++
+        ",0) THEN NOT " ++ rules.render(action_domain.selectedBySessionStop("approval", "source_operation")) ++ " ELSE 1 END ORDER BY approval.action_id LIMIT 1";
 }
 
 const work_approval = rsql.Read(.{
@@ -694,7 +706,7 @@ pub fn workColumns() []const u8 {
         actionProbeSql("min(a.action_id)", work_live_operation, awaiting_action) ++ " AS actions_first_awaiting," ++
         actionProbeSql("count(*)", work_live_operation, running_action) ++ " AS actions_running," ++
         latestResolutionAtSql(work_session_ref, work_live_operation) ++ " AS actions_latest_resolution_at," ++
-        "(SELECT max(a.decided_at) FROM action_operation a JOIN " ++ session_revision_of_action ++ " " ++
+        "(SELECT max(a.decided_at) FROM action_operation a @mysql_unique(parent_operation_id) JOIN " ++ session_revision_of_action ++ " " ++
         "WHERE a.parent_operation_id=" ++ work_live_operation ++ " AND " ++ decided_action ++ ") AS actions_latest_decision_at," ++
         "work_running.action_id AS running_action," ++ runningAt("work_running") ++ " AS running_at," ++
         reads_domain.call_line_columns("work_running_call", "work_running_name", "work_running_subject", "running_") ++ ",work_running.call_ordinal AS running_call," ++
@@ -712,8 +724,9 @@ pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.
     "AND work_running_call.call_ordinal=work_running.call_ordinal " ++
     reads_domain.call_line_joins("work_running_call", "work_running_name", "work_running_subject") ++ " " ++
     "LEFT JOIN admission work_queued ON work_queued.admission_id=(" ++ pendingAfterSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
-    "LEFT JOIN admission work_excluded ON work_excluded.admission_id=(" ++ excludedByCutoffSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
-    "LEFT JOIN command work_stop ON work_stop.command_seq=(" ++ stopAfterSql("command_seq", work_session_ref, "work_excluded.admission_id") ++ ") ";
+    "LEFT JOIN admission work_excluded ON work_excluded.admission_id=CASE WHEN (" ++ pendingAfterSql("admission_id", work_session_ref, "0") ++
+    ")<=" ++ work_cutoff ++ " THEN (" ++ excludedByCutoffSql("admission_id", work_session_ref, work_cutoff) ++ ") END " ++
+    "LEFT JOIN command work_stop ON work_stop.command_seq=CASE WHEN work_excluded.admission_id IS NOT NULL THEN (" ++ stopAfterSql("command_seq", work_session_ref, "work_excluded.admission_id") ++ ") END ";
 
 pub const work_rows_source = workRowsSource();
 pub fn workRowsSource() []const u8 {

@@ -118,7 +118,7 @@ test "skills start_agent posts a frozen request and imports six distinct content
     }.run);
 }
 
-test "skills catalog provenance damage stays local and deleted files remain unavailable" {
+test "skills catalog provenance damage answers SessionDamaged without fencing, and a catalog or instruction a database team deleted reads as empty or unavailable" {
     try store_testing.forEachEngine(struct {
         const skills = @import("../../skills.zig");
         const Corruption = enum { detached, private_metadata, private_instruction, deleted_metadata, deleted_instruction };
@@ -338,7 +338,7 @@ test "skills a creating Message saves the skills its text bound with its admissi
     }.run);
 }
 
-test "a Message replay whose admission names other content damages its Session" {
+test "a Message's replay whose admission names other content answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});

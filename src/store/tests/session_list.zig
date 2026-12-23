@@ -974,6 +974,67 @@ test "a Workspace's changed page reads only its own Sessions, however many other
     }.run);
 }
 
+test "Session list delta caps seeds and ancestors and restarts in creation order" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
+            const fixed = try configureTestSession(&storage, "delta-fixed");
+            var ids: [513]change_ring.Id = undefined;
+            ids[0] = fixed.slice()[0..change_ring.id_bytes].*;
+            var count: usize = 1;
+            const limit = session_list_read_domain.delta_limit;
+            for ([_]usize{ 1, 32, limit - 1, limit, 512 }) |others| {
+                while (count <= others) : (count += 1) {
+                    var key: [32]u8 = undefined;
+                    const peer = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "delta-peer-{d}", .{count}));
+                    ids[count] = peer.slice()[0..change_ring.id_bytes].*;
+                }
+                var expected = ids;
+                if (count <= limit) std.mem.sort(change_ring.Id, expected[0..count], {}, testingIdLess);
+                var next: ?protocol.ListSessions = .{ .since = since };
+                var seen: usize = 0;
+                var counter: store_testing.ReadWork = .{};
+                try counter.begin(case, &storage);
+                defer counter.cancel();
+                while (next) |request| {
+                    const page = try TestingListing.read(&storage, &tmp, request);
+                    try std.testing.expectEqual(if (count <= limit) protocol.ListDelta.changed else protocol.ListDelta.full, page.delta);
+                    const end = @min(count, seen + protocol.session_list_page_size);
+                    try page.expectReferences(expected[seen..end]);
+                    seen = end;
+                    next = page.next;
+                }
+                const cost = try counter.finish();
+                try std.testing.expectEqual(count, seen);
+                const pages = try std.math.divCeil(usize, count, protocol.session_list_page_size);
+                const per_page: u64 = switch (case.engine) {
+                    .mysql => if (count <= limit) 900 else 450,
+                    .sqlite => if (count <= limit) 13000 else 8000,
+                };
+                std.debug.print("delta {s} {d} pages {d} work {d}\n", .{ @tagName(case.engine), count, pages, cost });
+                try std.testing.expect(cost > 0 and cost <= pages * per_page);
+            }
+            const recent: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
+            const leaf = try configureTestSession(&storage, "delta-leaf");
+            const last = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{leaf.slice()});
+            const parents = std.mem.sliceAsBytes(ids[ids.len - limit ..]);
+            try store_testing.exec(&storage, "UPDATE session SET creator_ref=substr(?1,1+6*(created_seq-?2),6) WHERE created_seq>=?2", .{ parents, last - limit + 1 });
+            const overflow = try TestingListing.read(&storage, &tmp, .{ .since = recent });
+            try std.testing.expectEqual(protocol.ListDelta.full, overflow.delta);
+            try overflow.expectReferences(ids[0..8]);
+            const fresh = try TestingListing.read(&storage, &tmp, .{ .since = overflow.since });
+            try std.testing.expectEqual(protocol.ListDelta.changed, fresh.delta);
+            try fresh.expectReferences(&.{});
+        }
+    }.run);
+}
+
 test "Session list changed page round budget is the same for 1, 9, 64, 65 and 130 changed Sessions" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1419,6 +1480,8 @@ test "SL-4: changed Session pages include eligible creator ancestors" {
             try std.testing.expectEqual(protocol.ListDelta.changed, first.delta);
             try first.expectReferences(ids[0..8]);
             try std.testing.expect(first.next != null);
+            const archived = try TestingListing.read(&storage, &tmp, .{ .since = before.since, .archive = .archived });
+            try archived.expectReferences(ids[2..10]);
             const second = try TestingListing.read(&storage, &tmp, first.next.?);
             const expected_tail = [_]change_ring.Id{ ids[8], ids[9], ids[10], ids[11], ids[13] };
             try second.expectReferences(&expected_tail);
@@ -1429,6 +1492,11 @@ test "SL-4: changed Session pages include eligible creator ancestors" {
             try archive.key.set("sl4-archive");
             try archive.session.set(&ids[1]);
             try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
+            var replay = first.next.?;
+            replay.changed.?.after_reference = ids[0];
+            const updated = try TestingListing.read(&storage, &tmp, replay);
+            try updated.expectReferences(ids[2..10]);
+            try std.testing.expectEqual(first.since.generation, updated.since.generation);
             request.since = second.since;
             const removed = try TestingListing.read(&storage, &tmp, request);
             try removed.expectReferences(&.{ ids[0], ids[1] });
@@ -2126,6 +2194,115 @@ test "a session list keeps a healthy parent of a damaged child" {
             const listing = try TestingListing.read(&storage, &tmp, .{});
             try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
             try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
+        }
+    }.run);
+}
+
+test "one list row bounds summary reads across completed calls and stops" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const bound: store_testing.WorkBound = switch (case.engine) {
+                .sqlite => .{ .ceiling = 10_000, .allowance = 300 },
+                .mysql => .{ .ceiling = 400, .allowance = 40 },
+            };
+            for (std.enums.values(store_testing.HistoryStats)) |stats| {
+                const small = try measure(case, stats, 1);
+                for ([_]usize{ 32, 512 }) |history| {
+                    const large = try measure(case, stats, history);
+                    try bound.check(case, stats, "one list row", small[0], large[0]);
+                    try bound.check(case, stats, "one pending approval", small[1], large[1]);
+                }
+            }
+        }
+
+        fn measure(case: *store_testing.Case, stats: store_testing.HistoryStats, history: usize) ![2]u64 {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "summary-config");
+            try store_testing.HistoryStats.beforeSeed(&storage);
+            defer store_testing.HistoryStats.restore(&storage);
+            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
+            const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session", .{});
+            const sequence = "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<?1) ";
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++ sequence ++
+                "SELECT value,?2,value+1000000,value,?4,?3+4*(value-1),1,1 FROM sequence", .{ history, session.slice(), start, content });
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++ sequence ++
+                "SELECT value,value,?2,1,value,?3+4*(value-1),0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,resolution_code,resolution_content_id,acceptance_position,resolved_at) " ++ sequence ++
+                "SELECT value,value,0,?2,1,1,0,'denied',?4,?3+4*(value-1)+1,1 FROM sequence", .{ history, session.slice(), start, content });
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at) " ++ sequence ++
+                "SELECT value,?2,value,value,value,'completed',?4,?3+4*(value-1)+2,1 FROM sequence", .{ history, session.slice(), start, content });
+            try store_testing.exec(&storage, "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind,content_id,recorded_at) " ++
+                "SELECT session_ref,admission_id,admission_position,1,turn_id,admission_id,source_kind,content_id,admitted_at FROM admission", .{});
+            try store_testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++ sequence ++
+                "SELECT value+2000000,1,?2,zeroblob(32),1,'ok',1,0,value+2000000,?2,?3+4*(value-1)+3,value,value,1,0 FROM sequence", .{ history, session.slice(), start });
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+4*?1", .{history});
+            try store_testing.reloadIdentities(&storage);
+            try stats.apply(&storage);
+            const finished = try listSummaryReads(case, &storage, &tmp, session.slice(), null);
+            try submitTestMessage(&storage, &tmp, "summary-file", "summary-message", session.slice(), "call");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const name = "summary";
+            const call = [_]TestingCall{.{ .item_id = name ++ "-item", .name = "bash", .encoded_call_id = name ++ "-call", .decoded_call_id = name ++ "-call", .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
+            try settleCallsForTesting(&storage, &tmp, binding, "summary-metadata", &call);
+            const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE resolved_at=0 AND authorized=0", .{});
+            try stats.apply(&storage);
+            return .{ finished, try listSummaryReads(case, &storage, &tmp, session.slice(), action) };
+        }
+    }.run);
+}
+
+fn listSummaryReads(case: *store_testing.Case, storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, action: ?u64) !u64 {
+    if (case.engine == .mysql) {
+        var warm = try testingListRow(storage, tmp, session);
+        warm.deinit();
+    }
+    var counter: store_testing.ReadWork = .{};
+    try counter.begin(case, storage);
+    defer counter.cancel();
+    var row = try testingListRow(storage, tmp, session);
+    defer row.deinit();
+    const work = try counter.finish();
+    if (action) |expected| {
+        try std.testing.expectEqual(expected, try row.number(&.{ "work", "first_action" }));
+    } else {
+        try std.testing.expectEqualStrings("finished", row.get(&.{ "work", "state", "kind" }).string);
+        try std.testing.expect(row.get(&.{ "work", "first_action" }) == .null);
+    }
+    return work;
+}
+
+test "one pending approval stays bounded after background publications" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.TestingWorkShape.awaiting.make(&storage, &tmp, "published");
+            const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE resolved_at=0 AND authorized=0", .{});
+            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
+            const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session", .{});
+            const bound: store_testing.WorkBound = switch (case.engine) {
+                .sqlite => .{ .ceiling = 3000, .allowance = 300 },
+                .mysql => .{ .ceiling = 400, .allowance = 40 },
+            };
+            var small: u64 = undefined;
+            var previous: usize = 0;
+            for ([_]usize{ 1, 32, 512, 5000 }) |count| {
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind,source_action_id) " ++
+                    "WITH RECURSIVE digits(d) AS (SELECT 0 UNION ALL SELECT d+1 FROM digits WHERE d<99), series(n) AS (SELECT a.d*100+b.d+1 FROM digits a CROSS JOIN digits b) " ++
+                    "SELECT n+100000,?1,n+200000,?2,?3+n-1,1,3,n+300000 FROM series WHERE n>?4 AND n<=?5", .{ session.slice(), content, start, previous, count });
+                try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1", .{start + count});
+                previous = count;
+                try store_testing.HistoryStats.analyzed.apply(&storage);
+                const work = try listSummaryReads(case, &storage, &tmp, session.slice(), action);
+                if (count == 1) small = work else try bound.check(case, .analyzed, "approval after background publications", small, work);
+            }
         }
     }.run);
 }

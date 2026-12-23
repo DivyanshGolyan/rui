@@ -601,7 +601,7 @@ pub const Replies = struct {
     }
 
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
-        if (!self.lifecycle.launchAllowed()) {
+        if (if (!self.supportsGeneralRequests()) !self.lifecycle.acceptsPreparation() or self.store.isFenced() else !self.lifecycle.launchAllowed()) {
             const fence = @import("host_fence.zig");
             if (self.lifecycle.retainedCause()) |cause|
                 return replyJson(fd, 503, fence.max_bytes, fence.render, .{ self.lease.paths.store_identity.slice(), self.instance, cause });

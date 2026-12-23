@@ -1778,9 +1778,7 @@ pub fn runAs(a: anytype, comptime failed: anytype) (RunError(@TypeOf(a.*)) || @T
 pub fn runNamed(a: anytype, comptime named: anytype, comptime otherwise: anytype) (RunError(@TypeOf(a.*)) || NamedErrors(named) || @TypeOf(otherwise))!void {
     a.run() catch |err| {
         if (err != error.StatementFailed) return err;
-        if (failedName(a, named)) |name| return name;
-        if (@as(anyerror, otherwise) == error.CorruptStore) return err;
-        return otherwise;
+        return failedName(a, named) orelse otherwise;
     };
 }
 

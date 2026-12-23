@@ -26,7 +26,7 @@ pub const Publisher = struct {
 
     pub fn publish(self: Publisher, key: []const u8, bytes: []const u8) Published {
         const result = self.store.publishActionValueFrom(self.session, self.handle, key, bytes, .{}) catch |err| {
-            self.lifecycle.fenceDispatch("action value publication", err);
+            self.lifecycle.storeFailure(self.store, "action value publication", err);
             return .fenced;
         };
         return .from(result);

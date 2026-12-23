@@ -366,7 +366,7 @@ pub const Active = struct {
 
     pub fn startLocal(self: *Active, results: tool_result.Results, calls: *const Calls, input: *const store.ActionExecutionInput, bytes: []const u8, ticket: store.Ticket) !?action_attempt.Resolution {
         self.sender = input.sender_handle;
-        self.start(self.attempt.parts, results, calls.setup(), try .from(bytes), input.timeout_ms, ticket) catch |err| return if (err == error.LaunchDeferred) err else self.startFailure(err) orelse return err;
+        self.start(self.attempt.parts, results, calls.setup(), try .from(bytes), input.timeout_ms, ticket) catch |err| return if (action_attempt.launchDeferred(err)) err else self.startFailure(err) orelse return err;
         return null;
     }
 

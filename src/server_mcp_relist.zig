@@ -264,13 +264,13 @@ pub const Relist = struct {
                 }
                 self.servers.entries[index] = server;
                 const generation = self.ask(index);
-                self.rows[index].slot = .{ .asked = generation };
+                self.rows[index].slot.replaceServer(generation);
                 self.publishViewLocked(index);
                 changed = true;
             }
             self.edits.clearRetainingCapacity();
         }
-        if (changed) try self.publish(store, null, null);
+        if (changed) _ = try self.publish(store, null, null);
         self.drain(now_ms, .serving);
         return changed;
     }
@@ -363,6 +363,10 @@ pub const Relist = struct {
         self.growth.deinit(self.allocator);
         self.allocator.free(self.rows);
         self.allocator.free(self.servers.entries);
+    }
+
+    pub fn access(self: *Relist, now_ms: u64) void {
+        for (self.rows[0..self.servers.len]) |*row| row.slot.access(now_ms);
     }
 
     pub fn ask(self: *Relist, index: usize) u64 {
@@ -458,7 +462,7 @@ pub const Relist = struct {
             } else _ = std.posix.poll(polled, if (http_client != null) 5 else 100) catch {};
         }
         if (stop) |cancel| if (cancel.load(.acquire)) return error.Stopped;
-        try self.publish(store, saved, null);
+        _ = try self.publish(store, saved, null);
         const now_ms = server_mcp_settings.nowMs(io);
         for (0..self.servers.len) |index| if (self.rows[index].held) self.settle(index, .listed, now_ms);
         self.publishViews();
@@ -492,12 +496,12 @@ pub const Relist = struct {
     }
 
     pub fn service(self: *Relist, store: *store_module.Store, now_ms: u64, failure: *?anyerror) bool {
-        return self.serviceListings(store, now_ms, failure);
+        return self.serviceListings(store, now_ms, true, failure);
     }
 
-    pub fn serviceShared(self: *Relist, now_ms: u64) !bool {
+    pub fn serviceShared(self: *Relist, now_ms: u64, can_start: bool) !bool {
         var failure: ?anyerror = null;
-        const moved = self.serviceListings(null, now_ms, &failure);
+        const moved = self.serviceListings(null, now_ms, can_start, &failure);
         if (failure) |err| return err;
         return moved;
     }
@@ -513,18 +517,18 @@ pub const Relist = struct {
         self.install();
         if (landed) |index| self.settle(index, .listed, now_ms);
     }
-    fn serviceListings(self: *Relist, store: ?*store_module.Store, now_ms: u64, failure: *?anyerror) bool {
+    fn serviceListings(self: *Relist, store: ?*store_module.Store, now_ms: u64, can_start: bool, failure: *?anyerror) bool {
         var progress = if (self.publication != null) false else self.applyEdits(store, now_ms) catch |err| {
             failure.* = err;
             return false;
         };
         for (self.servers.slice(), 0..) |server, index| {
-            if (!self.servers.service(self.allocator, server, now_ms)) continue;
+            if (!self.servers.service(self.allocator, server, now_ms, can_start)) continue;
             if (!self.starting) _ = self.ask(index);
             self.rows[index].listen.reset(self.allocator, .{ .reconnect = now_ms });
             progress = true;
         }
-        self.servers.serviceRetired(self.allocator, now_ms);
+        self.servers.serviceRetired(self.allocator, now_ms, can_start);
         if (self.publication != null) return progress;
         for (self.rows[0..self.servers.len]) |*row| {
             const want = row.ask_generation.load(.acquire);
@@ -535,7 +539,7 @@ pub const Relist = struct {
         }
         if (!self.starting) {
             for (self.servers.slice(), self.rows[0..self.servers.len], 0..) |server, *row, index| {
-                if (row.listen.service(self.allocator, self.seed, index, server, now_ms)) _ = self.ask(index);
+                if (row.listen.service(self.allocator, self.seed, index, server, now_ms, can_start)) _ = self.ask(index);
             }
             self.publishViews();
         }
@@ -561,13 +565,13 @@ pub const Relist = struct {
                         row.held = true;
                         continue;
                     }
-                    self.publish(store, null, index) catch |err| {
+                    const result = self.publish(store, null, index) catch |err| {
                         failure.* = err;
                         self.settle(index, .failed, now_ms);
                         return progress;
                     };
-                    if (self.publication != null) return true;
-                    self.settle(index, .listed, now_ms);
+                    if (result == .listed and self.publication != null) return true;
+                    self.settle(index, result, now_ms);
                 },
                 .failed => {
                     self.diagnoseFailure(index);
@@ -575,8 +579,8 @@ pub const Relist = struct {
                     progress = true;
                 },
             };
-            if (row.pending == null and self.servers.entries[index].link() != .probing and slot.due(now_ms)) {
-                slot.begin();
+            if (can_start and row.pending == null and self.servers.entries[index].link() != .probing and slot.due(now_ms)) {
+                slot.begin(now_ms);
                 self.lock();
                 self.publishViewLocked(index);
                 self.unlock();
@@ -602,13 +606,9 @@ pub const Relist = struct {
 
     fn startList(self: *Relist, index: usize, now_ms: u64) error{ AuthenticationRequired, SignInLoadFailed }!?*offered.Pending {
         const server = self.servers.entries[index];
-        server.listing_generation = null;
         const target: Listing.Target = switch (server.link()) {
             .http => switch (server.httpTarget() orelse return null) {
-                .ready => |ready| ready: {
-                    server.listing_generation = ready.generation;
-                    break :ready .{ .http = ready.server };
-                },
+                .ready => |ready| .{ .http = ready },
                 .hold => return null,
                 .load_failed => |err| {
                     stderr.diagnostic("rui: MCP server {s} could not load its saved sign-in ({s}); keeping its saved tools\n", .{ server.name(), @errorName(err) });
@@ -625,28 +625,22 @@ pub const Relist = struct {
     fn settle(self: *Relist, index: usize, result: Result, now_ms: u64) void {
         const server = self.servers.entries[index];
         const pending = self.rows[index].pending;
-        const refusal = if (pending) |list| list.listing.auth_refusal else null;
         const outcome: relist.Outcome = switch (result) {
             .listed => listed: {
                 if (self.rows[index].slot.last == .failed) self.rows[index].listen.reset(self.allocator, .reprobe);
                 if (server.fallback) |old| self.retire(old);
                 server.fallback = null;
-                break :listed .{ .listed = .{
-                    .ttl_ms = pending.?.ttlMs(),
-                    .seed = relist.mix(self.seed, index, self.rows[index].slot.started, now_ms),
-                } };
+                break :listed .{ .listed = .{ .stale_at_ms = pending.?.listing.stale_at_ms } };
             },
             .failed, .authentication_required, .sign_in_load => .failed,
         };
-        if (refusal) |reason| {
-            if (server.listing_generation) |generation| server.transport.http.sign_in.?.refused(generation, if (reason == .unauthorized) .unauthorized else .insufficient_scope);
-        }
+        const refused = if (pending) |list| list.needsAuthentication() else false;
         if (pending) |list| list.finish();
         self.rows[index].pending = null;
         self.rows[index].slot.end(outcome, now_ms);
         self.lock();
         defer self.unlock();
-        self.rows[index].view.result = if (refusal != null) .authentication_required else result;
+        self.rows[index].view.result = if (refused) .authentication_required else result;
         self.publishViewLocked(index);
     }
 
@@ -654,34 +648,35 @@ pub const Relist = struct {
         stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers.entries[index].name()});
     }
 
-    noinline fn publish(self: *Relist, store: ?*store_module.Store, base: ?*const tools.HostToolSet, landed: ?usize) !void {
+    fn compose(self: *Relist, named: bool, base: ?*const tools.HostToolSet, landed: ?usize) !Publication {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         errdefer scratch.deinit();
+        const arena = scratch.allocator();
         const view: Backing.View = if (self.current) |old| try old.view() else .{};
         errdefer view.deinit();
-        const sources = try scratch.allocator().alloc(offered.Source, self.servers.len);
+        const sources = try arena.alloc(offered.Source, self.servers.len);
         for (self.servers.slice(), sources, 0..) |server, *source, index| {
             const row = &self.rows[index];
             const pending = if (row.held or landed == index) row.pending else null;
             source.* = .{
                 .server = server.name(),
-                .listed = if (pending) |list| list.listed() else try row.kept.entries(scratch.allocator(), view),
+                .listed = if (pending) |list| list.listed() else try row.kept.entries(arena, view),
                 .listed_left_out = if (pending) |list| list.leftOut() else row.kept.left_out,
             };
         }
         var report: offered.Report = .{};
-        const published = try offered.publish(scratch.allocator(), scratch.allocator(), base, sources, &report);
+        const published = try offered.publish(arena, arena, base, sources, &report);
         for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers.entries[drop.source].name(), drop.name, drop.reason.text() });
         var window: [8192]u8 = undefined;
         var builder = Backing.Builder.init(self.catalog_storage, &window);
         defer builder.deinit();
-        const next = try scratch.allocator().alloc(Kept, sources.len);
+        const next = try arena.alloc(Kept, sources.len);
         for (sources, next) |source, *kept| {
             var restored: std.ArrayList(Listing.Entry) = .empty;
             if (source.listed == null and base != null) {
                 for (published.records) |*record| {
                     if (record.owner != .mcp or !std.mem.eql(u8, record.server, source.server)) continue;
-                    try restored.append(scratch.allocator(), .{ .name = record.remoteName(), .description = record.description, .input_schema = record.input_schema });
+                    try restored.append(arena, .{ .name = record.remoteName(), .description = record.description, .input_schema = record.input_schema });
                 }
             }
             const entries = source.listed orelse restored.items;
@@ -689,12 +684,28 @@ pub const Relist = struct {
         }
         const backing = try builder.finish();
         errdefer backing.deinit();
-        var names = if (store == null or store.?.lanes().len > 1) try Names.init(self.allocator, &published) else Names{};
+        var names = if (named) try Names.init(self.allocator, &published) else Names{};
         errdefer names.deinit();
         const catalog = try store_module.LaneUnit.Catalog.init(published);
-        if (store) |db| try store_module.opening.saveHostToolSet(db, &published);
-        self.publication = .{ .scratch = scratch, .view = view, .next = next, .backing = backing, .report = report, .landed = landed, .catalog = catalog, .names = names };
-        if (store != null) self.install();
+        return .{ .scratch = scratch, .view = view, .next = next, .backing = backing, .report = report, .landed = landed, .catalog = catalog, .names = names };
+    }
+
+    noinline fn publish(self: *Relist, store: ?*store_module.Store, base: ?*const tools.HostToolSet, landed: ?usize) !Result {
+        const named = if (store) |db| db.lanes().len > 1 else true;
+        self.publication = self.compose(named, base, landed) catch |err| {
+            if (err != error.OutOfMemory and err != error.WriteFailed) return err;
+            const index = landed orelse return err;
+            self.diagnoseFailure(index);
+            return .failed;
+        };
+        const db = store orelse return .listed;
+        self.publication.?.catalog.save(db) catch |err| {
+            self.publication.?.discard();
+            self.publication = null;
+            return err;
+        };
+        self.install();
+        return .listed;
     }
 
     fn install(self: *Relist) void {
@@ -721,6 +732,47 @@ pub const Relist = struct {
 };
 
 const listReply = @import("mcp/test_server.zig").listReply;
+
+test "shared MCP pauses new starts while existing exchanges advance and resumes due work" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Script = @import("mcp/test_server.zig");
+    const poll = @import("test_poll");
+    var client: Transport = undefined;
+    try client.init(gpa, io, .{});
+    defer client.deinit();
+    var listening: Script.Listening = .{};
+    var script: Script = .{ .reply = listReply(&.{"read_docs"}), .listening = &listening };
+    try script.start();
+    defer script.stop();
+    var servers = [_]Server{try oneServer(&client, "docs", script.port)};
+    var owner = try Relist.init(gpa, &servers, 1);
+    defer owner.deinit();
+    _ = try owner.serviceShared(0, false);
+    try std.testing.expectEqual(.off, owner.streamState(0));
+    _ = try owner.serviceShared(0, true);
+    try std.testing.expectEqual(.opening, owner.streamState(0));
+    const Paused = struct {
+        fn acknowledged(live: *Relist) !bool {
+            _ = try live.serviceShared(0, false);
+            return live.streamState(0) == .open;
+        }
+        fn listed(live: *Relist) !bool {
+            _ = try live.serviceShared(0, false);
+            return live.publication != null;
+        }
+    };
+    try poll.waitUntil(io, poll.after(io, .fromSeconds(5)), &owner, Paused.acknowledged);
+    _ = owner.ask(0);
+    _ = try owner.serviceShared(0, false);
+    try std.testing.expectEqual(.idle, owner.status(0).state);
+    _ = try owner.serviceShared(0, true);
+    try std.testing.expectEqual(.listing, owner.status(0).state);
+    try poll.waitUntil(io, poll.after(io, .fromSeconds(5)), &owner, Paused.listed);
+    owner.catalogSaved(true, 0);
+    try std.testing.expectEqual(1, owner.status(0).tools);
+    listening.finish();
+}
 
 test "MCP relist publishes names only after the lane saves the complete tool set" {
     const gpa = std.testing.allocator;
@@ -757,7 +809,7 @@ test "MCP relist publishes names only after the lane saves the complete tool set
         owner: *Relist,
         steps: usize = 0,
         fn step(self: *@This()) !bool {
-            _ = try self.owner.serviceShared(0);
+            _ = try self.owner.serviceShared(0, true);
             if (self.unit.idle()) _ = try self.owner.saveCatalog(self.unit);
             if (!self.unit.idle() and self.unit.advance()) {
                 try std.testing.expectEqual(0, self.owner.status(0).tools);
@@ -1033,7 +1085,7 @@ test "MCP threaded status reads keep wide counts paired across catalog publicati
             const saved: tools.HostToolSet = .{ .records = records[0..@intCast(next.tools)], .digests = digests[0..@intCast(next.tools)] };
             owner.rows[0].kept = .{ .left_out = next.left_out };
             round.ready.waitUncancelable(std.testing.io);
-            try owner.publish(&storage, &saved, null);
+            _ = try owner.publish(&storage, &saved, null);
             round.published.set(std.testing.io);
         }
     }
@@ -1168,15 +1220,66 @@ fn oneServer(mcp_client: *Transport, name: []const u8, port: u16) !server_mcp_se
     return server;
 }
 
-test "EXR-70 a list with a ttlMs re-lists once the clock passes its deadline, not before" {
+test "MCP list freshness waits for a turn after a failed refresh" {
+    try expectTurnRefresh("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", .failed, 65_000);
+}
+
+test "MCP list freshness spaces missing TTL refreshes by a minute from request start" {
+    try expectTurnRefresh(listReply(&.{"alpha"}), .listed, 65_000);
+}
+
+test "MCP list freshness refreshes a positive TTL on first access at expiry" {
+    const Script = @import("mcp/test_server.zig");
+    const timed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":120000,\"tools\":[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+    try expectTurnRefresh(timed, .listed, 125_000);
+}
+
+fn expectTurnRefresh(reply: []const u8, last: relist.Last, deadline: u64) !void {
+    const io = std.testing.io;
+    var client: Transport = undefined;
+    try client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+    var script: @import("mcp/test_server.zig") = .{ .reply = listReply(&.{"alpha"}), .more = &.{ reply, listReply(&.{"beta"}) } };
+    try script.start();
+    defer script.stop();
+    var servers = [_]server_mcp_settings.Server{try oneServer(&client, "docs", script.port)};
+    var owner = try Relist.init(std.testing.allocator, &servers, 1);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try store_module.testing.testingStoreToolSet(&storage, &tmp, io, null);
+    defer storage.close() catch unreachable;
+
+    _ = owner.ask(0);
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, 0));
+    owner.access(0);
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, 5_000));
+    try std.testing.expectEqual(last, owner.status(0).last);
+    try std.testing.expect(try store_module.testing.hasHostTool(&storage, "alpha"));
+    try std.testing.expectEqual(null, owner.wakeAt());
+    for ([_]u64{ 60_000, deadline - 1 }) |early| {
+        owner.access(early);
+        try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, early));
+        try std.testing.expectEqual(2, script.requests.load(.acquire));
+    }
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, deadline));
+    try std.testing.expectEqual(2, script.requests.load(.acquire));
+    owner.access(deadline);
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, deadline));
+    try std.testing.expectEqual(3, script.requests.load(.acquire));
+    try std.testing.expect(try store_module.testing.hasHostTool(&storage, "beta"));
+    try std.testing.expect(!try store_module.testing.hasHostTool(&storage, "alpha"));
+}
+
+test "EXR-70 a reload folded with a stale refresh backs off on publication failure" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const io = std.testing.io;
-    const timed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":120000,\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    var script: Script = .{ .reply = timed, .more = &.{timed} };
+    var script: Script = .{ .reply = listReply(&.{"search"}), .more = &.{listReply(&.{"other"})} };
     try script.start();
     defer script.stop();
     var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
@@ -1190,143 +1293,21 @@ test "EXR-70 a list with a ttlMs re-lists once the clock passes its deadline, no
 
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
-
-    const deadline = owner.wakeAt().?;
-    try std.testing.expect(deadline >= 120_000 and deadline <= 132_000);
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, deadline - 1));
-    try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
-
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, deadline));
-    try std.testing.expectEqual(@as(usize, 2), script.requests.load(.acquire));
-    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "search")));
-}
-
-test "EXR-70 a list without a ttlMs never re-lists by time" {
-    var mcp_client: @import("mcp/Transport.zig") = undefined;
-    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
-    defer mcp_client.deinit();
-    const Script = @import("mcp/test_server.zig");
-    const store_module_testing = @import("store.zig").testing;
-    const io = std.testing.io;
-    const untimed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"keep\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    var script: Script = .{ .reply = untimed };
-    try script.start();
-    defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "notes", script.port)};
-    var owner = try Relist.init(std.testing.allocator, &servers, 1);
-    defer owner.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
-    defer storage.close() catch unreachable;
-
+    owner.access(0);
     _ = owner.ask(0);
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expectEqual(@as(?u64, null), owner.wakeAt());
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, std.math.maxInt(u64)));
-    try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
-}
-
-test "EXR-70 startup sets the deadline of a list that lands before the Host serves" {
-    var mcp_client: @import("mcp/Transport.zig") = undefined;
-    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
-    defer mcp_client.deinit();
-    const Script = @import("mcp/test_server.zig");
-    const store_module_testing = @import("store.zig").testing;
-    const io = std.testing.io;
-    const timed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":120000,\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    var script: Script = .{ .reply = timed };
-    try script.start();
-    defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
-    var owner = try Relist.init(std.testing.allocator, &servers, 1);
-    defer owner.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
-    defer storage.close() catch unreachable;
-
-    try owner.startup(io, &storage, null, null);
-    try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
-    try std.testing.expect(owner.wakeAt() != null);
-    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "search")));
-}
-
-test "EXR-70 each ttl cycle of one list draws its own jitter" {
-    var mcp_client: @import("mcp/Transport.zig") = undefined;
-    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
-    defer mcp_client.deinit();
-    const Script = @import("mcp/test_server.zig");
-    const store_module_testing = @import("store.zig").testing;
-    const io = std.testing.io;
-    const timed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":120000,\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    var script: Script = .{ .reply = timed, .more = &.{ timed, timed } };
-    try script.start();
-    defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
-    var owner = try Relist.init(std.testing.allocator, &servers, 1);
-    defer owner.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
-    defer storage.close() catch unreachable;
-
-    _ = owner.ask(0);
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    const first_deadline = owner.wakeAt().?;
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, first_deadline));
-    const second_deadline = owner.wakeAt().?;
-    try std.testing.expectEqual(@as(usize, 2), script.requests.load(.acquire));
-    try std.testing.expect(second_deadline - first_deadline >= 120_000);
-    try std.testing.expect(second_deadline - first_deadline - 120_000 != first_deadline - 120_000);
-}
-
-test "EXR-70 a publish that fails leaves the retry to backoff" {
-    var mcp_client: @import("mcp/Transport.zig") = undefined;
-    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
-    defer mcp_client.deinit();
-    const Script = @import("mcp/test_server.zig");
-    const store_module_testing = @import("store.zig").testing;
-    const io = std.testing.io;
-    const timed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":120000,\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    var script: Script = .{ .reply = timed, .more = &.{timed} };
-    try script.start();
-    defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
-    var owner = try Relist.init(std.testing.allocator, &servers, 1);
-    defer owner.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
-    defer storage.close() catch unreachable;
-
-    _ = owner.ask(0);
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expect(owner.rows[0].slot.stale_at_ms != null);
-
-    const deadline = owner.wakeAt().?;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var failure: ?anyerror = null;
-    _ = owner.service(&storage, deadline, &failure);
+    _ = owner.service(&storage, 0, &failure);
     try std.testing.expect(owner.listing());
     owner.allocator = failing.allocator();
-    var attempts: usize = 0;
-    while (failure == null) : (attempts += 1) {
-        if (attempts == 1000) return error.ListDidNotFinish;
-        if (owner.rows[0].pending) |pending| if (pending.httpClient()) |client| client.wait(100);
-        _ = owner.service(&storage, deadline, &failure);
-    }
-    owner.allocator = std.testing.allocator;
-    try std.testing.expectEqual(@as(?anyerror, error.OutOfMemory), failure);
+    defer owner.allocator = std.testing.allocator;
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, 0));
+    try std.testing.expect(failing.has_induced_failure);
 
-    try std.testing.expectEqual(@as(?u64, null), owner.rows[0].slot.stale_at_ms);
-    try std.testing.expectEqual(relist.State.waiting, owner.rows[0].slot.state);
-    try std.testing.expectEqual(owner.rows[0].slot.retry_at_ms, owner.wakeAt().?);
+    owner.access(0);
+    try std.testing.expect(try store_module.testing.hasHostTool(&storage, "search"));
+    try std.testing.expectEqual(relist.State.waiting, owner.status(0).state);
+    try std.testing.expectEqual(relist.first_retry_ms, owner.wakeAt().?);
 }
 
 const ListenWant = struct {
@@ -1435,7 +1416,7 @@ test "EXR-89 a dropped listen stream reopens after its backoff, and its new ackn
     listening.finish();
 }
 
-test "EXR-90 a refusing listen stream is not reopened by time, and a client reload probes it again" {
+test "EXR-90 stale reads leave a refusing stream closed and a client reload probes it again" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
@@ -1444,7 +1425,8 @@ test "EXR-90 a refusing listen stream is not reopened by time, and a client relo
     const cases = [_]Script.Listening.Opening{ .{ .status = 405 }, .{ .acknowledge = .{ .tools = false } } };
     for (cases) |opening| {
         var listening: Script.Listening = .{ .opening = opening };
-        var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{listReply(&.{"alpha"})}, .listening = &listening };
+        const reply = listReply(&.{"alpha"});
+        var script: Script = .{ .reply = reply, .more = &.{ reply, reply }, .listening = &listening };
         try script.start();
         defer script.stop();
         var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
@@ -1459,12 +1441,17 @@ test "EXR-90 a refusing listen stream is not reopened by time, and a client relo
         _ = owner.ask(0);
         try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 1, .state = .unsupported });
         try std.testing.expectEqual(@as(?u64, null), owner.wakeAt());
-        var failure: ?anyerror = null;
-        _ = owner.service(&storage, std.math.maxInt(u64), &failure);
+        const now = std.time.ms_per_day;
+        try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, &storage, now));
+        try std.testing.expectEqual(@as(u64, 1), owner.rows[0].listen.line.opens);
+
+        owner.access(now);
+        owner.access(now);
+        try listenUntil(&owner, &storage, now, &script, &listening, .{ .requests = 2, .state = .unsupported });
         try std.testing.expectEqual(@as(u64, 1), owner.rows[0].listen.line.opens);
 
         _ = owner.ask(0);
-        try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 2, .state = .unsupported });
+        try listenUntil(&owner, &storage, now, &script, &listening, .{ .requests = 3, .state = .unsupported });
         try std.testing.expectEqual(@as(u64, 2), owner.rows[0].listen.line.opens);
     }
 }

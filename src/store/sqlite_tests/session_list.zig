@@ -316,16 +316,8 @@ fn expectListStepFailure(sql: [:0]const u8, expected: anyerror, comptime work: e
     try std.testing.expect(storage.isFenced());
 }
 
-test "a live list page whose active page read fails answers main's SessionReadFailed" {
-    try expectListStepFailure(listStatementForTesting(error.SessionReadFailed, "WHERE archive_seq IS NULL AND created_seq>?1"), error.SessionReadFailed, .queued);
-}
-
-test "a live list page whose turn candidate page read fails answers main's SessionReadFailed" {
-    try expectListStepFailure(listStatementForTesting(error.SessionReadFailed, "IN (SELECT t.session_ref FROM turn t"), error.SessionReadFailed, .queued);
-}
-
-test "a live list page whose action candidate page read fails answers main's SessionReadFailed" {
-    try expectListStepFailure(listStatementForTesting(error.SessionReadFailed, "IN (SELECT a.session_ref FROM action_operation a"), error.SessionReadFailed, .queued);
+test "an active list page whose creation range read fails answers SessionReadFailed" {
+    try expectListStepFailure(session_list_read_domain.list_page.sql, error.SessionReadFailed, .queued);
 }
 
 test "a list row whose work statement fails answers TurnReadFailed" {
@@ -589,7 +581,7 @@ test "creating configuration receipt replay reads independently of Session histo
     try std.testing.expectEqual(few, try Counter.steps(&storage, &create));
 }
 
-test "creation receipt rejects stored tool names with empty comma segments" {
+test "creation receipt answers SessionDamaged without fencing for stored tool names with empty comma segments" {
     const wire_request = @import("../../wire_request.zig");
     for ([_]bool{ false, true }) |as_message| {
         for ([_][]const u8{ ",bad", "bad,", "bad,,name", "bad,name" }) |invalid| for ([_]bool{ false, true }) |forged_count| {
@@ -628,11 +620,11 @@ test "creation receipt rejects stored tool names with empty comma segments" {
                 try store_testing.sqlite_only.exec(&storage, "UPDATE tool_set SET member_count=?1 WHERE tool_set_id=(SELECT tool_set_id FROM session_revision WHERE session_ref=?2 AND revision=1)", .{ apparent_count, session.slice() });
             }
             if (as_message) {
-                try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &receipt, .{}) == .infrastructure_failure);
+                try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &receipt, .{}) == .session_damaged);
             } else {
-                try std.testing.expect((try storage.configureInto(&create, &receipt, .{})) == .infrastructure_failure);
+                try std.testing.expect((try storage.configureInto(&create, &receipt, .{})) == .session_damaged);
             }
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expect(!storage.isFenced());
         };
     }
 }
@@ -677,11 +669,11 @@ test "creation receipt corruption work is bounded by ordinal range in SQLite ste
             var counter: TestingSteps = .{};
             counter.begin(storage.sqliteDatabase());
             const failed = if (as_message)
-                storage.submitMessageWithModelInto(&message, null, &receipt, .{}) == .infrastructure_failure
+                storage.submitMessageWithModelInto(&message, null, &receipt, .{}) == .session_damaged
             else
-                (try storage.configureInto(&create, &receipt, .{})) == .infrastructure_failure;
+                (try storage.configureInto(&create, &receipt, .{})) == .session_damaged;
             counter.end(storage.sqliteDatabase());
-            try std.testing.expect(failed and storage.isFenced());
+            try std.testing.expect(failed and !storage.isFenced());
             return counter.steps;
         }
     };

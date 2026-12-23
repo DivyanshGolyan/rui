@@ -35,6 +35,17 @@ pub const Syncer = struct {
         if (builtin.is_test) self.testing_stall = stall;
     }
 
+    const Range = struct {
+        after: Serial,
+        through: Serial,
+
+        fn order(ticket: Serial, range: Range) std.math.Order {
+            if (ticket <= range.after) return .lt;
+            if (ticket > range.through) return .gt;
+            return .eq;
+        }
+    };
+
     const Shared = struct {
         watched: [cohort_max]Watched = @splat(.{}),
         requested: Serial = 0,
@@ -43,7 +54,11 @@ pub const Syncer = struct {
         sealed: Serial = 0,
         failed: bool = false,
         stopping: bool = false,
-        given_up: struct { after: Serial = 0, through: Serial = 0 } = .{},
+        given_up: std.ArrayList(Range) = .empty,
+
+        fn lastDiscarded(self: *const Shared) Serial {
+            return if (self.given_up.getLastOrNull()) |last| last.through else 0;
+        }
     };
 
     pub const State = enum { given_up, durable, pending };
@@ -80,7 +95,7 @@ pub const Syncer = struct {
         std.debug.assert(self.thread == null);
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
-        const open = shared.requested > self.done.raw and shared.requested > shared.sealed and shared.requested > shared.given_up.through;
+        const open = shared.requested > self.done.raw and shared.requested > shared.sealed and shared.requested > shared.lastDiscarded();
         if (!open) shared.requested += 1;
         self.work.signal(self.io);
         return shared.requested;
@@ -106,11 +121,20 @@ pub const Syncer = struct {
         self.publish(cut.serial, cut.generation, group);
     }
 
-    pub fn giveUpAsked(self: *Syncer) void {
+    pub fn giveUpAsked(self: *Syncer) !void {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
-        shared.given_up = .{ .after = self.done.raw, .through = shared.requested };
-        self.synced.broadcast(self.io);
+        const done = self.done.raw;
+        const last = shared.lastDiscarded();
+        if (shared.requested <= @max(done, last)) return;
+        defer self.synced.broadcast(self.io);
+        errdefer shared.failed = true;
+        if (last == 0 or done > last) {
+            try shared.given_up.append(std.heap.c_allocator, .{ .after = done, .through = shared.requested });
+        } else {
+            const ranges = shared.given_up.items;
+            ranges[ranges.len - 1].through = shared.requested;
+        }
     }
 
     pub fn state(self: *Syncer, ticket: Serial) State {
@@ -118,7 +142,7 @@ pub const Syncer = struct {
     }
 
     fn givenUp(shared: *const Shared, ticket: Serial) bool {
-        return ticket > shared.given_up.after and ticket <= shared.given_up.through;
+        return std.sort.binarySearch(Range, shared.given_up.items, ticket, Range.order) != null;
     }
 
     pub fn waitState(self: *Syncer, ticket: Serial) State {
@@ -126,7 +150,7 @@ pub const Syncer = struct {
         defer self.shared.unlock(self.io);
         while (true) {
             if (givenUp(shared, ticket)) return .given_up;
-            if (self.durable(ticket)) return .durable;
+            if (ticket <= self.done.raw) return .durable;
             if (shared.failed) return .pending;
             if (builtin.is_test) if (self.testing_stall) |stall| stall.waiting.set(self.io);
             self.shared.wait(self.io, &self.synced);
@@ -136,8 +160,11 @@ pub const Syncer = struct {
     pub fn stateWithTiming(self: *Syncer, ticket: Serial, publication: ?*?timing.Publication) State {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
-        if (givenUp(shared, ticket)) return .given_up;
-        const done = self.durable(ticket);
+        if (givenUp(shared, ticket)) {
+            if (publication) |out| out.* = null;
+            return .given_up;
+        }
+        const done = ticket <= self.done.raw;
         if (publication) |out| out.* = if (done) published(shared, ticket) else blk: {
             watch(shared, ticket, self.done.raw);
             break :blk null;
@@ -161,19 +188,20 @@ pub const Syncer = struct {
         return null;
     }
 
-    pub fn durable(self: *const Syncer, ticket: Serial) bool {
-        return self.done.load(.acquire) >= ticket;
+    pub fn durable(self: *Syncer, ticket: Serial) bool {
+        return self.state(ticket) == .durable;
     }
 
     pub fn wait(self: *Syncer, ticket: Serial) bool {
-        if (self.durable(ticket)) return true;
-        const shared = self.shared.lock(self.io);
-        defer self.shared.unlock(self.io);
-        while (!self.durable(ticket) and !shared.failed) self.shared.wait(self.io, &self.synced);
-        return self.durable(ticket);
+        return self.waitState(ticket) == .durable;
     }
 
     pub fn stop(self: *Syncer) void {
+        defer {
+            const shared = self.shared.lock(self.io);
+            defer self.shared.unlock(self.io);
+            shared.given_up.clearAndFree(std.heap.c_allocator);
+        }
         const thread = self.thread orelse return;
         {
             const shared = self.shared.lock(self.io);
@@ -375,6 +403,7 @@ test "stop syncs what is still requested" {
 test "a pending ticket keeps its first covering publication time across later groups" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    defer syncer.stop();
     var ready: ?timing.Publication = null;
     const first = syncer.askHeld();
     try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(first, &ready));
@@ -393,7 +422,7 @@ test "a pending ticket keeps its first covering publication time across later gr
     const next = syncer.askHeld();
     try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(next, &ready));
     try std.testing.expectEqual(null, ready);
-    syncer.giveUpAsked();
+    try syncer.giveUpAsked();
     try std.testing.expectEqual(Syncer.State.given_up, syncer.stateWithTiming(next, &ready));
 }
 
@@ -427,6 +456,7 @@ test "every parked ticket keeps the time of the publication that made it durable
 test "a ticket asked before its writes commit lands only when they do, and lands with every earlier one" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    defer syncer.stop();
     const first = syncer.askHeld();
     const second = syncer.askHeld();
     try std.testing.expectEqual(first, second);
@@ -441,12 +471,12 @@ test "a ticket asked before its writes commit lands only when they do, and lands
     syncer.landGroup(syncer.capture(), null);
     try std.testing.expectEqual(@as(u32, 1), recorder.landings.load(.acquire));
     const lost = syncer.askHeld();
-    syncer.giveUpAsked();
+    try syncer.giveUpAsked();
     try std.testing.expectEqual(Syncer.State.given_up, syncer.state(lost));
     try std.testing.expectEqual(Syncer.State.durable, syncer.state(second));
     const later = syncer.askHeld();
     syncer.landGroup(syncer.capture(), null);
-    try std.testing.expect(syncer.durable(lost));
+    try std.testing.expect(!syncer.durable(lost));
     try std.testing.expectEqual(Syncer.State.given_up, syncer.state(lost));
     try std.testing.expectEqual(Syncer.State.durable, syncer.state(later));
 }
@@ -512,9 +542,10 @@ test "a request made after its group is sealed is not covered by that group's la
 test "a group given up after its commit failed does not block a later successful group" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    defer syncer.stop();
     const abandoned = syncer.askHeld();
     _ = syncer.capture();
-    syncer.giveUpAsked();
+    try syncer.giveUpAsked();
     try std.testing.expectEqual(Syncer.State.given_up, syncer.state(abandoned));
     const later = syncer.askHeld();
     try std.testing.expect(later > abandoned);
@@ -542,13 +573,14 @@ test "stop lands what was asked, and a cut captured before stop does not land tw
 test "a cut captured before a failed sync lands nothing" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    defer syncer.stop();
     const ticket = syncer.askHeld();
     const cut = syncer.capture();
     syncer.fail(error.SyncFailed);
     syncer.landGroup(cut, null);
     try std.testing.expect(!syncer.durable(cut.serial));
     try std.testing.expectEqual(Syncer.State.pending, syncer.state(ticket));
-    syncer.giveUpAsked();
+    try syncer.giveUpAsked();
     try std.testing.expectEqual(Syncer.State.given_up, syncer.state(ticket));
     try std.testing.expectEqual(@as(u32, 1), recorder.failures.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), recorder.landings.load(.acquire));
@@ -590,18 +622,40 @@ test "L1 S3b an ask after a landed group starts a new serial, even when the land
     try std.testing.expectEqual(@as(u32, 3), recorder.landings.load(.acquire));
 }
 
-test "L1 S3b an ask after giving up starts a new serial, and the given-up ticket stays given up after a later landing" {
+test "late observers distinguish consecutive discards from durable replacements across many losses" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
-    const abandoned = syncer.askHeld();
-    syncer.giveUpAsked();
-    try std.testing.expectEqual(Syncer.State.given_up, syncer.state(abandoned));
-    const next = syncer.askHeld();
-    try std.testing.expect(next > abandoned);
-    try std.testing.expectEqual(Syncer.State.pending, syncer.state(next));
-    syncer.landGroup(syncer.capture(), null);
-    try std.testing.expectEqual(Syncer.State.durable, syncer.state(next));
-    try std.testing.expectEqual(Syncer.State.given_up, syncer.state(abandoned));
+    defer syncer.stop();
+    var rounds: [64]struct { lost: [3]Serial, replacement: Serial } = undefined;
+    for (&rounds) |*round| {
+        for (&round.lost) |*ticket| {
+            ticket.* = syncer.askHeld();
+            try std.testing.expectEqual(Syncer.State.pending, syncer.state(ticket.*));
+            try syncer.giveUpAsked();
+            try std.testing.expectEqual(Syncer.State.given_up, syncer.state(ticket.*));
+        }
+        round.replacement = syncer.askHeld();
+        try std.testing.expectEqual(Syncer.State.pending, syncer.state(round.replacement));
+        syncer.landGroup(syncer.capture(), null);
+    }
+    {
+        const shared = syncer.shared.lock(std.testing.io);
+        defer syncer.shared.unlock(std.testing.io);
+        try std.testing.expectEqual(rounds.len, shared.given_up.items.len);
+        for (rounds, shared.given_up.items) |round, range| {
+            try std.testing.expectEqual(round.lost[0] - 1, range.after);
+            try std.testing.expectEqual(round.lost[2], range.through);
+        }
+    }
+    for (rounds) |round| {
+        for (round.lost) |ticket| {
+            try std.testing.expectEqual(Syncer.State.given_up, syncer.state(ticket));
+            try std.testing.expectEqual(Syncer.State.given_up, syncer.waitState(ticket));
+            try std.testing.expect(!syncer.durable(ticket));
+        }
+        try std.testing.expectEqual(Syncer.State.durable, syncer.state(round.replacement));
+        try std.testing.expect(syncer.wait(round.replacement));
+    }
 }
 
 test "L1 S3b a sibling landing its own group between an ask and its landing does not make the ticket durable" {
@@ -666,18 +720,19 @@ test "waitState returns durable once the helper thread lands a ticket a thread i
 test "waitState returns given_up when another thread gives up the ticket while it waits, and keeps saying so after it lands" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    defer syncer.stop();
     const ticket = syncer.askHeld();
     var waiter: Waiter = .{ .syncer = &syncer, .ticket = ticket };
     const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &waiter.started, poll.isSet);
-    syncer.giveUpAsked();
+    try syncer.giveUpAsked();
     const woke = awaitReturn(&waiter.returned);
     if (!woke) syncer.fail(error.Unblocked);
     thread.join();
     try std.testing.expect(woke);
     try std.testing.expectEqual(Syncer.State.given_up, waiter.state);
     syncer.landGroup(syncer.capture(), null);
-    try std.testing.expect(syncer.durable(ticket));
+    try std.testing.expect(!syncer.durable(ticket));
     try std.testing.expectEqual(Syncer.State.given_up, syncer.waitState(ticket));
 }
 
@@ -694,7 +749,7 @@ test "waitState returns pending when the syncer fails before a waited ticket lan
     var waiter: Waiter = .{ .syncer = &syncer, .ticket = ticket };
     const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
     const woke = awaitReturn(&waiter.returned);
-    if (!woke) syncer.giveUpAsked();
+    if (!woke) try syncer.giveUpAsked();
     thread.join();
     try std.testing.expect(woke);
     try std.testing.expectEqual(Syncer.State.pending, waiter.state);

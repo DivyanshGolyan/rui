@@ -65,6 +65,7 @@ SOURCE_POLICY = (
     (LOOP_DEBT_INPUTS, (("test_loop_debt.py", "*"),)),
     ((".claude/skills/verify-rui/scripts/frames.json", ".claude/skills/verify-rui/features/*.md"),
      (("test_verify_rui_map.py", "*"),)),
+    ((".claude/skills/verify-*.md", "src/*", "tests/formal/*"), (("test_skill_names.py", "*"),)),
     (("tests/integration/settings_fixture.py",), (("test_settings_fixture.py", "*"),)),
     (MIXED_WORKLOAD_IMPORTS, (("test_mixed_workload.py", "*"),)),
     (("tests/ci/historical_upgrade_artifact.py",), (("test_historical_upgrade_artifact.py", "*"),)),

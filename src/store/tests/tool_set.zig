@@ -1733,7 +1733,7 @@ fn configureChild(storage: *Store, key: []const u8, parent: []const u8, tools: ?
     return switch (reply) {
         .accepted => |accepted| .{ .accepted = copyRef(buffer, accepted.session.slice()) },
         .rejected => |refused| .{ .rejected = refused.code },
-        .conflict, .session_damaged, .infrastructure_failure => error.TestUnexpectedResult,
+        .conflict, .infrastructure_failure => error.TestUnexpectedResult,
     };
 }
 

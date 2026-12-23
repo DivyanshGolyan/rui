@@ -33,6 +33,218 @@ const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 const testingSessionReportWithProfile = shared_fixtures.testingSessionReportWithProfile;
 
+test "Current recent messages span retry-only turns and preserve batch order" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "recent-config");
+            var turns: [10]u64 = undefined;
+            for (&turns, 0..) |*turn, i| {
+                var key_buf: [32]u8 = undefined;
+                const key = try std.fmt.bufPrint(&key_buf, "message-{d}", .{i});
+                try submitTestMessage(&storage, &tmp, key, key, session.slice(), "input");
+                if (i == 9) try submitTestMessage(&storage, &tmp, "last", "last", session.slice(), "batch");
+                const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                turn.* = binding.turn_id;
+                try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+                if (i == 5 or i == 6) {
+                    var retry: @import("../../command_input.zig").SessionRetryCommand = .{ .retry_offer = binding.turn_id };
+                    try retry.session.set(session.slice());
+                    try retry.key.set(if (i == 5) "retry-a" else "retry-b");
+                    try std.testing.expect(storage.retrySession(&retry, .{}) == .accepted);
+                    const retried = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                    try storage.settleModelAttemptFailure(retried, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
+                }
+            }
+            try submitTestMessage(&storage, &tmp, "active", "active", session.slice(), "active");
+            _ = (try storage.admitModelAttempt(.message, .{})).?;
+            const bytes = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer report.deinit();
+            const recent = report.value.object.get("recent_messages").?.array.items;
+            try std.testing.expectEqual(10, recent.len);
+            for (recent, 0..) |item, i| {
+                var key_buf: [32]u8 = undefined;
+                const key = if (i == 0) "last" else try std.fmt.bufPrint(&key_buf, "message-{d}", .{10 - i});
+                try std.testing.expectEqualStrings(key, item.object.get("message").?.string);
+                try std.testing.expectEqual(turns[@min(9, 10 - i)], try std.fmt.parseInt(u64, item.object.get("turn").?.string, 10));
+                try std.testing.expectEqualStrings("provider_authentication_backend_failed", item.object.get("outcome").?.string);
+            }
+        }
+    }.run);
+}
+
+test "Current and import reads bound work as local and unrelated history grow" {
+    try store_testing.forEachEngine(struct {
+        const Query = enum { recent, unresolved, kept, opening };
+
+        const Subject = struct {
+            session: []const u8,
+            action: u64,
+            covered: u64,
+            survivor: u64,
+            key: []const u8,
+        };
+
+        fn subject(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, action: u64, comptime prefix: []const u8) !Subject {
+            var patch: wire_request.ConfigureCommand = .{};
+            try patch.key.set(prefix ++ "-patch");
+            try patch.session.set(session);
+            patch.configuration.instructions = try shared_fixtures.testingBytesContent(tmp, prefix ++ "-instructions", "new instructions");
+            defer patch.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+            const covered = prefix ++ "-covered";
+            const survivor = prefix ++ "-survivor";
+            try store_testing.submitTestMessageBound(storage, tmp, covered, covered, session, "before", .{
+                .agents_md = &.{.{ .directory = "/repo", .text = "project guidance" }},
+                .skills = &.{.{ .name = "demo", .bytes = "demo body" }},
+            });
+            try submitTestMessage(storage, tmp, survivor, survivor, session, "after");
+            return .{
+                .session = session,
+                .action = action,
+                .covered = try store_testing.queryU64(storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{covered}),
+                .survivor = try store_testing.queryU64(storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{survivor}),
+                .key = survivor,
+            };
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(store_testing.HistoryStats)) |stats| try check(case, stats);
+        }
+
+        fn check(case: *store_testing.Case, stats: store_testing.HistoryStats) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const fixed = try configureTestSession(&storage, "recent-fixed");
+            const growing = try configureTestSession(&storage, "recent-growing");
+            const args = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}";
+            const first_action = try shared_fixtures.proposeBash(&storage, &tmp, fixed.slice(), args);
+            const other_action = try shared_fixtures.proposeBash(&storage, &tmp, growing.slice(), args);
+            const subjects = [_]Subject{
+                try subject(&storage, &tmp, fixed.slice(), first_action, "fixed"),
+                try subject(&storage, &tmp, growing.slice(), other_action, "growing"),
+            };
+            try store_testing.HistoryStats.beforeSeed(&storage);
+            defer store_testing.HistoryStats.restore(&storage);
+            const bound: store_testing.WorkBound = switch (case.engine) {
+                .sqlite => .{ .ceiling = 3000, .allowance = 400 },
+                .mysql => .{ .ceiling = 160, .allowance = 48 },
+            };
+            try seed(&storage, fixed.slice(), 1000, 10);
+            try seed(&storage, growing.slice(), 2000, 10);
+            var previous: usize = 0;
+            var first: [2][std.enums.values(Query).len]u64 = undefined;
+            for ([_]usize{ 1, 32, 512 }) |n| {
+                try seed(&storage, growing.slice(), 2010 + previous, n - previous);
+                previous = n;
+                try stats.apply(&storage);
+                for (subjects, 0..) |item, i| {
+                    for (std.enums.values(Query), 0..) |query, j| {
+                        const cost = try measure(case, &storage, item, query, if (i == 0) 1010 else 2010 + n);
+                        if (n == 1) first[i][j] = cost;
+                        try bound.check(case, stats, @tagName(query), first[i][j], cost);
+                    }
+                }
+            }
+        }
+
+        fn seed(storage: *Store, session: []const u8, start: usize, count: usize) !void {
+            const sequence = "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<?1) ";
+            try store_testing.withoutForeignKeys(storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++ sequence ++
+                "SELECT ?3+value,?2,?3+value+1000000,?3+value,1,?3+value,1,1 FROM sequence", .{ count, session, start });
+            try store_testing.withoutForeignKeys(storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++ sequence ++
+                "SELECT ?3+value,?2,?3+value,?3+value,?3+value,'completed',?3+value,1 FROM sequence", .{ count, session, start });
+            try store_testing.withoutForeignKeys(storage, "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,resolution_code,resolution_content_id,acceptance_position,resolved_at) " ++ sequence ++
+                "SELECT ?3+value,?3+value,0,?2,1,1,0,'denied',1,?3+value,1 FROM sequence", .{ count, session, start });
+        }
+
+        fn measure(case: *store_testing.Case, storage: *Store, item: Subject, query: Query, last: usize) !u64 {
+            const session = item.session;
+            const entry = try store_core.enter(storage.testingLane(), .none);
+            defer entry.release();
+            var a: reads_domain.ReadAccess = .open(&entry);
+            defer a.deinit();
+            var work: store_testing.ReadWork = .{};
+            try work.begin(case, storage);
+            defer work.cancel();
+            switch (query) {
+                .recent => {
+                    const recent = session_report_read_domain.recent_messages;
+                    var rows: struct {
+                        decoded: recent.Row = undefined,
+                        turns: [10]u64 = undefined,
+                        count: usize = 0,
+
+                        pub fn visit(self: *@This(), row: *const recent.Row) bool {
+                            self.turns[self.count] = row.turn_id.get();
+                            self.count += 1;
+                            return true;
+                        }
+                    } = .{};
+                    a.readEach(recent, .{ .session = session }, 10, &rows);
+                    try a.run();
+                    try std.testing.expectEqual(10, rows.count);
+                    for (rows.turns, 0..) |turn, i| try std.testing.expectEqual(last - i, turn);
+                },
+                .unresolved => {
+                    const unresolved = session_report_read_domain.unresolved_actions;
+                    var rows: struct {
+                        decoded: unresolved.Row = undefined,
+                        action: ?u64 = null,
+
+                        pub fn visit(self: *@This(), row: *const unresolved.Row) bool {
+                            self.action = row.action_id.get();
+                            return true;
+                        }
+                    } = .{};
+                    a.readEach(unresolved, .{ .session = session }, 1, &rows);
+                    try a.run();
+                    try std.testing.expectEqual(item.action, rows.action.?);
+                },
+                .kept => {
+                    const kept = @import("../domain/import_open.zig").kept_item;
+                    var result: kept.Result = undefined;
+                    a.read(kept, .{ .session = session, .first_kept = 1, .key = item.key }, &result);
+                    try a.run();
+                    try std.testing.expectEqual(1, result.covered);
+                    try std.testing.expectEqual(item.covered, result.cutoff.?.get());
+                    try std.testing.expectEqual(item.survivor, result.next.?.get());
+                    try std.testing.expectEqual(1, result.skills);
+                    try std.testing.expectEqual("before".len, result.message_bytes);
+                    try std.testing.expectEqual("demo body".len, result.skill_bytes);
+                },
+                .opening => {
+                    const opening = @import("../domain/model_admission.zig").imported_opening;
+                    var result: opening.Result = undefined;
+                    a.read(opening, .{ .session = session, .tool_set_id = 1 }, &result);
+                    try a.run();
+                    try std.testing.expectEqual(last, result.?.last_admission.?.get());
+                    try std.testing.expectEqual(2, result.?.queued);
+                    try std.testing.expectEqual(item.covered, result.?.first_queued.?.get());
+                    try std.testing.expectEqual(item.survivor, result.?.last_queued.?.get());
+                    try std.testing.expectEqual(1, result.?.instructions);
+                    try std.testing.expectEqual(1, result.?.agents_md);
+                    try std.testing.expectEqual("new instructions".len, result.?.instructions_bytes);
+                    try std.testing.expectEqual("project guidance".len, result.?.agents_md_bytes);
+                    try std.testing.expectEqual(1, result.?.skills);
+                    try std.testing.expectEqual("demo body".len, result.?.skill_bytes);
+                    try std.testing.expectEqual("beforeafter".len, result.?.message_bytes);
+                },
+            }
+            return work.finish();
+        }
+    }.run);
+}
+
 test "Current excludes history while Full exposes exact closed Session inventory" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

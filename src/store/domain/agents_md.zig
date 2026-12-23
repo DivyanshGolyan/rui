@@ -98,7 +98,7 @@ fn same(text: content_value.Available, length: u64, digest: *const [32]u8) bool 
     return value.length == length and std.mem.eql(u8, &value.digest, digest);
 }
 
-pub const latest = rsql.Read(.{
+const latest = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT c.directory," ++ content.Field.columns("body", "c.content_id") ++ " FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++
         "WHERE c.session_ref=?1 AND c.kind='agents_md' AND c.sequence=(SELECT max(x.sequence) FROM context_capture x WHERE x.session_ref=c.session_ref AND x.directory_digest=c.directory_digest) " ++
@@ -122,6 +122,16 @@ pub const LatestList = struct {
     decoded: latest.Row = undefined,
     items: std.ArrayList(Latest) = .empty,
     failed: ?error{ OutOfMemory, CorruptStore } = null,
+
+    pub fn queue(list: *LatestList, a: anytype, session: []const u8) void {
+        list.reset();
+        a.readEach(latest, .{ .session = session }, std.math.maxInt(u64), list);
+    }
+
+    fn reset(list: *LatestList) void {
+        list.items.clearRetainingCapacity();
+        list.failed = null;
+    }
 
     pub fn visit(list: *LatestList, row: *const latest.Row) bool {
         list.append(row) catch |err| {
@@ -255,12 +265,13 @@ pub fn pendingBytesSql(comptime session: []const u8) []const u8 {
     return "(SELECT coalesce(sum(body.byte_length),0) FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++ pendingFilter(session) ++ ")";
 }
 
-pub fn project(comptime last_ordinal: []const u8) type {
+pub fn project(comptime projection_base: []const u8) type {
     return rsql.Write(.{
         .loop_debt = true,
         .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_capture_sequence,content_id,recorded_at) " ++
-            "SELECT batch.session," ++ last_ordinal ++ "+row_number() OVER (PARTITION BY batch.session ORDER BY c.sequence),batch.position_base+row_number() OVER (PARTITION BY batch.session ORDER BY c.sequence)-1,5,batch.turn_id,c.sequence,c.content_id,@now " ++
-            "FROM @rows(?1) batch JOIN context_capture c ON c.session_ref=batch.session AND c.kind='agents_md' AND c.sequence>" ++ projectedSql("batch.session") ++ " ORDER BY c.sequence",
+            projection_base ++ "coalesce((SELECT e.source_capture_sequence FROM conversation_entry e WHERE e.session_ref=batch.session ORDER BY e.session_ref DESC,e.source_capture_sequence DESC LIMIT 1),0) AS projected FROM @rows(?1) batch) " ++
+            "SELECT b.session,b.last_ordinal+row_number() OVER (PARTITION BY b.session ORDER BY c.sequence),b.position_base+row_number() OVER (PARTITION BY b.session ORDER BY c.sequence)-1,5,b.turn_id,c.sequence,c.content_id,@now " ++
+            "FROM bases b CROSS JOIN context_capture c ON c.session_ref=b.session AND c.kind='agents_md' AND c.sequence>b.projected ORDER BY c.sequence",
         .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position_base: u64 }),
         .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
     });

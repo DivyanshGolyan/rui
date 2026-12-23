@@ -285,7 +285,7 @@ class OpenPrTest(unittest.TestCase):
                     return []
 
                 args = argparse.Namespace(**{"head": None, "base": None, "reviewer": "Example", "findings": None,
-                                             "fixed": False, "answered": None, "no_race": False, **fields})
+                                             "fixed": False, "answered": None, "no_race": False, "without": None, **fields})
                 code, message = open_pr.post_review(api, "example/rui", pr, args, land=self.fail)
                 self.assertEqual((code, posted), (1, []))
                 self.assertTrue(message)
@@ -300,7 +300,8 @@ class OpenPrTest(unittest.TestCase):
                 with self.subTest(text=text, fields=fields):
                     answers.write_text(text)
                     args = argparse.Namespace(head=head, **{"base": None, "findings": None, "fixed": False,
-                                                           "answered": answers, "no_race": True, **fields})
+                                                           "answered": answers, "no_race": True, "without": None,
+                                                           **fields})
                     code, message = open_pr.post_review(self.fail, "example/rui", pr, args)
                     self.assertEqual(code, 1, message)
 
@@ -329,7 +330,7 @@ class OpenPrTest(unittest.TestCase):
                         return "Ready."
 
                     args = argparse.Namespace(head=head, base=base, reviewer="GPT-6.3 Astra", findings=file,
-                                              fixed=False, answered=None, no_race=False)
+                                              fixed=False, answered=None, no_race=False, without=None)
                     code, message = open_pr.post_review(api, "example/rui", pr, args, land=land)
                     self.assertEqual((code, landed), (int(ready_error), [] if file else [9]))
                     self.assertIn("Posted the review verdict", message)
@@ -343,6 +344,63 @@ class OpenPrTest(unittest.TestCase):
                            "created_at": "2026-11-25T10:00:00Z", "body": body}
                     outcome, = review_outcomes([row], [], 9)
                     self.assertEqual((outcome["head"], outcome["base"], outcome["clean"]), (head, base, not file))
+
+    def test_the_review_limit_asks_for_what_deleting_the_part_would_lose(self):
+        for count, answered, without, refused in (
+                (0, False, False, None), (1, False, False, None), (1, False, True, None),
+                (2, False, False, "2 reviews with findings"), (3, False, False, "3 reviews with findings"),
+                (2, False, True, None), (2, True, False, None), (0, True, True, "--answered"),
+                (2, True, True, "--answered")):
+            with self.subTest(count=count, answered=answered, without=without):
+                reason = open_pr.limit_refusal(count, answered, without)
+                if refused is None:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertIn(refused, reason)
+
+    def test_the_second_review_with_findings_warns_and_the_next_post_needs_without(self):
+        first, second, base = "a" * 40, "c" * 40, "b" * 40
+        pr = {"number": 9, "head": {"sha": second}, "base": {"ref": "parent", "sha": base}}
+
+        def review(head, at):
+            verdict = {"head": head, "clean": False, "fixed": False, "answered": False, "base": base}
+            return {"user": {"login": "owner"}, "author_association": "OWNER", "html_url": f"https://x/{at}",
+                    "created_at": f"2026-12-23T1{at}:00:00Z",
+                    "body": open_pr.review_comment(verdict, "Example", "P2 `src/a.zig:3` is wrong")}
+
+        comments = [review(first, 0), review(first, 1)]
+
+        def api(method, path, fields=()):
+            if method == "POST":
+                body = dict(fields)["body"]
+                comments.append(dict(review(second, len(comments)), body=body))
+                return None
+            return comments if "/issues/9/comments?" in path else []
+
+        with tempfile.TemporaryDirectory() as folder:
+            findings, without = Path(folder, "findings.md"), Path(folder, "without.md")
+            findings.write_text("P2 `src/a.zig:9` is still wrong")
+
+            def post(**fields):
+                args = argparse.Namespace(**{"head": second, "base": base, "reviewer": "Example", "findings": findings,
+                                             "fixed": False, "answered": None, "no_race": False, "without": None,
+                                             **fields})
+                return open_pr.post_review(api, "example/rui", pr, args, land=lambda repo, pull: "Ready.")
+
+            code, message = post()
+            self.assertEqual(code, 0)
+            for text in ("Posted the review verdict", "This PR has 2 reviews with findings", "src/a.zig"):
+                self.assertIn(text, message)
+            for fields in ({"findings": None}, {"findings": None, "base": None, "fixed": True}):
+                code, message = post(**fields)
+                self.assertEqual((code, len(comments)), (1, 3))
+                self.assertIn("`--without FILE`", message)
+                self.assertIn("src/a.zig", message)
+            without.write_text(" \n")
+            self.assertEqual((post(without=without)[0], len(comments)), (1, 3))
+            without.write_text("Nobody could resume a chat.")
+            self.assertEqual(post(without=without)[0], 0)
+            self.assertIn("### Without this part\nNobody could resume a chat.\n\n---\n", comments[-1]["body"])
 
     def test_landing_readies_a_draft_without_authorizing_future_pushes(self):
         ready = [("pr", "ready", "9", "--repo", "o/r")]

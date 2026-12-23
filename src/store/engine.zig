@@ -27,7 +27,6 @@ pub const Failure = error{
     StatementPrepareFailed,
     OutOfMemory,
     StatementFailed,
-    MissingReference,
     CanonicalStorageFull,
     CanonicalRollbackFailed,
     CorruptStore,

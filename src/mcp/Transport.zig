@@ -1,19 +1,30 @@
 const std = @import("std");
 const http = @import("http");
+const Refusal = @import("auth_machine.zig").Refusal;
 
 const Transport = @This();
-
-const connect_timeout_ns = 30 * std.time.ns_per_s;
 
 client: http.Client,
 
 pub const Options = struct {
+    connect_timeout_ns: u64 = 30 * std.time.ns_per_s,
     stream_capacity: u32 = 2 * http.max_endpoints,
     trust: http.Trust = .system,
     proxy: ?http.Proxy = null,
 };
 
+pub const Authorization = struct {
+    sign_in: *anyopaque,
+    generation: u64,
+    refused: *const fn (*anyopaque, u64, Refusal) void,
+
+    pub fn report(self: Authorization, refusal: Refusal) void {
+        self.refused(self.sign_in, self.generation, refusal);
+    }
+};
+
 pub const Server = struct {
+    auth: ?Authorization = null,
     transport: *Transport,
     endpoint: http.Endpoint,
     bearer_token: []const u8,
@@ -24,7 +35,7 @@ pub fn init(self: *Transport, allocator: std.mem.Allocator, io: std.Io, options:
     try self.client.init(allocator, io, .{
         .stream_capacity = options.stream_capacity,
         .inactivity_ns = std.math.maxInt(u64),
-        .connect_timeout_ns = connect_timeout_ns,
+        .connect_timeout_ns = options.connect_timeout_ns,
         .trust = options.trust,
         .proxy = options.proxy,
         .cleartext = .http1,
