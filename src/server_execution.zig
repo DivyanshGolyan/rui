@@ -1507,6 +1507,7 @@ const Home = struct {
     tokens: AdmissionLanes = undefined,
     timers: ActionTimers = .{},
     turns: execution_turn.HomeTurns = .{},
+    abandoned: execution_turn.AbandonedSweep = .{},
 
     pub fn start(home: *Home, native: *NativeTurn, now: ?u64) !bool {
         if (home.takeParked()) |call| {
@@ -1562,6 +1563,14 @@ const Home = struct {
         }
     }
 
+    pub fn nextWake(home: *const Home, observed: ?u64) ?u64 {
+        const app = if (home.timers.due) |due| due.wait_until else null;
+        const now = observed orelse return app;
+        if (!home.link.unit.lane.current() or !home.link.unit.lane.attemptsRunning()) return app;
+        const sweep = home.abandoned.wake(now) orelse return app;
+        return @min(app orelse sweep, sweep);
+    }
+
     pub fn startAdmission(home: *Home, native: *NativeTurn, class: execution_turn.Kind, observed: ?u64) !bool {
         const unit = &home.link.unit;
         if (unit.discovering() or !unit.lane.current()) return false;
@@ -1576,25 +1585,45 @@ const Home = struct {
         const capacity = native.dispatchCapacity();
         const found = lane.ready.answers(lane.admissionGate(), paused, capacity).kept();
         const prep = if (class == .tool_continuation) &home.continuations else &home.messages;
-        if (class != .retry and prep.next() != .idle) return false;
-        const now = if (class == .retry) observed orelse return false else 0;
+        if (prep.next() != .idle) return false;
+        if (class == .retry) return home.startRetry(native, observed orelse return false);
         switch (class) {
             .message => if (!found.message) return false,
             .tool_continuation => if (!found.continuation) return false,
-            .retry => if (!lane.retryDue(now)) return false,
-            else => unreachable,
+            .bash, .retry => unreachable,
         }
-        home.tokens = AdmissionLanes.reserveWidth(run, if (class == .retry) 1 else store_module.Store.AdmissionUnit.limit);
+        home.tokens = AdmissionLanes.reserveWidth(run, store_module.Store.AdmissionUnit.limit);
         if (home.tokens.width == 0) return false;
         var selected: usize = 0;
         defer home.tokens.keep(&run.slots, selected);
         const faults = run.shared.probes.storeFaults(.attempt_admission);
         const kind: store_module.ModelAdmissionKind = if (class == .tool_continuation) .tool_continuation else if (paused) .open_turn_message else .message;
-        const started = if (class == .retry)
-            try unit.submit(.{ .retry = .{ .now_ms = now, .active = native.activeOperations(), .faults = faults } })
-        else
-            try unit.submit(.{ .admit = .{ .kind = kind, .preparation = prep, .width = home.tokens.width, .first = startOf(run, &home.scratch.model_preparation), .faults = faults } });
+        const started = try unit.submit(.{ .admit = .{ .kind = kind, .preparation = prep, .width = home.tokens.width, .first = startOf(run, &home.scratch.model_preparation), .faults = faults } });
         if (started) selected = unit.selectedCount();
+        return started;
+    }
+
+    fn startRetry(home: *Home, native: *NativeTurn, now: u64) !bool {
+        const unit = &home.link.unit;
+        const run = native.run;
+        const sweeping = home.abandoned.due(now) and unit.lane.attemptsRunning();
+        if (!sweeping and !unit.lane.retryDue(now)) return false;
+        home.tokens = AdmissionLanes.reserveWidth(run, 1);
+        if (home.tokens.width == 0) return false;
+        var selected: usize = 0;
+        defer home.tokens.keep(&run.slots, selected);
+        const running: Slots.RunningOperations = if (sweeping) Slots.RunningOperations.collect(&run.slots, run.shared.allocator) catch {
+            home.abandoned.foundNone(now);
+            return false;
+        } else .{};
+        defer running.deinit(run.shared.allocator);
+        const started = try unit.submit(.{ .retry = .{
+            .now_ms = now,
+            .reach = if (sweeping) .scheduled_and_running else .scheduled,
+            .active = if (sweeping) running.filter() else native.activeOperations(),
+            .faults = run.shared.probes.storeFaults(.attempt_admission),
+        } });
+        if (started) selected = unit.selectedCount() else if (sweeping) home.abandoned.foundNone(now);
         return started;
     }
 

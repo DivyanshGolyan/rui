@@ -3703,7 +3703,7 @@ pub const Store = struct {
         const sessions = if (route.chosen_len != 0) route.chosen[0..route.chosen_len] else if (entry.lane.current()) ready: {
             const admitted = readiness_domain.admitted(entry.lane.admissionGate());
             if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-            break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
+            break :ready ready.set.pickDueRetries(now_ms, admitted, .scheduled_and_running, active, picked[0..width]);
         } else surveyed: {
             var access: ReadAccess = .open(entry);
             defer access.deinit();
@@ -5166,6 +5166,10 @@ pub const Lane = struct {
         return lane.ready.set.retryDue(now_ms, readiness_domain.admitted(lane.admissionGate()));
     }
 
+    pub fn attemptsRunning(lane: *Lane) bool {
+        return lane.ready.set.attemptsRunning(readiness_domain.admitted(lane.admissionGate()));
+    }
+
     pub fn retryPaused(lane: *Lane) bool {
         return lane.ready.set.retryHeld(readiness_domain.heldProviders(lane.admissionGate()));
     }
@@ -5181,13 +5185,13 @@ pub const Lane = struct {
         }
     };
 
-    pub fn reserveRetry(lane: *Lane, now_ms: u64, active: ActiveOperationFilter) !?ready_set.DueRetry {
+    pub fn reserveRetry(lane: *Lane, now_ms: u64, reach: ready_set.RetryReach, active: ActiveOperationFilter) !?ready_set.DueRetry {
         if (!try lane.beginAdmission(1)) return null;
         defer lane.endAdmission();
         const selection = RetrySelection{ .inbox = &lane.inbox, .active = active };
         var picks: [1]ready_set.DueRetry = undefined;
         const providers = readiness_domain.admitted(lane.admissionGate());
-        if (lane.ready.set.pickDueRetries(now_ms, providers, selection, &picks).len == 0) return null;
+        if (lane.ready.set.pickDueRetries(now_ms, providers, reach, selection, &picks).len == 0) return null;
         lane.selectSession(picks[0].session);
         return picks[0];
     }

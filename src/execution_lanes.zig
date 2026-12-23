@@ -113,7 +113,7 @@ pub fn dispatch(native: anytype, homes: anytype, schedule: anytype) !void {
         const mcp = homes[0].pace(mcp_busy, lifecycle.launchAllowed(), native.nowNs());
         const busy = sweep.busy() or mcp.busy;
         if (run.shared.store.connectionPauses().nextEnd()) |end| deadline.pauseUntil(end);
-        if (lifecycle.acceptsPreparation()) for (active) |*home| deadline.consider(&home.link.unit, if (home.timers.due) |due| due.wait_until else null);
+        if (lifecycle.acceptsPreparation()) for (active) |*home| deadline.consider(&home.link.unit, home.nextWake(deadline.observed));
         const wait = deadline.wait(native.unixMilliseconds());
         const limit = native.waitLimit(wait.outlook, busy, sweep.progress, homes[0].relist) orelse break;
         if (sweep.progress) continue;

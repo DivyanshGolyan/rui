@@ -516,6 +516,54 @@ fn findOperation(slots: *SlotTable, operation_id: u64) ?*ExecutionSlot {
     return null;
 }
 
+pub const RunningOperations = struct {
+    ids: []const u64 = &.{},
+
+    pub fn collect(slots: *Slots, allocator: std.mem.Allocator) !RunningOperations {
+        var count: usize = 0;
+        inline for (model_shelves) |kind| count += slots.table.count(kind);
+        const ids = try allocator.alloc(u64, count);
+        var filled: usize = 0;
+        inline for (model_shelves) |kind| {
+            var walk = slots.each(kind);
+            while (walk.next()) |slot| : (filled += 1) ids[filled] = slotBinding(slot).?.model.operation_id;
+        }
+        std.debug.assert(filled == count);
+        std.mem.sortUnstable(u64, ids, {}, std.sort.asc(u64));
+        return .{ .ids = ids };
+    }
+
+    pub fn deinit(self: RunningOperations, allocator: std.mem.Allocator) void {
+        allocator.free(self.ids);
+    }
+
+    pub fn filter(self: *const RunningOperations) store_module.ActiveOperationFilter {
+        return .{ .context = self, .containsFn = contains, .maximum_exclusions = self.ids.len };
+    }
+
+    fn contains(context: *const anyopaque, operation_id: u64) bool {
+        const self: *const RunningOperations = @ptrCast(@alignCast(context));
+        return std.sort.binarySearch(u64, self.ids, operation_id, orderId) != null;
+    }
+
+    fn orderId(wanted: u64, held: u64) std.math.Order {
+        return std.math.order(wanted, held);
+    }
+};
+
+test "running operations hold exactly the model calls that own a slot" {
+    var entries: [6]Entry = @splat(.{});
+    var slots: Slots = .{ .table = .of(&entries), .pool = undefined };
+    const token: execution.CustodyToken = .{ .index = 0, .generation = 1 };
+    for ([_]u64{ 9, 2, 5 }, 0..) |operation, index| {
+        slots.table.set(slots.at(index), .{ .model_preparing = .{ .token = token, .binding = .{ .session = @splat(1), .turn_id = 1, .operation_id = operation, .attempt_ordinal = 1 } } });
+    }
+    const found: RunningOperations = try .collect(&slots, std.testing.allocator);
+    defer found.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 5, 9 }, found.ids);
+    for (0..11) |operation| try std.testing.expectEqual(operation == 2 or operation == 5 or operation == 9, found.filter().contains(operation));
+}
+
 fn findAction(slots: *SlotTable, action_id: u64) ?*ExecutionSlot {
     inline for (action_shelves) |kind| {
         var walk = slots.each(kind);

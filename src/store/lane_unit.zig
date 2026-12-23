@@ -1,4 +1,5 @@
 const std = @import("std");
+const ready_set = @import("../ready_set.zig");
 const assert = std.debug.assert;
 const core = @import("Store.zig");
 const Store = core.Store;
@@ -786,7 +787,7 @@ pub const Unit = struct {
         arguments: struct { reader: *ContentReader, start: u64, into: []u8 },
         bash: struct { reservation: action.BashReservation, faults: core.Faults },
         prepare: *Preparation,
-        retry: struct { now_ms: u64, active: action.ActiveOperationFilter, faults: core.Faults },
+        retry: struct { now_ms: u64, reach: ready_set.RetryReach, active: action.ActiveOperationFilter, faults: core.Faults },
         recover: struct { actions: action.ActiveOperationFilter, models: action.ActiveOperationFilter, hold_models: bool = false },
         admit: struct { kind: admission.ModelAdmissionKind, preparation: *admission.AdmissionPreparation, width: usize, first: ?history.RequestStart, faults: core.Faults },
         page: *history.RequestPage,
@@ -1002,7 +1003,7 @@ pub const Unit = struct {
             .retry => |input| {
                 const lane = u.lane;
                 if (!lane.current()) return false;
-                const due = try lane.reserveRetry(input.now_ms, input.active) orelse return false;
+                const due = try lane.reserveRetry(input.now_ms, input.reach, input.active) orelse return false;
                 u.select(.retry);
                 const retry = &u.work.retry;
                 retry.* = .{ .entry = undefined, .run = undefined, .answer = undefined, .faults = input.faults, .input = .{.{ .id = due.operation, .session = due.session, .now_ms = input.now_ms }} };
@@ -1354,7 +1355,7 @@ pub const Unit = struct {
         const lane = u.lane;
         assert(u.idle());
         try action.validateTimeout(reservation.timeout_ms);
-        var picks: [1]@import("../ready_set.zig").ActionPick = undefined;
+        var picks: [1]ready_set.ActionPick = undefined;
         if (lane.ready.oldestBash(reservation.capacity, &picks).len == 0) return false;
         const pick = picks[0];
         assert(lane.homes(&pick.session));

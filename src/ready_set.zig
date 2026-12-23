@@ -44,6 +44,7 @@ pub const Pick = struct { session: Id, key: u64 };
 pub const RetryWait = struct { operation: u64, due_at_ms: u64 };
 pub const Waiting = struct { session: Id, operation: u64, due_at_ms: u64, provider: ?Bucket };
 pub const DueRetry = struct { session: Id, operation: u64 };
+pub const RetryReach = enum { scheduled, scheduled_and_running };
 pub const ActionPick = struct { session: Id, key: u64, lane: Lane, gone: bool };
 
 pub const RecoveryOrder = struct {
@@ -302,19 +303,33 @@ pub const ReadySet = struct {
 
     pub fn retryDue(set: *const ReadySet, now_ms: u64, admitted: Providers) bool {
         for (set.deadlines[0..max_providers], 0..) |*vec, bucket| {
-            if (admitted.isSet(bucket) and vec.len != 0 and vec.items[0].due_at_ms <= now_ms) return true;
+            const waiting = vec.slice();
+            const first = deadlinesFrom(waiting, 1);
+            if (admitted.isSet(bucket) and first < waiting.len and waiting[first].due_at_ms <= now_ms) return true;
         }
         return false;
     }
 
-    pub fn pickDueRetries(set: *const ReadySet, now_ms: u64, admitted: Providers, running: anytype, into: []DueRetry) []DueRetry {
+    pub fn attemptsRunning(set: *const ReadySet, admitted: Providers) bool {
+        for (set.deadlines[0..max_providers], 0..) |*vec, bucket| {
+            if (admitted.isSet(bucket) and vec.len != 0 and vec.items[0].due_at_ms == 0) return true;
+        }
+        return false;
+    }
+
+    pub fn pickDueRetries(set: *const ReadySet, now_ms: u64, admitted: Providers, reach: RetryReach, running: anytype, into: []DueRetry) []DueRetry {
         var due: [max_due_picks]Waiting = undefined;
         const limit = @min(into.len, due.len);
         var taken: usize = 0;
         if (limit == 0) return into[0..0];
         for (set.deadlines[0..max_providers], 0..) |*vec, bucket| {
             if (!admitted.isSet(bucket)) continue;
-            for (vec.slice()) |waiting| {
+            const open = vec.slice();
+            const first = switch (reach) {
+                .scheduled => deadlinesFrom(open, 1),
+                .scheduled_and_running => 0,
+            };
+            for (open[first..]) |waiting| {
                 if (waiting.due_at_ms > now_ms) break;
                 if (running.excludes(&waiting.session, waiting.operation)) continue;
                 if (taken == limit and !olderCall(waiting, due[taken - 1])) continue;
@@ -333,13 +348,8 @@ pub const ReadySet = struct {
         for (&set.deadlines, 0..) |*vec, bucket| {
             if (admitted) |providers| if (bucket == max_providers or !providers.isSet(bucket)) continue;
             const waiting = vec.slice();
-            var low: usize = 0;
-            var high = waiting.len;
-            while (low < high) {
-                const middle = low + (high - low) / 2;
-                if (waiting[middle].due_at_ms <= now_ms) low = middle + 1 else high = middle;
-            }
-            if (low < waiting.len) next = @min(next orelse waiting[low].due_at_ms, waiting[low].due_at_ms);
+            const after = deadlinesFrom(waiting, now_ms +| 1);
+            if (after < waiting.len) next = @min(next orelse waiting[after].due_at_ms, waiting[after].due_at_ms);
         }
         return next;
     }
@@ -476,6 +486,10 @@ fn admits(admitted: Providers, provider: ?Bucket) bool {
 
 fn deadlineBucket(provider: ?Bucket) usize {
     return if (provider) |bucket| bucket else max_providers;
+}
+
+fn deadlinesFrom(items: []const Waiting, due_at_ms: u64) usize {
+    return deadlinePosition(items, due_at_ms, @splat(0));
 }
 
 fn deadlinePosition(items: []const Waiting, due_at_ms: u64, session: Id) usize {
@@ -696,7 +710,7 @@ fn randomRow(rng: *SplitMix) ?Readiness {
         row.actions.set(lane, action);
     }
     row.retrying = rng.chance(15);
-    row.retry_open = if (rng.chance(15)) .{ .operation = rng.next(), .due_at_ms = rng.below(100) } else null;
+    row.retry_open = if (rng.chance(15)) .{ .operation = rng.next(), .due_at_ms = if (rng.chance(30)) 0 else rng.below(100) } else null;
     return row;
 }
 
@@ -833,14 +847,14 @@ const Model = struct {
         return .{ .session = sessionId(index), .operation = wait.operation, .due_at_ms = wait.due_at_ms, .provider = row.provider };
     }
 
-    fn pickDueRetries(model: *const Model, now_ms: u64, admitted: Providers, running: anytype, into: []DueRetry) []DueRetry {
+    fn pickDueRetries(model: *const Model, now_ms: u64, admitted: Providers, reach: RetryReach, running: anytype, into: []DueRetry) []DueRetry {
         var taken_rows: [session_count]bool = @splat(false);
         var taken: usize = 0;
         while (taken < @min(into.len, max_due_picks)) : (taken += 1) {
             var best: ?usize = null;
             for (0..session_count) |index| {
                 const waiting = model.waitingAt(index) orelse continue;
-                if (taken_rows[index] or waiting.due_at_ms > now_ms or !admits(admitted, waiting.provider) or running.contains(waiting.operation)) continue;
+                if (taken_rows[index] or waiting.due_at_ms > now_ms or (reach == .scheduled and waiting.due_at_ms == 0) or !admits(admitted, waiting.provider) or running.contains(waiting.operation)) continue;
                 if (best == null or olderCall(waiting, model.waitingAt(best.?).?)) best = index;
             }
             const index = best orelse break;
@@ -879,14 +893,17 @@ fn expectSameState(set: *const ReadySet, model: *const Model, rng: *SplitMix) !v
     try std.testing.expectEqual(model.nextRetryDue(now_ms, admitted), set.nextRetryDue(now_ms, admitted));
     var held = false;
     var due = false;
+    var attempts_running = false;
     for (0..session_count) |index| {
         const waiting = model.waitingAt(index) orelse continue;
         if (!admits(admitted, waiting.provider)) continue;
         held = true;
-        due = due or waiting.due_at_ms <= now_ms;
+        due = due or (waiting.due_at_ms > 0 and waiting.due_at_ms <= now_ms);
+        attempts_running = attempts_running or waiting.due_at_ms == 0;
     }
     try std.testing.expectEqual(held, set.retryHeld(admitted));
     try std.testing.expectEqual(due, set.retryDue(now_ms, admitted));
+    try std.testing.expectEqual(attempts_running, set.attemptsRunning(admitted));
 }
 
 fn expectSamePicks(set: *const ReadySet, model: *const Model, rng: *SplitMix) !void {
@@ -926,10 +943,12 @@ fn expectSamePicks(set: *const ReadySet, model: *const Model, rng: *SplitMix) !v
     var due_found: [max_due_picks + 2]DueRetry = undefined;
     var due_expected: [max_due_picks + 2]DueRetry = undefined;
     const due_width: usize = @intCast(rng.below(due_found.len + 1));
-    const due = set.pickDueRetries(now_ms, admitted, Running{}, due_found[0..due_width]);
-    const due_modelled = model.pickDueRetries(now_ms, admitted, Running{}, due_expected[0..due_width]);
-    try std.testing.expectEqual(due_modelled.len, due.len);
-    for (due, due_modelled) |a, b| try std.testing.expect(std.meta.eql(a, b));
+    for (std.enums.values(RetryReach)) |reach| {
+        const due = set.pickDueRetries(now_ms, admitted, reach, Running{}, due_found[0..due_width]);
+        const due_modelled = model.pickDueRetries(now_ms, admitted, reach, Running{}, due_expected[0..due_width]);
+        try std.testing.expectEqual(due_modelled.len, due.len);
+        for (due, due_modelled) |a, b| try std.testing.expect(std.meta.eql(a, b));
+    }
 }
 
 const FailingAllocator = struct {

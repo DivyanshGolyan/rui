@@ -20,6 +20,40 @@ fn served(preference: *[4]Kind, index: usize) void {
     preference[preference.len - 1] = kind;
 }
 
+pub const AbandonedSweep = struct {
+    pub const interval_ms = 1000;
+
+    last_empty_ms: ?u64 = null,
+
+    pub fn due(sweep: AbandonedSweep, now_ms: u64) bool {
+        const last = sweep.last_empty_ms orelse return true;
+        return now_ms < last or now_ms - last >= interval_ms;
+    }
+
+    pub fn foundNone(sweep: *AbandonedSweep, now_ms: u64) void {
+        sweep.last_empty_ms = now_ms;
+    }
+
+    pub fn wake(sweep: AbandonedSweep, now_ms: u64) ?u64 {
+        return if (sweep.due(now_ms)) null else sweep.last_empty_ms.? + interval_ms;
+    }
+};
+
+test "a sweep for abandoned attempts repeats at once until it finds none, then once an interval" {
+    var sweep: AbandonedSweep = .{};
+    try std.testing.expect(sweep.due(5_000) and sweep.wake(5_000) == null);
+    sweep.foundNone(5_000);
+    for ([_]struct { now: u64, wake: ?u64 }{
+        .{ .now = 4_999, .wake = null },
+        .{ .now = 5_000, .wake = 6_000 },
+        .{ .now = 5_999, .wake = 6_000 },
+        .{ .now = 6_000, .wake = null },
+    }) |row| {
+        try std.testing.expectEqual(row.wake, sweep.wake(row.now));
+        try std.testing.expectEqual(row.wake == null, sweep.due(row.now));
+    }
+}
+
 pub const HomeTurns = struct {
     pub const Class = enum { client, completion, preparation, recovery, survey, message_read, continuation_read, admission, core, mcp, task_discovery, relist, local, catalog, promotion, expiry, cutoff };
     const classes = std.enums.values(Class);

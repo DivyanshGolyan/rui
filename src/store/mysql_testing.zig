@@ -5728,12 +5728,12 @@ fn restartWithProvider(served: bool) !void {
         }
         if (!home.lane.current()) try surveyIndependent(&home);
         try std.testing.expect(!try home.publishDue(&clock, due));
-        const request: LaneUnit.Request = .{ .retry = .{ .now_ms = due, .active = inactive, .faults = .{} } };
+        const request: LaneUnit.Request = .{ .retry = .{ .now_ms = due, .reach = .scheduled_and_running, .active = inactive, .faults = .{} } };
         if (!served) return std.testing.expect(!try home.submit(request));
         storage.changePauses(.{ .pause = .{ .name = "codex", .until_ms = @intCast(due) } });
         try std.testing.expect(!try home.submit(request));
         storage.changePauses(.{ .release = @intCast(due) });
-        try std.testing.expect(!try home.submit(.{ .retry = .{ .now_ms = due - 1, .active = inactive, .faults = .{} } }));
+        try std.testing.expect(!try home.submit(.{ .retry = .{ .now_ms = due - 1, .reach = .scheduled_and_running, .active = inactive, .faults = .{} } }));
         transition.Delay.watch(store_core.GroupCommit);
         defer _ = transition.Delay.stop();
         try std.testing.expect(try home.submit(request));
@@ -5832,7 +5832,7 @@ test "store.mysql independent lane restart keeps its FIFO place through a claime
         }
         try discoverIndependent(home);
         try surveyIndependent(home);
-        const scan: LaneUnit.Request = if (kind == .retry) .{ .retry = .{ .now_ms = 0, .active = inactive, .faults = .{} } } else restart_request;
+        const scan: LaneUnit.Request = if (kind == .retry) .{ .retry = .{ .now_ms = 0, .reach = .scheduled_and_running, .active = inactive, .faults = .{} } } else restart_request;
         if (kind == .retry) {
             try std.testing.expect(try home.submit(scan));
             try finishIndependent(home);
@@ -5908,7 +5908,7 @@ fn proveRetryLaunch(drop: Drop, changed_epoch: bool) !void {
     try surveyIndependent(&unit);
     const state = engineOf(unit.lane).mysql.state;
     state.testing_drop = drop;
-    try std.testing.expect(try unit.submit(.{ .retry = .{ .now_ms = 0, .active = .empty(), .faults = .{} } }));
+    try std.testing.expect(try unit.submit(.{ .retry = .{ .now_ms = 0, .reach = .scheduled_and_running, .active = .empty(), .faults = .{} } }));
     while (unit.phase == .running) {
         try std.testing.expect(!unit.advance());
         unit.awaitForTesting();
@@ -5938,7 +5938,7 @@ fn proveRetryLaunch(drop: Drop, changed_epoch: bool) !void {
     } else try std.testing.expect(unit.lane.pendingLaunch(session.slice()) == null);
     if (!changed_epoch and drop == .before_commit) {
         try surveyIndependent(&unit);
-        try std.testing.expect(try unit.submit(.{ .retry = .{ .now_ms = 0, .active = .empty(), .faults = .{} } }));
+        try std.testing.expect(try unit.submit(.{ .retry = .{ .now_ms = 0, .reach = .scheduled_and_running, .active = .empty(), .faults = .{} } }));
         try finishIndependent(&unit);
         const retry = unit.completion().admission;
         try std.testing.expectEqual(1, try retry.result);
