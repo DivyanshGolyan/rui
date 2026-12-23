@@ -5641,7 +5641,7 @@ pub const CorpusVisit = enum {
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
         error.CorruptStore => true,
-        error.ContentNotFound, error.RangeOutOfBounds => !Ordinary.contains(Expected, err),
+        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts => !Ordinary.contains(Expected, err),
         else => false,
     };
 }
@@ -6397,6 +6397,7 @@ test "damaged content distinguishes missing stored bytes from engine failures" {
     for ([_]Case{
         .{ .err = error.CorruptStore, .resolved = true, .lookup = true },
         .{ .err = error.ContentNotFound, .resolved = true },
+        .{ .err = error.ContentIsParts, .resolved = true, .lookup = true },
         .{ .err = error.StatementFailed, .resolved = false },
         .{ .err = error.ContentReadFailed, .resolved = false },
         .{ .err = error.StoreConnectionLost, .resolved = false },

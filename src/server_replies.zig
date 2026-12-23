@@ -1466,7 +1466,7 @@ fn deliverActivityContentForTesting(replies: *Replies, fd: std.posix.fd_t, reque
 test "damaged content refuses only the affected read or ends its started body" {
     const action_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}";
     const Route = enum { activity, part, result, arguments, call_id };
-    const Damage = enum { digest, short, missing_content, missing_part, invalid_range, inflated_length };
+    const Damage = enum { digest, short, missing_content, missing_part, invalid_range, inflated_length, marked_parts };
     const Case = struct {
         fn prepareRequest(storage: *store_module.Store, tmp: *std.testing.TmpDir, route: Route, text: []const u8, request: *wire_request.Request) !void {
             const testing = store_module.testing;
@@ -1542,6 +1542,7 @@ test "damaged content refuses only the affected read or ends its started body" {
                     else
                         try sql.exec(&storage, "UPDATE content SET byte_length=?2 WHERE content_id=?1", .{ id, request.public_part_content.start + 1 });
                 },
+                .marked_parts => try sql.exec(&storage, "UPDATE content SET form=1 WHERE content_id=?1", .{id}),
                 .missing_part => try sql.exec(&storage, "DELETE FROM content_part WHERE part_content_id=?1", .{id}),
                 .missing_content => if (!later) try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id}),
             }
@@ -1590,6 +1591,7 @@ test "damaged content refuses only the affected read or ends its started body" {
     };
 
     for ([_]Damage{ .missing_part, .invalid_range, .inflated_length }) |damage| try Case.check(.part, damage, false);
+    for ([_]Route{ .result, .arguments, .call_id }) |route| try Case.check(route, .marked_parts, false);
     for (std.enums.values(Route)) |route| {
         for ([_]bool{ false, true }) |later| {
             for ([_]Damage{ .digest, .short, .missing_content }) |damage| {

@@ -555,7 +555,7 @@ noinline fn readContentId(entry: *const store_core.Entry, reference: ContentRefe
     const result = contentIdOf(&a, reference, false);
     return switch (consumer) {
         .host => entry.finish(error{ContentIsParts}, result),
-        .reply => entry.finishSessionRead(error{ContentIsParts}, if (a.failure) |err| err else result),
+        .reply => entry.finishSessionRead(Ordinary.none, if (a.failure) |err| err else result),
     };
 }
 
