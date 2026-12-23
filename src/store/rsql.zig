@@ -1268,6 +1268,7 @@ pub const schema = struct {
     pub const tables = statement_inputs.tables;
     pub const indexes = statement_inputs.indexes;
     pub const mysqlCanForceIndex = statement_inputs.mysqlCanForceIndex;
+    pub const sqliteHasIndex = statement_inputs.sqliteHasIndex;
 
     pub const Owner = enum { sessions, parent, interned, config, store };
 
@@ -1513,7 +1514,7 @@ fn keyOf(comptime texts: []const []const u8, comptime rendered: []const []const 
             const end = closingToken(tokens, at + 1, tokens.len).?;
             const arguments = argumentRanges(tokens, at + 1, end);
             const name = tokens[arguments[if (hint) 0 else 1][0]].text;
-            if (hint) tables = tables ++ .{TableKey{ .name = index_key_prefix ++ name, .digest = @intFromBool(schema.mysqlCanForceIndex(name)) }};
+            if (hint) tables = tables ++ .{TableKey{ .name = index_key_prefix ++ name, .digest = indexDigest(name) }};
             for (schema.indexes) |index| if (std.mem.eql(u8, index.name, name)) {
                 index_owners = index_owners ++ .{index.table};
                 break;
@@ -1557,10 +1558,15 @@ const table_names_digest = blk: {
     break :blk hash.final();
 };
 
+fn indexDigest(comptime name: []const u8) u64 {
+    if (!schema.sqliteHasIndex(name)) return 2;
+    return @intFromBool(schema.mysqlCanForceIndex(name));
+}
+
 pub fn tableDigest(comptime name: []const u8) ?u64 {
     comptime {
         @setEvalBranchQuota(100_000);
-        if (std.mem.startsWith(u8, name, index_key_prefix)) return @intFromBool(schema.mysqlCanForceIndex(name[index_key_prefix.len..]));
+        if (std.mem.startsWith(u8, name, index_key_prefix)) return indexDigest(name[index_key_prefix.len..]);
         if (std.mem.eql(u8, name, table_names_key)) return table_names_digest;
         for (schema.tables, table_digests) |table, digest| if (std.mem.eql(u8, table.name, name)) return digest;
         return null;
@@ -2314,6 +2320,7 @@ fn isIndexHint(name: []const u8) bool {
 
 fn indexHintRefusal(comptime hint: []const u8, comptime name: []const u8) ?[]const u8 {
     if (!schema.hasIndex(name)) return "rsql: no index named " ++ name;
+    if (!schema.sqliteHasIndex(name)) return "rsql: @" ++ hint ++ " cannot name " ++ name ++ "; SQLite does not create it";
     const required = if (schema.mysqlCanForceIndex(name)) "index" else "sqlite_index";
     if (std.mem.eql(u8, hint, required)) return null;
     return "rsql: @" ++ hint ++ " cannot name " ++ name ++ "; use @" ++ required ++ " or choose another index";
@@ -5660,6 +5667,15 @@ test "index hints require the right engine and owning table, including Page arms
         "rsql: @sqlite_index names an index of its own table, and turn has no index model_call_context_history",
         comptime statementError(.read, "SELECT turn_id FROM turn @sqlite_index(model_call_context_history) WHERE turn_id=?1", struct { id: u64 }, struct { turn_id: u64 }).?,
     );
+}
+
+test "an index hint cannot name an index SQLite does not create" {
+    inline for (.{ "index", "sqlite_index" }) |hint| {
+        const sql = "SELECT turn_id FROM turn @" ++ hint ++ "(turn_created_at) WHERE turn_id=?1";
+        const expected = "rsql: @" ++ hint ++ " cannot name turn_created_at; SQLite does not create it";
+        try std.testing.expectEqualStrings(expected, comptime mysqlRendering(sql).refused);
+        try std.testing.expectEqualStrings(expected, comptime statementError(.read, sql, struct { id: u64 }, struct { turn_id: u64 }).?);
+    }
 }
 
 test "a MySQL index hint is one name, not an expression" {
