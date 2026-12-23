@@ -2163,8 +2163,13 @@ export interface components {
                 name?: string;
             } | {
                 /** @enum {string} */
-                operation: "get" | "enable" | "disable" | "remove" | "sign_in" | "sign_out";
+                operation: "get" | "enable" | "disable" | "remove" | "sign_out";
                 name: string;
+            } | {
+                /** @constant */
+                operation: "sign_in";
+                name: string;
+                scope?: string;
             } | {
                 /** @enum {string} */
                 operation: "add" | "update";
