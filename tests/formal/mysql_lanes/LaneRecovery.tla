@@ -4,12 +4,13 @@ EXTENDS Naturals
 CONSTANTS Lanes, Responses, ToolLanes,
           BreakLaunch, BreakTool, BreakReply, BreakAck, BreakConsume,
           BreakStop, BreakMessage, BreakReplay, BreakSibling, BreakGate, BreakHandoff,
-          BreakLimit, BreakProgress
+          BreakLimit, BreakProgress, BreakTicket, BreakWake, BreakFence, SeekSiblingProof
 
 VARIABLES lane, blocked, fenced
 vars == <<lane, blocked, fenced>>
 
-Initial == [unit |-> "writing", width |-> 0, connection |-> "up",
+Initial == [unit |-> "idle", width |-> 0, connection |-> "up",
+            generation |-> 0, ticket |-> 0, launched |-> 0,
             pending |-> FALSE, seq |-> 0, replied |-> FALSE,
             input |-> "none", permit |-> TRUE, live |-> FALSE, starts |-> 0]
 
@@ -23,7 +24,12 @@ Update(i, value) ==
     /\ lane' = [lane EXCEPT ![i] = value]
     /\ UNCHANGED <<blocked, fenced>>
 
-Ready(l) == l.connection = "up" /\ (~BreakProgress \/ blocked = {})
+Ready(l) == l.connection = "up"
+
+SelectWork(i, l) ==
+    /\ Ready(l) /\ l.unit = "idle"
+    /\ ~BreakProgress \/ blocked = {}
+    /\ Update(i, [l EXCEPT !.unit = "writing"])
 
 FinishWrite(i, l) ==
     /\ Ready(l)
@@ -66,7 +72,17 @@ Handoff(i, l) ==
     /\ l.unit = "proved" \/ (l.unit = "sent" /\ IF i \in ToolLanes THEN BreakTool ELSE BreakLaunch)
     /\ l.input # "stop" \/ BreakStop
     /\ l.input # "message" \/ BreakMessage
-    /\ Update(i, [l EXCEPT !.permit = BreakConsume, !.live = TRUE, !.starts = @ + 1])
+    /\ BreakTicket \/ l.ticket = l.generation
+    /\ Update(i, [l EXCEPT !.launched = l.ticket, !.permit = BreakConsume, !.live = TRUE, !.starts = @ + 1])
+
+RefreshTicket(i, l) ==
+    /\ Ready(l) /\ l.unit = "proved" /\ l.ticket # l.generation
+    /\ Update(i, [l EXCEPT !.ticket = l.generation])
+
+LateWake(i, l) ==
+    /\ ~fenced /\ l.connection = "down" /\ l.generation = 1
+    /\ blocked' = IF BreakWake THEN blocked \ {i} ELSE blocked
+    /\ UNCHANGED <<lane, fenced>>
 
 Lose(i) ==
     /\ ~fenced
@@ -86,7 +102,8 @@ Fence(l) ==
     /\ ~fenced
     /\ l.connection # "up"
     /\ fenced' = TRUE
-    /\ UNCHANGED <<lane, blocked>>
+    /\ blocked' = IF BreakFence THEN blocked ELSE {}
+    /\ UNCHANGED lane
 
 Settle(i, l) ==
     /\ ~fenced
@@ -94,7 +111,7 @@ Settle(i, l) ==
     /\ LET wrongLane == BreakAck /\ l.unit = "sent" /\ \E j \in Lanes \ {i} : lane[j].seq = 1
            settled == IF l.seq = 1 \/ wrongLane
                       THEN [l EXCEPT !.connection = "up", !.unit = "proved"]
-                      ELSE [l EXCEPT !.connection = "up", !.unit = "writing", !.width = 0]
+                      ELSE [l EXCEPT !.connection = "up", !.unit = "writing", !.width = 0, !.generation = 1]
        IN lane' = [j \in Lanes |-> IF j = i THEN settled
                         ELSE IF BreakSibling THEN [lane[j] EXCEPT !.live = FALSE]
                         ELSE lane[j]]
@@ -103,7 +120,8 @@ Settle(i, l) ==
 
 Drive(i) ==
     LET l == lane[i] IN
-    FinishWrite(i, l) \/ Append(i, l) \/ SendCommit(i, l) \/ ServerCommits(i, l) \/ Prove(i, l) \/ Reply(i, l)
+    SelectWork(i, l) \/ FinishWrite(i, l) \/ Append(i, l) \/ SendCommit(i, l) \/
+    ServerCommits(i, l) \/ Prove(i, l) \/ Reply(i, l)
 
 Next ==
     \/ \E i \in Lanes :
@@ -111,6 +129,8 @@ Next ==
           \/ Drive(i)
           \/ ClientInput(i, l)
           \/ Handoff(i, l)
+          \/ RefreshTicket(i, l)
+          \/ LateWake(i, l)
           \/ Lose(i)
           \/ Reconnect(i, l)
           \/ Reclaim(i, l)
@@ -125,12 +145,17 @@ LaunchAfterProof == \A i \in Lanes \ ToolLanes : lane[i].starts > 0 => Proved(la
 ToolAfterProof == \A i \in ToolLanes : lane[i].starts > 0 => Proved(lane[i])
 ReplyAfterProof == \A i \in Lanes : lane[i].replied => lane[i].unit = "proved"
 AcknowledgedSaved == \A i \in Lanes : lane[i].replied => lane[i].seq = 1
+FreshTicket == \A i \in Lanes : lane[i].starts > 0 => lane[i].launched = lane[i].generation
 PermitOnce == \A i \in Lanes : lane[i].starts <= 1
 CurrentAtLaunch == \A i \in Lanes : lane[i].starts > 0 => lane[i].input = "none"
 KeepLiveWork == \A i \in Lanes : lane[i].starts > 0 => lane[i].live
 NoAmbiguousReplay == \A i \in Lanes : lane[i].unit = "writing" => ~lane[i].pending /\ lane[i].seq = 0
-AllLossesCovered == blocked = {i \in Lanes : lane[i].connection # "up"}
+AllLossesCovered == blocked = IF fenced THEN {} ELSE {i \in Lanes : lane[i].connection # "up"}
 GroupLimit == \A i \in Lanes : lane[i].width <= 16
+
+SiblingProof ==
+    [][SeekSiblingProof => ~(\E i \in blocked : lane[i].connection = "waiting" /\
+        \E j \in Lanes \ {i} : lane[j].unit = "sent" /\ lane'[j].unit = "proved")]_vars
 
 StartAllowed ==
     [][(\E i \in Lanes : lane'[i].starts > lane[i].starts) =>

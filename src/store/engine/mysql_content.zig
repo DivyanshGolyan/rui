@@ -134,7 +134,7 @@ fn writePiece(writer: *std.Io.Writer, id: u64, piece: Pieces.Piece) !void {
 const select_start = "SELECT part FROM (";
 const select_end = ") AS chunks ORDER BY chunk_index";
 
-pub fn sendRaw(connection: *wire.Connection, id: u64, offset: u64, length: usize, observer: Observer) Failure!void {
+pub fn sendRaw(connection: *wire.Connection, id: u64, offset: u64, length: usize, observer: Observer, buffered: bool) Failure!void {
     if (length == 0) return;
     if (length > std.math.maxInt(u64) - offset) return error.RangeOutOfBounds;
     var size: usize = select_start.len + select_end.len;
@@ -144,7 +144,7 @@ pub fn sendRaw(connection: *wire.Connection, id: u64, offset: u64, length: usize
         size += pieceBytes(id, piece);
     }
     observer.content_query(observer.context);
-    writeRawQuery(connection, id, offset, length, size) catch return error.StoreConnectionLost;
+    writeRawQuery(connection, id, offset, length, size, buffered) catch return error.StoreConnectionLost;
 }
 
 pub fn receiveRaw(connection: *wire.Connection, offset: u64, dest: []u8, observer: Observer) Failure!void {
@@ -169,8 +169,9 @@ pub fn receiveRaw(connection: *wire.Connection, offset: u64, dest: []u8, observe
     return reply.finish();
 }
 
-fn writeRawQuery(connection: *wire.Connection, id: u64, offset: u64, length: usize, size: usize) !void {
-    const writer = try connection.beginQuery(size);
+fn writeRawQuery(connection: *wire.Connection, id: u64, offset: u64, length: usize, size: usize, buffered: bool) !void {
+    if (buffered) try connection.reserveBatch(size);
+    const writer = if (buffered) connection.batch() else try connection.beginQuery(size);
     try writer.writeAll(select_start);
     var pieces: Pieces = .of(offset, length);
     while (pieces.next()) |piece| {
@@ -178,7 +179,7 @@ fn writeRawQuery(connection: *wire.Connection, id: u64, offset: u64, length: usi
         try writePiece(writer, id, piece);
     }
     try writer.writeAll(select_end);
-    try connection.endQuery();
+    if (!buffered) try connection.endQuery();
 }
 
 const Pieces = struct {

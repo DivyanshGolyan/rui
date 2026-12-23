@@ -508,6 +508,30 @@ pub const Hop = struct {
         return true;
     }
 
+    pub fn restart(hop: *Hop) void {
+        switch (hop.work) {
+            .prepare => |*job| {
+                const p = job.t.input;
+                const session = p.reading.session;
+                p.deinit();
+                p.* = .{ .io = p.io, .files = p.files, .source = p.source };
+                p.start(session);
+            },
+            .receive => |*job| {
+                const hook = job.t.input.hook;
+                hook.* = .{
+                    .served = hook.served,
+                    .child = .{ .installation = hook.child.installation, .projection = hook.child.projection },
+                    .peer = .{ .served = hook.served, .captured = hook.peer.captured },
+                };
+            },
+            else => {},
+        }
+        switch (hop.work) {
+            inline else => |*job| job.t = .{ .input = job.t.input },
+        }
+    }
+
     pub fn writes(hop: *const Hop) bool {
         return switch (hop.work) {
             inline else => |*job| @TypeOf(job.t).commit != .none,

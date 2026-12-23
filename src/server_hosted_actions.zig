@@ -317,7 +317,7 @@ pub const Local = struct {
             .launch => |prep| switch (parts.store.ticketState(prep.ticket)) {
                 .pending => return false,
                 .lost, .redone => return error.StoreFenced,
-                .durable => return check(call, parts, unit),
+                .durable => return parts.lifecycle.launchAllowed() and try check(call, parts, unit),
             },
             .running => return service(call, unit, parts, results, now),
             .resolving => |resolution| {
@@ -385,10 +385,11 @@ pub const Local = struct {
                     return;
                 };
                 if (call.state == .launch) {
+                    if (!parts.lifecycle.launchAllowed()) return;
                     const prep = call.state.launch;
-                    const failure = prep.launch(call.runner, results, &hosted.watches) catch |err| switch (err) {
-                        error.LaunchDeferred => return,
-                        else => return err,
+                    const failure = prep.launch(call.runner, results, &hosted.watches) catch |err| {
+                        if (parts.lifecycle.retryLaunch(err)) return;
+                        return err;
                     };
                     results.allocator.destroy(prep);
                     call.apply(.{ .began = failure });
