@@ -8,7 +8,6 @@ const action_domain = @import("../domain/action.zig");
 const historical_domain = @import("../domain/historical.zig");
 const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
-const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const change_ring = @import("../../change_ring.zig");
 const ready_set = @import("../../ready_set.zig");
@@ -4154,16 +4153,9 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 _ = try storage.dispatchWork(false, .fromFree(2, true));
                 switch (damage) {
                     .detail, .retry_detail => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{peers[bad].slice()}),
-                    .retry_ordinal, .retry_negative, .retry_position => {
-                        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-                        const bad_chat = .{peers[bad].slice()};
-                        switch (damage) {
-                            .retry_ordinal => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL", bad_chat),
-                            .retry_negative => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=-1 WHERE session_ref=?1 AND resolution_code IS NULL", bad_chat),
-                            else => try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=0 WHERE session_ref=?1", bad_chat),
-                        }
-                        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
-                    },
+                    .retry_ordinal => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL", .{peers[bad].slice()}),
+                    .retry_negative => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=-1 WHERE session_ref=?1 AND resolution_code IS NULL", .{peers[bad].slice()}),
+                    .retry_position => try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=0 WHERE session_ref=?1", .{peers[bad].slice()}),
                     .retry_state => try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{peers[bad].slice()}),
                 }
                 storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
