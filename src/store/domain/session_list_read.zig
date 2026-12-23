@@ -742,6 +742,7 @@ fn HealthyMembers(comptime Access: type) type {
     return struct {
         a: *const Access,
         subtree: *SubtreeFold,
+        decoded: *descendant_work.Row,
 
         pub fn visit(self: *@This(), row: *const descendant_work.Row) bool {
             const ref = row.session_ref.slice();
@@ -869,7 +870,7 @@ noinline fn loadRows(a: anytype, request: *const session_list.ListSessions, scra
     subtree.totals = rollups;
     subtree.now_ms = now;
     subtree.failure = null;
-    var members: HealthyMembers(@TypeOf(a.*)) = .{ .a = a, .subtree = subtree };
+    var members: HealthyMembers(@TypeOf(a.*)) = .{ .a = a, .subtree = subtree, .decoded = &subtree.decoded };
     if (references.len != 0) {
         const args = try subtreeArgs(request, references);
         a.readEach(descendant_work, args, std.math.maxInt(u64), &members);
