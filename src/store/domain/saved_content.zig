@@ -59,7 +59,8 @@ pub fn advance(self: *Self, r: anytype, resumed: bool) !enum { facts, result, wi
             return .facts;
         },
         .lookup => {
-            self.windows = .{ .content_id = try self.lookup.id(), .reference = self.reference, .buffer = self.buffer };
+            const id = self.lookup.id() catch return error.CorruptStore;
+            self.windows = .{ .content_id = id, .reference = self.reference, .buffer = self.buffer };
             self.stage = .window;
         },
         .window => if (resumed) {

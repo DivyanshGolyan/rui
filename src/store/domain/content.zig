@@ -194,6 +194,7 @@ pub const Windows = struct {
     pub fn nextWithin(windows: *Windows, a: anytype, remaining: usize) !bool {
         windows.offset += windows.length;
         windows.length = 0;
+        if (windows.reference.length == 0) _ = try windows.window();
         if (remaining == 0 or windows.offset >= windows.reference.length) return false;
         windows.length = @intCast(@min(remaining, windows.buffer.len, windows.reference.length - windows.offset));
         try windows.repeat(a);
@@ -211,7 +212,7 @@ pub const Windows = struct {
     }
 };
 
-const Consumer = enum { host, reply };
+pub const Consumer = enum { host, reply };
 
 pub const ReadIntent = union(enum) { range, stream: ?u64, request };
 
