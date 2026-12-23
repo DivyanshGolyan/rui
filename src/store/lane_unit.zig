@@ -176,16 +176,26 @@ const Survey = struct {
     entry: core.Entry,
     reader: @import("access.zig").Access(.survey, error{}),
     reading: union(enum) {
-        ready: @import("domain/readiness.zig").Ready.Queued,
+        ready: struct { input: @FieldType(Unit.Request, "survey"), queued: @import("domain/readiness.zig").Ready.Queued },
         crossings: struct { clock: *Unit.Crossings, now: u64, rows: @import("domain/session_list_read.zig").RetryCrossings = .{} },
     },
     result: anyerror!void,
 
+    fn release(s: *Survey) void {
+        if (s.reading == .crossings) s.reading.crossings.clock.reading = false;
+    }
+
+    fn request(s: *const Survey) Unit.Request {
+        return switch (s.reading) {
+            .ready => |*ready| .{ .survey = ready.input },
+            .crossings => |*cross| .{ .crossings = .{ .clock = cross.clock, .now = cross.now } },
+        };
+    }
+
     fn finish(s: *Survey, lane: *Lane) !void {
         switch (s.reading) {
-            .ready => |*queued| try lane.finishSurvey(&s.reader, queued),
+            .ready => |*ready| try lane.finishSurvey(&s.reader, &ready.queued),
             .crossings => |*cross| {
-                defer cross.clock.reading = false;
                 try s.reader.receiveRound();
                 try lane.publishCrossings(&cross.rows);
                 cross.clock.through = cross.now;
@@ -724,7 +734,7 @@ pub const Unit = struct {
                 s.entry = try core.enter(lane, .none);
                 s.reader.initResumable(&s.entry);
                 switch (request) {
-                    .survey => |input| s.reading = .{ .ready = lane.beginSurvey(&s.reader, input.paused, input.capacity) },
+                    .survey => |input| s.reading = .{ .ready = .{ .input = input, .queued = lane.beginSurvey(&s.reader, input.paused, input.capacity) } },
                     .crossings => |input| {
                         input.clock.reading = true;
                         s.reading = .{ .crossings = .{ .clock = input.clock, .now = input.now } };
@@ -1420,8 +1430,6 @@ pub const Unit = struct {
     pub fn advanceGrouped(u: *Unit, may_hold: bool) bool {
         assert(!u.idle());
         const lane = u.lane;
-        const proved = u.retained.proved;
-        defer if (u.idle() or u.retained.proved > proved) lane.memberSettled();
         if (u.phase == .reclaiming) return u.resumeRecovery() catch u.failRecovery();
         if (u.phase == .survey) {
             const s = &u.work.survey;
@@ -1430,6 +1438,7 @@ pub const Unit = struct {
             s.reader.deinit();
             s.entry.release();
             if (lane.needsRecovery()) return u.reclaim();
+            s.release();
             u.enterPhase(.idle);
             return true;
         }
@@ -1517,6 +1526,7 @@ pub const Unit = struct {
         lane.resolveLoss();
         u.settlement = .failed;
         switch (u.work) {
+            .survey => |*s| s.release(),
             .preflight => |*pre| lane.finishLoan(pre.caller, error.StoreFenced),
             .read => |*q| lane.finishLoan(&q.t.job.loan, error.StoreFenced),
             .retry => |*r| r.result = error.StoreFenced,
@@ -1551,10 +1561,7 @@ pub const Unit = struct {
                 b.result = null;
                 return true;
             },
-            .survey => |*s| {
-                s.result = {};
-                return true;
-            },
+            .survey => |*s| _ = try u.submit(s.request()),
             .failure => if (!try u.startFailure()) unreachable,
             .mail => |hop| {
                 hop.restart();

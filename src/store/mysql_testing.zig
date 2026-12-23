@@ -2293,7 +2293,7 @@ const LiveInsert = struct {
     refuse: ?u64 = null,
     room: ?usize = null,
     limit: ?usize = null,
-    survey: bool = false,
+    survey: ?change_ring.Actions = null,
 
     pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
         if (ran == 0) r.write(live_insert, .{ .id = b.id, .digest = protocol.contentDigest(std.mem.asBytes(&b.id)), .length = 0 });
@@ -2302,7 +2302,7 @@ const LiveInsert = struct {
             b.limit = wire_connection.batch_limit;
             wire_connection.batch_limit = b.limit.? - (wire_connection.batchRoom() - room);
         }
-        if (b.survey) b.lane.touchedForTesting().add(.{ .session = "survey".*, .workspace = 1, .moved = true, .actions = .none });
+        if (b.survey) |actions| b.lane.touchedForTesting().add(.{ .session = "survey".*, .workspace = 1, .moved = true, .actions = actions });
         if (b.touch) |other| r.write(live_touch, .{ .id = other });
         if (b.refuse) |other| r.write(live_refuse, .{ .id = other });
         return .commit;
@@ -2526,7 +2526,7 @@ fn insertTouchingWithRoom(lane: *store_core.Lane, id: u64, other: u64, room: usi
 fn insertWithSurvey(lane: *store_core.Lane, id: u64, room: ?usize) !void {
     const entry = try store_core.enter(lane, .none);
     defer entry.release();
-    var insert: LiveInsert = .{ .lane = lane, .id = id, .room = room, .survey = true };
+    var insert: LiveInsert = .{ .lane = lane, .id = id, .room = room, .survey = .none };
     return insert.run(&entry, store_core.Ordinary.none);
 }
 
@@ -2538,9 +2538,22 @@ test "store.mysql live a lost COMMIT replays a survey with first-time prepares i
     defer storage.close() catch {};
     const state = engineOf(storage.testingLane()).mysql.state;
     const asked = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+    const Held = struct {
+        fn write(lane: *store_core.Lane) !void {
+            const entry = try store_core.enter(lane, .none);
+            defer entry.release();
+            var insert: LiveInsert = .{ .lane = lane, .id = 9000899, .room = 32, .survey = .unknown };
+            return insert.run(&entry, store_core.Ordinary.none);
+        }
+    };
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    try storage.queue().write(Held.write, storage.testingLane(), .{});
+    try std.testing.expect(engineOf(storage.testingLane()).inTransaction());
     state.generation = @import("engine/mysql_prepared.zig").newGeneration();
     state.testing_drop = .after_commit;
-    try storage.queue().write(insertWithSurvey, storage.testingLane(), .{ 9000899, null });
+    try storage.closeGroup();
+    try std.testing.expect(state.testing_shape.replayed_prepares > 0);
     try std.testing.expectEqual(1, state.testing_shape.reconnects);
     try std.testing.expect(!storage.isFenced());
     const before = state.connection.queries;
@@ -3896,6 +3909,41 @@ test "store.mysql independent lane proves or replaces a ticket on either side of
         } else {
             _ = try last;
             try action_tests.expectResolution(&storage, binding.action_id, "succeeded", "uncertain");
+        }
+    }
+}
+
+test "store.mysql independent survey retries until confirmed and fences after repeated losses" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch {};
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    const state = engineOf(unit.lane).mysql.state;
+    state.testing_pause_reload = true;
+    for ([_]bool{ false, true }) |exhaust| {
+        const initial = state.testing_shape.reconnects;
+        unit.lane.ready.distrust();
+        state.testing_drop = .next_pass;
+        try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = true, .capacity = .fromFree(2, true) } }));
+        while (!unit.advance()) {
+            if (state.recovery) |recovery| if (recovery.phase == .reload) {
+                const count = state.testing_shape.reconnects - initial;
+                if (count < Mysql.reconnect_attempts or (exhaust and count == Mysql.reconnect_attempts)) state.testing_drop = .next_pass;
+            };
+            unit.awaitForTesting();
+        }
+        try std.testing.expectEqual(initial + Mysql.reconnect_attempts, state.testing_shape.reconnects);
+        try std.testing.expectEqual(exhaust, storage.isFenced());
+        if (!exhaust) {
+            try unit.completion().survey;
+            try std.testing.expect(unit.lane.current());
         }
     }
 }

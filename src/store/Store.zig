@@ -5134,10 +5134,6 @@ pub const Lane = struct {
         return lane.ready.canStartBash(lane.current(), capacity);
     }
 
-    pub fn memberSettled(lane: *Lane) void {
-        lane.engine.mysql.memberSettled();
-    }
-
     pub fn resolveLoss(lane: *Lane) void {
         if (lane.host.loss().redo.resolve(lane.index)) lane.host.notifyDispatch(null);
     }

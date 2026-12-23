@@ -29,6 +29,7 @@ pub const QueryShape = struct {
     identity_passes: u64 = 0,
     content_queries: u64 = 0,
     reconnects: u64 = 0,
+    replayed_prepares: u64 = 0,
 };
 
 state: *State,
@@ -76,6 +77,7 @@ pub const State = struct {
     target: ?wire.Connection.Login = null,
     recovery: ?Recovery = null,
     recovery_attempts: u8 = 0,
+    read_confirmed: bool = false,
     sending: ?struct { deadline: u64, interest: wire.Connection.Progress = .writable } = null,
     connection_id: u64 = 0,
     generation: u64 = 0,
@@ -815,7 +817,7 @@ pub fn drain(self: *Mysql) Failure!void {
 fn awakeNs(io: std.Io) u64 {
     return @intCast(std.Io.Clock.awake.now(io).toNanoseconds());
 }
-pub fn memberSettled(self: *Mysql) void {
+fn confirmedWork(self: *Mysql) void {
     self.state.recovery_attempts = 0;
 }
 
@@ -824,7 +826,7 @@ fn committed(self: *Mysql) void {
     s.committing = false;
     if (track_groups) s.group.committed(if (is_test) &s.testing_metrics else s.counters, if (metrics.enabled) awakeNs(s.io) else 0);
     s.commit_stood = true;
-    self.memberSettled();
+    self.confirmedWork();
     s.endTransaction();
     s.commit_seq += 1;
     s.armed = false;
@@ -855,6 +857,7 @@ pub fn finishPass(self: *Mysql) Failure!void {
     };
     if (self.state.tail == .lost) try self.settleLostTail() else try self.check();
     if (prior) |err| return err;
+    if (self.state.entries_ended != 0 and !self.inTransaction() and !self.needsRecovery()) self.state.read_confirmed = true;
 }
 pub fn discardBatch(self: *Mysql) Failure!void {
     if (self.state.long_query) self.finishPass() catch |err| {
@@ -1198,6 +1201,7 @@ fn sendAgain(self: *Mysql, reads: ?[]const u8, assignments: ?[]const u8) Failure
     const set = assignments orelse return self.lost();
     if (set.len + prepared.tailPrepareLength(text) + text.len > s.connection.batchRoom()) return self.lost();
     if (set.len != 0) @memcpy(s.connection.quietStatement(set.len), set);
+    if (is_test) s.testing_shape.replayed_prepares += std.mem.count(u8, text, "PREPARE ");
     prepared.prepareTail(&s.connection, text, s.lane, s.generation);
     s.prepare_due = s.prepares_reading.leads(s.entries_ended);
     s.connection.batch().writeAll(text) catch return self.lost();
@@ -1443,6 +1447,7 @@ pub fn beginRecovery(self: *Mysql, target: Recovery.Target) void {
     std.debug.assert(s.recovery == null);
     s.connection.disconnect();
     s.sending = null;
+    s.read_confirmed = false;
     s.recovery = .{ .target = target };
 }
 
@@ -1549,7 +1554,6 @@ pub fn stepRecovery(self: *Mysql, lane: anytype, stopping: bool) Failure!?Proof 
 fn reconnect(self: *Mysql, target: Recovery.Target) !Proof {
     const s = self.state;
     if (s.login == null) return error.StoreConnectionLost;
-    defer self.memberSettled();
     const retained = s.target;
     s.target = null;
     defer {
@@ -1572,7 +1576,11 @@ pub fn inWriteTransaction(self: *const Mysql) bool {
 pub fn totalChanges(self: *const Mysql) i64 {
     return self.state.changes;
 }
-pub fn releaseEntry(_: *Mysql) void {}
+pub fn releaseEntry(self: *Mysql) void {
+    const s = self.state;
+    if (s.read_confirmed and s.failure == null and !self.inTransaction() and !self.needsRecovery()) self.confirmedWork();
+    s.read_confirmed = false;
+}
 pub fn awaitRaw(self: *Mysql) Failure!void {
     const start = if (metrics.enabled) awakeNs(self.state.io) else 0;
     defer if (metrics.enabled) self.state.counters.synchronous(.raw, awakeNs(self.state.io) -| start);
@@ -1594,6 +1602,7 @@ pub fn rawAnswered(self: *Mysql) Failure!bool {
 
 pub fn receiveRaw(self: *Mysql, offset: u64, destination: []u8) Failure!void {
     content.receiveRaw(&self.state.connection, offset, destination, self.contentObserver()) catch |err| return self.rawLost(err);
+    if (destination.len != 0) self.state.read_confirmed = true;
 }
 
 fn rawLost(self: *Mysql, err: Failure) Failure {
