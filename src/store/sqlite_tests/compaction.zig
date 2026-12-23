@@ -337,11 +337,11 @@ test "canonical compound pressure classifies invalid forms alone and beside vali
                 try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
                 if (report) {
                     try expectMalformedPressurePreparationForTesting(&storage, session.slice());
-                    try std.testing.expectError(error.CorruptStore, tests.testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
+                    try std.testing.expectError(error.SessionDamaged, tests.testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
                 } else {
                     try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.message, .{}));
                 }
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectEqual(!report, storage.isFenced());
             }
         }
     }

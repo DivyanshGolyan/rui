@@ -70,7 +70,7 @@ pub const Pressure = struct {
 
     pub fn resolve(self: *Pressure, store: anytype, read: *PressureRead) !void {
         try self.prepare(read);
-        while (!try store.advancePartsPressure(read)) {}
+        while (!try store.advanceReportPressure(read)) {}
         self.complete(read);
     }
 

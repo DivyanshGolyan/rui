@@ -2497,6 +2497,18 @@ pub const Store = struct {
         return self.queue().run(advancePartsPressureHeld, self.bindTo(read.owner()), .{read});
     }
 
+    pub fn advanceReportPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
+        return self.queue().run(advanceReportPressureHeld, self.bindTo(read.owner()), .{read});
+    }
+
+    fn advanceReportPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
+        const entry = try enter(lane, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finishSessionRead(Ordinary.none, "session report pressure", read.step(&access));
+    }
+
     fn advancePartsPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
         const entry = try enter(lane, .none);
         defer entry.release();
