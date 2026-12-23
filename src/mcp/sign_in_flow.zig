@@ -547,6 +547,23 @@ test "MCP challenge directs sign-in to the advertised metadata and overrides sup
         try std.testing.expectEqual(1, fixture.probes.load(.monotonic));
         if (case.failure) |failure| try std.testing.expectError(failure, result) else try std.testing.expect(std.mem.endsWith(u8, try result, case.scope));
     }
+    const scopes: [auth_record.max_scope_bytes + 1]u8 = @splat('s');
+    for ([_]usize{ auth_record.max_scope_bytes, scopes.len }) |len| {
+        try fixture.start(&.{ .resource, .server });
+        defer fixture.stop();
+        const url = try fixture.url();
+        var metadata: [auth_record.max_url_bytes]u8 = @splat('m');
+        @memcpy(metadata[0..url.len], url);
+        metadata[url.len] = '/';
+        var request: [metadata.len + 16]u8 = undefined;
+        fixture.metadata_request = try std.fmt.bufPrint(&request, "GET /mcp{s} ", .{metadata[url.len..]});
+        var header: [metadata.len + scopes.len + 128]u8 = undefined;
+        fixture.unauthorized = try std.fmt.bufPrint(&header, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"{s}\", scope=\"{s}\"\r\nContent-Length: 0\r\n\r\n", .{ &metadata, scopes[0..len] });
+        const result = prepare(std.testing.io, url, .{ .id = "test" }, try fixture.recordPath(), 33418, .{}, rooms);
+        if (len == scopes.len) {
+            try std.testing.expectError(error.TooLong, result);
+        } else try std.testing.expect(std.mem.endsWith(u8, try result, "&scope=" ++ scopes[0..auth_record.max_scope_bytes].*));
+    }
 }
 
 test "a sign-in finds the authorization server, registers, links the browser and stores the redeemed tokens" {

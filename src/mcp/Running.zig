@@ -243,14 +243,14 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     switch (self.channel) {
         .http => |*http| {
             if (cause == .timeout) {
-                const prefix = http.current.interrupted(error.Timeout) catch return self.finishReply(http.answerPrefix(), .oversized);
+                const prefix = http.current.interrupted(error.Timeout) catch http.answerPrefix();
                 if (prefix) |evidence| return self.interrupted(evidence, cause);
             }
             if (cause != .arrival) return self.deliveryLoss(cause, http.requestSent(), error.ConnectionLost);
             const may_send = trigger == .write or self.task != null;
             if (!may_send and !http.launched()) return .waiting;
             const answer = http.advance() catch |err| return if (err == error.AnswerTooLarge)
-                self.finishReply(http.answerPrefix(), .oversized)
+                self.interrupted(http.answerPrefix(), cause)
             else
                 self.deliveryLoss(.arrival, http.requestSent(), err);
             const evidence = answer orelse return .waiting;
@@ -297,13 +297,14 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
 }
 
 fn interrupted(self: *Running, answer: reply.Answer, cause: Cause) Step {
-    if (self.task != null and !reply.accessDenied(answer.status)) return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption.?);
-    return self.finishReply(answer, .truncated);
+    if (self.task != null and !reply.accessDenied(answer.status))
+        return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption orelse error.AnswerTooLarge);
+    return self.finishReply(answer, if (answer.interruption != null) .truncated else .oversized);
 }
 
 fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExtent) Step {
-    const ending: result_text.Ending = if (self.task != null and (extent == .complete or reply.accessDenied(answer.status)))
-        .{ .outcome = reply.readTaskAnswer(answer, self.task.?.task_id) }
+    const ending: result_text.Ending = if (self.task) |task|
+        .{ .outcome = reply.readTaskAnswer(answer, task.task_id) }
     else switch (extent) {
         .complete => .{ .outcome = reply.readCallAnswer(answer) },
         .truncated => .{ .truncated = answer },
@@ -744,5 +745,49 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
             try std.testing.expectEqual(.cut, ended.truncated.extent);
             try std.testing.expectEqual(result_text.Code.succeeded, result_text.classify(ended));
         }
+    }
+}
+
+test "Running retries a timed-out task poll unless refused even when its last bytes exceed scratch" {
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    const task =
+        \\{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","taskId":"t","status":"working","ttlMs":null}}
+    ;
+    const padding: [window_bytes + 1 - task.len]u8 = @splat(' ');
+    const body = task ++ padding;
+    const Case = struct { status: u16, stall: bool };
+    inline for ([_]Case{
+        .{ .status = 403, .stall = true },
+        .{ .status = 200, .stall = true },
+        .{ .status = 200, .stall = false },
+    }) |case| {
+        const header = std.fmt.comptimePrint("HTTP/1.1 {d} Test\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ case.status, body.len + @as(usize, @intFromBool(case.stall)) });
+        var script: Script = .{ .reply = header ++ body, .gate_request = @intFromBool(case.stall) };
+        try script.start();
+        defer script.stop();
+        var used: std.atomic.Value(u64) = .init(0);
+        var input = testInput(transport, script.port);
+        input.request = .{ .task = .{ .method = .get, .task_id = "t" } };
+        input.storage = .{ .io = std.testing.io, .directory = "", .action = 1, .budget = .{ .used = &used, .limit = window_bytes } };
+        var running: Running = undefined;
+        try running.start(std.testing.allocator, input, 0);
+        defer running.deinit();
+        const ended = if (case.stall) stalled: {
+            try waitForSend(&running, &script);
+            try std.testing.expect(script.sendGated(script.reply));
+            for (0..1000) |_| {
+                try std.testing.expectEqual(null, running.poll(1));
+                if (running.capture.?.progress().received == body.len) break;
+                transport.wait(10);
+            } else return error.NoBody;
+            break :stalled running.poll(running.deadlineMs()).?.ended;
+        } else (try drive(&running)).ended;
+        try std.testing.expectEqual(result_text.Code.indeterminate, result_text.classify(ended));
+        if (case.status == 403) {
+            const refusal = ended.outcome.task_lost.refused;
+            try std.testing.expectEqual(case.status, refusal.status);
+            try std.testing.expectEqual(.cut, refusal.extent);
+        } else try std.testing.expect(if (case.stall) ended == .timed_out else ended == .lost);
     }
 }
