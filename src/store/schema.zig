@@ -836,7 +836,7 @@ fn expression(comptime dialect: rsql.Dialect, comptime table: Table, comptime te
 }
 
 fn onSqlite(comptime index: Index) bool {
-    if (!index.engines.on(.sqlite)) return false;
+    if (index.engines == .mysql) return false;
     if (!tables[tablePosition(&tables, index.table)].engines.on(.sqlite)) return false;
     for (index.columns) |column| if (lacks(.sqlite, index.table, indexColumn(column).name)) return false;
     return true;
@@ -1498,13 +1498,33 @@ test "a catalog line names each table, column, index, foreign key and CHECK coun
     try std.testing.expect(catalogLineDigest("t turn") != catalogLineDigest("t content"));
 }
 
+const references_without_lookup = [_]struct { table: []const u8, keys: []const []const u8 }{
+    .{ .table = "action_operation", .keys = &.{ "background_content_id", "parent_operation_id,session_ref", "parent_operation_id,call_ordinal,tool_kind", "resolution_content_id", "session_ref,permission_revision" } },
+    .{ .table = "action_value", .keys = &.{"content_id"} },
+    .{ .table = "admission", .keys = &.{ "content_id", "sender_session_ref" } },
+    .{ .table = "command", .keys = &.{ "primary_content_id", "secondary_content_id" } },
+    .{ .table = "context_capture", .keys = &.{"content_id"} },
+    .{ .table = "conversation_entry", .keys = &.{ "call_arguments_content_id", "call_id_content_id", "call_name_content_id", "catalog_content_id", "content_id", "item_extras_content_id", "source_admission_id,source_kind", "turn_id" } },
+    .{ .table = "model_call", .keys = &.{ "resolution_content_id", "session_ref,settings_revision", "tool_set_id" } },
+    .{ .table = "model_output_item", .keys = &.{ "arguments_content_id", "call_id_content_id", "extras_content_id", "hosted_pattern_content_id", "message_content_id", "name_content_id", "operation_id,session_ref", "rejection_content_id" } },
+    .{ .table = "model_output_part", .keys = &.{ "extras_content_id", "text_content_id" } },
+    .{ .table = "pending_child_result", .keys = &.{"frame_content_id"} },
+    .{ .table = "session", .keys = &.{ "app_tool_set_id", "instructions_content_id", "loaded_tool_set_id", "output_schema_content_id", "pin_command_key", "tool_set_id" } },
+    .{ .table = "session_inbox", .keys = &.{"frame_content_id"} },
+    .{ .table = "session_mail", .keys = &.{"content_id"} },
+    .{ .table = "session_revision", .keys = &.{ "app_tool_set_id", "compaction_instructions_content_id", "instructions_content_id", "loaded_tool_set_id", "metadata_content_id", "output_schema_content_id", "session_ref,effort_source_revision", "tool_set_id" } },
+    .{ .table = "store", .keys = &.{"host_tool_set_id"} },
+    .{ .table = "tool_record", .keys = &.{ "description_content_id", "input_schema_content_id" } },
+    .{ .table = "turn", .keys = &.{ "first_admission_id", "outcome_content_id" } },
+};
+
 test "only reviewed references can lack a declared index in the plain catalog" {
     @setEvalBranchQuota(objects_quota);
     inline for (tables) |table| {
         const implicit = comptime implicitForeignKeyIndexes(&indexes, table);
         inline for (implicit) |columns| {
             const key = comptime list(columns);
-            const reviewed = comptime for (migration_steps.unused_indexes_182) |group| {
+            const reviewed = comptime for (references_without_lookup) |group| {
                 if (std.mem.eql(u8, group.table, table.name)) break rsql.schema.contains(group.keys, key);
             } else false;
             if (!reviewed) @compileError("review the reverse lookup for " ++ table.name ++ "(" ++ key ++ ")");

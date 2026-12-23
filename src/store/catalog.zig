@@ -122,7 +122,7 @@ pub fn exactText(_: Table, column: Column) bool {
 
 pub const Index = struct {
     pub const Fixed = struct { column: []const u8, value: ?i64 };
-    engines: Engines = .all,
+    engines: enum { all, mysql } = .all,
     mysql_generated_name: bool = false,
     mysql_fixed: []const Fixed = &.{},
     name: []const u8,

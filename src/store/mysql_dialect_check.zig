@@ -884,6 +884,29 @@ pub fn historyExpectUpgraded(selector: []const u8, compare_rows: bool) !void {
     if (compare_rows) try expectSameResults(comptime rowQueries(history_sql), comptime rowQueries(history_fresh_sql));
 }
 
+test "format 182 exported drops restore a short group limit and retain descending and invisible keys" {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return if (state == .absent) error.SkipZigTest else error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    try setupNamed("DROP DATABASE IF EXISTS " ++ fresh_database_sql ++ ";CREATE DATABASE " ++ fresh_database_sql);
+    try load(fresh_database_sql, schema.ddlIn(.mysql, .plain), false);
+    try setup("ALTER TABLE turn ADD INDEX reverse_probe(first_admission_id DESC), ADD INDEX hidden_probe(outcome_content_id) INVISIBLE");
+    try setup("ALTER TABLE conversation_entry " ++
+        "ADD INDEX a_renamed_index_for_conversation_call_arguments(call_arguments_content_id)," ++
+        "ADD INDEX a_renamed_index_for_conversation_call_identifier(call_id_content_id)," ++
+        "ADD INDEX a_renamed_index_for_conversation_call_name(call_name_content_id)," ++
+        "ADD INDEX a_renamed_index_for_conversation_catalog(catalog_content_id)," ++
+        "ADD INDEX a_renamed_index_for_conversation_content(content_id)");
+    try setup("SET @original_limit=@@SESSION.group_concat_max_len, SESSION group_concat_max_len=256");
+    defer restore("SET SESSION group_concat_max_len=@original_limit");
+    try load(fresh_database_sql, comptime schema.mysqlMigration(182), false);
+    try expectSameResults(&.{"SELECT @@SESSION.group_concat_max_len"}, &.{"SELECT 256"});
+    try setup("ALTER TABLE turn DROP INDEX reverse_probe, DROP INDEX hidden_probe");
+    try expectCatalog(fresh_database_sql, .plain);
+}
+
 test "a MySQL Store at the migration baseline with its rows takes every migration to the current schema's shape and rows" {
     const io = std.testing.io;
     mutex.lockUncancelable(io);
