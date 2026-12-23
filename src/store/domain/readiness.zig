@@ -512,8 +512,14 @@ pub const Ready = struct {
         return caught_up and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
-    pub fn forget(ready: *Ready, session: change_ring.Id) void {
-        ready.set.apply(allocator, session, null) catch ready.distrust();
+    pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {
+        ready.set.apply(allocator, session, null) catch return ready.distrust();
+        if (@import("builtin").is_test) ready.dropped = true;
+    }
+
+    pub fn matchesSurvey(ready: *const Ready) bool {
+        comptime std.debug.assert(@import("builtin").is_test);
+        return ready.trusted() and !ready.dropped;
     }
 
     pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {

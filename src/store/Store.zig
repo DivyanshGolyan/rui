@@ -3321,7 +3321,7 @@ pub const Store = struct {
             ready.distrust();
             return err;
         };
-        if (@import("builtin").is_test) if (ready.trusted() and !ready.dropped)
+        if (@import("builtin").is_test) if (ready.matchesSurvey())
             oracle.expectWork(ready, work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| {
                 oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity);
                 std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
@@ -5278,8 +5278,7 @@ pub const Lane = struct {
     }
 
     pub fn leaveOut(lane: *Lane, session: change_ring.Id) void {
-        lane.ready.forget(session);
-        if (@import("builtin").is_test) lane.ready.dropped = true;
+        lane.ready.leaveOut(session);
     }
 
     pub const RetryAnswer = union(enum) { admitted: AttemptAdmission, none, left };
