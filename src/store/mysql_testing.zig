@@ -4826,8 +4826,8 @@ test "store.mysql damaged bytes read through an active lane refuse a reply and f
             try storage.openActivityContent(&.{ .session = session, .position = position }),
             try storage.openPublicPart(session.slice(), .{ .message = owner }, 1, 0),
         };
-        for (locations) |location| switch (damage) {
-            .digest => try testing.exec(&storage, "UPDATE content SET payload=REVERSE(payload) WHERE content_id=?1", .{@as(u64, @intCast(location.content_id))}),
+        for (locations, [_][]const u8{ "PLAIN TEXT", "SECOND" }) |location, changed| switch (damage) {
+            .digest => try testing.exec(&storage, "UPDATE content SET payload=?2 WHERE content_id=?1", .{ @as(u64, @intCast(location.content_id)), changed }),
             .missing => try testing.exec(&storage, "DELETE FROM content WHERE content_id=?1", .{@as(u64, @intCast(location.content_id))}),
         };
         var wake = try Wake.init();
