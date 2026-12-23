@@ -2707,6 +2707,7 @@ test "store.mysql cross home retrying child creation answers with the original c
             }
         }
         try std.testing.expectEqual(3, try settledSessionCount(&db));
+        try testing.drainPeerMail(&db);
         try expectUndelivered(&db, 0);
         try testing.submitTestMessage(&db, &tmp, "healthy-input", "healthy-message", healthy.slice(), "still works");
         try std.testing.expect((try db.dispatchWork(false, .fromFree(1, true))).message);
