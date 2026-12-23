@@ -454,7 +454,7 @@ pub fn planRows(arena: std.mem.Allocator, text: []const u8) !testing.TableRows {
         var name: [40]u8 = @splat(0);
         const fresh = try std.fmt.bufPrint(name[0..39], "rui_plan_{x:0>16}", .{std.hash.Wyhash.hash(0, std.mem.asBytes(&std.c.getpid()))});
         try run(try std.fmt.bufPrint(&buffer, "DROP DATABASE IF EXISTS {s};CREATE DATABASE {s};USE {s}", .{ fresh, fresh, fresh }));
-        for (comptime schema.objects(.mysql)) |object| try run(object.sql);
+        for (comptime schema.plainObjects(.mysql)) |object| try run(object.sql);
         planning = name;
     }
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{std.mem.sliceTo(&planning.?, 0)}));
@@ -1725,7 +1725,7 @@ test "store.mysql live admission checks the index plan domain without pinning un
 
     inline for (.{
         .{ "content", "digest" },
-        .{ "session_revision", "instructions_content_id" },
+        .{ "tool_set_member", "tool_record_id" },
         .{ "model_call", "model_call_context_history" },
     }) |key| {
         try Alter.refuses(name, &tmp, key[0], "ALTER INDEX " ++ key[1] ++ " INVISIBLE", "ALTER INDEX " ++ key[1] ++ " VISIBLE", &epoch);

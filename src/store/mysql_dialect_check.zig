@@ -654,7 +654,7 @@ fn expectSameResults(comptime migrated: []const []const u8, comptime fresh: []co
 fn expectPlainOfStrict(comptime migrated: []const u8, comptime fresh: []const u8) !void {
     const left = comptime shapeQueries(migrated);
     const right = comptime shapeQueries(fresh);
-    try expectSameResults(comptime left[0..3], comptime right[0..3]);
+    try expectSameResults(comptime left[0..2], comptime right[0..2]);
     const absent = "SELECT 1 FROM DUAL WHERE FALSE";
     try expectSameResults(comptime &.{ left[3], left[4] }, comptime &.{ absent, absent });
     try expectCatalog(fresh, .strict);
@@ -884,6 +884,37 @@ pub fn historyExpectUpgraded(selector: []const u8, compare_rows: bool) !void {
     if (compare_rows) try expectSameResults(comptime rowQueries(history_sql), comptime rowQueries(history_fresh_sql));
 }
 
+test "format 184 exported drops restore a short group limit and retain descending and invisible keys" {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return if (state == .absent) error.SkipZigTest else error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    try setupNamed("DROP DATABASE IF EXISTS " ++ fresh_database_sql ++ ";CREATE DATABASE " ++ fresh_database_sql);
+    try load(fresh_database_sql, schema.ddlIn(.mysql, .plain), false);
+    try setup("ALTER TABLE turn ADD INDEX reverse_probe(first_admission_id DESC), ADD INDEX hidden_probe(outcome_content_id) INVISIBLE," ++
+        "ADD UNIQUE INDEX unique_probe(first_admission_id), ADD INDEX functional_probe(outcome_content_id,(outcome_content_id+0))");
+    try setup("ALTER TABLE admission ADD INDEX prefix_probe(sender_session_ref(3))");
+    try setup("ALTER TABLE conversation_entry " ++
+        "ADD INDEX a_renamed_index_for_conversation_call_arguments(call_arguments_content_id)," ++
+        "ADD INDEX a_renamed_index_for_conversation_call_identifier(call_id_content_id)," ++
+        "ADD INDEX a_renamed_index_for_conversation_call_name(call_name_content_id)," ++
+        "ADD INDEX a_renamed_index_for_conversation_catalog(catalog_content_id)," ++
+        "ADD INDEX a_renamed_index_for_conversation_content(content_id)");
+    try setup("SET @original_limit=@@SESSION.group_concat_max_len, SESSION group_concat_max_len=256");
+    defer restore("SET SESSION group_concat_max_len=@original_limit");
+    const migration = comptime schema.mysqlMigration(184);
+    const raise = "SET SESSION group_concat_max_len=1048576;";
+    const interrupted = std.mem.indexOf(u8, migration, raise) orelse return error.MissingLimitRaise;
+    try load(fresh_database_sql, migration[0 .. interrupted + raise.len], false);
+    try load(fresh_database_sql, migration, false);
+    try expectSameResults(&.{"SELECT @@SESSION.group_concat_max_len"}, &.{"SELECT 256"});
+    try expectSameResults(&.{"SELECT @rui_drop_gcml IS NULL"}, &.{"SELECT 1"});
+    try setup("ALTER TABLE turn DROP INDEX reverse_probe, DROP INDEX hidden_probe, DROP INDEX unique_probe, DROP INDEX functional_probe");
+    try setup("ALTER TABLE admission DROP INDEX prefix_probe");
+    try expectCatalog(fresh_database_sql, .plain);
+}
+
 test "a MySQL Store at the migration baseline with its rows takes every migration to the current schema's shape and rows" {
     const io = std.testing.io;
     mutex.lockUncancelable(io);
@@ -911,6 +942,7 @@ test "a MySQL Store at the migration baseline with its rows takes every migratio
     try setupNamed("DROP DATABASE " ++ fresh_database_sql ++ ";CREATE DATABASE " ++ fresh_database_sql);
     try load(fresh_database_sql, schema.ddlIn(.mysql, .plain), false);
     try expectCatalog(fresh_database_sql, .plain);
+    try expectSameResults(comptime &.{shapeQueries(migrated_database_sql)[2]}, comptime &.{shapeQueries(fresh_database_sql)[2]});
 
     const config = (try configured()).?;
     const probe = try std.testing.allocator.create(mysql_connection.Connection);

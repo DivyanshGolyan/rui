@@ -137,7 +137,25 @@ fn quoteEnd(comptime text: []const u8, comptime open: usize) usize {
     @compileError("schema: unclosed quote in " ++ text);
 }
 
-const mysql_migration_metadata = "UPDATE store SET format=" ++ format_text ++ " WHERE slot=1;\n";
+pub const store_row_format: u32 = blk: {
+    @setEvalBranchQuota(100_000);
+    for (migrations, 0..) |step, index| {
+        if (step.sqlite.len != 0 and std.mem.startsWith(u8, step.sqlite[0], "CREATE TABLE store(")) break :blk migration_baseline + index + 1;
+    }
+    @compileError("no step creates the store row");
+};
+
+const store_row_format_write = "UPDATE store SET format={d} WHERE slot=1";
+const store_meta_format_write = "UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'";
+
+pub fn formatWrite(buffer: []u8, format: u32) ![:0]const u8 {
+    if (format >= store_row_format) return std.fmt.bufPrintSentinel(buffer, store_row_format_write, .{format}, 0);
+    return std.fmt.bufPrintSentinel(buffer, store_meta_format_write, .{format}, 0);
+}
+
+fn mysqlFormatSave(comptime format: u32) []const u8 {
+    return std.fmt.comptimePrint(if (format >= store_row_format) store_row_format_write else store_meta_format_write, .{format}) ++ ";\n";
+}
 
 const MysqlMigrations = struct {
     script: [:0]const u8,
@@ -151,7 +169,7 @@ pub fn mysqlMigration(comptime from: u32) [:0]const u8 {
         const index = from - migration_baseline;
         if (rsql.generatedSchema()) |generated| {
             const starts = generated.mysql_migration_starts;
-            const end = if (index + 1 == starts.len - 1) starts[index + 1] - mysql_migration_metadata.len else starts[index + 1];
+            const end = starts[index + 1] - mysqlFormatSave(from + 1).len;
             const terminated = generated.mysql_migration[starts[index]..end] ++ "\x00";
             break :blk terminated[0 .. terminated.len - 1 :0];
         }
@@ -174,7 +192,7 @@ pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
 
 fn mysqlMigrations() MysqlMigrations {
     return comptime blk: {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(1_000_000);
         if (rsql.generatedSchema()) |generated| break :blk .{
             .script = generated.mysql_migration,
             .starts = generated.mysql_migration_starts,
@@ -183,9 +201,8 @@ fn mysqlMigrations() MysqlMigrations {
         var script: []const u8 = "";
         for (migrations, starts[0..migrations.len]) |step, *start| {
             start.* = script.len;
-            script = script ++ mysqlMigration(step.from);
+            script = script ++ mysqlMigration(step.from) ++ mysqlFormatSave(step.from + 1);
         }
-        if (migrations.len != 0) script = script ++ mysql_migration_metadata;
         starts[migrations.len] = script.len;
         const terminated = script ++ "\x00";
         break :blk .{ .script = terminated[0..script.len :0], .starts = starts };
@@ -213,15 +230,15 @@ test "SH-8 MySQL schema export emits bootstrap and requested migrations" {
         var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer expected.deinit();
         inline for (migrations) |step| {
-            if (step.from >= from) for (step.mysql) |statement| {
-                try expected.writer.writeAll(statement);
-                try expected.writer.writeAll(";\n");
-            };
+            if (step.from >= from) {
+                for (step.mysql) |statement| {
+                    try expected.writer.writeAll(statement);
+                    try expected.writer.writeAll(";\n");
+                }
+                var buffer: [128]u8 = undefined;
+                try expected.writer.print("{s};\n", .{try formatWrite(&buffer, step.from + 1)});
+            }
         }
-        if (from < schema_version) try expected.writer.print(
-            "UPDATE store SET format={d} WHERE slot=1;\n",
-            .{schema_version},
-        );
         try std.testing.expectEqualStrings(expected.written(), mysqlMigrationFrom(@intCast(from)).?);
     }
     try std.testing.expectEqualStrings("", mysqlMigrationFrom(schema_version).?);
@@ -375,16 +392,25 @@ pub const hasIndex = rsql.schema.hasIndex;
 pub const partialIndex = rsql.schema.partialIndex;
 pub const columnNullable = rsql.schema.columnNullable;
 
+pub fn sqliteHasIndex(comptime name: []const u8) bool {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        for (indexes) |index| if (std.mem.eql(u8, index.name, name)) return onSqlite(index);
+        return false;
+    }
+}
+
 pub fn mysqlCanForceIndex(comptime name: []const u8) bool {
     comptime {
         @setEvalBranchQuota(objects_quota);
-        return canForceMysqlIndex(&tables, &catalog.mysql_indexes, name);
+        return canForceMysqlIndex(&tables, &indexes, name);
     }
 }
 
 fn canForceMysqlIndex(comptime every: []const Table, comptime all_indexes: []const Index, comptime name: []const u8) bool {
     for (all_indexes) |index| {
         if (!std.mem.eql(u8, index.name, name)) continue;
+        if (index.mysql_generated_name) return false;
         if (mysqlIndexForm(index) == .filtered and !std.mem.eql(u8, name, "model_call_compaction_bases")) {
             if (index.mysql_fixed.len != 0) return false;
             for (index.columns) |column| {
@@ -495,7 +521,7 @@ pub fn objectsIn(comptime dialect: rsql.Dialect, comptime form: Form) []const Ob
 
 fn renderedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const Object {
     comptime {
-        if (dialect == .mysql) return switch (mysqlObjects(&tables, &catalog.mysql_indexes, form)) {
+        if (dialect == .mysql) return switch (mysqlObjects(&tables, &indexes, form)) {
             .refused => |message| @compileError(message),
             .objects => |result| result,
         };
@@ -570,12 +596,12 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             for (keys_of) |key| if (mysqlKeyError(all, all_indexes, table, key)) |message| return .{ .refused = message };
             lines = lines ++ .{" PRIMARY KEY(" ++ list(table.primary_key) ++ ")"};
             for (table.uniques) |unique| lines = lines ++ .{" UNIQUE(" ++ list(unique) ++ ")"};
-            if (form == .plain) for (implicitForeignKeyIndexes(all_indexes, table)) |columns| {
-                lines = lines ++ .{" KEY(" ++ list(columns) ++ ")"};
-            };
             if (form == .strict) for (table.foreign_keys) |key| {
                 const clause = "FOREIGN KEY(" ++ list(key.columns) ++ ") " ++ referenceClause(key);
-                if (tablePosition(all, key.references) <= position) {
+                const named = for (all_indexes) |index| {
+                    if (index.mysql_generated_name and std.mem.eql(u8, index.table, table.name) and eqlList(index.columns, key.columns)) break true;
+                } else false;
+                if (!named and tablePosition(all, key.references) <= position) {
                     lines = lines ++ .{" " ++ clause};
                 } else later = later ++ .{Object{ .kind = .foreign_key, .name = table.name ++ "(" ++ list(key.columns) ++ ")", .sql = "ALTER TABLE " ++ table.name ++ " ADD " ++ clause }};
             };
@@ -631,7 +657,7 @@ pub fn catalogDigest(comptime form: Form) u64 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
         var sum: u64 = 0;
-        for (catalogLines(&tables, &catalog.mysql_indexes, form)) |line| sum +%= catalogLineDigest(line);
+        for (catalogLines(&tables, &indexes, form)) |line| sum +%= catalogLineDigest(line);
         break :blk sum;
     };
 }
@@ -718,9 +744,9 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
             for (catalogKeyParts(all_indexes, table), flags, forced_names) |index_parts, unique, forced_name| {
                 lines = lines ++ .{"i " ++ table.name ++ (if (unique) " u " else " n ") ++ list(index_parts) ++ " BTREE YES" ++ forced_name};
             }
-            for (implicitForeignKeyIndexes(all_indexes, table)) |index_parts| {
+            if (form == .strict) for (implicitForeignKeyIndexes(all_indexes, table)) |index_parts| {
                 lines = lines ++ .{"i " ++ table.name ++ " n " ++ list(index_parts) ++ " BTREE YES"};
-            }
+            };
         }
         return lines;
     }
@@ -729,7 +755,7 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
 pub fn catalogLinesForTesting(comptime form: Form) []const []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
-        break :blk catalogLines(&tables, &catalog.mysql_indexes, form);
+        break :blk catalogLines(&tables, &indexes, form);
     };
 }
 
@@ -846,15 +872,8 @@ fn expression(comptime dialect: rsql.Dialect, comptime table: Table, comptime te
     return rsql.render(dialect, text);
 }
 
-fn isStampIndex(comptime index: Index) bool {
-    for (catalog.stamp_columns) |name| {
-        if (index.columns.len == 1 and std.mem.eql(u8, index.columns[0], name) and std.mem.eql(u8, index.name, index.table ++ "_" ++ name)) return true;
-    }
-    return false;
-}
-
 fn onSqlite(comptime index: Index) bool {
-    if (isStampIndex(index)) return false;
+    if (index.engines == .mysql) return false;
     if (!tables[tablePosition(&tables, index.table)].engines.on(.sqlite)) return false;
     for (index.columns) |column| if (lacks(.sqlite, index.table, indexColumn(column).name)) return false;
     return true;
@@ -1457,7 +1476,7 @@ const mysql_plain_hold: Table = .{
     .foreign_keys = &.{references("owner", "slot", &.{"p"})},
 };
 
-test "a plain MySQL table keys each foreign key no existing key leads, once" {
+test "plain MySQL tables have only declared keys" {
     const rendered = comptime mysqlObjects(
         &[_]Table{ mysql_plain_slot, mysql_plain_loan, mysql_plain_hold },
         &.{.{ .name = "by_owner", .table = "hold", .columns = &.{ "owner", "made" } }},
@@ -1470,7 +1489,7 @@ test "a plain MySQL table keys each foreign key no existing key leads, once" {
     );
     try std.testing.expectEqualStrings(
         "CREATE TABLE loan(\n owner BIGINT NOT NULL,\n made BIGINT NOT NULL,\n x BIGINT NOT NULL,\n y BIGINT NOT NULL,\n z BIGINT NOT NULL,\n" ++
-            " PRIMARY KEY(owner,made),\n KEY(z),\n KEY(x,y)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            " PRIMARY KEY(owner,made)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         rendered[1].sql,
     );
     try std.testing.expectEqualStrings(
@@ -1479,6 +1498,7 @@ test "a plain MySQL table keys each foreign key no existing key leads, once" {
     );
     try std.testing.expectEqualStrings("CREATE INDEX by_owner ON hold(owner,made)", rendered[3].sql);
     const plain = comptime ddlIn(.mysql, .plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\n KEY(") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "FOREIGN KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, " CHECK(") == null);
 }
@@ -1515,31 +1535,38 @@ test "a catalog line names each table, column, index, foreign key and CHECK coun
     try std.testing.expect(catalogLineDigest("t turn") != catalogLineDigest("t content"));
 }
 
-test "the plain MySQL catalog is the strict one without its foreign key and CHECK lines" {
-    const strict = comptime catalogLinesForTesting(.strict);
-    const plain = comptime catalogLinesForTesting(.plain);
-    const strict_without_keys = comptime blk: {
-        var kept: []const []const u8 = &.{};
-        for (strict) |line| {
-            if (std.mem.startsWith(u8, line, "f ") or std.mem.startsWith(u8, line, "k ")) continue;
-            kept = kept ++ .{line};
+const references_without_lookup = [_]struct { table: []const u8, keys: []const []const u8 }{
+    .{ .table = "action_operation", .keys = &.{ "background_content_id", "parent_operation_id,session_ref", "parent_operation_id,call_ordinal,tool_kind", "resolution_content_id", "session_ref,permission_revision" } },
+    .{ .table = "action_value", .keys = &.{"content_id"} },
+    .{ .table = "admission", .keys = &.{ "content_id", "sender_session_ref" } },
+    .{ .table = "command", .keys = &.{ "primary_content_id", "secondary_content_id" } },
+    .{ .table = "context_capture", .keys = &.{"content_id"} },
+    .{ .table = "conversation_entry", .keys = &.{ "call_arguments_content_id", "call_id_content_id", "call_name_content_id", "catalog_content_id", "content_id", "item_extras_content_id", "source_admission_id,source_kind", "turn_id" } },
+    .{ .table = "model_call", .keys = &.{ "resolution_content_id", "session_ref,settings_revision", "tool_set_id" } },
+    .{ .table = "model_output_item", .keys = &.{ "arguments_content_id", "call_id_content_id", "extras_content_id", "hosted_pattern_content_id", "message_content_id", "name_content_id", "operation_id,session_ref", "rejection_content_id" } },
+    .{ .table = "model_output_part", .keys = &.{ "extras_content_id", "text_content_id" } },
+    .{ .table = "pending_child_result", .keys = &.{"frame_content_id"} },
+    .{ .table = "session", .keys = &.{ "app_tool_set_id", "instructions_content_id", "loaded_tool_set_id", "output_schema_content_id", "pin_command_key", "tool_set_id" } },
+    .{ .table = "session_inbox", .keys = &.{"frame_content_id"} },
+    .{ .table = "session_mail", .keys = &.{"content_id"} },
+    .{ .table = "session_revision", .keys = &.{ "app_tool_set_id", "compaction_instructions_content_id", "instructions_content_id", "loaded_tool_set_id", "metadata_content_id", "output_schema_content_id", "session_ref,effort_source_revision", "tool_set_id" } },
+    .{ .table = "store", .keys = &.{"host_tool_set_id"} },
+    .{ .table = "tool_record", .keys = &.{ "description_content_id", "input_schema_content_id" } },
+    .{ .table = "turn", .keys = &.{ "first_admission_id", "outcome_content_id" } },
+};
+
+test "only reviewed references can lack a declared index in the plain catalog" {
+    @setEvalBranchQuota(objects_quota);
+    inline for (tables) |table| {
+        const implicit = comptime implicitForeignKeyIndexes(&indexes, table);
+        inline for (implicit) |columns| {
+            const key = comptime list(columns);
+            const reviewed = comptime for (references_without_lookup) |group| {
+                if (std.mem.eql(u8, group.table, table.name)) break rsql.schema.contains(group.keys, key);
+            } else false;
+            if (!reviewed) @compileError("review the reverse lookup for " ++ table.name ++ "(" ++ key ++ ")");
         }
-        break :blk kept;
-    };
-    var strict_foreign_keys: usize = 0;
-    var strict_checks: usize = 0;
-    for (strict) |line| {
-        if (std.mem.startsWith(u8, line, "f ")) strict_foreign_keys += 1;
-        if (std.mem.startsWith(u8, line, "k ")) strict_checks += 1;
     }
-    try std.testing.expect(strict_foreign_keys > 0);
-    try std.testing.expect(strict_checks > 0);
-    for (plain) |line| {
-        try std.testing.expect(!std.mem.startsWith(u8, line, "f "));
-        try std.testing.expect(!std.mem.startsWith(u8, line, "k "));
-    }
-    try std.testing.expectEqual(strict_without_keys.len, plain.len);
-    for (strict_without_keys, plain) |want, line| try std.testing.expectEqualStrings(want, line);
 }
 
 test "a MySQL key wider than InnoDB keeps is refused" {
@@ -2392,7 +2419,10 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
     errdefer kept.deinit(allocator);
     var lines = std.mem.splitScalar(u8, statement, '\n');
     var first = true;
+    const inline_keys = engine == .mysql and later.len > 0 and later[0].from <= 184;
     while (lines.next()) |line| {
+        if (inline_keys and std.mem.startsWith(u8, line, " KEY(")) continue;
+        if (inline_keys and std.mem.startsWith(u8, line, ") ENGINE=") and std.mem.endsWith(u8, kept.items, ",")) _ = kept.pop();
         if (!droppedAfter(later, engine, table, line)) {
             if (!first) try kept.append(allocator, '\n');
             if (try modifiedAfter(allocator, later, engine, table, line)) |definition| {
@@ -2521,7 +2551,7 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
             table.foreign_keys = created_keys;
         }
         var kept: []const Index = &.{};
-        for (catalog.mysql_indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
+        for (indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
             kept = kept ++ .{index};
         };
         if (dialect == .mysql) return switch (mysqlObjects(&created, kept, form)) {
@@ -2546,7 +2576,7 @@ fn overCreatedColumns(comptime table: Table, comptime columns: []const []const u
     }
 }
 
-pub const drop_import_ordinal_for_testing: []const u8 = "DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
+const drop_later_indexes_for_testing = "DROP INDEX tool_record_id;DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
 
 pub const unstamp_for_testing = blk: {
     @setEvalBranchQuota(objects_quota);
@@ -2700,7 +2730,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ drop_later_tables_for_testing ++ "DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_later_indexes_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ drop_later_tables_for_testing ++ "DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2723,7 +2753,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
+            drop_later_indexes_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
             "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1;" ++ drop_later_tables_for_testing ++ "DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
