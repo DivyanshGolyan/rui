@@ -779,7 +779,7 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
         .answered => |answer| if (kind == .add and (answer == .conflict or answer == .reserved)) .init(.settings_invalid, self.connection_notice.?) else null,
         .unconfirmed => null,
     };
-    if (result == .answered and result.answered == .committed and form.committed()) return;
+    if (result == .answered and (result.answered == .committed or result.answered == .unchanged) and form.committed()) return;
     if (refusal) |failure| form.reject(failure) else self.closeConnectionEditor();
 }
 
@@ -818,23 +818,22 @@ fn reloadFile(self: *Self, notice: ?[]const u8) void {
     const name = edit.name;
     form.showFile(notice);
     var failure: Failure = undefined;
-    const saved = host_settings.inspectSavedConnections(config.init, config.store, &failure) catch return self.unloadedFile(edit.revision, "Could not reload Host settings.");
+    const saved = host_settings.inspectSavedConnections(config.init, config.store, &failure) catch return self.unloadedFile("Could not reload Host settings.");
     self.updateConnections(.{ .saved = saved });
     for (saved.slice()) |item| {
         if (!item.name.eql(name)) continue;
         if (edit.revision) |version| if (std.mem.eql(u8, &version, &item.revision)) return;
-        var detail = host_settings.inspectSavedConnection(config.init, config.store, name, config.init.gpa, &failure) catch return self.unloadedFile(edit.revision, "Could not reload the connection.");
+        var detail = host_settings.inspectSavedConnection(config.init, config.store, name, config.init.gpa, &failure) catch return self.unloadedFile("Could not reload the connection.");
         defer if (detail) |*read| read.deinit(config.init.gpa);
         self.closeConnectionEditor();
         self.connectionDetail(.{ .ticket = 0, .target = .{ .name = item.name, .label = item.label, .revision = item.revision } }, .{ .found = detail });
         if (self.connection_editor) |fresh| fresh.showFile(notice);
         return;
     }
-    self.unloadedFile(edit.revision, "Connection removed from Host settings.");
+    self.unloadedFile("Connection removed from Host settings.");
 }
 
-fn unloadedFile(self: *Self, revision: ?host_settings.SavedRevision, words: []const u8) void {
-    if (revision != null) return self.connection_editor.?.showFile(words);
+fn unloadedFile(self: *Self, words: []const u8) void {
     self.closeConnectionEditor();
     self.connection_notice = words;
 }
@@ -3136,13 +3135,8 @@ test "a saved draft whose settings file cannot be reloaded leaves its form, so i
         form.file = .{ .opening = name };
         page.reloadFile(null);
         try std.testing.expect(!page.openingFile());
-        try std.testing.expectEqual(screen == .edit, page.connection_editor != null);
-        const kept = page.connection_editor orelse {
-            try std.testing.expectEqualStrings("Could not reload Host settings.", page.connection_notice.?);
-            continue;
-        };
-        if (kept.file == .dialog) try std.testing.expectEqualStrings("Could not reload Host settings.", kept.file.dialog.?);
-        try std.testing.expectEqual(store.ptr != dir.ptr, kept.file == .hidden);
+        try std.testing.expectEqual(null, page.connection_editor);
+        try std.testing.expectEqualStrings("Could not reload Host settings.", page.connection_notice.?);
     };
 }
 

@@ -342,7 +342,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
             .ask_removal => self.confirmRemoval(),
             .cancel_removal => self.back(),
             .file => self.showFile(null),
-            .open => if (self.form.screen == .add) {
+            .open => if (self.unsaved()) {
                 self.file.step(.close);
                 self.drawn_actions = null;
                 self.panel.place(Row.count(&self.form));
@@ -431,27 +431,15 @@ fn perform(self: *Self, action: Submission) !void {
         self.issue = "Give the connection a name with a letter from a to z.";
         return;
     };
-    const text = self.source.text();
-    const credential: ?host.CredentialEdit = switch (self.form.authentication) {
-        .keep => null,
-        .keyless => .keyless,
-        .pasted_key => .{ .pasted_key = @import("api_key.zig").trimNewline(text) },
-        .file => .{ .file = text },
-        .environment => .{ .environment = text },
-        .command => .{ .command = text },
-    };
-    const label = self.labelValue();
-    const url = self.url.text();
     const provider = self.catalog_provider.text();
     if (self.form.screen != .remove and provider.len != 0 and !catalog.Key.validProvider(provider)) {
         self.panel.place(Row.count(&self.form) - 1);
         self.issue = "Enter a models.dev ID in visible ASCII without spaces, or leave it blank.";
         return;
     }
-    const formats = self.form.changes();
     const change: host.ConnectionChange = switch (self.form.screen) {
         .anthropic => blk: {
-            const key = credential.?.pasted_key;
+            const key = self.credential().?.pasted_key;
             if (!@import("api_key.zig").valid(key)) {
                 self.panel.select(@backingInt(Field.source));
                 self.issue = "Enter a valid Anthropic API key.";
@@ -460,20 +448,14 @@ fn perform(self: *Self, action: Submission) !void {
             break :blk .{ .anthropic = key };
         },
         .add => .{ .add = .{
-            .label = label,
-            .base_url = url,
-            .credential = credential.?,
-            .formats = formats.?,
+            .label = self.labelValue(),
+            .base_url = self.url.text(),
+            .credential = self.credential().?,
+            .formats = self.form.changes().?,
             .list = self.form.list,
             .catalog_provider = if (provider.len != 0) provider else null,
         } },
-        .edit => |saved| .{ .edit = .{ .expected = saved.target.revision, .patch = .{
-            .label = if (saved.target.label.eql(label)) null else label,
-            .base_url = if (saved.base_url.eql(url)) null else url,
-            .catalog_provider = if (saved.catalog_provider.eql(provider)) .keep else if (provider.len == 0) .clear else .{ .set = provider },
-            .credential = credential,
-            .formats = formats,
-        } } },
+        .edit => |*saved| .{ .edit = .{ .expected = saved.target.revision, .patch = self.unsavedPatch() } },
         .remove => |target| .{ .remove = target.revision },
     };
     self.updateCheck(.invalidate);
@@ -502,6 +484,38 @@ fn perform(self: *Self, action: Submission) !void {
             if (self.form.screen != .remove) self.wipeSource();
         },
     }
+}
+
+fn credential(self: *const Self) ?host.CredentialEdit {
+    const text = self.source.text();
+    return switch (self.form.authentication) {
+        .keep => null,
+        .keyless => .keyless,
+        .pasted_key => .{ .pasted_key = @import("api_key.zig").trimNewline(text) },
+        .file => .{ .file = text },
+        .environment => .{ .environment = text },
+        .command => .{ .command = text },
+    };
+}
+
+fn unsavedPatch(self: *const Self) host.ConnectionPatch {
+    const saved = &self.form.screen.edit;
+    const label = self.labelValue();
+    const url = self.url.text();
+    const provider = self.catalog_provider.text();
+    return .{
+        .label = if (saved.target.label.eql(label)) null else label,
+        .base_url = if (saved.base_url.eql(url)) null else url,
+        .catalog_provider = if (saved.catalog_provider.eql(provider)) .keep else if (provider.len == 0) .clear else .{ .set = provider },
+        .credential = self.credential(),
+        .formats = self.form.changes(),
+    };
+}
+
+fn unsaved(self: *const Self) bool {
+    if (self.form.screen != .edit) return true;
+    const change = self.unsavedPatch();
+    return change.label != null or change.base_url != null or change.credential != null or change.formats != null or change.catalog_provider != .keep;
 }
 
 fn labelValue(self: *const Self) []const u8 {
@@ -636,7 +650,7 @@ fn actionWord(self: *const Self, action: Action) []const u8 {
         .check => "Test connection",
         .find => "Find formats",
         .file => "Edit settings file",
-        .open => if (self.form.screen == .add) "Save connection and open file" else "Open file",
+        .open => if (!self.unsaved()) "Open file" else if (self.form.screen == .add) "Save connection and open file" else "Save changes and open file",
         .copy => "Copy command",
         .ask_removal => "Remove",
         .cancel_removal => "Cancel",
@@ -1763,6 +1777,23 @@ test "Settings file validates and saves an unsaved draft before opening the defa
     try std.testing.expectEqual(1, fixture.submitted);
     try std.testing.expect(page.file == .saving);
     try std.testing.expectEqualStrings("gateway", page.file.saving.slice());
+}
+
+test "Settings file saves unsaved changes to a saved connection before opening" {
+    const target = try testTarget();
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .label = "Gateway v2" } } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example") } }, &backend);
+    defer drive.deinit();
+    const page = drive.editor;
+    try std.testing.expect(!page.unsaved());
+    try std.testing.expectEqualStrings("Open file", page.actionWord(.open));
+    _ = try drive.frame(46, 30);
+    try drive.paste(" v2");
+    try std.testing.expectEqualStrings("Save changes and open file", page.actionWord(.open));
+    try page.perform(.save_open);
+    try std.testing.expectEqual(1, backend.submitted);
+    try std.testing.expect(page.committed());
+    try std.testing.expect(page.file == .opening);
 }
 
 test "Connection results keep action positions, shorten long names and paint only failures in the failure role" {

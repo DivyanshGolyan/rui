@@ -158,11 +158,12 @@ pub const File = union(enum) {
     pub const Event = union(enum) { close, show: ?[]const u8, submitted: connection.Name, committed, open: connection.Name };
 
     pub fn step(self: *File, event: Event) void {
+        const before = self.*;
         self.* = switch (event) {
             .close => .hidden,
             .show => |notice| .{ .dialog = notice },
             .submitted => |name| .{ .saving = name },
-            .committed => if (self.* == .saving) .{ .opening = self.saving } else self.*,
+            .committed => if (before == .saving) .{ .opening = before.saving } else before,
             .open => |name| .{ .opening = name },
         };
     }
@@ -278,8 +279,9 @@ pub const State = struct {
             self.rules[slot.rule].family = family;
         } else {
             if (slot == .field) self.rules = &.{};
+            const moved = self.fallback != family;
             self.fallback = family;
-            if (self.screen == .add) self.list = switch (family) {
+            if (self.screen == .add and moved) self.list = switch (family) {
                 .responses, .chat_completions => .openai,
                 .messages => .anthropic,
             };
@@ -374,6 +376,22 @@ test "a new connection starts keyless and an edited or removed one keeps its key
     const target: Target = .{ .name = connection.Name.parse("work").?, .label = .{}, .revision = @splat(0) };
     try std.testing.expectEqual(Authentication.keep, State.opened(.{ .remove = target }).authentication);
     try std.testing.expectEqual(Authentication.keep, State.opened(.{ .edit = .{ .target = target, .base_url = .{} } }).authentication);
+}
+
+test "picking the format discovery found keeps the model list that was tested" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    var state: State = .opened(.add);
+    var result: frame.Result = .{ .listing = .available };
+    result.append(.{ .model = try .from("a-one"), .codec = .@"anthropic-messages/1", .answer = .accepted });
+    _ = state.updateCheck(.finding);
+    try state.observe(memory.allocator(), result);
+    try std.testing.expectEqual(.messages, state.fallback.?);
+    _ = try state.pick(memory.allocator(), @backingInt(Field.format), @backingInt(RequestFormat.anthropic_messages));
+    try std.testing.expectEqual(.openai, state.list);
+    _ = try state.pick(memory.allocator(), @backingInt(Field.format), @backingInt(RequestFormat.open_responses));
+    _ = try state.pick(memory.allocator(), @backingInt(Field.format), @backingInt(RequestFormat.anthropic_messages));
+    try std.testing.expectEqual(.anthropic, state.list);
 }
 
 test "connection picks preserve the saved version when returning to its format" {
