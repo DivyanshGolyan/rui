@@ -439,7 +439,7 @@ test "historical replay rejects missing, misplaced and malformed overflow pages"
     }
 }
 
-test "replay answers part damage as a damaged Session and fences only content damage" {
+test "replay answers part and content damage as a damaged Session" {
     for ([_][:0]const u8{
         "UPDATE conversation_entry SET item_parts=json_remove(item_parts,'$[1]') WHERE item_kind=2",
         "UPDATE conversation_entry SET item_part_count=item_part_count+1 WHERE item_kind=2",
@@ -467,13 +467,8 @@ test "replay answers part damage as a damaged Session and fences only content da
         while (try cursor.next(&view)) |entry| {
             if (entry.kind != .provider_output) continue;
             const result = renderTestingEntry(&view, entry, &bytes);
-            if (std.mem.indexOf(u8, fault, "content SET payload") != null) {
-                try std.testing.expectError(error.CorruptStore, result);
-                try std.testing.expect(storage.isFenced());
-            } else {
-                try std.testing.expectError(error.SessionDamaged, result);
-                try std.testing.expect(!storage.isFenced());
-            }
+            try std.testing.expectError(error.SessionDamaged, result);
+            try std.testing.expect(!storage.isFenced());
             break;
         } else return error.MissingCorruptionFailure;
     }
