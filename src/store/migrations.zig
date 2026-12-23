@@ -3375,4 +3375,12 @@ pub const steps = [_]Step{
         },
         .mysql = &.{},
     },
+    .{
+        .sqlite = &.{
+            "CREATE INDEX command_stop_action ON command(session_ref,action_cutoff)",
+        },
+        .mysql = &.{
+            "CREATE INDEX command_stop_action ON command(session_ref,action_cutoff)",
+        },
+    },
 };

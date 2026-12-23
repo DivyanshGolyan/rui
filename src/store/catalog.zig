@@ -1209,6 +1209,7 @@ const written_indexes = [_]Index{
     .{ .name = "session_revision_output_schema", .table = "session_revision", .columns = &.{ "session_ref", "output_schema_content_id" } },
     .{ .name = "command_stop_exclusion", .table = "command", .columns = &.{ "session_ref", "admission_cutoff", "stop_position" } },
     .{ .name = "command_stop_position", .table = "command", .columns = &.{ "session_ref", "stop_position" } },
+    .{ .name = "command_stop_action", .table = "command", .columns = &.{ "session_ref", "action_cutoff" } },
     .{ .name = "command_stop_turn", .table = "command", .columns = &.{"selected_turn_id"} },
     .{ .name = "session_child_since", .table = "session_child", .columns = &.{ "sender_ref", "sender_seq", "retired", "since" } },
     .{ .name = "pending_child_result_order", .table = "pending_child_result", .columns = &.{ "delivered", "target_ref", "target_birth", "order_id" } },

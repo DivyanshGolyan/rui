@@ -7077,9 +7077,10 @@ fn pinnedRequest(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store
 }
 
 test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, page bounds and peer Messages" {
-    const Scenario = enum { pages, tool_results, bounds, peer };
+    const Scenario = enum { projection, pages, tool_results, bounds, peer };
     const Pinned = struct {
         const digests = std.EnumArray(Scenario, *const [64]u8).init(.{
+            .projection = "7f4d9ac7a49016e0f958728b9781c9f8d8738c8460e312a56284b53ff5368519",
             .pages = "d07e93ae812460c262febd8a44a785b6040076c91351316579dcd5aa24529686",
             .tool_results = "3a6296d20b8e1a447ded5f738e8d6abac15e5e9897e2eabe0188ac51d3f09ccf",
             .bounds = "f800ce997512be52c490aac950bfe7a5eddbb11d3200068dbc5097037592f341",
@@ -7097,6 +7098,22 @@ test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, 
         const workspace = try testing.canonicalCwd(std.testing.io, &workspace_buffer);
         const session = try testing.configureTestSession(&storage, "pinned-config");
         switch (scenario) {
+            .projection => {
+                try testing.answerTestTurn(&storage, &tmp, session.slice(), "prior", &.{.{ .encoded = "prior answer", .decoded = "prior answer" }});
+                for ([_][]const u8{ "first update", "second update" }, [_][]const u8{ "patch-one", "patch-two" }) |text, key| {
+                    var patch: wire_request.ConfigureCommand = .{};
+                    try patch.key.set(key);
+                    patch.session = session;
+                    patch.configuration.instructions = try store.testingBytesContent(&tmp, key, text);
+                    defer patch.removeTemporaryContent(std.testing.io) catch unreachable;
+                    try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+                }
+                try testing.submitTestMessageBound(&storage, &tmp, "bound", "bound", session.slice(), "apply /demo and /other", .{
+                    .agents_md = &.{ .{ .directory = "/repo", .text = "root guidance" }, .{ .directory = "/repo/sub", .text = "local guidance" } },
+                    .skills = &.{ .{ .name = "demo", .bytes = "demo body" }, .{ .name = "other", .bytes = "other body" } },
+                });
+                try testing.submitTestMessage(&storage, &tmp, "middle", "middle", session.slice(), "plain text");
+            },
             .pages => inline for (0..9) |turn| {
                 const answer = std.fmt.comptimePrint("answer {d}", .{turn});
                 try testing.answerTestTurn(&storage, &tmp, session.slice(), std.fmt.comptimePrint("pinned-turn-{d}", .{turn}), &.{.{ .encoded = answer, .decoded = answer }});
@@ -7160,6 +7177,9 @@ test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, 
             const bytes = try pinnedRequest(&storage, &tmp, binding, session.slice(), allowance[0], allowance[1]);
             defer std.testing.allocator.free(bytes);
             switch (scenario) {
+                .projection => for ([_][]const u8{ "root guidance", "local guidance", "demo body", "other body", "plain text", "first update", "second update" }) |text| {
+                    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, text));
+                },
                 .pages => try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, bytes, "\"output_text\",\"text\":\"answer ")),
                 .tool_results => {
                     try std.testing.expectEqual(@as(usize, 17), std.mem.count(u8, bytes, "\"type\":\"function_call_output\""));

@@ -698,7 +698,8 @@ test "MySQL queued Bash plans keep readiness probes separate and seek the latest
     attempts.add(.{ .id = 0, .action_id = seed.actions[0], .parent_operation_id = 1, .session = seed.sessions[0] });
     const stops = try mt.planStatement(&seed.storage, Stops, .{attempts.args().rows}, &buffer);
     errdefer std.debug.print("Bash stop plan:\n{s}", .{stops});
-    try std.testing.expectEqual(2, std.mem.count(u8, stops, "Index lookup on source_stop using command_stop_position (session_ref="));
+    for ([_][]const u8{ "Index range scan on cutoff", "command_stop_turn" }) |probe|
+        try std.testing.expect(std.mem.indexOf(u8, stops, probe) != null);
 }
 
 test "Bash cohort oracle compares ordered pairs with serial admission" {
