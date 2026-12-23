@@ -206,7 +206,7 @@ pub const AppSaving = SavingRecordsOf(app_tools.max_records);
 pub const SaveHostToolSet = struct {
     pub const client_operation = .import_tools;
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.paged}, .records = .{.branch}, .members = .{.paged} });
+    pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.paged}, .records = .{.branch}, .claim = .{.branch}, .members = .{.paged} });
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(_: *const SaveHostToolSet) transition.Owner {
@@ -226,6 +226,7 @@ pub const SaveHostToolSet = struct {
 
     input: Input,
     set: lookup_tool_set.Result = null,
+    winner: winning_set.Result = undefined,
     saving: SavingRecords = undefined,
     next_member: usize = 0,
     set_id: ?u64 = null,
@@ -233,21 +234,24 @@ pub const SaveHostToolSet = struct {
     pub fn step(t: *SaveHostToolSet, r: *transition.Round(SaveHostToolSet), ran: ?rounds.At) !transition.Next(SaveHostToolSet) {
         const offered = t.input.offered;
         const at = ran orelse {
-            const start = t.input.start orelse {
-                lookupHostToolSet(r, t.input.digest, &t.set);
-                return .{ .round = .set };
-            };
-            if (start < offered.records.len) {
+            if (t.input.start) |start| if (start < offered.records.len) {
                 t.saving = .{ .records = offered.records[start..@min(offered.records.len, start + records_per_transaction)] };
                 t.saving.lookup(r);
                 return .{ .round = .texts };
-            }
-            t.set_id = try r.identity(.tool_set_id);
-            return t.members(r);
+            };
+            lookupHostToolSet(r, t.input.digest, &t.set);
+            return .{ .round = .set };
         };
         switch (at) {
             .set => {
-                const row = t.set orelse return .{ .done = null };
+                const row = t.set orelse {
+                    if (t.input.start == null) return .{ .done = null };
+                    const proposed = try r.identity(.tool_set_id);
+                    t.set_id = proposed;
+                    r.write(keep_set, .{ .id = proposed, .digest = t.input.digest.*, .count = offered.records.len, .detail = null });
+                    r.read(winning_set, .{ .digest = t.input.digest.* }, &t.winner);
+                    return .{ .round = .claim };
+                };
                 if (row.current or !t.input.point) return .{ .done = row.tool_set_id.get() };
                 pointHostToolSet(r, row.tool_set_id.get());
                 t.set_id = row.tool_set_id.get();
@@ -259,6 +263,13 @@ pub const SaveHostToolSet = struct {
                 .done => {},
             },
             .records => {},
+            .claim => {
+                const winner = t.winner.tool_set_id.get();
+                if (winner == t.set_id.?) return t.members(r);
+                t.set_id = winner;
+                if (t.input.point) pointHostToolSet(r, winner);
+                return .commit;
+            },
             .members => return t.members(r),
         }
         try t.saving.insert(r);
@@ -270,7 +281,7 @@ pub const SaveHostToolSet = struct {
         const set_id = t.set_id.?;
         const per_pass = @import("../pass_plan.zig").capacity(.write) - 4;
         const end = @min(offered.records.len, t.next_member + per_pass);
-        insertHostToolSet(r, offered, t.input.digest, set_id, null, t.next_member, end);
+        insertRecordRange(r, offered.records[t.next_member..end], set_id, t.next_member);
         t.next_member = end;
         if (end < offered.records.len) return .{ .round = .members };
         r.write(write_detail, .{ .id = set_id });

@@ -18,21 +18,42 @@ fn Writing(comptime T: type) type {
         run: transition.Run(T),
 
         fn finish(w: *@This(), lane: *Lane, lost: bool) void {
-            if (operation == .catalog) lane.releaseBulkMemory(.saved);
             const answer = w.run.provenAnswer(lost);
+            if (operation == .catalog) lane.releaseBulkMemory(.saved);
             if (T.Result == void) return lane.finishLoan(&w.job.loan, answer);
-            w.job.reply = Store.noteControl(lane, answer catch .infrastructure_failure);
+            w.job.reply = switch (operation) {
+                .action_publish, .app_claim, .app_cutoff, .app_settle => answer catch |err| return lane.finishLoan(&w.job.loan, err),
+                .session_pin, .session_retry => answer catch .infrastructure_failure,
+                .import_begin, .import_seal, .import_tools, .import_open, .import_settle, .import_resolve => answer catch |err| return lane.finishLoan(&w.job.loan, err),
+                .action_stop => .{ .command = Store.noteControl(lane, if (answer) |stopped| stopped.command else |_| stop_action.Reply.infrastructure_failure) },
+                else => Store.noteControl(lane, answer catch .infrastructure_failure),
+            };
             lane.finishLoan(&w.job.loan, {});
         }
     };
 }
 
 const Mutation = union(enum) {
+    import_begin: Writing(@import("domain/history_import.zig").Begin),
+    import_seal: Writing(@import("domain/history_import.zig").Seal),
+    import_tools: Writing(@import("domain/tool_set.zig").SaveHostToolSet),
+    import_open: Writing(@import("domain/import_open.zig").OpenImported),
+    import_settle: Writing(@import("domain/model_settlement.zig").SettleSuccess),
+    import_resolve: Writing(@import("domain/import_result.zig").ResolveImported),
+
     catalog: Writing(@import("domain/model_facts.zig").Save),
     message: Writing(commands.SubmitMessage),
     configure: Writing(commands.Configure),
     stop: Writing(commands.StopSession),
     archive: Writing(commands.ArchiveSession),
+    session_pin: Writing(commands.SaveSessionControl(.session_pin)),
+    session_retry: Writing(commands.SaveSessionControl(.session_retry)),
+    action_background: Writing(Control),
+    action_stop: Writing(stop_action.Stop),
+    action_publish: Writing(value.Publish),
+    app_claim: Writing(@import("domain/app_call_steps.zig").ClaimNext),
+    app_cutoff: Writing(action.RecoverUncertain),
+    app_settle: Writing(action.SettleAttempt),
     interrupt: Writing(commands.InterruptModel),
     permission: Writing(commands.DecidePermission),
 };
@@ -1210,7 +1231,7 @@ pub const Unit = struct {
         comptime assert(@TypeOf(w.*).operation == kind);
         w.job = @fieldParentPtr("loan", caller);
         if (kind == .message) u.retained.reserve(.{ .message = .{ .input = w.job } });
-        w.t = .{ .input = w.job.input };
+        w.t = if (kind == .action_publish) .atHome(w.job.input) else .{ .input = w.job.input };
         u.beginWrite(w, w.job.faults);
     }
 

@@ -1535,6 +1535,7 @@ pub const ImportedItem = struct {
 };
 
 pub const SettleSuccess = struct {
+    pub const client_operation = .import_settle;
     const named = .{
         .{ settle_facts, error.OperationReadFailed },
         .{ settle_facts_offered, error.OperationReadFailed },

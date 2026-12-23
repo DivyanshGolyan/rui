@@ -163,6 +163,7 @@ const insert = rsql.Write(.{
 });
 
 pub const Begin = struct {
+    pub const client_operation = .import_begin;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
@@ -213,13 +214,16 @@ pub const SealAnswer = union(enum) {
     sealed,
     import_not_found,
     count_mismatch: struct { landed: u64 },
+    item_unfinished,
 };
 
 const seal_facts = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed," ++
+        "EXISTS(SELECT 1 FROM model_call c @index(model_call_import_ordinal) WHERE c.session_ref=session.session_ref AND c.import_ordinal=session.import_next_ordinal " ++
+        "AND (c.resolved_at=0 OR EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=c.session_ref AND o.parent_operation_id=c.operation_id AND o.resolution_code IS NULL))) AS item_unfinished " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE import_id=?1",
     .Args = struct { import_id: u64 },
-    .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool },
+    .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool, item_unfinished: bool },
     .cardinality = .optional,
 });
 
@@ -247,15 +251,16 @@ const seal = rsql.Write(.{
 });
 
 pub const Seal = struct {
+    pub const client_operation = .import_seal;
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{});
+    pub const rounds = transition.rounds(.{ .refresh = .{.branch} });
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Seal) transition.Owner {
         return .{ .session = t.input.facts.session.ref };
     }
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { import_id: u64, items: u64, facts: seal_facts.Row };
+    pub const Input = struct { import_id: u64, items: u64, facts: seal_facts.Row, refresh: bool = false };
     pub const Result = SealAnswer;
     pub const Ordinary = error{};
     pub const Guards = Declined;
@@ -263,10 +268,17 @@ pub const Seal = struct {
 
     input: Input,
 
+    current: seal_facts.Result = null,
+
     pub fn step(t: *Seal, r: *transition.Round(Seal), ran: ?rounds.At) !transition.Next(Seal) {
-        std.debug.assert(ran == null);
-        const found = t.input.facts;
+        if (ran == null and t.input.refresh) {
+            r.read(seal_facts, .{ .import_id = t.input.import_id }, &t.current);
+            return .{ .round = .refresh };
+        }
+        const found = if (ran == null) t.input.facts else t.current orelse return .{ .done = .import_not_found };
+        if (!std.mem.eql(u8, &found.session.ref, &t.input.facts.session.ref)) return error.CorruptStore;
         if (found.sealed) return .{ .done = .sealed };
+        if (found.item_unfinished) return .{ .done = .item_unfinished };
         if (found.next_ordinal != t.input.items) return .{ .done = .{ .count_mismatch = .{ .landed = found.next_ordinal } } };
         r.write(seal, .{ .import_id = t.input.import_id, .session = found.session, .items = t.input.items });
         return .commit;
