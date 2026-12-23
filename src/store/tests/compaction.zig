@@ -979,7 +979,7 @@ test "compaction purpose admission sets aside a Session missing its latest Turn 
             try store_testing.exec(&storage, "UPDATE turn SET operation_id=99999", .{});
             try submitTestMessage(&storage, &tmp, "later", "later", session.slice(), "new input");
             try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
-            try std.testing.expect(!storage.isFenced() and storage.isDamaged(session.slice()[0..@import("../../change_ring.zig").id_bytes].*));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

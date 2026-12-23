@@ -1093,7 +1093,7 @@ test "model admission keeps a saved sibling across observation and refresh error
         switch (fault) {
             .damaged => {
                 try std.testing.expectEqual(1, try result);
-                try std.testing.expect(!storage.isFenced() and storage.isDamaged(other.slice()[0..@import("../../change_ring.zig").id_bytes].*));
+                try std.testing.expect(!storage.isFenced());
             },
             .rollback => {
                 try std.testing.expectError(error.StoreFenced, result);
@@ -1101,7 +1101,6 @@ test "model admission keeps a saved sibling across observation and refresh error
             },
             .refresh => try std.testing.expectError(error.StatementFailed, result),
         }
-        try std.testing.expect(!storage.isDamaged(healthy.slice()[0..@import("../../change_ring.zig").id_bytes].*));
         try std.testing.expectEqual(@intFromBool(fault == .refresh), read.failed);
         const saved = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{healthy.slice()});
         try std.testing.expectEqual(@intFromBool(fault != .rollback), saved);

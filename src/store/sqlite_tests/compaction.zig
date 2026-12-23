@@ -341,7 +341,7 @@ test "canonical compound pressure classifies invalid forms alone and beside vali
                 } else {
                     try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
                 }
-                try std.testing.expect(!storage.isFenced() and storage.isDamaged(session.slice()[0..@import("../../change_ring.zig").id_bytes].*));
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }

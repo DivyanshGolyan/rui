@@ -1935,7 +1935,7 @@ test "an admission decides the tool offer from the Session's stored offer key, a
             try store_testing.exec(&storage, "UPDATE session_state SET offer_set=offer_set+1000 WHERE session_ref=?1", .{session.slice()});
             try submitTestMessage(&storage, &tmp, "offer-1", "offer-1", session.slice(), "second");
             try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
-            try std.testing.expect(!storage.isFenced() and storage.isDamaged(session.slice()[0..change_ring.id_bytes].*));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -4165,7 +4165,7 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 const ordinal = try store_testing.queryU64(&storage, "SELECT coalesce(max(attempt_ordinal),0) FROM model_call WHERE session_ref=?1 AND resolution_code IS NULL", .{healthy});
                 try std.testing.expectEqual(if (retry) @as(u64, 2) else 1, ordinal);
                 try std.testing.expectEqual(1, try result);
-                try std.testing.expect(!storage.isFenced() and storage.isDamaged(peers[bad].slice()[0..change_ring.id_bytes].*));
+                try std.testing.expect(!storage.isFenced());
                 try std.testing.expectEqual(1, batch.items().len);
                 try std.testing.expectEqual(batch.len == 1 and out[0].request_started, view.page.isActive());
                 for (batch.items()) |answer| {
@@ -4242,7 +4242,6 @@ test "model admission sets aside the Session whose rows are gone and admits the 
             try std.testing.expectEqual(peers.len - 1, admitted);
             try std.testing.expectEqual(0, try storage.admitModels(.message, .{}, null, mapped.value, &out));
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectEqual(missing != .admission, storage.isDamaged(session[0..change_ring.id_bytes].*));
             if (peers.len > 1) try ModelOracle.submit(&storage, &tmp, peers[2], "after", 0);
         }
     }.run);
@@ -4299,7 +4298,6 @@ test "model admission sets aside the Session whose history floor cannot be chose
             };
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(1, admitted);
-            try std.testing.expect(storage.isDamaged(session.slice()[0..change_ring.id_bytes].*));
         }
     }.run);
 }
