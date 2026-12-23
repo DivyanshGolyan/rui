@@ -1818,6 +1818,16 @@ pub fn homeDraws(count: u8) usize {
     return 64 * @as(usize, count);
 }
 
+pub fn pickHomeTool(unit: *@import("lane_unit.zig").Unit) !?action_domain.CoreWork {
+    const capacity = action_domain.Capacity.fromFree(1, true);
+    try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = capacity } }));
+    while (!unit.advance()) unit.awaitForTesting();
+    try unit.completion().survey;
+    try std.testing.expect(try unit.submit(.{ .pick_core = capacity }));
+    while (!unit.advance()) unit.awaitForTesting();
+    return unit.completion().core_pick;
+}
+
 pub fn configureTestSessionHomedOn(storage: *Store, home: u8, count: u8, prefix: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     var key: [64]u8 = undefined;
     for (0..homeDraws(count)) |index| {

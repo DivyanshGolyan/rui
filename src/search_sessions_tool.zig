@@ -5,7 +5,7 @@ const storage = @import("store.zig");
 const delivery = @import("tool_delivery.zig");
 
 const limit_range = std.fmt.comptimePrint("1 to {d}", .{search.max_hits});
-const max_argument_bytes = 4096;
+pub const max_argument_bytes = 4096;
 
 fn requestFromJson(arena: std.mem.Allocator, bytes: []const u8) !search.Request {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
@@ -39,19 +39,42 @@ fn requestFromJson(arena: std.mem.Allocator, bytes: []const u8) !search.Request 
     return fields.request();
 }
 
-pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, faults: storage.Faults) !void {
-    if (input.arguments.reference.length > max_argument_bytes) return fail(store, input, "Search arguments exceed 4096 bytes.", faults);
-    const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
-    try store.readCoreArguments(input, bytes);
+pub fn parse(arena: std.mem.Allocator, raw: ?[]const u8) !union(enum) { request: search.Request, rejected: []const u8 } {
+    const bytes = raw orelse return .{ .rejected = "Search arguments exceed 4096 bytes." };
     const request = requestFromJson(arena, bytes) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.InvalidCursor => fail(store, input, "Give a nonempty cursor alone to continue a search.", faults),
-        error.InvalidLimit => fail(store, input, "Use an integer limit from " ++ limit_range ++ ".", faults),
-        error.InvalidArchive => fail(store, input, "Use all, active or archived for archive.", faults),
-        error.InvalidKinds => fail(store, input, "Use a nonempty set of user, assistant, call or label kinds.", faults),
-        error.InvalidQuery => fail(store, input, "Give a query with optional kinds, archive and a limit from " ++ limit_range ++ ".", faults),
-        error.InvalidUtf8, error.ValueTooLong => fail(store, input, "The query or cursor exceeds its UTF-8 text bound.", faults),
-        error.InvalidArguments => fail(store, input, "Give one JSON object containing query and optional filters, or cursor alone.", faults),
+        error.InvalidCursor => .{ .rejected = "Give a nonempty cursor alone to continue a search." },
+        error.InvalidLimit => .{ .rejected = "Use an integer limit from " ++ limit_range ++ "." },
+        error.InvalidArchive => .{ .rejected = "Use all, active or archived for archive." },
+        error.InvalidKinds => .{ .rejected = "Use a nonempty set of user, assistant, call or label kinds." },
+        error.InvalidQuery => .{ .rejected = "Give a query with optional kinds, archive and a limit from " ++ limit_range ++ "." },
+        error.InvalidUtf8, error.ValueTooLong => .{ .rejected = "The query or cursor exceeds its UTF-8 text bound." },
+        error.InvalidArguments => .{ .rejected = "Give one JSON object containing query and optional filters, or cursor alone." },
+    };
+    return .{ .request = request };
+}
+
+fn render(arena: std.mem.Allocator, page: *const search.Page) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try reply.writePage(&text.writer, page);
+    return text.written();
+}
+
+pub fn unsupported(arena: std.mem.Allocator) ![]const u8 {
+    const page = try arena.create(search.Page);
+    page.reset(.unsupported);
+    return render(arena, page);
+}
+
+pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, faults: storage.Faults) !void {
+    const raw = if (input.arguments.reference.length > max_argument_bytes) null else blk: {
+        const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
+        try store.readCoreArguments(input, bytes);
+        break :blk bytes;
+    };
+    const request = switch (try parse(arena, raw)) {
+        .request => |request| request,
+        .rejected => |message| return fail(store, input, message, faults),
     };
     const page = try arena.create(search.Page);
     store.searchSessions(&request, page) catch |err| switch (err) {
@@ -59,9 +82,7 @@ pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storag
         error.InvalidCursor => return fail(store, input, "The cursor is invalid for this search.", faults),
         else => return err,
     };
-    var text: std.Io.Writer.Allocating = .init(arena);
-    try reply.writePage(&text.writer, page);
-    _ = try delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = text.written() }, faults);
+    _ = try delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = try render(arena, page) }, faults);
 }
 
 fn fail(store: *storage.Store, input: *const storage.CoreActionInput, message: []const u8, faults: storage.Faults) !void {

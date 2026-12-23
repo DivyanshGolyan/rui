@@ -114,6 +114,12 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             if (commit != .transaction) @compileError("only a transaction " ++ what);
         }
 
+        pub fn readFits(r: *Self, comptime S: type, args: S.Args) !bool {
+            const core = r.get();
+            std.debug.assert(!core.inside());
+            return core.reader.readFits(S, args);
+        }
+
         pub fn read(r: *Self, comptime S: type, args: S.Args, destination: *S.Result) void {
             const core = r.get();
             if (core.inside()) core.writer.read(S, args, destination) else core.reader.read(S, args, destination);

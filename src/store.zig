@@ -42,6 +42,7 @@ pub const ActivityTool = reads_domain.ActivityTool;
 pub const AcceptedMessageQueue = reads_domain.AcceptedMessageQueue;
 pub const SessionObservation = reads_domain.SessionObservation;
 pub const ActionAttemptBinding = action_domain.ActionAttemptBinding;
+pub const server_task_page = @import("store/domain/action_task.zig").max_server_page;
 pub const ServerTask = @import("store/domain/action_task.zig").Open;
 pub const ServerTaskHandle = @import("store/domain/action_task.zig").Handle;
 pub const HistoryImport = @import("store/domain/history_import.zig");

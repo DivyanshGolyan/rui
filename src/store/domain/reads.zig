@@ -1086,8 +1086,8 @@ const HostedRead = struct {
 
     fn content(read: *const HostedRead, field: u8) ?struct { id: u64, reference: content_value.Reference } {
         const served = read.action.targets.served();
-        if (field < served.len) return .{ .id = read.served.ids[field].?, .reference = served[field].reference() orelse return null };
-        if (field == served.len) if (read.action.pattern) |pattern| return .{ .id = read.served.pattern_id.?, .reference = pattern.reference() orelse return null };
+        if (field < served.len) return .{ .id = read.served.ids[field] orelse return null, .reference = served[field].reference() orelse return null };
+        if (field == served.len) if (read.action.pattern) |pattern| return .{ .id = read.served.pattern_id orelse return null, .reference = pattern.reference() orelse return null };
         return null;
     }
 };
@@ -1115,6 +1115,15 @@ const page_session = rsql.Read(.{
 });
 
 pub const ActivityQuery = struct {
+    pub const Ordinary = error{ SessionNotFound, InvalidCursor };
+    pub const Preview = struct {
+        stored: ?content_domain.StoredContent = null,
+        fields: [activity_facts.Item.HostedAction.Targets.max_served + 1]?content_domain.StoredContent = @splat(null),
+        bytes: [100]u8 = undefined,
+        reference: ?ContentReference = null,
+        len: usize = 0,
+    };
+
     pub const path: transition.Path = .activity;
     pub const max_statements = 2 * activity_read.ActivityPage.items + CallRows.max_operations + activity_facts.CallActivity.max_entries;
     pub const rounds = transition.rounds(.{
@@ -1125,6 +1134,7 @@ pub const ActivityQuery = struct {
         .work = .{ .paged, error.CorruptStore, report_domain.report_failures },
         .reasoning = .{ .paged, error.CorruptStore, read_failures },
         .items = .{ .paged, error.CorruptStore, read_failures },
+        .preview = .{.raw},
     });
     pub const round_budget = 1;
     pub const commit: transition.Commit = .none;
@@ -1172,6 +1182,8 @@ pub const ActivityQuery = struct {
     scratch: *Scratch,
     scan: ReasoningScan.Storage = .{},
     details: ?*Details = null,
+    previews: ?[]Preview = null,
+    next_preview: usize = 0,
 
     pub fn deinit(t: *ActivityQuery) void {
         t.scan.deinit();
@@ -1222,7 +1234,13 @@ pub const ActivityQuery = struct {
                 if (more) return .{ .round = .items };
                 if (t.details) |details| attachActionDetails(page.items[0..page.count], details.results.slice());
                 try t.finish();
-                return .{ .done = {} };
+                return t.preview(r);
+            },
+            .preview => {
+                const entry = &t.previews.?[t.next_preview - 1];
+                var check: content_domain.DigestCheck = .{};
+                if (!check.absorb(entry.reference.?, 0, entry.bytes[0..entry.len])) return error.CorruptStore;
+                return t.preview(r);
             },
         }
         try s.work.advance();
@@ -1365,6 +1383,49 @@ pub const ActivityQuery = struct {
         return details;
     }
 
+    fn preview(t: *ActivityQuery, r: *Round) !Next {
+        const output = t.previews orelse return .{ .done = {} };
+        while (t.next_preview < t.page.count) {
+            const i = t.next_preview;
+            t.next_preview += 1;
+            const entry = &output[i];
+            entry.* = .{};
+            const read = &t.scratch.items.reads[i];
+            const item = read.item;
+            if (read.content) |body| entry.stored = .{ .content_id = body.id, .reference = body.value.identity() };
+            if (item.value == .hosted_call) {
+                var field: u8 = 0;
+                var index: usize = 0;
+                while (field < entry.fields.len) : (field += 1) {
+                    const piece = read.state.hosted.content(field) orelse continue;
+                    entry.fields[index] = .{ .content_id = piece.id, .reference = piece.reference };
+                    index += 1;
+                }
+            }
+            const id = switch (item.value) {
+                .call, .tool_result => name: {
+                    const call_data = if (item.value == .call) &read.state.call.proposal else &read.state.content.presentation.proposal;
+                    if (item.value == .call) entry.fields[1] = entry.stored;
+                    entry.reference = call_data.name orelse continue;
+                    entry.fields[0] = .{ .content_id = call_data.name_content_id, .reference = entry.reference.? };
+                    entry.len = @intCast(@min(entry.reference.?.length, activity_read.CallText.max_tool_bytes));
+                    break :name call_data.name_content_id;
+                },
+                else => text: {
+                    if (item.body() != .value or item.body().value != .text) continue;
+                    const content = read.content orelse return error.CorruptStore;
+                    entry.reference = item.body().value.text;
+                    entry.len = @intCast(@min(entry.reference.?.length, entry.bytes.len));
+                    break :text content.id;
+                },
+            };
+            if (entry.len == 0) continue;
+            try r.readRaw(id, 0, entry.bytes[0..entry.len]);
+            return .{ .round = .preview };
+        }
+        return .{ .done = {} };
+    }
+
     fn finish(t: *ActivityQuery) !void {
         const s = t.scratch;
         const page = t.page;
@@ -1418,7 +1479,7 @@ pub fn searchActivity(a: *EdgeReadAccess, request: *const activity_read.Activity
     }
     var position = request.before_position orelse end;
     var ordinal = request.before_ordinal orelse if (request.before_position == null) @as(u64, std.math.maxInt(i64)) else 0;
-    const text_kinds = activityKinds(.initMany(&.{ .admission, .user, .assistant, .call, .tool_result, .turn_ended, .received, .instruction, .skill, .agents_md, .hosted_call }));
+    const text_kinds = activityKinds(activity_read.ActivitySearch.searchable);
     const kinds = activityKinds(request.kinds) & text_kinds;
     var budget: usize = activity_search_budget;
     var lower: u64 = 0;
@@ -3017,6 +3078,8 @@ pub const ProposalRead = struct {
     position: u64,
     metadata: ?*activity_read.ProposalMetadata = null,
     count: RowCount = .{},
+    name_content_id: u64 = 0,
+    name: ?ContentReference = null,
     arguments_content_id: u64 = 0,
     arguments: ?content_value.Reference = undefined,
 
@@ -3026,6 +3089,8 @@ pub const ProposalRead = struct {
 
     fn keep(read: *ProposalRead, row: *const proposal_row.Row) error{CorruptStore}!void {
         const fields = try certifiedFields(row);
+        read.name_content_id = row.name_content_id.get();
+        read.name = if (fields[0]) |field| fieldReference(field) else null;
         read.arguments_content_id = row.arguments_content_id.get();
         read.arguments = if (fields[2]) |field| .{ .length = field.length, .digest = field.digest } else null;
         if (read.metadata) |metadata| metadata.* = .{

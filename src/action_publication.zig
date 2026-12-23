@@ -9,6 +9,13 @@ pub const Published = union(enum) {
     held: Receipt,
     refused: Refusal,
     fenced,
+
+    pub fn from(result: anytype) Published {
+        return switch (result) {
+            .accepted => |receipt| if (receipt.admission_id != null) .{ .delivered = receipt } else .{ .held = receipt },
+            .refused => |reason| .{ .refused = reason },
+        };
+    }
 };
 
 pub const Publisher = struct {
@@ -22,9 +29,6 @@ pub const Publisher = struct {
             self.lifecycle.fenceDispatch("action value publication", err);
             return .fenced;
         };
-        return switch (result) {
-            .accepted => |receipt| if (receipt.admission_id != null) .{ .delivered = receipt } else .{ .held = receipt },
-            .refused => |reason| .{ .refused = reason },
-        };
+        return .from(result);
     }
 };

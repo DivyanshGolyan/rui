@@ -65,14 +65,14 @@ const Standing = struct {
 
     pub fn step(t: *Standing, r: *transition.Round(Standing), ran: ?rounds.At) !transition.Next(Standing) {
         const check = &t.check;
-        const live = check.started;
+        const live = check.started();
         if (ran == null) {
-            if (!live) r.read(newer, .{ .session = &check.watch.session, .cutoff = check.watch.cutoff }, &t.later);
+            if (!live) r.read(newer, .{ .session = &check.binding.session(), .cutoff = check.cutoff() }, &t.later);
             switch (check.binding) {
                 .model => |*b| r.read(model_row, .{ .operation_id = b.operation_id, .session = &b.session }, &t.call),
                 .action => |*b| {
                     r.read(action.dispatch_facts, .{ .action_id = b.action_id, .parent_operation_id = b.parent_operation_id, .session = &b.session }, &t.tool);
-                    if (live) r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
+                    if (check.state == .live) r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.cutoff() }, &t.message);
                 },
             }
             return .{ .round = .facts };
@@ -95,6 +95,62 @@ const Standing = struct {
     }
 };
 
+const facts = @import("domain/model_facts.zig");
+const value = @import("domain/action_value.zig");
+const stop_action = @import("domain/action_stop.zig");
+const action_read = @import("domain/action_read.zig");
+const action_page = @import("../action_read.zig");
+const reads = @import("domain/reads.zig");
+const Pick = core.PickWork(.core);
+const skills = @import("domain/skills.zig");
+const ReadCatalog = facts.ReadSelected;
+const Find = @import("domain/find_tools.zig").FindTools;
+
+fn Job(comptime T: type) type {
+    return struct { t: T, run: transition.Run(T) };
+}
+
+const content_parts = @import("domain/content_parts.zig");
+const PartWalk = struct {
+    arena: std.mem.Allocator,
+    cursor: content_parts.Cursor = undefined,
+    items: std.ArrayList(content_parts.Part) = .empty,
+
+    pub fn slice(walk: *const PartWalk) []const content_parts.Part {
+        return walk.items.items;
+    }
+
+    pub fn start(walk: *PartWalk, stored: @import("domain/content.zig").StoredContent) void {
+        walk.items.clearRetainingCapacity();
+        walk.cursor.init(.{ .content_id = stored.content_id, .reference = .{ .parts = stored.reference } });
+    }
+};
+
+const PartStep = struct {
+    pub const rounds = transition.rounds(.{ .rows = .{.branch}, .window = .{.raw} });
+    pub const round_budget = 0;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Ordinary = error{OutOfMemory};
+    pub const Result = enum { more, done };
+
+    walk: *PartWalk,
+
+    pub fn step(t: *PartStep, r: *transition.Round(PartStep), ran: ?rounds.At) !transition.Next(PartStep) {
+        if (ran != null) return .{ .done = .more };
+        const walk = t.walk;
+        while (true) switch (try walk.cursor.step(r)) {
+            .rows => return .{ .round = .rows },
+            .raw => return .{ .round = .window },
+            .certified => {},
+            .part => |part| try walk.items.append(walk.arena, part),
+            .done => return .{ .done = .done },
+        };
+    }
+};
+
+const catalog = @import("domain/tool_set.zig");
+const task = @import("domain/action_task.zig");
 const ContentReader = @import("domain/content.zig").ContentReader;
 const Arguments = struct {
     entry: core.Entry,
@@ -168,7 +224,7 @@ const Bash = struct {
     }
 
     fn stamp(b: *Bash) void {
-        b.result = Store.bashWatchedFrom(b.entry.lane, b.result catch return);
+        b.result = Store.actionWatchedFrom(b.entry.lane, b.result catch return);
     }
 };
 
@@ -308,6 +364,28 @@ const Freeze = admission.AdmitModel.InsertOffer;
 const Preparation = admission.AdmissionPreparation;
 
 pub const Unit = struct {
+    pub const Catalog = struct {
+        offered: @import("../tool_record.zig").HostToolSet,
+        digest: [32]u8,
+        host: core.HostTools,
+        start: ?usize = null,
+        pub fn init(offered: @import("../tool_record.zig").HostToolSet) !Catalog {
+            return .{ .offered = offered, .digest = catalog.toolSetDigest(&offered), .host = try @import("opening.zig").hostSummary(&offered) };
+        }
+        fn finish(c: *Catalog, db: *Store, saved: anyerror!?u64) !bool {
+            if (try saved) |id| {
+                c.host.set_id = id;
+                db.adoptHostTools(c.host);
+                return true;
+            }
+            const count = c.offered.records.len;
+            c.start = if (c.start) |at| if (at >= count) return error.CorruptStore else @min(count, at + catalog.records_per_transaction) else 0;
+            return false;
+        }
+    };
+    pub const McpBytes = action.McpInput.Bytes;
+    pub const LocalInput = action.LocalInput;
+    borrowed: ?*TranscriptLoan = null,
     lane: *Lane,
     phase: Lane.Phase = .idle,
     began: bool = undefined,
@@ -445,6 +523,26 @@ pub const Unit = struct {
     };
 
     const Work = union(enum) {
+        publish: Job(value.Publish),
+        mcp_catalog: struct { source: *Catalog, t: catalog.SaveHostToolSet, run: transition.Run(catalog.SaveHostToolSet) },
+        mcp_refuse: Job(action.ResolveSelected),
+        hosted_admit: Job(action.AdmitSelected),
+        mcp_input: Job(action.McpInput),
+        hosted_check: Job(action.CheckDispatch),
+        mcp_hand: Job(task.HandToServer),
+        mcp_tasks: Job(task.OpenPage),
+        pick_core: struct { t: Pick, scratch: Pick.Scratch, run: transition.Run(Pick) },
+        skill_context: Job(skills.ToolContext),
+        catalog: Job(ReadCatalog),
+        transcript: Job(reads.ActivityQuery),
+        parts: Job(PartStep),
+        stop: struct { scratch: stop_action.Stop.Scratch, t: stop_action.Stop, run: transition.Run(stop_action.Stop) },
+        action_read: Job(action_read.Query),
+        resolve_core: Job(commands.ResolveCoreCall),
+        find_tools: Job(Find),
+        settle_skill: Job(skills.SettleTool),
+        unavailable: Job(action.ResolveSelected),
+        decline: struct { command: @import("../command_input.zig").PermissionDecisionCommand, t: commands.DecidePermission, run: transition.Run(commands.DecidePermission) },
         survey: Survey,
         standing: struct { t: Standing, run: transition.Run(Standing) },
         promote: struct { t: Control, run: transition.Run(Control) },
@@ -476,7 +574,75 @@ pub const Unit = struct {
         return u.submit(.{ .crossings = .{ .clock = clock, .now = now } });
     }
 
+    pub const CoreWrite = struct {
+        faults: core.Faults,
+        input: union(enum) {
+            resolve_core: commands.ResolveCoreCall.Input,
+            find_tools: Find.Input,
+            settle_skill: skills.SettleTool.Input,
+            unavailable: action.ResolveSelected.Input,
+        },
+    };
+
+    pub const Parts = PartWalk;
+
+    pub const TranscriptLoan = struct {
+        loan: Client,
+        request: Request,
+        answer: Result = undefined,
+
+        const Wake = @import("../DispatchWake.zig");
+
+        fn notify(context: *anyopaque) void {
+            const wake: *Wake = @ptrCast(@alignCast(context));
+            wake.signal();
+        }
+
+        pub fn post(job: *TranscriptLoan, target: *Lane, session: []const u8, wake: Wake.Sender, request: Request) !void {
+            assert(request == .transcript or request == .parts or request == .arguments);
+            job.* = .{ .loan = .{ .kind = .transcript, .wake = .{ .context = wake.target, .notify = notify } }, .request = request };
+            if (!try target.enqueue(&job.loan, session, .internal)) return error.MultiLaneDispatchUnavailable;
+        }
+
+        pub fn returned(job: *const TranscriptLoan) bool {
+            return job.loan.returned();
+        }
+
+        pub fn result(job: *const TranscriptLoan) !Result {
+            assert(job.returned());
+            try job.loan.result;
+            return job.answer;
+        }
+    };
+
+    pub const Transcript = struct {
+        pub const Preview = reads.ActivityQuery.Preview;
+        pub const search_budget = reads.activity_search_budget;
+        pub const Workspace = struct { scratch: reads.ActivityQuery.Scratch, items: reads.ActivityItemReads };
+        workspace: *Workspace,
+        request: *const @import("../activity_read.zig").ActivityPage,
+        page: *@import("../activity_facts.zig").Page,
+        previews: []Preview,
+    };
+
     pub const Request = union(enum) {
+        transcript: Transcript,
+        parts: *Parts,
+        stop: struct { binding: action.ActionAttemptBinding, target: u64, faults: core.Faults },
+        action_read: struct { arena: std.mem.Allocator, request: *const action_page.Request, out: *action_page.Read },
+        mcp_catalog: *Catalog,
+        mcp_refuse: struct { input: action.ResolveSelected.Input, faults: core.Faults },
+        hosted_admit: struct { selected: action.ReadyAction, timeout_ms: u64, faults: core.Faults, local: ?*LocalInput = null },
+        publish: value.Publish.Input,
+        mcp_input: struct { binding: action.ActionAttemptBinding, out: *action.ActionExecutionInput, bytes: ?*McpBytes },
+        hosted_check: action.ActionAttemptBinding,
+        mcp_hand: struct { input: task.HandToServer.Input, faults: core.Faults },
+        mcp_tasks: struct { after: u64, out: []task.Open },
+        pick_core: action.Capacity,
+        decline: struct { decision: @import("../command_input.zig").PermissionDecisionCommand, faults: core.Faults },
+        skill_context: struct { session: []const u8, arena: std.mem.Allocator, reload: bool },
+        catalog: struct { arena: std.mem.Allocator, need: @import("../model_catalog.zig").Selection },
+        core_write: CoreWrite,
         crossings: struct { clock: *Crossings, now: u64 },
         survey: struct { paused: bool, capacity: action.Capacity },
         client,
@@ -513,6 +679,136 @@ pub const Unit = struct {
                 u.enterPhase(.survey);
             },
             .client => return u.receive(),
+            .mcp_catalog => |source| {
+                assert(u.lane.index == 0);
+                u.select(.mcp_catalog);
+                const job = &u.work.mcp_catalog;
+                job.source = source;
+                job.t = .{ .input = .{ .offered = &source.offered, .digest = &source.digest, .start = source.start } };
+                u.beginWrite(job, .{});
+            },
+            .mcp_refuse => |input| {
+                assert(u.lane.homes(&input.input.selected.session));
+                u.select(.mcp_refuse);
+                u.work.mcp_refuse.t = .{ .input = input.input };
+                u.beginWrite(&u.work.mcp_refuse, input.faults);
+            },
+            .hosted_admit => |input| {
+                const lane = u.lane;
+                assert(lane.homes(&input.selected.session));
+                try action.validateTimeout(input.timeout_ms);
+                {
+                    if (!try lane.beginAdmission(1)) return false;
+                    defer lane.endAdmission();
+                    if (lane.reserved(input.selected.session) or lane.pendingMutationHeld(input.selected.session)) return false;
+                    lane.selectSession(input.selected.session);
+                }
+                u.select(.hosted_admit);
+                u.work.hosted_admit.t = .{ .input = .{ .io = lane.host.io, .selected = input.selected, .timeout_ms = input.timeout_ms, .local = input.local } };
+                u.beginWrite(&u.work.hosted_admit, input.faults);
+            },
+            .mcp_hand => |input| {
+                assert(u.lane.homes(&input.input.binding.session));
+                if (!task.validHandle(input.input.handle)) return error.InvalidActionTask;
+                u.select(.mcp_hand);
+                u.work.mcp_hand.t = .{ .input = input.input };
+                u.beginWrite(&u.work.mcp_hand, input.faults);
+            },
+            inline .mcp_input, .hosted_check, .mcp_tasks => |input, tag| {
+                u.select(@field(std.meta.Tag(Work), @tagName(tag)));
+                const job = &@field(u.work, @tagName(tag));
+                job.t = switch (tag) {
+                    .mcp_input => .{ .facts = .{ .binding = input.binding, .out = input.out }, .bytes = input.bytes },
+                    .hosted_check => blk: {
+                        const stamp = Store.stampWatch(u.lane, &input.session);
+                        break :blk .{ .binding = input, .generation = stamp.generation, .staged = stamp.staged };
+                    },
+                    .mcp_tasks => .{ .after = input.after, .page = .{ .out = input.out } },
+                    else => unreachable,
+                };
+                if (tag == .mcp_input) assert(u.lane.homes(&input.binding.session));
+                if (tag == .hosted_check) assert(u.lane.homes(&input.session));
+                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+            },
+            .publish => |input| {
+                assert(u.lane.homes(&input.session));
+                u.select(.publish);
+                u.work.publish.t = .atHome(input);
+                u.beginWrite(&u.work.publish, .{});
+            },
+            .decline => |input| {
+                u.select(.decline);
+                const job = &u.work.decline;
+                job.command = input.decision;
+                const session = job.command.session.slice();
+                assert(u.lane.host.bindToRef(session) == u.lane);
+                job.t = .{ .input = .{ .command = &job.command, .target = .{ .source = null, .action_session = try .from(session) }, .denial_reason = Store.message_denial } };
+                u.beginWrite(job, input.faults);
+            },
+            .pick_core => |capacity| {
+                u.select(.pick_core);
+                const job = &u.work.pick_core;
+                job.scratch = .{};
+                job.t = .{ .lane = u.lane, .capacity = capacity, .scratch = &job.scratch };
+                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+            },
+            .skill_context => |input| {
+                u.select(.skill_context);
+                const job = &u.work.skill_context;
+                job.t = .{ .reading = .{ .session = input.session, .allocator = input.arena }, .instructions = null };
+                if (input.reload) {
+                    const list = try input.arena.create(@import("domain/agents_md.zig").LatestList);
+                    list.* = .{ .arena = input.arena };
+                    job.t.instructions = list;
+                }
+                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+            },
+            .stop => |input| {
+                assert(u.lane.homes(&input.binding.session));
+                u.select(.stop);
+                const job = &u.work.stop;
+                job.t = .{ .input = .{ .scratch = &job.scratch, .source = .{ .model = .{ .binding = input.binding, .target = input.target } } } };
+                u.beginWrite(job, input.faults);
+            },
+            .action_read => |input| {
+                assert(u.lane.host.bindToRef(input.request.session.slice()) == u.lane);
+                u.select(.action_read);
+                const job = &u.work.action_read;
+                job.t = .{ .page = try .init(input.arena, input.request, input.out) };
+                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+            },
+            .parts => |walk| {
+                u.select(.parts);
+                const job = &u.work.parts;
+                job.t = .{ .walk = walk };
+                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+            },
+            .transcript => |input| {
+                try input.request.validate();
+                assert(input.previews.len >= input.request.limit and input.request.view == .raw);
+                assert(u.lane.host.bindToRef(input.request.session.slice()) == u.lane);
+                u.select(.transcript);
+                const job = &u.work.transcript;
+                job.t = .{ .io = u.lane.host.io, .request = input.request, .page = input.page, .previews = input.previews, .scratch = &input.workspace.scratch, .item_reads = &input.workspace.items };
+                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+            },
+            .catalog => |input| {
+                const pages = try input.arena.create(facts.Reading);
+                pages.* = .{ .selection = .{ .arena = input.arena }, .need = input.need };
+                u.select(.catalog);
+                const job = &u.work.catalog;
+                job.t = .{ .pages = pages };
+                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+            },
+            .core_write => |write| switch (write.input) {
+                inline else => |input, tag| {
+                    if (comptime @hasField(@TypeOf(input), "binding")) assert(u.lane.homes(&input.binding.session)) else assert(u.lane.homes(&input.selected.session));
+                    u.select(@field(std.meta.Tag(Work), @tagName(tag)));
+                    const job = &@field(u.work, @tagName(tag));
+                    job.t = .{ .input = input };
+                    u.beginWrite(job, write.faults);
+                },
+            },
             .arguments => |input| try u.readArguments(input.reader, input.start, input.into),
             .bash => |input| return u.pickBash(input.reservation, input.faults),
             .prepare => |prep| {
@@ -564,6 +860,22 @@ pub const Unit = struct {
     }
 
     pub const Result = union(enum) {
+        mcp_catalog: anyerror!bool,
+        mcp_refuse: anyerror!void,
+        hosted_admit: anyerror!?action.ActionAttemptAdmission,
+        mcp_input: anyerror!void,
+        hosted_check: anyerror!@import("../attempt.zig").MessageCutoff,
+        mcp_hand: anyerror!void,
+        mcp_tasks: anyerror!usize,
+        core_pick: anyerror!?action.CoreWork,
+        skill_context: anyerror!skills.ToolContext.Result,
+        catalog: anyerror!ReadCatalog.Result,
+        transcript: anyerror!void,
+        parts: anyerror!PartStep.Result,
+        stopped: anyerror!stop_action.Outcome,
+        action_read: anyerror!void,
+        core_done: anyerror!void,
+        publish: anyerror!value.Result,
         survey: anyerror!void,
         standing: struct { check: core.Launch, result: anyerror!Standing.Result },
         promote: anyerror!Control.Result,
@@ -580,6 +892,29 @@ pub const Unit = struct {
     };
 
     pub fn completion(u: *Unit) Result {
+        if (u.borrowed) |job| {
+            u.borrowed = null;
+            const failed = u.lost();
+            if (!failed) job.answer = u.localResult();
+            u.lane.finishLoan(&job.loan, if (failed) error.StoreFenced else {});
+            return .client;
+        }
+        return u.localResult();
+    }
+
+    fn hostedAdmission(u: *Unit, job: *Job(action.AdmitSelected)) !?action.ActionAttemptAdmission {
+        const answer = job.run.provenAnswer(u.lost());
+        var admitted = (answer catch null) orelse {
+            u.lane.releaseSession(job.t.input.selected.session);
+            return answer;
+        };
+        admitted.watch = job.t.watch();
+        const saved = Store.actionWatchedFrom(u.lane, admitted).?;
+        u.lane.authorize(saved);
+        return saved;
+    }
+
+    fn localResult(u: *Unit) Result {
         assert(u.idle() and u.retained.members().len <= 1);
         if (u.saving_failure) {
             u.saving_failure = false;
@@ -592,6 +927,31 @@ pub const Unit = struct {
             } } };
         }
         return switch (u.work) {
+            .mcp_catalog => |*m| .{ .mcp_catalog = m.source.finish(u.lane.host, m.run.provenAnswer(u.lost())) },
+            .hosted_admit => |*m| .{ .hosted_admit = u.hostedAdmission(m) },
+            .mcp_hand => |*m| .{ .mcp_hand = if (m.run.provenAnswer(u.lost())) u.lane.finishAttempt(.of(m.t.input.binding), null) else |err| err },
+            inline .mcp_refuse, .mcp_input, .hosted_check, .mcp_tasks => |*job, tag| @unionInit(Result, @tagName(tag), job.run.provenAnswer(u.lost())),
+            .pick_core => |*job| .{ .core_pick = job.run.answer },
+            .skill_context => |*job| answer: {
+                defer job.t.reading.deinit();
+                break :answer .{ .skill_context = job.run.answer };
+            },
+            .catalog => |*job| .{ .catalog = job.run.answer },
+            .transcript => |*job| answer: {
+                defer job.t.deinit();
+                break :answer .{ .transcript = job.run.answer };
+            },
+            .parts => |*job| .{ .parts = job.run.answer },
+            .stop => |*job| .{ .stopped = if (job.run.provenAnswer(u.lost())) |reply| answer: {
+                if (reply.model == .selected or reply.model == .pending) core.announce(u.lane, .control);
+                break :answer reply.model;
+            } else |err| err },
+            .decline => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |reply| {
+                _ = Store.noteControl(u.lane, reply);
+            } else |err| err },
+            .action_read => |*job| .{ .action_read = job.run.answer },
+            inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |_| {} else |err| err },
+            .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },
             .failure => unreachable,
             .survey => |*s| .{ .survey = s.result },
             .standing => |*s| .{ .standing = .{ .check = s.t.check, .result = s.run.answer } },
@@ -704,6 +1064,14 @@ pub const Unit = struct {
         const lane = u.lane;
         const caller = lane.takeLoan() orelse return false;
         switch (caller.kind) {
+            .transcript => {
+                const job: *TranscriptLoan = @fieldParentPtr("loan", caller);
+                _ = u.submit(job.request) catch |err| {
+                    lane.finishLoan(caller, err);
+                    return true;
+                };
+                u.borrowed = job;
+            },
             .mail => {
                 u.select(.mail);
                 const hop: *@import("mail_round.zig").Hop = @alignCast(@fieldParentPtr("loan", caller));
@@ -957,7 +1325,7 @@ pub const Unit = struct {
     fn afterRun(u: *Unit) enum { continue_mail, read, save } {
         return switch (u.work) {
             .mail => |hop| if (hop.writes()) .save else if (hop.continueLoan()) .continue_mail else .read,
-            .page, .query, .standing, .read, .prepare => .read,
+            .page, .query, .standing, .read, .prepare, .pick_core, .catalog, .skill_context, .transcript, .parts, .action_read, .mcp_input, .hosted_check, .mcp_tasks => .read,
             else => .save,
         };
     }

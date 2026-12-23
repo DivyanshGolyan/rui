@@ -329,6 +329,7 @@ pub const Reading = struct {
 };
 
 pub const Ready = struct {
+    parked: ?*ready_set.Parked = null,
     set: ready_set.ReadySet = .empty,
     through: ?u64 = null,
     rebuilds: u64 = 0,
@@ -375,6 +376,21 @@ pub const Ready = struct {
 
     pub fn orderAdmissions(ready: *Ready, order: ?*const ready_set.RecoveryOrder) void {
         ready.set.orderAdmissions(order);
+    }
+
+    pub fn park(ready: *Ready, entry: *ready_set.Parked, session: change_ring.Id) void {
+        entry.* = .{ .session = session, .next = ready.parked };
+        ready.parked = entry;
+    }
+
+    pub fn takeReady(ready: *Ready, comptime returned: fn (*ready_set.Parked) bool) ?*ready_set.Parked {
+        var next = &ready.parked;
+        while (next.*) |entry| : (next = &entry.next) {
+            if (!returned(entry)) continue;
+            next.* = entry.next;
+            return entry;
+        }
+        return null;
     }
 
     pub fn modelsReady(ready: *const Ready) usize {
@@ -508,7 +524,7 @@ pub const Ready = struct {
 
     pub fn answers(ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
         return .{
-            .call = if (capacity) |open| ready.set.pickAction(openLanes(open)) else null,
+            .call = if (capacity) |open| ready.set.pickAvailable(openLanes(open), ready.parked) else null,
             .declined = ready.set.pickDeclined(),
             .message = if (ready.set.pickModel(if (paused) .open_turn_message else .message, admitted(gate))) |pick| pick.session else null,
             .continuation = if (ready.set.pickModel(.continuation, admitted(gate))) |pick| pick.session else null,

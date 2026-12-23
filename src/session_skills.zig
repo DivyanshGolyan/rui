@@ -60,11 +60,20 @@ pub fn capture(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocato
         error.SessionNotFound => return unknownSession(),
         else => return err,
     };
+    return captureFrom(allocator, scratch_allocator, io, state.workspace.slice(), state.catalog, request, home, .{ .stored = .{ .store = store, .session = session } });
+}
+
+const Instructions = union(enum) {
+    stored: struct { store: *storage.Store, session: []const u8 },
+    latest: []const storage.AgentsMdLatest,
+};
+
+pub fn captureFrom(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, workspace: []const u8, advertised: catalog.Catalog, request: *const protocol.SkillRequest, home: ?[]const u8, instructions: Instructions) !Capture {
     switch (request.operation) {
         .invoke => {
             const requested_name = request.name orelse return .{ .failed = .{ .code = .unknown_skill, .bytes = "Skill invocation requires a name." } };
             const name = requested_name.slice();
-            const selected = for (state.catalog.entries) |entry| {
+            const selected = for (advertised.entries) |entry| {
                 if (std.mem.eql(u8, entry.name, name)) break entry;
             } else return .{ .failed = .{ .code = .unknown_skill, .bytes = "No advertised skill has that name. Reload skills to refresh the catalog." } };
             const bytes = catalog.invocation(allocator, io, selected) catch |err| switch (err) {
@@ -74,16 +83,19 @@ pub fn capture(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocato
             return .{ .invocation = bytes };
         },
         .reload => {
-            const found = try reloadCatalog(allocator, scratch_allocator, io, state, home);
+            const found = try reloadCatalog(allocator, scratch_allocator, io, workspace, home);
             if (found == .failed) return found;
-            const agents_md = try agents_md_chain.changed(allocator, scratch_allocator, io, store, session) orelse return unknownSession();
+            const agents_md = switch (instructions) {
+                .stored => |source| try agents_md_chain.changed(allocator, scratch_allocator, io, source.store, source.session) orelse return unknownSession(),
+                .latest => |latest| try agents_md_chain.changedSince(allocator, scratch_allocator, io, latest),
+            };
             return .{ .reload = .{ .catalog = found.reload.catalog, .agents_md = agents_md } };
         },
     }
 }
 
-pub fn reloadCatalog(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, state: *const storage.Store.SkillsState, home: ?[]const u8) !Capture {
-    const found = catalog.discoverWithScratch(allocator, scratch_allocator, io, state.workspace.slice(), home) catch |err| switch (err) {
+pub fn reloadCatalog(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, workspace: []const u8, home: ?[]const u8) !Capture {
+    const found = catalog.discoverWithScratch(allocator, scratch_allocator, io, workspace, home) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failed = .{ .code = .skills_unavailable, .bytes = try std.fmt.allocPrint(allocator, "Rui could not reload skills: {s}. The previous catalog is unchanged.", .{@errorName(err)}) } },
     };

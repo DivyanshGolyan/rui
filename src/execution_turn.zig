@@ -53,7 +53,7 @@ fn served(preference: *[4]Kind, index: usize) void {
 }
 
 pub const HomeTurns = struct {
-    pub const Class = enum { client, completion, preparation, recovery, survey, message_read, continuation_read, admission };
+    pub const Class = enum { client, completion, preparation, recovery, survey, message_read, continuation_read, admission, core, mcp, task_discovery, relist, local };
     const classes = std.enums.values(Class);
     first: usize = 0,
     preference: [4]Kind = initial_preference,

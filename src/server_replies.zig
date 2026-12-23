@@ -238,7 +238,7 @@ pub const Client = struct {
             },
             .skills => {
                 client.reload = try alloc.create(store_module.CapturedSkill);
-                client.reload.?.* = try skill_owner.reloadCatalog(alloc, replies.allocator, replies.io, result.skills, replies.bash_home);
+                client.reload.?.* = try skill_owner.reloadCatalog(alloc, replies.allocator, replies.io, result.skills.workspace.slice(), replies.bash_home);
                 if (client.reload.?.* == .reload) return request.submitRead(.{ .latest = session });
             },
             .latest => client.reload.?.reload.agents_md = try agents_md.changedSince(alloc, replies.allocator, replies.io, result.latest),
