@@ -196,7 +196,7 @@ class PrepushTest(unittest.TestCase):
             self.assertIn("generated files", full(["src/protocol.zig"]))
             self.assertNotIn("generated files", full(["src/Root.zig"]))
             self.assertIn("generated files", full(["openapi.json"]))
-            self.assertNotIn("generated files", self.commands(["openapi.json"]), "default feedback compiles no Zig")
+            self.assertNotIn("generated files", self.commands(["openapi.json"]), "default feedback builds no Zig but deep-modules")
 
     def test_core_boundary_runs_only_in_full_feedback(self):
         graph = select_tests.tree_graph()
@@ -211,7 +211,7 @@ class PrepushTest(unittest.TestCase):
                         if mode == "full":
                             self.assertEqual(commands["core boundary"], expected)
                         else:
-                            self.assertNotIn("core boundary", commands, "default feedback compiles no Zig")
+                            self.assertNotIn("core boundary", commands, "default feedback builds no Zig but deep-modules")
                 for path in ("src/server.zig", "docs/example.md", "tests/ci/prepush.py"):
                     with self.subTest(mode=mode, path=path):
                         self.assertNotIn("core boundary", dict(prepush.checks([path], AVAILABLE, "BASE", mode)))
@@ -254,6 +254,77 @@ class PrepushTest(unittest.TestCase):
         self.assertNotIn("deep-modules allowance", self.commands(["docs/example.md"]))
         policy = (Path(__file__).resolve().parents[2] / ".github/actions/policy/checks.sh").read_text()
         self.assertIn(" python3 -B tests/ci/deep_modules_allowance.py\n", policy)
+
+    def test_default_feedback_builds_zig_only_for_a_deep_modules_input(self):
+        lint = ["zig", "build", "deep-modules", "--summary", "line"]
+        cases = {
+            "src/store.zig": True,
+            "src/store/rsql.zig": True,
+            "tests/ci/deep_modules.allow": True,
+            "tests/ci/deep_modules/Lints.zig": True,
+            "build/deep_modules.zig": True,
+            "build.zig": True,
+            "build/unit.zig": False,
+            "tests/ci/prepush.py": False,
+            "tests/integration/activity_integration.py": False,
+            "docs/example.md": False,
+        }
+        for path, runs in cases.items():
+            for mode in ("default", "quick", "full"):
+                with self.subTest(path=path, mode=mode):
+                    self.file(path)
+                    planned = list(prepush.checks([path], AVAILABLE, "BASE", mode))
+                    commands = dict(planned)
+                    self.assertEqual(commands.get("deep-modules"), lint if runs else None)
+                    builds = [command for _, command in planned
+                              if isinstance(command, list) and command[:2] == ["zig", "build"]]
+                    if mode != "full":
+                        self.assertEqual(builds, [lint] if runs else [])
+                    else:
+                        self.assertEqual(sum("deep-modules" in command for command in builds), int(runs))
+
+    def test_edits_select_the_tree_checks_that_read_them(self):
+        locality = ("test_host_start_locality.py", "*")
+        temporary = ("test_harness_contracts.py", "TemporaryDirectoryTest")
+        live = ("test_prepush.py",
+                "PrepushTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other")
+        graph = {("test_selection.py", f"SelectionTest.{name}") for name in (
+            "test_bash_lifecycle_values_keep_portable_checks",
+            "test_every_functional_core_selects_the_boundary_check",
+            "test_native_conformance_dependencies_keep_live_mysql",
+            "test_registered_cores_reach_only_unit_roots_unless_a_fixture_names_them",
+            "test_store_code_imports_no_protocol",
+            "test_store_tests_reach_no_client_reply_decoder",
+            "test_store_tests_reach_no_store_caller",
+            "test_unit_roots_follow_store_imports")}
+        policy = {("test_selection.py", f"SelectionTest.{name}") for name in (
+            "test_ci_test_methods_cannot_silently_replace_another_check",
+            "test_each_policy_self_check_is_selected_by_every_module_it_imports")}
+        stdin = ("test_harness_contracts.py", "ChildInputTest.test_no_fixture_closes_a_child_stdin_itself")
+        imports = ("test_harness_contracts.py", "FixtureImportTest.test_no_fixture_module_imports_another")
+        entry = ("test_harness_contracts.py",
+                 "FixtureEntryTest.test_every_fixture_entry_refuses_root_before_it_starts")
+        every = {locality, temporary, live, stdin, imports, entry, *graph, *policy}
+        sources = {locality, temporary, live, *graph}
+        fixtures = {stdin, imports, entry}
+        cases = {
+            "src/server.zig": sources,
+            "src/server_execution.zig": sources,
+            "src/store/wire/mysql_connection.zig": sources,
+            "tests/ci/select_tests.py": {live, *graph, *policy},
+            "tests/ci/build_files.py": {live, *graph, *policy},
+            "build/unit.zig": {live, imports, *graph},
+            "tests/ci/pr_shape.py": policy,
+            "tests/integration/new_integration.py": fixtures,
+            "tests/integration/new_integration.sh": fixtures,
+            "tests/qualification/direct-pty/run.py": {imports, entry},
+            "research/probe.py": {imports},
+            "docs/example.md": set(),
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                selected = {(module, test) for module, tests in prepush.policy_tests([path]).items() for test in tests}
+                self.assertEqual(selected & every, expected)
 
     def test_comment_lint_runs_for_its_inputs(self):
         comments_command = [sys.executable, "-B", "tests/ci/comments.py", "--base", "BASE"]
