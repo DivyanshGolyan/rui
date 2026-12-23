@@ -4780,7 +4780,7 @@ test "store.mysql saved read loans return action pages, proposal bytes and resul
     const original = @import("../protocol.zig").contentDigest("original");
     inline for (.{
         "UPDATE content SET form=1 WHERE digest=?1",
-        "UPDATE content SET form=0,byte_length=0,head='' WHERE digest=?1",
+        "UPDATE content SET form=0,byte_length=0,head=NULL WHERE digest=?1",
     }) |damage| {
         try testing.exec(&storage, damage, .{testing.Blob{ .bytes = &original }});
         var used = std.atomic.Value(u64).init(0);
@@ -4847,8 +4847,8 @@ test "store.mysql damaged bytes read through an active lane refuse a reply and f
                 while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
             }
             if (consumer == .host) {
-                try std.testing.expect(std.meta.isError(client.result));
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectError(if (damage == .digest) error.CorruptStore else error.ContentNotFound, client.result);
+                try std.testing.expectEqual(damage == .digest, storage.isFenced());
                 break;
             }
             try std.testing.expectError(error.SessionDamaged, client.result);
