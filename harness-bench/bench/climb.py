@@ -57,8 +57,7 @@ def verdict(runs):
 
 
 def bracket(verdicts):
-    failed = min((agents for agents, one in verdicts.items() if one == ('fail', True)), default=math.inf)
-    held = max((agents for agents, one in verdicts.items() if one == ('pass', True) and agents < failed), default=0)
+    held = max((agents for agents, one in verdicts.items() if one == ('pass', True)), default=0)
     ceiling = min((agents for agents, (outcome, _) in verdicts.items() if outcome == 'fail' and agents > held),
                   default=None)
     best = max((agents for agents, (outcome, _) in verdicts.items()
@@ -81,7 +80,8 @@ def hold_state(results, top):
     if not find:
         raise ValueError('no finished find run')
     holds = [result for result in results
-             if result['hold'] and result['seed'] in SEEDS and len(result['levels_planned']) == 1]
+             if result['hold'] and result['seed'] in SEEDS and len(result['levels_planned']) == 1
+             and result['levels_planned'][0] <= top]
     done = [result for result in holds if result['outcome'] != 'invalid']
     counts = by_count(done)
     verdicts = {agents: verdict(runs) for agents, runs in counts.items()}

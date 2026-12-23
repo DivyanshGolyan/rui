@@ -115,23 +115,25 @@ class ClimbTest(unittest.TestCase):
             again.append(one)
         self.assertEqual(climb.score(again), score)
 
-    def test_settled_counts_beat_single_ones_and_the_lower_failure_wins(self):
+    def test_settled_counts_beat_single_ones_and_the_highest_settled_pass_wins(self):
         def held(seed, agents, outcome):
             return result(seed, [agents], outcome, rule='delay' if outcome == 'fail' else None)
 
         fail_200 = [held(A, 200, 'fail'), held(B, 200, 'fail')]
         cases = (
             ('a single failure under a settled pass', [held(A, 100, 'fail'), held(B, 190, 'pass'),
-                                                       held(C, 190, 'pass'), *fail_200], 190),
+                                                       held(C, 190, 'pass'), *fail_200], 190, 200),
             ('a single pass over a settled failure', [held(A, 190, 'pass'), held(B, 190, 'pass'),
-                                                      held(A, 300, 'pass'), *fail_200], 190),
+                                                      held(A, 300, 'pass'), *fail_200], 190, 200),
             ('a settled pass over a settled failure', [held(A, 190, 'pass'), held(B, 190, 'pass'),
-                                                       held(A, 300, 'pass'), held(B, 300, 'pass'), *fail_200], 190),
+                                                       held(A, 300, 'pass'), held(B, 300, 'pass'), *fail_200], 300, None),
+            ('a settled pass above --max', [held(A, 190, 'pass'), held(B, 190, 'pass'),
+                                            held(A, 400, 'pass'), held(B, 400, 'pass'), *fail_200], 190, 200),
         )
-        for name, holds_done, expected in cases:
+        for name, holds_done, expected, broke_at in cases:
             with self.subTest(name):
-                score = climb.score([found(225, 338), *holds_done])
-                self.assertEqual((score['score'], score['broke_at']), (expected, 200), score)
+                score = climb.score([found(225, 338), *holds_done], 300)
+                self.assertEqual((score['score'], score['broke_at']), (expected, broke_at), score)
 
     def test_a_find_within_half_of_the_limit_needs_at_most_seven_holds(self):
         for limit in (7, 99, 100, 149, 1000, 2281):
