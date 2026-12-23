@@ -158,13 +158,13 @@ test "Page selectHome partitions a page across homes without losing or reorderin
     }
 }
 
-pub fn queueDerived(r: anytype, heads: []const rsql.SessionHead, derived: *CheckHeads.Scratch) void {
+pub fn queueDerived(r: anytype, heads: []const rsql.SessionHead, derived: *Scratch) void {
     var ids: [Page.capacity]change_ring.Id = undefined;
     for (heads, ids[0..heads.len]) |head, *id| id.* = head.ref;
     derived.queue(r, ids[0..heads.len]);
 }
 
-pub fn applyDerived(r: anytype, heads: []const rsql.SessionHead, derived: *CheckHeads.Scratch) !void {
+pub fn applyDerived(r: anytype, heads: []const rsql.SessionHead, derived: *Scratch) !void {
     for (heads, 0..) |head, index| {
         const state = derived.head(index) orelse return error.CorruptStore;
         (try r.positions(head)).derived(state);
@@ -172,46 +172,7 @@ pub fn applyDerived(r: anytype, heads: []const rsql.SessionHead, derived: *Check
     }
 }
 
-pub const CheckHeads = struct {
-    pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .unchecked = .{.always}, .derived = .{.always} });
-    pub const round_budget = 3;
-    pub const commit: transition.Commit = .transaction;
-    pub const scans_sessions: transition.Scan = .opening;
-    pub const begin: ?rounds.At = .unchecked;
-    pub const Scratch = session_facts.Derived(per_access);
-    pub const Input = struct { after: []const u8, derived: *Scratch };
-    pub const Result = ?change_ring.Id;
-    pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = error{};
-    pub const Declined = error{};
-
-    input: Input,
-    page: Page = .{},
-
-    pub fn step(t: *CheckHeads, r: *transition.Round(CheckHeads), ran: ?rounds.At) !transition.Next(CheckHeads) {
-        const at = ran orelse {
-            r.readEach(unchecked, .{ .after = t.input.after, .idle = session_state.detail.idle_text }, Page.capacity, &t.page);
-            return .{ .round = .unchecked };
-        };
-        switch (at) {
-            .unchecked => {
-                if (t.page.count == 0) return .{ .done = t.committed() };
-                for (t.page.heads()) |head| r.discovered(&head.ref);
-                queueDerived(r, t.page.heads(), t.input.derived);
-                return .{ .round = .derived };
-            },
-            .derived => {
-                try applyDerived(r, t.page.heads(), t.input.derived);
-                return .commit;
-            },
-        }
-    }
-
-    pub fn committed(t: *const CheckHeads) Result {
-        return t.page.after();
-    }
-};
+pub const Scratch = session_facts.Derived(per_access);
 
 pub const ReadPage = struct {
     pub const path: transition.Path = .edge;
@@ -242,7 +203,7 @@ pub const RepairPage = struct {
     pub const commit: transition.Commit = .transaction;
     pub const scans_sessions: transition.Scan = .opening;
     pub const begin: ?rounds.At = .derived;
-    pub const Input = struct { selected: []const rsql.SessionHead, derived: *CheckHeads.Scratch };
+    pub const Input = struct { selected: []const rsql.SessionHead, derived: *Scratch };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};

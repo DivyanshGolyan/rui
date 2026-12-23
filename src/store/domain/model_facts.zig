@@ -308,6 +308,7 @@ pub const Save = struct {
     input: Input,
     known: Existing = .{},
     previous: ?Source = null,
+    written: usize = 0,
 
     pub fn step(t: *Save, r: *transition.Round(Save), ran: ?rounds.At) !transition.Next(Save) {
         if (ran == null) {
@@ -318,7 +319,8 @@ pub const Save = struct {
         }
         const generation = std.math.add(u64, if (t.previous) |p| p.generation else 0, 1) catch return error.CorruptStore;
         const capacity = @import("../pass_plan.zig").capacity(.write);
-        const page = if (r.batchesContent()) t.input.entries[0..@min(t.input.entries.len, capacity)] else t.input.entries;
+        const rest = t.input.entries[t.written..];
+        const page = if (r.batchesContent()) rest[0..@min(rest.len, capacity)] else rest;
         for (page) |entry| {
             const args: FactArgs = .{
                 .provider = entry.provider,
@@ -332,7 +334,7 @@ pub const Save = struct {
             if (old.*) r.write(update_fact, args) else r.write(insert_fact, args);
             old.* = true;
         }
-        t.input.entries = t.input.entries[page.len..];
+        t.written += page.len;
         if (r.batchesContent() and page.len + 2 > capacity) return .{ .round = .entries };
         const args: SourceArgs = .{ .etag = t.input.etag, .generation = generation, .origin = t.input.origin };
         r.write(update_source, args);

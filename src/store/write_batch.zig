@@ -239,16 +239,12 @@ pub fn executeFinish(host: anytype, plan: FinishPlan) bool {
     const outcome: anyerror!void = if (plan.result == .commit) host.finishCommit() else {};
     return endFinish(host, plan, outcome);
 }
-pub fn closed(s: State) bool {
-    return s == .saved;
-}
 pub fn admits(s: State) bool {
     return s != .lost;
 }
 pub const Group = struct {
     batches: bool,
     observed: bool,
-    foreign_waiting: bool,
     fenced: bool,
     bytes: u64,
     announcements: u8,
@@ -260,27 +256,22 @@ pub const CommitCause = enum(u8) {
     unbatched,
     fenced,
     observed_write,
-    waiting_writer,
     alone,
     announcement,
     byte_cap,
-    queue_observation,
+    observation,
     settle,
     action_handoff,
     model_handoff,
-    pass_idle,
+    group_idle,
     explicit_close,
     retry,
-    pass_cap,
-    pass_ending,
-    pass_redo,
 };
 
 pub fn barrier(g: Group) ?CommitCause {
     if (!g.batches) return .unbatched;
     if (g.fenced) return .fenced;
     if (g.observed) return .observed_write;
-    if (g.foreign_waiting) return .waiting_writer;
     if (g.alone) return .alone;
     if (g.announcements != 0) return .announcement;
     if (g.bytes >= group_bytes_cap) return .byte_cap;
@@ -290,7 +281,7 @@ pub fn maybeCommitsWithWrites(s: State, engine_armed: bool) bool {
     return engine_armed and s == .first;
 }
 pub fn commitsWithWrites(s: State, engine_armed: bool, g: Group) bool {
-    return maybeCommitsWithWrites(s, engine_armed) and !g.foreign_waiting and barrier(g) != null;
+    return maybeCommitsWithWrites(s, engine_armed) and barrier(g) != null;
 }
 pub fn holds(s: State, g: Group) bool {
     return switch (s) {
@@ -904,17 +895,16 @@ test "SH-93 plan outputs and probe decisions" {
 }
 
 test "SH-94 a lone write commits with its message and a batch announces after its commit" {
-    const cases = [_]struct { state: State, closed: bool, admits: bool, defer_announcement: bool, commits_armed: bool, outlived: bool = false }{
-        .{ .state = .none, .closed = false, .admits = true, .defer_announcement = false, .commits_armed = false },
-        .{ .state = .ready, .closed = false, .admits = true, .defer_announcement = true, .commits_armed = false },
-        .{ .state = .first, .closed = false, .admits = true, .defer_announcement = true, .commits_armed = true },
-        .{ .state = open_fresh, .closed = false, .admits = true, .defer_announcement = true, .commits_armed = false },
-        .{ .state = .{ .open = .{ .savepoint = true, .outlived = true } }, .closed = false, .admits = true, .defer_announcement = true, .commits_armed = false, .outlived = true },
-        .{ .state = .saved, .closed = true, .admits = true, .defer_announcement = true, .commits_armed = false },
-        .{ .state = .lost, .closed = false, .admits = false, .defer_announcement = true, .commits_armed = false },
+    const cases = [_]struct { state: State, admits: bool, defer_announcement: bool, commits_armed: bool, outlived: bool = false }{
+        .{ .state = .none, .admits = true, .defer_announcement = false, .commits_armed = false },
+        .{ .state = .ready, .admits = true, .defer_announcement = true, .commits_armed = false },
+        .{ .state = .first, .admits = true, .defer_announcement = true, .commits_armed = true },
+        .{ .state = open_fresh, .admits = true, .defer_announcement = true, .commits_armed = false },
+        .{ .state = .{ .open = .{ .savepoint = true, .outlived = true } }, .admits = true, .defer_announcement = true, .commits_armed = false, .outlived = true },
+        .{ .state = .saved, .admits = true, .defer_announcement = true, .commits_armed = false },
+        .{ .state = .lost, .admits = false, .defer_announcement = true, .commits_armed = false },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.closed, closed(case.state));
         try std.testing.expectEqual(case.admits, admits(case.state));
         try std.testing.expectEqual(case.defer_announcement, defersAnnouncement(case.state));
         try std.testing.expectEqual(case.outlived, outlived(case.state));
@@ -929,15 +919,15 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
     var held: usize = 0;
     var inline_commits: usize = 0;
     for (all_states) |s| for ([_]bool{ false, true }) |batches|
-        for ([_]bool{ false, true }) |observed| for ([_]bool{ false, true }) |foreign| for ([_]bool{ false, true }) |fenced|
+        for ([_]bool{ false, true }) |observed| for ([_]bool{ false, true }) |fenced|
             for (byte_counts) |bytes| for ([_]u8{ 0, 1, 64 }) |announcements| for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |alone| {
-                const g: Group = .{ .batches = batches, .observed = observed, .foreign_waiting = foreign, .fenced = fenced, .bytes = bytes, .announcements = announcements, .alone = alone };
-                const wants_open = batches and !observed and !foreign and !fenced and !alone and
+                const g: Group = .{ .batches = batches, .observed = observed, .fenced = fenced, .bytes = bytes, .announcements = announcements, .alone = alone };
+                const wants_open = batches and !observed and !fenced and !alone and
                     announcements == 0 and bytes < group_bytes_cap;
-                const cause: ?CommitCause = if (!batches) .unbatched else if (fenced) .fenced else if (observed) .observed_write else if (foreign) .waiting_writer else if (alone) .alone else if (announcements > 0) .announcement else if (bytes >= group_bytes_cap) .byte_cap else null;
+                const cause: ?CommitCause = if (!batches) .unbatched else if (fenced) .fenced else if (observed) .observed_write else if (alone) .alone else if (announcements > 0) .announcement else if (bytes >= group_bytes_cap) .byte_cap else null;
                 try std.testing.expectEqual(cause, barrier(g));
                 const want_hold = s == .open and !savepointOf(s) and wants_open;
-                const want_inline = armed and s == .first and !foreign and !wants_open;
+                const want_inline = armed and s == .first and !wants_open;
                 std.testing.expectEqual(want_hold, holds(s, g)) catch |err| {
                     std.debug.print("SH-199 hold state={any} group={any}\n", .{ s, g });
                     return err;
@@ -967,7 +957,6 @@ fn groupFactsForTesting(overrides: struct { batches: bool, bytes: u64 = 0 }) Gro
     return .{
         .batches = overrides.batches,
         .observed = false,
-        .foreign_waiting = false,
         .fenced = false,
         .bytes = overrides.bytes,
         .announcements = 0,

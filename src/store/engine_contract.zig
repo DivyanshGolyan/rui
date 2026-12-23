@@ -862,7 +862,7 @@ fn planHeldRollback(case: *store_testing.Case) !void {
     const inputs = [_]T.Input{ .{ .session = seed.sessions[0] }, .{ .session = seed.sessions[1] } };
     var answers: [2]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
     var fault: PlanFailure = .{ .storage = storage, .kind = .count, .faults = 1 };
-    const deferral = storage.queue().deferOnThisThread();
+    const deferral = storage.queue().groupForTesting();
     defer deferral.end();
     try configureInPass(storage, workspace, 0);
     const set = try storage.durableTicket();
@@ -884,7 +884,7 @@ fn planHeldRollback(case: *store_testing.Case) !void {
         try std.testing.expectEqual(1, selected.len);
         try std.testing.expect(answers[i].verdict == .committed);
     }
-    try storage.closePass(.idle);
+    try storage.closeGroup();
     try std.testing.expect(try storage.commandExists("pass-0"));
     for (inputs, answers) |input, answer| {
         const session: []const u8 = &input.session;
@@ -907,7 +907,7 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
     const inputs = [_]T.Input{ .{ .session = seed.sessions[0] }, .{ .session = seed.sessions[1] } };
     var answers: [2]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
-    const deferral = storage.queue().deferOnThisThread();
+    const deferral = storage.queue().groupForTesting();
     defer deferral.end();
     try configureInPass(storage, workspace, 0);
     _ = try storage.dispatchWork(false, capacity);
@@ -942,7 +942,7 @@ fn settleCommitCarriesTheRead(case: *store_testing.Case, drop: @FieldType(Mysql.
     const queries = &state.connection.queries;
     const session: []const u8 = &seed.sessions[0];
     var found: Bounded(protocol.max_workspace_bytes) = .{ .len = 0 };
-    const deferral = storage.queue().deferOnThisThread();
+    const deferral = storage.queue().groupForTesting();
     if (surveyed) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try configureInPass(storage, workspace, 0);
     deferral.end();
@@ -2684,7 +2684,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     try opening.readPage(storage, "", &head_page);
     try meter.stop(.readPage);
     try std.testing.expect(head_page.count != 0);
-    var derived: @import("domain/head_derivation.zig").CheckHeads.Scratch = undefined;
+    var derived: @import("domain/head_derivation.zig").Scratch = undefined;
     meter.start();
     try opening.deriveSelected(storage, storage.bind(), head_page.heads(), &derived);
     try meter.stop(.deriveSelected);
@@ -3648,23 +3648,14 @@ fn sh2_store_mysql_live_a_batch_that_loses(converted: bool) !void {
     try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
     const state = storage.testingLane().engineOf().mysql.state;
-    const Writer = struct {
-        result: anyerror!void = {},
-        fn write(self: *@This(), s: *mt.Store, id: u64) void {
-            self.result = s.queue().write(mt.insertHeld, s.testingLane(), .{id});
+    const Pair = struct {
+        fn write(lane: *store_core.Lane) !void {
+            try mt.insertHeld(lane, 9000300);
+            try mt.insertHeld(lane, 9000301);
         }
     };
-    storage.queue().borrow();
-    var writers: [2]Writer = .{ .{}, .{} };
-    var threads: [2]std.Thread = undefined;
-    for (&threads, &writers, 0..) |*thread, *writer, index| {
-        thread.* = try std.Thread.spawn(.{}, Writer.write, .{ writer, &storage, 9000300 + index });
-        @import("queue.zig").waitQueued(storage.queue(), index + 1);
-    }
     state.testing_drop = .next_pass;
-    storage.queue().release();
-    for (threads) |thread| thread.join();
-    for (writers) |writer| try writer.result;
+    try storage.queue().write(Pair.write, storage.testingLane(), .{});
     try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
     try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(u64, 2), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000300,9000301)", .{}));
@@ -3724,17 +3715,17 @@ fn surveyLostAfter(converted: bool, lanes: u8) !void {
         const multi = storage.lanes().len > 1;
         _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
         if (grouped) {
-            const deferral = storage.queue().deferOnThisThread();
+            const deferral = storage.queue().groupForTesting();
             defer deferral.end();
             try storage.queue().write(mt.insertHeld, storage.testingLane(), .{id});
             try std.testing.expect(engineOf(storage.testingLane()).mysql.inTransaction());
             state.testing_drop = .after_commit_answer;
-            if (multi) try storage.closePass(.idle) else try std.testing.expectError(error.StoreFenced, storage.closePass(.idle));
+            if (multi) try storage.closeGroup() else try std.testing.expectError(error.StoreFenced, storage.closeGroup());
         } else {
             state.testing_drop = .after_commit_answer;
             if (multi) {
                 try storage.queue().write(mt.insertHeld, storage.testingLane(), .{id});
-                try storage.closePass(.idle);
+                try storage.closeGroup();
             } else if (storage.queue().write(mt.insertHeld, storage.testingLane(), .{id})) |_| return error.TestUnexpectedResult else |_| {}
         }
         if (multi) {
@@ -4359,20 +4350,6 @@ fn expectGroupCommit(state: *Mysql.State, cause: ?write_batch.CommitCause) !void
     if (cause != .observed_write) try std.testing.expectEqual(0, counters.inline_commits);
 }
 
-fn finishWithWaitingWriter(lane: *store_core.Lane) !void {
-    const storage = lane.host;
-    const queue = storage.queue();
-    try std.testing.expect(queue.head == null and queue.tail == null);
-    var writer: @import("queue.zig").Queue.Job = .{ .context = lane, .own = false, .run = null };
-    queue.head = &writer;
-    queue.tail = &writer;
-    defer {
-        queue.head = null;
-        queue.tail = null;
-    }
-    try std.testing.expect(queue.batch.finish(lane, true));
-}
-
 fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4382,13 +4359,12 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
     var root: [protocol.max_store_bytes]u8 = undefined;
     const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
     const batches = case.engine == .mysql;
-    const Closer = enum { pass_boundary, cap, ending, redo, durability_ticket, settle, waiting_writer };
+    const Closer = enum { durability_ticket, settle };
     var configured: usize = 0;
     for (std.meta.tags(Closer)) |closer| {
-        if (!batches and closer == .waiting_writer) continue;
         if (batches) engineOf(storage.testingLane()).mysql.state.testing_metrics = .{};
         {
-            const deferral = storage.queue().deferOnThisThread();
+            const deferral = storage.queue().groupForTesting();
             defer deferral.end();
             for (0..3) |_| {
                 try configureInPass(&storage, workspace, configured);
@@ -4398,22 +4374,6 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
                 try std.testing.expect(engineOf(storage.testingLane()).groupBytes() < write_batch.group_bytes_cap);
             }
             const cause: write_batch.CommitCause = switch (closer) {
-                .pass_boundary => blk: {
-                    try storage.closePass(.idle);
-                    break :blk .pass_idle;
-                },
-                .cap => blk: {
-                    try storage.closePass(.cap);
-                    break :blk .pass_cap;
-                },
-                .ending => blk: {
-                    try storage.closePass(.ending);
-                    break :blk .pass_ending;
-                },
-                .redo => blk: {
-                    try storage.closePass(.redo);
-                    break :blk .pass_redo;
-                },
                 .durability_ticket => blk: {
                     const set = try storage.durableTicket();
                     try std.testing.expectEqual(@as(u8, 1), set.len);
@@ -4429,10 +4389,6 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
                 .settle => blk: {
                     try storage.settle();
                     break :blk .settle;
-                },
-                .waiting_writer => blk: {
-                    try storage.queue().runSettled(finishWithWaitingWriter, storage.testingLane(), .{});
-                    break :blk .waiting_writer;
                 },
             };
             if (batches) try expectGroupCommit(engineOf(storage.testingLane()).mysql.state, cause);
@@ -4453,7 +4409,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
     }
 }
 
-test "SH-201 a pass of Accesses shares one MySQL transaction, which a settle or the pass boundary commits, and which a ticket waits for" {
+test "SH-201 an offline group shares one MySQL transaction until settlement or explicit close" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh201_a_pass_of_accesses_shares_one_transaction(case);
@@ -4468,7 +4424,7 @@ fn expectMysqlShutdown(drop: Drop, close_group_first: bool) !void {
     try mt.openLive(&storage, &tmp);
     {
         errdefer storage.close() catch |err| std.debug.print("Store cleanup failed: {s}\n", .{@errorName(err)});
-        const deferral = storage.queue().deferOnThisThread();
+        const deferral = storage.queue().groupForTesting();
         defer deferral.end();
         var root: [protocol.max_store_bytes]u8 = undefined;
         try configureInPass(&storage, root[0..try tmp.dir.realPath(std.testing.io, &root)], 0);
@@ -4512,7 +4468,7 @@ fn sh202_store_mysql_live_a_lost_group_commit() !void {
         const state = engineOf(storage.testingLane()).mysql.state;
         state.testing_metrics = .{};
         const seq = state.commit_seq;
-        const deferral = storage.queue().deferOnThisThread();
+        const deferral = storage.queue().groupForTesting();
         defer deferral.end();
         var configured: usize = 0;
         var ticket: ?store_core.TicketSet = null;
@@ -4588,7 +4544,7 @@ fn sh204_a_held_write_carries_the_survey() !void {
     const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
     const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
     const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
-    const deferral = storage.queue().deferOnThisThread();
+    const deferral = storage.queue().groupForTesting();
     defer deferral.end();
     try configureInPass(&storage, workspace, 0);
     try std.testing.expect(engineOf(storage.testingLane()).inTransaction());

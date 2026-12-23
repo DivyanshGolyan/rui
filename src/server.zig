@@ -520,7 +520,7 @@ const Intake = struct {
 
         fn prepare(self: *Exchange) !void {
             const reply = try self.ensureReply();
-            if (!self.owner.replies.supportsGeneralRequests() and self.client == null) {
+            if (self.owner.replies.live and self.client == null) {
                 self.client = .init(self.owner.replies, .{ .context = self.owner, .notify = notifyIntake });
             }
             defer if (self.client == null or !self.client.?.pending()) {
@@ -685,20 +685,8 @@ const Intake = struct {
     }
 
     fn serveLineWake(self: *Intake) void {
-        var bytes: [256]u8 = undefined;
-        var woke = false;
-        while (std.c.read(self.wake[0], &bytes, bytes.len) > 0) woke = true;
-        self.lines.rearm();
-        if (self.lines.count == 0) return;
-        if (woke) {
-            const changes = self.store.lockChanges();
-            const settled = self.store.settledGeneration();
-            self.lines.capture(changes);
-            self.store.unlockChanges();
-            self.lines.onWake(settled);
-        }
-        const line_ms: u64 = nowNs(self.facts.io) / std.time.ns_per_ms;
-        if (self.store.isFenced()) self.lines.failAll(.store_failed, line_ms) else if (self.lifecycle.stopping()) self.lines.failAll(.host_stopping, line_ms);
+        const woke = self.lines.drainWake(self.wake[0]);
+        self.lines.refresh(self.store, woke, self.lifecycle.stopping());
     }
 
     fn run(self: *Intake, listener: *std.Io.net.Server, listener_open: *bool, endpoint: *host_endpoint.Endpoint) !server_host.Stop {
@@ -1292,7 +1280,7 @@ fn serveOpened(
     var open_lines: line_intake.OpenLines = try .init(allocator, settings.interface.line_capacity.value);
     defer open_lines.deinit(allocator);
     const Manager = @import("mcp_management.zig").Manager;
-    const management = try Manager.start(mcp_process, host_directory, settings_digest != null, settings, mcp_relist, &lifecycle, storage, mcp_sign_ins);
+    const management = try Manager.start(mcp_process, host_directory, settings_digest != null, settings, mcp_relist, &lifecycle, mcp_sign_ins);
     defer Manager.stop(management);
     const replies_shared: server_replies.Shared = .{
         .mcp_management = management,
@@ -1321,6 +1309,7 @@ fn serveOpened(
         .bash_home = bash_facts.home,
     };
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
+    replies.serveStore();
     var intake: Intake = undefined;
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
     defer intake.deinit(.host);
@@ -2150,28 +2139,6 @@ fn sendRequest(fd: c_int, buffer: []u8, instance: []const u8, frame: []const u8)
     try std.testing.expectEqual(bytes.len, @as(usize, @intCast(std.c.write(fd, bytes.ptr, bytes.len))));
 }
 
-const LineDispatchWait = struct {
-    intake: *Intake,
-    service_result: anyerror!void = {},
-
-    fn run(host: *Fixture, state: *execution_owner.Execution, intake: *Intake) !void {
-        var wait: LineDispatchWait = .{ .intake = intake };
-        host.lifecycle.testing_wait = .{ .context = &wait, .run = service };
-        defer host.lifecycle.testing_wait = null;
-        var settings = server_execution.testing_parts.settingsOf(host);
-        settings.catalog_url = .off;
-        executionMain(server_execution.testing_parts.sharedOf(host), settings, state);
-        return wait.service_result;
-    }
-
-    fn service(context: *anyopaque) void {
-        const self: *LineDispatchWait = @ptrCast(@alignCast(context));
-        self.intake.store.settle() catch return;
-        self.service_result = passLines(self.intake, 0);
-        _ = self.intake.lifecycle.advance(.ending);
-    }
-};
-
 test "a line upgrades on the Host, takes its leftover watch, hears settled changes, and fails with the Host or the Store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2234,7 +2201,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     configure.key.set("line-host-second") catch unreachable;
     const second = (try storage.configure(&configure, .{})).accepted.session;
     const pending_sessions = pending: {
-        const deferral = storage.queue().deferOnThisThread();
+        const deferral = storage.queue().groupForTesting();
         defer deferral.end();
         configure.key.set("line-host-third") catch unreachable;
         const third = (try storage.configure(&configure, .{})).accepted.session;
@@ -2262,7 +2229,8 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
         break :pending [2]@TypeOf(second){ third, fourth };
     };
 
-    try LineDispatchWait.run(&host, &execution_state, &intake);
+    try storage.settle();
+    try passLines(&intake, 0);
     for ([_]c_int{ pairs[0][1], pairs[4][1] }) |peer| {
         const settled = drainPeer(peer, &sink);
         try std.testing.expect(std.mem.indexOf(u8, settled, "{\"type\":\"changed\"") != null);
@@ -2306,7 +2274,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     try passLines(&intake, 0);
     try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[5][1], &sink), "HTTP/1.1 101"));
     const pending = pending: {
-        const deferral = storage.queue().deferOnThisThread();
+        const deferral = storage.queue().groupForTesting();
         defer deferral.end();
         configure.key.set("line-host-sync-failure") catch unreachable;
         break :pending (try storage.configure(&configure, .{})).accepted.session;
@@ -2315,8 +2283,12 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
         var fault: store_module.testing.TestingWalSyncFault = undefined;
         try fault.arm(&storage);
         defer fault.disarm();
-        try LineDispatchWait.run(&host, &execution_state, &intake);
+        try std.testing.expectError(error.StoreFenced, storage.settle());
     }
+    var settings = server_execution.testing_parts.settingsOf(&host);
+    settings.catalog_url = .off;
+    executionMain(server_execution.testing_parts.sharedOf(&host), settings, &execution_state);
+    try std.testing.expect(host.lifecycle.stopping());
     var wake_poll = [_]std.posix.pollfd{.{ .fd = wake[0], .events = std.posix.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&wake_poll, wake_poll.len, 0));
     try std.testing.expect(wake_poll[0].revents & std.posix.POLL.IN != 0);
@@ -2492,6 +2464,9 @@ test "inline skills binding under heap exhaustion answers 503 without key admiss
     try std.testing.expect(accepted == .accepted and accepted.accepted.replayed);
     try std.testing.expectEqual(@as(u64, text.len), accepted.accepted.content.text.length);
     try std.testing.expect(host.lifecycle.launchAllowed() and !storage.isFenced());
+    replies.serveStore();
+    var detached_offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
+    try std.testing.expectError(error.MultiLaneDispatchUnavailable, Replies.submitMessage(&replies, &command, &detached_offer, null));
     var reload: wire_request.ConfigureCommand = .{ .session = configured.accepted.session, .reload_skills = true };
     try reload.key.set("pressure-reload");
     fail_index = 0;
@@ -5627,7 +5602,7 @@ const LaneMessageTest = struct {
             while (true) {
                 self.wake.reset();
                 if (self.done.load(.acquire)) break;
-                if (!unit.receive()) {
+                if (!unit.receive(false)) {
                     var wait = self.wake.waitUntil(Wake.afterMs(10_000));
                     try std.testing.expect(try wait.poll());
                     continue;
@@ -5647,21 +5622,6 @@ const LaneMessageTest = struct {
         try std.testing.expect(std.mem.indexOf(u8, wire, code) != null);
         if (std.mem.eql(u8, status, "HTTP/1.1 200 ")) try std.testing.expect(std.mem.indexOf(u8, wire, session.slice()) != null);
         try std.testing.expect(!self.replies.store.isFenced() and self.replies.lifecycle.launchAllowed());
-    }
-
-    fn refuseClaim(self: *LaneMessageTest, session: Session) !void {
-        self.request.* = .{ .app_call_claim = .{ .line = 1, .claim = 1, .served_len = 1 } };
-        try self.request.app_call_claim.lane.set(session.slice());
-        try self.request.app_call_claim.store.set(self.replies.lease.paths.store_identity.slice());
-        var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
-        defer offer.deinit(std.testing.allocator);
-        self.reply.init(std.testing.io, std.testing.allocator, null);
-        defer self.reply.deinit();
-        try prepareTest(self.replies, &self.reply, .{ .route = .app_call_claim, .content_length = 0 }, self.request, &offer, null);
-        const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &self.reply);
-        defer std.testing.allocator.free(wire);
-        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 503 "));
-        try std.testing.expect(std.mem.indexOf(u8, wire, "multi_lane_dispatch_unavailable") != null);
     }
 
     fn run() !void {
@@ -5698,7 +5658,7 @@ const LaneMessageTest = struct {
         var execution_state: execution_owner.Execution = undefined;
         execution_state.init(&.{}, null, &parts.lifecycle, &host.scratch_used, null);
         var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-        try std.testing.expect(!replies.supportsGeneralRequests());
+        replies.serveStore();
         var wake = try Wake.init();
         defer wake.deinit();
         var client: LaneMessageTest = .{ .replies = &replies, .wake = &wake, .request = try std.testing.allocator.create(wire_request.Request) };
@@ -5717,7 +5677,6 @@ const LaneMessageTest = struct {
             parts.lifecycle.finishHomeStartup();
             if (storage.lanes().len == units.len) try parts.lifecycle.awaitHomes(&storage);
             try client.send(&units[0], a, "skill", "use /demo", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
-            try client.refuseClaim(a);
             (try tmp.dir.createFile(io, "AGENTS.md", .{})).close(io);
             try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
             try tmp.dir.deleteFile(io, "AGENTS.md");
@@ -5782,6 +5741,7 @@ test "store.mysql intake finishes a committed Configure and a queued refusal onc
     const shared = server_replies.testing_parts.sharedOf(&host);
     const facts = server_replies.testing_parts.factsOf(&host);
     var replies = Replies.init(shared, facts, &state);
+    replies.serveStore();
     var wake = try LaneMessageTest.Wake.init();
     defer wake.deinit();
     var unit: store_module.LaneUnit = .{ .lane = storage.bindToRef(session.slice()) };
@@ -5801,7 +5761,7 @@ test "store.mysql intake finishes a committed Configure and a queued refusal onc
     }
     const exchanges = intake.exchanges.items;
     try awaitIntakeState(&intake, exchanges, .parked);
-    try std.testing.expect(unit.receive());
+    try std.testing.expect(unit.receive(false));
     _ = parts.lifecycle.advance(.stopping);
     unit.stop();
     while (!unit.advance()) unit.awaitForTesting();
@@ -5814,5 +5774,5 @@ test "store.mysql intake finishes a committed Configure and a queued refusal onc
         defer host.allocator.free(wire);
         try std.testing.expectEqual(1, std.mem.count(u8, wire, code));
     }
-    try std.testing.expect(!unit.receive());
+    try std.testing.expect(!unit.receive(false));
 }

@@ -406,7 +406,7 @@ test "stopped action attempt through transition keeps the caller's saving and st
 
 fn settleActionUnit(storage: *Store, item: Store.ActionSettleItem) !ActionSettlement {
     var unit: @import("../lane_unit.zig").Unit = .{ .lane = storage.bindTo(&item.binding.session) };
-    try unit.settleAction(item);
+    try unit.settleAction(item, false);
     while (!unit.advance()) unit.awaitForTesting();
     return unit.completion().action.result;
 }
@@ -4133,7 +4133,7 @@ test "a Bash admission plan's writes joining an open MySQL group carry the ready
             try std.testing.expect(try shared_fixtures.settleLaunchCall(&storage, &tmp, model, action_domain.Capacity.fromFree(0, false), .{}, &input, false) == null);
             _ = try storage.dispatchWork(false, available);
             try std.testing.expect(storage.testingLane().ready.current(storage.recordedGeneration()));
-            const deferral = storage.queue().deferOnThisThread();
+            const deferral = storage.queue().groupForTesting();
             defer deferral.end();
             _ = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
             try std.testing.expect(storage.testingLane().ready.current(storage.recordedGeneration()));
@@ -4197,7 +4197,7 @@ test "L1 a core call's arguments read through readCoreArguments and decodeAgentM
                 var input: action_domain.CoreActionInput = undefined;
                 input.session = sender;
                 {
-                    const deferral = storage.queue().deferOnThisThread();
+                    const deferral = storage.queue().groupForTesting();
                     defer deferral.end();
                     var calls_buffer: [24]u8 = undefined;
                     try settleCallsForTesting(&storage, &tmp, model, try std.fmt.bufPrint(&calls_buffer, "calls-{d}", .{home}), &.{call});

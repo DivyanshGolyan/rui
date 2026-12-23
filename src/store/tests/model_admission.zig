@@ -295,191 +295,34 @@ test "production turn preserves skipped continuation preference through actual S
             const turn = @import("../../execution_turn.zig");
             const Context = struct {
                 storage: *Store,
-                group: turn.Group = .{},
                 preparation_open: bool = true,
-                slot_changes: u64 = 0,
-                observed_open: bool = true,
                 model: ?AttemptBinding = null,
                 action: ?ActionAttemptBinding = null,
-                failure: ?anyerror = null,
                 faults: Faults = .{},
 
-                pub fn now(_: *@This()) std.Io.Clock.Timestamp {
-                    return .now(std.testing.io, .awake);
-                }
-                pub fn noteLifecycleOpportunity(_: *@This()) void {}
-                pub fn consumeControlHint(_: *@This()) bool {
-                    return false;
-                }
-                pub fn releasePauses(_: *@This()) u64 {
-                    return 0;
-                }
-                pub fn commitGeneration(self: *@This()) u64 {
-                    return self.storage.commitGeneration();
-                }
-                pub fn controlGeneration(self: *@This()) u64 {
-                    return self.storage.controlGeneration();
-                }
-                pub fn slotChanges(self: *@This()) u64 {
-                    if (self.observed_open != self.preparation_open) self.slot_changes += 1;
-                    self.observed_open = self.preparation_open;
-                    return self.slot_changes;
-                }
-                pub fn reconcileControls(_: *@This()) void {}
-                pub fn advanceDurableLaunches(_: *@This()) bool {
+                pub fn startClass(_: *@This(), _: void, _: turn.HomeTurns.Class) !bool {
                     return false;
                 }
 
-                pub fn advanceBashPreparation(_: *@This()) bool {
-                    return false;
-                }
-                pub fn advanceLiveBash(_: *@This()) bool {
-                    return false;
-                }
-                pub fn advanceRetainedCleanup(_: *@This(), _: std.Io.Clock.Timestamp, _: *std.Io.Clock.Timestamp) bool {
-                    return false;
-                }
-                pub fn redoPending(_: *@This()) bool {
-                    return false;
+                pub fn startAdmission(self: *@This(), _: void, kind: turn.Kind, _: ?u64) !bool {
+                    if (kind != .bash and !self.preparation_open) return false;
+                    try self.pick(kind);
+                    return self.action != null or self.model != null;
                 }
 
-                pub fn redoLostPass(_: *@This()) bool {
-                    return true;
-                }
-
-                pub fn executionEnding(_: *@This()) bool {
-                    return false;
-                }
-
-                pub fn closePass(_: *@This(), _: turn.PassEnd) bool {
-                    return true;
-                }
-
-                pub fn dispatchFenced(self: *@This()) bool {
-                    return self.storage.isFenced();
-                }
-                pub fn freeSlots(_: *@This()) usize {
-                    return 1;
-                }
-                pub fn dispatchCapacity(self: *@This()) turn.DispatchCapacity {
-                    return .fromFree(self.freeSlots(), false);
-                }
-                pub fn providerConfigured(_: *@This()) bool {
-                    return true;
-                }
-                pub fn bashPreparationOpen(_: *@This()) bool {
-                    return true;
-                }
-                pub fn modelPreparationOpen(self: *@This()) bool {
-                    return self.preparation_open;
-                }
-                pub fn pollMail(_: *@This()) error{Fence}!bool {
-                    return false;
-                }
-                pub fn recoverUncertainAction(_: *@This()) error{Fence}!bool {
-                    return false;
-                }
-                pub fn recoverExhaustedRetry(_: *@This()) error{Fence}!bool {
-                    return false;
-                }
-                pub fn runCoreAction(_: *@This()) turn.Admission {
-                    return .no_work;
-                }
-                pub fn admitBash(self: *@This()) turn.Admission {
-                    var admission = (self.storage.admitNextActionAttempt(self.dispatchCapacity(), 1000, self.faults) catch |err| {
-                        self.failure = err;
-                        return .retry_later;
-                    }) orelse return .no_work;
-                    self.action = admission.permit.consume() catch unreachable;
-                    return .admitted;
-                }
-                pub fn scanWork(self: *@This(), paused: bool, capacity: turn.DispatchCapacity) error{Fence}!turn.Work {
-                    const found = self.storage.dispatchWork(paused, capacity) catch |err| {
-                        self.failure = err;
-                        return error.Fence;
-                    };
-                    return .{ .core = found.core, .mcp = found.mcp, .bash = found.bash, .message = found.message, .tool_continuation = found.tool_continuation, .retry = found.retry, .retry_waiting = found.retry_waiting };
-                }
-                pub fn scheduledRetry(_: *const @This()) turn.ScheduledRetry {
-                    return .unknown;
-                }
-                pub fn publishRetryCrossings(_: *@This(), _: u64, _: u64) error{Fence}!turn.DeadlineRead {
-                    unreachable;
-                }
-                pub fn appCallWaits(self: *const @This()) u64 {
-                    return self.storage.appCallWaits();
-                }
-                pub fn nextAppCallDue(self: *@This()) error{Fence}!?u64 {
-                    return self.storage.nextAppCallDue() catch |err| {
-                        self.failure = err;
-                        return error.Fence;
-                    };
-                }
-                pub fn appLineCloses(_: *const @This()) u64 {
-                    return 0;
-                }
-                pub fn cutOffAppCall(_: *@This()) error{Fence}!bool {
-                    return false;
-                }
-                pub fn expireAppCall(self: *@This(), now_ms: u64) error{Fence}!bool {
-                    return self.storage.expireAppCall(now_ms, self.faults) catch |err| {
-                        self.failure = err;
-                        return error.Fence;
-                    };
-                }
-                pub fn unixMilliseconds(_: *const @This()) ?u64 {
-                    return null;
-                }
-
-                pub fn admitRetry(self: *@This()) turn.Admission {
-                    var admission = (self.storage.tryAdmitNextModelRetry(.empty(), self.faults, null) catch |err| {
-                        self.failure = err;
-                        return .retry_later;
-                    }) orelse return .no_work;
-                    self.model = admission.permit.consume() catch unreachable;
-                    return .admitted;
-                }
-                fn admit(self: *@This(), kind: ModelAdmissionKind) turn.Admission {
-                    var admission = (self.storage.admitModelAttempt(kind, self.faults) catch |err| {
-                        self.failure = err;
-                        return .retry_later;
-                    }) orelse return .no_work;
-                    self.model = admission.permit.consume() catch unreachable;
-                    return .admitted;
-                }
-                pub fn turnsPaused(_: *@This()) bool {
-                    return false;
-                }
-                pub fn pendingModelAdmission(_: *const @This()) ?turn.PendingModelAdmission {
-                    return null;
-                }
-                pub fn advanceModelAdmission(_: *@This()) bool {
-                    return false;
-                }
-                pub fn admitNewModel(self: *@This(), paused: bool) turn.Admission {
-                    return self.admit(if (paused) .open_turn_message else .message);
-                }
-                pub fn admitToolContinuation(self: *@This()) turn.Admission {
-                    return self.admit(.tool_continuation);
-                }
-                pub fn hasTransport(_: *@This()) bool {
-                    return false;
-                }
-                pub fn hasBash(_: *@This()) bool {
-                    return false;
-                }
-                pub fn driveTransport(_: *@This()) error{Fence}!void {}
-                pub fn responseGroup(self: *@This()) *turn.Group {
-                    return &self.group;
-                }
-                pub fn serviceCompletions(_: *@This()) bool {
-                    return false;
-                }
-                pub fn modelPreparationAllowance(_: *@This()) turn.Allowance {
-                    return .{ .bytes = 1, .items = 1 };
-                }
-                pub fn advanceModelPreparation(_: *@This(), _: usize, _: usize) bool {
-                    return false;
+                fn pick(self: *@This(), kind: turn.Kind) !void {
+                    if (kind == .bash) {
+                        var action = try self.storage.admitNextActionAttempt(.fromFree(1, false), 1000, self.faults) orelse return;
+                        self.action = try action.permit.consume();
+                        return;
+                    }
+                    var selected = (switch (kind) {
+                        .retry => try self.storage.tryAdmitNextModelRetry(.empty(), self.faults, null),
+                        .message => try self.storage.admitModelAttempt(.message, self.faults),
+                        .tool_continuation => try self.storage.admitModelAttempt(.tool_continuation, self.faults),
+                        .bash => unreachable,
+                    }) orelse return;
+                    self.model = try selected.permit.consume();
                 }
             };
             var tmp = std.testing.tmpDir(.{});
@@ -496,31 +339,27 @@ test "production turn preserves skipped continuation preference through actual S
             try settleCallsForTesting(&storage, &tmp, peer, "peer-result", &unknown);
             try submitTestMessage(&storage, &tmp, "sender-message", "sender-message", allocated_session_1.slice(), "send");
             try submitTestMessage(&storage, &tmp, "fresh-message", "fresh-message", allocated_session_2.slice(), "compete");
-            var state: turn.State = .{};
+            var state: turn.HomeTurns = .{};
             var context = Context{ .storage = &storage, .faults = .{ .attempt_before_commit = true } };
-            _ = turn.run(&state, &context);
-            try std.testing.expectEqual(error.InjectedAttemptCommitFailure, context.failure.?);
+            try std.testing.expectError(error.InjectedAttemptCommitFailure, state.start(&context, {}, null));
             try std.testing.expect(context.model == null and context.action == null);
             try std.testing.expect(storage.isFenced());
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             context.faults = .{};
-            context.failure = null;
-            _ = turn.run(&state, &context);
-            try std.testing.expectEqual(@as(?anyerror, null), context.failure);
+            _ = try state.start(&context, {}, null);
             const sender = context.model.?;
             try std.testing.expect(sender.turn_id != peer.turn_id);
             const bash_calls = [_]TestingCall{.{ .item_id = "bash-item", .name = "bash", .encoded_call_id = "bash-call", .decoded_call_id = "bash-call", .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}" }};
             try settleCallsForTesting(&storage, &tmp, sender, "sender-result", &bash_calls);
             context.model = null;
             context.preparation_open = false;
-            _ = turn.run(&state, &context);
-            try std.testing.expectEqual(@as(?anyerror, null), context.failure);
+            _ = try state.start(&context, {}, null);
             try std.testing.expectEqual(sender.operation_id, context.action.?.parent_operation_id);
             _ = try storage.settleActionAttempt(context.action.?, .succeeded, "sent", .{});
+            context.action = null;
             context.preparation_open = true;
-            _ = turn.run(&state, &context);
-            try std.testing.expectEqual(@as(?anyerror, null), context.failure);
+            _ = try state.start(&context, {}, null);
             try std.testing.expectEqual(peer.turn_id, context.model.?.turn_id);
             try std.testing.expect((try store_testing.observeCommandForTesting(&storage, "fresh-message")).kind.message.?.queue.?.state == .queued);
 
@@ -542,7 +381,7 @@ test "production turn preserves skipped continuation preference through actual S
             try settleCallsForTesting(&sustained, &sustained_tmp, bindings[2], "sending-result", &bash_calls);
             const allocated_session_3 = try configureTestSession(&sustained, "fresh-loop-config");
             var progress = [_]usize{ 0, 0, 0, 0 };
-            var sustained_state: turn.State = .{};
+            var sustained_state: turn.HomeTurns = .{};
             var sustained_context = Context{ .storage = &sustained };
             var fresh_number: usize = 0;
             for (0..32) |iteration| {
@@ -553,9 +392,7 @@ test "production turn preserves skipped continuation preference through actual S
                 try store_testing.exec(&sustained, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms>0 AND resolution_code IS NULL", .{});
                 sustained_context.model = null;
                 sustained_context.action = null;
-                sustained_state.last_retry_poll = null;
-                _ = turn.run(&sustained_state, &sustained_context);
-                try std.testing.expectEqual(@as(?anyerror, null), sustained_context.failure);
+                _ = try sustained_state.start(&sustained_context, {}, null);
                 if (sustained_context.action) |action| {
                     progress[0] += 1;
                     _ = try sustained.settleActionAttempt(action, .succeeded, "sent", .{});
@@ -837,7 +674,7 @@ test "a model handoff trusts its admission until a control may have reached its 
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
                     admitted = (try shared_fixtures.admitRetryForTesting(&storage)) orelse return error.ExpectedRetry;
-                    try std.testing.expect(admitted.watch != null);
+                    try std.testing.expectEqualSlices(u8, child.slice(), &admitted.watch.?.session);
                 }
                 const binding = admitted.permit.binding;
                 switch (between) {
@@ -1649,7 +1486,7 @@ test "an admission joining an open MySQL group still carries the request's setti
             try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
             var view: TestingPage = undefined;
             var settings: HistoricalSettings = undefined;
-            const deferral = storage.queue().deferOnThisThread();
+            const deferral = storage.queue().groupForTesting();
             defer deferral.end();
             const admitted = (try storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
             try std.testing.expect(admitted.request_started);
@@ -2838,7 +2675,7 @@ const DeferredAdmission = struct {
         var serial_tmp = std.testing.tmpDir(.{});
         defer serial_tmp.cleanup();
         var serial: Store = undefined;
-        try store_testing.StoreFork.openCurrent(&.{ .engine = case.engine }, &storage, &tmp, &serial, &serial_tmp);
+        try store_testing.StoreFork.openForComparison(&.{ .engine = case.engine }, &storage, &tmp, &serial, &serial_tmp);
         defer serial.close() catch unreachable;
         var next: usize = 0;
         for (2..4) |width| {
@@ -3052,7 +2889,7 @@ const ModelOracle = struct {
         var serial_tmp = std.testing.tmpDir(.{});
         defer serial_tmp.cleanup();
         var serial: Store = undefined;
-        try store_testing.StoreFork.openCurrent(case, &storage, &tmp, &serial, &serial_tmp);
+        try store_testing.StoreFork.openForComparison(case, &storage, &tmp, &serial, &serial_tmp);
         defer serial.close() catch unreachable;
         var actual: [max_width]Admission = undefined;
         var expected: [max_width]Admission = undefined;
@@ -3687,7 +3524,7 @@ const ModelPlanTrial = struct {
         var serial_tmp = std.testing.tmpDir(.{});
         defer serial_tmp.cleanup();
         var serial: Store = undefined;
-        try store_testing.StoreFork.openCurrent(&.{ .engine = case.engine }, &storage, &tmp, &serial, &serial_tmp);
+        try store_testing.StoreFork.openForComparison(&.{ .engine = case.engine }, &storage, &tmp, &serial, &serial_tmp);
         defer serial.close() catch unreachable;
         var stop = try completeSessionStop("picked-local-stop", sessions[@backingInt(State.stopped)].slice());
         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
@@ -4495,7 +4332,7 @@ test "store.mysql unit admission keeps the other lane when a lane is refused ent
     defer storage.close() catch unreachable;
     var out: [2]model_admission_domain.AttemptAdmission = undefined;
     var batch: Store.ModelAdmissions = .{ .out = &out };
-    const deferral = storage.queue().deferOnThisThread();
+    const deferral = storage.queue().groupForTesting();
     defer deferral.end();
     const lane_b = storage.bindTo(&two.ids[1]);
     storage.launchGate().block(storage.io, lane_b.index);
@@ -4562,7 +4399,7 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
             try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{first.slice()});
             lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
         }
-        if (case == .partial) storage.passAlone(true);
+        if (case == .partial) lane.loss.redo_alone = true;
         if (case == .lost) store_testing.engineOf(lane).mysql.state.testing_drop = .before_commit;
         var wake = try @import("../../DispatchWake.zig").init();
         defer wake.deinit();

@@ -442,7 +442,7 @@ fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, are
     };
     const before = storage.commitGeneration();
     const session = deferred: {
-        const deferral = storage.queue().deferOnThisThread();
+        const deferral = storage.queue().groupForTesting();
         defer deferral.end();
         const home = if (probe == .catalog) storage.bind().index else count - 1;
         break :deferred try store_testing.configureTestSessionHomedOn(storage, home, count, switch (probe) {
@@ -477,9 +477,9 @@ test "unowned writes, reads and settle wait for their syncs off the queue" {
             try expectStalledProbe(case, &storage, count, arena.allocator(), .catalog);
             try expectStalledProbe(case, &storage, count, arena.allocator(), .read);
             try expectStalledProbe(case, &storage, count, arena.allocator(), .settle);
-            try std.testing.expect(!storage.queue().owned());
+            try std.testing.expect(!storage.queue().lockedForTesting());
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectEqual(@as(usize, 0), storage.queue().owned_waits);
+            try std.testing.expectEqual(@as(usize, 0), storage.queue().testing.locked_waits);
         }
     }.run);
 }

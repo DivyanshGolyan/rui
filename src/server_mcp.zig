@@ -520,7 +520,7 @@ pub const Home = struct {
         return try h.serviceTasks(u, parts, results, null) or moved;
     }
 
-    pub fn revoke(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, stopped: bool) !enum { absent, retired, settling } {
+    pub fn revoke(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, stopped: bool) !action_attempt.Revoked {
         for (h.calls.entries.items, 0..) |active, i| {
             if (!std.meta.eql(active.attempt.binding, binding)) continue;
             if (active.attempt.stage == .began) {
