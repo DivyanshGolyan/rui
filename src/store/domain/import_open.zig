@@ -67,6 +67,7 @@ fn refusalOf(facts: *const model_admission.imported_opening.Row, head: bool) Ref
 }
 
 pub const OpenImported = struct {
+    pub const client_operation = .import_open;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;

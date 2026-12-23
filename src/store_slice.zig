@@ -3,6 +3,15 @@ const Id = @import("change_ring.zig").Id;
 
 pub const max_count = 16;
 
+pub const Home = struct {
+    index: u8,
+    count: u8,
+
+    pub fn owns(target: Home, id: *const Id) bool {
+        return home(id, target.count) == target.index;
+    }
+};
+
 pub fn home(ref: *const Id, count: u8) u8 {
     return homeOfKey(ref, count);
 }
