@@ -99,7 +99,7 @@ test "a control marks its durable acceptance while it holds the Store, only when
     }.run);
 }
 
-test "a model interruption's replay names the target it saved or reports Session damage" {
+test "a model interruption's replay names the target it saved, or the Store is corrupt" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -113,8 +113,8 @@ test "a model interruption's replay names the target it saved or reports Session
             try std.testing.expectEqual(protocol.ModelInterruptionRejection.unknown_session, storage.interruptModel(&interrupt, .{}).rejected.code);
             try std.testing.expect(storage.interruptModel(&interrupt, .{}).rejected.replayed);
             try store_testing.exec(&storage, "UPDATE command SET operation_id=2 WHERE command_key='saved-target-interrupt'", .{});
-            try std.testing.expectEqual(ModelInterruptionReply.session_damaged, storage.interruptModel(&interrupt, .{}));
-            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(ModelInterruptionReply.infrastructure_failure, storage.interruptModel(&interrupt, .{}));
+            try std.testing.expect(storage.isFenced());
         }
     }.run);
 }

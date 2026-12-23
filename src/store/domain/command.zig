@@ -2256,7 +2256,7 @@ pub const stop_target = rsql.Read(.{
         "(SELECT count(*) FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
         "session.birth_id," ++ child_domain.Children.countSql("session.session_ref", "session.birth_id") ++ " AS child_count " ++
-        "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
+        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
         session: rsql.SessionHead,
@@ -2770,7 +2770,7 @@ pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) 
 }
 
 const retry_target = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, retry_offer: ?rsql.Positive },
     .cardinality = .optional,
@@ -2807,12 +2807,14 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
         pub const rounds = transition.rounds(.{ .saved = .{.always}, .facts = .{.branch} });
         pub const round_budget = 2;
         pub const commit: transition.Commit = .transaction;
+        pub fn fromClient(_: *const Self) bool {
+            return true;
+        }
         pub fn owner(t: *const Self) transition.Owner {
             return transition.ownerOf(t.input.command.session.slice());
         }
         pub const begin: ?rounds.At = .saved;
         pub const Input = struct { command: *const Request };
-        pub const damageOwner = owner;
         pub const Result = spec.Reply;
         pub const Ordinary = store_core.Ordinary.none;
         pub const Guards = error{};
@@ -2940,7 +2942,7 @@ const selected_model = rsql.Read(.{
 const target_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
-        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2)",
+        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2)",
     .Args = struct { session: []const u8, birth: ?u64 = null },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,

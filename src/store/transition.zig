@@ -493,7 +493,7 @@ pub fn Run(comptime T: type) type {
     return struct {
         const Self = @This();
         pub const Error = ErrorsOf(T.step) || T.rounds.Error || store_access.Failure || GuardsOf(T) || Commits || Declines;
-        pub const Answer = (Error || error{ StoreFenced, SessionDamaged } || if (T.commit == .none) error{} else error{CanonicalRollbackFailed})!T.Result;
+        pub const Answer = (Error || error{StoreFenced} || if (T.commit == .none) error{SessionDamaged} else error{CanonicalRollbackFailed})!T.Result;
 
         const Window = struct { at: T.rounds.At, content_id: u64, offset: u64, destination: []u8 };
         const Waiting = union(enum) {
@@ -569,18 +569,16 @@ pub fn Run(comptime T: type) type {
             if (has_reader) r.reader.deinit();
         }
 
-        pub fn enter(r: *Self, lane: *store_core.Lane, t: *T, faults: Faults) error{ StoreFenced, SessionDamaged }!void {
-            var entry = try store_core.enter(lane, .of(faults));
-            errdefer entry.release();
-            const owner: Owner = if (@hasDecl(T, "damageOwner")) t.damageOwner() else if (@hasDecl(T, "client_operation")) t.owner() else .host;
-            if (owner == .session) try entry.bindSession(owner.session, @typeName(T));
+        pub fn enter(r: *Self, lane: *store_core.Lane, t: *T, faults: Faults) error{StoreFenced}!void {
+            const entry = try store_core.enter(lane, .of(faults));
             r.start(&entry, t, faults);
             r.entry = entry;
         }
 
         pub fn leave(r: *Self, result: Error!T.Result) (Error || error{ CanonicalRollbackFailed, SessionDamaged })!T.Result {
             r.deinit();
-            const outcome = r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
+            const client = if (@hasDecl(T, "fromClient")) r.t.fromClient() else @hasDecl(T, "client_operation");
+            const outcome = if (client) r.entry.finishRequest(T.Ordinary, r.core.faults, @typeName(T), result) else r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
             if (comptime @hasDecl(T, "deinit")) r.t.deinit();
             r.entry.release();
             return outcome;
@@ -815,9 +813,7 @@ pub fn Run(comptime T: type) type {
 }
 
 fn named(comptime T: type, at: T.rounds.At, err: anytype, access: anytype) (@TypeOf(err) || T.rounds.Error) {
-    if (err == error.StatementFailed) if (T.rounds.failed(at, access)) |failed| {
-        if (@as(anyerror, failed) != error.CorruptStore) return failed;
-    };
+    if (err == error.StatementFailed) if (T.rounds.failed(at, access)) |failed| return failed;
     return err;
 }
 

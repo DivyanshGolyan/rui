@@ -118,7 +118,7 @@ test "skills start_agent posts a frozen request and imports six distinct content
     }.run);
 }
 
-test "skills catalog provenance damage stays local and deleted files remain unavailable" {
+test "skills catalog provenance fences readSkills and reload, answers SessionDamaged to history and the full report without fencing, and a catalog or instruction a database team deleted reads as empty or unavailable" {
     try store_testing.forEachEngine(struct {
         const skills = @import("../../skills.zig");
         const Corruption = enum { detached, private_metadata, private_instruction, deleted_metadata, deleted_instruction };
@@ -181,7 +181,7 @@ test "skills catalog provenance damage stays local and deleted files remain unav
                 },
                 .private_metadata, .private_instruction => {
                     switch (consumer) {
-                        .skills => try std.testing.expectError(error.SessionDamaged, storage.readSkills(arena.allocator(), session.slice())),
+                        .skills => try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice())),
                         .history => {
                             try std.testing.expectError(error.SessionDamaged, scan(&storage, binding));
                             try std.testing.expect(!storage.isFenced());
@@ -189,11 +189,14 @@ test "skills catalog provenance damage stays local and deleted files remain unav
                         .full_report => {
                             try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
                             try std.testing.expect(!storage.isFenced());
-                            try std.testing.expectError(error.SessionDamaged, storage.readSkills(arena.allocator(), session.slice()));
+                            try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice()));
                         },
-                        .reload => try std.testing.expect(try reload(&storage, &arena, session) == .session_damaged),
+                        .reload => try std.testing.expect(try reload(&storage, &arena, session) != .accepted),
                     }
-                    try std.testing.expect(!storage.isFenced());
+                    if (consumer != .history) {
+                        try std.testing.expect(storage.isFenced());
+                        try std.testing.expectError(error.StoreFenced, storage.readSkills(arena.allocator(), session.slice()));
+                    }
                 },
                 .deleted_metadata, .deleted_instruction => {
                     const metadata_gone = corruption == .deleted_metadata;
@@ -338,7 +341,7 @@ test "skills a creating Message saves the skills its text bound with its admissi
     }.run);
 }
 
-test "a Message replay whose admission names other content damages its Session" {
+test "a Message's replay whose admission names other content fences the Store" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -358,8 +361,8 @@ test "a Message replay whose admission names other content damages its Session" 
             try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}).accepted.replayed);
             const other = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{"replay-content-second"});
             try store_testing.exec(&storage, "UPDATE admission SET content_id=?2 WHERE command_key=?1", .{ "replay-content-first", other });
-            try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}) == .session_damaged);
-            try std.testing.expect(!storage.isFenced());
+            try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}) == .infrastructure_failure);
+            try std.testing.expect(storage.isFenced());
         }
     }.run);
 }

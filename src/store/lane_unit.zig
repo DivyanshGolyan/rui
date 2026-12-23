@@ -20,7 +20,7 @@ fn Writing(comptime T: type) type {
         fn finish(w: *@This(), lane: *Lane, lost: bool) void {
             const answer = w.run.provenAnswer(lost);
             if (T.Result == void) return lane.finishLoan(&w.job.loan, answer);
-            w.job.reply = Store.noteControl(lane, answer catch |err| Store.commandFailure(T.Result, err));
+            w.job.reply = Store.noteControl(lane, answer catch .infrastructure_failure);
             lane.finishLoan(&w.job.loan, {});
         }
     };
@@ -209,22 +209,22 @@ const Bash = struct {
         return true;
     }
 
-    fn finish(b: *Bash, lane: *Lane) void {
+    fn finish(b: *Bash) void {
         b.run.deinit();
         defer b.entry.release();
-        b.result = b.entry.finish(error{}, b.gather(lane));
+        b.result = b.entry.finish(error{}, b.gather());
     }
 
-    fn gather(b: *Bash, lane: *Lane) !?action.ActionAttemptAdmission {
+    fn gather(b: *Bash) !?action.ActionAttemptAdmission {
         const selected = try b.run.outcome;
         if (selected.slice().len == 0) return null;
         var result: Store.BashAdmissions.Answer = null;
-        _ = try lane.resolveBash(b.input[0], b.answer[0], b.reservation.out, &result);
+        _ = try b.entry.lane.resolveBash(b.input[0], b.answer[0], b.reservation.out, &result);
         return result;
     }
 
-    fn stamp(b: *Bash, lane: *Lane) void {
-        b.result = Store.actionWatchedFrom(lane, b.result catch return);
+    fn stamp(b: *Bash) void {
+        b.result = Store.actionWatchedFrom(b.entry.lane, b.result catch return);
     }
 };
 
@@ -1295,7 +1295,7 @@ pub const Unit = struct {
             },
             .retry => |*retry| retry.end(),
             .model => |*m| m.finish(),
-            .bash => |*b| b.finish(u.lane),
+            .bash => |*b| b.finish(),
             inline else => |*job| job.run.finishUnit(),
         }
     }
@@ -1424,7 +1424,7 @@ pub const Unit = struct {
         u.settlement = classifySettlement(finished, lane.host.isFenced(), u.group.cut != null);
         if (u.settlement == .failed) {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
-        } else if (u.began and u.work == .bash) u.work.bash.stamp(u.lane);
+        } else if (u.began and u.work == .bash) u.work.bash.stamp();
         u.enterPhase(.idle);
         u.retained.resolve(lane, u.lost());
         switch (u.work) {

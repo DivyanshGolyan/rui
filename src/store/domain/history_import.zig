@@ -167,6 +167,9 @@ pub const Begin = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn fromClient(_: *const Begin) bool {
+        return true;
+    }
     pub fn owner(t: *const Begin) transition.Owner {
         return transition.ownerOf(t.input.session);
     }

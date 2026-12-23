@@ -561,7 +561,7 @@ test "a refused Message leaves the configuration its Session already had" {
     }.run);
 }
 
-test "ADM-31 Message replay damages its Session when stored content disagrees with the accepted input" {
+test "ADM-31 Message replay fences when stored content disagrees with the accepted input" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { form, private, digest }{ .form, .private, .digest };
@@ -589,8 +589,8 @@ test "ADM-31 Message replay damages its Session when stored content disagrees wi
                         content_id,
                     }),
                 }
-                try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .session_damaged);
-                try std.testing.expect(!storage.isFenced());
+                try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .infrastructure_failure);
+                try std.testing.expect(storage.isFenced());
             }
         }
     }.run);
