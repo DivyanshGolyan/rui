@@ -38,7 +38,7 @@ def broken_harness(directory, when):
     directory.mkdir()
     (directory / 'adapter.py').write_text(BROKEN)
     (directory / 'manifest.json').write_text(json.dumps({
-        'name': 'broken', 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
+        'name': 'broken', 'embedded': True, 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
         'version_command': ['echo', 'broken 1'],
         'adapter': ['python3', '{harness}/adapter.py', when, str(directory / 'left.pid')],
         'build': None, 'persistence': 'none', 'settings': []}))
@@ -128,25 +128,29 @@ class LevelRatesTest(unittest.TestCase):
                 self.assertEqual((rates['window_s'], rates['calls_per_s']), (4, calls / 4))
                 self.assertEqual(rates['counter_interval_s'], interval)
                 self.assertEqual(rates['vcpus_used'], vcpus)
+                self.assertEqual(rates['vcpus_by_group'] and sum(rates['vcpus_by_group'].values()), vcpus)
                 self.assertEqual(rates['disk_write_bytes_per_s'], writes)
                 self.assertEqual(rates['cpu_ms_per_call'], per_call)
 
 
 class MemoryTest(unittest.TestCase):
-    def test_sums_are_peaks_of_one_sample_and_per_agent_excludes_commands_and_cache(self):
+    def test_sums_are_peaks_of_one_sample_and_the_harness_excludes_its_client_and_commands(self):
         def row(adapter, harness, commands):
             return {'memory_current': 5000, 'memory_peak': 9000,
                     'own_bytes_by_group': {'adapter': adapter, 'harness': harness, 'commands': commands}}
 
         cases = (
-            ('no samples', [], (0, 0, 0, 0)),
-            ('commands and cache are not the harness', [row(10, 30, 700)], (9000, 740, 40, 20)),
-            ('peaks of different samples are not added', [row(50, 1, 0), row(1, 60, 0), row(1, 1, 500)],
-             (9000, 502, 61, 30)),
+            ('no samples', False, [], (0, 0, 0, 0)),
+            ('commands and cache are not the harness', False, [row(10, 30, 700)], (9000, 740, 30, 15)),
+            ('peaks of different samples are not added', False, [row(50, 1, 0), row(1, 60, 0), row(1, 1, 500)],
+             (9000, 502, 60, 30)),
+            ('a harness not yet started holds nothing', False, [row(50, 0, 0), row(40, 0, 500)], (9000, 540, 0, 0)),
+            ('an embedded harness is its client', True, [row(50, 0, 0), row(40, 0, 500)], (9000, 540, 50, 25)),
+            ('and any process it keeps', True, [row(50, 1, 0), row(1, 40, 0)], (9000, 51, 51, 25)),
         )
-        for name, rows, expected in cases:
+        for name, embedded, rows, expected in cases:
             with self.subTest(name):
-                found = run.memory_of(rows, 2, 0)
+                found = run.memory_of(rows, 2, embedded, 0)
                 self.assertEqual(tuple(found[key] for key in
                                        ('peak_bytes', 'own_bytes', 'harness_bytes', 'per_agent_bytes')), expected)
 
@@ -334,7 +338,7 @@ def measure():
     agents = header['levels'][level]
     slow = attempt.get('delay_s', 0)
     rows = [{'agent': agent, 'turn': 0, 'call': 0, 'kind': 'shell', 'sleep_ns': 0, 'sent_ns': begin + NS,
-             'next_received_ns': begin + NS + int(slow * NS)} for agent in range(agents)]
+             'next_ns': begin + NS + int(slow * NS)} for agent in range(agents)]
     name = f'levels/{level}-{tries}.ndjson'
     (out / name).write_text(''.join(json.dumps(row) + '\\n' for row in rows))
     health = {'verdict': 'valid', 'reasons': []}
@@ -344,7 +348,7 @@ def measure():
         calls=attempt.get('calls', 100), ideal_calls=100, rows=name, health=health)
 
 
-say(type='listening', url='https://127.0.0.1:1', ca_file='/dev/null')
+say(type='listening', url='https://127.0.0.1:1', ca_file='/dev/null', **script.get('listening', {'version': 2}))
 users = socket.socket(socket.AF_UNIX)
 level = tries = 0
 for line in sys.stdin:
@@ -403,7 +407,7 @@ class LevelsTest(unittest.TestCase):
         harness.mkdir()
         (harness / 'adapter.py').write_text(IDLE)
         (harness / 'manifest.json').write_text(json.dumps({
-            'name': 'idle', 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
+            'name': 'idle', 'embedded': True, 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
             'version_command': ['echo', 'idle 1'], 'adapter': ['python3', '{harness}/adapter.py'],
             'build': None, 'persistence': 'none', 'settings': []}))
         self.harness = str(harness)
@@ -415,6 +419,15 @@ class LevelsTest(unittest.TestCase):
                          bin_dir=self.root / 'bin', say=said.append)
         self.assertEqual(len(said), len(result['levels']))
         return result
+
+    def test_a_generator_with_another_ledger_version_is_refused_before_the_harness_starts(self):
+        for name, listening in (('legacy', {}), ('older', {'version': 1})):
+            with self.subTest(name):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                with self.assertRaisesRegex(run.UsageError, f'{self.root}/bin/loadgen writes ledger version .*delete it'):
+                    self.played([OK], listening=listening)
+                self.assertFalse((self.root / 'out/adapter.log').exists())
+                self.assertFalse((self.root / 'out/result.json').exists())
 
     def test_every_level_passes_and_the_files_are_checked(self):
         result = self.played([OK, OK, OK])
@@ -428,14 +441,10 @@ class LevelsTest(unittest.TestCase):
         self.assertFalse((self.root / 'out/state').exists())
 
     def test_the_first_failing_level_ends_the_run(self):
-        for change, rule in (({'calls': 50}, 'throughput'), ({'delay_s': 3}, 'delay')):
-            with self.subTest(rule=rule):
-                shutil.rmtree(self.root / 'out', ignore_errors=True)
-                result = self.played([OK, [change], OK])
-                self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
-                                 ('fail', 2, 3, rule))
-                self.assertEqual((len(result['levels']), result['files_checked'], result['adapter_exit']),
-                                 (2, True, 0))
+        result = self.played([OK, [{'delay_s': 3}], OK])
+        self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
+                         ('fail', 2, 3, 'delay'))
+        self.assertEqual((len(result['levels']), result['files_checked'], result['adapter_exit']), (2, True, 0))
 
     def test_a_late_generator_repeats_the_level_once(self):
         result = self.played([OK, [{'late': True}, {}]])
@@ -458,8 +467,8 @@ class LevelsTest(unittest.TestCase):
                 self.assertFalse(result['files_checked'])
 
     def test_a_harness_that_cannot_drain_has_unchecked_files(self):
-        result = self.played([OK, [{'calls': 1}]], stuck=True)
-        self.assertEqual((result['passed'], result['broke_rule'], result['files_checked']), (2, 'throughput', False))
+        result = self.played([OK, [{'delay_s': 3}]], stuck=True)
+        self.assertEqual((result['passed'], result['broke_rule'], result['files_checked']), (2, 'delay', False))
         self.assertIn('turns never ended', result['drain_error'])
         shutil.rmtree(self.root / 'out')
         result = self.played([OK, OK], stuck=True)
@@ -471,7 +480,7 @@ class LevelsTest(unittest.TestCase):
                          ('fail', 0, 'correct', True))
 
     def test_score_prints_recorded_server_use_even_when_no_call_completed(self):
-        self.played([OK, [{'calls': 0}]])
+        self.played([OK, [{'calls': 0, 'delay_s': 3}]])
         path = self.root / 'out/result.json'
         result = json.loads(path.read_text())
         self.assertEqual(result['size'], {'vcpus': 4, 'memory_bytes': 8 << 30})
@@ -480,8 +489,14 @@ class LevelsTest(unittest.TestCase):
         self.assertIsNotNone(failed['vcpus_used'])
         self.assertIsNone(failed['disk_write_bytes_per_s'])
         passed['disk_write_bytes_per_s'] = 200
-        failed['vcpus_used'] = 4
-        failed['memory']['harness_bytes'] = 3 << 30
+        failed['vcpus_by_group'] = {'adapter': 0.5, 'harness': 2, 'commands': 1}
+        for name, mib in (('adapter', 8), ('harness', 3072), ('commands', 100)):
+            failed['memory']['own_bytes_by_group'][name]['peak_bytes'] = mib << 20
+        failed['memory']['harness_bytes'] = 3072 << 20
+        passed['vcpus_by_group'] = {'adapter': 1.5, 'harness': 0, 'commands': 1}
+        for name, mib in (('adapter', 64), ('harness', 0), ('commands', 100)):
+            passed['memory']['own_bytes_by_group'][name]['peak_bytes'] = mib << 20
+        result['embedded'] = False
         path.write_text(json.dumps(result))
         lines = report.summary(path.parent)
         self.assertTrue(all(' size=4vcpu/8GiB ' in line for line in lines if not line.startswith('  ')))
@@ -490,10 +505,38 @@ class LevelsTest(unittest.TestCase):
         self.assertIn('cpu_per_call=', first)
         self.assertIn('disk_writes=200B/s', first)
         self.assertIn('agents=3 FAIL', second)
-        self.assertIn('cpu=4.000/4vCPUs', second)
-        self.assertIn('harness=3.000/8GiB', second)
+        self.assertIn(' harness_cpu=2.000/4vCPUs commands_cpu=1.000/4vCPUs client_cpu=0.500/4vCPUs '
+                      'harness_memory=3072MiB/8GiB commands_memory=100MiB/8GiB client_memory=8MiB/8GiB ', second)
         self.assertNotIn('cpu_per_call=', second)
         self.assertNotIn('disk_writes=', second)
+        cases = (
+            (True, 64, ' harness+client_cpu=1.500/4vCPUs commands_cpu=1.000/4vCPUs '
+                       'harness+client_memory=64MiB/8GiB commands_memory=100MiB/8GiB '),
+            (False, 0, ' harness_cpu=0.000/4vCPUs commands_cpu=1.000/4vCPUs client_cpu=1.500/4vCPUs '
+                       'harness_memory=0MiB/8GiB commands_memory=100MiB/8GiB client_memory=64MiB/8GiB '),
+        )
+        for embedded, mib, expected in cases:
+            with self.subTest(embedded=embedded):
+                passed['memory']['harness_bytes'] = mib << 20
+                path.write_text(json.dumps({**result, 'embedded': embedded}))
+                self.assertIn(expected, report.summary(path.parent)[0])
+
+    def test_score_and_resume_require_the_size_used_by_find(self):
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK]}))
+        directory = self.root / 'large'
+        find = ['find', '--harness', self.harness, '--box', 'none', '--out', str(directory),
+                '--start', '2', '--max', '2', '--bin-dir', str(self.root / 'bin')]
+        for command in (find, ['score', str(directory)]):
+            with self.subTest(command[0]), contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(__main__.main([*command, '--memory-gib', '32']), 0)
+                self.assertRegex(said.getvalue(), r'commands_memory=\d+MiB/32GiB')
+                self.assertTrue(all(' size=4vcpu/32GiB ' in line for line in said.getvalue().splitlines()
+                                    if not line.startswith('  ')))
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(__main__.main(command), 2)
+                self.assertIn('server size 4vcpu/8GiB', error.getvalue())
+        self.assertEqual(json.loads((directory / 'score.json').read_text())['size'],
+                         {'vcpus': 4, 'memory_bytes': 32 << 30})
 
     def test_a_result_for_another_server_cannot_be_scored_or_resumed(self):
         directory = self.root / 'runs'
@@ -512,7 +555,7 @@ class LevelsTest(unittest.TestCase):
         options = dict(bin_dir=self.root / 'bin', say=lambda line: None)
         directory = self.root / 'climb'
         score = report.find(self.harness, 'none', directory, start=2, top=3, **options)
-        self.assertEqual(score['size'], box.SIZE)
+        self.assertEqual(score['size'], box.DEFAULT_SIZE.record)
         self.assertEqual(json.loads((directory / 'score.json').read_text()), score)
         for harness, kind in (('null', 'none'), (self.harness, 'slurm')):
             with self.assertRaisesRegex(run.UsageError, 'holds results'):
@@ -520,7 +563,7 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual([one['seed'] for one in report.results(directory)], ['round-1-find'])
         report.find(self.harness, 'none', directory, start=2, top=3, **options)
         self.assertEqual(len(report.results(directory)), 1)
-        self.assertIn(f'idle size={box.SIZE_LABEL} score=None (seed round-1-a has no finished confirm run)',
+        self.assertIn(f'idle size={box.DEFAULT_SIZE.label} score=None (seed round-1-a has no finished confirm run)',
                       report.summary(directory))
 
     def test_shared_and_per_agent_projects_never_resume_or_score_together(self):
@@ -555,7 +598,7 @@ class LevelsTest(unittest.TestCase):
                     'outcome': outcome, 'passed': passed, 'broke_at': 150 if outcome == 'fail' else None,
                     'broke_rule': 'delay' if outcome == 'fail' else None, 'files_wrong': False, 'files_checked': True,
                     'exited_before_ready': outcome == 'invalid', 'official': False, 'box': {'kind': 'none'},
-                    'size': box.SIZE, 'reasons': [], 'levels': []}
+                    'size': box.DEFAULT_SIZE.record, 'reasons': [], 'levels': []}
 
         def save(out, one):
             out.mkdir(parents=True)
@@ -583,7 +626,7 @@ class LevelsTest(unittest.TestCase):
                 status = __main__.main([*command, '--harness', 'null', '--box', 'none', '--out', str(directory)])
                 self.assertEqual((status, list(outcomes)), (3, []))
                 seed = first if name == 'confirm' else third
-                self.assertIn(f'null size={box.SIZE_LABEL} score=None (seed {seed} has no', said.getvalue())
+                self.assertIn(f'null size={box.DEFAULT_SIZE.label} score=None (seed {seed} has no', said.getvalue())
 
     def test_a_result_of_another_format_is_refused(self):
         for name, result in (('missing', {}), ('saved when a startup failure scored zero', {'format': 1}),

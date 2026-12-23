@@ -4911,7 +4911,7 @@ fn classifyArrival(run: *Run, workspace: *Workspace, active: *ProviderSlot, comp
     };
     if (!evidence.disposition.answered()) return .ordinary;
     const response = active.transfer.capturedResponse();
-    return model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), run.shared.io, response.file, response.length, evidence.http_status, active.refusals, &workspace.provider_failure);
+    return model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), active.transfer.request.effort_input, run.shared.io, response.file, response.length, evidence.http_status, active.refusals, &workspace.provider_failure);
 }
 
 fn observePause(run: *Run, at: enum { arrival, service }, name: []const u8, decision: execution.TransferDecision) void {
@@ -5186,6 +5186,7 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *Provi
         .metadata = scratch.metadata.file,
         .item_count = validated.item_count,
         .call_count = validated.call_count,
+        .returned_effort = validated.returned_effort,
         .answer_item_ordinal = validated.answer_item_ordinal,
         .answer_length = validated.answer_length,
         .answer_digest = validated.answer_digest,
@@ -6442,7 +6443,7 @@ test "HTTP error capture retires before execution custody" {
         Boundary.response_fd = response.file.handle;
         if (kind == 1) {
             response.length += 1;
-            const unreadable = model_adapter.interpretErrorResponse(&workspace.value.decode, slot.provider.transfer.codec(), io, response.file, response.length, 400, &.{}, &workspace.value.provider_failure);
+            const unreadable = model_adapter.interpretErrorResponse(&workspace.value.decode, slot.provider.transfer.codec(), slot.provider.transfer.request.effort_input, io, response.file, response.length, 400, &.{}, &workspace.value.provider_failure);
             try std.testing.expectEqual(execution.ErrorResponse{ .unreadable = error.ShortSealedRead }, unreadable);
         }
         completeTransferNow(&run, workspace.value, slot, .{

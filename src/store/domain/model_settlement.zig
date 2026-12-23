@@ -152,6 +152,7 @@ const OutputMetadataRecord = output_format.OutputMetadataRecord;
 const OutputMetadataReader = output_format.OutputMetadataReader;
 
 pub const ValidatedOutput = struct {
+    returned_effort: ?codec_abi.ReplayEffort = null,
     source: std.Io.File,
     source_length: u64,
     metadata: std.Io.File,
@@ -410,7 +411,7 @@ const invalidate_effort_prefix = rsql.Write(.{
 fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, operation: u64, report: *const failure_report.Report) !void {
     const positions = try a.positions(session);
     const position = try positions.take(1);
-    positions.effort = .forget;
+    positions.effortMoved(.uncertain);
     a.write(insert_effort_refusal, .{ .session = session, .position = position, .revision = revision, .operation = operation });
     if (!report.isEmpty()) a.write(write_effort_refusal_report, .{
         .session = session,
@@ -1043,7 +1044,7 @@ const insert_action = rsql.Write(.{
 const resolve_success = model_attempt.Write(.{
     .end = .resolution,
     .set = "retry_due_at_ms=NULL,resolution_code=?2,resolution_content_id=?3,response_id=?4,model_evidence=?5,request_id=?6,output_item_count=?7," ++
-        "usage_uncached_tokens=?8,usage_cache_read_tokens=?9,usage_cache_write_tokens=?10,usage_output_tokens=?11",
+        "usage_uncached_tokens=?8,usage_cache_read_tokens=?9,usage_cache_write_tokens=?10,usage_output_tokens=?11,returned_effort=?14",
     .where = "operation_id=?1 AND session_ref=@session(?13) AND resolution_code IS NULL AND attempt_ordinal=?12",
     .Args = struct {
         operation_id: u64,
@@ -1059,6 +1060,7 @@ const resolve_success = model_attempt.Write(.{
         output: ?u64,
         attempt_ordinal: u64,
         session: rsql.SessionHead,
+        returned_effort: ?codec_abi.ReplayEffort,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
     .effect = .resolves_as_argument,
@@ -1509,7 +1511,7 @@ fn validateCandidate(io: std.Io, output: *const ValidatedOutput, candidate: turn
                 .function_call => shape.calls = @max(shape.calls, 1),
                 .web_search_call => shape.web_searches += 1,
                 .message => shape.messages += 1,
-                .reasoning, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => {},
+                .reasoning, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => {},
             }
         },
         .part => if (record.kind == .message) switch (record.part_kind) {
@@ -1686,6 +1688,7 @@ pub const SettleSuccess = struct {
             .model_evidence = .{ .bytes = output.model_evidence.slice() },
             .request_id = optionalText(output.request_id.slice()),
             .item_count = output.item_count,
+            .returned_effort = output.returned_effort,
             .uncached = if (usage) |counts| counts.uncached else null,
             .cache_read = if (usage) |counts| counts.cache_read else null,
             .cache_write = if (usage) |counts| counts.cache_write else null,
@@ -1694,6 +1697,7 @@ pub const SettleSuccess = struct {
             .session = row.session,
         });
         if (output_fact == .compacted) {
+            if (output.returned_effort != null) s.positions.effortMoved(.uncertain);
             s.positions.event(.{ .compacted = .{ .unchanged = row.unchanged } });
         } else if (output.item_count != 0) {
             s.positions.event(.context_advanced);

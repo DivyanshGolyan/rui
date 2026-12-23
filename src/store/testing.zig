@@ -2058,21 +2058,50 @@ pub fn turnEndedForTesting(storage: *Store, turn: u64, outcome: []const u8) !boo
     return try queryU64(storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND outcome_code=?2", .{ turn, outcome }) == 1;
 }
 
-pub fn settleCompactionForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, kinds: []const OutputItemKind) !void {
-    if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-    const source = try tmp.dir.createFile(std.testing.io, "compaction-output", .{ .read = true });
+pub fn settleStreamForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, name: []const u8, sse: []const u8, codec: protocol.Codec, operation: output_format.ModelOperationKind) !void {
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const source = try tmp.dir.createFile(std.testing.io, name, .{ .read = true });
     defer source.close(std.testing.io);
-    var root: [protocol.max_store_bytes]u8 = undefined;
-    const root_length = try tmp.dir.realPath(std.testing.io, &root);
+    try source.writeStreamingAll(std.testing.io, sse);
+    try source.sync(std.testing.io);
     var used: std.atomic.Value(u64) = .init(0);
     var retained: ?named_scratch.Owner = null;
-    var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "compaction-metadata", .{ .used = &used, .limit = 4096 }, .{}, &retained);
+    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root, "stream-metadata", .{ .used = &used, .limit = 1 << 20 }, .{}, &retained);
     defer metadata.deinit();
-    var offset: u64 = 0;
-    var calls: u64 = 0;
-    for (kinds, 0..) |kind, ordinal| {
-        var id_buffer: [64]u8 = undefined;
-        const id = try std.fmt.bufPrint(&id_buffer, "{s}-{d}", .{ @tagName(kind), ordinal });
+    var event_data: output_decode.EventData = undefined;
+    try event_data.init(std.testing.io, root, "stream-event-data", .{ .used = &used, .limit = 1 << 20 }, false, &retained);
+    defer event_data.deinit();
+    var interpreted: output_decode.Interpretation = undefined;
+    output_decode.interpret(output_decode.testingInterpret(), codec, std.testing.io, source, sse.len, &metadata, &event_data, operation, .{}, output_decode.testingProviderFailure(), &interpreted);
+    const accepted = switch (interpreted) {
+        .accepted => |*value| value,
+        .rejected => |*rejected| return rejected.reason,
+    };
+    const result = accepted.output;
+    try storage.settleModelSuccess(binding, &.{
+        .source = result.source,
+        .source_length = result.source_length,
+        .metadata = metadata.file,
+        .item_count = result.item_count,
+        .call_count = result.call_count,
+        .returned_effort = result.returned_effort,
+        .answer_item_ordinal = result.answer_item_ordinal,
+        .answer_length = result.answer_length,
+        .answer_digest = result.answer_digest,
+        .ending = result.ending,
+        .response_id = result.evidence.response_id,
+        .model_evidence = accepted.model_evidence,
+        .request_id = .{},
+    }, .{});
+}
+
+pub fn settleCompactionForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, kinds: []const OutputItemKind) !void {
+    if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const items = try arena.allocator().alloc([]const u8, kinds.len);
+    for (kinds, items, 0..) |kind, *item, ordinal| {
         const fields: []const u8 = switch (kind) {
             .reasoning => ",\"summary\":[],\"encrypted_content\":\"opaque\"",
             .function_call => ",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{}\"",
@@ -2081,32 +2110,17 @@ pub fn settleCompactionForTesting(storage: *Store, tmp: *std.testing.TmpDir, bin
             .reasoning_deadline => ",\"deadline\":\"2026-12-13T01:41:46Z\",\"reason\":\"activated\"",
             .current_time_reminder => ",\"current_time\":\"2026-12-12T02:07:50Z\"",
             .clock_call => ",\"call_id\":\"k\"",
+            .configuration_update => ",\"reasoning\":{\"effort\":\"high\"}",
             .clock_call_output => ",\"call_id\":\"k\",\"output\":\"2026-12-12T02:07:51Z\"",
             .message => ",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]",
         };
-        var item_buffer: [256]u8 = undefined;
-        const bytes = try std.fmt.bufPrint(&item_buffer, "{{\"type\":\"{s}\",\"id\":\"{s}\"{s}}}", .{ @tagName(kind), id, fields });
-        if (kind == .function_call) calls += 1;
-        try source.writeStreamingAll(std.testing.io, bytes);
-        try source.sync(std.testing.io);
-        const operation: output_format.ModelOperationKind = if (kind == .compaction) .compaction else .assistant_response;
-        _ = try output_decode.recordItemForTesting(&metadata, source, offset, bytes.len, ordinal, operation);
-        offset += bytes.len;
+        item.* = try std.fmt.allocPrint(arena.allocator(), "{{\"type\":\"{s}\",\"id\":\"{s}-{d}\"{s}}}", .{ @tagName(kind), @tagName(kind), ordinal, fields });
     }
-    try metadata.sealForRead();
-    try storage.settleModelSuccess(binding, &.{
-        .source = source,
-        .source_length = offset,
-        .metadata = metadata.file,
-        .item_count = kinds.len,
-        .call_count = calls,
-        .answer_length = if (try storage.modelOperationKind(binding) == .compaction) 6 else 0,
-        .answer_digest = protocol.contentDigest("answer"),
-        .ending = .whole,
-        .response_id = .{},
-        .model_evidence = testing_absent_model_evidence,
-        .request_id = .{},
-    }, .{});
+    if (std.mem.indexOfScalar(OutputItemKind, kinds, .compaction) == null) return settleItemsForTesting(storage, tmp, binding, items, "");
+    var stream: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (items, 0..) |item, ordinal| try stream.writer.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":{s}}}\n\n", .{ ordinal, item });
+    try stream.writer.writeAll("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n");
+    try settleStreamForTesting(storage, tmp, binding, "compaction-output", stream.written(), .@"openai-responses/1", .compaction);
 }
 
 pub fn settleItemsForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, items: []const []const u8, answer: []const u8) !void {
