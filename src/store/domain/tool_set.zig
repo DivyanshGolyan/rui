@@ -204,6 +204,7 @@ pub const SavingRecords = SavingRecordsOf(records_per_transaction);
 pub const AppSaving = SavingRecordsOf(app_tools.max_records);
 
 pub const SaveHostToolSet = struct {
+    pub const client_operation = .import_tools;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.paged}, .records = .{.branch}, .members = .{.paged} });
     pub const round_budget = 1;
@@ -316,7 +317,7 @@ const saved_tool_set = rsql.Read(.{
 
 pub const SavedHostToolSet = saved_tool_set.Result;
 
-const tool_set_by_digest = rsql.Read(.{
+pub const tool_set_by_digest = rsql.Read(.{
     .sql = tool_set_head ++ "FROM tool_set WHERE digest=?1",
     .Args = struct { digest: [32]u8 },
     .Row = ToolSetHead,
@@ -332,20 +333,29 @@ pub fn savedToolSetOf(a: anytype, key: ToolSetKey) !SavedHostToolSet {
         .digest => |digest| a.read(tool_set_by_digest, .{ .digest = digest }, &set),
     }
     try a.run();
+    return checkedHead(set);
+}
+
+pub fn checkedHead(set: SavedHostToolSet) !SavedHostToolSet {
     if (set) |head| if (head.member_count != head.actual_count) return error.CorruptStore;
     return set;
 }
 
 pub fn hostToolRecordsOf(a: anytype, set: u64, ordinal: usize, rows: []host_tool_records.Row) !usize {
     var batch: RecordBatch = .{ .rows = rows };
-    a.readEach(host_tool_records, .{ .set = set, .ordinal = ordinal }, @min(rows.len, host_tool_record_batch), &batch);
+    batch.queue(a, set, ordinal);
     try a.run();
     return batch.count;
 }
 
-const RecordBatch = struct {
+pub const RecordBatch = struct {
     rows: []host_tool_records.Row,
     count: usize = 0,
+
+    pub fn queue(batch: *RecordBatch, a: anytype, set: u64, ordinal: usize) void {
+        batch.count = 0;
+        a.readEach(host_tool_records, .{ .set = set, .ordinal = ordinal }, @min(batch.rows.len, host_tool_record_batch), batch);
+    }
 
     pub fn visit(batch: *RecordBatch, row: *const host_tool_records.Row) bool {
         batch.rows[batch.count] = row.*;
@@ -394,20 +404,24 @@ const tool_prefixes = rsql.Read(.{
 });
 
 pub const ToolPrefixes = struct {
+    args: tool_prefixes.Args = undefined,
     rows: [host_tool_record_batch * 2]tool_prefixes.Row,
     decoded: tool_prefixes.Row,
     count: usize,
 
     pub fn read(self: *ToolPrefixes, a: anytype, records: []const host_tool_records.Row) !void {
+        self.queue(a, records);
+        try a.run();
+    }
+
+    pub fn queue(self: *ToolPrefixes, a: anytype, records: []const host_tool_records.Row) void {
         std.debug.assert(records.len > 0 and records.len <= host_tool_record_batch);
-        var args: tool_prefixes.Args = undefined;
         inline for (@typeInfo(tool_prefixes.Args).@"struct".field_names, 0..) |name, index| {
             const record = &records[@min(index / 2, records.len - 1)];
-            @field(args, name) = if (index % 2 == 0) record.description_ref.get() else record.input_schema_ref.get();
+            @field(self.args, name) = if (index % 2 == 0) record.description_ref.get() else record.input_schema_ref.get();
         }
         self.count = 0;
-        a.readEachFrom(tool_prefixes, &args, self.rows.len, self);
-        try a.run();
+        a.readEachFrom(tool_prefixes, &self.args, self.rows.len, self);
     }
 
     pub fn visit(self: *ToolPrefixes, row: *const tool_prefixes.Row) bool {

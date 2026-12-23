@@ -416,6 +416,7 @@ const Intake = struct {
             if (self.route == .unsupported_control) return error.UnsupportedControl;
             if (!self.owner.replies.supportsGeneralRequests()) switch (self.route.?) {
                 .message, .configure, .session_stop, .session_archive, .model_interruption, .permission_decision, .inspect, .host_info, .host_pause, .host_stop => {},
+                .observe, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .list_sessions, .session_search, .diagnostics, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_status, .line => {},
                 else => return error.UnsupportedMultiLaneRequest,
             };
             if (self.route == .line) {

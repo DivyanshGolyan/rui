@@ -2783,13 +2783,6 @@ const retry_receipt = rsql.Read(.{
     .cardinality = .one,
 });
 
-fn readRetryReceipt(a: anytype, key: []const u8) !mutation_answer.SessionRetryObservation {
-    var row: retry_receipt.Row = undefined;
-    a.read(retry_receipt, .{ .key = key }, &row);
-    try a.run();
-    return .{ .retry_offer = row.retry_turn_id.get() };
-}
-
 pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
     const spec = switch (kind) {
         .session_pin => .{ .Request = command_input.SessionPinCommand, .Reply = SessionPinReply, .Rejection = mutation_answer.SessionPinRejection, .Target = target_session },
@@ -3599,108 +3592,137 @@ const permission_target = rsql.Read(.{
     .cardinality = .one,
 });
 
-pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservation) !void {
-    var saved: saved_command.Result = undefined;
-    lookupCommand(a, key, &saved);
-    var message: message_observation.Result = undefined;
-    a.read(message_observation, .{ .key = key }, &message);
-    var work: report_domain.WorkRead = .{ .session = "" };
-    work.queuePending(a, key);
-    try store_access.runNamed(a, report_domain.pending_failures, error.StatementFailed);
-    const command = try savedAnswer(&saved) orelse {
-        observation.* = .{ .status = .absent };
-        return;
-    };
-    observation.* = .{
-        .status = if (command.accepted) .accepted else .rejected,
-        .target = command.target,
-        .code = command.code,
-    };
-    switch (command.kind) {
-        .configure => {
-            observation.kind = .{ .configure = .{ .revision = command.revision, .created = command.created } };
-            if (command.accepted and command_replay.owesChoice(command.created, command_replay.skillsOf(command.code.slice()) != null)) {
-                var choice: choice_read.Result = null;
-                a.read(choice_read, .{ .session = command.target.slice(), .revision = command.revision }, &choice);
-                try a.run();
-                observation.kind.configure.choice = choice orelse return error.CorruptStore;
-            }
-        },
-        .message => {
-            observation.kind = .{ .message = null };
-            if (!command.accepted) return;
-            const accepted = try acceptedMessage(command.target.slice(), command.primary_content_id, &message);
-            var found: MessageObservation = .{ .content = accepted.content, .queue = accepted.queue, .admitted_at = accepted.row.admitted_at.get() };
-            if (accepted.row.has_recovery) try readRecovery(a, key, &found.recovery);
-            switch (accepted.queue.state) {
-                .queued, .processing => {
-                    try work.advanceFor(command.target.slice());
-                    try report_domain.readWorks(a, (&work)[0..1]);
-                    const current = try work.work(accepted.row.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.lane.host.io)) orelse return error.IntegerOutOfRange);
-                    if (accepted.queue.state == .processing and current.turn != accepted.queue.state.processing.turn_id) return error.CorruptStore;
-                    found.work = current;
+pub const Observe = struct {
+    const stop = @import("action_stop.zig");
+    const background = @import("action_control.zig");
+    const Stage = enum { start, facts, details, work, archive_stop };
+    key: []const u8,
+    observation: *CommandObservation,
+    stage: Stage = .start,
+    saved: saved_command.Result = undefined,
+    message: message_observation.Result = undefined,
+    work: report_domain.WorkRead = .{ .session = "" },
+    details: struct {
+        choice: choice_read.Result,
+        recovery: recovery_actions.Result,
+        selection: stop_selection.Row,
+        archive: archive_request.Row,
+        retry: retry_receipt.Row,
+        pin: pin_request.Row,
+        interruption: interruption_target.Row,
+        permission: permission_target.Row,
+        action_stop: stop.Saved,
+        action_background: background.Saved,
+    } = undefined,
+
+    pub fn step(self: *Observe, io: std.Io, a: anytype) !bool {
+        const key = self.key;
+        const observation = self.observation;
+        if (self.stage == .start) {
+            lookupCommand(a, key, &self.saved);
+            a.read(message_observation, .{ .key = key }, &self.message);
+            self.work.queuePending(a, key);
+            self.stage = .facts;
+            return true;
+        }
+        const command = try savedAnswer(&self.saved) orelse {
+            observation.* = .{ .status = .absent };
+            return false;
+        };
+        const details = &self.details;
+        if (self.stage == .facts) {
+            observation.* = .{ .status = if (command.accepted) .accepted else .rejected, .target = command.target, .code = command.code };
+            self.stage = .details;
+            switch (command.kind) {
+                .configure => {
+                    observation.kind = .{ .configure = .{ .revision = command.revision, .created = command.created } };
+                    if (!command.accepted or !command_replay.owesChoice(command.created, command_replay.skillsOf(command.code.slice()) != null)) return false;
+                    a.read(choice_read, .{ .session = observation.target.slice(), .revision = command.revision }, &details.choice);
                 },
-                else => {},
+                .message => {
+                    observation.kind = .{ .message = null };
+                    if (!command.accepted) return false;
+                    const accepted = try acceptedMessage(observation.target.slice(), command.primary_content_id, &self.message);
+                    observation.kind.message = .{ .content = accepted.content, .queue = accepted.queue, .admitted_at = accepted.row.admitted_at.get() };
+                    if (accepted.row.has_recovery) {
+                        a.read(recovery_actions, .{ .key = key }, &details.recovery);
+                        return true;
+                    }
+                },
+                .session_stop => {
+                    observation.kind = .{ .session_stop = null };
+                    if (!command.accepted) return false;
+                    a.read(stop_selection, .{ .key = key }, &details.selection);
+                },
+                .session_archive => {
+                    observation.kind = .{ .session_archive = null };
+                    if (!command.accepted) return false;
+                    a.read(archive_request, .{ .key = key }, &details.archive);
+                },
+                .session_retry => {
+                    observation.kind = .{ .session_retry = null };
+                    if (!command.accepted) return false;
+                    a.read(retry_receipt, .{ .key = key }, &details.retry);
+                },
+                .session_pin => {
+                    observation.kind = .{ .session_pin = null };
+                    if (!command.accepted) return false;
+                    a.read(pin_request, .{ .key = key }, &details.pin);
+                },
+                .model_interruption => a.read(interruption_target, .{ .key = key }, &details.interruption),
+                .action_stop => details.action_stop.queue(a, key),
+                .action_background => details.action_background.queue(a, key),
+                .permission_decision => a.read(permission_target, .{ .key = key }, &details.permission),
             }
-            observation.kind.message = found;
-        },
-        .session_stop => {
-            observation.kind = .{ .session_stop = null };
-            if (!command.accepted) return;
-            var row: stop_selection.Row = undefined;
-            a.read(stop_selection, .{ .key = key }, &row);
-            try a.run();
-            observation.kind.session_stop = stopObservation(&row);
-        },
-        .session_archive => {
-            observation.kind = .{ .session_archive = null };
-            if (!command.accepted) return;
-            var request: archive_request.Row = undefined;
-            a.read(archive_request, .{ .key = key }, &request);
-            try a.run();
-            var completion: mutation_answer.SessionStopCompletion = .completed;
-            const archived = request.archived orelse return error.CorruptStore;
-            if (archived) {
-                var selection: stop_selection.Row = undefined;
-                a.read(stop_selection, .{ .key = key }, &selection);
-                try a.run();
-                completion = stopObservation(&selection).completion;
-            }
-            observation.kind.session_archive = .{ .archived = archived, .completion = completion };
-        },
-        .session_retry => {
-            observation.kind = .{ .session_retry = if (command.accepted) try readRetryReceipt(a, key) else null };
-        },
-        .session_pin => {
-            observation.kind = .{ .session_pin = null };
-            if (!command.accepted) return;
-            var request: pin_request.Row = undefined;
-            a.read(pin_request, .{ .key = key }, &request);
-            try a.run();
-            observation.kind.session_pin = .{ .pinned = request.pinned orelse return error.CorruptStore };
-        },
-        .model_interruption => {
-            var row: interruption_target.Row = undefined;
-            a.read(interruption_target, .{ .key = key }, &row);
-            try a.run();
-            observation.kind = .{ .model_interruption = try modelInterruptionTarget(&row) };
-        },
-        .action_stop => {
-            observation.kind = .{ .action_stop = try @import("action_stop.zig").readSaved(a, key) };
-        },
-        .action_background => {
-            observation.kind = .{ .action_background = try @import("action_control.zig").readSaved(a, key) };
-        },
-        .permission_decision => {
-            var row: permission_target.Row = undefined;
-            a.read(permission_target, .{ .key = key }, &row);
-            try a.run();
-            observation.kind = .{ .permission_decision = .{
-                .action_id = try requestId(row.action_id),
-                .decision = row.decision orelse return error.CorruptStore,
-            } };
-        },
+            if (command.kind != .message) return true;
+        }
+        switch (command.kind) {
+            .configure => observation.kind.configure.choice = details.choice orelse return error.CorruptStore,
+            .message => {
+                if (self.stage == .details and self.message.?.has_recovery) try decodeRecovery(&details.recovery, &observation.kind.message.?.recovery);
+                const found = &self.observation.kind.message.?;
+                switch (found.queue.?.state) {
+                    .queued, .processing => {},
+                    else => return false,
+                }
+                if (self.stage == .work) try self.work.advance() else try self.work.advanceFor(self.observation.target.slice());
+                self.stage = .work;
+                if (self.work.queue(a)) return true;
+                const current = try self.work.work(self.message.?.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(io)) orelse return error.IntegerOutOfRange);
+                if (found.queue.?.state == .processing and current.turn != found.queue.?.state.processing.turn_id) return error.CorruptStore;
+                found.work = current;
+                return false;
+            },
+            .session_stop => observation.kind.session_stop = stopObservation(&details.selection),
+            .session_archive => {
+                if (self.stage == .details) {
+                    const archived = details.archive.archived orelse return error.CorruptStore;
+                    observation.kind.session_archive = .{ .archived = archived, .completion = .completed };
+                    if (!archived) return false;
+                    a.read(stop_selection, .{ .key = key }, &details.selection);
+                    self.stage = .archive_stop;
+                    return true;
+                }
+                observation.kind.session_archive.?.completion = stopObservation(&details.selection).completion;
+            },
+            .session_retry => observation.kind.session_retry = .{ .retry_offer = details.retry.retry_turn_id.get() },
+            .session_pin => observation.kind.session_pin = .{ .pinned = details.pin.pinned orelse return error.CorruptStore },
+            .model_interruption => observation.kind = .{ .model_interruption = try modelInterruptionTarget(&details.interruption) },
+            .action_stop => observation.kind = .{ .action_stop = try details.action_stop.result() },
+            .action_background => observation.kind = .{ .action_background = try details.action_background.result() },
+            .permission_decision => observation.kind = .{ .permission_decision = .{ .action_id = try requestId(details.permission.action_id), .decision = details.permission.decision orelse return error.CorruptStore } },
+        }
+        return false;
     }
+};
+
+pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservation) !void {
+    var read: Observe = .{ .key = key, .observation = observation };
+    while (try read.step(a.lane.host.io, a)) switch (read.stage) {
+        .facts => try store_access.runNamed(a, report_domain.pending_failures, error.StatementFailed),
+        .work => try store_access.runNamed(a, report_domain.report_failures, error.CorruptStore),
+        else => try a.run(),
+    };
 }
 
 const AcceptedMessageRead = struct {
@@ -3844,10 +3866,7 @@ const recovery_actions = rsql.Read(.{
     .cardinality = .{ .at_most = 5 },
 });
 
-fn readRecovery(a: anytype, key: []const u8, out: *reads_domain.Recovery) !void {
-    var actions: recovery_actions.Result = undefined;
-    a.read(recovery_actions, .{ .key = key }, &actions);
-    try a.run();
+fn decodeRecovery(actions: *const recovery_actions.Result, out: *reads_domain.Recovery) !void {
     if (actions.len == 0) return error.CorruptStore;
     out.count = @intCast(@min(actions.len, reads_domain.Recovery.capacity));
     out.more = actions.len > reads_domain.Recovery.capacity;
@@ -3862,7 +3881,7 @@ fn readRecovery(a: anytype, key: []const u8, out: *reads_domain.Recovery) !void 
     }
 }
 
-const message_result = rsql.Read(.{
+pub const message_result = rsql.Read(.{
     .compound = true,
     .sql = "SELECT t.outcome_code,t.outcome_content_id,EXISTS(" ++
         "SELECT 1 FROM command stopped WHERE stopped.session_ref=m.session_ref " ++
@@ -3891,6 +3910,10 @@ pub fn commandResult(a: anytype, key: []const u8) !ContentReference {
     var result: message_result.Result = null;
     a.read(message_result, .{ .key = key }, &result);
     try store_access.runAs(a, error.ResultReadFailed);
+    return savedResult(result);
+}
+
+pub fn savedResult(result: message_result.Result) !ContentReference {
     const row = result orelse return error.ResultNotFound;
     if (row.direct) {
         if (row.outcome_content_id == null) return error.CorruptStore;

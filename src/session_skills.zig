@@ -305,7 +305,7 @@ pub fn suggestions(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allo
     return selectSuggestions(allocator, found, prefix);
 }
 
-fn selectSuggestions(allocator: std.mem.Allocator, found: catalog.Catalog, prefix: []const u8) !@import("skill_suggestions.zig").Page {
+pub fn selectSuggestions(allocator: std.mem.Allocator, found: catalog.Catalog, prefix: []const u8) !@import("skill_suggestions.zig").Page {
     const suggestion = @import("skill_suggestions.zig");
     const completion = @import("skill_completion.zig");
     const Selected = struct { entry: catalog.Entry, matched: completion.Match };
@@ -782,3 +782,92 @@ test "CM-42 skill references are read from ordered text parts only" {
     try eachReference(std.testing.allocator, std.testing.io, .{ .parts = loan }, &visitor);
     try std.testing.expectEqualStrings("alpha beta alpha ", visitor.output.buffered());
 }
+
+const ConfigureStep = union(enum) {
+    read: storage.ClientRequest.Read,
+    unknown,
+    capture: []const u8,
+    reload,
+    latest,
+    save,
+};
+
+pub fn configureStep(command: *const wire_request.ConfigureCommand, configuration: *const wire_request.Configuration, result: storage.ClientRequest.Result) ConfigureStep {
+    const session = command.session.slice();
+    switch (result) {
+        .start => if (session.len == 0 or command.reload_skills) return .{ .read = initialRead(command.key.slice(), session, configuration, command.reload_skills) },
+        .child, .exists => {
+            const workspace = initialWorkspace(result, configuration) orelse return .save;
+            if (!command.reload_skills) return .{ .capture = workspace };
+            if (session.len == 0) return .unknown;
+            return .{ .read = .{ .skills = session } };
+        },
+        .skills => return .reload,
+        .latest => return .latest,
+        else => unreachable,
+    }
+    return .save;
+}
+
+fn initialRead(key: []const u8, session: []const u8, config: ?*const wire_request.Configuration, reload: bool) storage.ClientRequest.Read {
+    const settings = config orelse return .{ .preflight = .{ .key = key, .session = session } };
+    if (!reload and session.len == 0 and settings.parent.state == .value) return .{ .child = .{ .key = key, .session = settings.parent.value.slice() } };
+    return .{ .exists = .{ .key = key, .session = session } };
+}
+
+fn initialWorkspace(result: storage.ClientRequest.Result, config: *const wire_request.Configuration) ?[]const u8 {
+    return switch (result) {
+        .child => result.child,
+        .exists => if (result.exists) null else rootWorkspace(config),
+        else => unreachable,
+    };
+}
+
+pub const MessagePreparation = struct {
+    scan: agents_md_chain.Unshown,
+    candidates: []const storage.AgentsMdCandidate = &.{},
+
+    pub fn init(allocator: std.mem.Allocator) MessagePreparation {
+        return .{ .scan = .init(allocator) };
+    }
+
+    pub fn deinit(self: *MessagePreparation) void {
+        self.scan.deinit();
+    }
+
+    fn submit(request: *storage.ClientRequest, read: storage.ClientRequest.Read) !?PreparedMessage {
+        try request.submitRead(read);
+        return null;
+    }
+
+    pub fn advance(self: *MessagePreparation, request: *storage.ClientRequest, scratch: std.mem.Allocator, io: std.Io, home: ?[]const u8, command: *wire_request.MessageCommand, parts: ?@import("InputCapture.zig").Loan, result: storage.ClientRequest.Result) !?PreparedMessage {
+        const alloc = request.arena();
+        const session = command.session.slice();
+        const text: Text = if (parts) |loan| .{ .parts = loan } else .{ .field = &command.text };
+        var input: PreparedMessage = .{};
+        switch (result) {
+            .start => {
+                if ((command.text.state == .value) == (parts != null)) return error.InvalidMessage;
+                return submit(request, initialRead(command.key.slice(), session, if (command.configuration) |*conf| conf else null, false));
+            },
+            .child, .exists => if (initialWorkspace(result, &command.configuration.?)) |workspace| {
+                input = try prepareCreation(alloc, scratch, io, workspace, home, text);
+            },
+            .preflight, .agents => {
+                if (result == .preflight) {
+                    const workspace = result.preflight orelse return input;
+                    _ = try self.scan.prepare(io, &.{workspace}, .{});
+                }
+                switch (try self.scan.next()) {
+                    .query => |query| return submit(request, .{ .agents = .{ .session = session, .query = query } }),
+                    .files => |files| self.candidates = files,
+                }
+                if (try hasReferences(alloc, io, text)) return submit(request, .{ .skills = session });
+                input.captured = with(null, self.candidates);
+            },
+            .skills => input.captured = with(try bind(alloc, io, text, result.skills.catalog), self.candidates),
+            else => unreachable,
+        }
+        return input;
+    }
+};

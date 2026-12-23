@@ -7,6 +7,7 @@ const reply = @import("reply.zig");
 const Challenge = @import("../oauth/challenge.zig").Challenge;
 
 const Request = @This();
+const Refusal = enum { unauthorized, insufficient_scope };
 const AnswerCapture = @import("AnswerCapture.zig");
 
 pub const Error = Exchange.Error || reply.Invalid || @import("../codecs/json_document.zig").Error || error{
@@ -60,11 +61,11 @@ pub fn init(self: *Request, server: Transport.Server, request: post.Request, id:
 }
 
 pub fn deinit(self: *Request) void {
-    if (self.auth) |auth| if (self.authRefusal()) |refusal| auth.report(refusal);
+    if (self.auth) |auth| if (self.authRefusal() == .unauthorized) auth.report();
     self.exchange.deinit();
 }
 
-pub fn authRefusal(self: *Request) ?@import("auth_machine.zig").Refusal {
+pub fn authRefusal(self: *Request) ?Refusal {
     if (self.exchange.takeHead()) |head| self.takeHead(head);
     if (self.reading != .failed) return null;
     if (self.reading.failed == 401) return .unauthorized;
