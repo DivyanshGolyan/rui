@@ -4029,20 +4029,21 @@ test "model admission sets aside the Session whose rows are gone and admits the 
 
 test "model admission sets aside the Session whose history floor cannot be chosen and admits its peer" {
     try store_testing.forEachEngine(struct {
-        const Missing = enum { conversation_entry, content };
+        const Missing = enum { conversation_entry, content, model_call };
+        const When = enum { before_the_pick, under_a_deferred_read };
 
         fn run(case: *store_testing.Case) !void {
             var wrong: usize = 0;
-            for (std.enums.values(Missing)) |missing| for ([_]bool{ false, true }) |deferred| {
-                check(case, missing, deferred) catch |err| {
-                    std.debug.print("missing {t} under a history floor, deferred={}: {t}\n", .{ missing, deferred, err });
+            for (std.enums.values(Missing)) |missing| for (std.enums.values(When)) |when| {
+                check(case, missing, when) catch |err| {
+                    std.debug.print("missing {t} {t} of a history floor: {t}\n", .{ missing, when, err });
                     wrong += 1;
                 };
             };
             try std.testing.expectEqual(0, wrong);
         }
 
-        fn check(case: *store_testing.Case, missing: Missing, deferred: bool) !void {
+        fn check(case: *store_testing.Case, missing: Missing, when: When) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4054,21 +4055,23 @@ test "model admission sets aside the Session whose history floor cannot be chose
             try ModelOracle.submit(&storage, &tmp, other, "peer-input", 0);
             const peer = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try settleCallsForTesting(&storage, &tmp, peer, "peer-output", &.{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
-            switch (missing) {
-                .conversation_entry => try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{session.slice()}),
-                .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)", .{session.slice()}),
-            }
-            storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
             const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
             defer mapped.unmap();
             mapped.value.init();
             defer mapped.value.deinit();
             var out: [2]ModelOracle.Admission = undefined;
             var admitted: usize = 0;
-            if (deferred) {
+            if (when == .under_a_deferred_read) {
                 var batch: Store.ModelAdmissions = .{ .out = &out };
-                admitted += try admitUnit(storage.testingLane(), .tool_continuation, .{}, mapped.value, &batch);
+                try std.testing.expectEqual(0, try admitUnit(storage.testingLane(), .tool_continuation, .{}, mapped.value, &batch));
+                try std.testing.expect(mapped.value.pending());
             }
+            switch (missing) {
+                .conversation_entry => try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{session.slice()}),
+                .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)", .{session.slice()}),
+                .model_call => try store_testing.handDelete(&storage, "DELETE FROM model_call WHERE session_ref=?1", .{session.slice()}),
+            }
+            storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
             for (0..8) |_| for (out[0..try storage.admitModels(.tool_continuation, .{}, null, mapped.value, &out)]) |answer| {
                 try std.testing.expect(!std.mem.eql(u8, &answer.session, session.slice()));
                 admitted += 1;
