@@ -36,6 +36,7 @@ const Reading = union(enum) {
 };
 
 exchange: Exchange,
+auth: ?Transport.Authorization,
 id: u64,
 reading: Reading,
 stream: EventStream,
@@ -46,6 +47,7 @@ received: usize,
 pending: ?(Error!Outcome),
 
 pub fn init(self: *Request, server: Transport.Server, request: post.Request, id: u64, buffer: []u8) error{ OutOfMemory, InvalidRequest }!void {
+    self.auth = server.auth;
     self.id = id;
     self.received = 0;
     self.reading = .head;
@@ -58,7 +60,18 @@ pub fn init(self: *Request, server: Transport.Server, request: post.Request, id:
 }
 
 pub fn deinit(self: *Request) void {
+    if (self.auth) |auth| if (self.authRefusal()) |refusal| auth.report(refusal);
     self.exchange.deinit();
+}
+
+pub fn authRefusal(self: *Request) ?@import("auth_machine.zig").Refusal {
+    if (self.exchange.takeHead()) |head| self.takeHead(head);
+    if (self.reading != .failed) return null;
+    if (self.reading.failed == 401) return .unauthorized;
+    if (self.reading.failed != 403) return null;
+    const challenge = self.challenge orelse return null;
+    if (challenge.refusal != .insufficient_scope) return null;
+    return .{ .insufficient_scope = challenge.scope };
 }
 
 pub fn launched(self: *const Request) bool {

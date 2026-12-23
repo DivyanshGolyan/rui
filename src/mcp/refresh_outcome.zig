@@ -56,7 +56,7 @@ pub fn afterRefusedChange(err: anyerror, step: Step) Lost {
 pub fn ended(event: auth_record.Event, loaded: auth_machine.Loaded) auth_machine.Ended {
     return switch (event) {
         .refreshed => .{ .refreshed = loaded },
-        .refresh_claimed, .refresh_rolled_back, .signed_in, .signed_out => .{ .unsent = loaded },
+        .refresh_claimed, .refresh_rolled_back, .signed_in, .signed_out, .scope_requested => .{ .unsent = loaded },
     };
 }
 

@@ -36,7 +36,6 @@ pub const Active = struct {
     store: *store.Store = undefined,
     running: ?Running = null,
     profile: @import("tool_record.zig").Profile = undefined,
-    sign_in_generation: ?u64 = null,
     target: ?*Server = null,
     ticket: ?store.Ticket = null,
     worker: ?*Worker = null,
@@ -200,10 +199,7 @@ pub const Calls = struct {
                 .progress => progress = true,
                 .ended => |ended| {
                     const handed: ?action_attempt.Closing = switch (ended) {
-                        .answer => |answer| handed: {
-                            reportRefusal(active, answer);
-                            break :handed finishAnswer(self, results, active, answer);
-                        },
+                        .answer => |answer| finishAnswer(self, results, active, answer),
                         .stopped => |sent| handed: {
                             settleStop(active, sent);
                             break :handed null;
@@ -225,16 +221,6 @@ pub const Calls = struct {
         self.tasks.shutdown(results);
     }
 };
-
-fn reportRefusal(active: *const Active, answer: @import("mcp/result_text.zig").Ended) void {
-    const generation = active.sign_in_generation orelse return;
-    const outcome = if (answer.ended == .outcome) answer.ended.outcome else return;
-    const refused = if (outcome == .refused) outcome.refused else return;
-    if (refused.status != 401) return;
-    const server = active.target.?;
-    const signed = if (server.transport == .http) server.transport.http.sign_in orelse return else return;
-    signed.refused(generation, .unauthorized);
-}
 
 fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: result_text.Ended) ?action_attempt.Closing {
     const task = runningTask(answer) orelse {
@@ -334,10 +320,7 @@ fn prepared(results: tool_result.Results, servers: Servers, active: *Active, inp
     };
     const target: Running.Target = switch (config.link()) {
         .http => switch (config.httpTarget() orelse return error.ServerUnavailable) {
-            .ready => |ready| target: {
-                active.sign_in_generation = ready.generation;
-                break :target .{ .http = ready.server };
-            },
+            .ready => |ready| .{ .http = ready },
             .hold => return .{ .refused = try NotRun.text(.renewing, arena, config.name()) },
             .load_failed => |err| return .{ .refused = try NotRun.text(.{ .load_failed = err }, arena, config.name()) },
             .sign_in => |reason| return .{ .refused = try NotRun.text(.{ .sign_in = reason }, arena, config.name()) },
@@ -573,7 +556,6 @@ pub const Home = struct {
             .stopped => |sent| return h.deliver(u, parts, binding, stopResolution(sent)),
             .answer => |a| a,
         };
-        reportRefusal(active, answer);
         if (runningTask(answer)) |task| {
             const hand: server_mcp_tasks.Handed = .{ .binding = binding, .target = active.target, .task = task };
             if (task.status == .input_required) {
