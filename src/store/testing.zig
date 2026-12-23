@@ -377,9 +377,7 @@ pub const HistoryStats = enum {
         try mysql_testing.analyzeTables(storage);
     }
 
-    pub fn reopenPublications(storage: *Store) !void {
-        if (storage.kind() == .mysql) try mysql_testing.reopenPublications(storage);
-    }
+    pub const ActivityTables = mysql_testing.ActivityTables;
 
     pub fn restore(storage: *Store) void {
         if (storage.kind() == .mysql) mysql_testing.historyStatistics(storage, false) catch @panic("failed to restore table statistics defaults");
@@ -1831,7 +1829,9 @@ pub fn pickHomeTool(unit: *@import("lane_unit.zig").Unit) !?action_domain.CoreWo
 pub fn configureTestSessionHomedOn(storage: *Store, home: u8, count: u8, prefix: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     var key: [64]u8 = undefined;
     for (0..homeDraws(count)) |index| {
-        const candidate = try configureTestSession(storage, try std.fmt.bufPrint(&key, "{s}-{d}", .{ prefix, index }));
+        const name = try std.fmt.bufPrint(&key, "{s}-{d}", .{ prefix, index });
+        if (count == storage.lanes().len and storage.bindRoot(name).index != home) continue;
+        const candidate = try configureTestSession(storage, name);
         const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
         if (store_slice.home(&id, count) == home) return candidate;
     }

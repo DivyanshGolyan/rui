@@ -385,7 +385,12 @@ pub fn mysqlCanForceIndex(comptime name: []const u8) bool {
 fn canForceMysqlIndex(comptime every: []const Table, comptime all_indexes: []const Index, comptime name: []const u8) bool {
     for (all_indexes) |index| {
         if (!std.mem.eql(u8, index.name, name)) continue;
-        if (mysqlIndexForm(index)) |form| if (form != .plain_unique) return false;
+        if (mysqlIndexForm(index) == .filtered and !std.mem.eql(u8, name, "model_call_compaction_bases")) {
+            if (index.mysql_fixed.len != 0) return false;
+            for (index.columns) |column| {
+                if (std.mem.eql(u8, index.where.?, column ++ " IS NOT NULL")) break;
+            } else return false;
+        }
         for (every) |table| {
             if (!std.mem.eql(u8, table.name, index.table)) continue;
             if (!table.engines.on(.mysql)) return false;
@@ -2064,9 +2069,11 @@ test "MySQL index hints require a named real-column index on that engine" {
         break :blk copy;
     };
     try std.testing.expect(!comptime canForceMysqlIndex(&.{table}, &.{empty}, "by_value"));
-    try std.testing.expect(!comptime mysqlCanForceIndex("model_call_compaction_bases"));
+    try std.testing.expect(!comptime mysqlCanForceIndex("model_call_context_history"));
+    try std.testing.expect(comptime mysqlCanForceIndex("model_call_compaction_bases"));
     try std.testing.expect(comptime mysqlCanForceIndex("action_operation_ready"));
     try std.testing.expect(comptime mysqlCanForceIndex("turn_open"));
+    try std.testing.expect(comptime mysqlCanForceIndex("model_output_call_acceptance"));
     try std.testing.expect(!comptime mysqlCanForceIndex("absent"));
     inline for (.{ "session_revision_instructions", "session_revision_output_schema" }) |name| {
         try std.testing.expect(comptime hasIndex(name));

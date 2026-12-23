@@ -1491,6 +1491,70 @@ test "a sparse backward Activity page still reaches the previous visible positio
     }.run);
 }
 
+test "a compaction-only Activity page skips ordinary assistant messages" {
+    try store_testing.forEachEngine(struct {
+        const Stats = store_testing.HistoryStats;
+
+        fn run(engine: *store_testing.Case) !void {
+            const small = try measure(engine, 10);
+            const large = try measure(engine, 10_000);
+            for (std.enums.values(Stats), small, large) |stats, a, b| {
+                std.debug.print("work {t} {t} rerun={} compaction-only {d} -> {d}\n", .{ engine.engine, stats, engine.rerun, a, b });
+                try std.testing.expect(a > 0);
+                try std.testing.expectEqual(a, b);
+            }
+        }
+
+        fn measure(engine: *store_testing.Case, history: usize) ![2]u64 {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "ordinary-config");
+            try Stats.beforeSeed(&storage);
+            defer Stats.restore(&storage);
+            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
+            const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session", .{});
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
+                sequence_to_first_argument ++
+                "SELECT value,?2,value+1000000,value,?4,?3+3*(value-1),1,1 FROM sequence", .{ history, session.slice(), start, content });
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
+                sequence_to_first_argument ++
+                "SELECT value,value,?2,1,value,?3+3*(value-1),0,1,'answer',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,message_content_id,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
+                sequence_to_first_argument ++
+                "SELECT value,0,?2,?3+3*(value-1)+1,2,?4,1,zeroblob(32),0,?4,0 FROM sequence", .{ history, session.slice(), start, content });
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at) " ++
+                sequence_to_first_argument ++
+                "SELECT value,?2,value,value,value,'completed',?4,?3+3*(value-1)+2,1 FROM sequence", .{ history, session.slice(), start, content });
+            try store_testing.exec(&storage, "UPDATE conversation_entry SET entry_kind=3,entry_ordinal=session_position WHERE entry_kind=6 AND item_kind=2", .{});
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+3*?1", .{history});
+            try store_testing.reloadIdentities(&storage);
+            try std.testing.expectEqual(history, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=3 AND item_kind=2", .{}));
+            const request: @import("../../activity_read.zig").ActivityPage = .{ .session = session, .kinds = .initOne(.compacted) };
+            var cost: [2]u64 = undefined;
+            for (std.enums.values(Stats), &cost) |stats, *sample| {
+                try stats.apply(&storage);
+                const tables = try Stats.ActivityTables.hold(&storage, if (stats == .stale) .history else .none);
+                defer tables.release();
+                switch (engine.engine) {
+                    .sqlite => _ = try store_core.activityPageForTesting(&storage, request),
+                    .mysql => try Stats.ActivityTables.warmMetadata(&storage),
+                }
+                var work: store_testing.ReadWork = .{};
+                try work.begin(engine, &storage);
+                defer work.cancel();
+                const page = try store_core.activityPageForTesting(&storage, request);
+                sample.* = try work.finish();
+                try std.testing.expectEqual(0, ActivityRow.count(&page));
+                try std.testing.expect(!page.more);
+            }
+            return cost;
+        }
+    }.run);
+}
+
 test "an Activity page keeps its rounds and bounds its work as history grows" {
     try store_testing.forEachEngine(struct {
         const Cost = struct { rounds: [5]u16, work: [5]u64 };
@@ -1560,6 +1624,8 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
             try opening.session.set(session.slice());
             for (std.enums.values(Stats), &cost) |stats, *sample| {
                 try stats.apply(&storage);
+                const tables = try Stats.ActivityTables.hold(&storage, if (stats == .analyzed) .none else if (engine.rerun) .history else .calls);
+                defer tables.release();
                 const warm = try store_core.activityPageForTesting(&storage, opening);
                 var forward: protocol.ActivityPage = .{ .end = warm.end, .position = tail - 1 };
                 try forward.session.set(session.slice());
@@ -2890,7 +2956,10 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     "SELECT value+1000000,3,?2,zeroblob(32),1,'accepted',0,0,value+1000000,?2,1,0,?3+value,1,0 FROM sequence", .{ calls, session.slice(), end + 1 });
                 try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + calls + 2, session.slice() });
                 try store_testing.reloadIdentities(&storage);
-                if (engine.rerun) try store_testing.HistoryStats.reopenPublications(&storage);
+                const Tables = store_testing.HistoryStats.ActivityTables;
+                const tables = try Tables.hold(&storage, if (engine.rerun) .history else .none);
+                defer tables.release();
+                if (engine.engine == .mysql) try Tables.warmMetadata(&storage);
                 const conversation = @import("../../activity_read.zig").conversation;
                 for ([_]protocol.ActivityPage{
                     .{ .session = session, .view = .grouped, .limit = 1, .kinds = conversation, .position = end - 1, .end = end },
@@ -2898,16 +2967,23 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .call, .hosted_call, .compacted, .stop }) },
                     .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .assistant, .instruction, .skill, .agents_md, .admission, .received, .approval_requested, .session_changed }) },
                 }) |request| {
+                    const ceiling: u64 = switch (engine.engine) {
+                        .sqlite => 2_000,
+                        .mysql => 120,
+                    };
+                    const before = if (engine.engine == .mysql) try Tables.reads(&storage) else 0;
                     var work: store_testing.ReadWork = .{};
                     try work.begin(engine, &storage);
                     defer work.cancel();
                     const page = try store_core.activityPageForTesting(&storage, request);
                     const units = try work.finish();
-                    const ceiling: u64 = switch (engine.engine) {
-                        .sqlite => 2_000,
-                        .mysql => 120,
-                    };
+                    errdefer std.debug.print("page of {d} calls, {t} at {d}, {d} work units\n", .{ calls, request.view, request.position, units });
                     try std.testing.expect(units > 0 and units <= ceiling);
+                    if (engine.engine == .mysql) {
+                        const reads = try Tables.reads(&storage) - before;
+                        errdefer std.debug.print("page of {d} calls, {t} at {d}, {d} table reads\n", .{ calls, request.view, request.position, reads });
+                        try std.testing.expect(reads > 0 and reads <= ceiling);
+                    }
                     if (request.view == .raw or request.position == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
                         try std.testing.expectEqual(1, ActivityRow.count(&page));
                         try std.testing.expectEqual(calls, ActivityRow.at(&page, 0).steps.count);
@@ -2942,6 +3018,7 @@ test "grouped Activity charges only the requested details of a settled batch" {
             const end = try store_testing.queryU64(&storage, "SELECT max(acceptance_position) FROM model_output_item", .{});
             var request: protocol.ActivityPage = .{ .view = .grouped, .end = end, .position = end - 1 };
             try request.session.set(session.slice());
+            if (engine.engine == .mysql) try store_testing.HistoryStats.ActivityTables.warmMetadata(&storage);
             const summary = try readBounded(&storage, engine, request);
             try std.testing.expectEqual(calls.len, ActivityRow.at(&summary, 0).steps.count);
             try std.testing.expectEqual(0, summary.count);
@@ -2985,6 +3062,7 @@ test "grouped Activity charges only the requested details of a settled batch" {
                 .sqlite => if (request.view == .expanded) 10_000 else 2_500,
                 .mysql => if (request.view == .expanded) 600 else 160,
             };
+            errdefer std.debug.print("{t} {t} page at {d}, {d} work units, ceiling {d}\n", .{ request.view, request.direction, request.position, units, ceiling });
             try std.testing.expect(units > 0 and units <= ceiling);
             return page;
         }
