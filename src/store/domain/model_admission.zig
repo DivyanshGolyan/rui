@@ -1578,7 +1578,8 @@ test "SQL for a single admission binds the same Session and position as the set"
     const turn = comptime rsql.sqliteOne(insert_turn).?;
     try std.testing.expect(std.mem.indexOf(u8, turn, "VALUES( ?1,?2,?3,?4,?5,NULL,NULL") != null);
     const messages = comptime rsql.sqliteOne(project_messages).?;
-    try std.testing.expect(std.mem.indexOf(u8, messages, "FROM (SELECT ?1 AS session,?2 AS turn_id,?3 AS position_base,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, messages, "FROM (SELECT CAST(?1 AS TEXT) AS session,?2 AS turn_id,?3 AS position_base,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, project_messages.sql, "CAST(json_extract(value,'$[0]') AS TEXT) AS session") != null);
     try std.testing.expect(std.mem.indexOf(u8, messages, "?4 AS first_admission) batch") != null);
     try std.testing.expect(comptime rsql.sqliteOne(project_skills) == null);
 }

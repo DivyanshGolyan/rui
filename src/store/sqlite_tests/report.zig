@@ -19,7 +19,6 @@ const answerTestTurn = store_testing.answerTestTurn;
 const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
-const session_stop_cutoff_sql = command_domain.session_stop_cutoff_sql;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = tests.TestingCall;
 const TestingWorkShape = tests.TestingWorkShape;
@@ -338,7 +337,7 @@ test "Current pending count skips excluded Message history by indexed cutoff" {
         }
         try std.testing.expectEqual(@as(u64, 1), counted.row.?.pending);
 
-        const cutoff_statement = try sqlite.prepare(storage.sqliteDatabase(), std.fmt.comptimePrint("{s}", .{session_stop_cutoff_sql}));
+        const cutoff_statement = try sqlite.prepare(storage.sqliteDatabase(), command_domain.stop_cutoff.sql);
         defer _ = c.sqlite3_finalize(cutoff_statement);
         try sqlite.bindText(cutoff_statement, 1, session.slice());
         try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(cutoff_statement));

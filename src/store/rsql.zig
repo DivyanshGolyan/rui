@@ -420,7 +420,7 @@ pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
             schema.checkIdentifier(name);
             const field_width: usize = rowWidth(name, Field);
             bytes += 1;
-            bytes += if (field_width < 4) 4 else field_width;
+            bytes += if (@typeInfo(Field) == .optional) @max(4, field_width) else field_width;
         }
         break :blk bytes;
     };
@@ -516,7 +516,7 @@ fn Plain(comptime Field: type) type {
 fn rowWidth(comptime name: []const u8, comptime Field: type) usize {
     const Value = Plain(Field);
     return switch (rowKind(name, Field)) {
-        .number => 20,
+        .number => if (Value == bool) 1 else std.fmt.comptimePrint("{d}", .{if (Value == i64) std.math.minInt(Value) else std.math.maxInt(Value)}).len,
         .session => 2 + @sizeOf(Value),
         .binary => 2 + 2 * @sizeOf(Value),
         .text => 2 + 2 * textMax(Value),
@@ -557,10 +557,14 @@ fn isRowList(comptime Args: type) bool {
 }
 
 fn rowMarker(comptime Args: type) ?ExpressionMarker {
-    return rowMarkerWithInput(Args, arg_a);
+    return rowMarkerWithInput(Args, arg_a, false);
 }
 
-fn rowMarkerWithInput(comptime Args: type, comptime input: []const u8) ?ExpressionMarker {
+fn sqliteRowColumn(comptime kind: RowKind, comptime value: []const u8, comptime cte: bool) []const u8 {
+    return if (cte and kind == .session) "CAST(" ++ value ++ " AS TEXT)" else value;
+}
+
+fn rowMarkerWithInput(comptime Args: type, comptime input: []const u8, comptime cte: bool) ?ExpressionMarker {
     @setEvalBranchQuota(100_000);
     if (!isRowList(Args)) return null;
     const fields = @typeInfo(Args.Row).@"struct";
@@ -584,7 +588,7 @@ fn rowMarkerWithInput(comptime Args: type, comptime input: []const u8) ?Expressi
         sqlite = sqlite ++ sep ++ switch (kind) {
             .binary => "unhex(" ++ extract ++ ")",
             .text => "CAST(unhex(" ++ extract ++ ") AS TEXT)",
-            .number, .session, .tag => extract,
+            .number, .session, .tag => sqliteRowColumn(kind, extract, cte),
         } ++ " AS " ++ name;
         mysql = mysql ++ sep ++ switch (kind) {
             .binary => "UNHEX(" ++ name ++ ")",
@@ -740,6 +744,10 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
 const simple_debt_message = "rsql: a simple statement owes the per-call loop nothing; drop .loop_debt: ";
 const plan_debt_message = "rsql: .plan_debt names a simple statement's plan; a statement that is not simple owes its shape first, as .loop_debt: ";
 
+fn insertWithCte(comptime tokens: []const Token) bool {
+    return tokens[0].is("INSERT") and tokens[3].isSymbol("(") and tokens[closing(tokens, 3) + 1].is("WITH");
+}
+
 pub fn sqliteOne(comptime S: type) ?[:0]const u8 {
     comptime {
         if (S.kind != .write or !isRowList(S.Args)) return null;
@@ -755,10 +763,11 @@ pub fn sqliteOne(comptime S: type) ?[:0]const u8 {
         const next = from + 6;
         const insert = tokens[0].is("INSERT");
         const values = insert and next == tokens.len;
-        if (insert and tokens[closing(tokens, 3) + 1].is("WITH")) {
+        if (insertWithCte(tokens)) {
             var row: []const u8 = "";
-            for (fields.field_names, 1..) |name, index| {
-                row = row ++ (if (index == 1) "" else ",") ++ std.fmt.comptimePrint("?{d} AS {s}", .{ index, name });
+            for (fields.field_names, fields.field_types, 1..) |name, Field, index| {
+                const value = std.fmt.comptimePrint("?{d}", .{index});
+                row = row ++ (if (index == 1) "" else ",") ++ sqliteRowColumn(rowKind(name, Field), value, true) ++ " AS " ++ name;
             }
             return renderStatement(sql[0..tokens[from + 1].start] ++ "(SELECT " ++ row ++ ")" ++ sql[endOf(tokens[from + 4])..], S.Args.Row);
         }
@@ -3322,7 +3331,7 @@ fn renderStatement(comptime sql: []const u8, comptime Args: type) [:0]const u8 {
             }
             if (std.mem.eql(u8, name, "rows")) {
                 const close = closingParenthesis(sql, name_end);
-                const relation = rowMarker(Args).?.sqlite;
+                const relation = rowMarkerWithInput(Args, arg_a, insertWithCte(tokenize(sql))).?.sqlite;
                 const slot = std.mem.indexOfScalar(u8, relation, arg_a[0]).?;
                 pieces[count..][0..2].* = .{ sql[start..index], relation[0..slot] ++ sql[name_end + 1 .. close] ++ relation[slot + 1 ..] };
                 count += 2;
@@ -3434,7 +3443,7 @@ const expression_markers = [_]ExpressionMarker{
         .name = "catalog_provider",
         .arity = 1,
         .sqlite = "rui_catalog_provider(" ++ arg_a ++ ")",
-        .mysql = "(SELECT routes.catalog_key FROM " ++ rowMarkerWithInput(CatalogBinding, catalog_slot).?.mysql ++ " routes WHERE routes.route_name=" ++ arg_a ++ " LIMIT 1)",
+        .mysql = "(SELECT routes.catalog_key FROM " ++ rowMarkerWithInput(CatalogBinding, catalog_slot, false).?.mysql ++ " routes WHERE routes.route_name=" ++ arg_a ++ " LIMIT 1)",
     },
     .{
         .name = "payload",
@@ -5847,13 +5856,20 @@ test "SH-205 plan rows keep the action key separate from the ordinal and pin eac
 }
 
 test "row list slices fit the widest rows at every batch size" {
-    const List = RowListOf(struct { id: u64, value: ?i64 }, 4);
+    const List = RowListOf(struct { id: u64, value: ?i64, flag: bool, optional: ?bool, code: u8, count: u32 }, 4);
     try std.testing.expect(List.Buffer.Args == List and List.Slice.Args == List);
     var storage: [List.bufferBytes(List.max)]u8 = undefined;
     for (1..List.max + 1) |n| {
         const bytes = storage[0..List.bufferBytes(n)];
         var list = List.Slice.init(bytes);
-        for (0..n) |_| list.add(.{ .id = std.math.maxInt(u64), .value = std.math.minInt(i64) });
+        for (0..n) |_| list.add(.{
+            .id = std.math.maxInt(u64),
+            .value = std.math.minInt(i64),
+            .flag = true,
+            .optional = null,
+            .code = std.math.maxInt(u8),
+            .count = std.math.maxInt(u32),
+        });
         try std.testing.expectEqual(n, list.count);
         try std.testing.expectEqual(bytes.len, list.args().rows.len);
         try std.testing.expect(bytes.ptr == list.args().rows.ptr);
