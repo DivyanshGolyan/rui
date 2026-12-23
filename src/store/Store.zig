@@ -2536,11 +2536,13 @@ pub const Store = struct {
             } else model_admission_domain.AdmitModel.Input.cohort(entry.lane, admission_kind, work.select.skip, preparation, starting, picks[0..@min(batch.out.len, picks.len)], &inputs, &contexts).len;
             if (width == 0) return .{ .done = 0 };
             var stale: T.Stale = .{};
+            const known = entry.lane.forgetDamaged();
             const pass = try T.admit(entry, inputs[0..width], preparation, faults, batch, &stale);
             try refreshStaleModels(entry, &stale);
-            if (stale.aside and preparation.pending() and store.isDamaged(preparation.owner())) preparation.deinit();
+            const aside = entry.lane.forgetDamaged() != known;
+            if (aside and preparation.pending() and store.isDamaged(preparation.owner())) preparation.deinit();
             if (pass == .next or pass.done != 0 or preparation.pending() or work.select.target != null) return pass;
-            if (stale.aside) continue;
+            if (aside) continue;
             if (cold) return pass;
             if (refreshed) ready.distrust();
             refreshed = true;
@@ -2557,7 +2559,7 @@ pub const Store = struct {
         try entry.lane.destination().settle(&queued, entry.lane.host.servedSet());
     }
 
-    fn refreshStaleModels(entry: *const Entry, stale: *model_admission_domain.AdmitModel.Stale) !void {
+    fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
         const ready = &entry.lane.ready;
         if (!ready.trusted() or stale.len == 0) return;
         var reader = ReadAccess.open(entry);
@@ -2566,7 +2568,6 @@ pub const Store = struct {
         for (stale.sessions[0..stale.len], 0..) |session, i| {
             if (!stale.stopped.isSet(i) and try model_admission_domain.stateMissing(&reader, &session)) {
                 try entry.lane.host.setAside(session, error.CorruptStore, "AdmitModel");
-                stale.aside = true;
                 continue;
             }
             try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());

@@ -2197,7 +2197,6 @@ pub const AdmitModel = struct {
                 .committed => |admission| batch.add(admission),
                 .failed => |err| if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
                     try store.setAside(inputs[i].session, err, "AdmitModel");
-                    stale.aside = true;
                 } else if (failure == null) {
                     failure = err;
                 },
@@ -2544,7 +2543,6 @@ pub const AdmitModel = struct {
         sessions: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
         stopped: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty,
         len: usize = 0,
-        aside: bool = false,
     };
 
     pub fn admit(entry: *const store_core.Entry, inputs: []Input, slot: *AdmissionPreparation, faults: Faults, batch: *Admissions, stale: *Stale) !Pass {
