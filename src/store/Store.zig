@@ -5607,6 +5607,7 @@ pub const Lane = struct {
     }
 
     pub fn leaveOut(lane: *Lane, session: change_ring.Id) void {
+        lane.survey.kept = .none;
         lane.ready.leaveOut(session);
     }
 
