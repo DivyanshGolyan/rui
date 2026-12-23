@@ -152,7 +152,13 @@ const persistent_on = "{\"type\":\"configuration_update\",\"reasoning\":{\"exper
 
 fn replayed(effort: ?codec_abi.Effort) ?codec_abi.ReplayEffort {
     return switch (effort orelse return null) {
-        inline else => |value| @field(codec_abi.ReplayEffort, @tagName(value)),
+        .none => .none,
+        .low => .low,
+        .medium => .medium,
+        .high => .high,
+        .xhigh => .xhigh,
+        .max => .max,
+        .persistent => .persistent,
     };
 }
 

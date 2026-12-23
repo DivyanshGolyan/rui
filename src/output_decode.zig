@@ -1193,6 +1193,7 @@ const Grammar = struct {
         switch (answer.what) {
             .other, .done_marker => return .unreferenced,
             .added => |added| {
+                if (added.kind == .configuration_update and self.operation != .compaction) return error.UnsupportedProviderOutput;
                 const index = answer.at.output_index.?;
                 if (index >= self.transcript.count) try self.pending.announce(index, .of(data, added, index));
                 return .unreferenced;
@@ -1997,6 +1998,21 @@ test "a later compaction item supersedes everything before it, and a first one n
             try std.testing.expectEqual(alone, result.metadata_bytes);
         }
     }
+}
+
+test "a reply cut short refuses the settings it announced, and compaction accepts them announced first" {
+    const call = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"f\",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{}\"}}\n\n";
+    const announced = "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"configuration_update\",\"id\":\"cfg\"}}\n\n";
+    const cut = "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[]}}\n\n";
+    const anchor = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"summary\"}}\n\n";
+    const settings = "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"configuration_update\",\"id\":\"cfg\",\"reasoning\":{\"effort\":\"high\"}}}\n\n";
+    const completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try validateTestingSse(&tmp, call ++ cut, 4096);
+    try expectValidationError(error.UnsupportedProviderOutput, validateTestingSse(&tmp, call ++ announced ++ cut, 4096));
+    const kept = try validateTestingOperation(&tmp, announced ++ anchor ++ settings ++ completed, 4096, .compaction);
+    try std.testing.expectEqual(2, kept.output.item_count);
 }
 
 fn expectValidationError(expected: anyerror, result: anyerror!TestingValidation) !void {
