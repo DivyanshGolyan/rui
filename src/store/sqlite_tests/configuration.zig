@@ -99,7 +99,11 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
             sender = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action.binding;
         }
         if (kind == .delivery) try std.testing.expect(try storage.sendAgentMessage(sender, bad.slice(), .{}) == .queued);
-        if (kind == .import_settle) try sql.exec(&storage, "UPDATE model_call SET admission_position=0 WHERE operation_id=?1", .{opened.operation_id});
+        if (kind == .import_settle) {
+            try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
+            defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF") catch @panic("checks stayed off");
+            try sql.exec(&storage, "UPDATE model_call SET admission_position=0 WHERE operation_id=?1", .{opened.operation_id});
+        }
         if (kind == .configure) try sql.exec(&storage, "CREATE TABLE kept AS SELECT * FROM " ++ "session_state", .{});
         const table = if (kind == .saved_key_replay) "session_revision" else "session_state";
         try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_state WHERE session_ref=?1 AND ?2<>'session_revision'", .{ bad.slice(), table });
