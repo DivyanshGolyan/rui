@@ -942,7 +942,7 @@ test "compaction new Turn evaluates pressure independently of stopped overflow r
     }.run);
 }
 
-test "compaction purpose admission fences a missing latest Turn Operation" {
+test "compaction purpose admission sets aside a Session missing its latest Turn Operation" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -956,8 +956,8 @@ test "compaction purpose admission fences a missing latest Turn Operation" {
             try storage.settleModelAttemptFailure(original, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
             try store_testing.exec(&storage, "UPDATE turn SET operation_id=99999", .{});
             try submitTestMessage(&storage, &tmp, "later", "later", session.slice(), "new input");
-            try std.testing.expectError(error.CorruptStore, storage.admitNextModelAttempt(.{}));
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+            try std.testing.expect(!storage.isFenced() and storage.isDamaged(session.slice()[0..@import("../../change_ring.zig").id_bytes].*));
         }
     }.run);
 }
@@ -1399,7 +1399,7 @@ test "missing parts set aside only their Session during inspection or admission 
                 const good = try configureTestSession(&storage, "intact");
                 if (under_limit) {
                     try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
-                } else try std.testing.expectError(error.SessionDamaged, storage.admitModelAttempt(.message, .{}));
+                } else try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
                 try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(session.slice()));
                 try std.testing.expect((try storage.inspectSessionForTesting(good.slice())).found);
                 try std.testing.expect(!storage.isFenced());

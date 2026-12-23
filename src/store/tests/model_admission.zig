@@ -1921,7 +1921,8 @@ test "an admission decides the tool offer from the Session's stored offer key, a
 
             try store_testing.exec(&storage, "UPDATE session_state SET offer_set=offer_set+1000 WHERE session_ref=?1", .{session.slice()});
             try submitTestMessage(&storage, &tmp, "offer-1", "offer-1", session.slice(), "second");
-            try std.testing.expectError(error.CorruptStore, storage.admitNextModelAttempt(.{}));
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+            try std.testing.expect(!storage.isFenced() and storage.isDamaged(session.slice()[0..change_ring.id_bytes].*));
         }
     }.run);
 }
