@@ -2526,32 +2526,23 @@ test "store.mysql cross home creation holds the key against Stop from selection 
     }
 }
 
-const Environments = @import("../../SessionEnvironments.zig");
+const Announced = struct {
+    child: Ref = .{},
+    calls: usize = 0,
 
-fn setParentEnvironment(table: *Environments, parent: []const u8, value: []const u8, admission: u64) !void {
-    var offer: Environments.Offer = try .init(std.testing.allocator, value.len);
-    defer offer.deinit(std.testing.allocator);
-    @memcpy(offer.room(), value);
-    table.offer(parent, .{ .origin = .person, .admission = admission }, &offer);
-}
+    fn callback(self: *Announced) Store.MessageCommitted {
+        return .{ .context = self, .call = record };
+    }
 
-fn checkBashEnvironment(table: *Environments, child: []const u8) !void {
-    const bash = @import("../../bash.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var prepared: bash.Prepared = .{ .scratch = undefined, .allocator = alloc, .session = try .from(child), .store_selector = "/store", .workspace = try .from("/"), .bash_path = "/bin/bash", .timeout_ms = 1000, .faults = .{}, .command = try alloc.dupeSentinel(u8, "echo $PARENT_VALUE", 0), .stdout_capture = null, .stderr_capture = null };
-    try prepared.copyEnvironment(table);
-    var places: @import("../../bash_paths.zig").Places = .{};
-    var spawn = try prepared.planSpawn(alloc, bash.default_facts, null, &places);
-    defer spawn.deinit();
-    for (spawn.environment_block) |entry| if (std.mem.eql(u8, std.mem.span(entry.?), "PARENT_VALUE=at-install")) return;
-    return error.MissingInheritedEnvironment;
-}
+    fn record(context: *anyopaque, admission: Store.MessageAdmission) void {
+        const self: *Announced = @ptrCast(@alignCast(context));
+        self.child.set(admission.session) catch unreachable;
+        self.calls += 1;
+    }
+};
 
-test "store.mysql cross home first Bash launch inherits at child proof before sender cleanup and replay leaves it alone" {
+test "store.mysql cross home child creation is announced once at its installation proof before sender cleanup" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
-    const Inheritance = @import("../../child_environment.zig").Inheritance;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var db: Store = undefined;
@@ -2559,24 +2550,19 @@ test "store.mysql cross home first Bash launch inherits at child proof before se
     defer db.close() catch unreachable;
     const parent = try parentSession(&db);
     const owner = db.bindToRef(parent.slice());
-    var table: Environments = undefined;
-    try table.init(std.testing.io, std.testing.allocator);
-    defer table.deinit();
-    try setParentEnvironment(&table, parent.slice(), "PARENT_VALUE=at-install\x00", 1);
     var homes: Independent = .{};
     homes.attach(&db);
     defer homes.detach();
     for (0..testing.homeDraws(2)) |i| {
         var key: [32]u8 = undefined;
-        var creator: Creator = .{ .storage = &db, .kind = .message, .key = try std.fmt.bufPrint(&key, "bash-child-{d}", .{i}), .parent = parent, .arena = .init(std.testing.allocator) };
+        var creator: Creator = .{ .storage = &db, .kind = .message, .key = try std.fmt.bufPrint(&key, "announced-child-{d}", .{i}), .parent = parent, .arena = .init(std.testing.allocator) };
         defer creator.deinit();
         try creator.prepare(&tmp);
         var child: Ref = .{};
+        var announced: Announced = .{};
         for ([_]bool{ false, true }) |replay| {
-            var inherited = try Inheritance.init(&table, parent.slice(), std.testing.allocator, std.testing.allocator);
-            defer inherited.deinit(std.testing.allocator);
             var answer: command_reply.MessageReply = undefined;
-            var birth = birth_driver.clientBirth(&db, birth_commands.SubmitMessage, .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .command = &creator.message_cmd, .committed = inherited.messageCallback(), .initial_skills = null, .captured = null, .reply = &answer, .receipt = null }, .{}).?;
+            var birth = birth_driver.clientBirth(&db, birth_commands.SubmitMessage, .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .command = &creator.message_cmd, .committed = announced.callback(), .initial_skills = null, .captured = null, .reply = &answer, .receipt = null }, .{}).?;
             try std.testing.expect(try birth.enqueue(&db));
             if (!replay) {
                 const loop = &homes.loops[owner.index];
@@ -2585,7 +2571,8 @@ test "store.mysql cross home first Bash launch inherits at child proof before se
                     try loop.hop.loan.result;
                     try std.testing.expect(!birth.loan.returned());
                     try child.set(&loop.key.?.target);
-                    try checkBashEnvironment(&table, child.slice());
+                    try std.testing.expectEqual(1, announced.calls);
+                    try std.testing.expect(child.eql(announced.child.slice()));
                     break;
                 } else return error.NoInstallation;
             }
@@ -2594,9 +2581,8 @@ test "store.mysql cross home first Bash launch inherits at child proof before se
             try birth.loan.result;
             try std.testing.expectEqual(replay, answer.accepted.replayed);
             try std.testing.expect(child.eql(answer.accepted.session.slice()));
+            try std.testing.expectEqual(1, announced.calls);
             if (db.bindToRef(child.slice()) == owner) break;
-            try setParentEnvironment(&table, parent.slice(), "PARENT_VALUE=changed\x00", 2);
-            try checkBashEnvironment(&table, child.slice());
         }
         if (db.bindToRef(child.slice()) != owner) return;
     }

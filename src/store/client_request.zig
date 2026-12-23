@@ -124,7 +124,7 @@ pub const Read = union(enum) {
 pub fn submitRead(self: *Self, input: Read) !void {
     switch (input) {
         .child => |q| {
-            const workspace = try self.arena().create(@import("../protocol.zig").Bounded(@import("../protocol.zig").max_workspace_bytes));
+            const workspace = try self.arena().create(@import("../bounded.zig").Bounded(@import("../workspace_path.zig").max_bytes));
             workspace.* = .{};
             try self.readJob(q.key, q.session, .{ .hint = .{ .key = q.key, .parent = q.session, .row = .{ .replay = false, .workspace = workspace } } });
         },
