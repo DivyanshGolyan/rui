@@ -32,7 +32,7 @@ EXIT_S = 150
 SETTLE_EXIT_S = 10
 STOP_S = 10
 LOG_TAIL_LINES = 20
-RESULT_FORMAT = 5
+RESULT_FORMAT = 6
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -553,8 +553,7 @@ def memory_of(rows, agents, oom_kills, peak_before=0):
     by_group = {name: {'peak_bytes': max((row['own_bytes_by_group'][name] for row in rows), default=0),
                        'current_bytes': last.get('own_bytes_by_group', {}).get(name, 0)} for name in sample.GROUPS}
     own = max((sum(row['own_bytes_by_group'].values()) for row in rows), default=0)
-    harness = max((row['own_bytes_by_group']['adapter'] + row['own_bytes_by_group']['harness'] for row in rows),
-                  default=0)
+    harness = by_group['harness' if by_group['harness']['peak_bytes'] else 'adapter']['peak_bytes']
     return {'peak_bytes': peak, 'current_bytes': last.get('memory_current', 0), 'own_bytes': own,
             'harness_bytes': harness, 'per_agent_bytes': harness // agents, 'own_bytes_by_group': by_group,
             'oom_kills': oom_kills}
@@ -581,7 +580,7 @@ def level_rates(measured, begin, end):
     calls_per_s = measured['calls'] / window_s if window_s > 0 else None
     interval_s = (end['t_ns'] - begin['t_ns']) / NS if begin and end else None
     writes = growth(begin, end, 'io_write_bytes')
-    vcpus = per_call = writes_per_s = None
+    cpu = vcpus = per_call = writes_per_s = None
     if interval_s is not None and interval_s > 0:
         cpu = {name: (end['cpu_s'][name] - begin['cpu_s'][name]) / interval_s for name in sample.GROUPS}
         vcpus = sum(cpu.values())
@@ -590,7 +589,7 @@ def level_rates(measured, begin, end):
         if writes is not None:
             writes_per_s = writes / interval_s
     return {'window_s': window_s, 'calls_per_s': calls_per_s, 'counter_interval_s': interval_s,
-            'vcpus_used': vcpus, 'cpu_ms_per_call': per_call,
+            'vcpus_used': vcpus, 'vcpus_by_group': cpu, 'cpu_ms_per_call': per_call,
             'disk_write_bytes': writes, 'disk_write_bytes_per_s': writes_per_s}
 
 

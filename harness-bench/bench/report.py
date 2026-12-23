@@ -78,19 +78,28 @@ def shown_share(calls, ideal):
     return f'{calls * 1000 // ideal / 10:.1f}%'
 
 
+def use_by_part(level, size):
+    memory, cpu = level.get('memory'), level.get('vcpus_by_group')
+    if not memory:
+        return []
+    held = {name: group['peak_bytes'] for name, group in memory['own_bytes_by_group'].items()}
+    parts = (('harness', 'harness'), ('commands', 'commands'), ('client', 'adapter'))
+    if not held['harness']:
+        parts = (('harness+client', 'adapter'), ('commands', 'commands'))
+    words = [f"{label}_cpu={cpu[name]:.3f}/{box.VCPUS}vCPUs" for label, name in parts] if cpu else []
+    return words + [f"{label}_memory={held[name] / (1 << 20):.0f}MiB/{size.memory_gib}GiB" for label, name in parts]
+
+
 def level_line(harness, seed, level, size):
     words = [f"{harness} size={size.label} seed={seed} level={level['level']} agents={level['agents']} {level['outcome'].upper()}"]
     if level.get('share') is not None:
         words.append(f"calls={shown_share(level['calls'], level['ideal_calls'])} of ideal")
     if delay := level.get('delay_s'):
         words.append('delay_p50/p95/p99=' + '/'.join(f"{delay[q] * 1000:.0f}" for q in ('p50', 'p95', 'p99')) + 'ms')
-    if level.get('vcpus_used') is not None:
-        words.append(f"cpu={level['vcpus_used']:.3f}/{box.VCPUS}vCPUs")
+    words += use_by_part(level, size)
     if cpu := level.get('cpu_ms_per_call'):
-        words.append(f"cpu_per_call={cpu['total']:.1f}ms")
+        words.append(f"total_cpu_per_call={cpu['total']:.1f}ms")
     if memory := level.get('memory'):
-        words.append(f"harness={memory['harness_bytes'] / (1 << 30):.3f}/{size.memory_gib}GiB")
-        words.append(f"commands={memory['own_bytes_by_group']['commands']['peak_bytes'] / (1 << 20):.0f}MiB")
         words.append(f"total_with_file_cache={memory['peak_bytes'] / (1 << 20):.0f}MiB")
     if level.get('disk_write_bytes_per_s') is not None:
         words.append(f"disk_writes={level['disk_write_bytes_per_s']:.0f}B/s")
