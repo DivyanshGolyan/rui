@@ -828,9 +828,15 @@ fn checkLaneTranscript(database: *storage.Store, caller: []const u8, args: []con
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
+    var arguments: core.ReadTranscript = .{};
+    try std.testing.expect(try core.checkReadTranscript(arena, args, &arguments) == .accepted);
+    const session = if (arguments.id) |*id| id.slice() else caller;
+    try std.testing.expectEqualStrings(try render(database, arena, session, &arguments), try laneTranscript(database, arena, caller, arguments));
+}
+
+fn laneTranscript(database: *storage.Store, arena: std.mem.Allocator, caller: []const u8, arguments: core.ReadTranscript) ![]const u8 {
     const snapshot = try arena.create(Reading);
-    snapshot.* = .{};
-    try std.testing.expect(try core.checkReadTranscript(arena, args, &snapshot.arguments) == .accepted);
+    snapshot.* = .{ .arguments = arguments };
     const question = try snapshot.start(arena, caller);
     var unit: storage.LaneUnit = .{ .lane = database.bindToRef(question.request.session.slice()) };
     var active: ?storage.ContentReader = null;
@@ -849,7 +855,7 @@ fn checkLaneTranscript(database: *storage.Store, caller: []const u8, args: []con
         }
         request = try snapshot.afterWindows(arena) orelse break;
     }
-    try std.testing.expectEqualStrings(try render(database, arena, question.request.session.slice(), &snapshot.arguments), try snapshot.finish(arena));
+    return snapshot.finish(arena);
 }
 
 test "read_transcript query spans a page and a content window" {
@@ -1007,6 +1013,31 @@ test "read_transcript core runner reads other Session outlines before full windo
         }
     }
     try std.testing.expect(try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
+}
+
+test "read_transcript accepts only empty text with the empty digest and keeps the other Session readable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var database: storage.Store = undefined;
+    try storage.testing.testingSqliteStore(&database, &tmp, std.testing.io);
+    defer database.close() catch unreachable;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const damaged = try storage.testing.configureTestSession(&database, "damaged");
+    const intact = try storage.testing.configureTestSession(&database, "intact");
+    try storage.testingSubmitMessage(&database, &tmp, "original", "original", damaged.slice(), "content");
+    try storage.testingSubmitMessage(&database, &tmp, "empty", "empty", intact.slice(), "");
+    try storage.testing.sqlite_only.exec(&database, "UPDATE content SET byte_length=0,payload=X'' WHERE content_id=(SELECT content_id FROM admission WHERE command_key='original')", .{});
+    const position = "SELECT admission_position FROM admission WHERE command_key=?1";
+    const bad: core.ReadTranscript = .{ .full = .{ .position = try storage.testing.queryU64(&database, position, .{"original"}), .ordinal = 0 } };
+    try std.testing.expectError(error.SessionDamaged, render(&database, arena, damaged.slice(), &bad));
+    try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, damaged.slice(), bad));
+    const at = try storage.testing.queryU64(&database, position, .{"empty"});
+    const good: core.ReadTranscript = .{ .full = .{ .position = at, .ordinal = 0 } };
+    const expected = try std.fmt.allocPrint(arena, "Entry {d}.0 admission, bytes 0 to 0 of 0:\n", .{at});
+    try std.testing.expectEqualStrings(expected, try render(&database, arena, intact.slice(), &good));
+    try std.testing.expectEqualStrings(expected, try laneTranscript(&database, arena, intact.slice(), good));
 }
 
 test "read_transcript of a damaged Session fails that call only and leaves the Host running" {
@@ -1243,6 +1274,14 @@ test "read_transcript opens public calls and no-content rows and identifies nonz
             else => unreachable,
         }
     }
+    const request: protocol.ReadActivityContent = .{ .session = source, .position = call_address };
+    const location = try database.openActivityContent(&request);
+    try storage.testing.sqlite_only.exec(&database, "UPDATE content SET form=1 WHERE content_id=?1", .{location.content_id});
+    const damaged: core.ReadTranscript = .{ .full = .{ .position = call_address, .ordinal = 0 } };
+    try std.testing.expectError(error.SessionDamaged, database.openActivityContent(&request));
+    try std.testing.expectError(error.SessionDamaged, render(&database, arena, source.slice(), &damaged));
+    try std.testing.expectError(error.SessionDamaged, laneTranscript(&database, arena, source.slice(), damaged));
+    try submitTestMessage(&database, &tmp, "next", "next", reader_session.slice(), "still here");
 }
 
 fn outlineLine(arena: std.mem.Allocator, bytes: []const u8, prefix: []const u8) ![]const u8 {
