@@ -285,6 +285,7 @@ test "opening skips missing Session state and admits only healthy work" {
             var message: wire_request.MessageCommand = .{ .session = missing, .text = text };
             try message.key.set("older");
             const first = storage.submitMessageWithModel(&message, null, .{}).accepted;
+            try store_testing.exec(&storage, "INSERT INTO birth_reservation(sender_ref,sender_birth,target_ref,birth_id,command_key,input_digest,source,request_id) VALUES(?1,1,'v948er',500,'reserved-child',?2,'attached_agent',700)", .{ healthy.slice(), store_testing.Blob{ .bytes = &@as([32]u8, @splat(0)) } });
             try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
             try storage.close();
             for (0..2) |pass| {
@@ -299,7 +300,12 @@ test "opening skips missing Session state and admits only healthy work" {
                     try message.key.set("fresh");
                 }
                 var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-                try std.testing.expectError(error.SessionDamaged, storage.messagePreflight(message.key.slice(), missing.slice(), &workspace));
+                try std.testing.expectEqual(.session_gone, try storage.messagePreflight(message.key.slice(), missing.slice(), &workspace));
+                try std.testing.expectEqual(.replay, try storage.messagePreflight("older", missing.slice(), &workspace));
+                var reserved = message;
+                try reserved.key.set("reserved-child");
+                try std.testing.expectEqual(.session_gone, try storage.messagePreflight("reserved-child", missing.slice(), &workspace));
+                try std.testing.expect(storage.submitMessageWithModel(&reserved, null, .{}) == .conflict);
                 const reply = storage.submitMessageWithModel(&message, null, .{});
                 try std.testing.expect(reply == .session_damaged);
                 _ = try storage.inspectSessionForTesting(healthy.slice());
@@ -384,7 +390,7 @@ fn repairHomes(case: *store_testing.Case) !void {
         for (0..count) |home| {
             try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(missing[home].slice()));
             var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-            try std.testing.expectError(error.SessionDamaged, storage.messagePreflight("fresh-key", missing[home].slice(), &workspace));
+            try std.testing.expectEqual(.session_gone, try storage.messagePreflight("fresh-key", missing[home].slice(), &workspace));
             try std.testing.expect(try storage.messagePreflight("fresh-key", intact[home].slice(), &workspace) == .fresh);
             try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, damaged[home].slice())).?);
             try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, intact[home].slice())).?);

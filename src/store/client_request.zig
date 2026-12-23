@@ -96,10 +96,7 @@ pub fn collect(self: *Self) !Result {
     };
     return switch (self.job) {
         .start => unreachable,
-        .preflight => |read| blk: {
-            const answer = read.answer() catch return .{ .message = .session_damaged };
-            break :blk .{ .preflight = if (answer == .fresh) read.row.workspace.slice() else null };
-        },
+        .preflight => |read| .{ .preflight = if (read.answer() == .fresh) read.row.workspace.slice() else null },
         .report => .report,
         .read => |read| switch (read.query) {
             .exists => |j| .{ .exists = j.saved != null },

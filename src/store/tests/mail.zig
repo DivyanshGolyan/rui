@@ -2506,6 +2506,61 @@ test "store.mysql cross home creation protocol replays, rejects and resumes a sa
     }
 }
 
+test "store.mysql cross home retrying child creation answers with the original child when the parent has missing state" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for ([_]Kind{ .configure, .message }) |kind| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db: Store = undefined;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        var opened = true;
+        defer if (opened) db.close() catch unreachable;
+        const healthy = try testing.configureTestSession(&db, "healthy");
+        var creator: Creator = .{ .storage = &db, .kind = kind, .key = "lost-answer", .parent = try parentSession(&db), .arena = .init(std.testing.allocator) };
+        defer creator.deinit();
+        try creator.prepare(&tmp);
+        var configured: command_reply.ConfigureReply = undefined;
+        var messaged: command_reply.MessageReply = undefined;
+        var birth = if (kind == .configure) configureBirth(&db, &creator.configure_cmd, &configured) else birth_driver.clientBirth(&db, birth_commands.SubmitMessage, .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .command = &creator.message_cmd, .committed = null, .initial_skills = null, .captured = null, .reply = &messaged, .receipt = null }, .{}).?;
+        var homes: Independent = .{};
+        homes.attach(&db);
+        {
+            defer homes.detach();
+            try std.testing.expect(try birth.enqueue(&db));
+            var index: usize = 0;
+            while (try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}) == 0) : (index += 1)
+                _ = try homes.drive(index % 2);
+            try std.testing.expect(!birth.loan.returned());
+        }
+        try std.testing.expectError(error.StoreFenced, birth.loan.result);
+        try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
+        try testing.handDelete(&db, "DELETE FROM session_state WHERE session_ref=?1", .{creator.parent.slice()});
+        try db.close();
+        opened = false;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        opened = true;
+        var first: Ref = .{};
+        for (0..2) |_| {
+            if (kind == .configure) {
+                const reply = try db.configure(&creator.configure_cmd, .{});
+                try std.testing.expect(reply == .accepted and reply.accepted.replayed);
+                if (first.len == 0) first = reply.accepted.session;
+                try std.testing.expectEqualStrings(first.slice(), reply.accepted.session.slice());
+            } else {
+                const reply = db.submitMessageWithModel(&creator.message_cmd, null, .{});
+                try std.testing.expect(reply == .accepted and reply.accepted.replayed);
+                if (first.len == 0) first = reply.accepted.session;
+                try std.testing.expectEqualStrings(first.slice(), reply.accepted.session.slice());
+            }
+        }
+        try std.testing.expectEqual(3, try settledSessionCount(&db));
+        try expectUndelivered(&db, 0);
+        try testing.submitTestMessage(&db, &tmp, "healthy-input", "healthy-message", healthy.slice(), "still works");
+        try std.testing.expect((try db.dispatchWork(false, .fromFree(1, true))).message);
+        try std.testing.expect(!db.isFenced());
+    }
+}
+
 test "store.mysql cross home creation holds the key against Stop from selection through configure or Message reservation" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     for ([_]Kind{ .configure, .message }) |kind| {

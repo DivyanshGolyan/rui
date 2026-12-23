@@ -1302,9 +1302,7 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
-        read.queue(&access);
-        try entry.finish(Ordinary.none, access.run());
-        return read.answer();
+        return entry.finish(Ordinary.none, read.run(&access));
     }
 
     pub const PreflightRead = struct {
@@ -1327,11 +1325,15 @@ pub const Store = struct {
             read.answered = true;
         }
 
-        pub fn answer(read: *const PreflightRead) error{SessionDamaged}!MessagePreflight {
+        fn run(read: *PreflightRead, a: anytype) !MessagePreflight {
+            read.queue(a);
+            try a.run();
+            return read.answer();
+        }
+
+        pub fn answer(read: *const PreflightRead) MessagePreflight {
             if (read.saved != null) return .replay;
-            if (!read.found.get()) return .session_gone;
-            if (read.state == null) return error.SessionDamaged;
-            return .fresh;
+            return if (read.found.get() and read.state != null) .fresh else .session_gone;
         }
     };
 
