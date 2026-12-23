@@ -57,8 +57,9 @@ CHECKS = (
      DELIVERY + ("StopWins",), ()),
     *((f"Session delivery, {case}", SESSION, case + ".cfg", PEER + DELIVERY + ("StopWins",), ())
       for case in ("Local", "Relay", "Siblings", "Twice", "Close", "Orphan", "Import", "Archive")),
-    ("background delivery, app calls", BACKGROUND, "AppCalls.cfg",
-     DELIVERY + ("StopWins", "ClaimedOnce", "NoLiveCutOff"), ()),
+    *((f"background delivery, {case}", BACKGROUND, config,
+       DELIVERY + ("StopWins", "ClaimedOnce", "NoLiveCutOff"), ())
+      for case, config in (("app calls", "AppCalls.cfg"), ("an app call unsafe to replay", "UnsafeApp.cfg"))),
     ("host link, every change read", HOST_LINK, "HostLink.cfg",
      ("TypeOK", "NoStrandedRead", "NoForgottenChange"), ()),
     ("host link, every change read after catching up", HOST_LINK, "HostLinkCaughtUp.cfg",
@@ -106,6 +107,7 @@ MUTATIONS = (
     (BACKGROUND, "BreakResolvedGuard", "Pr1550.cfg", "ResolvedOnce"),
     (BACKGROUND, "BreakClaimOnce", "AppCalls.cfg", "ClaimedOnce"),
     (BACKGROUND, "BreakOpenLineCheck", "AppCalls.cfg", "NoLiveCutOff"),
+    (BACKGROUND, "BreakReplaySafe", "UnsafeApp.cfg", "ClaimedOnce"),
     (HOST_LINK, "BreakForgetDuringRead", "HostLinkCaughtUp.cfg", "NoForgottenChange"),
     (HOST_LINK, "BreakSupersedeOnChanged", "HostLinkCaughtUp.cfg", "a temporal property"),
     (HOST_LINK, "BreakStoreReprobe", "HostLinkCaughtUp.cfg", "a temporal property"),

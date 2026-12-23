@@ -12,6 +12,7 @@ CONSTANTS
     \* Mutations that remove a guard #1550 has. All FALSE describes it.
     BreakStoppedCheck,   \* Final.admit ignores `stopped`
     BreakResolvedGuard,  \* a Resolution may be written twice
+    BreakReplaySafe,     \* a lost app call is offered again though its tool is not safe to replay
     BreakClaimOnce,      \* ClaimNext may claim a call already claimed
     BreakOpenLineCheck   \* the cut-off sweep ignores which lines are open
 
@@ -148,7 +149,7 @@ HostStarts ==
 
 (* app_call.decide: a safe call with restarts left is offered again under  *)
 (* its own Action, unless a stop covers it.                                *)
-OffersAgain(a) == a \in SafeActions /\ offeredAgain[a] < Restarts /\ ~actStopped[a]
+OffersAgain(a) == (a \in SafeActions \/ (BreakReplaySafe /\ a \in AppActions)) /\ offeredAgain[a] < Restarts /\ ~actStopped[a]
 OfferAgain(a) ==
     /\ phase' = [phase EXCEPT ![a] = "offered"]
     /\ claimLine' = [claimLine EXCEPT ![a] = 0]

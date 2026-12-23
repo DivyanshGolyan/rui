@@ -23,7 +23,7 @@ The local final Resolution and its admission share one transaction. Peer work ta
 
 ## Run it
 
-Run `python3 tests/formal/check.py --trace` with Java 11 or later. `Pr1550.cfg` and `AppCalls.cfg` check local delivery, and `AppCalls.cfg` includes a call offered again. `Local.cfg` exercises a remote Stop against a running Action. `Relay`, `Siblings`, `Twice`, `Close`, `Orphan`, `Import` and `Archive` cover propagation, deletion, refusal, ordering and recovery; `Archive` also covers a result taken into custody.
+Run `python3 tests/formal/check.py --trace` with Java 11 or later. `Pr1550.cfg` and `AppCalls.cfg` check local delivery; `AppCalls.cfg` includes a safe app call offered again, and `UnsafeApp.cfg` an unsafe one that must not be. `Local.cfg` exercises a remote Stop against a running Action. `Relay`, `Siblings`, `Twice`, `Close`, `Orphan`, `Import` and `Archive` cover propagation, deletion, refusal, ordering and recovery; `Archive` also covers a result taken into custody.
 
 ## Model steps and code
 
@@ -33,7 +33,7 @@ Run `python3 tests/formal/check.py --trace` with Java 11 or later. `Pr1550.cfg` 
 | `Promote` | `choose` in `src/action_control.zig`, called from `src/store/domain/action_control.zig` (no capacity input) |
 | `Settle`, `Recover` | `src/store/domain/action.zig` `SettleAttempt` and `RecoverUncertain`, then `sourced_input.Final.admit`; the permission `deny` in `src/store/domain/command.zig` `DecidePermission` takes the same path. `RecoverUncertain` offers a safe app call again instead of settling it when `app_call.decide` says so |
 | `RootStop`, `Receive` | `command.zig` selects the receiving Turn and cutoffs, then enqueues one message per direct attachment. |
-| `CloseTurn`, `StopEffect`, `OtherEffect` | `turn.queueCloseOr` closes the Turn and `command.endingPayload` separates news from confirmation. On the receiving side, `src/store/domain/mail.zig` `Receive` commits one message: a Stop selects its Turn through `StopSession.select`, and an ending goes through `src/store/domain/tree_mail.zig` `ReceiveResult`, which records Activity and any new input together |
+| `CloseTurn`, `StopEffect`, `OtherEffect` | `turn.queueCloseOr` closes the Turn and `command.endingPayload` separates news from confirmation. On the receiving side, `src/store/domain/mail.zig` `Receive` commits one message: a Stop selects its Turn through `StopSession.select`, and an ending goes through `command.zig` `ReceiveResult` (called from `src/store/domain/tree_mail.zig` `Hook.stage`), which records Activity and any new input together |
 | `Refuse`, `ReleaseHold` | `message_admission.reach` says whether the target can take the message. `ReceiveResult` leaves a result for an archiving or importing parent without a receipt, so it is sent again; `MessageDelivery` answers a message with a refusal that is final |
 | `Keeps`, `Drain` | `ReceiveResult` keeps the result in `pending_child_result` when the archiving parent has a peer call claimed, or when an earlier result is still kept. `tree_mail.DiscoverHeld` and `tree_mail.Drain` apply it later |
 | `ReadReply`, `AnswerPush`, `Ack` | The receipt is `session_received.through_id`, written with the message's effect. `src/store/session_mail.zig` `decide` tells a repeat from a new message. `src/store/mail_round.zig` proves the receiving write durable, and only then `mail.Forget` marks the message delivered on the sender's side |
