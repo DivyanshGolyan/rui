@@ -98,7 +98,7 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
                 codec = other;
                 continue;
             }
-            result.append(if (trial.answer == .accepted) request else first.?);
+            result.append(if (trial.next == .another_family) first.? else request);
             if (trial.next == .stop) return result;
             break;
         }
@@ -545,16 +545,15 @@ test "Draft Test lists models, sends one test request, and reports the provider'
     }
 }
 
-test "a search that finds no format keeps the answer to the connection's own format" {
+test "a search that finds no format reports the first refusal, or the refusal that ended it" {
     const Peer = @import("http").testing.Peer;
     const Fixture = struct {
         fn respond(peer: *Peer, stream: *Peer.Stream) void {
-            const accepts: *const bool = @ptrCast(@alignCast(peer.options.context.?));
+            const other: *const u16 = @ptrCast(@alignCast(peer.options.context.?));
             const path = stream.path.items;
-            if (std.mem.eql(u8, stream.method.items, "GET")) return peer.respond(stream, 200, "{\"data\":[{\"id\":\"draft-model\"}]}");
+            if (std.mem.eql(u8, stream.method.items, "GET")) return peer.respond(stream, 200, "{\"data\":[{\"id\":\"draft-model\"},{\"id\":\"second-model\"}]}");
             if (std.mem.eql(u8, path, "/v1/responses")) return peer.respond(stream, 400, "{\"error\":{\"message\":\"own words\",\"type\":\"invalid_request_error\"}}");
-            if (accepts.* and std.mem.eql(u8, path, "/v1/chat/completions")) return peer.respond(stream, 200, "data: {}\n\n");
-            peer.respond(stream, 404, "{}");
+            peer.respond(stream, if (std.mem.eql(u8, path, "/v1/chat/completions")) other.* else 404, "{}");
         }
 
         fn work(served: *const providers.Served, deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) error{Cancelled}!Result {
@@ -562,8 +561,8 @@ test "a search that finds no format keeps the answer to the connection's own for
             return probe(std.testing.allocator, std.testing.io, served, null, deadline, cancel, true);
         }
     };
-    for ([_]bool{ false, true }) |accepts| {
-        const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond, .context = @constCast(&accepts) });
+    for ([_]u16{ 404, 200, 401 }) |other| {
+        const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond, .context = @constCast(&other) });
         defer peer.stop();
         const policy: connection.Connection = .{
             .name = connection.Name.parse("alpha").?,
@@ -580,11 +579,11 @@ test "a search that finds no format keeps the answer to the connection's own for
         var url: [2048]u8 = undefined;
         served.formats.put(try connection.resolveEndpoint(&policy, policy.formats[0], &url));
         const observed = try runPeerCheck(Result, Fixture.work, peer, &served);
-        try std.testing.expectEqual(@as(usize, 1), observed.count);
+        try std.testing.expectEqual(@as(usize, if (other == 401) 1 else 2), observed.count);
         const request = observed.requests[0];
-        if (accepts) {
+        if (other != 404) {
             try std.testing.expectEqual(protocol.Codec.@"openai-chat-completions/1", request.codec);
-            try std.testing.expect(request.answer == .accepted);
+            if (other == 200) try std.testing.expect(request.answer == .accepted) else try std.testing.expectEqual(other, request.answer.rejected.status);
             continue;
         }
         try std.testing.expectEqual(protocol.Codec.@"open-responses/1", request.codec);
