@@ -15,10 +15,10 @@ const ActionAttemptBinding = @import("../../attempt.zig").ActionAttemptBinding;
 
 const oldest_due = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id," ++ rsql.session_head_columns ++ " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+    .sql = "SELECT action.action_id,action.app_wait_until AS wait_until," ++ rsql.session_head_columns ++ " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND (?2 IS NULL OR action.action_id=?2) ORDER BY action.app_wait_until,action.action_id LIMIT 1",
     .Args = struct { now_ms: u64, action_id: ?u64 = null },
-    .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead },
+    .Row = struct { action_id: rsql.Positive, wait_until: u64, session: rsql.SessionHead },
     .cardinality = .optional,
 });
 
@@ -40,7 +40,7 @@ pub const Deadline = struct { action_id: u64, wait_until: u64 };
 
 pub const HomeWait = struct {
     const waiting = rsql.Read(.{
-        .sql = "SELECT action_id,session_ref AS session,app_wait_until AS wait_until FROM action_operation WHERE app_wait_until IS NOT NULL ORDER BY app_wait_until,action_id",
+        .sql = "SELECT action.action_id,action.session_ref AS session,action.app_wait_until AS wait_until FROM action_operation action JOIN session_state s_state ON s_state.session_ref=action.session_ref WHERE action.app_wait_until IS NOT NULL ORDER BY action.app_wait_until,action.action_id",
         .Args = struct {},
         .Row = struct { action_id: rsql.Positive, session: Bounded(@import("../../change_ring.zig").id_bytes), wait_until: u64 },
         .cardinality = .each,
@@ -59,16 +59,9 @@ pub const HomeWait = struct {
     }
 };
 
-const next_due = rsql.Read(.{
-    .sql = "SELECT app_wait_until AS wait_until FROM action_operation WHERE app_wait_until IS NOT NULL ORDER BY app_wait_until LIMIT 1",
-    .Args = struct {},
-    .Row = struct { wait_until: u64 },
-    .cardinality = .optional,
-});
-
 pub fn nextDue(a: anytype) !?u64 {
-    var row: next_due.Result = null;
-    a.read(next_due, .{}, &row);
+    var row: oldest_due.Result = null;
+    a.read(oldest_due, .{ .now_ms = std.math.maxInt(i64) }, &row);
     try a.run();
     return if (row) |found| found.wait_until else null;
 }
@@ -190,7 +183,7 @@ const offered = rsql.Read(.{
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
         action.callOfferJoinsSql("operation") ++ "AND " ++ action.offered_name_sql ++ " AND tool.owner='app' " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE s.app_lane=?1 " ++
+        "JOIN session_state state ON state.session_ref=s.session_ref WHERE s.app_lane=?1 " ++
         "AND action.app_wait_until>?2 AND " ++ action.ready_sql ++ " " ++
         "ORDER BY action.action_id",
     .Args = struct { lane: []const u8, now_ms: u64 },

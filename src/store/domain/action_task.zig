@@ -102,6 +102,7 @@ const open_tasks = rsql.Read(.{
     .sql = "SELECT @bytes(action.session_ref) AS session_ref,action.action_id,action.parent_operation_id,operation.turn_id,action.task_server AS server,action.task_id,action.task_ttl_ms AS ttl_ms," ++
         "action.task_poll_interval_ms AS poll_interval_ms,action.task_handed_at AS handed_at " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        "JOIN session_state state ON state.session_ref=action.session_ref " ++
         "WHERE action.action_id>?1 AND action.task_handed_at IS NOT NULL AND action.resolution_code IS NULL AND " ++ attempted_sql ++ " ORDER BY action.action_id",
     .Args = struct { after: u64 },
     .Row = struct {

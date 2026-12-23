@@ -1406,11 +1406,13 @@ pub const Store = struct {
         session: []const u8,
         saved: command_domain.saved_command.Result = undefined,
         row: agents_md_domain.workspace.Row,
+        state: command_domain.state_present.Result = null,
         found: store_access.Found = .missing,
         answered: bool = false,
 
         pub fn queue(read: *PreflightRead, a: anytype) void {
             command_domain.lookupCommand(a, read.key, &read.saved);
+            a.read(command_domain.state_present, .{ .session = read.session }, &read.state);
             a.readInto(agents_md_domain.workspace, .{ .session = read.session }, &read.row, &read.found);
         }
 
@@ -1426,7 +1428,7 @@ pub const Store = struct {
 
         pub fn answer(read: *const PreflightRead) MessagePreflight {
             if (read.saved != null) return .replay;
-            return if (read.found.get()) .fresh else .session_gone;
+            return if (read.found.get() and read.state != null) .fresh else .session_gone;
         }
     };
 
