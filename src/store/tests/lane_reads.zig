@@ -111,7 +111,7 @@ test "a stop posted to a Store lane answers SessionDamaged for a damaged Session
             defer storage.close() catch unreachable;
             if (storage.lanes().len < 2) return;
             const session = try sessionHomedOn(&storage, 1, "damaged-stop", false);
-            try store_testing.exec(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
             var unit: @import("../lane_unit.zig").Unit = .{ .lane = &storage.lanes()[1] };
             var wake: @import("../../DispatchWake.zig") = .{};
             unit.attach(wake.sender());
