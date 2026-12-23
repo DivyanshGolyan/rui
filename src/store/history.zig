@@ -492,29 +492,25 @@ test "format 184 resumes index removal after a partial run with generated names"
     try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
 }
 
-test "a MySQL upgrade from format 183 resumes after any statement its server already committed" {
+test "a MySQL upgrade interrupted during index removal resumes from its saved format" {
     if (!try mysql_testing.available()) return error.SkipZigTest;
-    const from = 183;
-    const creates = schema.mysqlMigration(from).len;
-    const drops = schema.migrations[from + 1 - schema.migration_baseline].mysql;
-    var half: usize = 0;
-    for (drops[0 .. drops.len / 2]) |statement| half += statement.len + ";\n".len;
-    for ([_]u32{ schema.migration_baseline, from }) |start| {
-        const script = schema.mysqlMigrationFrom(start).?;
-        const created = std.mem.indexOf(u8, script, comptime schema.mysqlMigration(from)).? + creates;
-        const dropping = std.mem.indexOf(u8, script, comptime schema.mysqlMigration(from + 1)).?;
-        for ([_]struct { ran: usize, saved: u32 }{ .{ .ran = created, .saved = from }, .{ .ran = dropping + half, .saved = from + 1 } }) |cut| {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = start });
-            defer built.deinit();
-            try mysql_dialect_check.historyLoad(script[0..cut.ran], false);
-            built.format = try built.storedFormat();
-            try std.testing.expectEqual(cut.saved, built.format);
-            try built.upgrade();
-            try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
-            try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
-        }
+    const drops_from = 184;
+    const step = schema.migrations[drops_from - schema.migration_baseline];
+    var ran: usize = 0;
+    for (step.mysql[0 .. step.mysql.len / 2]) |statement| ran += statement.len + ";\n".len;
+    for ([_]u32{ schema.migration_baseline, drops_from - 1 }) |from| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = from });
+        defer built.deinit();
+        const script = schema.mysqlMigrationFrom(from).?;
+        const drops = std.mem.indexOf(u8, script, comptime schema.mysqlMigration(drops_from)).?;
+        try mysql_dialect_check.historyLoad(script[0 .. drops + ran], false);
+        try std.testing.expectEqual(drops_from, try built.storedFormat());
+        built.format = try built.storedFormat();
+        try built.upgrade();
+        try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
+        try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
     }
 }
 

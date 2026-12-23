@@ -3407,10 +3407,7 @@ pub const steps = [_]Step{
             "CREATE INDEX command_stop_action ON command(session_ref,action_cutoff)",
         },
         .mysql = &.{
-            "SET @rui_create=IF(EXISTS(SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='command' AND INDEX_NAME='command_stop_action'),'DO 0','CREATE INDEX command_stop_action ON command(session_ref,action_cutoff)')",
-            "PREPARE rui_create FROM @rui_create",
-            "EXECUTE rui_create",
-            "DEALLOCATE PREPARE rui_create",
+            "CREATE INDEX command_stop_action ON command(session_ref,action_cutoff)",
         },
     },
     .{
