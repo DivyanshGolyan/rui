@@ -204,7 +204,8 @@ test "a failed revision write rolls back the compaction choice" {
         try edit.session.set(session.slice());
         edit.configuration.compaction_trigger.state = .value;
         try edit.configuration.compaction_trigger.value.set("244800");
-        try std.testing.expect(try storage.configure(&edit, .{}) == .infrastructure_failure);
+        try std.testing.expect(try storage.configure(&edit, .{}) == .session_damaged);
+        try std.testing.expect(!storage.isFenced());
     }
     {
         var storage: Store = undefined;
