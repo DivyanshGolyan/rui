@@ -314,10 +314,7 @@ fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExt
 }
 
 fn finishAnswer(self: *Running, ending: result_text.Ending) Step {
-    const missing = switch (self.channel) {
-        .http => |*http| if (self.state == .active) http.current.missing else null,
-        .stdio => null,
-    };
+    const missing = if (self.state == .active and self.channel == .http) self.channel.http.current.missing else null;
     return self.finish(.{ .answer = .{ .server_name = self.server_name, .ended = ending, .missing = missing } });
 }
 
