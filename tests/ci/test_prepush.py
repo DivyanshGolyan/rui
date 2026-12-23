@@ -322,6 +322,20 @@ class PrepushTest(unittest.TestCase):
                 for text in texts:
                     self.assertIn(text, skipped.reason)
 
+    def test_a_source_edit_without_zig_skips_each_zig_command_and_keeps_the_python_checks(self):
+        self.file("src/store.zig")
+        with_zig, without = (dict(prepush.checks(["src/store.zig"], AVAILABLE, "BASE", which=lambda _: found))
+                             for found in ("zig", None))
+        self.assertEqual(list(without), list(with_zig))
+        for name in ("zig fmt", "deep-modules"):
+            self.assertIn("zig is not on PATH", without[name].reason)
+        python = {name: command for name, command in with_zig.items()
+                  if name not in ("zig fmt", "deep-modules", "hosted acceptance")}
+        self.assertTrue({"whitespace", "flake sources", "comments", "tests/ci: test_store_conformance.py"} <= python.keys())
+        for name, command in python.items():
+            self.assertEqual(without[name], command)
+            self.assertNotIn("zig", command)
+
     def test_edits_select_the_tree_checks_that_read_them(self):
         locality = ("test_host_start_locality.py", "*")
         temporary = ("test_harness_contracts.py", "TemporaryDirectoryTest")
@@ -336,9 +350,10 @@ class PrepushTest(unittest.TestCase):
             "test_store_tests_reach_no_client_reply_decoder",
             "test_store_tests_reach_no_store_caller",
             "test_unit_roots_follow_store_imports")}
-        policy = {("test_selection.py", f"SelectionTest.{name}") for name in (
-            "test_ci_test_methods_cannot_silently_replace_another_check",
-            "test_each_policy_self_check_is_selected_by_every_module_it_imports")}
+        duplicates = ("test_selection.py", "SelectionTest.test_ci_test_methods_cannot_silently_replace_another_check")
+        imported = ("test_selection.py",
+                    "SelectionTest.test_each_policy_self_check_is_selected_by_every_module_it_imports")
+        policy = {duplicates, imported}
         stdin = ("test_harness_contracts.py", "ChildInputTest.test_no_fixture_closes_a_child_stdin_itself")
         imports = ("test_harness_contracts.py", "FixtureImportTest.test_no_fixture_module_imports_another")
         entry = ("test_harness_contracts.py",
@@ -354,10 +369,11 @@ class PrepushTest(unittest.TestCase):
             "tests/ci/build_files.py": {live, *graph, *policy},
             "build/unit.zig": {live, imports, *graph},
             "tests/ci/pr_shape.py": policy,
-            "tests/integration/new_integration.py": fixtures,
+            "tests/integration/new_integration.py": {*fixtures, imported},
             "tests/integration/new_integration.sh": fixtures,
             "tests/qualification/direct-pty/run.py": {imports, entry},
             "research/probe.py": {imports},
+            ".claude/skills/verify-rui/scripts/verify-rui": {imported},
             "docs/example.md": set(),
         }
         for path, expected in cases.items():

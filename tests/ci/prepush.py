@@ -98,8 +98,9 @@ SOURCE_POLICY = (
       ("test_selection.py", "SelectionTest.test_store_tests_reach_no_store_caller"),
       ("test_selection.py", "SelectionTest.test_unit_roots_follow_store_imports"))),
     (("tests/ci/*.py",),
-     (("test_selection.py", "SelectionTest.test_ci_test_methods_cannot_silently_replace_another_check"),
-      ("test_selection.py", "SelectionTest.test_each_policy_self_check_is_selected_by_every_module_it_imports"))),
+     (("test_selection.py", "SelectionTest.test_ci_test_methods_cannot_silently_replace_another_check"),)),
+    (("tests/ci/*.py", "tests/integration/*.py", ".claude/skills/verify-rui/scripts/verify-rui"),
+     (("test_selection.py", "SelectionTest.test_each_policy_self_check_is_selected_by_every_module_it_imports"),)),
     (("tests/integration/*.py", "tests/integration/*.sh"),
      (("test_harness_contracts.py", "ChildInputTest.test_no_fixture_closes_a_child_stdin_itself"),)),
     (("tests/integration/*.py", "tests/integration/*.sh", "tests/qualification/*.py", "research/*.py",
@@ -503,7 +504,7 @@ def harness_bench_check():
     return [sys.executable, "-B", "-m", "unittest", "discover", "-s", "harness-bench/bench", "-t", "harness-bench"]
 
 
-def checks(paths, available, base, mode="default", mysql=False, reach=None):
+def checks(paths, available, base, mode="default", mysql=False, reach=None, which=shutil.which):
     paths = sorted(set(paths))
     if not paths:
         return
@@ -513,12 +514,14 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None):
     targets = [target for target in development["targets"]
                if target not in development["server_targets"] and target != "upgrade-integration"]
     yield "whitespace", [sys.executable, "-B", "tests/ci/prepush.py", "--fix-whitespace", base]
+    zig_path = which("zig")
     zig = [path for path in existing if path.endswith(".zig")]
     if zig:
-        yield "zig fmt", ["zig", "fmt", "--check", "--ast-check", *zig]
+        yield "zig fmt", ["zig", "fmt", "--check", "--ast-check", *zig] if zig_path else Skipped(
+            "zig is not on PATH: PR CI runs it on build.zig, build, src and tests/ci/deep_modules")
     deep_modules = any(deep_modules_input(path) for path in paths)
     if deep_modules:
-        yield "deep-modules", deep_modules_check(shutil.which("zig"), missing_packages(os.environ))
+        yield "deep-modules", deep_modules_check(zig_path, missing_packages(os.environ))
     if TRUSTED_MAIN in paths or any(inventory_path(path) for path in paths):
         yield "caller errors", [sys.executable, "-B", "tests/ci/caller_errors.py"]
     if any(path.endswith(".zig")
