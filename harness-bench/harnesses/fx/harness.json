@@ -1,0 +1,9 @@
+{"version": 1, "name": "fx-acp", "wire": "openai-responses",
+ "transport": {"tls": true, "http2": false, "max_streams": 100},
+ "route": "/responses",
+ "tools": {
+  "shell": {"name": "shell", "arguments": "{\"action\":\"run\",\"command\":${command}}", "result_contains": "\"exit_code\":0"},
+  "read": {"name": "read_file", "arguments": "{\"path\":${path}}"},
+  "edit": {"name": "edit_file", "arguments": "{\"path\":${path},\"old_string\":${old},\"new_string\":${new}}", "result_contains": "edited "}},
+ "aux": [],
+ "users": "line"}
