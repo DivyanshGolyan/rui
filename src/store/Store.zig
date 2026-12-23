@@ -2221,6 +2221,7 @@ pub const Store = struct {
         try request.validate();
         if (self.lanes().len > 1) {
             var job: LaneRead = .{ .query = .{ .list = .{ .request = request, .scratch = pages } } };
+            defer job.deinit();
             if (try self.readSnapshot(&job)) return job.query.list.visit(visitor);
         }
         var watched: session_list_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
@@ -4419,6 +4420,7 @@ pub const LaneRead = struct {
         switch (job.query) {
             .skills => |*skills| skills.reading.deinit(),
             .catalog => |read| read.deinit(),
+            .list => |*read| read.deinit(),
             else => {},
         }
     }
@@ -4479,7 +4481,10 @@ pub const LaneRead = struct {
             .parts => |read| read.restart(),
             .activity => |read| read.restart(),
             .observe => |read| read.* = .{ .key = read.key, .observation = read.observation },
-            .list => |*read| read.* = .{ .request = read.request, .scratch = read.scratch },
+            .list => |*read| {
+                read.deinit();
+                read.* = .{ .request = read.request, .scratch = read.scratch };
+            },
             .catalog => |read| {
                 read.deinit();
                 read.* = .init(read.selection.arena, read.need);
