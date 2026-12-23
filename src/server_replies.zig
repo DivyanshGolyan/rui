@@ -890,7 +890,7 @@ pub const Replies = struct {
             },
             .skill_suggestions => |*command| {
                 if (live) |read| if (command.session) |*session| {
-                    const result = read.request.collect() catch |err| return refuseSuggestions(reply, self.skillReadError(err));
+                    const result = read.request.collect() catch |err| return self.refuseSuggestions(reply, self.skillReadError(err));
                     if (result == .start) return read.request.submitRead(.{ .skills = session.slice() });
                     return self.replySkillSuggestions(reply, command, result.skills);
                 };
