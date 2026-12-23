@@ -1006,31 +1006,6 @@ test "admission fails before COMMIT when a counted write changes other than its 
     }
 }
 
-test "the dispatch work read answers main's names for its idle checks' failed steps" {
-    const statements = model_admission_domain.idle_statements;
-    inline for (.{
-        .{ statements[0].sql, error.TurnReadFailed },
-        .{ statements[1].sql, error.CallReadFailed },
-        .{ statements[2].sql, error.CallReadFailed },
-    }) |case| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: Store = undefined;
-        try testingStore(&storage, &tmp, std.testing.io);
-        defer storage.close() catch unreachable;
-        const session = try configureTestSessionAsk(&storage, "idle-names");
-        try submitTestMessage(&storage, &tmp, "idle-names-input", "idle-names-message", session.slice(), "start");
-        const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-        try settleTwoActionsForTesting(&storage, &tmp, first, "idle-names");
-        var fault: TestingStatementFault = .{ .sql = case[0] };
-        fault.arm(storage.sqliteDatabase());
-        defer fault.disarm(storage.sqliteDatabase());
-        try std.testing.expectError(case[1], storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-        try std.testing.expect(fault.failed > 0);
-        try std.testing.expect(storage.isFenced());
-    }
-}
-
 test "a model admission selects outside its transaction, and one that selects nothing opens none" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

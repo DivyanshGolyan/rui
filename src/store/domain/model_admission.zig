@@ -587,20 +587,12 @@ pub fn contextChanged(context: *const context_changed.Row) error{CorruptStore}!b
 }
 
 fn disagreeingContinuationSql(comptime scope: []const u8) []const u8 {
-    return "SELECT active.session_ref AS session FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
+    return "SELECT 1 AS disagrees FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
         "WHERE " ++ scope ++ "active.outcome_at=0 AND " ++ continues_flag_sql ++ "<>" ++
         "(CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END) LIMIT 1";
 }
 
-const Disagrees = struct { session: change_ring.Id };
-
-const disagreeing_continuation = rsql.Read(.{
-    .loop_debt = true,
-    .sql = disagreeingContinuationSql(""),
-    .Args = struct {},
-    .Row = Disagrees,
-    .cardinality = .optional,
-});
+const Disagrees = struct { disagrees: u64 };
 
 const disagreeing_continuation_in = rsql.Read(.{
     .sql = disagreeingContinuationSql("active.session_ref=?1 AND "),
@@ -2074,53 +2066,6 @@ const message_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCand
 const open_turn_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCandidateSql(open_turn_takes_input_sql, ""));
 pub const continuation_key = SurveyRead("SELECT active.session_ref AS session" ++ continuation_candidates);
 
-const WholeCheck = struct {
-    disagrees: ?Disagrees = null,
-    blocked: reads_domain.First(blocked_operation.Row) = .{},
-
-    fn queue(check: *WholeCheck, reader: anytype) void {
-        reader.read(disagreeing_continuation, .{}, &check.disagrees);
-        reader.readEach(blocked_operation, .{}, 1, &check.blocked);
-    }
-
-    fn damaged(check: *const WholeCheck, reader: anytype) !?change_ring.Id {
-        if (check.disagrees) |found| return found.session;
-        if (check.blocked.row == null) return null;
-        var calls: BlockedCalls = .{};
-        reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), &calls);
-        try store_access.runAs(reader, error.CallReadFailed);
-        calls.outcomes.finish() catch {
-            var owner: turn_session.Result = null;
-            reader.read(turn_session, .{ .operation = calls.outcomes.operation }, &owner);
-            try store_access.runAs(reader, error.CallReadFailed);
-            return (owner orelse return error.CorruptStore).session;
-        };
-        return null;
-    }
-};
-
-const BlockedCalls = struct {
-    decoded: reads_domain.ToolOutcomeRow = undefined,
-    outcomes: reads_domain.ToolOutcomeCheck = .{},
-
-    pub fn visit(calls: *BlockedCalls, row: *const reads_domain.ToolOutcomeRow) bool {
-        return calls.outcomes.visit(row);
-    }
-
-    pub fn unreadable(calls: *BlockedCalls) bool {
-        calls.outcomes.operation = calls.decoded.scope_operation.get();
-        calls.outcomes.failed = true;
-        return false;
-    }
-};
-
-const turn_session = rsql.Read(.{
-    .sql = "SELECT active.session_ref AS session FROM turn active WHERE active.operation_id=?1 AND active.outcome_at=0 LIMIT 1",
-    .Args = struct { operation: u64 },
-    .Row = Disagrees,
-    .cardinality = .optional,
-});
-
 pub const AdmitModel = struct {
     const Self = @This();
     pub const Group = transition.Plan(Self);
@@ -2653,37 +2598,17 @@ pub const Kept = struct {
     pub const unknown: Kept = .{ .message = true, .continuation = true, .retry = true, .retry_waiting = true, .core_call = true, .mcp = true, .bash = true };
 };
 
-pub const DispatchSurvey = struct {
-    whole: ?WholeCheck = null,
-
-    pub const named = .{.{ blocked_operation, error.CallReadFailed }};
-
-    pub fn queue(survey: *DispatchSurvey, reader: anytype, whole: bool) void {
-        if (!whole) return;
-        survey.whole = .{};
-        survey.whole.?.queue(reader);
-    }
-
-    pub fn run(reader: anytype) !void {
-        try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
-    }
-
-    pub fn damaged(survey: *const DispatchSurvey, reader: anytype) !?change_ring.Id {
-        return if (survey.whole) |*check| try check.damaged(reader) else null;
-    }
-
-    pub fn work(kept: Kept) DispatchWork {
-        return .{
-            .core = kept.core_call,
-            .mcp = kept.mcp,
-            .bash = kept.bash,
-            .message = kept.message,
-            .tool_continuation = kept.continuation,
-            .retry = kept.retry,
-            .retry_waiting = kept.retry and kept.retry_waiting,
-        };
-    }
-};
+pub fn dispatchWork(kept: Kept) DispatchWork {
+    return .{
+        .core = kept.core_call,
+        .mcp = kept.mcp,
+        .bash = kept.bash,
+        .message = kept.message,
+        .tool_continuation = kept.continuation,
+        .retry = kept.retry,
+        .retry_waiting = kept.retry and kept.retry_waiting,
+    };
+}
 
 const due_retries = rsql.Read(.{
     .loop_debt = true,
@@ -2826,23 +2751,8 @@ fn blockedOperationsSql(comptime filter: []const u8) []const u8 {
         "JOIN session_state state ON state.session_ref=active.session_ref WHERE " ++ filter ++ "active.outcome_at=0 AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
 }
 
-const blocked_operations_sql = blockedOperationsSql("");
-
-const blocked_operation = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT operation.operation_id " ++ blocked_operations_sql,
-    .Args = struct {},
-    .Row = struct { operation_id: rsql.Positive },
-    .cardinality = .each,
-});
-
-const blocked_tool_calls = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
-    reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blocked_operations_sql, struct {}, false);
-
 const blocked_tool_calls_in = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
     reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blockedOperationsSql("active.session_ref=?1 AND "), struct { session: []const u8 }, false);
-
-pub const idle_statements = .{ disagreeing_continuation, blocked_operation, blocked_tool_calls };
 
 pub const ScopedIdleCheck = if (@import("builtin").is_test) struct {
     disagrees: reads_domain.First(Disagrees) = .{},

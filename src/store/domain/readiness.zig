@@ -843,6 +843,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 
     pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served, paused: bool, capacity: action_domain.Capacity, home: Ready.Home) void {
+        if (damaged != null) return;
         oracle.paused = paused;
         oracle.home = home;
         oracle.calls.queue(reader, capacity, null);
@@ -854,16 +855,15 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 
     pub fn queueChecks(oracle: *Oracle, reader: anytype, queued: *const Ready.Queued) void {
-        if (queued.* != .sessions) return;
+        if (damaged != null or queued.* != .sessions) return;
         const read = &queued.sessions;
         for (read.reading.sessions[0..read.len], oracle.checks[0..read.len]) |*id, *check| check.queue(reader, id);
     }
 
     pub fn expectConsistent(oracle: *const Oracle, queued: *const Ready.Queued) !void {
-        if (queued.* != .sessions) return;
+        if (damaged != null or queued.* != .sessions) return;
         const read = &queued.sessions;
         for (read.reading.sessions[0..read.len], read.reading.found[0..read.len], oracle.checks[0..read.len]) |*id, *found, *check| {
-            if (isDamaged(id)) continue;
             std.testing.expectEqual(check.consistent(), found.consistent()) catch |err| {
                 std.debug.print("Session {s}: statements {}, facts {}\n", .{ id, check.consistent(), found.consistent() });
                 return err;
@@ -931,8 +931,8 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 
     pub fn expect(oracle: *const Oracle, ready: *const Ready, answered: model_admission.Kept, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
-        try std.testing.expect(!oracle.filling.failed);
         if (damaged != null) return;
+        try std.testing.expect(!oracle.filling.failed);
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, answered.message);
         try oracle.expectContinuation(&ready.set, providers, answered.continuation);
@@ -942,8 +942,8 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 
     pub fn expectWork(oracle: *const Oracle, ready: *const Ready, work: model_admission.DispatchWork, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
-        try std.testing.expect(!oracle.filling.failed);
         if (damaged != null) return;
+        try std.testing.expect(!oracle.filling.failed);
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, work.message);
         try oracle.expectContinuation(&ready.set, providers, work.tool_continuation);

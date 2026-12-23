@@ -3381,9 +3381,7 @@ pub const Store = struct {
             oracle.queue(&access, self.servedSet(), paused, capacity, lane.home());
             oracle.queueChecks(&access, &queued);
         }
-        var reads: model_admission_domain.DispatchSurvey = .{};
-        reads.queue(&access, queued != .sessions);
-        const work = entry.finish(Ordinary.none, concludeSurvey(lane, &access, &reads, &queued, &oracle, paused, capacity)) catch |err| {
+        const work = entry.finish(Ordinary.none, concludeSurvey(lane, &access, &queued, &oracle, paused, capacity)) catch |err| {
             ready.distrust();
             return err;
         };
@@ -3395,14 +3393,13 @@ pub const Store = struct {
         return work;
     }
 
-    fn concludeSurvey(lane: *Lane, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: *readiness_domain.Ready.Queued, oracle: *const readiness_domain.Oracle, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+    fn concludeSurvey(lane: *Lane, access: anytype, queued: *readiness_domain.Ready.Queued, oracle: *const readiness_domain.Oracle, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         const self = lane.host;
-        try model_admission_domain.DispatchSurvey.run(access);
+        try store_access.runAs(access, error.TurnReadFailed);
         if (@import("builtin").is_test)
             oracle.expectConsistent(queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
         lane.destination().settle(queued, self.servedSet());
-        if (try survey.damaged(access)) |session| lane.dropDamaged(session, error.CorruptStore, "dispatch work read");
-        return model_admission_domain.DispatchSurvey.work(readyKept(lane, paused, capacity));
+        return model_admission_domain.dispatchWork(readyKept(lane, paused, capacity));
     }
 
     fn readyKept(lane: *Lane, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
@@ -6744,7 +6741,7 @@ pub const SurveyPass = struct {
                 };
         }
         if (!ready.trusted()) return;
-        const found = model_admission_domain.DispatchSurvey.work(answered);
+        const found = model_admission_domain.dispatchWork(answered);
         kept.core = found.core;
         kept.mcp = found.mcp;
         kept.bash = found.bash;
