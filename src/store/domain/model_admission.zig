@@ -2177,11 +2177,14 @@ pub const AdmitModel = struct {
             };
         }
 
-        pub fn gather(inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
+        pub fn gather(store: *Store, inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
             var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
-                .failed => |err| if (failure == null) {
+                .failed => |err| if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
+                    try store.setAside(inputs[i].session, err, "AdmitModel");
+                    stale.aside = true;
+                } else if (failure == null) {
                     failure = err;
                 },
                 .gone, .declined => {
@@ -2527,6 +2530,7 @@ pub const AdmitModel = struct {
         sessions: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
         stopped: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty,
         len: usize = 0,
+        aside: bool = false,
     };
 
     pub fn admit(entry: *const store_core.Entry, inputs: []Input, slot: *AdmissionPreparation, faults: Faults, batch: *Admissions, stale: *Stale) !Pass {
@@ -2540,7 +2544,7 @@ pub const AdmitModel = struct {
                 if (try slot.deferPick(oldest, &answers[0], entry)) |pass| return pass;
                 continue;
             }
-            return .{ .done = try Input.gather(inputs, &answers, selected, batch, stale) };
+            return .{ .done = try Input.gather(entry.lane.host, inputs, &answers, selected, batch, stale) };
         }
     }
 };

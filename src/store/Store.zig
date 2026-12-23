@@ -2299,7 +2299,7 @@ pub const Store = struct {
             var deferred = false;
             if (slot.run.outcome) |selected| {
                 deferred = model_admission_domain.AdmitModel.Input.oldestDeferred(slot.answers[0..slot.width], selected);
-                result = model_admission_domain.AdmitModel.Input.gather(slot.inputs[0..slot.width], slot.answers[0..slot.width], selected, &admissions, &stale);
+                result = model_admission_domain.AdmitModel.Input.gather(lane.host, slot.inputs[0..slot.width], slot.answers[0..slot.width], selected, &admissions, &stale);
             } else |err| {
                 result = err;
             }
@@ -2349,11 +2349,15 @@ pub const Store = struct {
 
     fn admissionSelect(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize) !union(enum) { done, work: model_admission_domain.AdmitModel.Work } {
         var work: model_admission_domain.AdmitModel.Work = .{ .select = .{} };
+        if (preparation.pending() and self.isDamaged(preparation.owner())) preparation.deinit();
         if (preparation.pending()) {
             const owner = preparation.owner();
             if (preparation.kind != admission_kind) {
                 work.select.skip = owner;
-            } else if (!try self.advanceModelAdmissionReads(preparation)) {
+            } else if (!(self.advanceModelAdmissionReads(preparation) catch |err| switch (err) {
+                error.SessionDamaged => return .{ .work = work },
+                else => return err,
+            })) {
                 work.select.target = owner;
             } else {
                 if (width == 1) return .done;
@@ -2507,23 +2511,22 @@ pub const Store = struct {
         }
         const store = entry.lane.host;
         const ready = &entry.lane.ready;
-        if (work.select.skip != null and batch.out.len > 1 and !entry.lane.current()) {
-            var reader = ReadAccess.open(entry);
-            defer reader.deinit();
-            errdefer ready.distrust();
-            var queued = catchUpReady(entry.lane, &reader, false, null);
-            defer queued.discard();
-            try reader.run();
-            try entry.lane.destination().settle(&queued, store.servedSet());
-        }
+        if (work.select.skip != null and batch.out.len > 1 and !entry.lane.current()) try refreshSelection(entry);
         var inputs: [transition.cohort_max]T.Input = undefined;
         var contexts: [inputs.len]T.Context = undefined;
         var picks: [inputs.len]ready_set.Pick = undefined;
         var refreshed = false;
+        var caught_up = false;
         while (true) {
             const cold = !entry.lane.current();
             const width = if (work.select.target != null or cold) width: {
                 const session = work.select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
+                if (work.select.target == null and store.isDamaged(session)) {
+                    if (caught_up) return .{ .done = 0 };
+                    caught_up = true;
+                    try refreshSelection(entry);
+                    continue;
+                }
                 if (work.select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
                 if (work.select.target == null and !entry.lane.homes(&session)) return .{ .next = .{ .select = .{ .target = session, .skip = work.select.skip } } };
                 inputs[0] = T.input(entry.lane, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
@@ -2535,10 +2538,23 @@ pub const Store = struct {
             var stale: T.Stale = .{};
             const pass = try T.admit(entry, inputs[0..width], preparation, faults, batch, &stale);
             try refreshStaleModels(entry, &stale);
-            if (pass == .next or pass.done != 0 or preparation.pending() or cold or work.select.target != null) return pass;
+            if (stale.aside and preparation.pending() and store.isDamaged(preparation.owner())) preparation.deinit();
+            if (pass == .next or pass.done != 0 or preparation.pending() or work.select.target != null) return pass;
+            if (stale.aside) continue;
+            if (cold) return pass;
             if (refreshed) ready.distrust();
             refreshed = true;
         }
+    }
+
+    fn refreshSelection(entry: *const Entry) !void {
+        var reader = ReadAccess.open(entry);
+        defer reader.deinit();
+        errdefer entry.lane.ready.distrust();
+        var queued = catchUpReady(entry.lane, &reader, false, null);
+        defer queued.discard();
+        try reader.run();
+        try entry.lane.destination().settle(&queued, entry.lane.host.servedSet());
     }
 
     fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
@@ -3218,7 +3234,7 @@ pub const Store = struct {
             ready.distrust();
             return err;
         };
-        if (@import("builtin").is_test) if (ready.trusted())
+        if (@import("builtin").is_test) if (ready.trusted() and lane.forgetDamaged() == 0)
             oracle.expectWork(ready, work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| {
                 oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity);
                 std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
@@ -3232,6 +3248,7 @@ pub const Store = struct {
         if (@import("builtin").is_test)
             oracle.expectConsistent(queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
         try lane.destination().settle(queued, self.servedSet());
+        _ = lane.forgetDamaged();
         return survey.conclude(access, readyKept(lane, paused, capacity));
     }
 
@@ -3577,46 +3594,59 @@ pub const Store = struct {
         const width = @min(batch.out.len - batch.len, picked.len);
         if (width == 0) return batch.len;
         const ready = &entry.lane.ready;
-        const sessions = if (route.chosen_len != 0) route.chosen[0..route.chosen_len] else if (entry.lane.current()) ready: {
-            const admitted = readiness_domain.admitted(entry.lane.admissionGate());
-            if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-            break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
-        } else surveyed: {
-            var access: ReadAccess = .open(entry);
-            defer access.deinit();
-            const found = try model_admission_domain.surveyDueRetries(&access, active, now_ms, scheduled, picked[0..width]);
-            var kept: usize = 0;
-            for (found) |due| {
-                if (entry.lane.homes(&due.session)) {
-                    picked[kept] = due;
-                    kept += 1;
-                } else {
-                    route.routed[route.routed_len] = due;
-                    route.routed_len += 1;
+        while (true) {
+            _ = entry.lane.forgetDamaged();
+            route.routed_len = 0;
+            const sessions = if (route.chosen_len != 0) route.chosen[0..route.chosen_len] else if (entry.lane.current()) ready: {
+                const admitted = readiness_domain.admitted(entry.lane.admissionGate());
+                if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
+                break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
+            } else surveyed: {
+                var access: ReadAccess = .open(entry);
+                defer access.deinit();
+                const found = try model_admission_domain.surveyDueRetries(&access, active, now_ms, scheduled, picked[0..width]);
+                var kept: usize = 0;
+                for (found) |due| {
+                    if (entry.lane.homes(&due.session)) {
+                        picked[kept] = due;
+                        kept += 1;
+                    } else {
+                        route.routed[route.routed_len] = due;
+                        route.routed_len += 1;
+                    }
                 }
+                break :surveyed picked[0..kept];
+            };
+            var inputs: [transition.cohort_max]T.Input = undefined;
+            var count: usize = 0;
+            for (sessions) |due| {
+                if (store.isDamaged(due.session)) continue;
+                inputs[count] = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
+                count += 1;
             }
-            break :surveyed picked[0..kept];
-        };
-        if (sessions.len == 0) return batch.len;
-        var inputs: [transition.cohort_max]T.Input = undefined;
-        for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
-        var answers: [transition.cohort_max]Group.Answer = undefined;
-        const selected = try Group.run(entry, inputs[0..sessions.len], &answers, .{
-            .faults = faults,
-            .credit = width,
-            .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
-        });
-        var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
-        for (selected.slice()) |index| switch (answers[index].verdict) {
-            .committed => |admission| batch.add(watchedFrom(entry.lane, admission).?),
-            .declined, .gone => {},
-            .deferred => unreachable,
-            .failed => |err| if (err != error.SetCountMiss and failure == null) {
-                failure = err;
-            },
-        };
-        if (failure) |err| return err;
-        return batch.len;
+            if (count == 0) return batch.len;
+            var answers: [transition.cohort_max]Group.Answer = undefined;
+            const selected = try Group.run(entry, inputs[0..count], &answers, .{
+                .faults = faults,
+                .credit = width,
+                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
+            });
+            var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
+            var aside = false;
+            for (selected.slice()) |index| switch (answers[index].verdict) {
+                .committed => |admission| batch.add(watchedFrom(entry.lane, admission).?),
+                .declined, .gone => {},
+                .deferred => unreachable,
+                .failed => |err| if (sessionDamaged(Ordinary.none, err)) {
+                    try store.setAside(inputs[index].session, err, "AdmitRetry");
+                    aside = true;
+                } else if (err != error.SetCountMiss and failure == null) {
+                    failure = err;
+                },
+            };
+            if (failure) |err| return err;
+            if (!aside or batch.len != route.base) return batch.len;
+        }
     }
 
     pub fn readRequestPage(self: *Store, page: *RequestPage) !void {
@@ -5141,7 +5171,17 @@ pub const Lane = struct {
         return if (lane.engine.batches()) .{ .start = chosen, .selector = lane.host.storedSelector() } else null;
     }
 
+    fn forgetDamaged(lane: *Lane) usize {
+        const guard = lane.host.damaged();
+        const map = guard.lock(lane.host.io);
+        defer guard.unlock(lane.host.io);
+        var sessions = map.keyIterator();
+        while (sessions.next()) |session| lane.ready.forget(session.*);
+        return map.count();
+    }
+
     pub fn oldestAdmissionPicks(lane: *Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, picks: []ready_set.Pick) []ready_set.Pick {
+        _ = lane.forgetDamaged();
         const run = lane.ready.oldestModels(lane.admissionGate(), kind, picks);
         var count: usize = 0;
         for (run) |pick| {

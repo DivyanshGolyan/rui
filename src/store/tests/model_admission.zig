@@ -3941,12 +3941,10 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 defer if (view.page.isActive()) view.close();
                 const healthy = peers[1 - bad].slice();
                 const ordinal = try store_testing.queryU64(&storage, "SELECT coalesce(max(attempt_ordinal),0) FROM model_call WHERE session_ref=?1 AND resolution_code IS NULL", .{healthy});
-                if (!case.rerun or retry) try std.testing.expectEqual(if (retry) @as(u64, 2) else 1, ordinal);
-                if (result) |count| {
-                    try std.testing.expect(case.rerun and !retry);
-                    try std.testing.expectEqual(1, count);
-                } else |err| try std.testing.expectEqual(error.CorruptStore, err);
-                try std.testing.expectEqual(@intFromBool(ordinal != 0), batch.items().len);
+                try std.testing.expectEqual(if (retry) @as(u64, 2) else 1, ordinal);
+                try std.testing.expectEqual(1, try result);
+                try std.testing.expect(!storage.isFenced() and storage.isDamaged(peers[bad].slice()[0..change_ring.id_bytes].*));
+                try std.testing.expectEqual(1, batch.items().len);
                 try std.testing.expectEqual(batch.len == 1 and out[0].request_started, view.page.isActive());
                 for (batch.items()) |answer| {
                     const binding = answer.permit.binding;
@@ -3961,6 +3959,67 @@ test "model admission returns exactly the healthy sibling saved by the final run
                     }
                 }
             };
+        }
+    }.run);
+}
+
+test "model admission sets aside the Session whose rows are gone and admits the rest of its set" {
+    try store_testing.forEachEngine(struct {
+        const Missing = enum { session_revision, session_state, model_call, admission, conversation_entry, tool_set, content };
+        const Bad = enum { first, middle, only };
+
+        fn run(case: *store_testing.Case) !void {
+            var wrong: usize = 0;
+            for (std.enums.values(Missing)) |missing| for (std.enums.values(Bad)) |bad| {
+                check(case, missing, bad) catch |err| {
+                    std.debug.print("missing {t} from the {t} member: {t}\n", .{ missing, bad, err });
+                    wrong += 1;
+                };
+            };
+            try std.testing.expectEqual(0, wrong);
+        }
+
+        fn check(case: *store_testing.Case, missing: Missing, bad: Bad) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch {};
+            var all: [3]Session = undefined;
+            var first: [3]AttemptBinding = undefined;
+            const peers = all[0..if (bad == .only) 1 else 3];
+            try ModelOracle.seed(&storage, &tmp, peers, first[0..peers.len]);
+            for (first[0..peers.len], 0..) |binding, i| {
+                try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
+                try ModelOracle.submit(&storage, &tmp, peers[i], "next", i);
+            }
+            _ = try storage.dispatchWork(false, .fromFree(peers.len, true));
+            const broken: usize = if (bad == .middle) 1 else 0;
+            const session = peers[broken].slice();
+            switch (missing) {
+                .tool_set => try store_testing.handDelete(&storage, "UPDATE session SET tool_set_id=999999 WHERE session_ref=?1", .{session}),
+                .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1 AND turn_id IS NULL)", .{session}),
+                inline else => |table| try store_testing.handDelete(&storage, "DELETE FROM " ++ @tagName(table) ++ " WHERE session_ref=?1", .{session}),
+            }
+            storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var out: [3]ModelOracle.Admission = undefined;
+            var admitted: usize = 0;
+            var passes: usize = 0;
+            while ((try storage.dispatchWork(false, .fromFree(peers.len, true))).message) : (passes += 1) {
+                try std.testing.expect(passes < 2 * all.len);
+                const count = try storage.admitModels(.message, .{}, null, mapped.value, &out);
+                for (out[0..count]) |answer| try std.testing.expect(!std.mem.eql(u8, &answer.session, session));
+                admitted += count;
+            }
+            try std.testing.expectEqual(peers.len - 1, admitted);
+            try std.testing.expectEqual(0, try storage.admitModels(.message, .{}, null, mapped.value, &out));
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expect(storage.isDamaged(session[0..change_ring.id_bytes].*));
+            if (peers.len > 1) try ModelOracle.submit(&storage, &tmp, peers[2], "after", 0);
         }
     }.run);
 }

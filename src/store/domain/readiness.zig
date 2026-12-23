@@ -510,6 +510,10 @@ pub const Ready = struct {
         return caught_up and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
+    pub fn forget(ready: *Ready, session: change_ring.Id) void {
+        ready.set.apply(allocator, session, null) catch ready.distrust();
+    }
+
     pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
         return ready.set.oldestModels(switch (kind) {
             .message => .message,
