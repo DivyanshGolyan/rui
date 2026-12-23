@@ -1098,7 +1098,6 @@ const CoreCall = struct {
 
     fn advanceArguments(call: *CoreCall, native: *NativeTurn, home: *Home, offset: usize) !void {
         const unit = &home.link.unit;
-        if (call.transcript != null) return call.nextTranscriptWindow(native.run, unit) catch |err| call.transcriptFailed(native.run, unit, err);
         if (offset == call.bytes.len) return home.executeCore(native);
         if (offset == 0) {
             call.reader = @as(store_module.ContentReader, undefined);
@@ -1174,44 +1173,26 @@ const CoreCall = struct {
         call.remote = job;
     }
 
-    fn resumeTranscript(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit) !void {
-        const completed = try call.remote.?.result();
-        if (completed == .arguments) {
-            try completed.arguments.result;
-            return call.nextTranscriptWindow(run, unit);
-        }
-        return call.advanceTranscript(run, unit, completed);
+    fn resumeTranscript(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, completed: anyerror!store_module.LaneUnit.Result) !void {
+        call.advanceTranscript(run, unit, completed) catch |err| {
+            call.remote = null;
+            const answer = try call.transcript.?.failure(call.memory.allocator(), err);
+            try call.resolve(run, unit, answer.succeeded, answer.text);
+        };
     }
 
-    fn advanceTranscript(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, completed: store_module.LaneUnit.Result) !void {
+    fn advanceTranscript(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, completed: anyerror!store_module.LaneUnit.Result) !void {
         const arena = call.memory.allocator();
         const transcript = call.transcript.?;
-        if (try transcript.acceptRound(arena, completed)) |request| {
-            try call.submitTranscript(run, unit, request);
-            return;
-        }
-        try call.nextTranscriptWindow(run, unit);
-    }
-
-    fn nextTranscriptWindow(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit) !void {
-        const transcript = call.transcript.?;
+        if (try transcript.acceptRound(arena, try completed)) |request| return call.submitTranscript(run, unit, request);
         if (try transcript.nextWindow()) |win| {
             const target = run.shared.store.bindToRef(transcript.request.session.slice());
             try call.submitTranscript(run, unit, win.request(run.shared.store, target, &call.reader));
             return;
         }
-        if (try transcript.afterWindows(call.memory.allocator())) |request| {
-            try call.submitTranscript(run, unit, request);
-            return;
-        }
+        if (try transcript.afterWindows(arena)) |request| return call.submitTranscript(run, unit, request);
         call.remote = null;
-        return call.resolve(run, unit, true, try transcript.finish(call.memory.allocator()));
-    }
-
-    fn transcriptFailed(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, err: anyerror) !void {
-        call.remote = null;
-        const answer = try call.transcript.?.failure(call.memory.allocator(), err);
-        try call.resolve(run, unit, answer.succeeded, answer.text);
+        return call.resolve(run, unit, true, try transcript.finish(arena));
     }
 
     fn resolve(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, succeeded: bool, text: []const u8) !void {
@@ -1243,7 +1224,7 @@ const Home = struct {
         if (home.takeTranscript()) |call| {
             home.core_call = call;
             const unit = &home.link.unit;
-            call.resumeTranscript(native.run, unit) catch |err| try call.transcriptFailed(native.run, unit, err);
+            try call.resumeTranscript(native.run, unit, call.remote.?.result());
             home.parkTranscript();
             return true;
         }
@@ -1683,10 +1664,7 @@ const Home = struct {
                 const call = home.core_call.?;
                 return call.resolve(run, unit, true, try stop_tool.render(call.memory.allocator(), call.result));
             },
-            .transcript, .parts => {
-                const call = home.core_call.?;
-                return call.advanceTranscript(run, unit, completed) catch |err| call.transcriptFailed(run, unit, err);
-            },
+            .transcript, .parts => return home.core_call.?.resumeTranscript(run, unit, completed),
             .skill_context => |result| {
                 const call = home.core_call.?;
                 const context = try result;
@@ -1699,13 +1677,14 @@ const Home = struct {
                 return call.resolve(run, unit, true, text);
             },
             .arguments => |a| {
-                try a.result;
-                if (home.core_call != null) {
-                    const call = home.core_call.?;
+                if (home.core_call) |call| {
                     std.debug.assert(a.reader == &call.reader.?);
+                    if (call.transcript != null) return call.resumeTranscript(run, unit, completed);
+                    try a.result;
                     const offset: usize = @intCast(a.start + a.length);
                     return call.advanceArguments(native, home, offset);
                 }
+                try a.result;
                 bash.Preparation.acceptWindow(a.reader, a.start, a.length);
                 return;
             },
@@ -12073,7 +12052,7 @@ fn mysqlCoreContinuation(loss: TranscriptLoss, rerun: bool) !void {
 fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Case) !void {
     const testing = store_module.testing;
     const io = std.testing.io;
-    const Case = struct { name: []const u8, args: []const u8 = "", peer: bool = false, expected: []const u8 = "succeeded" };
+    const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged } = .none, expected: []const u8 = "succeeded" };
     for ([_]Case{
         .{ .name = "skill", .args = "{\"operation\":\"invoke\",\"name\":\"demo\"}" },
         .{ .name = "skill", .args = "{\"operation\":\"reload\"}" },
@@ -12086,9 +12065,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         .{ .name = "read_transcript", .args = "{\"kinds\":[\"received\"],\"limit\":2}" },
         .{ .name = "read_transcript", .args = "{}" },
         .{ .name = "read_transcript", .args = "{\"query\":\"work\"}" },
-        .{ .name = "read_transcript", .peer = true },
+        .{ .name = "read_transcript", .peer = .intact },
+        .{ .name = "read_transcript", .peer = .damaged, .expected = "failed" },
     }) |case| {
-        if (loss != .normal and !case.peer) continue;
+        if (loss != .normal and case.peer != .intact) continue;
         errdefer std.debug.print("failed tool {s} {s}\n", .{ case.name, case.args });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -12108,7 +12088,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         try testing.submitTestMessage(&storage, &tmp, "task", "task", session.slice(), "work");
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         const caller = storage.bindToRef(session.slice());
-        const unrelated = if (case.peer and storage.lanes().len > 1) blk: {
+        const unrelated = if (case.peer != .none and storage.lanes().len > 1) blk: {
             const second = try testing.configureTestSessionHomedOn(&storage, @intCast(caller.index), @intCast(storage.lanes().len), "other");
             var update: @import("wire_request.zig").ConfigureCommand = .{ .session = second };
             try update.key.set("other-tools");
@@ -12123,7 +12103,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         defer if (!drained) std.testing.allocator.free(homes);
         var target: ?*store_module.LaneUnit = null;
         var expected_text: ?[]const u8 = null;
-        const args = if (case.peer) blk: {
+        const args = if (case.peer != .none) blk: {
             const index: u8 = if (storage.lanes().len > 1 and caller.index == 0) 1 else 0;
             const peer = try testing.configureTestSessionHomedOn(&storage, index, @intCast(storage.lanes().len), "peer");
             try testing.submitTestMessageParts(&storage, &tmp, "peer-task", peer.slice(), &.{
@@ -12132,7 +12112,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
             const page = try memory.allocator().create(protocol.ActivityFacts);
             try storage.activityPage(&.{ .session = peer, .direction = .backward }, page);
             const display = "first\n[image 1: PNG 1x1, 70 B]\nlast";
-            expected_text = try std.fmt.allocPrint(memory.allocator(), "Entry {d}.0 admission, bytes 0 to {d} of {d}:\n{s}", .{ page.items[0].position, display.len, display.len, display });
+            if (case.peer == .damaged) {
+                try testing.zeroContent(&storage, "SELECT part_content_id FROM content_part WHERE ordinal=2");
+                expected_text = try read_transcript.refusal(memory.allocator(), @import("transcript_read.zig").failure(error.SessionDamaged, true).?);
+            } else expected_text = try std.fmt.allocPrint(memory.allocator(), "Entry {d}.0 admission, bytes 0 to {d} of {d}:\n{s}", .{ page.items[0].position, display.len, display.len, display });
             if (storage.lanes().len > 1) {
                 const borrower = &homes[1];
                 borrower.* = .{ .link = .{ .unit = .{ .lane = storage.bindToRef(peer.slice()) } }, .scratch = undefined };

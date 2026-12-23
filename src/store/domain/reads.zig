@@ -3159,6 +3159,9 @@ pub fn certificationColumns(comptime item: []const u8, comptime op: []const u8, 
     const i = item ++ ".";
     return "CASE WHEN " ++ op ++ ".session_ref=" ++ i ++ "session_ref AND " ++ t ++ ".session_ref=" ++ i ++ "session_ref AND " ++
         store_schema.resolutionIs(op ++ ".resolution_code", .tool_proposals) ++ " AND " ++ op ++ ".attempt_ordinal=" ++ i ++ "attempt_ordinal AND " ++
+        "(" ++ fields[0] ++ ".content_id IS NULL OR " ++ fields[0] ++ ".form=0) AND " ++
+        "(" ++ fields[1] ++ ".content_id IS NULL OR " ++ fields[1] ++ ".form=0) AND " ++
+        "(" ++ fields[2] ++ ".content_id IS NULL OR " ++ fields[2] ++ ".form=0) AND " ++
         "((" ++ i ++ "rejection_code IS NOT NULL AND " ++ action ++ ".action_id IS NULL AND " ++ i ++ "acceptance_position IS NOT NULL AND " ++
         i ++ "rejection_content_id IS NOT NULL AND (rejection.content_id IS NULL OR rejection.private=0)) OR " ++
         "(" ++ i ++ "rejection_code IS NULL AND " ++ action ++ ".action_id IS NOT NULL AND " ++ action ++ ".session_ref=" ++ i ++ "session_ref)) " ++

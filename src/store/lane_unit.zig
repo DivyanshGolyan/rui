@@ -1487,7 +1487,7 @@ pub const Unit = struct {
         if (u.phase == .arguments) {
             const a = &u.work.arguments;
             if (!a.reader.rawAnswered()) return false;
-            a.result = a.entry.finish(error{}, a.receive());
+            a.result = a.source.window.finishRead(a.entry, error{}, a.receive());
             a.reader.deinit();
             a.entry.release();
             if (lane.needsRecovery()) return u.reclaim();
