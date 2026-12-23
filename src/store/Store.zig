@@ -2705,7 +2705,7 @@ pub const Store = struct {
         var queued = catchUpReady(entry.lane, &reader, false, null);
         defer queued.discard();
         try reader.run();
-        try entry.lane.destination().settle(&queued, entry.lane.host.servedSet());
+        entry.lane.destination().settle(&queued, entry.lane.host.servedSet());
     }
 
     fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
@@ -2729,7 +2729,7 @@ pub const Store = struct {
             ready.distrust();
             return err;
         };
-        try entry.lane.destination().settle(&queued, store.servedSet());
+        entry.lane.destination().settle(&queued, store.servedSet());
     }
 
     pub fn admitNextActionAttempt(
@@ -3400,8 +3400,9 @@ pub const Store = struct {
         try model_admission_domain.DispatchSurvey.run(access);
         if (@import("builtin").is_test)
             oracle.expectConsistent(queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        try lane.destination().settle(queued, self.servedSet());
-        return survey.conclude(access, readyKept(lane, paused, capacity));
+        lane.destination().settle(queued, self.servedSet());
+        if (try survey.damaged(access)) |session| lane.dropDamaged(session, error.CorruptStore, "dispatch work read");
+        return model_admission_domain.DispatchSurvey.work(readyKept(lane, paused, capacity));
     }
 
     fn readyKept(lane: *Lane, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
@@ -5496,7 +5497,7 @@ pub const Lane = struct {
         defer queued.discard();
         errdefer lane.ready.distrust();
         try reader.receiveRound();
-        try lane.destination().settle(queued, lane.host.servedSet());
+        lane.destination().settle(queued, lane.host.servedSet());
         lane.ready.arrive();
         if (!lane.ready.trusted()) return error.OutOfMemory;
     }

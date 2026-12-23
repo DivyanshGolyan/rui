@@ -4242,3 +4242,73 @@ test "a damaged Session's message decline is left out and other core work is sti
         }
     }.run);
 }
+
+test "dispatch work read leaves a damaged Session out and still offers another Session's work" {
+    try store_testing.forEachEngine(struct {
+        const damages = [_][:0]const u8{
+            "DELETE FROM action_operation WHERE session_ref=?1",
+            "UPDATE action_operation SET parent_operation_id=parent_operation_id+999999 WHERE session_ref=?1",
+            "UPDATE action_operation SET session_ref='bad' WHERE session_ref=?1",
+            "UPDATE action_operation SET call_ordinal=call_ordinal+999 WHERE session_ref=?1",
+            "UPDATE model_call SET session_ref='bad' WHERE session_ref=?1",
+            "UPDATE model_call SET turn_id=turn_id+999999 WHERE session_ref=?1",
+            "UPDATE model_call SET resolution_code=99 WHERE session_ref=?1",
+            "DELETE FROM model_output_item WHERE session_ref=?1",
+            "UPDATE model_output_item SET session_ref='bad' WHERE session_ref=?1",
+            "UPDATE model_output_item SET operation_id=operation_id+999999 WHERE session_ref=?1",
+            "UPDATE model_output_item SET name_content_id=0 WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE model_output_item SET call_id_content_id=0 WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE model_output_item SET arguments_content_id=0 WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE model_output_item SET call_ordinal=call_ordinal+999 WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE model_output_item SET field_metadata=x'00' WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE turn SET operation_id=operation_id+999999 WHERE session_ref=?1",
+            "UPDATE turn SET turn_id=turn_id+999999 WHERE session_ref=?1",
+            "UPDATE session SET provider=CAST(x'ff' AS CHAR) WHERE session_ref=?1",
+            "UPDATE content SET digest=x'00' WHERE content_id IN (SELECT arguments_content_id FROM model_output_item WHERE session_ref=?1)",
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var failed = false;
+            for (damages) |damage| for ([_]bool{ false, true }) |rebuild| {
+                check(case, damage, rebuild) catch |err| {
+                    std.debug.print("{s} rebuild={}: {s}\n", .{ damage, rebuild, @errorName(err) });
+                    failed = true;
+                };
+            };
+            try std.testing.expect(!failed);
+        }
+
+        fn check(case: *store_testing.Case, comptime_damage: [:0]const u8, rebuild: bool) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const damaged = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
+            _ = try NativePromotion.propose(&storage, &tmp, damaged.slice());
+            const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
+            try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-input", healthy.slice(), "run");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, binding, "healthy-calls");
+            const capacity: action_domain.Capacity = .fromFree(2, true);
+            _ = try storage.dispatchWork(false, capacity);
+
+            inline for (damages) |damage| {
+                if (std.mem.eql(u8, damage, comptime_damage)) try store_testing.handDelete(&storage, damage, .{damaged.slice()});
+            }
+            const lane = storage.bindToRef(healthy.slice());
+            if (rebuild) lane.ready.distrust() else {
+                lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+                lane.ready.through = 0;
+            }
+            for (0..2) |_| {
+                const work = try storage.dispatchWork(false, capacity);
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expect(work.bash);
+                const held = lane.ready.set.heldRow(healthy.slice()[0..@sizeOf(change_ring.Id)].*) orelse return error.HealthySessionLeftOut;
+                try std.testing.expect(held.actions.get(.bash) != null);
+            }
+        }
+    }.run);
+}

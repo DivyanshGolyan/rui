@@ -587,12 +587,12 @@ pub fn contextChanged(context: *const context_changed.Row) error{CorruptStore}!b
 }
 
 fn disagreeingContinuationSql(comptime scope: []const u8) []const u8 {
-    return "SELECT 1 AS disagrees FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
+    return "SELECT active.session_ref AS session FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
         "WHERE " ++ scope ++ "active.outcome_at=0 AND " ++ continues_flag_sql ++ "<>" ++
         "(CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END) LIMIT 1";
 }
 
-const Disagrees = struct { disagrees: u64 };
+const Disagrees = struct { session: change_ring.Id };
 
 const disagreeing_continuation = rsql.Read(.{
     .loop_debt = true,
@@ -2083,15 +2083,43 @@ const WholeCheck = struct {
         reader.readEach(blocked_operation, .{}, 1, &check.blocked);
     }
 
-    fn settle(check: *const WholeCheck, reader: anytype) !void {
-        if (check.disagrees != null) return error.CorruptStore;
-        if (check.blocked.row == null) return;
-        var outcomes: reads_domain.ToolOutcomeCheck = .{};
-        reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), &outcomes);
+    fn damaged(check: *const WholeCheck, reader: anytype) !?change_ring.Id {
+        if (check.disagrees) |found| return found.session;
+        if (check.blocked.row == null) return null;
+        var calls: BlockedCalls = .{};
+        reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), &calls);
         try store_access.runAs(reader, error.CallReadFailed);
-        try outcomes.finish();
+        calls.outcomes.finish() catch {
+            var owner: turn_session.Result = null;
+            reader.read(turn_session, .{ .operation = calls.outcomes.operation }, &owner);
+            try store_access.runAs(reader, error.CallReadFailed);
+            return (owner orelse return error.CorruptStore).session;
+        };
+        return null;
     }
 };
+
+const BlockedCalls = struct {
+    decoded: reads_domain.ToolOutcomeRow = undefined,
+    outcomes: reads_domain.ToolOutcomeCheck = .{},
+
+    pub fn visit(calls: *BlockedCalls, row: *const reads_domain.ToolOutcomeRow) bool {
+        return calls.outcomes.visit(row);
+    }
+
+    pub fn unreadable(calls: *BlockedCalls) bool {
+        calls.outcomes.operation = calls.decoded.scope_operation.get();
+        calls.outcomes.failed = true;
+        return false;
+    }
+};
+
+const turn_session = rsql.Read(.{
+    .sql = "SELECT active.session_ref AS session FROM turn active WHERE active.operation_id=?1 AND active.outcome_at=0 LIMIT 1",
+    .Args = struct { operation: u64 },
+    .Row = Disagrees,
+    .cardinality = .optional,
+});
 
 pub const AdmitModel = struct {
     const Self = @This();
@@ -2640,9 +2668,8 @@ pub const DispatchSurvey = struct {
         try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
     }
 
-    pub fn conclude(survey: *const DispatchSurvey, reader: anytype, kept: Kept) !DispatchWork {
-        if (survey.whole) |*check| try check.settle(reader);
-        return work(kept);
+    pub fn damaged(survey: *const DispatchSurvey, reader: anytype) !?change_ring.Id {
+        return if (survey.whole) |*check| try check.damaged(reader) else null;
     }
 
     pub fn work(kept: Kept) DispatchWork {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const rsql = @import("../rsql.zig");
+const stderr = @import("../../stderr.zig");
 const action_read = @import("action_read.zig");
 const change_ring = @import("../../change_ring.zig");
 const connection = @import("../../connection.zig");
@@ -165,6 +166,10 @@ const Found = struct {
 const Batch = struct {
     sessions: []const change_ring.Id,
     found: []Found,
+
+    pub fn unreadable(_: *Batch) bool {
+        return true;
+    }
 
     pub fn visit(into: *Batch, row: anytype) bool {
         const found = for (into.sessions, into.found) |*session, *place| {
@@ -690,22 +695,22 @@ pub const Ready = struct {
             return stale;
         }
 
-        pub fn settle(homes: Homes, queued: *Queued, served: *const provider_route.Served) error{CorruptStore}!void {
+        pub fn settle(homes: Homes, queued: *Queued, served: *const provider_route.Served) void {
             defer queued.discard();
             switch (queued.*) {
                 .none => return,
                 .sessions => |*read| {
                     const reading = read.reading;
                     if (@import("builtin").is_test) reading.expectCommitted();
-                    for (reading.found[0..read.len]) |*found| if (!found.consistent()) {
-                        homes.distrust();
-                        return error.CorruptStore;
-                    };
                     const stale = homes.staleAt(read.targets);
                     for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
                         const i = homes.homeIndex(&id);
                         if (stale[i]) continue;
                         homes.readies[i].changed(id, found.readiness(served)) catch return homes.distrust();
+                        if (!found.consistent()) {
+                            stderr.print("rui: dispatch work read left out a damaged Session: {s}\n", .{@errorName(error.CorruptStore)});
+                            homes.readies[i].leaveOut(id);
+                        }
                     }
                     for (homes.readies[0..homes.len], 0..) |ready, i| {
                         if (stale[i]) {
@@ -738,6 +743,10 @@ pub const Ready = struct {
         served: *const provider_route.Served,
         failed: bool = false,
 
+        pub fn unreadable(_: *Filling) bool {
+            return true;
+        }
+
         pub fn visit(filling: *Filling, row: *const Row) bool {
             const id = idOf(row) orelse return true;
             if (!filling.homes.owns(&id)) return true;
@@ -753,6 +762,10 @@ pub const Ready = struct {
 const StatementRow = struct {
     session: change_ring.Id,
     row: ?Row = null,
+
+    pub fn unreadable(_: *StatementRow) bool {
+        return true;
+    }
 
     pub fn visit(found: *StatementRow, row: *const Row) bool {
         if (idOf(row)) |id| if (std.mem.eql(u8, &id, &found.session)) {
@@ -1319,7 +1332,7 @@ test "a catch-up over two homes walks from the oldest home and moves each home t
     try rows.head(two, 22);
     try rows.action(one, 33);
     try rows.action(two, 44);
-    try homes.settle(&catch_up, &served);
+    homes.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 4), first.through);
     try std.testing.expectEqual(@as(?u64, 6), second.through);
 }
@@ -1353,7 +1366,7 @@ test "a catch-up reply leaves a home whose coverage moved while it was read unto
     try rows.action(one, 33);
     try rows.action(two, 44);
     second.through = 3;
-    try homes.settle(&catch_up, &served);
+    homes.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 4), first.through);
     try PendingRows.expectPicks(&first, one, 11, 33);
     try std.testing.expect(!second.trusted());
@@ -1377,25 +1390,17 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
         try rows.head("s00001".*, if (shape == .damaged) null else 1);
         try rows.action("s00001".*, 2);
         switch (shape) {
-            .settled => try onlyHome(&ready).settle(&queued, &served),
-            .damaged => try std.testing.expectError(error.CorruptStore, onlyHome(&ready).settle(&queued, &served)),
+            .settled, .damaged => onlyHome(&ready).settle(&queued, &served),
             .unsettled => queued.discard(),
         }
         if (!ready.acceptLocal(&touched)) ready.hold();
         ready.published(7, 8);
-        try std.testing.expectEqual(@as(?u64, switch (shape) {
-            .settled => 8,
-            .damaged => null,
-            .unsettled => 7,
-        }), ready.through);
-        if (shape == .damaged) {
-            var rebuild = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
-            try onlyHome(&ready).settle(&rebuild, &served);
-        }
+        try std.testing.expectEqual(@as(?u64, if (shape == .unsettled) 7 else 8), ready.through);
+        if (shape == .damaged) try std.testing.expect(ready.set.pickModel(.message, .full) == null and ready.set.pickAction(.initOne(.bash)) == null);
         var next = onlyHome(&ready).queueStale(&reading, &rows, "s00001".*);
         try rows.head("s00001".*, 3);
         try rows.action("s00001".*, 4);
-        try onlyHome(&ready).settle(&next, &served);
+        onlyHome(&ready).settle(&next, &served);
         try PendingRows.expectPicks(&ready, "s00001".*, 3, 4);
     }
 }
@@ -1504,7 +1509,7 @@ test "L1 S2a a commit's pending touches admit only the sessions its home owns" {
     try std.testing.expectEqualSlices(u8, &owned, &reading.sessions[0]);
     try rows.head(owned, 3);
     try rows.action(owned, 4);
-    try local.settle(&queued, &served);
+    local.settle(&queued, &served);
     try PendingRows.expectPicks(&ready, owned, 3, 4);
 }
 
