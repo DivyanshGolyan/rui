@@ -84,6 +84,7 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
     if (listing == .failed and listing.failed == .unauthorized) return result;
     if (sample.count == 0) if (namedModel(served.policy)) |named| sample.include(named);
     for (sample.models[0..sample.count]) |*model| {
+        if (spent(io, deadline)) return result;
         var attempts: Attempts = .{ .policy = served.policy, .find = find and served.policy != null };
         var codec = if (served.policy) |policy| connection.formatFor(policy, model.slice()).dialect else served.formats.only().codec;
         var first: ?frame.Request = null;
@@ -94,7 +95,7 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
             };
             const request: frame.Request = .{ .model = model.*, .codec = codec, .answer = trial.answer };
             if (first == null) first = request;
-            if (attempts.next(codec, trial)) |other| {
+            if (if (spent(io, deadline)) null else attempts.next(codec, trial)) |other| {
                 codec = other;
                 continue;
             }
@@ -104,6 +105,10 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
         }
     }
     return result;
+}
+
+fn spent(io: std.Io, deadline: std.Io.Clock.Timestamp) bool {
+    return deadline.durationFromNow(io).raw.toMilliseconds() <= 0;
 }
 
 fn namedModel(policy: ?*const connection.Connection) ?[]const u8 {
@@ -543,6 +548,28 @@ test "Draft Test lists models, sends one test request, and reports the provider'
             try std.testing.expectEqualStrings(expected.written(), request.body.items);
         }
     }
+}
+
+test "a check that ran out of time leaves out the models it never asked" {
+    const policy: connection.Connection = .{
+        .name = connection.Name.parse("alpha").?,
+        .label = "Alpha",
+        .base_url = "http://127.0.0.1:1/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"open-responses/1", .web_search = false }},
+        .assign = &.{},
+        .models = .{ .list = .openai, .allow = &.{"draft-model"} },
+    };
+    var served: providers.Served = .{ .policy = &policy, .formats = .{}, .credential = .none, .list = .openai };
+    var url: [2048]u8 = undefined;
+    served.formats.put(try connection.resolveEndpoint(&policy, policy.formats[0], &url));
+    const io = std.testing.io;
+    const cancel: std.atomic.Value(bool) = .init(false);
+    const observed = try probe(std.testing.allocator, io, &served, null, .fromNow(io, .{ .raw = .fromSeconds(-1), .clock = .awake }), &cancel, true);
+    try std.testing.expect(observed.listing == .failed);
+    try std.testing.expectEqual(@as(usize, 0), observed.count);
 }
 
 test "a search that finds no format reports the first refusal, or the refusal that ended it" {

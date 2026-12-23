@@ -171,8 +171,8 @@ fn applyResults(self: *Self, result: @import("connection_check_frame.zig").Resul
 fn choiceStands(self: *const Self, next: *const form_core.State) bool {
     const at = self.panel.selectedIndex();
     if (at == @backingInt(Field.authentication)) return true;
-    if (Row.count(next) != Row.count(&self.form)) return false;
     const row = Row.atIndex(next, at);
+    if (!std.meta.eql(row, Row.atIndex(&self.form, at))) return false;
     if (row == .rule and !std.mem.eql(u8, next.rules[row.rule].pattern, self.form.rules[row.rule].pattern)) return false;
     return Row.selected(next, row) == Row.selected(&self.form, row);
 }
@@ -1686,8 +1686,12 @@ test "Connection editor closes a rule's format picker only when Find formats cha
         _ = page.form.updateCheck(.finding);
         var result: check_frame.Result = .{ .listing = .available };
         result.append(.{ .model = try .from("group-a"), .codec = found, .answer = .accepted });
+        result.append(.{ .model = try .from("new-a"), .codec = .@"openai-chat-completions/1", .answer = .accepted });
+        result.append(.{ .model = try .from("plain-a"), .codec = .@"open-responses/1", .answer = .accepted });
         page.observed(result);
+        try std.testing.expectEqual(2, page.form.rules.len);
         try std.testing.expectEqual(found == .@"anthropic-messages/1", page.panel.choosing());
+        if (found == .@"anthropic-messages/1") try std.testing.expectEqual(form_core.first_rule, page.panel.selectedIndex());
     }
 }
 
