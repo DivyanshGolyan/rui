@@ -69,16 +69,6 @@ pub fn requestSent(self: *const Request) bool {
     return self.exchange.requestSent();
 }
 
-pub fn authRefusal(self: *Request) ?@import("auth_machine.zig").Refusal {
-    if (self.exchange.takeHead()) |head| self.takeHead(head);
-    if (self.reading != .failed) return null;
-    if (self.reading.failed == 401) return .unauthorized;
-    if (self.reading.failed != 403) return null;
-    const challenge = self.challenge orelse return null;
-    if (challenge.refusal != .insufficient_scope) return null;
-    return .{ .insufficient_scope = challenge.scope };
-}
-
 pub fn answerEvidence(self: *const Request, extent: reply.Extent) reply.Answer {
     return switch (self.reading) {
         .head => unreachable,

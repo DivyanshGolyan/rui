@@ -11,7 +11,6 @@ const Connection = @import("mcp/Connection.zig");
 const reconnect = @import("mcp/reconnect.zig");
 const stderr = @import("stderr.zig");
 const auth_file = @import("mcp/auth_file.zig");
-const auth_machine = @import("mcp/auth_machine.zig");
 const server_mcp_auth = @import("server_mcp_auth.zig");
 
 pub const Client = post.Client;
@@ -118,7 +117,7 @@ pub const Server = struct {
     fallback: ?*Server = null,
     next_retired: ?*Server = null,
     dynamic: bool = false,
-    listing_auth: ?auth_machine.Authorization = null,
+    listing_generation: ?u64 = null,
 
     label: protocol.Bounded(hs.max_mcp_name_bytes) = .{},
     timeout_ms: u64 = default_timeout_ms,
@@ -211,20 +210,15 @@ pub const Server = struct {
             self.state.refused(self.scratch, generation, refusal, self.nowSeconds()) catch |err| diagnoseLoadFailure(err);
         }
 
-        fn requestRefused(sign_in: *anyopaque, generation: u64, refusal: auth_machine.Refusal) void {
-            const self: *SignedIn = @ptrCast(@alignCast(sign_in));
-            self.refused(generation, refusal);
-        }
-
         fn diagnoseLoadFailure(err: anyerror) void {
             stderr.diagnostic("rui: could not reload saved MCP sign-in ({s})\n", .{@errorName(err)});
         }
     };
 
     pub const HttpTarget = union(enum) {
-        ready: Transport.Authorized,
+        ready: struct { server: Transport.Server, generation: ?u64 = null },
         hold,
-        sign_in: auth_machine.Reason,
+        sign_in: @import("mcp/auth_machine.zig").Reason,
         load_failed: anyerror,
     };
 
@@ -251,7 +245,7 @@ pub const Server = struct {
             .none => .{ .ready = .{ .server = server } },
             .token => |token| ready: {
                 server.bearer_token = token.bytes;
-                break :ready .{ .ready = .{ .server = server, .auth = .{ .sign_in = signed, .generation = token.generation, .refused = SignedIn.requestRefused } } };
+                break :ready .{ .ready = .{ .server = server, .generation = token.generation } };
             },
             .hold => .hold,
             .refused => |reason| .{ .sign_in = reason },
@@ -759,7 +753,7 @@ fn checkSignInFile(failure: ?anyerror) !void {
 
     const before = server.httpTarget().?.ready;
     try std.testing.expectEqualStrings("", before.server.bearer_token);
-    try std.testing.expect(before.auth == null);
+    try std.testing.expectEqual(@as(?u64, null), before.generation);
 
     var record: auth_record.Record = .{ .generation = 0 };
     try record.resource.set("https://mcp.example.test/mcp");
@@ -793,9 +787,9 @@ fn checkSignInFile(failure: ?anyerror) !void {
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
     const after = server.httpTarget().?.ready;
     try std.testing.expectEqualStrings("access.one", after.server.bearer_token);
-    try std.testing.expectEqual(1, after.auth.?.generation);
+    try std.testing.expectEqual(@as(?u64, 1), after.generation);
 
-    after.auth.?.report(.unauthorized);
+    signed.refused(after.generation.?, .unauthorized);
     try std.testing.expectEqual(Server.HttpTarget{ .sign_in = .refused }, server.httpTarget().?);
     try std.testing.expectEqual(@as(?Transport.Server, null), server.sendable());
 }

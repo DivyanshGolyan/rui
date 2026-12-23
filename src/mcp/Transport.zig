@@ -19,8 +19,6 @@ pub const Server = struct {
     label: []const u8 = "",
 };
 
-pub const Authorized = struct { server: Server, auth: ?@import("auth_machine.zig").Authorization = null };
-
 pub fn init(self: *Transport, allocator: std.mem.Allocator, io: std.Io, options: Options) http.InitError!void {
     try self.client.init(allocator, io, .{
         .stream_capacity = options.stream_capacity,

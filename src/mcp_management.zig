@@ -50,7 +50,7 @@ pub const Manager = struct {
         copy.network = original.network;
         copy.execution.background_after_ms = original.execution.background_after_ms;
         try hs.copyMcp(copy, original, process.gpa);
-        manager.* = .{ .process = process, .saved_directory = if (persistent) directory else null, .settings = copy, .relist = relist, .lifecycle = lifecycle, .store = store, .auth = .{ .init = process, .directory = sign_ins orelse "", .capacity = relist.capacity, .host = .{ .relist = relist, .lifecycle = lifecycle } } };
+        manager.* = .{ .process = process, .saved_directory = if (persistent) directory else null, .settings = copy, .relist = relist, .lifecycle = lifecycle, .store = store, .auth = .{ .init = process, .directory = sign_ins orelse "", .capacity = relist.capacity, .on_signed_in = .{ .context = manager, .notify = onSignedIn } } };
         return manager;
     }
 
@@ -60,6 +60,12 @@ pub const Manager = struct {
         self.auth.deinit();
         self.settings.deinit();
         self.process.gpa.destroy(self.settings);
+    }
+
+    fn onSignedIn(context: *anyopaque, url: []const u8) void {
+        const self: *Manager = @ptrCast(@alignCast(context));
+        self.relist.signedIn(url);
+        self.lifecycle.wakeDispatch();
     }
 
     pub fn execute(self: *Manager, allocator: Allocator, bytes: []const u8) ![]const u8 {

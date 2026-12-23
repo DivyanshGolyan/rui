@@ -599,7 +599,7 @@ fn runTask(case: TaskCase) !void {
     defer if (changed) replacement.stop();
     var owner = try @import("server_mcp_relist.zig").Relist.init(allocator, &servers, 1);
     defer owner.deinit();
-    if (case == .live_remove or changed) try owner.enableLive(std.testing.io, &host.mcp_servers);
+    if (case == .live_remove or changed) owner.enableLive(std.testing.io, &host.mcp_servers);
     var active: mcp.Calls = .{};
     defer active.shutdown(results);
     const work = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?;
@@ -863,7 +863,7 @@ test "MCP HTTP sends every admitted request concurrently even when no reply arri
     const calls = 65;
     var connections = try runtime.Connections.initWithCapacity(gpa, io, settings, "/", null, hosts, calls);
     defer connections.deinit(gpa);
-    const server = connections.find("docs").?.httpTarget().?.ready;
+    const server = connections.find("docs").?.sendable().?;
     const requests = try gpa.alloc(Running, calls + runtime.Population.backgroundStreams(hosts.endpoints));
     defer gpa.free(requests);
     var count: usize = 0;

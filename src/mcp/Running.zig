@@ -4,7 +4,6 @@ const Connection = @import("Connection.zig");
 const reply = @import("reply.zig");
 const Call = @import("Call.zig");
 const post = @import("post.zig");
-const Authorization = @import("auth_machine.zig").Authorization;
 const Transport = @import("Transport.zig");
 const result_text = @import("result_text.zig");
 const output_retention = @import("../output_retention.zig");
@@ -16,7 +15,7 @@ const AnswerCapture = @import("AnswerCapture.zig");
 pub const window_bytes = @import("http").read_buffer_bytes;
 const request_margin = 32 * 1024;
 
-pub const Target = union(enum) { http: Transport.Authorized, stdio: *Connection };
+pub const Target = union(enum) { http: Transport.Server, stdio: *Connection };
 
 pub const Request = union(enum) {
     call: struct {
@@ -67,7 +66,6 @@ const State = union(enum) {
 };
 
 channel: union(enum) { http: Call, stdio: Ticket } = undefined,
-auth: ?Authorization = null,
 received: ?Connection.OwnedReply = null,
 capture: ?AnswerCapture = null,
 gpa: Allocator,
@@ -118,9 +116,7 @@ pub fn prepare(self: *Running, gpa: Allocator, arena: Allocator, input: Input, n
         },
     };
     switch (input.target) {
-        .http => |target| {
-            self.auth = target.auth;
-            const server = target.server;
+        .http => |server| {
             const payload_bytes = switch (input.request) {
                 .call => |call| call.arguments.len,
                 .task => |task| task.task_id.len,
@@ -186,10 +182,7 @@ fn transition(self: *Running, event: State.Event) void {
         else => {},
     }
     if ((self.state == .active or self.state == .prepared) and next == .done) switch (self.channel) {
-        .http => |*http| {
-            if (self.auth) |auth| auth.report(http.current.authRefusal());
-            http.deinit();
-        },
+        .http => |*http| http.deinit(),
         .stdio => |stream| stream.connection.discard(stream.id, self.observed_ms),
     };
     self.state = next;
@@ -396,7 +389,7 @@ fn freeTransport(transport: *Transport) void {
 
 fn testInput(transport: *Transport, port: u16) Input {
     return .{
-        .target = .{ .http = .{ .server = transport.testingServer(port, "t") catch unreachable } },
+        .target = .{ .http = transport.testingServer(port, "t") catch unreachable },
         .client = .{ .name = "rui", .version = "test" },
         .request = .{ .call = .{
             .name = "search",
@@ -592,52 +585,6 @@ test "Running poll failure preserves delivery, cancellation and collected siblin
     for (std.enums.values(PollCase)) |case| try pollFailure(case);
 }
 
-test "Running stop reports a challenge that a sibling's drive received" {
-    const Refused = struct {
-        scope: [16]u8 = undefined,
-        len: usize = 0,
-        fn take(sign_in: *anyopaque, generation: u64, refusal: @import("auth_machine.zig").Refusal) void {
-            const self: *@This() = @ptrCast(@alignCast(sign_in));
-            std.debug.assert(generation == 5);
-            const scope = refusal.insufficient_scope.?;
-            @memcpy(self.scope[0..scope.len], scope);
-            self.len = scope.len;
-        }
-    };
-    const Collect = struct {
-        running: *Running,
-        stalled: *Running,
-        fn check(self: *@This()) !bool {
-            try std.testing.expectEqual(null, self.running.poll(1));
-            return self.stalled.channel.http.current.exchange.status != 0;
-        }
-    };
-    const gpa = std.testing.allocator;
-    const transport = try testTransport();
-    defer freeTransport(transport);
-    var refusing: Script = .{ .reply = "", .gate_request = 1 };
-    try refusing.start();
-    defer refusing.stop();
-    var refused: Refused = .{};
-    var input = testInput(transport, refusing.port);
-    input.target.http.auth = .{ .sign_in = &refused, .generation = 5, .refused = Refused.take };
-    var stalled: Running = undefined;
-    try stalled.start(gpa, input, 0);
-    defer stalled.deinit();
-    try waitForSend(&stalled, &refusing);
-    var peer: Script = .{ .reply = "", .hold_reply = true };
-    try peer.start();
-    defer peer.stop();
-    var running: Running = undefined;
-    try running.start(gpa, testInput(transport, peer.port), 0);
-    defer running.deinit();
-    try std.testing.expect(refusing.sendGated("HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=insufficient_scope, scope=write\r\nContent-Length: 99\r\n\r\n"));
-    var collect: Collect = .{ .running = &running, .stalled = &stalled };
-    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &collect, Collect.check);
-    try std.testing.expect(stalled.step(1, .stop).ended.stopped);
-    try std.testing.expectEqualStrings("write", refused.scope[0..refused.len]);
-}
-
 test "Running deadline cancels a sent call and the holding peer observes close" {
     const gpa = std.testing.allocator;
     const transport = try testTransport();
@@ -765,7 +712,7 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
     const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}";
     for ([_]enum { call, poll, short }{ .call, .poll, .short }) |case| {
         const deadline = case != .short;
-        var script: Script = .{ .reply = if (deadline) "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=insufficient_scope, scope=write\r\nContent-Length: 99\r\n\r\n" else "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n" ++ body, .gate_request = if (deadline) 1 else 0 };
+        var script: Script = .{ .reply = if (deadline) "HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n" else "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n" ++ body, .gate_request = if (deadline) 1 else 0 };
         try script.start();
         defer script.stop();
         var running: Running = undefined;

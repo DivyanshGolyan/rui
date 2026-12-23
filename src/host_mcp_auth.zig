@@ -40,11 +40,6 @@ pub const Target = struct {
         return self.path[0..self.path_len];
     }
 
-    pub fn stepUp(self: *const Target, requested: []const u8) ?flow.StepUp {
-        if (requested.len == 0) return null;
-        return .{ .path = self.recordPath(), .requested = requested };
-    }
-
     pub fn load(target: *Target, init: std.process.Init, name: []const u8, server: *hs.McpServer, sign_in: bool, ca_file: ?[]const u8, directory: []const u8, failure: *start_report.Failure) !void {
         if (server.stdio != null or server.url.slice().len == 0)
             return error.NotHttp;

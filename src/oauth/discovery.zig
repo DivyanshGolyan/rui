@@ -335,9 +335,6 @@ test "first sign-in asks for the challenge's scope, else all the resource lists,
     var buffer: [64]u8 = undefined;
     const Case = struct { challenged: ?[]const u8, supported: ?[]const []const u8, want: []const u8 };
     for ([_]Case{
-        .{ .challenged = "files:read", .supported = &.{ "files:read", "files:write" }, .want = "files:read" },
-        .{ .challenged = "files:read files:write", .supported = &.{"files:read"}, .want = "files:read files:write" },
-        .{ .challenged = "files:read", .supported = null, .want = "files:read" },
         .{ .challenged = "files:write", .supported = &.{ "files:read", "repo" }, .want = "files:write" },
         .{ .challenged = null, .supported = &.{ "files:read", "repo" }, .want = "files:read repo" },
         .{ .challenged = null, .supported = null, .want = "" },

@@ -102,7 +102,6 @@ pub const Pending = struct {
 
 pub const BeginError = discovery.MetadataError || error{
     NoMetadata,
-    NotStored,
     NoRegistration,
     RegistrationRefused,
     ClientAuthUnsupported,
@@ -146,9 +145,7 @@ fn probe(io: std.Io, configured: []const u8, net: Net, room: *Room, arena: std.m
     }
 }
 
-pub const StepUp = struct { path: []const u8, requested: []const u8 };
-
-fn discoverResource(io: std.Io, configured: []const u8, step_up: ?StepUp, net: Net, room: *Room, arena: std.mem.Allocator, pending: *Pending) BeginError!void {
+fn discoverResource(io: std.Io, configured: []const u8, net: Net, room: *Room, arena: std.mem.Allocator, pending: *Pending) BeginError!void {
     const challenge = probe(io, configured, net, room, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => Challenge{},
@@ -165,17 +162,9 @@ fn discoverResource(io: std.Io, configured: []const u8, step_up: ?StepUp, net: N
     if (challenge.resource_metadata != null and !std.mem.eql(u8, configured, resource.resource)) return error.ResourceMismatch;
     try fill(&pending.resource, resource.resource);
     try fill(&pending.issuer, resource.issuer);
-    if (step_up) |request| if (try stepUp(request, room, pending, challenge.scope)) return;
     var scope_writer: std.Io.Writer = .fixed(&room.form);
     discovery.firstScope(&scope_writer, challenge.scope, resource.scopes_supported) catch return error.TooLong;
     try fill(&pending.scope, scope_writer.buffered());
-}
-
-fn stepUp(request: StepUp, room: *Room, pending: *Pending, challenged: ?[]const u8) BeginError!bool {
-    const previous = (auth_file.read(request.path, &room.file) catch return error.NotStored) orelse return false;
-    if (previous.signedOut() or !previous.resource.eql(pending.resource.slice()) or !previous.issuer.eql(pending.issuer.slice())) return false;
-    pending.scope = try @import("auth_machine.zig").mergeScopes(&.{ previous.scope.slice(), request.requested, challenged orelse "" });
-    return true;
 }
 
 fn discoverServer(io: std.Io, configured: []const u8, net: Net, room: *Room, arena: std.mem.Allocator, pending: *Pending) BeginError!ServerFacts {
@@ -201,7 +190,7 @@ fn discoverServer(io: std.Io, configured: []const u8, net: Net, room: *Room, are
     return facts;
 }
 
-fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, step_up: ?StepUp, port: u16, random: *const [2 * authorize.secret_bytes]u8, net: Net, room: *Room, pending: *Pending) BeginError!void {
+fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, port: u16, random: *const [2 * authorize.secret_bytes]u8, net: Net, room: *Room, pending: *Pending) BeginError!void {
     defer room.wipe();
     pending.* = .{
         .port = port,
@@ -209,7 +198,7 @@ fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, step_up: ?St
         .verifier = authorize.secret(random[authorize.secret_bytes..]),
     };
     var arena: std.heap.FixedBufferAllocator = .init(&room.arena);
-    try discoverResource(io, configured, step_up, net, room, arena.allocator(), pending);
+    try discoverResource(io, configured, net, room, arena.allocator(), pending);
     const server = try discoverServer(io, configured, net, room, arena.allocator(), pending);
 
     const source: registration.Source = switch (registration.choose(client != null, .{ .client_id_metadata = server.client_id_metadata, .registration_endpoint = server.has_registration_endpoint }) orelse return error.NoRegistration) {
@@ -310,17 +299,17 @@ pub fn run(io: std.Io, configured: []const u8, client: ?grant.Client, path: []co
     var listener = loopback.listen(io, &registration.redirect_ports);
     defer if (listener) |*server| server.deinit(io);
     const port = if (listener) |server| server.socket.address.getPort() else registration.redirect_ports[0];
-    const link = try prepare(io, configured, client, null, port, net, rooms);
+    const link = try prepare(io, configured, client, port, net, rooms);
     display(Shown{ .link = link }) catch |err| return narrow(err);
     if (wait.opener) |opener| opener.open(io, link) catch {};
     return receive(io, if (listener) |*server| server else null, path, net, wait, rooms, display);
 }
 
-pub fn prepare(io: std.Io, configured: []const u8, client: ?grant.Client, step_up: ?StepUp, port: u16, net: Net, rooms: *Rooms) RunError![]const u8 {
+pub fn prepare(io: std.Io, configured: []const u8, client: ?grant.Client, port: u16, net: Net, rooms: *Rooms) RunError![]const u8 {
     var random: [2 * authorize.secret_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &random);
     std.Io.randomSecure(io, &random) catch return error.Unavailable;
-    try begin(io, configured, client, step_up, port, &random, net, &rooms.flow, &rooms.pending);
+    try begin(io, configured, client, port, &random, net, &rooms.flow, &rooms.pending);
     return try rooms.pending.link(&rooms.link);
 }
 
@@ -545,7 +534,7 @@ test "MCP challenge directs sign-in to the advertised metadata and overrides sup
             var body: [256]u8 = undefined;
             fixture.script.reply = reply(&fixture.texts[0], "200 OK", try std.fmt.bufPrint(&body, "{{\"resource\":\"{s}/\",\"authorization_servers\":[\"{s}\"]}}", .{ url, url }));
         }
-        const result = prepare(std.testing.io, url, .{ .id = "test" }, null, 33418, .{}, rooms);
+        const result = prepare(std.testing.io, url, .{ .id = "test" }, 33418, .{}, rooms);
         try std.testing.expectEqual(1, fixture.probes.load(.monotonic));
         if (case.failure) |failure| try std.testing.expectError(failure, result) else try std.testing.expect(std.mem.endsWith(u8, try result, case.scope));
     }
@@ -566,7 +555,7 @@ test "a sign-in finds the authorization server, registers, links the browser and
     const pending = try gpa.create(Pending);
     defer gpa.destroy(pending);
     const random: [2 * authorize.secret_bytes]u8 = @splat(7);
-    try begin(io, try fixture.url(), null, null, 33418, &random, .{}, room, pending);
+    try begin(io, try fixture.url(), null, 33418, &random, .{}, room, pending);
     try std.testing.expect(std.mem.indexOf(u8, script.request(), "POST /register") != null);
 
     var link_buffer: [max_link_bytes]u8 = undefined;
@@ -691,7 +680,7 @@ test "a configured client signs in without registering, and its secret goes to t
     const pending = try gpa.create(Pending);
     defer gpa.destroy(pending);
     const random: [2 * authorize.secret_bytes]u8 = @splat(3);
-    try begin(io, try fixture.url(), .{ .id = "own-app", .secret = "own-secret" }, null, 33418, &random, .{}, room, pending);
+    try begin(io, try fixture.url(), .{ .id = "own-app", .secret = "own-secret" }, 33418, &random, .{}, room, pending);
     var link_buffer: [max_link_bytes]u8 = undefined;
     try std.testing.expect(std.mem.indexOf(u8, try pending.link(&link_buffer), "&client_id=own-app&") != null);
 
@@ -728,8 +717,7 @@ fn browserAnswer(auth: *@import("../McpAuth.zig"), url: []const u8, link: []cons
     }
 }
 
-test "Host sign-in requests the signed-in call's extra scopes, stores the callback, revokes and cancels pending work" {
-    const calls = @import("../server_mcp.zig");
+test "Host sign-in returns a browser link, stores the callback, revokes and cancels pending work" {
     const Auth = @import("../McpAuth.zig");
     const hs = @import("../host_settings.zig");
     const gpa = std.testing.allocator;
@@ -755,7 +743,7 @@ test "Host sign-in requests the signed-in call's extra scopes, stores the callba
     const fixture = try gpa.create(Fixture);
     defer gpa.destroy(fixture);
     const prepare_only = Fixture.sign_in[0..3].*;
-    try fixture.start(&([_]Fixture.Served{ .resource, .server } ++ prepare_only ++ [_]Fixture.Served{ .tokens_two, .revoked } ++ prepare_only ++ prepare_only ++ prepare_only));
+    try fixture.start(&(Fixture.sign_in ++ [_]Fixture.Served{.revoked} ++ prepare_only ++ prepare_only ++ prepare_only));
     defer fixture.stop();
     const url = try fixture.url();
     var server: hs.McpServer = .{};
@@ -764,60 +752,34 @@ test "Host sign-in requests the signed-in call's extra scopes, stores the callba
     defer environment.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const rooms = try gpa.create(Rooms);
-    defer gpa.destroy(rooms);
-    defer std.crypto.secureZero(u8, std.mem.asBytes(rooms));
-    var servers = [_]calls.Server{.{ .background_after_ms = null }};
-    try servers[0].label.set("local");
-    try servers[0].transport.http.url.set(url);
-    var owner = try @import("../server_mcp_relist.zig").Relist.init(gpa, &servers, 1);
-    defer owner.deinit();
-    const signed = try gpa.create(calls.Server.SignedIn);
-    signed.* = .{ .state = undefined, .scratch = &rooms.flow.file, .io = std.testing.io };
-    servers[0].transport.http.sign_in = signed;
-    var connections: calls.Servers = .{ .servers = &servers };
-    const directory = std.fs.path.dirname(try fixture.recordPath()).?;
-    try signed.state.init(directory, url);
-    try owner.enableLive(std.testing.io, &connections);
-    const path = signed.state.path.slice();
-    var record = try auth_record.testing("old", "", 0, url);
-    try record.resource.set(url);
-    try record.issuer.set(url[0 .. url.len - "/mcp".len]);
-    try record.scope.set("files:read profile");
-    _ = try auth_file.signIn(path, signed.scratch, &record);
-    var lifecycle = @import("../server_host.zig").Lifecycle.init(std.testing.io, undefined, false, null, null);
-    const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
-    var buffer: [4096]u8 = undefined;
-    const sent = try calls.runDocsCallForTesting(.answer, &.{"fetch_page"}, "fetch_page", &.{"HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"files:write files:read\"\r\n" ++
-        std.fmt.comptimePrint("Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body}, "", signed, &buffer);
-    try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer old") != null);
-    const offline = try prepare(std.testing.io, url, .{ .id = "rui-test" }, null, 33418, .{}, rooms);
-    try std.testing.expect(std.mem.endsWith(u8, offline, "&scope=files%3Aread"));
+    const Notifications = struct {
+        endpoint: []const u8,
+        calls: usize = 0,
+
+        fn notify(raw: *anyopaque, name: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(std.mem.eql(u8, name, self.endpoint));
+            self.calls += 1;
+        }
+    };
+    var notifications: Notifications = .{ .endpoint = url };
     var auth: Auth = .{
         .init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = gpa, .io = io, .environ_map = &environment, .preopens = .empty },
-        .directory = directory,
-        .host = .{ .relist = &owner, .lifecycle = &lifecycle },
+        .directory = std.fs.path.dirname(try fixture.recordPath()).?,
+        .on_signed_in = .{ .context = &notifications, .notify = Notifications.notify },
     };
     defer auth.deinit();
     try std.testing.expectError(error.NoAnswerSource, auth.signIn(gpa, "local", &server, null));
     try std.testing.expectEqual(Auth.Status.idle, auth.status(url));
-    try std.testing.expect(!lifecycle.dispatchWakeIsSet());
+    try std.testing.expectEqual(0, notifications.calls);
     vtable.netListenIp = Callback.isolated;
     const link = try auth.signIn(gpa, "local", &server, null);
     defer gpa.free(link);
-    try std.testing.expect(std.mem.endsWith(u8, link, "&scope=files%3Aread%20profile%20files%3Awrite"));
     try std.testing.expectEqual(Auth.Status.pending, auth.status(url));
     try browserAnswer(&auth, url, link, fixture.script.port, "code=code-1", 200);
     try std.testing.expectEqual(Auth.Status.succeeded, auth.status(url));
-    try std.testing.expect(lifecycle.dispatchWakeIsSet());
-    lifecycle.resetDispatchWake();
-    const saved = (try auth_file.read(path, signed.scratch)).?;
-    try std.testing.expectEqualStrings("files:read profile files:write", saved.scope.slice());
-    try std.testing.expectEqual(0, owner.requestedScope(url).len);
-    signed.refused(saved.generation, .{ .insufficient_scope = "extra" });
-    try std.testing.expectEqualStrings("extra", owner.requestedScope(url).slice());
     try std.testing.expectEqual(SignedOut.revoked, try auth.signOut(&server, null));
-    try std.testing.expectEqual(0, owner.requestedScope(url).len);
+    try std.testing.expectEqual(1, notifications.calls);
     try std.testing.expectEqual(Auth.Status.idle, auth.status(url));
     const denied = try auth.signIn(gpa, "local", &server, null);
     defer gpa.free(denied);
@@ -826,7 +788,7 @@ test "Host sign-in requests the signed-in call's extra scopes, stores the callba
     try std.testing.expectEqual(SignedOut.absent, try auth.signOut(&server, null));
     gpa.free(try auth.signIn(gpa, "local", &server, null));
     try std.testing.expectEqual(SignedOut.absent, try auth.signOut(&server, null));
-    try std.testing.expect(!lifecycle.dispatchWakeIsSet());
+    try std.testing.expectEqual(1, notifications.calls);
     try std.testing.expectEqual(Auth.Status.idle, auth.status(url));
     gpa.free(try auth.signIn(gpa, "local", &server, null));
     try std.testing.expectEqual(Auth.Status.pending, auth.status(url));

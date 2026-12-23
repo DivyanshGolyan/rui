@@ -11,20 +11,20 @@ const Capacity = @import("McpCapacity.zig");
 
 init: std.process.Init,
 directory: []const u8,
-host: Host,
+on_signed_in: ?Notification = null,
 jobs: std.ArrayList(*Job) = .empty,
 capacity: ?*Capacity = null,
 
-const Host = struct {
-    relist: *@import("server_mcp_relist.zig").Relist,
-    lifecycle: *@import("server_host.zig").Lifecycle,
+pub const Notification = struct {
+    context: *anyopaque,
+    notify: *const fn (*anyopaque, []const u8) void,
 };
 
 pub const Status = enum(u8) { idle, pending, succeeded, failed };
 
 const Job = struct {
     url: hs.Url,
-    host: Host,
+    on_signed_in: ?Notification,
     capacity: ?*Capacity,
     thread: std.Thread = undefined,
     stop: std.atomic.Value(bool) = .init(false),
@@ -51,11 +51,10 @@ const Job = struct {
             break :result .succeeded;
         };
         if (self.capacity) |capacity| capacity.release(.auth);
-        if (result == .succeeded) {
-            self.host.relist.signInChanged(self.url.slice(), .signed_in);
-            self.host.lifecycle.wakeDispatch();
-        }
         self.state.store(result, .release);
+        if (result == .succeeded) {
+            if (self.on_signed_in) |done| done.notify(done.context, self.url.slice());
+        }
     }
 
     fn noPaste(_: []u8) ?usize {
@@ -92,11 +91,10 @@ pub fn signIn(self: *Auth, allocator: std.mem.Allocator, name: []const u8, serve
     try self.jobs.ensureUnusedCapacity(gpa, 1);
     const job = try gpa.create(Job);
     errdefer gpa.destroy(job);
-    job.* = .{ .url = server.url, .host = self.host, .capacity = self.capacity };
+    job.* = .{ .url = server.url, .on_signed_in = self.on_signed_in, .capacity = self.capacity };
     work.listener = loopback.listen(self.init.io, &registration.redirect_ports) orelse return error.NoAnswerSource;
     errdefer work.listener.deinit(self.init.io);
-    const requested = self.host.relist.requestedScope(target.endpoint());
-    const link = try flow.prepare(self.init.io, target.endpoint(), target.client(), target.stepUp(requested.slice()), work.listener.socket.address.getPort(), target.net(), &work.rooms);
+    const link = try flow.prepare(self.init.io, server.url.slice(), target.client(), work.listener.socket.address.getPort(), target.net(), &work.rooms);
     const owned = try allocator.dupe(u8, link);
     errdefer allocator.free(owned);
     job.thread = try signal_stack.spawn(.{}, Job.run, .{ job, self.init, work });
@@ -138,7 +136,5 @@ pub fn signOut(self: *Auth, server: *const hs.McpServer, ca_file: ?[]const u8) !
     self.cancel(server.url.slice());
     const room = try self.init.gpa.create(flow.Room);
     defer self.init.gpa.destroy(room);
-    const result = try flow.signOut(self.init.io, target.recordPath(), target.net(), room);
-    self.host.relist.signInChanged(target.endpoint(), .signed_out);
-    return result;
+    return flow.signOut(self.init.io, target.recordPath(), target.net(), room);
 }

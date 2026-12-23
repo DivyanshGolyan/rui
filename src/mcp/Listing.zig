@@ -79,6 +79,7 @@ current: union(enum) {
     stdio: struct { connection: *Connection, ticket: Connection.Ticket = undefined },
 },
 page_open: bool,
+auth_refusal: ?enum { unauthorized, insufficient_scope } = null,
 cursors: std.StringHashMapUnmanaged(void) = .empty,
 left_out: u64,
 ttl_ms: ?u64,
@@ -128,11 +129,6 @@ fn closePage(self: *Listing, now_ms: u64) void {
 
 pub fn httpClient(self: *const Listing) ?*Transport {
     return if (self.page_open and self.current == .http) self.current.http.server.transport else null;
-}
-
-pub fn authRefusal(self: *Listing) ?@import("auth_machine.zig").Refusal {
-    if (!self.page_open or self.current != .http) return null;
-    return self.current.http.request.authRefusal();
 }
 
 pub fn entries(self: *const Listing) []const Entry {
@@ -191,7 +187,14 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
         const result = switch (self.current) {
             .http => |*http| switch (try http.request.advance()) {
                 .waiting => return .waiting,
-                .failed, .interrupted => return .unavailable,
+                inline .failed, .interrupted => |failure| {
+                    self.auth_refusal = switch (failure.status) {
+                        401 => .unauthorized,
+                        403 => .insufficient_scope,
+                        else => null,
+                    };
+                    return .unavailable;
+                },
                 .answered => |message| reply.ListPage.result(message),
             },
             .stdio => |*stdio| found: {
@@ -546,59 +549,5 @@ test "MCP tool names use decoded JSON strings for identity and byte limits" {
     }) |row| {
         var buffer: [tool_name.max_remote_bytes]u8 = undefined;
         try std.testing.expectEqualDeep(row.name, listedName(row.written, &buffer));
-    }
-}
-
-test "MCP listing reports the challenge at settlement regardless of body completion" {
-    const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
-    const Case = struct { status: u16, header: []const u8 = "", want: ?@import("auth_machine.zig").Refusal = null };
-    const End = enum { complete, interrupted, stalled, capture_failed };
-    var transport: Transport = undefined;
-    try transport.init(std.testing.allocator, std.testing.io, .{});
-    defer transport.deinit();
-    for ([_]Case{
-        .{ .status = 401, .want = .unauthorized },
-        .{ .status = 403, .header = "WWW-Authenticate: Bearer error=insufficient_scope, scope=write\r\n", .want = .{ .insufficient_scope = "write" } },
-        .{ .status = 403, .header = "WWW-Authenticate: Bearer error=insufficient_scope\r\n", .want = .{ .insufficient_scope = null } },
-        .{ .status = 403, .header = "WWW-Authenticate: Bearer error=invalid_token, scope=write\r\n" },
-        .{ .status = 403 },
-        .{ .status = 400 },
-    }) |case| {
-        for (std.enums.values(End)) |end| {
-            errdefer std.debug.print("HTTP {d}, {s}\n", .{ case.status, @tagName(end) });
-            const length = body.len + @as(usize, @intFromBool(end == .interrupted or end == .stalled));
-            var buffer: [512]u8 = undefined;
-            const wire = try std.fmt.bufPrint(&buffer, "HTTP/1.1 {d} Refused\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ case.status, case.header, length, body });
-            var script: Script = .{ .reply = wire, .gate_request = @intFromBool(end == .stalled) };
-            try script.start();
-            defer script.stop();
-            var room: TestRoom = .{};
-            defer room.catalog.deinit();
-            var storage = room.storage();
-            if (end == .capture_failed) {
-                storage.answer = storage.answer[0..1];
-                storage.catalog.backing.budget.limit = 0;
-            }
-            var listing: Listing = undefined;
-            try listing.init(.{ .http = try transport.testingServer(script.port, "t") }, "test", .{ .name = "rui", .version = "test" }, storage);
-            defer listing.deinit(0);
-            var sent = false;
-            for (0..1000) |_| {
-                const outcome = listing.advance(0) catch |err| {
-                    if (end != .capture_failed or err != error.AnswerTooLarge) return err;
-                    break;
-                };
-                if (end == .stalled) {
-                    try std.testing.expect(outcome == .waiting);
-                    if (listing.progress().received != 0) break;
-                    if (!sent) sent = script.sendGated(wire);
-                } else if (outcome != .waiting) {
-                    try std.testing.expect(end != .capture_failed and outcome == .unavailable);
-                    break;
-                }
-                transport.wait(10);
-            } else return error.ConnectionLost;
-            try std.testing.expectEqualDeep(case.want, listing.authRefusal());
-        }
     }
 }

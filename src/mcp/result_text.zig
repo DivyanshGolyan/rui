@@ -34,10 +34,7 @@ fn answerCode(code: reply.Code) Code {
     };
 }
 
-pub const Ended = struct {
-    server_name: []const u8,
-    ended: Ending,
-};
+pub const Ended = struct { server_name: []const u8, ended: Ending };
 
 const JsonFingerprint = struct {
     hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
