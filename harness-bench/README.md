@@ -9,25 +9,29 @@ How many coding agents can one small server run before they wait on the harness 
 Needs Linux, Python 3.12 or later and Go 1.24 or later.
 Run from this directory.
 
-One run keeps adding agents and stops at the first level that fails.
-Find the breaking point, confirm it with each of the three seeds, and get the score:
+The score is the most agents a harness keeps up with for 15 minutes.
+Get it with one command:
 
     python3 -m bench climb --harness rui --box slurm --out /data/rui
 
-`climb` is four runs. Each also has its own command, so that each fits a one-hour job:
+`climb` is many runs. `find` and `hold` also run alone, so that each fits a one-hour job:
 
     python3 -m bench find --harness rui --box slurm --out /data/rui
-    python3 -m bench confirm --seed round-1-a --harness rui --box slurm --out /data/rui
-    python3 -m bench confirm --seed round-1-b --harness rui --box slurm --out /data/rui
-    python3 -m bench confirm --seed round-1-c --harness rui --box slurm --out /data/rui
+    python3 -m bench hold --harness rui --box slurm --out /data/rui
     python3 -m bench score /data/rui
 
-`find` uses seed `round-1-find` and grows by half from `--start` (100) to `--max` (5000).
-`confirm` starts at 90% of the count `find` last passed and grows by 5% until past the count it failed at.
-The score is the lowest count the three confirm runs passed.
+`find` uses seed `round-1-find`, adds agents in one run with short levels and grows by half from `--start` (100) to `--max` (5000).
+It only says where to start.
+`hold` does the next hold, one per call: one run at one agent count, measured for 15 minutes.
+Call it until it says `nothing left to hold`.
+The holds use seeds `round-1-a` and `round-1-b`.
+The first hold is at the count `find` last passed, or three quarters of the count it failed at if it passed none.
+Seed `round-1-a` goes up or down by a factor of 1.2, then between the best count held and the lowest count failed until they are within 10%.
+Seed `round-1-b` then holds the best count.
+If it fails, the search goes on below that count.
+If you pass `--max`, pass the same value to `find`, `hold` and `score`.
 
 A finished run is read from `--out` and not run again, so the same command resumes after an interruption.
-When a confirm run fails its first level, the same `confirm` command runs that seed again from 25% lower.
 A run that ends invalid is run again, up to three more times.
 An adapter that exits before it is ready makes the run invalid and ends the command at once, unless memory killed it.
 
@@ -35,8 +39,12 @@ To run chosen levels once:
 
     python3 -m bench run --harness rui --levels 100,150,225 --box slurm --out /data/rui-once
 
+Add `--hold` to measure each level for 15 minutes.
+
 `run` exits 0 when every level passes, 1 when one fails, 3 when the run is invalid and 2 on a usage error.
-`find`, `confirm` and `climb` exit 0 when their runs finished, pass or fail, and 3 when one has not.
+`find` and `hold` exit 0 when their run finished, pass or fail, and 3 when it has not.
+`hold` also exits 0 when nothing is left to hold.
+`climb` exits 0 when it has a score and 3 when it has none.
 
 `--set key=value` names a harness's programs, for example `--set rui=/opt/rui/bin/rui`,
 or `--set codex=/opt/codex --set catalog=/opt/models.json`.
@@ -56,10 +64,8 @@ A load generator that writes another ledger version is refused; delete it so tha
 | `claude-agent-sdk` | Node 22 with npm; the adapter installs the locked packages, Claude Code included |
 | `null` | none; it answers at once, and shows what the bench itself costs |
 
-OpenCode opens one project directory per agent by default (`opencode`).
-Add `--set shared_project=1` to run separate sessions in one project (`opencode-shared`).
-Each session still reads, edits and runs commands in its own `agent-N` folder.
-Give each setup its own `--out` and use the same setting for `find` and every `confirm`.
+OpenCode is scored with `--set shared_project=1` (`opencode-shared`): one project for all agents, each in its own `agent-N` folder.
+Use the same setting for `find` and every `hold`.
 
 ## The box
 
@@ -83,7 +89,7 @@ At 5,000 agents they need two more physical cores and about 7 GiB, so ask Slurm 
 Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.json` sits beside them.
 `run` writes into `--out` itself.
 
-- `result.json`: `format` and `size` (both must match to score or resume), `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
+- `result.json`: `format` and `size` (both must match to score or resume), `hold`, `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
   against the plan, delay of all steps and of tool calls, messages and finished turns apart, CPU per model call, memory, disk writes and pressure. It also records the measured limits,
   host and commit.
   [Rule 3](RULES.md#when-a-harness-breaks) says when a level fails on memory.
@@ -91,7 +97,7 @@ Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.jso
 - `samples.ndjson`: memory, CPU and pressure once a second.
 - `adapter.log` and `loadgen.log`.
 
-Each level line shows the agent count, the share of ideal model calls, the delay of its steps, then average CPU use and peak memory of the harness, the agents' commands and the client that sends it messages, each on its own.
+Each level line shows the agent count, the share of ideal model calls, the seconds measured (`measured=900s` for a hold), the delay of its steps, then average CPU use and peak memory of the harness, the agents' commands and the client that sends it messages, each on its own.
 An `embedded` harness, such as the library Pi Durable, runs inside that client, so its line shows the two as `harness+client`.
 `counter_interval_s` is the time between counter samples. It can exceed the model call window (`window_s`) because the generator writes the ledger before the last sample.
 `vcpus_used`, `vcpus_by_group` and `disk_write_bytes_per_s` divide CPU seconds and bytes written by `counter_interval_s`.

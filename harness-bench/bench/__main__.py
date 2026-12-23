@@ -37,14 +37,13 @@ def parser():
     one = commands.add_parser('run', help='run the given levels once')
     one.add_argument('--levels', type=levels, required=True)
     one.add_argument('--seed', default=climb.SEEDS[0])
+    one.add_argument('--hold', action='store_true', help='measure each level for 15 minutes')
     finding = commands.add_parser('find', help='grow by half to find the breaking point')
-    confirming = commands.add_parser('confirm', help='grow by 5%% below the breaking point with one seed')
-    confirming.add_argument('--seed', required=True, choices=climb.SEEDS)
-    every = commands.add_parser('climb', help='find, then confirm with every seed')
+    holding = commands.add_parser('hold', help='do the next 15-minute hold')
+    every = commands.add_parser('climb', help='find, then hold until the score is known')
     for command in (finding, every):
         command.add_argument('--start', type=int, default=climb.START)
-        command.add_argument('--max', type=int, default=climb.MAX)
-    for command in (one, finding, confirming, every):
+    for command in (one, finding, holding, every):
         command.add_argument('--harness', required=True)
         command.add_argument('--box', required=True, choices=box.KINDS)
         command.add_argument('--out', required=True, type=Path)
@@ -56,7 +55,9 @@ def parser():
             command.add_argument(f"--{name.replace('_', '-')}", type=int, help=argparse.SUPPRESS)
     score = commands.add_parser('score', help='print the levels and score under a directory')
     score.add_argument('directory', type=Path)
-    for command in (one, finding, confirming, every, score):
+    for command in (finding, holding, every, score):
+        command.add_argument('--max', type=int, default=climb.MAX)
+    for command in (one, finding, holding, every, score):
         command.add_argument('--memory-gib', type=server_size, dest='size', metavar='N', default=box.DEFAULT_SIZE,
                              help=f'server memory in GiB (default {box.DEFAULT_SIZE.memory_gib})')
     return top
@@ -71,14 +72,14 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, stop)
     try:
         if args.command == 'score':
-            print('\n'.join(report.summary(args.directory, args.size)))
+            print('\n'.join(report.summary(args.directory, args.size, args.max)))
             return 0
         times = {name: getattr(args, name) for name in TIMES if getattr(args, name) is not None}
         options = dict(settings=dict(args.set), state_root=args.state_root, bin_dir=args.bin_dir, keep=args.keep,
                        timing=times, size=args.size)
         if args.command == 'run':
             manifest = run.load_manifest(args.harness, options['settings'])
-            result = run.run(args.harness, args.levels, args.seed, args.box, args.out,
+            result = run.run(args.harness, args.levels, args.seed, args.box, args.out, hold=args.hold,
                              say=lambda level: print(report.level_line(
                                  manifest['name'], args.seed, level, args.size, manifest['embedded']), flush=True),
                              **options)
@@ -87,16 +88,19 @@ def main(argv=None):
         say = lambda line: print(line, flush=True)
         if args.command == 'find':
             report.find(args.harness, args.box, args.out, args.start, args.max, say=say, **options)
-            seeds = [climb.FIND_SEED]
-        elif args.command == 'confirm':
-            report.confirm(args.harness, args.box, args.out, args.seed, say=say, **options)
-            seeds = [args.seed]
+            finished = bool(climb.finished_find(report.results(args.out, size=args.size)))
+        elif args.command == 'hold':
+            before = len(report.results(args.out, size=args.size))
+            score = report.hold(args.harness, args.box, args.out, args.max, say=say, **options)
+            ran = report.results(args.out, size=args.size)[before:]
+            if not ran:
+                say('nothing left to hold')
+            finished = ran[-1]['outcome'] != 'invalid' if ran else score['score'] is not None
         else:
-            report.climb_all(args.harness, args.box, args.out, args.start, args.max, say=say, **options)
-            seeds = [climb.FIND_SEED, *climb.SEEDS]
-        done = report.results(args.out, size=args.size)
-        print(report.summary(args.out, args.size)[-1])
-        return 0 if all(climb.finished(done, seed) for seed in seeds) else 3
+            score = report.climb_all(args.harness, args.box, args.out, args.start, args.max, say=say, **options)
+            finished = score['score'] is not None
+        print(report.summary(args.out, args.size, args.max)[-1])
+        return 0 if finished else 3
     except (run.UsageError, ValueError) as error:
         print(f'bench: {error}', file=sys.stderr)
         return 2

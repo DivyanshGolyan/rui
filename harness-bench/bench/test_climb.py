@@ -3,28 +3,42 @@ import unittest
 from bench import climb
 from bench.climb import FIND_SEED, SEEDS
 
-A, B, C = SEEDS
+A, B = SEEDS
+LIMITS = (0, 1, 2, 7, 99, 100, 149, 1000, 2281, 4999, 10_000)
 
 
-def played(seed, levels, fails):
+def result(seed, levels, outcome, passed=0, broke_at=None, rule=None, hold=True, wrong=False):
+    return {'seed': seed, 'levels_planned': levels, 'hold': hold, 'outcome': outcome, 'passed': passed,
+            'broke_at': broke_at, 'broke_rule': rule, 'files_wrong': wrong}
+
+
+def played(seed, levels, hold, limit):
     passed = 0
     for agents in levels:
-        if fails(seed, agents):
-            return {'seed': seed, 'levels_planned': levels, 'outcome': 'fail', 'passed': passed, 'broke_at': agents,
-                    'broke_rule': 'delay', 'files_wrong': False}
+        if agents > limit:
+            return result(seed, levels, 'fail', passed, agents, 'delay', hold)
         passed = agents
-    return {'seed': seed, 'levels_planned': levels, 'outcome': 'pass', 'passed': passed, 'broke_at': None,
-            'broke_rule': None, 'files_wrong': False}
+    return result(seed, levels, 'pass', passed, hold=hold)
 
 
-def climbed(fails, start=100, top=5000):
+def climbed(limits, find=None, start=100, top=5000):
     results = []
-    for _ in range(100):
+    find = limits[A] if find is None else find
+    for _ in range(1000):
         move = climb.next_run(results, start, top)
         if not move:
-            return results, climb.score(results)
-        results.append(played(*move, fails))
+            return results, climb.score(results, top)
+        seed, levels, hold = move
+        results.append(played(seed, levels, hold, limits[seed] if hold else find))
     raise AssertionError('the climb does not end')
+
+
+def found(passed, broke_at):
+    return result(FIND_SEED, [100], 'fail', passed, broke_at, 'delay', False)
+
+
+def holds(results):
+    return [(one['seed'], one['levels_planned'][0]) for one in results if one['hold']]
 
 
 class ClimbTest(unittest.TestCase):
@@ -36,62 +50,79 @@ class ClimbTest(unittest.TestCase):
             with self.subTest(start=start, top=top), self.assertRaises(ValueError):
                 climb.find_levels(start, top)
 
-    def test_confirm_grows_by_five_percent_to_past_the_failing_count(self):
-        self.assertEqual(climb.confirm_levels(202, 225), [202, 213, 224, 236])
-        self.assertEqual(climb.confirm_levels(3, 5), [3, 4, 5, 6])
-        self.assertEqual(climb.confirm_levels(0, 1), [1, 2])
+    def test_holds_start_where_find_passed_close_in_and_repeat_with_the_second_seed(self):
+        results, score = climbed({A: 300, B: 300})
+        self.assertEqual(holds(results), [(A, 225), (A, 270), (A, 324), (A, 295), (B, 295)])
+        self.assertEqual(score, {'score': 295, 'broke_at': 324, 'broke_rule': 'delay',
+                                 'held_by_seed': {A: 295, B: 295}, 'reason': None})
 
-    def test_a_climb_is_one_find_and_one_confirm_per_seed(self):
-        results, score = climbed(lambda seed, agents: agents > 300)
-        self.assertEqual([result['seed'] for result in results], [FIND_SEED, *SEEDS])
-        self.assertEqual((results[0]['passed'], results[0]['broke_at']), (225, 338))
-        self.assertEqual(results[1]['levels_planned'][0], 202)
-        self.assertGreater(results[1]['levels_planned'][-1], 338)
-        self.assertEqual((score['score'], score['broke_rule']), (289, 'delay'))
+    def test_the_start_is_three_quarters_of_a_first_level_that_failed(self):
+        for passed, broke_at, expected in ((0, 100, 75), (0, 1, 1), (225, 338, 225)):
+            with self.subTest(passed=passed, broke_at=broke_at):
+                self.assertEqual(climb.next_hold([found(passed, broke_at)]), (A, expected))
 
-    def test_the_score_is_the_lowest_pass_of_the_three_seeds(self):
-        limits = {FIND_SEED: 300, A: 300, B: 250, C: 320}
-        _, score = climbed(lambda seed, agents: agents > limits[seed])
-        self.assertEqual(score['passed_by_seed'], {A: 289, B: 248, C: 320})
-        self.assertEqual(score['score'], 248)
+    def test_every_limit_ends_close_under_the_lower_seed(self):
+        for limit in LIMITS:
+            for other in LIMITS:
+                for find in (limit, limit * 3, limit // 2):
+                    with self.subTest(a=limit, b=other, find=find):
+                        _, score = climbed({A: limit, B: other}, find)
+                        lowest = min(limit, other, 5000)
+                        self.assertLessEqual(score['score'], lowest)
+                        if score['broke_at'] is None:
+                            self.assertEqual(score['score'], 5000)
+                        else:
+                            self.assertLessEqual(score['broke_at'],
+                                                 max(score['score'] + 1, score['score'] * 11 // 10))
 
-    def test_a_confirm_that_fails_its_first_level_reruns_a_quarter_lower(self):
-        limits = {FIND_SEED: 300, A: 300, B: 100, C: 300}
-        results, score = climbed(lambda seed, agents: agents > limits[seed])
-        starts = [result['levels_planned'][0] for result in results if result['seed'] == B]
-        self.assertEqual(starts, [202, 151, 113, 84])
-        self.assertEqual(score['score'], score['passed_by_seed'][B])
-        self.assertLessEqual(score['score'], 100)
+    def test_a_find_within_half_of_the_limit_needs_at_most_seven_holds(self):
+        for limit in (7, 99, 100, 149, 1000, 2281):
+            for find in (limit * 2 // 3 + 1, limit, limit * 3 // 2):
+                with self.subTest(limit=limit, find=find):
+                    results = [found(find, find + 1)]
+                    while move := climb.next_hold(results):
+                        results.append(played(move[0], [move[1]], True, limit))
+                    self.assertLessEqual(len(holds(results)), 7)
 
-    def test_every_limit_ends_with_a_score_at_or_under_it(self):
-        for limit in (0, 1, 2, 7, 99, 100, 149, 1000, 10_000):
-            with self.subTest(limit=limit):
-                results, score = climbed(lambda seed, agents: agents > limit)
-                self.assertLessEqual(score['score'], min(limit, max(r['levels_planned'][-1] for r in results)))
-                if 100 <= limit < 5000:
-                    self.assertGreaterEqual(score['score'], limit * 100 // 106)
+    def test_a_short_find_far_from_the_hold_limit_is_corrected(self):
+        for find, limit in ((3000, 300), (300, 600)):
+            with self.subTest(find=find, limit=limit):
+                results = [found(find, find * 3 // 2)]
+                while move := climb.next_hold(results):
+                    results.append(played(move[0], [move[1]], True, limit))
+                score = climb.score(results)['score']
+                self.assertTrue(limit * 10 // 11 <= score <= limit, score)
 
-    def test_wrong_files_are_not_retried_lower(self):
-        results = [played(FIND_SEED, climb.find_levels(), lambda seed, agents: agents > 300)]
-        wrong = {**played(A, [202, 213], lambda seed, agents: True), 'files_wrong': True}
-        self.assertIsNone(climb.next_confirm([*results, wrong], A))
+    def test_the_top_is_held_by_both_seeds(self):
+        results, score = climbed({A: 100, B: 100}, start=5, top=12)
+        self.assertEqual(holds(results), [(A, 12), (B, 12)])
+        self.assertEqual((score['score'], score['broke_at'], score['broke_rule']), (12, None, None))
+
+    def test_wrong_files_score_zero(self):
+        wrong = result(A, [225], 'fail', 0, 225, 'correct', wrong=True)
+        results = [found(225, 338), wrong]
+        self.assertIsNone(climb.next_hold(results))
+        self.assertEqual((climb.score(results)['score'], climb.score(results)['broke_rule']), (0, 'correct'))
+
+    def test_only_single_level_holds_decide_the_score(self):
+        results = [found(225, 338), result(A, [500], 'pass', 500, hold=False), result(A, [100, 500], 'pass', 500)]
+        self.assertEqual(climb.next_hold(results), (A, 225))
 
     def test_invalid_runs_are_repeated_three_times_then_given_up(self):
-        def invalid(seed, levels):
-            return {'seed': seed, 'levels_planned': levels, 'outcome': 'invalid', 'passed': 0, 'broke_at': None,
-                    'broke_rule': None, 'files_wrong': False}
-        results = [invalid(FIND_SEED, [100])] * 3
-        self.assertEqual(climb.next_run(results)[0], FIND_SEED)
-        self.assertIsNone(climb.next_run([*results, invalid(FIND_SEED, [100])]))
+        invalid = result(FIND_SEED, [100], 'invalid', hold=False)
+        self.assertEqual(climb.next_run([invalid] * 3)[0], FIND_SEED)
+        self.assertIsNone(climb.next_run([invalid] * 4))
+        self.assertIsNone(climb.score([invalid])['score'])
+        results = [found(225, 338), *[result(A, [225], 'invalid')] * 3]
+        self.assertEqual(climb.next_hold(results), (A, 225))
+        results.append(result(A, [225], 'invalid'))
+        self.assertIsNone(climb.next_hold(results))
+        self.assertIn('invalid', climb.score(results)['reason'])
         self.assertIsNone(climb.score(results)['score'])
-        found = played(FIND_SEED, climb.find_levels(), lambda seed, agents: agents > 300)
-        results = [found, *[invalid(A, [202])] * 4]
-        self.assertEqual(climb.next_run(results)[0], B)
-        self.assertIn(A, climb.score(results)['reason'])
 
-    def test_confirm_needs_a_find_run(self):
+    def test_holds_need_a_find_run(self):
         with self.assertRaisesRegex(ValueError, 'no finished find'):
-            climb.next_confirm([], A)
+            climb.next_hold([])
 
 
 if __name__ == '__main__':

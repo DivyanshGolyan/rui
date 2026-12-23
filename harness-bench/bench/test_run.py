@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bench import __main__, box, climb, report, run, sample
+from bench import __main__, box, climb, report, run, sample, workload
 from bench.ledger import NS
 
 BROKEN = '''import json, os, socket, subprocess, sys
@@ -92,6 +92,22 @@ class PiecesTest(unittest.TestCase):
             (work / 'agent-0/a').write_text('one\nrest\n')
             expected = {(0, 'a'): 'one', (1, 'a'): 'one'}
             self.assertEqual(run.wrong_files(work, expected), ['agent-1/a'])
+
+
+class HoldWindowTest(unittest.TestCase):
+    def test_only_a_hold_is_planned_for_fifteen_minutes(self):
+        class Planned(Exception):
+            pass
+
+        for hold, timing, expected in ((True, None, (900, 900)), (False, None, (40, 300)),
+                                       (True, {'window': 3, 'max_window': 3}, (3, 3))):
+            with self.subTest(hold=hold, timing=timing), \
+                    mock.patch.object(run, 'load_manifest', side_effect=Planned), \
+                    mock.patch.object(run, 'check_rollup'), \
+                    mock.patch.object(workload, 'plan', wraps=workload.plan) as plan, self.assertRaises(Planned):
+                run.run('null', [2], 'round-1-a', 'none', '/nonexistent', timing=timing, hold=hold)
+            header = workload.plan(*plan.call_args.args, **plan.call_args.kwargs)[0]
+            self.assertEqual((header['window_ns'] // NS, header['max_window_ns'] // NS), expected)
 
 
 class RollupTest(unittest.TestCase):
@@ -559,12 +575,12 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual(json.loads((directory / 'score.json').read_text()), score)
         for harness, kind in (('null', 'none'), (self.harness, 'slurm')):
             with self.assertRaisesRegex(run.UsageError, 'holds results'):
-                report.confirm(harness, kind, directory, 'round-1-a', **options)
+                report.hold(harness, kind, directory, **options)
         self.assertEqual([one['seed'] for one in report.results(directory)], ['round-1-find'])
         report.find(self.harness, 'none', directory, start=2, top=3, **options)
         self.assertEqual(len(report.results(directory)), 1)
-        self.assertIn(f'idle size={box.DEFAULT_SIZE.label} score=None (seed round-1-a has no finished confirm run)',
-                      report.summary(directory))
+        self.assertIn(f'idle size={box.DEFAULT_SIZE.label} score=None (no finished hold of 3 agents with seed round-1-a)',
+                      report.summary(directory, top=3))
 
     def test_shared_and_per_agent_projects_never_resume_or_score_together(self):
         path = Path(self.harness) / 'manifest.json'
@@ -579,7 +595,7 @@ class LevelsTest(unittest.TestCase):
             self.assertEqual(report.results(directory)[0]['harness'], name)
             self.assertTrue(all(line.startswith(name + ' ') for line in lines))
             with self.assertRaisesRegex(run.UsageError, 'holds results'):
-                report.confirm(self.harness, 'none', directory, 'round-1-a', settings=other)
+                report.hold(self.harness, 'none', directory, settings=other)
         with self.assertRaisesRegex(run.UsageError, 'holds results'):
             report.summary(self.root)
 
@@ -593,9 +609,9 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual([one['outcome'] for one in report.results(directory)], ['invalid'])
 
     def test_a_retry_that_never_becomes_ready_leaves_the_command_unfinished(self):
-        def result(seed, levels, outcome, passed):
+        def result(seed, levels, outcome, passed, hold):
             return {'format': run.RESULT_FORMAT, 'harness': 'null', 'seed': seed, 'levels_planned': levels,
-                    'outcome': outcome, 'passed': passed, 'broke_at': 150 if outcome == 'fail' else None,
+                    'hold': hold, 'outcome': outcome, 'passed': passed, 'broke_at': 150 if outcome == 'fail' else None,
                     'broke_rule': 'delay' if outcome == 'fail' else None, 'files_wrong': False, 'files_checked': True,
                     'exited_before_ready': outcome == 'invalid', 'official': False, 'box': {'kind': 'none'},
                     'size': box.DEFAULT_SIZE.record, 'reasons': [], 'levels': []}
@@ -607,26 +623,27 @@ class LevelsTest(unittest.TestCase):
             os.utime(out / 'result.json', ns=(len(written), len(written)))
             return one
 
-        def played(harness, levels, seed, box_kind, out, **options):
-            return save(out, result(seed, levels, *next(outcomes)))
+        def played(harness, levels, seed, box_kind, out, hold, **options):
+            return save(out, result(seed, levels, *next(outcomes), hold))
 
-        passed, failed_first, never_ready = ('pass', 100), ('fail', 0), ('invalid', 0)
-        first, second, third = climb.SEEDS
-        saved = [(climb.FIND_SEED, 'fail', 100), (third, *failed_first)]
+        passed, never_ready = ('pass', 100), ('invalid', 0)
+        first = climb.SEEDS[0]
+        saved = [(climb.FIND_SEED, 'fail', 100)]
         cases = (
-            ('confirm', ['confirm', '--seed', third], saved, [never_ready]),
-            ('climb', ['climb'], [], [('fail', 100), passed, passed, failed_first, never_ready]),
+            ('hold', ['hold'], saved, [never_ready], 3),
+            ('climb', ['climb'], [], [('fail', 100), never_ready], 3),
+            ('a hold that finished', ['hold'], saved, [passed], 0),
         )
-        for name, command, before, runs in cases:
+        for name, command, before, runs, expected in cases:
             with self.subTest(name), mock.patch.object(run, 'run', played), \
                     contextlib.redirect_stdout(io.StringIO()) as said:
                 directory, written, outcomes = self.root / name, [], iter(runs)
                 for number, (seed, outcome, count) in enumerate(before):
-                    save(directory / f'saved-{number}', result(seed, [100, 150], outcome, count))
+                    save(directory / f'saved-{number}', result(seed, [100, 150], outcome, count, False))
                 status = __main__.main([*command, '--harness', 'null', '--box', 'none', '--out', str(directory)])
-                self.assertEqual((status, list(outcomes)), (3, []))
-                seed = first if name == 'confirm' else third
-                self.assertIn(f'null size={box.DEFAULT_SIZE.label} score=None (seed {seed} has no', said.getvalue())
+                self.assertEqual((status, list(outcomes)), (expected, []))
+                self.assertIn(f'null size={box.DEFAULT_SIZE.label} score=None (no finished hold of', said.getvalue())
+                self.assertIn(f'with seed {first})', said.getvalue())
 
     def test_a_result_of_another_format_is_refused(self):
         for name, result in (('missing', {}), ('saved when a startup failure scored zero', {'format': 1}),
@@ -654,6 +671,13 @@ class EndToEndTest(unittest.TestCase):
     def played(self, harness, name):
         return run.run(harness, [2, 3], 'round-1-a', 'none', self.root / name, bin_dir=self.root / 'bin',
                        timing={'settle': 1, 'window': 5, 'min_calls': 1, 'max_window': 20})
+
+    def test_a_hold_measures_its_own_window_and_says_so(self):
+        result = run.run('null', [20], 'round-1-a', 'none', self.root / 'hold', bin_dir=self.root / 'bin',
+                         timing={'settle': 1, 'window': 3, 'max_window': 3}, hold=True)
+        self.assertEqual((result['hold'], result['outcome'], result['levels'][0]['window_s']), (True, 'pass', 3))
+        self.assertIn(' measured=3s ', report.level_line('null', 'round-1-a', result['levels'][0], box.DEFAULT_SIZE,
+                                                         result['embedded']))
 
     def test_the_null_harness_passes_every_level(self):
         result = self.played('null', 'null')

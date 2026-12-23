@@ -37,19 +37,20 @@ def run_levels(harness, seed, levels, box_kind, directory, say=print, size=box.D
     return result
 
 
-def climbed(harness, box_kind, directory, choose, once=False, say=print, size=box.DEFAULT_SIZE, **options):
+def climbed(harness, box_kind, directory, choose, top, once=False, say=print, size=box.DEFAULT_SIZE, **options):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     options['bin_dir'] = options.get('bin_dir') or directory / 'bin'
     name = run.load_manifest(harness, options.get('settings'))['name']
     mine = (name, box_kind)
     while move := choose(results(directory, mine, size)):
-        result = run_levels(harness, *move, box_kind, directory, say, size, **options)
+        seed, levels, hold = move
+        result = run_levels(harness, seed, levels, box_kind, directory, say, size, hold=hold, **options)
         never_ready = result['exited_before_ready'] and result['outcome'] == 'invalid'
         if once or never_ready:
             break
     done = results(directory, mine, size)
-    score = {'harness': name, 'size': size.record, **climb.score(done), 'official': all(one['official'] for one in done)}
+    score = {'harness': name, 'size': size.record, **climb.score(done, top), 'official': all(one['official'] for one in done)}
     (directory / 'score.json').write_text(json.dumps(score, indent=1) + '\n')
     return score
 
@@ -57,22 +58,22 @@ def climbed(harness, box_kind, directory, choose, once=False, say=print, size=bo
 def find(harness, box_kind, directory, start=climb.START, top=climb.MAX, **options):
     def choose(done):
         levels = climb.next_find(done, start, top)
-        return levels and (climb.FIND_SEED, levels)
-    return climbed(harness, box_kind, directory, choose, once=True, **options)
+        return levels and (climb.FIND_SEED, levels, False)
+    return climbed(harness, box_kind, directory, choose, top, once=True, **options)
 
 
-def confirm(harness, box_kind, directory, seed, **options):
+def hold(harness, box_kind, directory, top=climb.MAX, **options):
     def choose(done):
         try:
-            levels = climb.next_confirm(done, seed)
+            move = climb.next_hold(done, top)
         except ValueError as error:
             raise run.UsageError(f'{directory}: {error}')
-        return levels and (seed, levels)
-    return climbed(harness, box_kind, directory, choose, once=True, **options)
+        return move and (move[0], [move[1]], True)
+    return climbed(harness, box_kind, directory, choose, top, once=True, **options)
 
 
 def climb_all(harness, box_kind, directory, start=climb.START, top=climb.MAX, **options):
-    return climbed(harness, box_kind, directory, lambda done: climb.next_run(done, start, top), **options)
+    return climbed(harness, box_kind, directory, lambda done: climb.next_run(done, start, top), top, **options)
 
 
 def shown_share(calls, ideal):
@@ -98,6 +99,8 @@ def level_line(harness, seed, level, size, embedded):
     words = [f"{harness} size={size.label} seed={seed} level={level['level']} agents={level['agents']} {level['outcome'].upper()}"]
     if level.get('share') is not None:
         words.append(f"calls={shown_share(level['calls'], level['ideal_calls'])} of ideal")
+    if level.get('window_s') is not None:
+        words.append(f"measured={level['window_s']:.0f}s")
     if delay := level.get('delay_s'):
         words.append('delay_p50/p95/p99=' + '/'.join(f"{delay[q] * 1000:.0f}" for q in ('p50', 'p95', 'p99')) + 'ms')
     words += use_by_part(level, size, embedded)
@@ -130,7 +133,7 @@ def changes(sensitivity):
                     for rule, by_value in sensitivity.items() for value, passed in by_value.items())
 
 
-def summary(directory, size=box.DEFAULT_SIZE):
+def summary(directory, size=box.DEFAULT_SIZE, top=climb.MAX):
     lines = []
     done = results(directory, size=size)
     for result in done:
@@ -140,7 +143,7 @@ def summary(directory, size=box.DEFAULT_SIZE):
                 lines.append(f'  {changes(sensitivity)}')
         lines.append(run_line(result, size))
     if done:
-        score = climb.score(done)
+        score = climb.score(done, top)
         lines.append(f"{done[0]['harness']} size={size.label} score={score['score']}" +
                      (f" broke_at={score['broke_at']} rule={score['broke_rule']}" if score['score'] is not None
                       else f" ({score['reason']})"))

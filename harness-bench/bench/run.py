@@ -32,7 +32,7 @@ EXIT_S = 150
 SETTLE_EXIT_S = 10
 STOP_S = 10
 LOG_TAIL_LINES = 20
-RESULT_FORMAT = 7
+RESULT_FORMAT = 8
 LEDGER_VERSION = 2
 PR_SET_CHILD_SUBREAPER = 36
 
@@ -610,14 +610,15 @@ def concluded(levels, wrong, planned):
 
 
 def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bin_dir=None, keep=False,
-        timing=None, say=lambda level: None, size=box.DEFAULT_SIZE):
+        timing=None, say=lambda level: None, size=box.DEFAULT_SIZE, hold=False):
     if box_kind not in box.KINDS:
         raise UsageError(f'unknown box {box_kind!r}')
     if box_kind == 'systemd' and os.geteuid() != 0:
         raise UsageError('the systemd box needs root')
     check_rollup(sample.read_text('/proc/self/smaps_rollup'))
     try:
-        header, rows = workload.plan(levels, seed, **(timing or {}))
+        measured = {'window': workload.HOLD_S, 'max_window': workload.HOLD_S} if hold else {}
+        header, rows = workload.plan(levels, seed, **{**measured, **(timing or {})})
     except ValueError as error:
         raise UsageError(str(error))
     manifest = load_manifest(harness, settings)
@@ -691,6 +692,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         wrong = wrong_files(root / 'work', workload.final_files(seed, opened, edits, calls))
     result = {
         'format': RESULT_FORMAT, 'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
+        'hold': hold,
         'embedded': manifest['embedded'],
         'official': not unofficial, 'unofficial_reasons': unofficial,
         **concluded(reached, wrong, header['levels']),
