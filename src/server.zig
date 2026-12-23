@@ -5006,7 +5006,7 @@ test "mutation decoder preserves base bytes and the entire command domain" {
                 const status: u16 = switch (result) {
                     .accepted, .rejected => 200,
                     .conflict => 409,
-                    .infrastructure_failure => 500,
+                    .session_damaged, .infrastructure_failure => 500,
                 };
                 try MutationWitness.hashResponse(&hash, response.slice());
                 hash.update("\x00");
@@ -5333,7 +5333,7 @@ const ReplyDomainWitness = struct {
                     const status: u16 = switch (result) {
                         .accepted, .rejected => 200,
                         .conflict => 409,
-                        .infrastructure_failure => 500,
+                        .session_damaged, .infrastructure_failure => 500,
                     };
                     try checkMutation(
                         &lines,

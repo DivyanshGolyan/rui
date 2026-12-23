@@ -274,6 +274,7 @@ pub inline fn stepWrite(self: *const Sqlite, statement: ?Statement) Failure!u64 
     switch (c.sqlite3_step(handleOf(statement))) {
         c.SQLITE_DONE => {},
         c.SQLITE_FULL => return error.CanonicalStorageFull,
+        c.SQLITE_CONSTRAINT => if (c.sqlite3_extended_errcode(self.database) == c.SQLITE_CONSTRAINT_FOREIGNKEY) return error.MissingReference else return error.StatementFailed,
         else => return error.StatementFailed,
     }
     return @intCast(c.sqlite3_changes64(self.database));

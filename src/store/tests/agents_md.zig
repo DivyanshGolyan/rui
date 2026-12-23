@@ -295,7 +295,7 @@ test "agents md a reload appends a replacement for each changed file, nothing fo
     }.run);
 }
 
-test "an AGENTS.md file or bound skill a database team deleted reaches the model as its stand-in and an AGENTS.md file is captured again, and a private one answers SessionDamaged to the next request without fencing, and fences the capture reads and writes" {
+test "an AGENTS.md file or bound skill a database team deleted reaches the model as its stand-in and an AGENTS.md file is captured again, and a private one damages its Session" {
     try store_testing.forEachEngine(struct {
         const Target = enum { agents_md, skill };
         const Damage = enum { deleted, private };
@@ -361,7 +361,7 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
                 },
                 .latest => {
                     const latest = storage.readAgentsMdLatest(arena.allocator(), session.slice());
-                    if (damage == .private) return expectFenced(&storage, latest);
+                    if (damage == .private) return std.testing.expectError(error.SessionDamaged, latest);
                     const found = try latest;
                     try std.testing.expectEqual(@as(usize, 1), found.len);
                     try std.testing.expect(found[0].text == .unavailable and !found[0].holds(root));
@@ -370,14 +370,14 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
                     const again: []const agents_md_domain.Candidate = &.{.{ .directory = "/repo", .text = root }};
                     if (reader == .door) {
                         const reply = try offer(&storage, &tmp, session.slice(), .{ .key = "agents-gone-again", .text = "again", .capture = .{ .bound = .{ .agents_md = again } } }, .{});
-                        if (damage == .private) return expectFenced(&storage, if (reply == .accepted) {} else error.CorruptStore);
+                        if (damage == .private) return std.testing.expect(reply == .session_damaged and !storage.isFenced());
                         try std.testing.expect(reply == .accepted);
                     } else {
                         var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
                         try reload.key.set("agents-gone-reload");
                         const capture: skills_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = again } };
                         const reply = try storage.configureWithCapturedSkills(&reload, null, null, &capture, std.testing.allocator, .{});
-                        if (damage == .private) return expectFenced(&storage, if (reply == .accepted) {} else error.CorruptStore);
+                        if (damage == .private) return std.testing.expect(reply == .session_damaged and !storage.isFenced());
                         try std.testing.expect(reply == .accepted);
                     }
                     try std.testing.expectEqual(@as(u64, 2), try captures(&storage, session.slice()));
@@ -385,11 +385,6 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
                 },
             }
             try std.testing.expect(!storage.isFenced());
-        }
-
-        fn expectFenced(storage: *Store, result: anytype) !void {
-            try std.testing.expectError(error.CorruptStore, result);
-            try std.testing.expect(storage.isFenced());
         }
     }.run);
 }

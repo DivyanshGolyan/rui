@@ -77,6 +77,10 @@ pub const Stop = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn damageOwner(t: *const Stop) transition.Owner {
+        return if (t.input.source == .command) t.owner() else .host;
+    }
+
     pub fn owner(t: *const Stop) transition.Owner {
         return switch (t.input.source) {
             .model => |model| .{ .session = model.binding.session },

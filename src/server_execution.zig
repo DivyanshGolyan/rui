@@ -3197,7 +3197,7 @@ fn messageDecline(action_id: u64, session: []const u8) protocol.PermissionDecisi
 noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) execution_turn.Admission {
     const command = messageDecline(action_id, session);
     switch (run.shared.store.declineForMessage(&command, run.shared.probes.storeFaults(.action_result))) {
-        .accepted, .rejected, .conflict => return .admitted,
+        .accepted, .rejected, .conflict, .session_damaged => return .admitted,
         .infrastructure_failure => {
             run.shared.lifecycle.fenceDispatch("Message approval decline", error.CanonicalStoreFailure);
             return .retry_later;
@@ -8922,9 +8922,12 @@ test "an encode failure or a damaged Session history settles unanswered and rele
         try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
         var page: @import("activity_facts.zig").Page = undefined;
-        try storage.activityPage(&.{ .session = configured.accepted.session, .kinds = .initOne(.turn_ended) }, &page);
-        const expected_offer: ?u64 = if (ordered_limit) null else binding.turn_id;
-        try std.testing.expectEqual(expected_offer, page.work.work.actions.retry_offer);
+        const activity = storage.activityPage(&.{ .session = configured.accepted.session, .kinds = .initOne(.turn_ended) }, &page);
+        if (damaged) try std.testing.expectError(error.SessionDamaged, activity) else {
+            try activity;
+            const expected_offer: ?u64 = if (ordered_limit) null else binding.turn_id;
+            try std.testing.expectEqual(expected_offer, page.work.work.actions.retry_offer);
+        }
         var observed: store_module.Observed = undefined;
         if (ordered_limit) {
             try counted.pump();

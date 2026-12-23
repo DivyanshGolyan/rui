@@ -165,6 +165,7 @@ pub const Client = struct {
         }
         if (!client.pending() and !try self.admit(reply, prepared)) return;
         client.advance(self, reply, prepared) catch |err| switch (err) {
+            error.SessionDamaged => return self.refuseRead(reply, "client request", err),
             error.MultiLaneDispatchUnavailable => return refuse(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
             error.StoreFenced => {
                 self.fenceIfStoreFailed("client request", err);
@@ -576,7 +577,7 @@ pub const Replies = struct {
             if (!self.supportsGeneralRequests() and !self.store.isFenced()) return try Answer.json(allocator, 503, protocol.max_control_error_response_bytes, .reserved, host_reply.renderStatic, .{ protocol.ErrorType.host_unavailable, "multi_lane_dispatch_unavailable" });
             self.lifecycle.fenceDispatch(command_spec.spec(kind).fence_message, error.CanonicalStoreFailure);
         }
-        if (drop == .after_commit and result != .infrastructure_failure) return null;
+        if (drop == .after_commit and result != .infrastructure_failure and result != .session_damaged) return null;
         return try Answer.json(allocator, host_reply.httpStatus(result), @max(command_spec.spec(kind).Reply(protocol).max_bytes, protocol.max_control_error_response_bytes), .reserved, host_reply.renderMutationReply(kind), .{ subject, result });
     }
 
@@ -2062,7 +2063,7 @@ test "every accepted control publishes exactly one hint before reply handling" {
         covered.insert(kind);
         const Result = host_reply.MutationResult(kind);
         const rejected: Result = .{ .rejected = .{ .replayed = false, .code = .invalid_session_reference } };
-        for ([_]Result{ MutationWitness.accepted(kind), rejected, .conflict, .infrastructure_failure }) |initial| {
+        for ([_]Result{ MutationWitness.accepted(kind), rejected, .conflict, .session_damaged, .infrastructure_failure }) |initial| {
             for ([_]bool{ false, true }) |replayed| {
                 for ([_]bool{ false, true }) |drop| {
                     var descriptors: [2]c_int = undefined;
@@ -2104,12 +2105,13 @@ test "every accepted control publishes exactly one hint before reply handling" {
                     try std.testing.expectEqual(accepted, host.lifecycle.controlsChangedPending());
                     try std.testing.expectEqual(@as(u64, if (accepted) 2 else 0), observation.shared.state.load(.acquire));
                     try std.testing.expect(probe.ordered);
-                    const dropped = drop and result != .infrastructure_failure;
+                    const dropped = drop and result != .infrastructure_failure and result != .session_damaged;
                     try std.testing.expectEqual(dropped, reply.body == .none);
                     try std.testing.expectEqual(!dropped, reply.timing != null);
                     const sent = try server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
                     defer std.testing.allocator.free(sent);
                     try std.testing.expectEqual(dropped, sent.len == 0);
+                    if (result == .session_damaged) try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(sent), "\"SessionDamaged\"") != null);
                     try std.testing.expectEqual(!dropped, probe.allocations != 0);
                     try std.testing.expectEqual(result != .infrastructure_failure, host.lifecycle.launchAllowed());
                     var bytes: [TestObservation.record_bytes]u8 = undefined;

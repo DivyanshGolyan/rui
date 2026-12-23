@@ -590,7 +590,7 @@ test "historical accepted output a database team deleted or edited reads without
                 };
                 if (damaged) try std.testing.expectError(error.SessionDamaged, read) else try read;
                 try std.testing.expect(!storage.isFenced());
-                _ = try testSettings(&view);
+                if (damaged) try std.testing.expectError(error.SessionDamaged, testSettings(&view)) else _ = try testSettings(&view);
             }
         }
     }
