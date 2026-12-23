@@ -8788,7 +8788,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
     const Case = enum { codec_declined, ordered_limit, damaged, damaged_content, damaged_save, unreadable };
     for (std.enums.values(Case)) |case| {
         const ordered_limit = case == .ordered_limit;
-        const damaged = case == .damaged or case == .damaged_content;
+        const damaged = case == .damaged or case == .damaged_content or case == .damaged_save;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -8869,12 +8869,12 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)",
             .{configured.accepted.session.slice()},
         );
-        if (case == .damaged_content) try store_module.testing.exec(
+        if (case == .damaged_content or case == .damaged_save) try store_module.testing.exec(
             &storage,
             "UPDATE content SET private=0,payload=zeroblob(byte_length) WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)",
             .{configured.accepted.session.slice()},
         );
-        if (case == .damaged_save) try store_module.testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{configured.accepted.session.slice()});
+        if (case == .damaged_save) try store_module.testing.exec(&storage, "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1", .{configured.accepted.session.slice()});
         if (case == .unreadable) try store_module.testing.failReadsOf(&storage, "conversation_entry");
 
         var paths: platform.Paths = .{};
@@ -8940,7 +8940,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             try std.testing.expect(advanceModelPreparation(&run, if (ordered_limit) &counted.reactor else null, 0, &preparation, .{ .fixed = &preparation.request }, &listings, 64, 4));
             scratch_written = scratch_written or host.scratch_used.load(.acquire) != 0;
         }
-        if (!damaged and case != .damaged_save and case != .unreadable) try std.testing.expect(advances > 1 and scratch_written);
+        if (!damaged and case != .unreadable) try std.testing.expect(advances > 1 and scratch_written);
         try std.testing.expect(retained == null);
         try std.testing.expect(!preparation.state.active and !preparation.page.active);
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
