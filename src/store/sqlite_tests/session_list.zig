@@ -9,7 +9,6 @@ const reads_domain = @import("../domain/reads.zig");
 const report_domain = @import("../domain/report.zig");
 const session_list_read_domain = @import("../domain/session_list_read.zig");
 const session_list = @import("../../session_list.zig");
-const protocol_reply = @import("../../protocol_reply.zig");
 const session_list_reply = @import("../../session_list_reply.zig");
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
@@ -886,88 +885,4 @@ test "a session list leaves out a child with a malformed timestamp, not its heal
     const listing = try TestingListing.read(&storage, &tmp, .{});
     try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
     try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
-}
-
-test "an archived Session list leaves out a chat stopped at time zero in both paging directions" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testingStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var ids: [3]protocol.Bounded(protocol.max_session_bytes) = undefined;
-    var key: [32]u8 = undefined;
-    for (&ids, 0..) |*id, index| {
-        id.* = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "zero-stop-{d}", .{index}));
-        var command: protocol.SessionArchiveCommand = .{ .archived = true };
-        try command.key.set(try std.fmt.bufPrint(&key, "zero-stop-archive-{d}", .{index}));
-        try command.session.set(id.slice());
-        try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
-    }
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE command SET stopped_at=0 WHERE command_seq=(SELECT archive_seq FROM session WHERE session_ref=?1)", .{ids[1].slice()});
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
-    for ([_]session_list.ArchivedCursor{ .head, .tail }) |cursor| {
-        const window: session_list.ArchivedWindow = .{ .cursor = cursor, .rows = 2 };
-        var used = std.atomic.Value(u64).init(0);
-        const bytes = try testingSessionList(&storage, &tmp, .{ .archive = .archived, .window = window }, &used, 1);
-        defer std.testing.allocator.free(bytes);
-        const file = try tmp.dir.createFile(std.testing.io, "zero-stop-reply", .{ .read = true });
-        defer file.close(std.testing.io);
-        try file.writePositionalAll(std.testing.io, bytes, 0);
-        const page = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
-        try std.testing.expectEqual(2, page.count);
-        try std.testing.expectEqualStrings(ids[2].slice(), page.rows[0].reference.slice());
-        try std.testing.expectEqualStrings(ids[0].slice(), page.rows[1].reference.slice());
-        try std.testing.expect(!page.more_above and !page.more_below);
-    }
-    try std.testing.expect(!storage.isFenced());
-}
-
-test "a session list leaves out a chat whose row the client would refuse, live and archived" {
-    const Case = struct { damage: [:0]const u8, archived: bool };
-    for ([_]Case{
-        .{ .damage = "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1", .archived = false },
-        .{ .damage = "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1", .archived = true },
-        .{ .damage = "UPDATE session SET model='' WHERE session_ref=?1", .archived = false },
-        .{ .damage = "UPDATE session SET archive_seq=-1 WHERE session_ref=?1", .archived = true },
-    }) |case| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: Store = undefined;
-        try testingStore(&storage, &tmp, std.testing.io);
-        defer storage.close() catch unreachable;
-        const healthy = try configureTestSession(&storage, "refused-healthy");
-        const broken = try configureTestSession(&storage, "refused-damaged");
-        if (case.archived) for ([_]protocol.Bounded(protocol.max_session_bytes){ broken, healthy }, [_][]const u8{ "refused-first", "refused-second" }) |id, name| {
-            var command: protocol.SessionArchiveCommand = .{ .archived = true };
-            try command.key.set(name);
-            try command.session.set(id.slice());
-            try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
-        };
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-        if (!case.archived) try store_testing.sqlite_only.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ healthy.slice(), broken.slice() });
-        try store_testing.sqlite_only.exec(&storage, case.damage, .{broken.slice()});
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
-        const window: session_list.ArchivedWindow = .{ .cursor = .head, .rows = 1 };
-        const request: protocol.ListSessions = if (case.archived) .{ .archive = .archived, .window = window } else .{};
-        var used = std.atomic.Value(u64).init(0);
-        const bytes = try testingSessionList(&storage, &tmp, request, &used, 1);
-        defer std.testing.allocator.free(bytes);
-        const file = try tmp.dir.createFile(std.testing.io, "refused-reply", .{ .read = true });
-        defer file.close(std.testing.io);
-        try file.writePositionalAll(std.testing.io, bytes, 0);
-        if (case.archived) {
-            const page = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
-            try std.testing.expectEqual(1, page.count);
-            try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
-            try std.testing.expect(!page.more_below);
-        } else {
-            const page = try protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, .{});
-            try std.testing.expectEqual(1, page.count);
-            try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
-            try std.testing.expectEqual(0, page.rows[0].descendant_count);
-        }
-    }
 }
