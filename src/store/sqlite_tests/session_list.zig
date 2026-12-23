@@ -356,7 +356,9 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{second.slice()});
         var used = std.atomic.Value(u64).init(0);
         if (!armed) {
-            try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 4));
+            const listed = try testingSessionList(&storage, &tmp, .{}, &used, 4);
+            defer std.testing.allocator.free(listed);
+            try std.testing.expect(std.mem.indexOf(u8, listed, second.slice()) == null);
             continue;
         }
         var fault: TestingStatementFault = .{ .sql = listStatementForTesting(error.SessionReadFailed, "SELECT session.session_ref,session.archive_seq,session.parent_ref") };
@@ -367,7 +369,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
     }
 }
 
-test "a list row whose first Message's content is private is CorruptStore" {
+test "a list leaves out a chat whose first Message's content is private" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -378,7 +380,10 @@ test "a list row whose first Message's content is private is CorruptStore" {
     _ = (try storage.admitNextModelAttempt(.{})).?;
     try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{session.slice()});
     var used = std.atomic.Value(u64).init(0);
-    try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 5));
+    const listed = try testingSessionList(&storage, &tmp, .{}, &used, 5);
+    defer std.testing.allocator.free(listed);
+    try std.testing.expect(std.mem.indexOf(u8, listed, session.slice()) == null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"sessions\":[]") != null);
 }
 
 test "a list page of mixed work takes its deepest row's rounds, and one pass per round" {

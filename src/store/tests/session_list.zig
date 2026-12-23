@@ -1362,8 +1362,9 @@ test "SL-3: Session list dates meaningful work transitions" {
             try answerTestTurn(&store, &tmp, session.slice(), "sl3-missing-first", &answer);
             try answerTestTurn(&store, &tmp, session.slice(), "sl3-missing-latest", &answer);
             try store_testing.exec(&store, "DELETE FROM conversation_entry WHERE source_admission_id=(SELECT first_admission_id FROM turn WHERE session_ref=?1 ORDER BY turn_id DESC LIMIT 1)", .{session.slice()});
-            var used = std.atomic.Value(u64).init(0);
-            try std.testing.expectError(error.CorruptStore, testingSessionList(&store, &tmp, .{}, &used, 5));
+            const listing = try TestingListing.read(&store, &tmp, .{});
+            try std.testing.expectEqual(@as(usize, 0), listing.count);
+            try std.testing.expect(store.isDamaged(session.slice()[0..change_ring.id_bytes].*));
         }
     }.run);
 }
@@ -1981,6 +1982,141 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             var stop = try completeSessionStop("sl8-parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             return parent;
+        }
+    }.run);
+}
+
+const damaged_chats = 18;
+
+const DamagedListing = enum {
+    full,
+    changed,
+    archived,
+
+    fn broken(at: usize) bool {
+        const width = protocol.session_list_page_size;
+        return at == 1 or at == 5 or (at >= width and at < 2 * width);
+    }
+};
+
+fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
+    var listed: [damaged_chats]change_ring.Id = undefined;
+    var key: [32]u8 = undefined;
+    for (&listed, 0..) |*id, index| {
+        const session = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "damaged-config-{d}", .{index}));
+        id.* = session.slice()[0..change_ring.id_bytes].*;
+    }
+    if (listing == .changed) std.mem.sort(change_ring.Id, &listed, {}, testingIdLess);
+    if (listing == .archived) std.mem.reverse(change_ring.Id, &listed);
+    for (&listed, 0..) |*id, index| if (DamagedListing.broken(index)) {
+        var file: [32]u8 = undefined;
+        var message: [32]u8 = undefined;
+        try submitTestMessage(&storage, &tmp, try std.fmt.bufPrint(&file, "damaged-input-{d}", .{index}), try std.fmt.bufPrint(&message, "damaged-message-{d}", .{index}), id, try std.fmt.bufPrint(&key, "words {d}", .{index}));
+        if (listing != .archived) _ = (try storage.admitModelAttempt(.message, .{})).?;
+    };
+    if (listing == .archived) {
+        var index: usize = damaged_chats;
+        while (index > 0) {
+            index -= 1;
+            var command: protocol.SessionArchiveCommand = .{ .archived = true };
+            try command.key.set(try std.fmt.bufPrint(&key, "damaged-archive-{d}", .{index}));
+            try command.session.set(&listed[index]);
+            try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
+        }
+    }
+    for (&listed, 0..) |*id, index| if (DamagedListing.broken(index)) {
+        if (listing == .archived)
+            try store_testing.handDelete(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{id})
+        else if (index % 2 == 0)
+            try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{id})
+        else
+            try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1", .{id});
+    };
+
+    const width = protocol.session_list_page_size;
+    var request: protocol.ListSessions = switch (listing) {
+        .full => .{},
+        .changed => .{ .since = since },
+        .archived => .{ .archive = .archived, .window = .{ .cursor = .head, .rows = width } },
+    };
+    var first: usize = 0;
+    while (first < damaged_chats) : (first += width) {
+        var used = std.atomic.Value(u64).init(0);
+        const bytes = try testingSessionList(&storage, &tmp, request, &used, 1);
+        defer std.testing.allocator.free(bytes);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+        defer parsed.deinit();
+        const rows = parsed.value.object.get("sessions").?.array.items;
+        var shown: usize = 0;
+        const end = @min(first + width, damaged_chats);
+        for (first..end) |index| {
+            if (DamagedListing.broken(index)) continue;
+            try std.testing.expect(shown < rows.len);
+            try std.testing.expectEqualStrings(&listed[index], rows[shown].object.get("reference").?.string);
+            shown += 1;
+        }
+        try std.testing.expectEqual(shown, rows.len);
+        const next = parsed.value.object.get("next").?;
+        const more = end < damaged_chats;
+        switch (listing) {
+            .full => if (more) {
+                request.after = try std.fmt.parseInt(u64, next.object.get("after").?.string, 10);
+                request.ceiling = try std.fmt.parseInt(u64, next.object.get("ceiling").?.string, 10);
+            } else try std.testing.expect(next == .null),
+            .changed => if (more) {
+                request.changed = .{
+                    .through = try std.fmt.parseInt(u64, next.object.get("through").?.string, 10),
+                    .after_reference = next.object.get("after_reference").?.string[0..change_ring.id_bytes].*,
+                };
+            } else try std.testing.expect(next == .null),
+            .archived => {
+                try std.testing.expectEqual(more, next.object.get("more_below").?.bool);
+                if (more) request.window.?.cursor = .{ .below = try std.fmt.parseInt(u64, next.object.get("last").?.string, 10) };
+            },
+        }
+    }
+    for (&listed, 0..) |*id, index| try std.testing.expectEqual(DamagedListing.broken(index), storage.isDamaged(id.*));
+    try std.testing.expect(!storage.isFenced());
+    if (listing != .archived) try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-message", &listed[0], "still here");
+}
+
+test "a session list leaves out chats whose rows are damaged and keeps order and paging, for every kind of page" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            for (std.enums.values(DamagedListing)) |listing| try expectDamagedPages(case, listing);
+        }
+    }.run);
+}
+
+test "a session list sets aside a damaged child of a healthy chat, not the parent" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "damaged-parent");
+            var key: [32]u8 = undefined;
+            for (1..protocol.session_list_page_size) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "damaged-filler-{d}", .{index}));
+            const child = try configureTestSession(&storage, "damaged-child");
+            try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try submitTestMessage(&storage, &tmp, "damaged-child-input", "damaged-child-message", child.slice(), "q");
+            _ = (try storage.admitModelAttempt(.message, .{})).?;
+            try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{child.slice()});
+            const listing = try TestingListing.read(&storage, &tmp, .{});
+            try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
+            try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
+            try std.testing.expect(storage.isDamaged(child.slice()[0..change_ring.id_bytes].*));
+            try std.testing.expect(!storage.isDamaged(parent.slice()[0..change_ring.id_bytes].*));
         }
     }.run);
 }
