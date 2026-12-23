@@ -368,7 +368,7 @@ class OpenPrTest(unittest.TestCase):
                     "created_at": f"2026-12-23T1{at}:00:00Z",
                     "body": open_pr.review_comment(verdict, "Example", "P2 `src/a.zig:3` is wrong")}
 
-        comments = [review(first, 0)]
+        comments = [review(first, 0), review(first, 1)]
 
         def api(method, path, fields=()):
             if method == "POST":
@@ -389,15 +389,15 @@ class OpenPrTest(unittest.TestCase):
 
             code, message = post()
             self.assertEqual(code, 0)
-            for text in ("Posted the review verdict", "2 reviews with findings", "src/a.zig"):
+            for text in ("Posted the review verdict", "This PR has 2 reviews with findings", "src/a.zig"):
                 self.assertIn(text, message)
             for fields in ({"findings": None}, {"findings": None, "base": None, "fixed": True}):
                 code, message = post(**fields)
-                self.assertEqual((code, len(comments)), (1, 2))
+                self.assertEqual((code, len(comments)), (1, 3))
                 self.assertIn("`--without FILE`", message)
                 self.assertIn("src/a.zig", message)
             without.write_text(" \n")
-            self.assertEqual((post(without=without)[0], len(comments)), (1, 2))
+            self.assertEqual((post(without=without)[0], len(comments)), (1, 3))
             without.write_text("Nobody could resume a chat.")
             self.assertEqual(post(without=without)[0], 0)
             self.assertIn("### Without this part\nNobody could resume a chat.\n\n---\n", comments[-1]["body"])
