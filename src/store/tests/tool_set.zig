@@ -1733,7 +1733,7 @@ fn configureChild(storage: *Store, key: []const u8, parent: []const u8, tools: ?
     return switch (reply) {
         .accepted => |accepted| .{ .accepted = copyRef(buffer, accepted.session.slice()) },
         .rejected => |refused| .{ .rejected = refused.code },
-        .conflict, .infrastructure_failure => error.TestUnexpectedResult,
+        .conflict, .session_damaged, .infrastructure_failure => error.TestUnexpectedResult,
     };
 }
 
@@ -2225,6 +2225,29 @@ test "SH-172 after an app call's wait ends, the next model request carries the t
                 }
             }
             try std.testing.expect(found);
+        }
+    }.run);
+}
+
+test "opening skips missing Session state when claiming app calls or scheduling their expiry" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var buffer: [128]u8 = undefined;
+            const call = try appCall(&storage, &tmp, "missing-app", "bypass", two_app_tools, &buffer);
+            const due = (try storage.nextAppCallDue()).?;
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{call.root});
+            try storage.close();
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const handle = (app_call_domain.Claimant{ .instance = hostId(1), .line = 1 }).handle(1);
+            try std.testing.expect(try storage.claimAppCall(call.root, &.{askDigest()}, &handle, due - 1, .{}) == null);
+            try std.testing.expectEqual(null, try storage.nextAppCallDue());
+            try std.testing.expect(!try storage.expireAppCall(due, .{}));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

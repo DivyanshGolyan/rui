@@ -81,8 +81,90 @@ fn settleAppCalls(storage: *Store, tmp: *std.testing.TmpDir, model: store_core.A
     });
 }
 
+fn damageAppCall(storage: *Store, action: u64) !void {
+    try store_testing.exec(storage, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM action_value WHERE action_id=?1)", .{action});
+    try store_testing.withoutForeignKeys(storage, "DELETE FROM model_output_item WHERE operation_id=(SELECT parent_operation_id FROM action_operation WHERE action_id=?1)", .{action});
+}
+
 fn appCallDue(storage: *Store) !u64 {
     return (try storage.nextAppCallDue()) orelse error.TestUnexpectedResult;
+}
+
+fn startServerTask(storage: *Store, tmp: *std.testing.TmpDir, home: u8, comptime key: []const u8) !action_domain.ActionAttemptBinding {
+    const session = try sessionHomedOn(storage, home, key, false);
+    try submitTestMessage(storage, tmp, key ++ "-input", key ++ "-message", session.slice(), "fetch");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleCallsForTesting(storage, tmp, model, key ++ "-calls", &.{
+        .{ .item_id = "lane-read-task-item", .name = "fetch_page", .encoded_call_id = "lane-read-task-call", .decoded_call_id = "lane-read-task-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    });
+    const capacity: DispatchCapacity = .{ .free_credit = .one, .mcp_open = true };
+    return (try storage.admitActionAttempt((try storage.nextCoreWork(capacity)).?.mcp, 1000, .{})).?.permit.binding;
+}
+
+test "opening skips missing Session state when restoring server tasks" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &mcp_tool_set);
+            const missing = try startServerTask(&storage, &tmp, 0, "missing");
+            const healthy = try startServerTask(&storage, &tmp, 0, "healthy");
+            for ([_]action_domain.ActionAttemptBinding{ missing, healthy }) |binding| {
+                try storage.handActionToServer(binding, .{ .server = "docs", .task_id = &binding.session, .ttl_ms = null, .poll_interval_ms = null }, .{});
+            }
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{&missing.session});
+            try storage.close();
+            try openLanes(case, &storage, &tmp, &mcp_tool_set);
+            defer storage.close() catch unreachable;
+            try expectOneServerTask(&storage, healthy, &healthy.session);
+        }
+    }.run);
+}
+
+test "a stop posted to a Store lane answers SessionDamaged for a damaged Session" {
+    try store_testing.forEachEngine(struct {
+        const Client = struct {
+            storage: *Store,
+            session: Session,
+            damaged: bool = false,
+            done: std.atomic.Value(bool) = .init(false),
+
+            fn run(client: *@This()) void {
+                var command: @import("../../command_input.zig").SessionStopCommand = .{ .session = client.session };
+                command.key.set("damaged-lane-stop") catch unreachable;
+                const reply = client.storage.stopSession(&command, .{});
+                client.damaged = reply == .session_damaged;
+                client.done.store(true, .release);
+            }
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &mcp_tool_set);
+            defer storage.close() catch unreachable;
+            if (storage.lanes().len < 2) return;
+            const session = try sessionHomedOn(&storage, 1, "damaged-stop", false);
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
+            var unit: @import("../lane_unit.zig").Unit = .{ .lane = &storage.lanes()[1] };
+            var wake: @import("../../DispatchWake.zig") = .{};
+            unit.attach(wake.sender());
+            defer unit.detach();
+            defer unit.stop();
+            var client: Client = .{ .storage = &storage, .session = session };
+            const thread = try std.Thread.spawn(.{}, Client.run, .{&client});
+            defer thread.join();
+            while (!client.done.load(.acquire)) {
+                _ = unit.receive();
+                while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
+            }
+            try std.testing.expect(client.damaged);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
 }
 
 test "readServerTasks returns a task handed on lane 1 inside an open group and after commit" {
@@ -95,14 +177,7 @@ test "readServerTasks returns a task handed on lane 1 inside an open group and a
             try openLanes(case, &storage, &tmp, &mcp_tool_set);
             defer storage.close() catch unreachable;
             if (storage.lanes().len < 2) return;
-            const session = try sessionHomedOn(&storage, 1, "lane-read-task", false);
-            try submitTestMessage(&storage, &tmp, "lane-read-task-input", "lane-read-task-message", session.slice(), "fetch");
-            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try settleCallsForTesting(&storage, &tmp, model, "lane-read-task-calls", &.{
-                .{ .item_id = "lane-read-task-item", .name = "fetch_page", .encoded_call_id = "lane-read-task-call", .decoded_call_id = "lane-read-task-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-            });
-            const capacity: DispatchCapacity = .{ .free_credit = .one, .mcp_open = true };
-            const held = (try storage.admitActionAttempt((try storage.nextCoreWork(capacity)).?.mcp, 1000, .{})).?.permit.binding;
+            const held = try startServerTask(&storage, &tmp, 1, "lane-read-task");
             const handle: action_task.Handle = .{ .server = "docs", .task_id = "lane-read-task-1", .ttl_ms = 1_800_000, .poll_interval_ms = null };
             {
                 const deferral = storage.queue().deferOnThisThread();
@@ -140,6 +215,10 @@ test "client app loans claim across homes, replay publication and settle only on
         }
 
         fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |damaged| try exchange(case, damaged);
+        }
+
+        fn exchange(case: *store_testing.Case, damaged: bool) !void {
             if (case.rerun or case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -180,6 +259,14 @@ test "client app loans claim across homes, replay publication and settle only on
             }
             try request.submit(.{ .held = &handle });
             try std.testing.expectEqualDeep(call.binding, (try receive(&request, units)).held_call.?.binding);
+            if (damaged) {
+                try damageAppCall(&storage, call.binding.action_id);
+                try request.submit(.{ .publish = .{ .handle = &handle, .key = "value-key", .bytes = "value" } });
+                try std.testing.expectError(error.SessionDamaged, receive(&request, units));
+                try request.submit(.{ .held = &handle });
+                try std.testing.expectError(error.SessionDamaged, receive(&request, units));
+                return std.testing.expect(!storage.isFenced());
+            }
             try request.submit(.{ .settle = .{ .binding = call.binding, .code = .succeeded, .result = .{ .value = .{ .text = "answer" }, .claimant = &handle, .evidence = .{ .primary = .{ .effect = .answered } } }, .faults = .{} } });
             try std.testing.expect((try receive(&request, units)) == .app_settle);
             try request.submit(.{ .held = &handle });
@@ -426,6 +513,32 @@ test "concurrent client imports take separate ids, one per source, and share one
                 };
                 try std.testing.expectEqual(ids[0].?, ids[1].?);
             }
+        }
+    }.run);
+}
+
+test "a damaged app call answers SessionDamaged and leaves other Sessions working" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &tool_defs.built_in_tool_set);
+            defer storage.close() catch unreachable;
+            const session = try sessionHomedOn(&storage, 0, "damaged-app", true);
+            try settleAppCalls(&storage, &tmp, try startAppTurn(&storage, &tmp, session));
+            const due = try appCallDue(&storage);
+            const handle = storage.appClaimant(1).handle(1);
+            const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+            const call = (try storage.claimAppCall(session.slice(), &served, &handle, due - 1, .{})).?;
+            try std.testing.expect((try storage.publishActionValue(&handle, "value-key", "value")) == .accepted);
+            try damageAppCall(&storage, call.binding.action_id);
+            try std.testing.expectError(error.SessionDamaged, storage.publishActionValue(&handle, "value-key", "value"));
+            try std.testing.expectError(error.SessionDamaged, storage.heldAppCall(&handle));
+            try std.testing.expect(!storage.isFenced());
+            const other = try sessionHomedOn(&storage, 0, "healthy", true);
+            try std.testing.expect(storage.stopSession(&.{ .session = other, .key = try .from("healthy-stop") }, .{}) == .accepted);
         }
     }.run);
 }

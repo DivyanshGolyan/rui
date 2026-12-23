@@ -167,6 +167,7 @@ const transition = @import("../transition.zig");
 pub const held_head = rsql.Read(.{
     .sql = "SELECT p.source_ref,p.source_birth,p.turn_id,p.order_id,p.kind,p.since," ++ content.Field.columns("c", "p.frame_content_id") ++
         " FROM pending_child_result p @index(pending_child_result_order) JOIN session s ON s.session_ref=p.target_ref AND s.birth_id=p.target_birth " ++
+        "JOIN session_state state ON state.session_ref=s.session_ref " ++
         content.Field.join("c", "p.frame_content_id") ++ "WHERE p.delivered IS NULL AND p.target_ref=?1 AND p.target_birth=?2 ORDER BY p.order_id LIMIT 1",
     .Args = struct { target: []const u8, birth: u64 },
     .Row = struct {

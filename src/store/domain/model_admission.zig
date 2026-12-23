@@ -119,7 +119,7 @@ fn admitsSql(comptime session_ref: []const u8, comptime provider: []const u8) []
 fn runnableCandidateSql(comptime eligibility: []const u8, comptime scope: []const u8) []const u8 {
     const index = if (scope.len == 0) " @index(admission_pending)" else " @index(admission_session_order)";
     const queued = queuedInputSql(if (scope.len == 0) "m.session_ref" else "?1");
-    return " FROM admission m" ++ index ++ " WHERE " ++ scope ++ queued ++ " AND " ++
+    return " FROM admission m" ++ index ++ " CROSS JOIN session_state state ON state.session_ref=m.session_ref WHERE " ++ scope ++ queued ++ " AND " ++
         admitsSql("m.session_ref", "(SELECT provider FROM session WHERE session_ref=m.session_ref)") ++ " AND " ++ eligibility ++
         " ORDER BY m.admission_id LIMIT 1";
 }
@@ -2650,7 +2650,7 @@ const due_retries = rsql.Read(.{
 const next_scheduled_retry = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
-        "WHERE " ++ open_retry_sql ++ " " ++
+        "JOIN session_state state ON state.session_ref=s.session_ref WHERE " ++ open_retry_sql ++ " " ++
         "AND o.retry_due_at_ms>?1 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.retry_due_at_ms LIMIT 1",
     .Args = struct { now_ms: u64 },
@@ -2776,7 +2776,7 @@ pub const AdmitRetry = struct {
 
 fn blockedOperationsSql(comptime filter: []const u8) []const u8 {
     return "FROM turn active JOIN model_call operation ON operation.operation_id=active.operation_id " ++
-        "WHERE " ++ filter ++ "active.outcome_at=0 AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
+        "JOIN session_state state ON state.session_ref=active.session_ref WHERE " ++ filter ++ "active.outcome_at=0 AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
 }
 
 const blocked_operations_sql = blockedOperationsSql("");

@@ -2123,7 +2123,7 @@ const NativeTurn = struct {
         const shared = self.run.shared;
         switch (shared.store.backgroundAction(.{ .live_action = .{ .session = binding.session, .action_id = binding.action_id } }, shared.probes.storeFaults(.action_result))) {
             .accepted, .rejected => return true,
-            .conflict => shared.lifecycle.fenceDispatch(phase, error.ActionPromotionFailed),
+            .conflict, .session_damaged => shared.lifecycle.fenceDispatch(phase, error.ActionPromotionFailed),
             .infrastructure_failure => self.run.storeFailure(phase, error.CanonicalStoreFailure),
         }
         return false;
@@ -3200,6 +3200,10 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
     const command = messageDecline(action_id, session);
     switch (run.shared.store.declineForMessage(&command, run.shared.probes.storeFaults(.action_result))) {
         .accepted, .rejected, .conflict => return .admitted,
+        .session_damaged => {
+            run.shared.lifecycle.fenceDispatch("Message approval decline", error.CanonicalStoreFailure);
+            return .retry_later;
+        },
         .infrastructure_failure => {
             run.storeFailure("Message approval decline", error.CanonicalStoreFailure);
             return .retry_later;
@@ -7109,6 +7113,8 @@ test "named scratch retry releases custody through the shutdown owner path" {
     };
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };

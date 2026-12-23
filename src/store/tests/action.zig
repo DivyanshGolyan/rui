@@ -3175,19 +3175,8 @@ test "an Action Resolution or value a database team deleted reads as unavailable
                         try std.testing.expectEqual(@as(u64, 2), replayed.accepted.ordinal);
                     } else |err| err,
                 };
-                if (private) switch (route) {
-                    .resolution_read, .resolution_part, .value_page, .resolution_history => {
-                        try std.testing.expectError(error.SessionDamaged, outcome);
-                        try std.testing.expect(!storage.isFenced());
-                    },
-                    .value_replay => {
-                        try std.testing.expectError(error.CorruptStore, outcome);
-                        try std.testing.expect(storage.isFenced());
-                    },
-                } else {
-                    try outcome;
-                    try std.testing.expect(!storage.isFenced());
-                }
+                if (private) try std.testing.expectError(error.SessionDamaged, outcome) else try outcome;
+                try std.testing.expect(!storage.isFenced());
             };
         }
 

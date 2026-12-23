@@ -27,7 +27,7 @@ pub fn httpStatus(result: anytype) u16 {
     return switch (result) {
         .accepted, .rejected => 200,
         .conflict => 409,
-        .infrastructure_failure => 500,
+        .session_damaged, .infrastructure_failure => 500,
     };
 }
 
@@ -46,6 +46,7 @@ pub fn renderConfigureReply(
             response.appendShape(shapes.accepted, .{ value.replayed, value.session.slice(), value.revision, value.created }),
         .rejected => |value| renderToolRejection(response, session, value, shapes.rejected),
         .conflict => response.appendShape(shapes.conflict, .{session}),
+        .session_damaged => renderStatic(response, .observation_error, "SessionDamaged"),
         .infrastructure_failure => renderStatic(response, .invocation_error, "canonical_store_failure"),
     };
 }
@@ -63,6 +64,7 @@ pub fn renderMessageReply(
             .parts => renderToolRejection(response, session, value, shapes.rejected_parts),
         },
         .conflict => response.appendShape(shapes.conflict, .{session}),
+        .session_damaged => renderStatic(response, .observation_error, "SessionDamaged"),
         .infrastructure_failure => renderStatic(response, .invocation_error, "canonical_store_failure"),
     };
 }
@@ -149,6 +151,7 @@ fn ControlRenderer(comptime kind: command_spec.CommandKind) type {
                 }),
                 .rejected => |value| response.appendShape(shapes.rejected, .{value.replayed} ++ target ++ .{value.code}),
                 .conflict => response.appendShape(shapes.conflict, target),
+                .session_damaged => renderStatic(response, .observation_error, "SessionDamaged"),
                 .infrastructure_failure => renderStatic(response, .invocation_error, "canonical_store_failure"),
             };
         }

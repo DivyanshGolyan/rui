@@ -23,10 +23,10 @@ fn Writing(comptime T: type) type {
             if (T.Result == void) return lane.finishLoan(&w.job.loan, answer);
             w.job.reply = switch (operation) {
                 .action_publish, .app_claim, .app_cutoff, .app_settle => answer catch |err| return lane.finishLoan(&w.job.loan, err),
-                .session_pin, .session_retry => answer catch .infrastructure_failure,
+                .session_pin, .session_retry => answer catch |err| Store.commandFailure(T.Result, err),
                 .import_begin, .import_seal, .import_tools, .import_open, .import_settle, .import_resolve => answer catch |err| return lane.finishLoan(&w.job.loan, err),
-                .action_stop => .{ .command = Store.noteControl(lane, if (answer) |stopped| stopped.command else |_| stop_action.Reply.infrastructure_failure) },
-                else => Store.noteControl(lane, answer catch .infrastructure_failure),
+                .action_stop => .{ .command = Store.noteControl(lane, if (answer) |stopped| stopped.command else |err| Store.commandFailure(stop_action.Reply, err)) },
+                else => Store.noteControl(lane, answer catch |err| Store.commandFailure(T.Result, err)),
             };
             lane.finishLoan(&w.job.loan, {});
         }
@@ -836,7 +836,7 @@ pub const Unit = struct {
                 job.command = input.decision;
                 const session = job.command.session.slice();
                 assert(u.lane.host.bindToRef(session) == u.lane);
-                job.t = .{ .input = .{ .command = &job.command, .target = .{ .source = null, .action_session = try .from(session) }, .denial_reason = Store.message_denial } };
+                job.t = .{ .input = .{ .command = &job.command, .target = .{ .source = null, .action_session = try .from(session), .next_position = 0 }, .denial_reason = Store.message_denial } };
                 u.beginWrite(job, input.faults);
             },
             .pick_core => |capacity| {
