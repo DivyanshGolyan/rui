@@ -8874,7 +8874,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             "UPDATE content SET private=0,payload=zeroblob(byte_length) WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)",
             .{configured.accepted.session.slice()},
         );
-        if (case == .damaged_save) try store_module.testing.exec(&storage, "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1", .{configured.accepted.session.slice()});
+        if (case == .damaged_save) try store_module.testing.exec(&storage, "UPDATE session SET label=?2 WHERE session_ref=?1", .{ configured.accepted.session.slice(), @as([]const u8, "\xff") });
         if (case == .unreadable) try store_module.testing.failReadsOf(&storage, "conversation_entry");
 
         var paths: platform.Paths = .{};
