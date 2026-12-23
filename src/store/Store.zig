@@ -2203,7 +2203,10 @@ pub const Store = struct {
         errdefer preparation.deinit();
         if (preparation.phase == .weighing) {
             if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-        } else _ = try self.advanceHistoryFloorFor(&preparation.floor_session, preparation.floor.?.value);
+        } else {
+            const owner = &preparation.floor_session;
+            _ = try self.queue().run(advanceHistoryFloorHeld, self.bindTo(owner), .{ owner, preparation.floor.?.value });
+        }
         return true;
     }
 
@@ -3921,19 +3924,20 @@ pub const Store = struct {
 
     pub fn advanceHistoryFloor(self: *Store, work: *@import("domain/history_floor.zig").Preparation) !bool {
         comptime std.debug.assert(@import("builtin").is_test);
-        return self.queue().run(advanceHistoryFloorHeld, self.bind(), .{work});
+        return self.queue().run(advanceHistoryFloorHeld, self.bind(), .{ "", work });
     }
 
     pub fn advanceHistoryFloorFor(self: *Store, session: *const change_ring.Id, work: *@import("domain/history_floor.zig").Preparation) !bool {
-        return self.queue().run(advanceHistoryFloorHeld, self.bindTo(session), .{work});
+        return self.queue().run(advanceHistoryFloorHeld, self.bindTo(session), .{ "", work });
     }
 
-    fn advanceHistoryFloorHeld(lane: *Lane, work: *@import("domain/history_floor.zig").Preparation) !bool {
-        const entry = try enter(lane, .none);
+    fn advanceHistoryFloorHeld(lane: *Lane, owner: []const u8, work: *@import("domain/history_floor.zig").Preparation) !bool {
+        const entry = try Entry.forSession(lane, owner, @src().fn_name);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, work.step(&access));
+        if (entry.session == null) return entry.finish(Ordinary.none, work.step(&access));
+        return entry.finishSessionRead(Ordinary.none, work.step(&access));
     }
 
     pub fn settleModelAttemptFailurePrepared(

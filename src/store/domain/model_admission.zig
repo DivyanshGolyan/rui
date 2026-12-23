@@ -2553,7 +2553,13 @@ pub const AdmitModel = struct {
             const selected = try Group.run(entry, inputs, &answers, options);
             options.cap = 1;
             if (options.stop_on_first_deferred and answers[0].verdict == .deferred) {
-                if (try slot.deferPick(oldest, &answers[0], entry)) |pass| return pass;
+                const deferred = slot.deferPick(oldest, &answers[0], entry) catch |err| {
+                    if (!store_core.sessionDamaged(store_core.Ordinary.none, err)) return err;
+                    try entry.lane.host.setAside(oldest.session, err, "AdmitModel");
+                    slot.deinit();
+                    return .{ .done = 0 };
+                };
+                if (deferred) |pass| return pass;
                 continue;
             }
             return .{ .done = try Input.gather(entry.lane.host, inputs, &answers, selected, batch, stale) };

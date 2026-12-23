@@ -4033,14 +4033,16 @@ test "model admission sets aside the Session whose history floor cannot be chose
 
         fn run(case: *store_testing.Case) !void {
             var wrong: usize = 0;
-            for (std.enums.values(Missing)) |missing| check(case, missing) catch |err| {
-                std.debug.print("missing {t} under a history floor: {t}\n", .{ missing, err });
-                wrong += 1;
+            for (std.enums.values(Missing)) |missing| for ([_]bool{ false, true }) |deferred| {
+                check(case, missing, deferred) catch |err| {
+                    std.debug.print("missing {t} under a history floor, deferred={}: {t}\n", .{ missing, deferred, err });
+                    wrong += 1;
+                };
             };
             try std.testing.expectEqual(0, wrong);
         }
 
-        fn check(case: *store_testing.Case, missing: Missing) !void {
+        fn check(case: *store_testing.Case, missing: Missing, deferred: bool) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4063,6 +4065,10 @@ test "model admission sets aside the Session whose history floor cannot be chose
             defer mapped.value.deinit();
             var out: [2]ModelOracle.Admission = undefined;
             var admitted: usize = 0;
+            if (deferred) {
+                var batch: Store.ModelAdmissions = .{ .out = &out };
+                admitted += try admitUnit(storage.testingLane(), .tool_continuation, .{}, mapped.value, &batch);
+            }
             for (0..8) |_| for (out[0..try storage.admitModels(.tool_continuation, .{}, null, mapped.value, &out)]) |answer| {
                 try std.testing.expect(!std.mem.eql(u8, &answer.session, session.slice()));
                 admitted += 1;
@@ -4076,7 +4082,7 @@ test "model admission sets aside the Session whose history floor cannot be chose
 
 const LaneState = enum { cold, warm, distrusted, stale };
 
-pub fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
+pub fn admitUnit(lane: *store_core.Lane, kind: @import("../domain/model_admission.zig").ModelAdmissionKind, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
     var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
     var wake = try @import("../../DispatchWake.zig").init();
     defer wake.deinit();
@@ -4095,7 +4101,7 @@ pub fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_adm
         while (!unit.advance()) unit.awaitForTesting();
         try unit.completion().survey;
     }
-    try std.testing.expect(try unit.admit(.message, preparation, if (current) batch.out.len else 1, null, faults));
+    try std.testing.expect(try unit.admit(kind, preparation, if (current) batch.out.len else 1, null, faults));
     while (!unit.advance()) unit.awaitForTesting();
     const completed = unit.completion().admission;
     if (unit.lost()) try std.testing.expect(lane.host.isFenced() and completed.saved.len == 0);
@@ -4104,7 +4110,7 @@ pub fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_adm
 }
 
 fn admitOnce(storage: *Store, use_unit: bool, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
-    if (use_unit) return admitUnit(storage.testingLane(), faults, preparation, batch);
+    if (use_unit) return admitUnit(storage.testingLane(), .message, faults, preparation, batch);
     return storage.admitModelBatch(.message, faults, null, preparation, batch);
 }
 
@@ -4321,7 +4327,7 @@ fn admitTwoLanes(storage: *Store, batch: *Store.ModelAdmissions) !usize {
     defer mapped.value.deinit();
     for (storage.lanes()[0..2]) |*lane| {
         var one: Store.ModelAdmissions = .{ .out = batch.out[batch.len..][0..1] };
-        batch.len += try admitUnit(lane, .{}, mapped.value, &one);
+        batch.len += try admitUnit(lane, .message, .{}, mapped.value, &one);
     }
     return batch.len;
 }
