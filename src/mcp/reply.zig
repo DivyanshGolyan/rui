@@ -489,11 +489,10 @@ const AnswerFields = struct {
 pub const ListPage = struct {
     tools: []const u8,
     next_cursor: ?[]const u8,
-    ttl_ms: ?u64,
+    ttl_ms: u64,
 
-    pub fn shortestTtl(self: ListPage, kept: ?u64) ?u64 {
-        const ttl = self.ttl_ms orelse return kept;
-        return @min(kept orelse ttl, ttl);
+    pub fn staleAt(self: ListPage, received_ms: u64) u64 {
+        return received_ms +| self.ttl_ms;
     }
 
     pub fn result(message: Message) ?[]const u8 {
@@ -519,14 +518,8 @@ pub fn readList(result: []const u8) Invalid!ListPage {
         .null_value => null,
         else => return error.InvalidResult,
     } else null;
-    const ttl: ?u64 = if (document.member(result, "ttlMs")) |value| positiveTtl(value) else null;
+    const ttl = if (document.member(result, "ttlMs")) |value| @import("../json_scalar.zig").integral(u64, value) catch 0 else 0;
     return .{ .tools = tools, .next_cursor = cursor, .ttl_ms = ttl };
-}
-
-fn positiveTtl(value: []const u8) ?u64 {
-    if (document.kind(value) != .number) return null;
-    const ms = std.fmt.parseInt(u64, value, 10) catch return null;
-    return if (ms == 0) null else ms;
 }
 
 pub const Tool = struct {
@@ -803,7 +796,7 @@ test "a tools/list page lists its tools and leaves out invalid ones" {
         \\]}}
     ;
     const page = try readList((try readMessage(message, 1)).result);
-    try std.testing.expectEqual(@as(?u64, 300_000), page.ttl_ms);
+    try std.testing.expectEqual(@as(u64, 300_000), page.ttl_ms);
     try std.testing.expectEqualStrings("next\\u002dpage", page.next_cursor.?);
     var tools = Tools.init(page);
     const weather = tools.next().?.tool;
@@ -846,35 +839,21 @@ test "a list page answer gives its result only when whole, readable and not an r
     }
 }
 
-test "a listing keeps the shortest ttl any page gave" {
-    const Row = struct { kept: ?u64, page: ?u64, want: ?u64 };
-    for ([_]Row{
-        .{ .kept = null, .page = null, .want = null },
-        .{ .kept = null, .page = 50, .want = 50 },
-        .{ .kept = 40, .page = null, .want = 40 },
-        .{ .kept = 40, .page = 50, .want = 40 },
-        .{ .kept = 60, .page = 50, .want = 50 },
-        .{ .kept = 50, .page = 50, .want = 50 },
-    }) |row| {
-        const page: ListPage = .{ .tools = "[]", .next_cursor = null, .ttl_ms = row.page };
-        try std.testing.expectEqual(row.want, page.shortestTtl(row.kept));
-    }
-}
-
-test "EXR-70 a tools/list page's ttlMs counts only as a positive whole number of milliseconds" {
-    const cases = [_]struct { []const u8, ?u64 }{
-        .{ "{\"tools\":[]}", null },
-        .{ "{\"ttlMs\":-1,\"tools\":[]}", null },
-        .{ "{\"ttlMs\":0,\"tools\":[]}", null },
-        .{ "{\"ttlMs\":1.5,\"tools\":[]}", null },
-        .{ "{\"ttlMs\":1e3,\"tools\":[]}", null },
-        .{ "{\"ttlMs\":\"300000\",\"tools\":[]}", null },
-        .{ "{\"ttlMs\":null,\"tools\":[]}", null },
-        .{ "{\"ttlMs\":18446744073709551616,\"tools\":[]}", null },
-        .{ "{\"ttlMs\":1,\"tools\":[]}", 1 },
+test "MCP list freshness starts at receipt and defaults to immediately stale" {
+    const cases = [_]struct { []const u8, u64 }{
+        .{ "{\"tools\":[]}", 100 },
+        .{ "{\"ttlMs\":-1,\"tools\":[]}", 100 },
+        .{ "{\"ttlMs\":0,\"tools\":[]}", 100 },
+        .{ "{\"ttlMs\":1.5,\"tools\":[]}", 100 },
+        .{ "{\"ttlMs\":1e3,\"tools\":[]}", 1_100 },
+        .{ "{\"ttlMs\":2.0,\"tools\":[]}", 102 },
+        .{ "{\"ttlMs\":\"300000\",\"tools\":[]}", 100 },
+        .{ "{\"ttlMs\":null,\"tools\":[]}", 100 },
+        .{ "{\"ttlMs\":18446744073709551616,\"tools\":[]}", 100 },
+        .{ "{\"ttlMs\":1,\"tools\":[]}", 101 },
         .{ "{\"ttlMs\":18446744073709551615,\"tools\":[]}", std.math.maxInt(u64) },
     };
-    for (cases) |case| try std.testing.expectEqual(case[1], (try readList(case[0])).ttl_ms);
+    for (cases) |case| try std.testing.expectEqual(case[1], (try readList(case[0])).staleAt(100));
 }
 
 test "a tool lists the same with or without a readOnlyHint" {

@@ -11,6 +11,7 @@ The plan checks for a nonempty closed sketch in Summary; review answers the appl
 - **Owner reused.** For each behavior that already exists (joining a reader, reporting a failure, editor recovery, a choice), the function the change calls.
   A second path doing an existing job is a finding.
 - **Facts derived.** For each new flag, marker or counter, the committed fact it is derived from instead.
+- **Growth.** For each list, queue, cache, read or loop the change adds: what makes it grow (chats, chat length, running time), what happens when it gets large, and the test that shows it.
 - **Outcomes whole.** Each result type crossing a boundary and the one function that settles it on completion, cancel and departure; no field is dropped on the way.
 
 When a review finding falls under one of these, the fix names it and corrects every site in the change before the next push.
@@ -28,9 +29,9 @@ Check the finding against the approved design and the code that owns the behavio
 Fix the cause across the affected sites or record in the PR why the behavior should stay.
 
 When a later review finds another case, compare it with the earlier one before editing.
-For inline feedback, run `python3 tests/ci/pr_timeline.py --repeat-findings N` with your PR number in place of `N`.
-It links the first two threads on each file that refer to different commits.
-Check for a shared cause even when paths differ. Use the reviews directly for prose feedback or if the lookup fails.
+Run `python3 tests/ci/pr_timeline.py --repeat-findings N` with your PR number in place of `N`.
+It links the first two findings on each file, from posted reviews and inline threads, that refer to different commits.
+Check for a shared cause even when paths differ. Read the reviews directly if the lookup fails.
 
 If the cases share an assumption, name it and test it with a failing input and a nearby input that should still work.
 For example, if collapsing a sidebar hides the selected chat, check which chat Enter opens after unpinning or refreshing the list too.
@@ -61,7 +62,7 @@ Identify duplicated authority, scattered policy and dependencies on private repr
 Justify affected state, layers, caches, queues and per-slot allocations by required behavior or demonstrated cost.
 
 Validate findings against the contract and owner.
-For each actionable finding, give code/location, scenario, consequence, correction, removable machinery, preserved guarantees and behavior/memory verification. **Simplify first:** lead the correction with the simpler design that removes the finding's whole class, such as deleting a copy, deriving a fact instead of syncing it, or giving a rule one owner; offer the smallest complete patch only when no such design exists, and say why.
+For each actionable finding, give code/location, scenario, consequence, correction, removable machinery, preserved guarantees and behavior/memory verification. **Simplify first:** lead the correction with the simpler design that removes the finding's whole class, such as removing a behavior the Goal can be met without, deleting a copy, deriving a fact instead of syncing it, or giving a rule one owner; offer the smallest complete patch only when no such design exists, and say why.
 Simple means unbraided, as in Rich Hickey's "Simple Made Easy": independent concerns kept independent, whatever the line count.
 Quantify relevant memory multipliers; distinguish estimates from measurements.
 Prefer simplicity, explainability and memory efficiency over implementation speed.

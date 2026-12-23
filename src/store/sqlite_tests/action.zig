@@ -691,7 +691,7 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
     }
 
     {
-        const Probe = rule_agreement.RuleProbe("outer_message m", action_domain.sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{})));
+        const Probe = rule_agreement.RuleProbe("outer_message m", @import("../domain/command.zig").admissionAfterStop(rules.of("m.session_ref", .{}), rules.of("m.admission_id", .{})));
         var probe = try Probe.open(database);
         defer probe.close();
         try fixture.clear();

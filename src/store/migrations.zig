@@ -3402,4 +3402,12 @@ pub const steps = [_]Step{
             "ALTER TABLE model_call ADD COLUMN returned_effort VARBINARY(10) AFTER starting_effort",
         },
     },
+    .{
+        .sqlite = &.{
+            "CREATE INDEX command_stop_action ON command(session_ref,action_cutoff)",
+        },
+        .mysql = &.{
+            "CREATE INDEX command_stop_action ON command(session_ref,action_cutoff)",
+        },
+    },
 };

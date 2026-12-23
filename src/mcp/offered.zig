@@ -239,10 +239,6 @@ pub const Pending = struct {
         return self.listing.entries();
     }
 
-    pub fn ttlMs(self: *const Pending) ?u64 {
-        return self.listing.ttlMs();
-    }
-
     pub fn httpClient(self: *const Pending) ?*Transport {
         return self.listing.httpClient();
     }
