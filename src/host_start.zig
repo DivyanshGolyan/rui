@@ -769,7 +769,6 @@ fn putRules(a: std.mem.Allocator, entry: *std.json.Value, prior: ?*const served_
             .path = if (old) |endpoint| endpoint.path else null,
         }, failure));
     }
-    // Chats that already use a format keep needing its endpoint after the rules stop choosing it.
     if (prior) |saved_entry| for (saved_entry.formats) |endpoint| {
         if (!seen.contains(endpoint.family)) try formats.append(try jsonValue(a, endpoint, failure));
     };
