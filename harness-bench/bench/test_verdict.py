@@ -2,6 +2,7 @@ import unittest
 
 from bench.box import MEMORY_BYTES
 from bench.ledger import NS
+from bench.report import shown_share
 from bench.verdict import RULES, judge, tool_delays
 
 BEGIN, END = 100, 140
@@ -37,8 +38,8 @@ class JudgeTest(unittest.TestCase):
         cases = (
             ('all hold', measured(), good, memory(), (), []),
             ('a failure', measured(), good, memory(), ('boom',), ['correct']),
-            ('below 97 percent', measured(calls=96), good, memory(), (), ['throughput']),
-            ('at 97 percent', measured(calls=97), good, memory(), (), []),
+            ('below 99 percent', measured(calls=98), good, memory(), (), ['throughput']),
+            ('at 99 percent', measured(calls=99), good, memory(), (), []),
             ('slow', measured(), slow, memory(), (), ['delay']),
             ('file cache at the limit without a kill', measured(), good, memory(MEMORY_BYTES + 8192), (), []),
             ('own memory at the limit', measured(), good, memory(own=MEMORY_BYTES), (), []),
@@ -51,6 +52,15 @@ class JudgeTest(unittest.TestCase):
                 verdict = judge(made, rows, held, correct)
                 self.assertEqual((verdict['outcome'], verdict['failed']), ('fail' if failed else 'pass', failed))
                 self.assertEqual(len(verdict['reasons']), len(failed))
+
+    def test_a_share_just_below_the_rule_never_reads_as_meeting_it(self):
+        for calls_made, ideal, outcome, shown in ((2078, 2099, 'fail', '98.9%'), (99, 100, 'pass', '99.0%'),
+                                                  (2079, 2100, 'pass', '99.0%'), (100, 100, 'pass', '100.0%')):
+            with self.subTest(calls=calls_made, ideal=ideal):
+                verdict = judge(measured(calls=calls_made, ideal_calls=ideal), calls([.1] * 50), memory())
+                self.assertEqual((verdict['outcome'], shown_share(calls_made, ideal)), (outcome, shown))
+        verdict = judge(measured(calls=2078, ideal_calls=2099), calls([.1] * 50), memory())
+        self.assertEqual(verdict['reasons'], ['2078 of 2099 calls, below 99%'])
 
     def test_an_unhealthy_generator_makes_the_level_invalid_unless_memory_was_killed(self):
         late = {'verdict': 'invalid', 'reasons': ['frame_late_p99 late']}
@@ -95,8 +105,8 @@ class JudgeTest(unittest.TestCase):
                 self.assertEqual(tool_delays([row], ns(BEGIN), ns(END))[0], delays)
 
     def test_sensitivity_moves_one_threshold_at_a_time(self):
-        verdict = judge(measured(calls=96), calls([.7] * 48), memory())
-        self.assertEqual(verdict['sensitivity'], {'throughput': {.95: True, .97: False, .99: False},
+        verdict = judge(measured(calls=98), calls([.7] * 48), memory())
+        self.assertEqual(verdict['sensitivity'], {'throughput': {.95: True, .97: True, .99: False},
                                                   'delay_s': {.5: False, 1.0: False, 2.0: False}})
 
     def test_calls_per_agent_counts_the_agents_that_made_none(self):
