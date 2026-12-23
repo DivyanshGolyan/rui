@@ -846,7 +846,9 @@ pub const Store = struct {
 
     fn readToolWindow(self: *Store, id: u64, start: usize, into: []u8) !void {
         var job: LaneRead = .{ .query = .{ .raw = .{ .id = id, .start = start, .into = into } } };
-        if (try self.bind().post(&job.loan, "", .direct)) return;
+        const posted = self.bind().post(&job.loan, "", .direct) catch |err|
+            return if (err == error.SessionDamaged) fence(self, error.CorruptStore) else err;
+        if (posted) return;
         try self.queue().run(readHostToolSetTextHeld, self.bind(), .{ id, start, into });
     }
 
@@ -4474,7 +4476,7 @@ pub const LaneRead = struct {
         parts: *@import("domain/public_parts.zig").Reading,
         corpus: struct { request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page },
         activity_page: struct { request: *const activity_read.ActivityPage, out: *activity_facts.Page, generation: u64 = undefined },
-        raw: struct { id: u64, start: u64, into: []u8, consumer: content_domain.Consumer = .host },
+        raw: struct { id: u64, start: u64, into: []u8 },
         tool_head: struct { digest: [32]u8, head: tool_set_domain.SavedHostToolSet = null },
         records: struct { set: u64, ordinal: usize, batch: tool_set_domain.RecordBatch },
         prefixes: struct { prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row },
@@ -4538,7 +4540,6 @@ pub const LaneRead = struct {
 
         pub fn storeWideDamage(t: *const Query) bool {
             return switch (t.job.query) {
-                .raw => |window| window.consumer == .host,
                 .list, .tool_head, .records, .prefixes => true,
                 else => false,
             };
@@ -5170,20 +5171,14 @@ pub const Lane = struct {
         lane.finishLoan(&job.loan, result);
     }
 
-    const PostedReads = struct {
-        lane: *Lane,
-        consumer: content_domain.Consumer,
-
-        pub fn readRaw(posted: PostedReads, id: u64, start: u64, into: []u8) !void {
-            var job: LaneRead = .{ .query = .{ .raw = .{ .id = id, .start = start, .into = into, .consumer = posted.consumer } } };
-            _ = try posted.lane.post(&job.loan, "", .host);
-        }
-    };
+    pub fn readRaw(lane: *Lane, id: u64, start: u64, into: []u8) !void {
+        var job: LaneRead = .{ .query = .{ .raw = .{ .id = id, .start = start, .into = into } } };
+        _ = try lane.post(&job.loan, "", .host);
+    }
 
     pub fn readContentWindow(lane: *Lane, window: *content_domain.ContentWindow, start: u64, into: []u8, witness: ?content_domain.DigestWitness) !void {
-        const posted: PostedReads = .{ .lane = lane, .consumer = window.consumer };
-        window.readHeld(posted, start, into) catch |err| return switch (window.consumer) {
-            .host => if (err == error.CorruptStore) fence(lane.host, err) else err,
+        window.readHeld(lane, start, into) catch |err| return switch (window.consumer) {
+            .host => if (err == error.CorruptStore or err == error.SessionDamaged) fence(lane.host, error.CorruptStore) else err,
             .reply => if (sessionDamaged(Ordinary.none, err)) error.SessionDamaged else err,
         };
         if (witness) |check| check.verify(start, into) catch |err| return fence(lane.host, err);
