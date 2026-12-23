@@ -810,7 +810,7 @@ pub const Unit = struct {
                 job.command = input.decision;
                 const session = job.command.session.slice();
                 assert(u.lane.host.bindToRef(session) == u.lane);
-                job.t = .{ .input = .{ .command = &job.command, .target = .{ .source = null, .action_session = try .from(session) }, .denial_reason = Store.message_denial } };
+                job.t = .{ .input = .{ .command = &job.command, .target = .{ .source = null, .action_session = try .from(session), .next_position = 0 }, .denial_reason = Store.message_denial } };
                 u.beginWrite(job, input.faults);
             },
             .pick_core => |capacity| {

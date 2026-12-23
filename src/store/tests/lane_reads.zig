@@ -94,7 +94,9 @@ test "a stop posted to a Store lane answers SessionDamaged for a damaged Session
             done: std.atomic.Value(bool) = .init(false),
 
             fn run(client: *@This()) void {
-                const reply = client.storage.stopSession(&.{ .session = client.session, .key = .from("damaged-lane-stop") catch unreachable }, .{});
+                var command: @import("../../command_input.zig").SessionStopCommand = .{ .session = client.session };
+                command.key.set("damaged-lane-stop") catch unreachable;
+                const reply = client.storage.stopSession(&command, .{});
                 client.damaged = reply == .session_damaged;
                 client.done.store(true, .release);
             }
