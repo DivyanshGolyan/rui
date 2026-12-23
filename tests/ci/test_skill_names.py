@@ -7,13 +7,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SPAN = re.compile(r"`([^`]+)`")
 DOTTED = re.compile(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(?:\([^()]*\))?")
-CASED = re.compile(r"[a-z0-9][A-Z]|^[A-Z][a-z]")
+CASED = re.compile(r"[a-z0-9][A-Z]|^[A-Z]\w*[a-z]")
 ZIG_FILE = re.compile(r"[\w./-]+\.zig")
 
 
 def code_names(span):
     if ZIG_FILE.fullmatch(span):
-        return [span]
+        return [span.removeprefix("./")]
     match = DOTTED.fullmatch(span)
     parts = match[1].split(".") if match else []
     return parts if any(CASED.search(part) for part in parts) else []
@@ -57,7 +57,7 @@ class SkillNamesTest(unittest.TestCase):
 
     def test_live_names_pass(self):
         for span in ("closeGroup", "Store", "Store.closeGroup", "closeGroup()", "Store.lost(.now)",
-                     "access.zig", "src/store/access.zig"):
+                     "access.zig", "src/store/access.zig", "./src/store/access.zig"):
             with self.subTest(span=span):
                 self.assertEqual(self.errors(f"Uses `{span}`."), [])
 
@@ -67,7 +67,10 @@ class SkillNamesTest(unittest.TestCase):
             "Gone.closeGroup": ["Gone"],
             "Store.openGroup()": ["openGroup"],
             "Gone.openGroup": ["Gone", "openGroup"],
+            "OAuth": ["OAuth"],
+            "HTTPServer": ["HTTPServer"],
             "gone.zig": ["gone.zig"],
+            "./src/gone.zig": ["src/gone.zig"],
             "src/access.zig": ["src/access.zig"],
         }
         for span, missing in cases.items():
