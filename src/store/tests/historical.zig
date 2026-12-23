@@ -2087,3 +2087,66 @@ test "a Session whose Message, answer, tool result, background receipt, rejectio
         }
     }.run);
 }
+
+test "history seek skips earlier messages in this Session and its peers" {
+    try store_testing.forEachEngine(struct {
+        const History = struct { binding: AttemptBinding, content: u64 };
+
+        fn start(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, message: []const u8) !History {
+            const session = try configureTestSession(storage, key);
+            try submitTestMessage(storage, tmp, message, message, session.slice(), message);
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.exec(storage, "UPDATE model_call SET admission_position=10000 WHERE operation_id=?1", .{binding.operation_id});
+            try store_testing.exec(storage, "UPDATE session_state SET next_position=10001 WHERE session_ref=?1", .{session.slice()});
+            return .{ .binding = binding, .content = try store_testing.queryU64(storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{session.slice()}) };
+        }
+
+        fn append(storage: *Store, history: History, previous: usize, count: usize) !void {
+            const sequence = "WITH RECURSIVE sequence(value) AS (SELECT ?1+1 UNION ALL SELECT value+1 FROM sequence WHERE value<?2) ";
+            const args = .{ previous, count, &history.binding.session, history.binding.turn_id, history.content };
+            try store_testing.withoutForeignKeys(storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++ sequence ++
+                "SELECT 10000*?4+value,?3,10000*?4+value,?4,?5,100+value,1,1 FROM sequence", args);
+            try store_testing.exec(storage, "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind,content_id,recorded_at) " ++ sequence ++
+                "SELECT ?3,100+value,100+value,1,?4,10000*?4+value,1,?5,1 FROM sequence", args);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const fixed = try start(&storage, &tmp, "fixed-config", "fixed");
+            const growing = try start(&storage, &tmp, "growing-config", "growing");
+            try append(&storage, fixed, 0, 1);
+            var previous: usize = 0;
+            var first: [2]u64 = undefined;
+            for ([_]usize{ 1, 32, 512 }) |count| {
+                try append(&storage, growing, previous, count);
+                previous = count;
+                for ([_]History{ fixed, growing }, 0..) |history, i| {
+                    const after = 99 + @as(u64, if (i == 0) 1 else count);
+                    var view: TestingPage = undefined;
+                    view.open(&storage, history.binding);
+                    defer view.close();
+                    while (!try view.validateOutputsStep()) {}
+                    var work: store_testing.ReadWork = .{};
+                    try work.begin(case, &storage);
+                    defer work.cancel();
+                    const tail = (try view.nextEntry(after)).?;
+                    const seek = try work.finish();
+                    try std.testing.expectEqual(after + 1, tail.position);
+                    var bytes: [128]u8 = undefined;
+                    try std.testing.expectEqualStrings(if (i == 0) "fixed" else "growing", try renderTestingEntry(&view, tail, &bytes));
+                    try std.testing.expect(try view.nextEntry(tail.position) == null);
+                    if (count == 1) first[i] = seek;
+                    const bound: store_testing.WorkBound = switch (case.engine) {
+                        .sqlite => .{ .ceiling = 5000, .allowance = 128 },
+                        .mysql => .{ .ceiling = 128, .allowance = 24 },
+                    };
+                    try bound.check(case, .stale, "history seek", first[i], seek);
+                }
+            }
+        }
+    }.run);
+}

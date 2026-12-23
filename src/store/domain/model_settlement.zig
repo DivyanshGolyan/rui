@@ -784,7 +784,7 @@ fn SettleFacts(comptime offered: bool) type {
             "s.permission_mode,s.revision," ++
             (if (offered) "(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=s.session_ref AND permission.revision=s.revision) AS workspace," ++
                 action_domain.messageCutoffSql("s.session_ref") ++ " AS message_cutoff," ++
-                rules.render(action_domain.sessionStopped(rules.of("s.session_ref", .{}), rules.of("source_stop.selected_turn_id=o.turn_id", .{}))) ++ " AS stopped," else "'' AS workspace,0 AS message_cutoff,0 AS stopped,") ++
+                rules.render(action_domain.turnStopped(rules.of("s.session_ref", .{}), rules.of("o.turn_id", .{}))) ++ " AS stopped," else "'' AS workspace,0 AS message_cutoff,0 AS stopped,") ++
             "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
             "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
             "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
