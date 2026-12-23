@@ -1510,7 +1510,7 @@ const Home = struct {
 
     fn finishFailure(run: *Run, answer: @FieldType(store_module.LaneUnit.Result, "failure")) !void {
         defer releaseFailure(run, answer.binding);
-        answer.result catch |err| if (err != error.SupersededByControl) return err;
+        answer.result catch |err| if (err != error.SupersededByControl and err != error.SessionDamaged) return err;
     }
 
     fn releaseFailure(run: *Run, binding: execution.CustodyBinding) void {

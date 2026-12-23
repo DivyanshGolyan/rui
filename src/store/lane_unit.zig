@@ -983,6 +983,13 @@ pub const Unit = struct {
         action: struct { binding: action.ActionAttemptBinding, result: anyerror!action.ActionSettlement },
     };
 
+    fn leftDamaged(u: *Unit, binding: LaunchBinding, result: anyerror!void) anyerror!void {
+        result catch |err| {
+            if (err == error.SessionDamaged) u.lane.dropDamaged(binding.session(), err, "model failure save");
+            return err;
+        };
+    }
+
     fn leavingDamaged(u: *Unit, prep: *Preparation, result: anyerror!void) anyerror!void {
         result catch |err| {
             if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
@@ -1022,7 +1029,7 @@ pub const Unit = struct {
             const terminal: *Terminal = @fieldParentPtr("node", u.failures.popFirst().?);
             defer Terminal.destroy(&terminal.node);
             return .{ .failure = .{ .binding = terminal.binding(), .result = switch (u.work) {
-                .failure => |*f| f.run.provenAnswer(u.lost()),
+                .failure => |*f| u.leftDamaged(terminal.binding(), f.run.provenAnswer(u.lost())),
                 .action => if (u.retained.members()[0].action.answer.?) |_| {} else |err| err,
                 else => unreachable,
             } } };

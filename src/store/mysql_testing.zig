@@ -5430,6 +5430,34 @@ fn proveTerminal(kind: TerminalCase, drop: Drop) !void {
     try std.testing.expect(reply == .accepted and !storage.isFenced());
 }
 
+test "store.mysql independent lane leaves a damaged Session's model failure and keeps running" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const ref = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "damaged");
+    try testing.submitTestMessage(&storage, &tmp, "before", "before", ref.slice(), "question");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    try surveyIndependent(&unit);
+    var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+    defer prep.deinit();
+    try std.testing.expect(try unit.admit(.message, &prep, 1, null, .{}));
+    try finishIndependent(&unit);
+    const binding = unit.completion().admission.saved[0].permit.binding;
+    try testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{ref.slice()});
+    try unit.queueFailure(std.testing.allocator, .{ .model = .{ .binding = binding, .failure = .{ .uncorrelated = "provider_prepare" }, .disposition = .ordinary, .faults = .{} } });
+    try std.testing.expect(try unit.startFailure());
+    try finishIndependent(&unit);
+    try std.testing.expectError(error.SessionDamaged, unit.completion().failure.result);
+    try std.testing.expect(!storage.isFenced());
+}
+
 pub const HostSchedule = struct {
     pub const admitBash = action_tests.admitTestBash;
     pub const queueBash = action_tests.queueTestBash;

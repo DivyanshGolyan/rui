@@ -578,7 +578,7 @@ pub fn Run(comptime T: type) type {
         pub fn leave(r: *Self, result: Error!T.Result) (Error || error{ CanonicalRollbackFailed, SessionDamaged })!T.Result {
             r.deinit();
             const client = if (@hasDecl(T, "fromClient")) r.t.fromClient() else @hasDecl(T, "client_operation");
-            const outcome = if (client) r.entry.finishRequest(T.Ordinary, r.core.faults, @typeName(T), result) else r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
+            const outcome = if (client or @hasDecl(T, "answers_damaged")) r.entry.finishRequest(T.Ordinary, r.core.faults, @typeName(T), result) else r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
             if (comptime @hasDecl(T, "deinit")) r.t.deinit();
             r.entry.release();
             return outcome;
