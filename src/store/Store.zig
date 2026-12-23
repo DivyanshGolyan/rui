@@ -1349,9 +1349,9 @@ pub const Store = struct {
             var row: configuration_domain.creation_hint.Row = .{ .replay = false, .workspace = workspace.? };
             var found: @import("access.zig").Found = .missing;
             access.readInto(configuration_domain.creation_hint, .{ .key = key, .parent = reference }, &row, &found);
-            return entry.finish(Ordinary.none, creationHintOn(&access, &row, &found));
+            return entry.finishSessionRead(Ordinary.none, "command lookup", creationHintOn(&access, &row, &found));
         }
-        return entry.finish(Ordinary.none, commandExistsOn(&access, key));
+        return entry.finishSessionRead(Ordinary.none, "command lookup", commandExistsOn(&access, key));
     }
 
     fn commandExistsOn(a: anytype, key: []const u8) !bool {
@@ -1397,7 +1397,7 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, read.run(&access));
+        return entry.finishSessionRead(Ordinary.none, "preflight read", read.run(&access));
     }
 
     pub const PreflightRead = struct {
@@ -1464,7 +1464,7 @@ pub const Store = struct {
         defer entry.release();
         var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
         defer access.deinit();
-        return entry.finish(error{ SessionNotFound, OutOfMemory }, readSkillsOn(&access, allocator, session, out));
+        return entry.finishSessionRead(error{ SessionNotFound, OutOfMemory }, "skills read", readSkillsOn(&access, allocator, session, out));
     }
 
     fn readSkillsOn(a: anytype, allocator: std.mem.Allocator, session: []const u8, out: *SkillsState) !void {
@@ -1494,7 +1494,7 @@ pub const Store = struct {
         defer entry.release();
         var access: Access(.read, error{SessionNotFound}) = .open(&entry);
         defer access.deinit();
-        return entry.finish(error{SessionNotFound}, readAgentsMdOn(&access, session, query));
+        return entry.finishSessionRead(error{SessionNotFound}, "AGENTS.md read", readAgentsMdOn(&access, session, query));
     }
 
     fn readAgentsMdOn(a: anytype, session: []const u8, query: *AgentsMdQuery) !void {
@@ -1515,7 +1515,7 @@ pub const Store = struct {
         defer entry.release();
         var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
         defer access.deinit();
-        return entry.finish(error{ SessionNotFound, OutOfMemory }, readAgentsMdLatestOn(&access, arena, session));
+        return entry.finishSessionRead(error{ SessionNotFound, OutOfMemory }, "AGENTS.md read", readAgentsMdLatestOn(&access, arena, session));
     }
 
     fn readAgentsMdLatestOn(a: anytype, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
@@ -1600,6 +1600,7 @@ pub const Store = struct {
             .receipt = receipt,
             .import_step = import_step,
         }, faults) catch |err| {
+            if (err == error.SessionDamaged) return .session_damaged;
             if (self.lanes().len == 1) {
                 stderr.print("rui: Store configure transition failed: {s}{f}\n", .{ @errorName(err), self.bind().engine.lastError() });
             } else stderr.print("rui: Store configure transition failed: {s}\n", .{@errorName(err)});
@@ -1728,6 +1729,7 @@ pub const Store = struct {
         };
         self.mail.submit_message(self, dispatch, input, faults) catch |err| switch (err) {
             error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
+            error.SessionDamaged => return .session_damaged,
             else => return .infrastructure_failure,
         };
         return reply;
@@ -1743,7 +1745,7 @@ pub const Store = struct {
             var cancel_batch: command_domain.CancellationBatch = undefined;
             var job: Mutation(command_domain.StopSession) = .{ .input = .ofStop(command, &cancel_batch), .faults = faults };
             const session = command.session.slice();
-            if (self.bindToRef(session).post(&job.loan, session, .direct) catch return .infrastructure_failure) return job.reply;
+            if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionStopReply, err)) return job.reply;
         }
         return self.queue().write(stopSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
@@ -1754,7 +1756,7 @@ pub const Store = struct {
         faults: Faults,
     ) SessionStopReply {
         var cancel_batch: command_domain.CancellationBatch = undefined;
-        const result = transition.apply(lane, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch return .infrastructure_failure;
+        const result = transition.apply(lane, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch |err| return commandFailure(SessionStopReply, err);
         return noteControl(lane, result);
     }
 
@@ -1763,7 +1765,7 @@ pub const Store = struct {
     }
 
     fn retrySessionHeld(lane: *Lane, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
-        return transition.apply(lane, command_domain.SaveSessionControl(.session_retry), .{ .command = command }, faults) catch .infrastructure_failure;
+        return transition.apply(lane, command_domain.SaveSessionControl(.session_retry), .{ .command = command }, faults) catch |err| commandFailure(SessionRetryReply, err);
     }
 
     pub fn pinSession(self: *Store, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
@@ -1771,7 +1773,7 @@ pub const Store = struct {
     }
 
     fn pinSessionHeld(lane: *Lane, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return transition.apply(lane, command_domain.SaveSessionControl(.session_pin), .{ .command = command }, faults) catch .infrastructure_failure;
+        return transition.apply(lane, command_domain.SaveSessionControl(.session_pin), .{ .command = command }, faults) catch |err| commandFailure(SessionPinReply, err);
     }
 
     pub fn archiveSession(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
@@ -1780,14 +1782,14 @@ pub const Store = struct {
             var cancel_batch: command_domain.CancellationBatch = undefined;
             var job: Mutation(command_domain.ArchiveSession) = .{ .input = .{ .command = command, .scratch = &cancel_batch }, .faults = faults };
             const session = command.session.slice();
-            if (self.bindToRef(session).post(&job.loan, session, .direct) catch return .infrastructure_failure) return job.reply;
+            if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionArchiveReply, err)) return job.reply;
         }
         return self.queue().write(archiveSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
 
     fn archiveSessionHeld(lane: *Lane, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
         var cancel_batch: command_domain.CancellationBatch = undefined;
-        return noteControl(lane, transition.apply(lane, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch .infrastructure_failure);
+        return noteControl(lane, transition.apply(lane, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch |err| commandFailure(SessionArchiveReply, err));
     }
 
     pub fn interruptModel(
@@ -1799,7 +1801,7 @@ pub const Store = struct {
         if (self.lanes().len > 1) {
             var job: Mutation(command_domain.InterruptModel) = .{ .input = .{ .command = command }, .faults = faults };
             const session = command.session.slice();
-            if (self.bindToRef(session).post(&job.loan, session, .direct) catch return .infrastructure_failure) return job.reply;
+            if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(ModelInterruptionReply, err)) return job.reply;
         }
         return self.queue().write(interruptModelHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
@@ -1809,7 +1811,7 @@ pub const Store = struct {
         command: *const command_input.ModelInterruptionCommand,
         faults: Faults,
     ) ModelInterruptionReply {
-        return noteControl(lane, transition.apply(lane, command_domain.InterruptModel, .{ .command = command }, faults) catch .infrastructure_failure);
+        return noteControl(lane, transition.apply(lane, command_domain.InterruptModel, .{ .command = command }, faults) catch |err| commandFailure(ModelInterruptionReply, err));
     }
 
     pub fn decidePermission(
@@ -1833,14 +1835,14 @@ pub const Store = struct {
             var job: Mutation(command_domain.DecidePermission) = .{ .input = input, .faults = faults };
             const session = command.session.slice();
             if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| {
-                if (err != error.PermissionRedirect) return .infrastructure_failure;
+                if (err != error.PermissionRedirect) return commandFailure(PermissionDecisionReply, err);
                 const target = job.input.ownerRef();
                 var redirected: Mutation(command_domain.DecidePermission) = .{ .input = job.input, .faults = faults };
-                if (self.bindToRef(target).post(&redirected.loan, target, .direct) catch false) return redirected.reply;
+                if (self.bindToRef(target).post(&redirected.loan, target, .direct) catch |redirect_err| return commandFailure(PermissionDecisionReply, redirect_err)) return redirected.reply;
                 return .infrastructure_failure;
             }) return job.reply;
         }
-        input.target = self.permissionTarget(command) catch return .infrastructure_failure;
+        input.target = self.permissionTarget(command) catch |err| return commandFailure(PermissionDecisionReply, err);
         return self.queue().write(decidePermissionHeld, self.bindToRef(command_domain.DecidePermission.Input.ownerRef(&input)), .{ input, faults });
     }
 
@@ -1859,11 +1861,11 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, command_domain.permissionTarget(&access, command));
+        return entry.finishSessionRead(Ordinary.none, "permission target read", command_domain.permissionTarget(&access, command));
     }
 
     fn decidePermissionHeld(lane: *Lane, input: command_domain.DecidePermission.Input, faults: Faults) PermissionDecisionReply {
-        return noteControl(lane, transition.apply(lane, command_domain.DecidePermission, input, faults) catch .infrastructure_failure);
+        return noteControl(lane, transition.apply(lane, command_domain.DecidePermission, input, faults) catch |err| commandFailure(PermissionDecisionReply, err));
     }
 
     pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
@@ -1890,13 +1892,13 @@ pub const Store = struct {
     fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
-        const publication = try entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload });
+        const publication = try entry.finishSessionRead(Ordinary.none, "Action value publication", entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload }));
         var publish: action_value.Publish = .{ .input = switch (publication) {
             .answered => |result| return .{ .done = result },
             .publish => |input| input,
         } };
         if (!lane.homes(&publish.input.session)) return .{ .routed = publish.input.session };
-        return .{ .done = try entry.finishTransaction(action_value.Publish.Ordinary, faults, transition.run(&entry, action_value.Publish, &publish, faults)) };
+        return .{ .done = try entry.finishRequest(action_value.Publish.Ordinary, faults, "Action value publication", transition.run(&entry, action_value.Publish, &publish, faults)) };
     }
 
     pub fn backgroundAction(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
@@ -1912,7 +1914,9 @@ pub const Store = struct {
         defer entry.release();
         const Control = action_control_domain.Control;
         var control: Control = .{ .input = .{ .source = source, .scratch = lane.reportScratch(Control.Scratch) } };
-        const result = entry.finishTransaction(Control.Ordinary, faults, transition.run(&entry, Control, &control, faults)) catch @import("../action_control.zig").Reply.infrastructure_failure;
+        const ran = transition.run(&entry, Control, &control, faults);
+        const finished = if (source == .command) entry.finishRequest(Control.Ordinary, faults, "Action decision", ran) else entry.finishTransaction(Control.Ordinary, faults, ran);
+        const result = finished catch |err| commandFailure(Control.Result, err);
         return noteControl(lane, result);
     }
 
@@ -1981,7 +1985,7 @@ pub const Store = struct {
         out.* = .{ .full = .{ .token = null } };
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finishSessionRead(Ordinary.none, command_domain.observeCommand(&access, key, &out.full.observation));
+        try entry.finishSessionRead(Ordinary.none, "command observation", command_domain.observeCommand(&access, key, &out.full.observation));
         const observation = &out.full.observation;
         if (observation.status != .absent and session_id.valid(observation.target.slice())) {
             out.full.token = .{ .instance = self.instance, .generation = generation, .session = observation.target.slice()[0..session_id.bytes].* };
@@ -1997,7 +2001,7 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finishSessionRead(Ordinary.result, command_domain.commandResult(&access, key));
+        return entry.finishSessionRead(Ordinary.result, "command result", command_domain.commandResult(&access, key));
     }
 
     pub fn inspectSession(self: *Store, session_ref: []const u8, out: *SessionObservation) !void {
@@ -2014,7 +2018,7 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finishSessionRead(Ordinary.none, reads_domain.inspectSession(&access, session_ref, out));
+        return entry.finishSessionRead(Ordinary.none, "session read", reads_domain.inspectSession(&access, session_ref, out));
     }
 
     pub fn readDiagnostics(self: *Store, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
@@ -2027,7 +2031,7 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finishSessionRead(Ordinary.page, @import("domain/diagnostic_read.zig").read(&access, request, out));
+        return entry.finishSessionRead(Ordinary.page, "diagnostics read", @import("domain/diagnostic_read.zig").read(&access, request, out));
     }
 
     pub fn activityPage(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !void {
@@ -2049,7 +2053,7 @@ pub const Store = struct {
         var scratch: reads_domain.ActivityQuery.Scratch = undefined;
         var query = lane.activityQuery(job, &scratch) orelse return;
         defer query.deinit();
-        try entry.finishSessionRead(Ordinary.page, transition.run(&entry, reads_domain.ActivityQuery, &query, .{}));
+        try entry.finishSessionRead(Ordinary.page, "activity read", transition.run(&entry, reads_domain.ActivityQuery, &query, .{}));
         lane.host.completeActivity(query.request, query.page, job.query.activity_page.generation);
     }
 
@@ -2134,7 +2138,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finishSessionRead(Ordinary.content, reads_domain.activityTool(&access, request));
+        return entry.finishSessionRead(Ordinary.content, "activity tool read", reads_domain.activityTool(&access, request));
     }
 
     pub fn failedResponseBinding(self: *Store, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
@@ -2146,7 +2150,7 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(error{ContentNotFound}, report_domain.failedResponseBinding(&access, session_ref, operation, attempt_ordinal));
+        return entry.finishSessionRead(error{ContentNotFound}, "failed response read", report_domain.failedResponseBinding(&access, session_ref, operation, attempt_ordinal));
     }
 
     pub fn readSessionReport(self: *Store, session_ref: []const u8, profile: cli_value.ReportProfile, visitor: anytype) !void {
@@ -2193,9 +2197,9 @@ pub const Store = struct {
                         token.* = .{ .instance = self.instance, .generation = generation, .session = session_ref[0..session_id.bytes].* };
                         return false;
                     }
-                    if (watched.damage(err)) |damage| return damage;
+                    if (watched.failed) return err;
                 }
-                try entry.finishCapture(watched.failed, result);
+                try entry.finishSessionRead(Ordinary.none, "report read", result);
                 return true;
             }
         };
@@ -2267,7 +2271,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finishSessionRead(Ordinary.action_read, action_read_domain.actionRead(&access, request, out));
+        return entry.finishSessionRead(Ordinary.action_read, "Action read", action_read_domain.actionRead(&access, request, out));
     }
 
     pub fn actionArguments(self: *Store, session_ref: []const u8, action_id: u64) !ContentReference {
@@ -2288,7 +2292,7 @@ pub const Store = struct {
         if (action_id == 0 or action_id > std.math.maxInt(i64)) return error.ActionNotFound;
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finishSessionRead(Ordinary.action_content, action_domain.actionContent(&access, session_ref, action_id, field));
+        return entry.finishSessionRead(Ordinary.action_content, "Action content read", action_domain.actionContent(&access, session_ref, action_id, field));
     }
 
     pub fn admitNextModelAttempt(self: *Store, faults: Faults) !?AttemptAdmission {
@@ -2566,6 +2570,18 @@ pub const Store = struct {
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
         return self.queue().run(advancePartsPressureHeld, self.bindTo(read.owner()), .{read});
+    }
+
+    pub fn advanceReportPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
+        return self.queue().run(advanceReportPressureHeld, self.bindTo(read.owner()), .{read});
+    }
+
+    fn advanceReportPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
+        const entry = try enter(lane, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finishSessionRead(Ordinary.none, "session report pressure", read.step(&access));
     }
 
     fn advancePartsPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -3124,10 +3140,11 @@ pub const Store = struct {
     fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !transition.Routed(history_import_domain.SealAnswer) {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
-        const facts = try entry.lookup(history_import_domain.SealFacts, import_id) orelse return .{ .done = .import_not_found };
+        const found = entry.lookup(history_import_domain.SealFacts, import_id);
+        const facts = try entry.finishSessionRead(Ordinary.none, "history import seal", found) orelse return .{ .done = .import_not_found };
         if (!lane.homes(&facts.session.ref)) return .{ .routed = facts.session.ref };
         var seal: history_import_domain.Seal = .{ .input = .{ .import_id = import_id, .items = items, .facts = facts } };
-        return .{ .done = try entry.finishTransaction(history_import_domain.Seal.Ordinary, faults, transition.run(&entry, history_import_domain.Seal, &seal, faults)) };
+        return .{ .done = try entry.finishRequest(history_import_domain.Seal.Ordinary, faults, "history import seal", transition.run(&entry, history_import_domain.Seal, &seal, faults)) };
     }
 
     pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
@@ -3188,8 +3205,8 @@ pub const Store = struct {
             .reply = &reply,
             .receipt = null,
             .import_step = &step,
-        }, faults) catch {
-            reply = .infrastructure_failure;
+        }, faults) catch |err| {
+            reply = commandFailure(MessageReply, err);
         };
         return reply;
     }
@@ -3279,7 +3296,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, app_call_steps.heldBy(&access, handle));
+        return entry.finishSessionRead(Ordinary.none, "app call lookup", app_call_steps.heldBy(&access, handle));
     }
 
     fn ScanAnswer(comptime held: anytype) type {
@@ -3510,7 +3527,7 @@ pub const Store = struct {
     }
 
     pub fn requestActionStop(self: *Store, request: *const @import("../command_input.zig").ActionStopCommand, faults: Faults) @import("domain/action_stop.zig").Reply {
-        const result = self.queue().write(stopActionHeld, self.bindTo(request.session.bytes[0..session_id.bytes]), .{ @as(@import("domain/action_stop.zig").Source, .{ .command = request }), faults }) catch return .infrastructure_failure;
+        const result = self.queue().write(stopActionHeld, self.bindTo(request.session.bytes[0..session_id.bytes]), .{ @as(@import("domain/action_stop.zig").Source, .{ .command = request }), faults }) catch |err| return commandFailure(@import("domain/action_stop.zig").Reply, err);
         return result.command;
     }
 
@@ -3779,7 +3796,7 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finishSessionRead(LaneRead.PublicErrors, drivePublic(lane, job, &access));
+        return entry.finishSessionRead(LaneRead.PublicErrors, "content read", drivePublic(lane, job, &access));
     }
 
     fn drivePublic(lane: *Lane, job: *LaneRead, access: *EdgeReadAccess) !void {
@@ -3829,6 +3846,10 @@ pub const Store = struct {
 
     fn controlCommitted(self: *Store) void {
         _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
+    }
+
+    pub fn commandFailure(comptime Reply: type, err: anyerror) Reply {
+        return if (err == error.SessionDamaged) .session_damaged else .infrastructure_failure;
     }
 
     pub fn noteControl(lane: *Lane, reply: anytype) @TypeOf(reply) {
@@ -4607,6 +4628,10 @@ pub const LaneRead = struct {
                         else => unreachable,
                     }
                     return .{ .round = .facts };
+                } else switch (t.job.query) {
+                    .held_call => |*lookup| _ = try lookup.result(),
+                    .publication => |*lookup| _ = try lookup.forHome(),
+                    else => {},
                 },
                 .catalog => |read| if (try read.next(r)) return .{ .round = .catalog },
                 .observe => |read| if (try read.step(t.db.io, r)) return .{ .round = .observe },
@@ -4771,9 +4796,9 @@ pub const LaneLoan = struct {
                 const report: *session_report_read.CurrentPage = @fieldParentPtr("loan", pre.caller);
                 const result = report.advance(&pre.reader, pre, .reply);
                 if (report.visitorFailed()) return result;
-                return pre.entry.finishSessionRead(error{ OutOfMemory, ReportScratchExhausted }, result);
+                return pre.entry.finishSessionRead(error{ OutOfMemory, ReportScratchExhausted }, "report read", result);
             }
-            try pre.entry.finish(error{}, pre.reader.receiveRound());
+            try pre.entry.finishSessionRead(error{}, "client read", pre.reader.receiveRound());
             return true;
         }
 
@@ -6057,7 +6082,7 @@ pub const CorpusVisit = enum {
 
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
-        error.CorruptStore => true,
+        error.CorruptStore, error.SessionDamaged => true,
         error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts => !Ordinary.contains(Expected, err),
         else => false,
     };
@@ -6093,7 +6118,7 @@ pub const Entry = struct {
             }
         };
         var read: Read = .{ .query = .{ .input = input } };
-        return self.finish(Ordinary.none, transition.run(self, Read, &read, .{}));
+        return transition.run(self, Read, &read, .{});
     }
 
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {
@@ -6115,16 +6140,27 @@ pub const Entry = struct {
         };
     }
 
+    pub fn finishRequest(self: Entry, comptime Expected: type, faults: Faults, request: []const u8, result: anytype) Transaction(@TypeOf(result)) {
+        const Result = @TypeOf(result);
+        return result catch |err| {
+            rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
+            return self.finishSessionRead(Expected, request, @as(Result, err));
+        };
+    }
+
     pub fn finishRead(self: Entry, comptime T: type, query: *const T, result: anytype) SessionRead(@TypeOf(result)) {
         comptime std.debug.assert(T.commit == .none);
         if (@hasDecl(T, "storeWideDamage") and query.storeWideDamage()) return self.finish(T.Ordinary, result);
-        return self.finishSessionRead(T.Ordinary, result);
+        return self.finishSessionRead(T.Ordinary, @typeName(T), result);
     }
 
-    pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
+    pub fn finishSessionRead(self: Entry, comptime Expected: type, request: []const u8, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
-            if (sessionDamaged(Expected, err)) return error.SessionDamaged;
+            if (sessionDamaged(Expected, err)) {
+                stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ request, @errorName(err) });
+                return error.SessionDamaged;
+            }
             return self.finish(Expected, @as(Result, err));
         }
     }
@@ -6186,7 +6222,7 @@ pub const Entry = struct {
 
     fn Transaction(comptime Result: type) type {
         const info = @typeInfo(Result).error_union;
-        return (info.error_set || error{CanonicalRollbackFailed})!info.payload;
+        return (info.error_set || error{ CanonicalRollbackFailed, SessionDamaged })!info.payload;
     }
 };
 

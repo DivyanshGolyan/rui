@@ -1778,12 +1778,13 @@ pub fn runAs(a: anytype, comptime failed: anytype) (RunError(@TypeOf(a.*)) || @T
 pub fn runNamed(a: anytype, comptime named: anytype, comptime otherwise: anytype) (RunError(@TypeOf(a.*)) || NamedErrors(named) || @TypeOf(otherwise))!void {
     a.run() catch |err| {
         if (err != error.StatementFailed) return err;
-        return failedName(a, named) orelse otherwise;
+        const name = failedName(a, named) orelse otherwise;
+        return if (name == error.CorruptStore) err else name;
     };
 }
 
-pub fn failedName(a: anytype, comptime named: anytype) ?NamedErrors(named) {
-    inline for (named) |pair| if (a.failedOn(pair[0])) return pair[1];
+pub fn failedName(a: anytype, comptime named: anytype) ?(NamedErrors(named) || error{StatementFailed}) {
+    inline for (named) |pair| if (a.failedOn(pair[0])) return if (pair[1] == error.CorruptStore) error.StatementFailed else pair[1];
     return null;
 }
 

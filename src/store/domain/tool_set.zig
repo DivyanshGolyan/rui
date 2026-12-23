@@ -205,6 +205,9 @@ pub const AppSaving = SavingRecordsOf(app_tools.max_records);
 
 pub const SaveHostToolSet = struct {
     pub const client_operation = .import_tools;
+    pub fn fromClient(t: *const SaveHostToolSet) bool {
+        return !t.input.point;
+    }
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.paged}, .records = .{.branch}, .claim = .{.branch}, .members = .{.paged} });
     pub const round_budget = 1;

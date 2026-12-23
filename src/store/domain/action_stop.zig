@@ -7,7 +7,6 @@ const store = @import("../Store.zig");
 const command = @import("command.zig");
 const command_input = @import("../../command_input.zig");
 const session_id = @import("../../session_id.zig");
-const Bounded = @import("../../bounded.zig").Bounded;
 const rsql = @import("../rsql.zig");
 const action_read = @import("action_read.zig");
 const rules = @import("../rules/rule.zig");
@@ -37,12 +36,7 @@ const save = rsql.Write(.{
     .Args = struct { key: []const u8, model: u64, target: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
-const receiver = rsql.Read(.{
-    .sql = "SELECT session_ref FROM session WHERE session_ref=?1",
-    .Args = struct { session: []const u8 },
-    .Row = struct { session_ref: Bounded(session_id.max_reference_bytes) },
-    .cardinality = .optional,
-});
+const receiver = @import("action_control.zig").target;
 const saved_request = rsql.Read(.{
     .sql = "SELECT action_id,resolution_position FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
@@ -81,6 +75,9 @@ pub const Stop = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn fromClient(t: *const Stop) bool {
+        return t.input.source == .command;
+    }
     pub fn owner(t: *const Stop) transition.Owner {
         return switch (t.input.source) {
             .model => |model| .{ .session = model.binding.session },

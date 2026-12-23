@@ -28,6 +28,7 @@ pub const Reply = union(enum) {
     accepted: struct { replayed: bool, action_id: u64, selection: Selection },
     rejected: struct { replayed: bool, code: Rejection },
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 
@@ -51,6 +52,7 @@ pub const StopReply = union(enum) {
     accepted: struct { replayed: bool, action_id: u64, resolution: ?u64 },
     rejected: struct { replayed: bool, code: Rejection },
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 

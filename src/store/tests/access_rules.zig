@@ -78,7 +78,7 @@ test "Store entry points queue and fence only through canonical access" {
         if (std.mem.eql(u8, file.name, "Store.zig")) {
             const read = source[std.mem.indexOf(u8, source, "pub const LaneLoan = struct {").?..];
             const owner = read[0..std.mem.indexOf(u8, read, "\n    };").?];
-            inline for (.{ "pre.entry = try enter(lane, ", "pre.entry.finish(", "pre.entry.finishSessionRead(", "pre.entry.release()" }) |step| {
+            inline for (.{ "pre.entry = try enter(lane, ", "pre.entry.finishSessionRead(error{}", "pre.entry.finishSessionRead(error{ OutOfMemory, ", "pre.entry.release()" }) |step| {
                 try std.testing.expectEqual(1, std.mem.count(u8, owner, step));
             }
         }
