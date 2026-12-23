@@ -4316,6 +4316,26 @@ test "cold replay requires the compaction entry for its returned effort" {
     try std.testing.expectError(error.SessionDamaged, prepareMemoForTesting(&setup, binding, null, .{}));
 }
 
+test "a returned update without settings changes no effort, and only an empty one is left out" {
+    for ([_]struct { []const u8, usize }{ .{ "", 0 }, .{ ",\"id\":\"cfg\"", 1 }, .{ ",\"status\":\"completed\"", 1 } }) |case| {
+        const fields, const replayed = case;
+        var setup: PreparationTestSetup = undefined;
+        try setup.init();
+        defer setup.close();
+        var buffer: [512]u8 = undefined;
+        const stream = try std.fmt.bufPrint(&buffer, "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"summary\"}}}}\n\n" ++
+            "data: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{{\"type\":\"configuration_update\"{s}}}}}\n\n" ++
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}}}\n\n", .{fields});
+        _ = try compactWithEffort(&setup, .@"openai-responses/2", .low, stream);
+        const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        const request = try prepareMemoForTesting(&setup, binding, null, .{});
+        defer std.testing.allocator.free(request.bytes);
+        try std.testing.expectEqual(1, std.mem.count(u8, request.bytes, "\"encrypted_content\":\"summary\""));
+        try std.testing.expectEqual(replayed, std.mem.count(u8, request.bytes, "configuration_update"));
+        try std.testing.expectEqual(1, std.mem.count(u8, request.bytes, "\"effort\":\"low\""));
+    }
+}
+
 test "cold replay omits a deleted update and its effort together" {
     for ([_]bool{ true, false }) |payload| {
         var setup: PreparationTestSetup = undefined;
