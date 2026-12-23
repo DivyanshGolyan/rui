@@ -158,6 +158,7 @@ pub const max_pieces = 8;
 
 pub const Pieces = struct {
     len: u8,
+    input_index: ?u32 = null,
     items: [max_pieces]Piece = undefined,
 
     pub fn literal(self: *Pieces, bytes: []const u8) void {

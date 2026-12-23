@@ -64,8 +64,8 @@ fn Responses(comptime version: responses.Version) type {
             return version.declaresTools();
         }
 
-        pub fn effortChangeRefused(scratch: *const responses.ClassifyScratch, status: u16, body: []const u8) bool {
-            return version.compacts() and !version.codec().clientClock() and responses.effortChangeRefused(scratch, status, body);
+        pub fn effortChangeRefused(scratch: *const responses.ClassifyScratch, status: u16, body: []const u8, effort_input: ?u32) bool {
+            return version.compacts() and !version.codec().clientClock() and responses.effortChangeRefused(scratch, status, body, effort_input);
         }
     };
 }
@@ -216,9 +216,9 @@ pub fn classify(codec: Codec, scratch: *ClassifyScratch, body: []const u8, out: 
     }
 }
 
-pub fn effortChangeRefused(codec: Codec, scratch: *const ClassifyScratch, status: u16, body: []const u8) bool {
+pub fn effortChangeRefused(codec: Codec, scratch: *const ClassifyScratch, status: u16, body: []const u8, effort_input: ?u32) bool {
     return switch (codec) {
-        inline else => |tag| module(tag).effortChangeRefused(&@field(scratch, @tagName(tag)), status, body),
+        inline else => |tag| module(tag).effortChangeRefused(&@field(scratch, @tagName(tag)), status, body, effort_input),
     };
 }
 

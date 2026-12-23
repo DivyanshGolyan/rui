@@ -33,7 +33,7 @@ pub const ProviderFailure = struct {
     }
 };
 
-pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, body: std.Io.File, length: u64, status: u16, rules: []const connection.RefusalRule, failure: *ProviderFailure) execution.ErrorResponse {
+pub noinline fn classify(decode: *Decode, codec: protocol.Codec, effort_input: ?u32, io: std.Io, body: std.Io.File, length: u64, status: u16, rules: []const connection.RefusalRule, failure: *ProviderFailure) execution.ErrorResponse {
     failure.clear();
     if (status < 400 or status >= 600) return .ordinary;
     const bytes = pages.mapReadOnly(io, body, length) catch |err| return .{ .unreadable = switch (err) {
@@ -48,7 +48,7 @@ pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, bod
         .status = status,
         .bytes = bytes,
         .rules = rules,
-        .effort_change_refused = codecs.effortChangeRefused(codec, &decode.classify, status, bytes),
+        .effort_change_refused = codecs.effortChangeRefused(codec, &decode.classify, status, bytes, effort_input),
         .found = found,
     });
     failure.refusal = verdict.refusal;
@@ -862,6 +862,7 @@ const Transcript = struct {
 
     fn recordItem(self: *Transcript, records: *ItemRecords, id: [32]u8, metadata: ?*output_format.OutputMetadataWriter) !void {
         self.item(records.kind, id, records.item.answer_phase, records.item.cut);
+        if (records.item.returned_effort) |effort| self.hash.update(&.{@backingInt(effort)});
         while (try records.next()) |record| {
             switch (record.tag) {
                 .name, .call_id, .arguments => self.hash.update(&record.content_digest),
@@ -1328,7 +1329,7 @@ fn classifyForTesting(tmp: *std.testing.TmpDir, codec: protocol.Codec, body: []c
     const file = try tmp.dir.createFile(std.testing.io, "error-body", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
     try file.writeStreamingAll(std.testing.io, body);
-    out.response = classify(&testing_decode, codec, std.testing.io, file, length, status, &.{}, &out.failure);
+    out.response = classify(&testing_decode, codec, null, std.testing.io, file, length, status, &.{}, &out.failure);
 }
 
 fn repeat(comptime text: []const u8, comptime count: usize) []const u8 {
@@ -2013,6 +2014,20 @@ test "terminal output agrees on which message answers" {
     defer tmp.cleanup();
     _ = try validateTestingSse(&tmp, stream ++ first ++ "\"partial_answer\"}," ++ second ++ "\"final_\\u0061nswer\"}]}}\n\n", 4096);
     try expectValidationError(error.ContradictoryProviderOutput, validateTestingSse(&tmp, stream ++ first ++ "\"final_answer\"}," ++ second ++ "\"commentary\"}]}}\n\n", 4096));
+}
+
+test "terminal output agrees on decoded returned effort with or without an item ID" {
+    const anchor = "{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"summary\"}";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "", "\"id\":\"cfg\"," }) |id| {
+        const update = "{\"type\":\"configuration_update\"," ++ id ++ "\"reasoning\":{\"effort\":\"";
+        const stream = "data: " ++ testing_item_event ++ anchor ++ "}\n\n" ++
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" ++ update ++ "high\"}}}\n\n" ++
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[" ++ anchor ++ "," ++ update;
+        _ = try validateTestingOperation(&tmp, stream ++ "h\\u0069gh\"}}]}}\n\n", 4096, .compaction);
+        try expectValidationError(error.ContradictoryProviderOutput, validateTestingOperation(&tmp, stream ++ "low\"}}]}}\n\n", 4096, .compaction));
+    }
 }
 
 test "terminal output agrees on decoded fields and ordered parts" {

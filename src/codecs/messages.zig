@@ -100,10 +100,7 @@ pub fn declaresTools() bool {
     return false;
 }
 
-pub fn effortChangeRefused(scratch: *const ClassifyScratch, status: u16, body: []const u8) bool {
-    _ = scratch;
-    _ = status;
-    _ = body;
+pub fn effortChangeRefused(_: *const ClassifyScratch, _: u16, _: []const u8, _: ?u32) bool {
     return false;
 }
 
@@ -147,7 +144,7 @@ pub const Encoder = struct {
     digits: [10]u8 = undefined,
 
     pub fn encodeItem(self: *Encoder, header: *const codec_abi.ItemHeader, out: *codec_abi.Pieces) error{Declined}!void {
-        out.len = 0;
+        out.* = .{ .len = 0 };
         switch (header.item) {
             .settings => |*settings| {
                 if (settings.output_limit == 0) return error.Declined;

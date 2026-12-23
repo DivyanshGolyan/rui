@@ -62,9 +62,7 @@ pub fn outputSchemaRejection(structured: bool, source_length: u64) ?output_decod
     };
 }
 
-pub fn interpretErrorResponse(decode: *output_decode.Decode, codec: protocol.Codec, io: std.Io, source: std.Io.File, length: u64, status: u16, rules: []const connection.RefusalRule, provider_failure: *output_decode.ProviderFailure) execution.ErrorResponse {
-    return output_decode.classify(decode, codec, io, source, length, status, rules, provider_failure);
-}
+pub const interpretErrorResponse = output_decode.classify;
 
 var testing_decode: output_decode.Decode = undefined;
 
@@ -86,7 +84,7 @@ test "quota reset survives permanent HTTP refusals despite retry hints" {
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, bytes);
         for ([_]u16{ 429, 403 }) |status| {
-            const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, bytes.len, status, &.{}, output_decode.testingProviderFailure());
+            const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", null, std.testing.io, file, bytes.len, status, &.{}, output_decode.testingProviderFailure());
             const decision = execution.transferDecision(.{ .transport_finished = .{
                 .disposition = if (status == 429) .temporary_http else .permanent_http,
                 .http_status = status,
@@ -122,7 +120,7 @@ test "a connection's refusal rules read a refused request by status and body tex
         const file = try tmp.dir.createFile(std.testing.io, "refused", .{ .read = true });
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, case.body);
-        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.body.len, case.status, &rules, output_decode.testingProviderFailure());
+        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", null, std.testing.io, file, case.body.len, case.status, &rules, output_decode.testingProviderFailure());
         const decision = execution.transferDecision(.{ .transport_finished = .{ .disposition = .permanent_http, .http_status = case.status } }, response, null);
         var actual: [96]u8 = undefined;
         if (case.code) |expected| {
@@ -167,14 +165,14 @@ test "HTTP 429 quota authority requires an exact valid code but not reset metada
         const file = try tmp.dir.createFile(std.testing.io, "quota-authority", .{ .read = true });
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, case.bytes);
-        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.bytes.len, 429, &.{}, output_decode.testingProviderFailure());
+        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", null, std.testing.io, file, case.bytes.len, 429, &.{}, output_decode.testingProviderFailure());
         const failure = execution.transferDecision(.{ .transport_finished = .{
             .disposition = .temporary_http,
             .http_status = 429,
         } }, response, null).fail;
         try std.testing.expectEqual(case.permanent, failure.kind == .permanent);
         if (case.permanent and !case.plan) try std.testing.expectEqual(case.reset, failure.quota.?.resets_at);
-        try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.bytes.len, 200, &.{}, output_decode.testingProviderFailure()) == .ordinary);
+        try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", null, std.testing.io, file, case.bytes.len, 200, &.{}, output_decode.testingProviderFailure()) == .ordinary);
     }
 }
 
@@ -350,7 +348,7 @@ test "EXR-67 provider error bodies in the corpus classify by their kind" {
                 const file = try tmp.dir.createFile(std.testing.io, "provider-error-corpus", .{ .read = true });
                 defer file.close(std.testing.io);
                 try file.writeStreamingAll(std.testing.io, entry.body);
-                const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, entry.body.len, entry.status, &.{}, output_decode.testingProviderFailure());
+                const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", null, std.testing.io, file, entry.body.len, entry.status, &.{}, output_decode.testingProviderFailure());
                 const outcome = try transport_policy.outcome(.{ .cause = .complete, .status = entry.status });
                 const decision = execution.transferDecision(outcome, response, null);
                 try std.testing.expectEqual(expected_kind, decision.fail.kind);
@@ -378,9 +376,9 @@ test "provider interpretation closes failure variants without granting settlemen
     const file = try tmp.dir.createFile(std.testing.io, "response", .{ .read = true });
     defer file.close(std.testing.io);
     try file.writeStreamingAll(std.testing.io, overflow);
-    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, overflow.len, 400, &.{}, output_decode.testingProviderFailure()) == .context_overflow);
-    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, overflow.len, 200, &.{}, output_decode.testingProviderFailure()) == .ordinary);
-    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, overflow.len + 1, 503, &.{}, output_decode.testingProviderFailure()) == .unreadable);
+    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", null, std.testing.io, file, overflow.len, 400, &.{}, output_decode.testingProviderFailure()) == .context_overflow);
+    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", null, std.testing.io, file, overflow.len, 200, &.{}, output_decode.testingProviderFailure()) == .ordinary);
+    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", null, std.testing.io, file, overflow.len + 1, 503, &.{}, output_decode.testingProviderFailure()) == .unreadable);
     var root: [protocol.max_store_bytes]u8 = undefined;
     const root_length = try tmp.dir.realPath(std.testing.io, &root);
     const item = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n";
@@ -1161,6 +1159,7 @@ pub const Preparation = struct {
         self.page.expectTools(if (codecs.declaresTools(codec)) .declared else .all);
         self.carry = codecs.initialCarry(codec, effortOf(self.settings.starting_effort));
         self.encoder = codecs.resumeFrom(self.carry);
+        self.request.effort_input = null;
         codecs.requestHeaders(codec, self.loadSettingsItem(), &self.request.headers);
         self.state.stage = .history_validation;
     }
@@ -1447,6 +1446,7 @@ pub const Preparation = struct {
         if (self.state.faults.codec_declines == kind)
             self.item = .{ .item = .{ .output_part = .{ .array = .summary, .kind = .opaque_block } }, .handles = 0b1 };
         codecs.encodeItem(&self.encoder, &self.item, &self.pieces) catch return error.CodecDeclined;
+        if (kind == .effort_update) self.request.effort_input = self.pieces.input_index;
         if (kind.endsElement()) self.carry = codecs.carryOf(&self.encoder);
         self.state.piece = 0;
     }
@@ -4905,7 +4905,7 @@ test "request preparation cancels inside schema and replay emissions" {
     }
 }
 
-const MemoPrepared = struct { bytes: []u8, copied: usize };
+const MemoPrepared = struct { bytes: []u8, copied: usize, effort_input: ?u32 };
 
 fn prepareMemoForTesting(setup: *PreparationTestSetup, binding: store.AttemptBinding, memos: ?*history_memo.Table, faults: PreparationFaults) !MemoPrepared {
     return prepareMemoWithAllowanceForTesting(setup, binding, memos, faults, 7);
@@ -4928,6 +4928,7 @@ fn prepareMemoWithAllowanceForTesting(setup: *PreparationTestSetup, binding: sto
             .failed => |err| return err,
         }
     };
+    const effort_input = request.effort_input;
     const bytes = bytes: {
         defer request.deinit(std.testing.io, preparation.writer.budget);
         const bytes = try std.testing.allocator.alloc(u8, @intCast(request.length));
@@ -4938,7 +4939,7 @@ fn prepareMemoWithAllowanceForTesting(setup: *PreparationTestSetup, binding: sto
     };
     errdefer std.testing.allocator.free(bytes);
     try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
-    return .{ .bytes = bytes, .copied = @intCast(preparation.memoCopied()) };
+    return .{ .bytes = bytes, .copied = @intCast(preparation.memoCopied()), .effort_input = effort_input };
 }
 
 fn expectMemoRebuildEqual(setup: *PreparationTestSetup, binding: store.AttemptBinding, memos: *history_memo.Table, faults: PreparationFaults) !usize {
@@ -5235,10 +5236,17 @@ test "Operation effort emission and refused restoration agree after a compaction
         defer parsed.deinit();
         var effective = parsed.value.object.get("reasoning").?.object.get("effort").?.string;
         var updates: usize = 0;
-        for (requestHistory(parsed.value)) |item| {
+        for (parsed.value.object.get("input").?.array.items, 0..) |item, index| {
             const reasoning = item.object.get("reasoning") orelse continue;
             effective = reasoning.object.get("effort").?.string;
             updates += 1;
+            var buffer: [128]u8 = undefined;
+            const body = try std.fmt.bufPrint(&buffer, "{{\"error\":{{\"code\":\"unsupported_value\",\"param\":\"input[{d}].reasoning.effort\"}}}}", .{index});
+            const file = try setup.tmp.dir.createFile(std.testing.io, "refusal", .{ .read = true });
+            defer file.close(std.testing.io);
+            try file.writeStreamingAll(std.testing.io, body);
+            const classified = interpretErrorResponse(&testing_decode, codec, prepared.effort_input, std.testing.io, file, body.len, 400, &.{}, output_decode.testingProviderFailure());
+            try std.testing.expectEqual(updates > @intFromBool(returned != null), classified == .effort_change_refused);
         }
         const emitted: usize = @intFromBool(!std.mem.eql(u8, chosen, returned orelse "low"));
         try std.testing.expectEqual(emitted + @intFromBool(returned != null), updates);
@@ -5327,9 +5335,21 @@ test "Persistent keeps the same local clock through two compactions on every Ope
             try std.testing.expectEqual(updates, std.mem.count(u8, request.bytes, "configuration_update"));
             try std.testing.expectEqual(@as(usize, if (index < 2) 1 else 2), std.mem.count(u8, request.bytes, "\"effort\":\"disabled\""));
             var anchors: usize = 0;
+            var hosted_clock = false;
             for (items) |item| if (item.object.get("type")) |kind| {
                 if (std.mem.eql(u8, kind.string, "compaction")) anchors += 1;
+                if (!std.mem.eql(u8, kind.string, "configuration_update")) continue;
+                const changes = (item.object.get("tools") orelse continue).object;
+                if (changes.get("add")) |added| for (added.array.items) |tool| {
+                    if (std.mem.eql(u8, tool.object.get("definition").?.object.get("type").?.string, "clock")) hosted_clock = true;
+                };
+                if (changes.get("remove")) |removed| for (removed.array.items) |tool| {
+                    try std.testing.expect(hosted_clock);
+                    try std.testing.expectEqualStrings("clock", tool.object.get("type").?.string);
+                    hosted_clock = false;
+                };
             };
+            try std.testing.expect(!hosted_clock);
             try std.testing.expectEqual(@as(usize, @intFromBool(index >= 2)), anchors);
             if (compact) {
                 const stream = if (index == 1) first_update else automaticCompactionForTesting("disabled");
@@ -5463,7 +5483,7 @@ test "a refused effort change retries without the update and later Operations ke
         defer error_body.close(std.testing.io);
         try error_body.writeStreamingAll(std.testing.io, body);
         var provider_failure: output_decode.ProviderFailure = undefined;
-        const classified = interpretErrorResponse(&testing_decode, .@"openai-responses/2", std.testing.io, error_body, body.len, 400, &.{}, &provider_failure);
+        const classified = interpretErrorResponse(&testing_decode, .@"openai-responses/2", refused_request.effort_input, std.testing.io, error_body, body.len, 400, &.{}, &provider_failure);
         const decision = execution.transferDecision(.{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 400 } }, classified, null);
         try std.testing.expectEqual(execution.FailureKind.effort_change_refused, decision.fail.kind);
         try std.testing.expectEqualStrings("unsupported_value", provider_failure.report.code.text.slice());

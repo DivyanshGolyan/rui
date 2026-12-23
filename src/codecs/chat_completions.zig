@@ -44,8 +44,7 @@ pub fn declaresTools() bool {
 pub const ClassifyScratch = responses.ClassifyScratch;
 pub const classify = responses.classify;
 
-pub fn effortChangeRefused(scratch: *const ClassifyScratch, status: u16, body: []const u8) bool {
-    _ = .{ scratch, status, body };
+pub fn effortChangeRefused(_: *const ClassifyScratch, _: u16, _: []const u8, _: ?u32) bool {
     return false;
 }
 
@@ -88,7 +87,7 @@ pub const Encoder = struct {
     item: enum(u8) { none, reasoning, message, call } = .none,
 
     pub fn encodeItem(self: *Encoder, header: *const codec_abi.ItemHeader, out: *codec_abi.Pieces) error{Declined}!void {
-        out.len = 0;
+        out.* = .{ .len = 0 };
         switch (header.item) {
             .settings => {
                 out.literal("{\"model\":\"");
