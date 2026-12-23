@@ -224,12 +224,12 @@ pub const Reply = struct {
     }
 
     fn setContent(self: *Reply, location: store_module.ContentLocation, from: u64, stream: bool, public: bool) !void {
-        if (stream) self.body.content.reader.openStream(location) else self.body.content.reader.open(location);
+        self.body.content.reader.openReply(location, stream);
         self.offset = from;
         const length = if (stream) location.reference.length - from else @min(location.reference.length - from, protocol.content_window_bytes);
         self.end = from + length;
+        try self.fill();
         if (public) {
-            try self.fill();
             const header = try std.fmt.bufPrint(&self.header, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nX-Rui-Content-Bytes: {d}\r\nX-Rui-Next-Offset: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{ length, location.reference.length, self.end });
             self.header_length = header.len;
             self.renew();

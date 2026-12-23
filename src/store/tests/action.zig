@@ -1685,11 +1685,12 @@ test "a Bash cohort member that fails fences the Store and still answers every c
                     action.* = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), arguments);
                     if (i == corrupt) bad_digest = protocol.contentDigest(arguments);
                 }
+                const capacity: action_domain.Capacity = .fromFree(actions.len, true);
+                _ = try storage.dispatchWork(false, capacity);
                 const digest: store_testing.Blob = .{ .bytes = &bad_digest };
                 try store_testing.exec(&storage, "UPDATE content SET form=1 WHERE digest=?1", .{digest});
                 try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND form=1", .{digest}));
-                const capacity: action_domain.Capacity = .fromFree(actions.len, true);
-                _ = try storage.dispatchWork(false, capacity);
+                for (storage.lanes()) |*lane| lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
                 var inputs: [3]action_domain.ActionExecutionInput = undefined;
                 var admissions: Store.BashAdmissions = .{ .outs = &.{ &inputs[0], &inputs[1], &inputs[2] } };
                 try std.testing.expectError(error.CorruptStore, storage.admitBash(capacity, 30_000, .{}, &admissions));

@@ -417,7 +417,12 @@ pub const Cursor = struct {
 pub fn publicValue(row: *const content.content_metadata.Row, owner: ?content_value.Owner) error{CorruptStore}!content_value.Value {
     if (row.private) return error.CorruptStore;
     const identity: content_value.Reference = .{ .length = row.byte_length, .digest = row.digest };
-    return switch (try parts.Form.decode(row.form)) {
+    const form = try parts.Form.decode(row.form);
+    if (form == .bytes and identity.length == 0) {
+        var check: content.DigestCheck = .{};
+        if (!check.absorb(identity, 0, "")) return error.CorruptStore;
+    }
+    return switch (form) {
         .bytes => .{ .text = identity },
         .parts => .{ .parts = .{ .identity = identity, .owner = owner orelse return error.CorruptStore } },
     };

@@ -140,7 +140,7 @@ test "canonical report and Action read failures damage their Session, and a disp
     var blocked_denial: protocol.PermissionDecisionCommand = .{ .action_id = 1 };
     try blocked_denial.key.set("blocked-after-report-failure");
     try blocked_denial.session.set(allocated_session_0.slice());
-    try std.testing.expect(report_store.decidePermission(&blocked_denial, .{}) == .rejected);
+    try std.testing.expect(report_store.decidePermission(&blocked_denial, .{}) == .session_damaged);
 
     var action_tmp = std.testing.tmpDir(.{});
     defer action_tmp.cleanup();

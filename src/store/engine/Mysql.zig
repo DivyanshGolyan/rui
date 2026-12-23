@@ -414,6 +414,7 @@ fn serverError(self: *Mysql, err: wire.mysql.ServerError) Failure {
     if (code == 1213 or code == 1305) self.state.endTransaction();
     return switch (code) {
         1114, 1021 => error.CanonicalStorageFull,
+        1452 => error.MissingReference,
         else => error.StatementFailed,
     };
 }
@@ -497,7 +498,7 @@ pub fn stepRowGuard(self: *Mysql) Failure!bool {
             if (err.code != guard_refused) return failed;
             return false;
         },
-        else => return error.CorruptStore,
+        else => return self.lost(),
     }
 }
 
@@ -727,7 +728,7 @@ fn stepPrepare(self: *Mysql) Failure!void {
             self.state.statement_done = true;
             return self.serverError(err);
         },
-        else => return error.CorruptStore,
+        else => return self.lost(),
     }
 }
 
@@ -803,11 +804,11 @@ pub fn nextRow(self: *Mysql) Failure!bool {
     try self.stepPrepare();
     while (true) switch (try self.next()) {
         .columns => |n| {
-            if (n > self.state.kinds.len) return error.CorruptStore;
+            if (n > self.state.kinds.len) return self.lost();
             self.state.column_count = n;
             for (self.state.kinds[0..n]) |*kind| switch (try self.next()) {
                 .column => |column| kind.* = row_decoder.kindOf(column),
-                else => return error.CorruptStore,
+                else => return self.lost(),
             };
         },
         .row => return true,
@@ -816,12 +817,12 @@ pub fn nextRow(self: *Mysql) Failure!bool {
             return false;
         },
         .err => |err| return self.serverError(err),
-        else => return error.CorruptStore,
+        else => return self.lost(),
     };
 }
 pub fn decodeRow(self: *Mysql, comptime Row: type, row: *Row, heads: ?*rsql.HeadsRead) Failure!void {
     var columns: row_decoder.Columns(Row) = undefined;
-    if (self.state.column_count != columns.kinds.len) return error.CorruptStore;
+    if (self.state.column_count != columns.kinds.len) return self.lost();
     @memcpy(&columns.kinds, self.state.kinds[0..columns.kinds.len]);
     row_decoder.decodeRowSeeing(Row, &columns, self, row, heads) catch |err| switch (err) {
         error.StoreConnectionLost => return error.StoreConnectionLost,
@@ -837,7 +838,7 @@ pub fn stepWrite(self: *Mysql) Failure!u64 {
             return ok.affected_rows;
         },
         .err => |err| return self.serverError(err),
-        else => return error.CorruptStore,
+        else => return self.lost(),
     }
 }
 pub fn endStatement(self: *Mysql) void {

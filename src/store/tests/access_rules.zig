@@ -69,8 +69,8 @@ test "Store entry points queue and fence only through canonical access" {
         if (std.mem.eql(u8, file.name, "lane_unit.zig")) {
             const count = std.mem.count(u8, source, enter);
             try std.testing.expectEqual(4, count);
-            inline for (.{ "b", "retry", "s", "a" }) |owner| {
-                try std.testing.expectEqual(1, std.mem.count(u8, source, owner ++ ".entry.finish("));
+            inline for (.{ "b", "retry", "s", "a" }, .{ "b.entry.finish(", "retry.entry.finish(", "s.entry.finish(", "window.finishRead(a.entry, " }) |owner, finish| {
+                try std.testing.expectEqual(1, std.mem.count(u8, source, finish));
                 try std.testing.expectEqual(1, std.mem.count(u8, source, owner ++ ".entry.release()"));
             }
             continue;
@@ -78,15 +78,18 @@ test "Store entry points queue and fence only through canonical access" {
         if (std.mem.eql(u8, file.name, "Store.zig")) {
             const read = source[std.mem.indexOf(u8, source, "pub const LaneLoan = struct {").?..];
             const owner = read[0..std.mem.indexOf(u8, read, "\n    };").?];
-            inline for (.{ "pre.entry = try enter(lane, ", "pre.entry.finish(", "pre.entry.finishSessionRead(", "pre.entry.release()" }) |step| {
+            inline for (.{ "pre.entry = try Entry.forSession(lane, ", "pre.entry.finishSessionRead(error{}", "pre.entry.finishSessionRead(error{OutOfMemory}", "pre.entry.release()" }) |step| {
                 try std.testing.expectEqual(1, std.mem.count(u8, owner, step));
             }
         }
-        var entries = std.mem.splitSequence(u8, source, enter);
-        _ = entries.next();
-        while (entries.next()) |rest| : (entered += 1) {
-            const body = rest[0 .. std.mem.indexOf(u8, rest, "\n    }\n") orelse rest.len];
-            try std.testing.expect(std.mem.indexOf(u8, body, "entry.finish") != null or std.mem.indexOf(u8, body, ".leave" ++ "(") != null);
+        inline for (.{ enter, "Entry.forSession" ++ "(lane, " }) |acquire| {
+            var entries = std.mem.splitSequence(u8, source, acquire);
+            _ = entries.next();
+            while (entries.next()) |rest| : (entered += 1) {
+                const body = rest[0 .. std.mem.indexOf(u8, rest, "\n    }\n") orelse rest.len];
+                if (std.mem.indexOf(u8, body, "try entry.bindSession(") != null and std.mem.indexOf(u8, body, "return entry;") != null) continue;
+                try std.testing.expect(std.mem.indexOf(u8, body, "entry.finish") != null or std.mem.indexOf(u8, body, ".leave" ++ "(") != null);
+            }
         }
     }
     try std.testing.expectEqual(@as(usize, 5), locks);

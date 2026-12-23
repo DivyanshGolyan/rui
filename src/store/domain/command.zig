@@ -2684,6 +2684,7 @@ pub const ArchiveSession = struct {
                 .unknown_session => .unknown_session,
             } } },
             .conflict => .conflict,
+            .session_damaged => .session_damaged,
             .infrastructure_failure => .infrastructure_failure,
         };
     }
@@ -2819,6 +2820,7 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
         }
         pub const begin: ?rounds.At = .saved;
         pub const Input = struct { command: *const Request };
+        pub const damageOwner = owner;
         pub const Result = spec.Reply;
         pub const Ordinary = store_core.Ordinary.none;
         pub const Guards = error{};

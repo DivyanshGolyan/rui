@@ -40,6 +40,7 @@ pub const ConfigureReply = union(enum) {
     accepted: AcceptedConfiguration,
     rejected: RejectedConfiguration,
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 
@@ -65,10 +66,12 @@ pub const MessageReply = union(enum) {
     rejected: RejectedMessage,
     session_damaged,
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 
 pub fn preparationFailed(comptime Reply: type, fenced: bool, err: anyerror) error{OutOfMemory}!Reply {
+    if (!fenced and err == error.SessionDamaged) return .session_damaged;
     if (!fenced and err == error.OutOfMemory) return error.OutOfMemory;
     return .infrastructure_failure;
 }
@@ -133,6 +136,7 @@ pub const SessionStopReply = union(enum) {
     },
     rejected: struct { replayed: bool, code: mutation_answer.SessionStopRejection },
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 
@@ -140,6 +144,7 @@ pub const ModelInterruptionReply = union(enum) {
     accepted: struct { replayed: bool },
     rejected: struct { replayed: bool, code: mutation_answer.ModelInterruptionRejection },
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 
@@ -152,6 +157,7 @@ pub const SessionArchiveReply = union(enum) {
     },
     rejected: struct { replayed: bool, code: mutation_answer.SessionArchiveRejection },
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 
@@ -159,6 +165,7 @@ pub const SessionPinReply = union(enum) {
     accepted: struct { replayed: bool, pinned: bool },
     rejected: struct { replayed: bool, code: mutation_answer.SessionPinRejection },
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 
@@ -166,6 +173,7 @@ pub const SessionRetryReply = union(enum) {
     accepted: struct { replayed: bool, retry_offer: u64 },
     rejected: struct { replayed: bool, code: mutation_answer.SessionRetryRejection },
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 
@@ -173,6 +181,7 @@ pub const PermissionDecisionReply = union(enum) {
     accepted: struct { replayed: bool },
     rejected: struct { replayed: bool, code: mutation_answer.PermissionDecisionRejection },
     conflict,
+    session_damaged,
     infrastructure_failure,
 };
 
