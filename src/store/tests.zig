@@ -1838,11 +1838,15 @@ fn readOneWork(a: *reads_domain.ReadAccess, out: *report_domain.WorkRead) !void 
 pub fn compareWorkForTesting(storage: *Store, session: []const u8) !CompareWork {
     const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
-    var a: reads_domain.ReadAccess = .open(&entry);
-    defer a.deinit();
     var result: CompareWork = .{ .staged = .{ .session = session }, .one = .{ .session = session }, .status = {} };
-    result.status = report_domain.readWorks(&a, (&result.staged)[0..1]);
-    const one_status: anyerror!void = readOneWork(&a, &result.one);
+    {
+        var staged: reads_domain.ReadAccess = .open(&entry);
+        defer staged.deinit();
+        result.status = report_domain.readWorks(&staged, (&result.staged)[0..1]);
+    }
+    var one: reads_domain.ReadAccess = .open(&entry);
+    defer one.deinit();
+    const one_status: anyerror!void = readOneWork(&one, &result.one);
     if (result.status) |_| {
         try one_status;
         try std.testing.expectEqualDeep(result.staged.inputs, result.one.inputs);
