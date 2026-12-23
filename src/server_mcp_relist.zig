@@ -705,7 +705,7 @@ pub const Relist = struct {
             return .failed;
         };
         const db = store orelse return .listed;
-        store_module.opening.saveHostToolSet(db, &self.publication.?.catalog.offered) catch |err| {
+        self.publication.?.catalog.save(db) catch |err| {
             self.publication.?.discard();
             self.publication = null;
             return err;
