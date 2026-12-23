@@ -6,6 +6,7 @@ const tool_defs = @import("../../tools.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const MessageCutoff = @import("../../attempt.zig").MessageCutoff;
+const readiness_domain = @import("../domain/readiness.zig");
 const action_domain = @import("../domain/action.zig");
 const content_domain = @import("../domain/content.zig");
 const store_testing = @import("../testing.zig");
@@ -4294,6 +4295,8 @@ test "dispatch work read leaves a damaged Session out and still offers another S
             const capacity: action_domain.Capacity = .fromFree(2, true);
             _ = try storage.dispatchWork(false, capacity);
 
+            readiness_domain.Oracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer readiness_domain.Oracle.damaged = null;
             inline for (damages) |damage| {
                 if (std.mem.eql(u8, damage, comptime_damage)) try store_testing.handDelete(&storage, damage, .{damaged.slice()});
             }

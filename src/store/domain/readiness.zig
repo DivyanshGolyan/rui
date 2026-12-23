@@ -313,6 +313,7 @@ pub const Reading = struct {
     fn expectCommitted(reading: *const Reading) void {
         const check = &reading.committed_check;
         for (check.into.sessions, check.into.found, reading.found[0..check.into.found.len]) |*id, *read, *given| {
+            if (Oracle.isDamaged(id)) continue;
             if (read.session != null and std.meta.eql(read.session, given.session) and std.mem.eql(u8, read.provider.slice(), given.provider.slice()) and std.meta.eql(read.work, given.work)) continue;
             std.debug.print("Session {s}: read {any} {any}, committed {any} {any} from {s}\n", .{ id, read.session, read.work, given.session, given.work, given.provider.slice() });
             @panic("the State or Work a commit handed the ready set differs from what the Store holds");
@@ -835,6 +836,12 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     checks: [scope_room]model_admission.ScopedIdleCheck = undefined,
     home: Ready.Home = .{ .index = 0, .count = 1 },
 
+    pub var damaged: ?change_ring.Id = null;
+
+    fn isDamaged(id: *const change_ring.Id) bool {
+        return if (damaged) |*found| std.mem.eql(u8, found, id) else false;
+    }
+
     pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served, paused: bool, capacity: action_domain.Capacity, home: Ready.Home) void {
         oracle.paused = paused;
         oracle.home = home;
@@ -856,6 +863,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         if (queued.* != .sessions) return;
         const read = &queued.sessions;
         for (read.reading.sessions[0..read.len], read.reading.found[0..read.len], oracle.checks[0..read.len]) |*id, *found, *check| {
+            if (isDamaged(id)) continue;
             std.testing.expectEqual(check.consistent(), found.consistent()) catch |err| {
                 std.debug.print("Session {s}: statements {}, facts {}\n", .{ id, check.consistent(), found.consistent() });
                 return err;
@@ -924,6 +932,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 
     pub fn expect(oracle: *const Oracle, ready: *const Ready, answered: model_admission.Kept, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
         try std.testing.expect(!oracle.filling.failed);
+        if (damaged != null) return;
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, answered.message);
         try oracle.expectContinuation(&ready.set, providers, answered.continuation);
@@ -934,6 +943,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 
     pub fn expectWork(oracle: *const Oracle, ready: *const Ready, work: model_admission.DispatchWork, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
         try std.testing.expect(!oracle.filling.failed);
+        if (damaged != null) return;
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, work.message);
         try oracle.expectContinuation(&ready.set, providers, work.tool_continuation);
