@@ -310,6 +310,7 @@ pub const AttemptAdmission = struct {
     permit: DispatchPermit,
     session: change_ring.Id,
     watch: ?attempt.Watch = null,
+    opened_turn: bool = false,
     request_started: bool = false,
 };
 
@@ -2406,6 +2407,7 @@ pub const AdmitModel = struct {
         const batch = try OpeningWrites.collect(&values.opening, values.weighed, head, ids.turn_id, ids.operation_id);
         return .{ .rows = batch.rows, .counts = batch.counts, .effect = {}, .result = .{
             .permit = .{ .binding = batch.opened.binding },
+            .opened_turn = ids.turn_id != null,
             .session = values.opening.session.ref,
             .watch = .{ .session = values.opening.session.ref, .cutoff = values.message_cutoff },
         } };
