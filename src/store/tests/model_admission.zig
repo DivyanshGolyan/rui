@@ -4027,6 +4027,53 @@ test "model admission sets aside the Session whose rows are gone and admits the 
     }.run);
 }
 
+test "model admission sets aside the Session whose history floor cannot be chosen and admits its peer" {
+    try store_testing.forEachEngine(struct {
+        const Missing = enum { conversation_entry, content };
+
+        fn run(case: *store_testing.Case) !void {
+            var wrong: usize = 0;
+            for (std.enums.values(Missing)) |missing| check(case, missing) catch |err| {
+                std.debug.print("missing {t} under a history floor: {t}\n", .{ missing, err });
+                wrong += 1;
+            };
+            try std.testing.expectEqual(0, wrong);
+        }
+
+        fn check(case: *store_testing.Case, missing: Missing) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch {};
+            const session = try configureTestSession(&storage, "floor");
+            const other = try configureTestSessionAsk(&storage, "peer");
+            _ = try DeferredAdmission.failedCompaction(&storage, &tmp, session);
+            try ModelOracle.submit(&storage, &tmp, other, "peer-input", 0);
+            const peer = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, peer, "peer-output", &.{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+            switch (missing) {
+                .conversation_entry => try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{session.slice()}),
+                .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)", .{session.slice()}),
+            }
+            storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var out: [2]ModelOracle.Admission = undefined;
+            var admitted: usize = 0;
+            for (0..8) |_| for (out[0..try storage.admitModels(.tool_continuation, .{}, null, mapped.value, &out)]) |answer| {
+                try std.testing.expect(!std.mem.eql(u8, &answer.session, session.slice()));
+                admitted += 1;
+            };
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, admitted);
+            try std.testing.expect(storage.isDamaged(session.slice()[0..change_ring.id_bytes].*));
+        }
+    }.run);
+}
+
 const LaneState = enum { cold, warm, distrusted, stale };
 
 pub fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
