@@ -56,24 +56,34 @@ pub const Importer = struct {
     request_number: u64,
     faults: store_module.Faults = .{},
 
-    pub fn begin(self: *Importer, command: *const @FieldType(wire_request.Request, "history_import_begin")) !Answer(Begun) {
+    pub fn begin(self: *Importer, command: *const @FieldType(wire_request.Request, "history_import_begin"), client: ?*Client, result: Client.Result) !?Answer(Begun) {
         if (command.transcript_version != import_transcript.version) return .{ .refused = @tagName(Refusal.unsupported_transcript_version) };
-        const answer = self.store.beginHistoryImport(command.session.slice(), .{
-            .system = command.source.system.slice(),
-            .version = command.source.version.slice(),
-            .id = command.source.id.slice(),
-        }, command.transcript_version, self.faults) catch |err| switch (err) {
-            error.InvalidHistoryImport => return .{ .refused = @tagName(Refusal.invalid_source) },
-            else => |remaining| return remaining,
-        };
+        const source: store_module.HistoryImport.Source = .{ .system = command.source.system.slice(), .version = command.source.version.slice(), .id = command.source.id.slice() };
+        if (!source.valid()) return .{ .refused = @tagName(Refusal.invalid_source) };
+        if (client != null and result == .start) {
+            try client.?.importWrite(.import_begin, command.session.slice(), .{ .source = source, .transcript_version = command.transcript_version }, self.faults);
+            return null;
+        }
+        const answer = if (client != null) result.import_begin else try self.store.beginHistoryImport(command.session.slice(), source, command.transcript_version, self.faults);
         return switch (answer) {
             .begun => |begun| .{ .answered = .{ .import_id = begun.import_id, .next_ordinal = begun.next_ordinal, .sealed = begun.sealed } },
             .refused => |reason| .{ .refused = @tagName(reason) },
         };
     }
 
-    pub fn seal(self: *Importer, command: *const @FieldType(wire_request.Request, "history_import_seal")) !Answer(Sealed) {
-        const answer = try self.store.sealHistoryImport(command.import_id, command.item_count, self.faults);
+    pub fn seal(self: *Importer, command: *const @FieldType(wire_request.Request, "history_import_seal"), client: ?*Client, result: Client.Result) !?Answer(Sealed) {
+        const answer = if (client) |request| switch (result) {
+            .start => {
+                try request.submitRead(.{ .import_home = command.import_id });
+                return null;
+            },
+            .import_home => |home| if (home) |facts| {
+                try request.importWrite(.import_seal, &facts.session.ref, .{ .import_id = command.import_id, .items = command.item_count, .facts = facts }, self.faults);
+                return null;
+            } else store_module.HistoryImport.SealAnswer.import_not_found,
+            .import_seal => |saved| saved,
+            else => unreachable,
+        } else try self.store.sealHistoryImport(command.import_id, command.item_count, self.faults);
         return switch (answer) {
             .sealed => .{ .answered = .{ .sealed = true, .landed = command.item_count } },
             .count_mismatch => |mismatch| .{ .answered = .{ .sealed = false, .landed = mismatch.landed } },
@@ -81,31 +91,27 @@ pub const Importer = struct {
         };
     }
 
-    pub fn landItem(self: *Importer, command: *const @FieldType(wire_request.Request, "history_import_item")) !Answer(Landed) {
+    pub fn landItem(self: *Importer, command: *const @FieldType(wire_request.Request, "history_import_item"), client: ?*Client, pending: *?*ItemFlow, result: Client.Result) !?Answer(Landed) {
+        if (pending.*) |flow| return flow.advance(self, client, result);
         if (command.item.length > import_transcript.max_line_bytes) return .{ .refused = @tagName(import_transcript.Refusal.too_large) };
-        const line = try self.allocator.alloc(u8, @intCast(command.item.length));
-        defer self.allocator.free(line);
+        var memory: std.heap.ArenaAllocator = .init(self.allocator);
+        defer memory.deinit();
+        const arena = if (client) |request| request.arena() else memory.allocator();
+        const line = try arena.alloc(u8, @intCast(command.item.length));
         const file = command.item.file orelse return error.MissingContentCustody;
         if (try file.readPositionalAll(self.io, line, 0) != line.len) return error.UnexpectedEndOfFile;
-        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
         const item = switch (try import_transcript.parseItem(arena, command.ordinal, line)) {
             .item => |value| value,
             .refused => |reason| return .{ .refused = @tagName(reason) },
         };
-        const step: Step = .{ .import_id = command.import_id, .ordinal = command.ordinal };
-        const session = command.session.slice();
-        return switch (item) {
-            .user => |parts| self.landUser(arena, session, step, parts),
-            .instructions => |text| self.landInstructions(session, step, text),
-            .assistant => self.landAssistant(arena, session, step, &item.assistant),
-            .head => self.landHead(arena, session, step, &item.head),
-        };
+        const flow = try arena.create(ItemFlow);
+        flow.* = .{ .arena = arena, .item = item, .session = command.session.slice(), .step = .{ .import_id = command.import_id, .ordinal = command.ordinal } };
+        if (client != null) pending.* = flow;
+        defer if (client == null) flow.deinit();
+        return flow.advance(self, client, result);
     }
 
-    fn routeOf(self: *Importer, session: []const u8, observation: *store_module.SessionObservation) !Answer(protocol.Codec) {
-        try self.store.inspectSession(session, observation);
+    fn routeOf(self: *Importer, observation: *store_module.SessionObservation) Answer(protocol.Codec) {
         if (!observation.found) return .{ .refused = @tagName(store_module.HistoryImport.Refusal.session_not_found) };
         const unrouted: Answer(protocol.Codec) = .{ .refused = @tagName(Refusal.session_unrouted) };
         const provider = observation.provider orelse return unrouted;
@@ -113,132 +119,6 @@ pub const Importer = struct {
         const protocols = self.served.protocols(provider.slice());
         if (protocols.formats == null or !protocols.servesSaved(codec)) return unrouted;
         return .{ .answered = codec };
-    }
-
-    fn landUser(self: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, parts: []const import_transcript.Part) !Answer(Landed) {
-        var capture: InputCapture = undefined;
-        var captured: ?InputCapture.Loan = null;
-        defer if (captured != null) capture.close();
-        var command: wire_request.MessageCommand = .{};
-        if (imaged(parts)) {
-            captured = try self.captureParts(&capture, parts);
-        } else {
-            const text = try joinedText(arena, parts);
-            command.text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) };
-        }
-        var key_buffer: [Step.max_key_bytes]u8 = undefined;
-        command.session.set(session) catch return error.InvalidSession;
-        command.key.set(step.key(&key_buffer)) catch unreachable;
-        return switch (try self.store.appendImportedMessage(&command, captured, step, self.faults)) {
-            .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
-            .rejected => |rejected| .{ .refused = @tagName(rejected.code) },
-            .conflict => .{ .refused = @tagName(Refusal.conflict) },
-            .session_damaged => error.SessionDamaged,
-            .infrastructure_failure => error.CanonicalStoreFailure,
-        };
-    }
-
-    fn landInstructions(self: *Importer, session: []const u8, step: Step, text: []const u8) !Answer(Landed) {
-        var key_buffer: [Step.max_key_bytes]u8 = undefined;
-        var command: wire_request.ConfigureCommand = .{};
-        command.session.set(session) catch return error.InvalidSession;
-        command.key.set(step.key(&key_buffer)) catch unreachable;
-        command.configuration.instructions = .{
-            .state = .value,
-            .borrowed = text.ptr,
-            .length = text.len,
-            .digest = protocol.contentDigest(text),
-        };
-        return switch (try self.store.configureImported(&command, step, self.faults)) {
-            .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
-            .rejected => |rejected| .{ .refused = @tagName(rejected.code) },
-            .conflict => .{ .refused = @tagName(Refusal.conflict) },
-            .session_damaged => error.SessionDamaged,
-            .infrastructure_failure => error.CanonicalStoreFailure,
-        };
-    }
-
-    fn landAssistant(self: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, assistant: *const import_transcript.Assistant) !Answer(Landed) {
-        var observation: store_module.SessionObservation = undefined;
-        const codec = switch (try self.routeOf(session, &observation)) {
-            .answered => |found| found,
-            .refused => |reason| return .{ .refused = reason },
-        };
-
-        const offered = switch (try importedToolSet(arena, assistant.replies)) {
-            .set => |set| set,
-            .refused => |reason| return .{ .refused = @tagName(reason) },
-        };
-        const tool_set_id = store_module.opening.saveImportedToolSet(self.store, &offered) catch |err| switch (err) {
-            error.InvalidHostToolSet => return .{ .refused = @tagName(Refusal.invalid_tool_name) },
-            else => |remaining| return remaining,
-        };
-
-        var landed: Landed = .{ .dropped_reasoning = 0 };
-        var settled = false;
-        switch (try self.store.openImportedOperation(session, step, tool_set_id, self.faults)) {
-            .opened => |binding| {
-                const framed = try import_output.frame(arena, codec, observation.model.slice(), assistant);
-                switch (try self.settleFramed(binding, codec, session, step, framed)) {
-                    .answered => {},
-                    .refused => |reason| return .{ .refused = reason },
-                }
-                landed.dropped_reasoning = framed.dropped_reasoning;
-                settled = true;
-            },
-            .refused => |reason| switch (reason) {
-                .nothing_to_answer => {},
-                .not_next, .tools_not_imported, .head_before_input => return .{ .refused = @tagName(reason) },
-            },
-        }
-
-        var resolved = false;
-        for (assistant.replies) |reply| {
-            if (reply != .call) continue;
-            switch (try self.resolveCall(arena, session, step, &reply.call)) {
-                .answered => |landed_result| resolved = resolved or landed_result,
-                .refused => |reason| return .{ .refused = reason },
-            }
-        }
-        if (!settled and !resolved) return .{ .refused = @tagName(store_module.ImportOpen.Refusal.nothing_to_answer) };
-        return .{ .answered = landed };
-    }
-
-    fn landHead(self: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, head: *const import_transcript.Head) !Answer(Landed) {
-        var observation: store_module.SessionObservation = undefined;
-        const codec = switch (try self.routeOf(session, &observation)) {
-            .answered => |found| found,
-            .refused => |reason| return .{ .refused = reason },
-        };
-        const offered = (try importedToolSet(arena, &.{})).set;
-        const tool_set_id = store_module.opening.saveImportedToolSet(self.store, &offered) catch |err| switch (err) {
-            error.InvalidHostToolSet => return .{ .refused = @tagName(Refusal.invalid_tool_name) },
-            else => |remaining| return remaining,
-        };
-        const binding = switch (try self.store.openImportedHead(session, step, tool_set_id, head.first_kept, self.faults)) {
-            .opened => |opened| opened,
-            .refused => |reason| return .{ .refused = @tagName(reason) },
-        };
-        const framed = try import_output.frameSummary(arena, codec, observation.model.slice(), head.summary orelse no_recorded_summary);
-        return switch (try self.settleFramed(binding, codec, session, step, framed)) {
-            .answered => .{ .answered = .{ .dropped_reasoning = 0 } },
-            .refused => |reason| .{ .refused = reason },
-        };
-    }
-
-    fn resolveCall(self: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, call: *const import_transcript.Call) !Answer(bool) {
-        var capture: InputCapture = undefined;
-        var captured: ?InputCapture.Loan = null;
-        defer if (captured != null) capture.close();
-        if (imaged(call.parts)) captured = try self.captureParts(&capture, call.parts);
-        const recorded = try recordedResult(arena, call, captured);
-        return switch (try self.store.resolveImportedCall(session, step, call.call_id, recorded, self.faults)) {
-            .resolved => .{ .answered = true },
-            .refused => |reason| switch (reason) {
-                .unknown_call => .{ .answered = false },
-                .not_next => .{ .refused = @tagName(reason) },
-            },
-        };
     }
 
     fn captureParts(self: *Importer, capture: *InputCapture, parts: []const import_transcript.Part) !InputCapture.Loan {
@@ -275,23 +155,24 @@ pub const Importer = struct {
         return capture.seal();
     }
 
-    fn settleFramed(self: *Importer, binding: store_module.AttemptBinding, codec: protocol.Codec, session: []const u8, step: Step, framed: import_output.Framed) !Answer(void) {
+    fn prepareFrame(self: *Importer, binding: store_module.AttemptBinding, codec: protocol.Codec, framed: import_output.Framed) !?Frame {
         var response_buffer: [96]u8 = undefined;
         var metadata_buffer: [96]u8 = undefined;
         const response_name = named_scratch.NumericName.response.format(&response_buffer, binding.operation_id, binding.attempt_ordinal) catch unreachable;
         const metadata_name = named_scratch.NumericName.@"response-metadata".format(&metadata_buffer, binding.operation_id, binding.attempt_ordinal) catch unreachable;
         if (!self.budget.allocate(framed.bytes.len)) return error.ScratchCapacityExhausted;
+        var keep = false;
         defer self.budget.release(framed.bytes.len);
         const source = try self.openScratch(response_name);
         defer source.close(self.io);
         try source.writeStreamingAll(self.io, framed.bytes);
 
         var metadata = try output_format.OutputMetadataWriter.init(self.io, self.scratch_path, metadata_name, self.budget, .{}, self.retained_scratch);
-        defer metadata.deinit();
+        defer if (!keep) metadata.deinit();
         const workspace = try createUnfilled(self.allocator, Workspace);
         defer self.allocator.destroy(workspace);
         try workspace.event_data.init(self.io, self.scratch_path, response_name, self.budget, false, self.retained_scratch);
-        defer workspace.event_data.deinit();
+        defer if (!keep) workspace.event_data.deinit();
         output_decode.interpret(
             &workspace.interpret,
             codec,
@@ -307,7 +188,7 @@ pub const Importer = struct {
         );
         const accepted = switch (workspace.interpretation) {
             .accepted => |*value| value,
-            .rejected => return .{ .refused = @tagName(Refusal.framing_rejected) },
+            .rejected => return null,
         };
         const validated = &accepted.output;
         const output: store_module.ValidatedOutput = .{
@@ -325,15 +206,8 @@ pub const Importer = struct {
             .model_evidence = accepted.model_evidence,
             .request_id = .{},
         };
-        self.store.settleImportedOperation(binding, &output, .{
-            .session = session,
-            .step = step,
-            .dropped_reasoning = framed.dropped_reasoning,
-        }, self.faults) catch |err| switch (err) {
-            error.StaleAttemptBinding => return .{ .refused = @tagName(Refusal.settlement_stale) },
-            else => |remaining| return remaining,
-        };
-        return .{ .answered = {} };
+        keep = true;
+        return .{ .output = output, .metadata = metadata, .events = workspace.event_data };
     }
 
     fn openScratch(self: *Importer, name: []const u8) !std.Io.File {
@@ -345,6 +219,202 @@ pub const Importer = struct {
             return err;
         };
         return file;
+    }
+};
+
+const Client = store_module.ClientRequest;
+
+pub const ItemFlow = struct {
+    item: import_transcript.Item,
+    session: []const u8,
+    step: Step,
+    arena: std.mem.Allocator,
+    observation: *store_module.SessionObservation = undefined,
+    codec: protocol.Codec = undefined,
+    offered: tool_record.HostToolSet = undefined,
+    imported: store_module.ImportedItem = undefined,
+    frame: ?Frame = null,
+    capture: ?*InputCapture = null,
+    next: usize = 0,
+    landed: ?Landed = null,
+
+    pub fn deinit(flow: *ItemFlow) void {
+        if (flow.frame) |*frame| frame.close();
+        if (flow.capture) |capture| capture.close();
+    }
+
+    fn captureImages(flow: *ItemFlow, doors: *Importer, parts: []const import_transcript.Part) !?InputCapture.Loan {
+        if (!imaged(parts)) return null;
+        const capture = try flow.arena.create(InputCapture);
+        const loan = try doors.captureParts(capture, parts);
+        flow.capture = capture;
+        return loan;
+    }
+
+    fn calls(flow: *const ItemFlow) []const import_transcript.Reply {
+        return if (flow.item == .assistant) flow.item.assistant.replies else &.{};
+    }
+
+    fn route(flow: *ItemFlow, doors: *Importer) !?Answer(Landed) {
+        switch (doors.routeOf(flow.observation)) {
+            .answered => |codec| flow.codec = codec,
+            .refused => |reason| return .{ .refused = reason },
+        }
+        const offered = switch (try importedToolSet(flow.arena, flow.calls())) {
+            .set => |set| set,
+            .refused => |reason| return .{ .refused = @tagName(reason) },
+        };
+        flow.offered = offered;
+        return null;
+    }
+
+    fn prepareFrame(flow: *ItemFlow, doors: *Importer, binding: store_module.AttemptBinding) !bool {
+        const model = flow.observation.model.slice();
+        const framed = switch (flow.item) {
+            .assistant => |*assistant| try import_output.frame(flow.arena, flow.codec, model, assistant),
+            .head => |head| try import_output.frameSummary(flow.arena, flow.codec, model, head.summary orelse no_recorded_summary),
+            else => unreachable,
+        };
+        flow.imported = .{ .session = flow.session, .step = flow.step, .dropped_reasoning = framed.dropped_reasoning };
+        flow.frame = try doors.prepareFrame(binding, flow.codec, framed);
+        return flow.frame != null;
+    }
+
+    fn start(flow: *ItemFlow, doors: *Importer, client: ?*Client) !?Client.Result {
+        var key_buffer: [Step.max_key_bytes]u8 = undefined;
+        const key = flow.step.key(&key_buffer);
+        switch (flow.item) {
+            .user => |parts| {
+                const command = try flow.arena.create(wire_request.MessageCommand);
+                command.* = .{};
+                const loan = try flow.captureImages(doors, parts);
+                if (loan == null) {
+                    const text = try joinedText(flow.arena, parts);
+                    command.text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) };
+                }
+                command.session.set(flow.session) catch return error.InvalidSession;
+                command.key.set(key) catch unreachable;
+                if (client) |request| {
+                    try request.write(.message, command, .{ .initial = null, .captured = null, .committed = null, .receipt = null, .parts = loan, .import_step = &flow.step }, doors.faults);
+                    return null;
+                }
+                return .{ .message = try doors.store.appendImportedMessage(command, loan, flow.step, doors.faults) };
+            },
+            .instructions => |text| {
+                const command = try flow.arena.create(wire_request.ConfigureCommand);
+                command.* = .{};
+                command.session.set(flow.session) catch return error.InvalidSession;
+                command.key.set(key) catch unreachable;
+                command.configuration.instructions = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) };
+                if (client) |request| {
+                    try request.write(.configure, command, .{ .preset = null, .initial = null, .reload = null, .committed = null, .receipt = null, .import_step = &flow.step }, doors.faults);
+                    return null;
+                }
+                return .{ .configure = try doors.store.configureImported(command, flow.step, doors.faults) };
+            },
+            .assistant, .head => {
+                flow.observation = try flow.arena.create(store_module.SessionObservation);
+                if (client) |request| {
+                    try request.submitRead(.{ .import_route = .{ .session = flow.session, .out = flow.observation } });
+                    return null;
+                }
+                try doors.store.inspectSession(flow.session, flow.observation);
+                return .import_route;
+            },
+        }
+    }
+
+    fn advance(flow: *ItemFlow, doors: *Importer, client: ?*Client, initial: Client.Result) !?Answer(Landed) {
+        var result = initial;
+        const session = flow.session;
+        while (true) {
+            switch (result) {
+                .start => {
+                    result = try flow.start(doors, client) orelse return null;
+                    continue;
+                },
+                inline .message, .configure => |answer| return switch (answer) {
+                    .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
+                    .rejected => |rejected| .{ .refused = @tagName(rejected.code) },
+                    .conflict => .{ .refused = @tagName(Refusal.conflict) },
+                    .session_damaged => error.SessionDamaged,
+                    .infrastructure_failure => error.CanonicalStoreFailure,
+                },
+                .import_route => {
+                    if (try flow.route(doors)) |answer| return answer;
+                    if (client) |request| {
+                        try request.importWrite(.import_tools, "", &flow.offered, .{});
+                        return null;
+                    }
+                    result = .{ .import_tools = try store_module.opening.saveImportedToolSet(doors.store, &flow.offered) };
+                    continue;
+                },
+                .import_tools => |id| {
+                    const first: ?u64 = if (flow.item == .head) flow.item.head.first_kept else null;
+                    if (client) |request| {
+                        try request.importWrite(.import_open, session, .{ .step = &flow.step, .tool_set_id = id, .first_kept = first }, doors.faults);
+                        return null;
+                    }
+                    result = .{ .import_open = if (first) |kept| try doors.store.openImportedHead(session, flow.step, id, kept, doors.faults) else try doors.store.openImportedOperation(session, flow.step, id, doors.faults) };
+                    continue;
+                },
+                .import_open => |opened| switch (opened) {
+                    .refused => |reason| if (flow.item == .head or reason != .nothing_to_answer) return .{ .refused = @tagName(reason) },
+                    .opened => |binding| {
+                        if (!try flow.prepareFrame(doors, binding)) return .{ .refused = @tagName(Refusal.framing_rejected) };
+                        const output = &flow.frame.?.output;
+                        if (client) |request| {
+                            try request.importWrite(.import_settle, session, .{ .binding = binding, .output = output, .imported = &flow.imported }, doors.faults);
+                            return null;
+                        }
+                        try doors.store.settleImportedOperation(binding, output, flow.imported, doors.faults);
+                        result = .{ .import_settle = null };
+                        continue;
+                    },
+                },
+                .import_settle => {
+                    flow.frame.?.close();
+                    flow.frame = null;
+                    flow.landed = .{ .dropped_reasoning = flow.imported.dropped_reasoning };
+                },
+                .import_resolve => |answer| {
+                    if (flow.capture) |capture| capture.close();
+                    flow.capture = null;
+                    switch (answer) {
+                        .resolved => if (flow.landed == null) {
+                            flow.landed = .{ .dropped_reasoning = 0 };
+                        },
+                        .refused => |reason| if (reason != .unknown_call) return .{ .refused = @tagName(reason) },
+                    }
+                },
+                else => unreachable,
+            }
+            const replies = flow.calls();
+            while (flow.next < replies.len) {
+                const reply = &replies[flow.next];
+                flow.next += 1;
+                if (reply.* != .call) continue;
+                const call = &reply.call;
+                const recorded = try recordedResult(flow.arena, call, try flow.captureImages(doors, call.parts));
+                if (client) |request| {
+                    try request.importWrite(.import_resolve, session, .{ .step = &flow.step, .call_id = call.call_id, .recorded = recorded }, doors.faults);
+                    return null;
+                }
+                result = .{ .import_resolve = try doors.store.resolveImportedCall(session, flow.step, call.call_id, recorded, doors.faults) };
+                break;
+            } else return if (flow.landed) |landed| .{ .answered = landed } else .{ .refused = @tagName(store_module.ImportOpen.Refusal.nothing_to_answer) };
+        }
+    }
+};
+
+const Frame = struct {
+    output: store_module.ValidatedOutput,
+    metadata: output_format.OutputMetadataWriter,
+    events: output_decode.EventData,
+
+    fn close(frame: *Frame) void {
+        frame.events.deinit();
+        frame.metadata.deinit();
     }
 };
 
@@ -556,6 +626,13 @@ test "history import keeps reasoning only in the saved Session dialect on both P
         .served = &served,
         .request_number = 1,
     };
+    const Offline = struct {
+        fn land(doors: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, item: import_transcript.Item) !Answer(Landed) {
+            var flow: ItemFlow = .{ .arena = arena, .session = session, .step = step, .item = item };
+            defer flow.deinit();
+            return (try flow.advance(doors, null, .start)).?;
+        }
+    };
     const model = "gpt-6.3-astra";
     const reasoning = "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"opaque\"}";
     for (served.items()) |entry| {
@@ -575,19 +652,19 @@ test "history import keeps reasoning only in the saved Session dialect on both P
             const begun = try storage.beginHistoryImport(session, .{ .system = "test", .version = "1", .id = key }, import_transcript.version, .{});
             var step: Step = .{ .import_id = begun.begun.import_id, .ordinal = 0 };
             for ([_][]const u8{ "client_clock", "openai_responses" }) |dialect| {
-                try std.testing.expect(try importer.landUser(alloc, session, step, &.{.{ .text = "question" }}) == .answered);
+                try std.testing.expect(try Offline.land(&importer, alloc, session, step, .{ .user = &.{.{ .text = "question" }} }) == .answered);
                 step.ordinal += 1;
-                const answer = try importer.landAssistant(alloc, session, step, &.{
+                const answer = try Offline.land(&importer, alloc, session, step, .{ .assistant = .{
                     .model = model,
                     .dialect = dialect,
                     .replies = &.{ .{ .reasoning = reasoning }, .{ .text = "answer" } },
-                });
+                } });
                 try std.testing.expect(answer == .answered);
                 const matches = std.mem.eql(u8, effort, "persistent") == std.mem.eql(u8, dialect, "client_clock");
                 try std.testing.expectEqual(@as(u64, @intFromBool(!matches)), answer.answered.dropped_reasoning);
                 step.ordinal += 1;
             }
-            try std.testing.expect(try importer.landHead(alloc, session, step, &.{ .first_kept = 2, .summary = "first exchange" }) == .answered);
+            try std.testing.expect(try Offline.land(&importer, alloc, session, step, .{ .head = .{ .first_kept = 2, .summary = "first exchange" } }) == .answered);
             try std.testing.expect(try storage.sealHistoryImport(step.import_id, step.ordinal + 1, .{}) == .sealed);
         }
     }

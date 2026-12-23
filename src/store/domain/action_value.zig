@@ -68,6 +68,11 @@ pub const Publication = struct {
         if (t.input.known == null) r.read(sender, .{ .handle = t.input.handle }, &t.live);
     }
 
+    pub fn forHome(t: *const Publication) !Publication.Result {
+        if (t.old) |saved| if (saved.session_ref) |session| return .{ .publish = .{ .session = session, .handle = t.input.handle, .key = t.input.key, .bytes = t.input.bytes } };
+        return t.result();
+    }
+
     pub fn result(t: *const Publication) !Publication.Result {
         if (t.old) |*saved| {
             if (t.input.known) |session| if (saved.session_ref == null or !std.mem.eql(u8, &saved.session_ref.?, &session)) return .{ .answered = .{ .refused = .unknown_handle } };
@@ -86,6 +91,7 @@ pub const Publication = struct {
 };
 
 pub const Publish = struct {
+    pub const client_operation = .action_publish;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .fault = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;

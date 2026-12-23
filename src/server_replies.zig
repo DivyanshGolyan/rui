@@ -130,6 +130,7 @@ const ServiceRead = struct { request: *store_module.ClientRequest, models: *Mode
 pub const Client = struct {
     request: store_module.ClientRequest,
     models: ModelRead = undefined,
+    importing: ?*server_import.ItemFlow = null,
     capture: ?*store_module.SessionReportCapture = null,
     report: ?*SessionReportState = null,
     timing: ControlTiming = undefined,
@@ -148,6 +149,7 @@ pub const Client = struct {
     }
 
     pub fn deinit(client: *Client) void {
+        if (client.importing) |flow| flow.deinit();
         if (client.capture) |capture| capture.deinit();
         if (client.report) |state| state.capture.deinit();
         client.inheritance.deinit(client.request.memory.child_allocator);
@@ -177,7 +179,7 @@ pub const Client = struct {
 
     pub fn prepare(client: *Client, self: *Replies, reply: *Reply, prepared: Prepared) !void {
         const service = switch (prepared.request.*) {
-            .configure, .message, .session_stop, .session_archive, .model_interruption, .permission_decision, .inspect_session, .read_result, .read_action, .read_action_arguments, .read_action_call_id => false,
+            .configure, .message, .session_stop, .session_archive, .model_interruption, .permission_decision, .inspect_session, .read_result, .read_action, .read_action_arguments, .read_action_call_id, .session_pin, .session_retry, .action_background, .action_stop, .action_publish, .app_call_claim, .app_call_result, .history_import_begin, .history_import_item, .history_import_seal => false,
             .diagnostics, .model_list, .skill_suggestions => true,
             else => return self.prepare(reply, prepared),
         };
@@ -203,12 +205,23 @@ pub const Client = struct {
 
     fn advance(client: *Client, replies: *Replies, reply: *Reply, prepared: Prepared) !void {
         const request = &client.request;
+        switch (prepared.request.*) {
+            .history_import_begin, .history_import_item, .history_import_seal => return replies.replyHistoryImport(reply, prepared, request, &client.importing),
+            else => {},
+        }
         const result = request.collect() catch |err| {
             if (err == error.MultiLaneDispatchUnavailable) return err;
             switch (prepared.request.*) {
                 .read_result => return replies.resultError(reply, err),
                 .read_action => return replies.actionError(reply, err),
                 .read_action_arguments, .read_action_call_id => return replies.actionContentError(reply, prepared.request.* == .read_action_call_id, err),
+
+                .action_publish => {
+                    replies.lifecycle.storeFailure(replies.store, "action value publication", err);
+                    return Replies.answerPublication(reply, .fenced);
+                },
+                .app_call_result => if (err == error.StaleActionAttemptBinding) return replies.answerAppResult(reply, false) else return replies.refuseRead(reply, "app call result", err),
+                .app_call_claim => return replies.refuseRead(reply, "app call claim", err),
                 .inspect_session => |*inspect| {
                     if (inspect.failed_response != null) return replies.failedResponseRefused(reply, err);
                     return replies.reportFailure(reply, err);
@@ -240,6 +253,12 @@ pub const Client = struct {
                 const report = client.capture.?.seal() catch |err| return replies.refuseRead(reply, "content capture", err);
                 _ = try reply.start(.{ .report = .{ .status = 200, .content_type = "text/plain; charset=utf-8", .value = report } }, .{});
             },
+            .action_publish => |*command| {
+                if (result == .action_publish) return Replies.answerPublication(reply, .from(result.action_publish));
+                return replies.replyActionPublish(reply, command, request);
+            },
+            .app_call_claim => |*command| return replies.replyAppCallClaim(reply, command, request, result),
+            .app_call_result => |*command| return replies.replyAppCallResult(reply, command, request, result),
             .inspect_session => |*inspect| {
                 const session = inspect.session.slice();
                 if (inspect.failed_response) |selection| {
@@ -259,7 +278,7 @@ pub const Client = struct {
                 }
                 return replies.sendInspection(reply, inspect, client.report.?);
             },
-            inline .session_stop, .session_archive, .model_interruption, .permission_decision => |*command, tag| {
+            inline .session_stop, .session_archive, .model_interruption, .session_pin, .session_retry, .action_background, .action_stop, .permission_decision => |*command, tag| {
                 const kind = comptime @field(command_spec.CommandKind, @tagName(tag));
                 const op = comptime @field(store_module.ClientRequest.Operation, @tagName(tag));
                 if (result == .start) {
@@ -421,20 +440,23 @@ pub const Replies = struct {
             return error.InjectedDisconnectFailed;
         }
         if (!self.supportsGeneralRequests()) switch (request.*) {
+            .app_call_claim => if (self.store.lanes().len > 1) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
             .list_sessions, .observe_command, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content => if (!self.store.crossHomeReady()) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
             .inspect_session => |*inspect| {
                 if (!self.store.acceptsClient("", inspect.session.slice())) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
             },
-            inline .message, .configure, .session_stop, .session_archive, .model_interruption, .permission_decision => |*command, tag| {
+            inline .message, .configure, .session_stop, .session_archive, .model_interruption, .session_pin, .session_retry, .action_background, .action_stop, .permission_decision => |*command, tag| {
                 var session = command.session.slice();
-                if (tag == .message and session.len != 0 and command.configuration != null) return denied(reply, 501, .unsupported, "multi_lane_message_update_unsupported");
                 if (session.len == 0) {
                     const config = switch (tag) {
                         .configure => &command.configuration,
-                        .message => if (command.configuration) |*value| value else return denied(reply, 501, .unsupported, "multi_lane_missing_configuration"),
-                        else => return denied(reply, 501, .unsupported, "multi_lane_missing_session"),
+                        .message => if (command.configuration) |*value| value else return error.InvalidMessage,
+                        else => return error.InvalidSession,
                     };
-                    if (config.parent.state == .value) session = config.parent.value.slice();
+                    if (config.parent.state == .value) {
+                        if (!self.store.crossHomeReady()) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
+                        session = config.parent.value.slice();
+                    }
                 }
                 if (!self.store.acceptsClient(command.key.slice(), session)) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
             },
@@ -454,12 +476,10 @@ pub const Replies = struct {
             .configure => |*command| try Replies.prepareConfigure(self, reply, prepared.drop, command),
             .message => |*command| try Replies.replyMessage(self, reply, command, prepared.drop, prepared.environment, prepared.parts),
             inline .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => |*command, tag| try Replies.replyControl(self, reply, prepared.drop, prepared.accepted_at_ns, comptime @field(command_spec.CommandKind, @tagName(tag)), command),
-            .action_publish => |*command| try Replies.replyActionPublish(self, reply, command),
-            .app_call_claim => |*command| try Replies.replyAppCallClaim(self, reply, command),
-            .app_call_result => |*command| try Replies.replyAppCallResult(self, reply, command),
-            .history_import_begin => |*command| try Replies.replyHistoryImportBegin(self, reply, command, prepared.retained_scratch, number),
-            .history_import_item => |*command| try Replies.replyHistoryImportItem(self, reply, command, prepared.retained_scratch, number),
-            .history_import_seal => |*command| try Replies.replyHistoryImportSeal(self, reply, command, prepared.retained_scratch, number),
+            .action_publish => |*command| try Replies.replyActionPublish(self, reply, command, null),
+            .app_call_claim => |*command| try Replies.replyAppCallClaim(self, reply, command, null, .start),
+            .app_call_result => |*command| try Replies.replyAppCallResult(self, reply, command, null, .start),
+            .history_import_begin, .history_import_item, .history_import_seal => try self.replyHistoryImport(reply, prepared, null, null),
             .observe_command => |*command| try Replies.replyObserveCommand(self, reply, command),
             .read_result => |*command| try Replies.replyReadResult(self, reply, command),
             .read_action => |*command| try Replies.replyReadAction(self, reply, command),
@@ -489,7 +509,7 @@ pub const Replies = struct {
         self.probes.traceSubject("control_hint_published", "command_key", command_key);
     }
 
-    const MessageError = store_module.Store.MessageRefusal || error{ OutOfMemory, UnsupportedMultiLaneCapture };
+    const MessageError = store_module.Store.MessageRefusal || error{OutOfMemory};
 
     pub noinline fn submitMessage(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, receipt: ?*@import("creation_receipt.zig").Configuration) MessageError!store_module.MessageReply {
         return Replies.submitMessageInput(self, command, offer, null, receipt);
@@ -502,7 +522,6 @@ pub const Replies = struct {
         defer memory.deinit();
         const prepared = skill_owner.prepareHostMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, loan) catch |err| switch (err) {
             error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
-            error.UnsupportedMultiLaneCapture => return error.UnsupportedMultiLaneCapture,
             else => return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err),
         };
         var inheritance: @import("child_environment.zig").Inheritance = .{ .environments = null };
@@ -680,30 +699,46 @@ pub const Replies = struct {
         try Replies.answerControl(self, fd, drop, kind, controlSubject(kind, command), result, timing, command.key.slice());
     }
 
-    noinline fn replyActionPublish(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "action_publish")) !void {
+    noinline fn replyActionPublish(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "action_publish"), request: ?*store_module.ClientRequest) !void {
         if (command.text.length > protocol.max_action_value_bytes) return refuse(fd, 409, .invocation_error, "too_large");
-        const bytes = try self.allocator.alloc(u8, @intCast(command.text.length));
-        defer self.allocator.free(bytes);
+        const alloc = if (request) |client| client.arena() else self.allocator;
+        const bytes = try alloc.alloc(u8, @intCast(command.text.length));
+        defer if (request == null) alloc.free(bytes);
         const count = try command.text.file.?.readPositionalAll(self.io, bytes, 0);
         if (count != bytes.len) return error.UnexpectedEndOfFile;
+        if (request) |client| return client.submit(.{ .publish = .{ .handle = command.handle.slice(), .key = command.key.slice(), .bytes = bytes } });
         const publisher: @import("action_publication.zig").Publisher = .{ .store = self.store, .lifecycle = self.lifecycle, .handle = command.handle.slice() };
-        switch (publisher.publish(command.key.slice(), bytes)) {
+        return answerPublication(fd, publisher.publish(command.key.slice(), bytes));
+    }
+
+    fn answerPublication(fd: *Reply, published: @import("action_publication.zig").Published) !void {
+        switch (published) {
             .delivered, .held => |receipt| try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.action_publish_reply), renderActionValueReceipt, .{receipt}),
             .refused => |reason| return refuse(fd, 409, .invocation_error, @tagName(reason)),
             .fenced => return refuse(fd, 500, .invocation_error, "canonical_store_failure"),
         }
     }
 
-    noinline fn replyAppCallClaim(self: *Replies, fd: *Reply, command: *const protocol.AppCallClaim) !void {
+    noinline fn replyAppCallClaim(self: *Replies, fd: *Reply, command: *const protocol.AppCallClaim, request: ?*store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
         const lines = self.open_lines orelse return refuse(fd, 409, .invocation_error, "line_closed");
-        if (command.line > std.math.maxInt(u32) or !lines.contains(command.line)) return refuse(fd, 409, .invocation_error, "line_closed");
+        if (result == .app_cutoff) {
+            if (result.app_cutoff) return request.?.submit(.{ .cut_off = lines.openLine() });
+            self.lifecycle.wakeDispatch();
+            return refuse(fd, 409, .invocation_error, "line_closed");
+        }
+        if (result == .start and (command.line > std.math.maxInt(u32) or !lines.contains(command.line))) return refuse(fd, 409, .invocation_error, "line_closed");
         const claimant = self.store.appClaimant(@intCast(command.line));
         const handle = claimant.handle(command.claim);
-        const now_ms: u64 = @intCast(@max(std.Io.Clock.real.now(self.io).toMilliseconds(), 0));
-        const claimed = self.store.claimAppCall(command.lane.slice(), command.served[0..command.served_len], &handle, now_ms, self.probes.storeFaults(.command)) catch |err|
+        const claimed = if (request) |client| claimed: {
+            if (result == .app_claim) break :claimed result.app_claim;
+            const saved = try client.arena().create(@TypeOf(handle));
+            saved.* = handle;
+            return client.submit(.{ .claim = .{ .input = .{ .lane = command.lane.slice(), .served = command.served[0..command.served_len], .handle = saved, .clock = .{ .real = self.io } }, .faults = self.probes.storeFaults(.command) } });
+        } else self.store.claimAppCall(command.lane.slice(), command.served[0..command.served_len], &handle, @intCast(@max(std.Io.Clock.real.now(self.io).toMilliseconds(), 0)), self.probes.storeFaults(.command)) catch |err|
             return Replies.refuseRead(self, fd, "app call claim", err);
         const call = claimed orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)});
         if (!lines.contains(command.line)) {
+            if (request) |client| return client.submit(.{ .cut_off = lines.openLine() });
             while (self.store.cutOffAppCall(lines.openLine()) catch |err| return Replies.refuseRead(self, fd, "app call cut-off", err)) {}
             self.lifecycle.wakeDispatch();
             return refuse(fd, 409, .invocation_error, "line_closed");
@@ -713,28 +748,40 @@ pub const Replies = struct {
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, reply)});
     }
 
-    noinline fn replyAppCallResult(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "app_call_result")) !void {
+    noinline fn replyAppCallResult(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "app_call_result"), request: ?*store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
+        if (result == .app_settle) return self.answerAppResult(fd, true);
         const handle = command.handle.slice()[0..store_module.app_call_handle_bytes];
-        const bytes = try self.allocator.alloc(u8, @intCast(command.text.length));
-        defer self.allocator.free(bytes);
+        const held = if (request) |client| switch (result) {
+            .start => return client.submit(.{ .held = handle }),
+            .held_call => result.held_call,
+            else => unreachable,
+        } else self.store.heldAppCall(handle) catch |err| return Replies.refuseRead(self, fd, "app call result", err);
+        const call = held orelse return self.answerAppResult(fd, false);
+        const alloc = if (request) |client| client.arena() else self.allocator;
+        const bytes = try alloc.alloc(u8, @intCast(command.text.length));
+        defer if (request == null) alloc.free(bytes);
         const count = try command.text.file.?.readPositionalAll(self.io, bytes, 0);
         if (count != bytes.len) return error.UnexpectedEndOfFile;
-        const held = self.store.heldAppCall(handle) catch |err| return Replies.refuseRead(self, fd, "app call result", err);
-        const call = held orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_result_reply), renderAppCallResult, .{false});
         const code: store_module.ActionResolutionCode = switch (command.outcome) {
             .succeeded => .succeeded,
             .failed => .failed,
         };
-        _ = self.store.settleActionAttemptResult(call.binding, code, .{
+        const item: store_module.Store.ActionSettleItem = .{ .binding = call.binding, .code = code, .result = .{
             .value = .{ .text = bytes },
             .claimant = handle,
             .evidence = .{ .primary = .{ .effect = .answered } },
-        }, self.probes.storeFaults(.command)) catch |err| switch (err) {
-            error.StaleActionAttemptBinding => return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_result_reply), renderAppCallResult, .{false}),
+        }, .faults = self.probes.storeFaults(.command) };
+        if (request) |client| return client.submit(.{ .settle = item });
+        _ = self.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults) catch |err| switch (err) {
+            error.StaleActionAttemptBinding => return self.answerAppResult(fd, false),
             else => return Replies.refuseRead(self, fd, "app call result", err),
         };
-        self.lifecycle.wakeDispatch();
-        try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_result_reply), renderAppCallResult, .{true});
+        return self.answerAppResult(fd, true);
+    }
+
+    fn answerAppResult(self: *Replies, fd: *Reply, settled: bool) !void {
+        if (settled) self.lifecycle.wakeDispatch();
+        try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_result_reply), renderAppCallResult, .{settled});
     }
 
     fn importer(self: *Replies, retained: *?named_scratch.Owner, request_number: u64) server_import.Importer {
@@ -751,39 +798,46 @@ pub const Replies = struct {
         };
     }
 
-    noinline fn replyHistoryImportBegin(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_begin"), retained: *?named_scratch.Owner, request_number: u64) !void {
-        var doors = Replies.importer(self, retained, request_number);
-        const answer = doors.begin(command) catch |err| return Replies.refuseRead(self, fd, "history import begin", err);
-        switch (answer) {
-            .refused => |code| return refuse(fd, 409, .invocation_error, code),
-            .answered => |begun| try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.history_import_begin_reply), renderHistoryImportBegun, .{begun}),
-        }
-    }
-
-    noinline fn replyHistoryImportItem(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_item"), retained: *?named_scratch.Owner, request_number: u64) !void {
-        var doors = Replies.importer(self, retained, request_number);
-        const answer = doors.landItem(command) catch |err| switch (InputCapture.fault(err)) {
-            .caller => |refused| return refused,
-            .host => return Replies.refuseRead(self, fd, "history import item", err),
+    noinline fn replyHistoryImport(self: *Replies, fd: *Reply, prepared: Prepared, request: ?*store_module.ClientRequest, pending: ?*?*server_import.ItemFlow) !void {
+        self.advanceImport(fd, prepared, request, pending) catch |err| {
+            if (request != null and (err == error.MultiLaneDispatchUnavailable or err == error.StoreFenced)) return err;
+            if (prepared.request.* == .history_import_item) {
+                if (err == error.InvalidHostToolSet) return refuse(fd, 409, .invocation_error, @tagName(server_import.Refusal.invalid_tool_name));
+                if (err == error.StaleAttemptBinding) return refuse(fd, 409, .invocation_error, @tagName(server_import.Refusal.settlement_stale));
+                switch (InputCapture.fault(err)) {
+                    .caller => |refused| return refused,
+                    .host => {},
+                }
+            }
+            return self.refuseRead(fd, @tagName(prepared.request.*), err);
         };
-        switch (answer) {
-            .refused => |code| return refuse(fd, 409, .invocation_error, code),
-            .answered => |landed| {
-                self.lifecycle.wakeDispatch();
-                try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.history_import_item_reply), renderHistoryImportLanded, .{landed});
-            },
-        }
     }
 
-    noinline fn replyHistoryImportSeal(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_seal"), retained: *?named_scratch.Owner, request_number: u64) !void {
-        var doors = Replies.importer(self, retained, request_number);
-        const answer = doors.seal(command) catch |err| return Replies.refuseRead(self, fd, "history import seal", err);
-        switch (answer) {
-            .refused => |code| return refuse(fd, 409, .invocation_error, code),
-            .answered => |sealed| {
-                if (sealed.sealed) self.lifecycle.wakeDispatch();
-                try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.history_import_seal_reply), renderHistoryImportSealed, .{sealed});
+    fn advanceImport(self: *Replies, fd: *Reply, prepared: Prepared, request: ?*store_module.ClientRequest, pending: ?*?*server_import.ItemFlow) !void {
+        var doors = self.importer(prepared.retained_scratch, prepared.number);
+        var offline: ?*server_import.ItemFlow = null;
+        const result = if (request) |r| try r.collect() else store_module.ClientRequest.Result.start;
+        if (result == .redirected) return;
+        switch (prepared.request.*) {
+            .history_import_begin => |*command| switch (try doors.begin(command, request, result) orelse return) {
+                .refused => |code| return refuse(fd, 409, .invocation_error, code),
+                .answered => |begun| try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.history_import_begin_reply), renderHistoryImportBegun, .{begun}),
             },
+            .history_import_item => |*command| switch (try doors.landItem(command, request, pending orelse &offline, result) orelse return) {
+                .refused => |code| return refuse(fd, 409, .invocation_error, code),
+                .answered => |landed| {
+                    self.lifecycle.wakeDispatch();
+                    try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.history_import_item_reply), renderHistoryImportLanded, .{landed});
+                },
+            },
+            .history_import_seal => |*command| switch (try doors.seal(command, request, result) orelse return) {
+                .refused => |code| return refuse(fd, 409, .invocation_error, code),
+                .answered => |sealed| {
+                    if (sealed.sealed) self.lifecycle.wakeDispatch();
+                    try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.history_import_seal_reply), renderHistoryImportSealed, .{sealed});
+                },
+            },
+            else => unreachable,
         }
     }
 
@@ -2640,7 +2694,7 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !voi
             var reply: Reply = undefined;
             reply.init(std.testing.io, std.testing.allocator, null);
             defer reply.deinit();
-            try Replies.replyAppCallClaim(r, &reply, request);
+            try Replies.replyAppCallClaim(r, &reply, request, null, .start);
             return server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
         }
     };
@@ -2679,7 +2733,7 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !voi
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
         defer reply.deinit();
-        try Replies.replyAppCallResult(&replies, &reply, &result);
+        try Replies.replyAppCallResult(&replies, &reply, &result, null, .start);
         const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
         var expected: [32]u8 = undefined;
@@ -2822,4 +2876,103 @@ test "MCP management refuses a Host without a manager" {
     defer std.testing.allocator.free(wire);
     try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 503 "));
     try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "\"code\":\"mcp_unavailable\"") != null);
+}
+
+test "history import inbox resumes user, instructions, recorded calls and head before sealing" {
+    const Check = struct {
+        fn notify(_: *anyopaque) void {}
+
+        fn send(replies: *Replies, units: []store_module.LaneUnit, request: *wire_request.Request, expected: []const u8) !void {
+            var client = Client.init(replies, .{ .context = replies, .notify = notify });
+            client.request.fixture = true;
+            defer client.deinit();
+            var retained: ?named_scratch.Owner = null;
+            var reply: Reply = undefined;
+            reply.init(std.testing.io, std.testing.allocator, null);
+            defer reply.deinit();
+            const prepared: Prepared = .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 991, .accepted_at_ns = 0, .request = request, .environment = null, .parts = null, .retained_scratch = &retained };
+            while (true) {
+                try client.prepare(replies, &reply, prepared);
+                if (!client.pending()) break;
+                try std.testing.expect(reply.body == .none);
+                for (units) |*unit| {
+                    if (!unit.receive()) continue;
+                    while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+                    break;
+                } else return error.TestUnexpectedResult;
+                try std.testing.expect(client.ready());
+            }
+            try std.testing.expectEqualStrings(expected, reply.body.json);
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    var storage: store_module.Store = undefined;
+    const width = @min(2, store_module.compiled_lanes);
+    store_module.testing.openMysql(&storage, &tmp, io, .{ .lanes = width }) catch |err| switch (err) {
+        error.MysqlRequired => return error.SkipZigTest,
+        else => return err,
+    };
+    defer storage.close() catch unreachable;
+    const session = try store_module.testing.configureTestSessionHomedOn(&storage, width - 1, width, "imported");
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    try lease.paths.store_identity.set(root);
+    try lease.paths.scratch.set(root);
+    var host: Fixture = .{ .io = io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, &lease);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var retention = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 8 << 20 }, &.{});
+    host.retention = &retention;
+    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var wake = try @import("DispatchWake.zig").init();
+    defer wake.deinit();
+    const units = try std.testing.allocator.alloc(store_module.LaneUnit, width);
+    defer std.testing.allocator.free(units);
+    for (units, storage.lanes()) |*unit, *lane| {
+        unit.* = .{ .lane = lane };
+        unit.attach(wake.sender());
+    }
+    defer for (units) |*unit| {
+        unit.stop();
+        unit.detach();
+    };
+    var request: wire_request.Request = .{ .history_import_begin = .{ .session = session, .transcript_version = 1 } };
+    const begin = &request.history_import_begin;
+    try begin.store.set(root);
+    try begin.source.system.set("test");
+    try begin.source.version.set("1");
+    try begin.source.id.set("source");
+    try Check.send(&replies, units, &request, "{\"import_id\":\"1\",\"next_ordinal\":\"0\",\"sealed\":false}");
+    const lines = [_][]const u8{
+        \\{"kind":"instructions","text":"be brief"}
+        ,
+        \\{"kind":"user","parts":[{"kind":"text","text":"question"}]}
+        ,
+        \\{"kind":"assistant","dialect":"openai_responses","model":"model-a","replies":[{"kind":"call","call_id":"c1","name":"read_file","arguments":"{}","result":{"outcome":"succeeded","parts":[{"kind":"text","text":"answer"}]}},{"kind":"call","call_id":"c2","name":"read_file","arguments":"{}","result":{"outcome":"lost","parts":[]}}]}
+        ,
+        \\{"kind":"assistant","dialect":"openai_responses","model":"model-a","replies":[{"kind":"text","text":"done"}]}
+        ,
+        \\{"kind":"head","first_kept":4,"summary":"first exchange"}
+        ,
+    };
+    for (lines, 0..) |line, ordinal| {
+        const file = try tmp.dir.createFile(io, "item", .{ .read = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, line);
+        request = .{ .history_import_item = .{ .session = session, .import_id = 1, .ordinal = ordinal, .item = .{ .state = .value, .file = file, .length = line.len } } };
+        try request.history_import_item.store.set(root);
+        try Check.send(&replies, units, &request, "{\"landed\":true,\"dropped_reasoning\":\"0\"}");
+        try std.testing.expectEqual(0, host.scratch_used.load(.acquire));
+    }
+    request = .{ .history_import_seal = .{ .import_id = 1, .item_count = 0 } };
+    try request.history_import_seal.store.set(root);
+    try Check.send(&replies, units, &request, "{\"sealed\":false,\"landed\":\"5\"}");
+    request.history_import_seal.item_count = lines.len;
+    try Check.send(&replies, units, &request, "{\"sealed\":true,\"landed\":\"5\"}");
 }

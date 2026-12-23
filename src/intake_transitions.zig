@@ -30,8 +30,6 @@ pub const Exchange = struct {
                 error.ScratchCapacityExhausted => invocation(507, @errorName(err)),
                 error.EnvironmentTooLarge => invocation(413, "environment_too_large"),
                 error.MultiLaneDispatchUnavailable => .{ .status = 503, .kind = .host_unavailable, .code = "multi_lane_dispatch_unavailable" },
-                error.UnsupportedMultiLaneCapture => .{ .status = 501, .kind = .unsupported, .code = "multi_lane_message_capture_unsupported" },
-                error.UnsupportedMultiLaneRequest => .{ .status = 501, .kind = .unsupported, .code = "multi_lane_requires_preconfigured_message" },
                 error.UnsupportedControl => .{ .status = 501, .kind = .unsupported, .code = "control_surface_enters_in_later_slice" },
                 error.RequestTooLarge => invocation(400, switch (asked) {
                     .discovery => "DiscoveryRequestTooLarge",
@@ -355,8 +353,6 @@ test "a refused exchange names its status, error type and code by its failure an
         .{ .err = error.ScratchCapacityExhausted, .status = 507, .kind = .invocation_error, .code = "ScratchCapacityExhausted" },
         .{ .err = error.EnvironmentTooLarge, .status = 413, .kind = .invocation_error, .code = "environment_too_large" },
         .{ .err = error.MultiLaneDispatchUnavailable, .status = 503, .kind = .host_unavailable, .code = "multi_lane_dispatch_unavailable" },
-        .{ .err = error.UnsupportedMultiLaneCapture, .status = 501, .kind = .unsupported, .code = "multi_lane_message_capture_unsupported" },
-        .{ .err = error.UnsupportedMultiLaneRequest, .status = 501, .kind = .unsupported, .code = "multi_lane_requires_preconfigured_message" },
         .{ .err = error.UnsupportedControl, .status = 501, .kind = .unsupported, .code = "control_surface_enters_in_later_slice" },
         .{ .err = error.RequestTooLarge, .asked = .discovery, .status = 400, .kind = .invocation_error, .code = "DiscoveryRequestTooLarge" },
         .{ .err = error.RequestTooLarge, .asked = .publish, .status = 400, .kind = .invocation_error, .code = "too_large" },

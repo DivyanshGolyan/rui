@@ -81,6 +81,7 @@ pub const Saved = struct {
 };
 
 pub const Control = struct {
+    pub const client_operation = .action_background;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;

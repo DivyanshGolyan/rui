@@ -16,8 +16,8 @@ const ActionAttemptBinding = @import("../../attempt.zig").ActionAttemptBinding;
 const oldest_due = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.action_id,action.app_wait_until AS wait_until," ++ rsql.session_head_columns ++ " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 ORDER BY action.app_wait_until,action.action_id LIMIT 1",
-    .Args = struct { now_ms: u64 },
+        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND (?2 IS NULL OR action.action_id=?2) ORDER BY action.app_wait_until,action.action_id LIMIT 1",
+    .Args = struct { now_ms: u64, action_id: ?u64 = null },
     .Row = struct { action_id: rsql.Positive, wait_until: u64, session: rsql.SessionHead },
     .cardinality = .optional,
 });
@@ -29,12 +29,35 @@ const oldest_waiting = rsql.Read(.{
         rsql.session_head_columns ++ " " ++
         "FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND action.resolution_code IS NULL " ++
+        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND (?2 IS NULL OR action.action_id=?2) AND action.resolution_code IS NULL " ++
         "ORDER BY action.app_wait_until,action.action_id LIMIT 1",
-    .Args = struct { now_ms: u64 },
+    .Args = struct { now_ms: u64, action_id: ?u64 = null },
     .Row = struct { action_id: rsql.Positive, wait_ms: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, claimed: bool, direct_stop: bool, session: rsql.SessionHead },
     .cardinality = .optional,
 });
+
+pub const Deadline = struct { action_id: u64, wait_until: u64 };
+
+pub const HomeWait = struct {
+    const waiting = rsql.Read(.{
+        .sql = "SELECT action.action_id,action.session_ref AS session,action.app_wait_until AS wait_until FROM action_operation action JOIN session_state s_state ON s_state.session_ref=action.session_ref WHERE action.app_wait_until IS NOT NULL ORDER BY action.app_wait_until,action.action_id",
+        .Args = struct {},
+        .Row = struct { action_id: rsql.Positive, session: Bounded(@import("../../change_ring.zig").id_bytes), wait_until: u64 },
+        .cardinality = .each,
+    });
+    home: @import("../../store_slice.zig").Home,
+    due: ?Deadline = null,
+
+    pub fn queue(scan: *HomeWait, reader: anytype) void {
+        reader.readEach(waiting, .{}, std.math.maxInt(u64), scan);
+    }
+
+    pub fn visit(scan: *HomeWait, row: *const waiting.Row) bool {
+        if (!scan.home.owns(&row.session.bytes)) return true;
+        scan.due = .{ .action_id = row.action_id.get(), .wait_until = row.wait_until };
+        return false;
+    }
+};
 
 pub fn nextDue(a: anytype) !?u64 {
     var row: oldest_due.Result = null;
@@ -84,7 +107,7 @@ pub const ExpireOne = struct {
     pub const commit: transition.Commit = .transaction;
     pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { now_ms: u64 };
+    pub const Input = oldest_due.Args;
     pub const Result = transition.Routed(bool);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -103,8 +126,8 @@ pub const ExpireOne = struct {
 
     pub fn step(t: *ExpireOne, r: *transition.Round(ExpireOne), ran: ?rounds.At) !transition.Next(ExpireOne) {
         const at = ran orelse {
-            r.read(oldest_due, .{ .now_ms = t.input.now_ms }, &t.due);
-            r.read(oldest_waiting, .{ .now_ms = t.input.now_ms }, &t.waiting);
+            r.read(oldest_due, t.input, &t.due);
+            r.read(oldest_waiting, .{ .now_ms = t.input.now_ms, .action_id = t.input.action_id }, &t.waiting);
             return .{ .round = .facts };
         };
         const due = t.due orelse return .{ .done = .{ .done = false } };
@@ -243,20 +266,64 @@ fn claimedOf(held: @typeInfo(held_by_handle.Result).optional.child) !Claimed {
     };
 }
 
+pub const Held = struct {
+    handle: *const [app_call.handle_bytes]u8,
+    row: held_by_handle.Result = null,
+
+    pub fn queue(t: *Held, r: anytype) void {
+        r.read(held_by_handle, .{ .handle = t.handle }, &t.row);
+    }
+
+    pub fn result(t: *const Held) !?Claimed {
+        return if (t.row) |found| try claimedOf(found) else null;
+    }
+};
+
 pub fn heldBy(a: anytype, handle: *const [app_call.handle_bytes]u8) !?Claimed {
-    var row: held_by_handle.Result = null;
-    a.read(held_by_handle, .{ .handle = handle }, &row);
+    var lookup: Held = .{ .handle = handle };
+    lookup.queue(a);
     try a.run();
-    return if (row) |found| try claimedOf(found) else null;
+    return lookup.result();
 }
 
 pub const ClaimNext = struct {
+    pub const client_operation = .app_claim;
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = .scan;
-    pub const Input = struct { lane: []const u8, served: []const [32]u8, handle: *const [app_call.handle_bytes]u8, now_ms: u64 };
+    pub const Input = struct {
+        lane: []const u8,
+        served: []const [32]u8,
+        handle: *const [app_call.handle_bytes]u8,
+        clock: Clock,
+        ordering: Ordering = .direct,
+    };
+    pub const Clock = union(enum) {
+        at: u64,
+        real: std.Io,
+
+        fn millis(clock: Clock) u64 {
+            return switch (clock) {
+                .at => |at| at,
+                .real => |io| @intCast(@max(std.Io.Clock.real.now(io).toMilliseconds(), 0)),
+            };
+        }
+    };
+    pub const Ordering = union(enum) {
+        direct,
+        discovery,
+        session: @import("../access.zig").Id,
+
+        fn covers(ordering: Ordering, session: *const @import("../access.zig").Id) bool {
+            return switch (ordering) {
+                .direct => true,
+                .discovery => false,
+                .session => |queued| std.mem.eql(u8, &queued, session),
+            };
+        }
+    };
     pub const Result = transition.Routed(?Claimed);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -273,10 +340,11 @@ pub const ClaimNext = struct {
             t.choice = .{ .served = t.input.served };
             t.claimed = null;
             r.read(held_by_handle, .{ .handle = t.input.handle }, &t.held);
-            r.readEach(offered, .{ .lane = t.input.lane, .now_ms = t.input.now_ms }, std.math.maxInt(u64), &t.choice);
+            r.readEach(offered, .{ .lane = t.input.lane, .now_ms = t.input.clock.millis() }, std.math.maxInt(u64), &t.choice);
             return .{ .round = .scan };
         };
         if (t.held) |found| {
+            if (t.redirect(r, &found.session.ref)) |away| return .{ .done = .{ .routed = away } };
             t.claimed = try claimedOf(found);
             return .{ .done = .{ .done = t.claimed } };
         }
@@ -287,7 +355,7 @@ pub const ClaimNext = struct {
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.ActionSelectionChanged;
-        if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
+        if (t.redirect(r, &found.session.ref)) |away| return .{ .done = .{ .routed = away } };
         try action.queueAttempt(r, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
         t.claimed = .{
             .binding = .{ .session = found.session.ref, .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },
@@ -295,6 +363,11 @@ pub const ClaimNext = struct {
             .name = chosen.name,
         };
         return .commit;
+    }
+
+    fn redirect(t: *const ClaimNext, r: *transition.Round(ClaimNext), session: *const @import("../access.zig").Id) ?@import("../access.zig").Id {
+        if (!t.input.ordering.covers(session)) return session.*;
+        return r.discovered(session);
     }
 
     pub fn committed(t: *const ClaimNext) Result {
