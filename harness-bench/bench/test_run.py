@@ -38,7 +38,7 @@ def broken_harness(directory, when):
     directory.mkdir()
     (directory / 'adapter.py').write_text(BROKEN)
     (directory / 'manifest.json').write_text(json.dumps({
-        'name': 'broken', 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
+        'name': 'broken', 'embedded': True, 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
         'version_command': ['echo', 'broken 1'],
         'adapter': ['python3', '{harness}/adapter.py', when, str(directory / 'left.pid')],
         'build': None, 'persistence': 'none', 'settings': []}))
@@ -140,15 +140,17 @@ class MemoryTest(unittest.TestCase):
                     'own_bytes_by_group': {'adapter': adapter, 'harness': harness, 'commands': commands}}
 
         cases = (
-            ('no samples', [], (0, 0, 0, 0)),
-            ('commands and cache are not the harness', [row(10, 30, 700)], (9000, 740, 30, 15)),
-            ('peaks of different samples are not added', [row(50, 1, 0), row(1, 60, 0), row(1, 1, 500)],
+            ('no samples', False, [], (0, 0, 0, 0)),
+            ('commands and cache are not the harness', False, [row(10, 30, 700)], (9000, 740, 30, 15)),
+            ('peaks of different samples are not added', False, [row(50, 1, 0), row(1, 60, 0), row(1, 1, 500)],
              (9000, 502, 60, 30)),
-            ('a library runs inside its client', [row(50, 0, 0), row(40, 0, 500)], (9000, 540, 50, 25)),
+            ('a harness not yet started holds nothing', False, [row(50, 0, 0), row(40, 0, 500)], (9000, 540, 0, 0)),
+            ('an embedded harness is its client', True, [row(50, 0, 0), row(40, 0, 500)], (9000, 540, 50, 25)),
+            ('and any process it keeps', True, [row(50, 1, 0), row(1, 40, 0)], (9000, 51, 51, 25)),
         )
-        for name, rows, expected in cases:
+        for name, embedded, rows, expected in cases:
             with self.subTest(name):
-                found = run.memory_of(rows, 2, 0)
+                found = run.memory_of(rows, 2, embedded, 0)
                 self.assertEqual(tuple(found[key] for key in
                                        ('peak_bytes', 'own_bytes', 'harness_bytes', 'per_agent_bytes')), expected)
 
@@ -405,7 +407,7 @@ class LevelsTest(unittest.TestCase):
         harness.mkdir()
         (harness / 'adapter.py').write_text(IDLE)
         (harness / 'manifest.json').write_text(json.dumps({
-            'name': 'idle', 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
+            'name': 'idle', 'embedded': True, 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
             'version_command': ['echo', 'idle 1'], 'adapter': ['python3', '{harness}/adapter.py'],
             'build': None, 'persistence': 'none', 'settings': []}))
         self.harness = str(harness)
@@ -481,9 +483,11 @@ class LevelsTest(unittest.TestCase):
         failed['vcpus_by_group'] = {'adapter': 0.5, 'harness': 2, 'commands': 1}
         for name, mib in (('adapter', 8), ('harness', 3072), ('commands', 100)):
             failed['memory']['own_bytes_by_group'][name]['peak_bytes'] = mib << 20
+        failed['memory']['harness_bytes'] = 3072 << 20
         passed['vcpus_by_group'] = {'adapter': 1.5, 'harness': 0, 'commands': 1}
         for name, mib in (('adapter', 64), ('harness', 0), ('commands', 100)):
             passed['memory']['own_bytes_by_group'][name]['peak_bytes'] = mib << 20
+        result['embedded'] = False
         path.write_text(json.dumps(result))
         lines = report.summary(path.parent)
         self.assertTrue(all(' size=4vcpu/8GiB ' in line for line in lines if not line.startswith('  ')))
@@ -492,12 +496,21 @@ class LevelsTest(unittest.TestCase):
         self.assertIn('cpu_per_call=', first)
         self.assertIn('disk_writes=200B/s', first)
         self.assertIn('agents=3 FAIL', second)
-        self.assertIn(' harness+client_cpu=1.500/4vCPUs commands_cpu=1.000/4vCPUs '
-                      'harness+client_memory=64MiB/8GiB commands_memory=100MiB/8GiB ', first)
         self.assertIn(' harness_cpu=2.000/4vCPUs commands_cpu=1.000/4vCPUs client_cpu=0.500/4vCPUs '
                       'harness_memory=3072MiB/8GiB commands_memory=100MiB/8GiB client_memory=8MiB/8GiB ', second)
         self.assertNotIn('cpu_per_call=', second)
         self.assertNotIn('disk_writes=', second)
+        cases = (
+            (True, 64, ' harness+client_cpu=1.500/4vCPUs commands_cpu=1.000/4vCPUs '
+                       'harness+client_memory=64MiB/8GiB commands_memory=100MiB/8GiB '),
+            (False, 0, ' harness_cpu=0.000/4vCPUs commands_cpu=1.000/4vCPUs client_cpu=1.500/4vCPUs '
+                       'harness_memory=0MiB/8GiB commands_memory=100MiB/8GiB client_memory=64MiB/8GiB '),
+        )
+        for embedded, mib, expected in cases:
+            with self.subTest(embedded=embedded):
+                passed['memory']['harness_bytes'] = mib << 20
+                path.write_text(json.dumps({**result, 'embedded': embedded}))
+                self.assertIn(expected, report.summary(path.parent)[0])
 
     def test_score_and_resume_require_the_size_used_by_find(self):
         (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK]}))

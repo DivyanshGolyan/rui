@@ -28,10 +28,11 @@ def free_directory(parent, name):
 
 
 def run_levels(harness, seed, levels, box_kind, directory, say=print, size=box.DEFAULT_SIZE, **options):
-    name = run.load_manifest(harness, options.get('settings'))['name']
+    manifest = run.load_manifest(harness, options.get('settings'))
     out = free_directory(directory, seed)
     result = run.run(harness, levels, seed, box_kind, out,
-                     say=lambda level: say(level_line(name, seed, level, size)), size=size, **options)
+                     say=lambda level: say(level_line(manifest['name'], seed, level, size, manifest['embedded'])),
+                     size=size, **options)
     say(run_line(result, size))
     return result
 
@@ -78,25 +79,28 @@ def shown_share(calls, ideal):
     return f'{calls * 1000 // ideal / 10:.1f}%'
 
 
-def use_by_part(level, size):
+def use_by_part(level, size, embedded):
     memory, cpu = level.get('memory'), level.get('vcpus_by_group')
     if not memory:
         return []
     held = {name: group['peak_bytes'] for name, group in memory['own_bytes_by_group'].items()}
-    parts = (('harness', 'harness'), ('commands', 'commands'), ('client', 'adapter'))
-    if not held['harness']:
-        parts = (('harness+client', 'adapter'), ('commands', 'commands'))
-    words = [f"{label}_cpu={cpu[name]:.3f}/{box.VCPUS}vCPUs" for label, name in parts] if cpu else []
-    return words + [f"{label}_memory={held[name] / (1 << 20):.0f}MiB/{size.memory_gib}GiB" for label, name in parts]
+    commands = ('commands', ('commands',), held['commands'])
+    if embedded:
+        parts = (('harness+client', ('adapter', 'harness'), memory['harness_bytes']), commands)
+    else:
+        parts = (('harness', ('harness',), memory['harness_bytes']), commands, ('client', ('adapter',), held['adapter']))
+    words = [f"{label}_cpu={sum(cpu[name] for name in names):.3f}/{box.VCPUS}vCPUs"
+             for label, names, _ in parts] if cpu else []
+    return words + [f"{label}_memory={peak / (1 << 20):.0f}MiB/{size.memory_gib}GiB" for label, _, peak in parts]
 
 
-def level_line(harness, seed, level, size):
+def level_line(harness, seed, level, size, embedded):
     words = [f"{harness} size={size.label} seed={seed} level={level['level']} agents={level['agents']} {level['outcome'].upper()}"]
     if level.get('share') is not None:
         words.append(f"calls={shown_share(level['calls'], level['ideal_calls'])} of ideal")
     if delay := level.get('delay_s'):
         words.append('delay_p50/p95/p99=' + '/'.join(f"{delay[q] * 1000:.0f}" for q in ('p50', 'p95', 'p99')) + 'ms')
-    words += use_by_part(level, size)
+    words += use_by_part(level, size, embedded)
     if cpu := level.get('cpu_ms_per_call'):
         words.append(f"total_cpu_per_call={cpu['total']:.1f}ms")
     if memory := level.get('memory'):
@@ -131,7 +135,7 @@ def summary(directory, size=box.DEFAULT_SIZE):
     done = results(directory, size=size)
     for result in done:
         for level in result['levels']:
-            lines.append(level_line(result['harness'], result['seed'], level, size))
+            lines.append(level_line(result['harness'], result['seed'], level, size, result['embedded']))
             if sensitivity := level.get('sensitivity'):
                 lines.append(f'  {changes(sensitivity)}')
         lines.append(run_line(result, size))

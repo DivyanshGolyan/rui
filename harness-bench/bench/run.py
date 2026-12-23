@@ -56,6 +56,8 @@ def load_manifest(name, settings=None):
         raise UsageError(f'unknown harness {name!r}; known: {", ".join(known)}')
     manifest = json.loads(path.read_text())
     manifest['directory'] = directory
+    if not isinstance(manifest.get('embedded'), bool):
+        raise UsageError(f'the {name} manifest needs "embedded": true or false')
     shared = (settings or {}).get('shared_project', '0')
     if shared not in ('0', '1'):
         raise UsageError('shared_project must be 0 or 1')
@@ -238,8 +240,8 @@ def kill_leftovers(before):
 
 
 class Run:
-    def __init__(self, box_kind, root, out, header, values, env, say, programs=(), size=box.DEFAULT_SIZE):
-        self.size = size
+    def __init__(self, box_kind, root, out, header, values, env, say, programs=(), size=box.DEFAULT_SIZE, embedded=False):
+        self.size, self.embedded = size, embedded
         self.kind, self.root, self.out, self.say = box_kind, root, out, say
         self.programs = programs
         self.header, self.values, self.env = header, values, env
@@ -418,7 +420,7 @@ class Run:
         since = [row for row in list(self.sampler.rows) if row['t_ns'] >= current['started_ns']]
         before = (current['start'] or {}).get('memory_peak', 0)
         kills = self.sampler.oom_kills - current['kills_before']
-        return memory_of(since, current['agents'], kills, before)
+        return memory_of(since, current['agents'], self.embedded, kills, before)
 
     def add(self, entry):
         self.levels.append(entry)
@@ -538,7 +540,7 @@ def wrong_files(work, expected):
     return wrong
 
 
-def memory_of(rows, agents, oom_kills, peak_before=0):
+def memory_of(rows, agents, embedded, oom_kills, peak_before=0):
     sampled = max((row.get('memory_current', 0) for row in rows), default=0)
     peak = max((row.get('memory_peak', 0) for row in rows), default=0)
     peak = peak if peak > peak_before else sampled
@@ -546,7 +548,8 @@ def memory_of(rows, agents, oom_kills, peak_before=0):
     by_group = {name: {'peak_bytes': max((row['own_bytes_by_group'][name] for row in rows), default=0),
                        'current_bytes': last.get('own_bytes_by_group', {}).get(name, 0)} for name in sample.GROUPS}
     own = max((sum(row['own_bytes_by_group'].values()) for row in rows), default=0)
-    harness = by_group['harness' if by_group['harness']['peak_bytes'] else 'adapter']['peak_bytes']
+    holding = ('adapter', 'harness') if embedded else ('harness',)
+    harness = max((sum(row['own_bytes_by_group'][name] for name in holding) for row in rows), default=0)
     return {'peak_bytes': peak, 'current_bytes': last.get('memory_current', 0), 'own_bytes': own,
             'harness_bytes': harness, 'per_agent_bytes': harness // agents, 'own_bytes_by_group': by_group,
             'oom_kills': oom_kills}
@@ -648,7 +651,8 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
 
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     before = own_descendants()
-    session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values), size)
+    session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values), size,
+                  manifest['embedded'])
     drain_fault = None
     try:
         try:
@@ -682,6 +686,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         wrong = wrong_files(root / 'work', workload.final_files(seed, opened, edits, calls))
     result = {
         'format': RESULT_FORMAT, 'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
+        'embedded': manifest['embedded'],
         'official': not unofficial, 'unofficial_reasons': unofficial,
         **concluded(reached, wrong, header['levels']),
         'exited_before_ready': session.exited_before_ready,
