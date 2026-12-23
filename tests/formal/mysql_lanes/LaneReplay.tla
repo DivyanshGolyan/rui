@@ -1,9 +1,8 @@
 --------------------------- MODULE LaneReplay ---------------------------
 EXTENDS Naturals
 
-(* Refine LaneRecovery.Settle for one two-member group. One serial per
-   cut, up to four cuts (group, saved prefix, discarded suffix, retry).
-   A replacement's attempt number identifies it within one recovery. *)
+(* Refine LaneRecovery.Settle for one two-member group. Each cut gets a new
+   serial. Only a saved member renews the replacement budget. *)
 CONSTANTS BreakHolder, BreakReload, BreakPrefix, BreakDiscard, BreakDrain, BreakProof
 VARIABLES r, stopping
 vars == <<r, stopping>>
@@ -16,7 +15,6 @@ Init ==
 
 Done == r.phase \in {"done", "fenced"}
 NeedsProof == r.phase \in {"commit", "ack"} \/ r.uncertain
-CanLoseCut == r.ticket + (2 - r.saved) <= 4
 Target == IF r.ticket = 1 THEN 2 ELSE r.saved + 1
 
 Finish(reason) ==
@@ -25,13 +23,12 @@ Finish(reason) ==
 
 Publish ==
     r' = [r EXCEPT !.uncertain = FALSE, !.saved = Target, !.consumed = Target, !.returned = Target,
-                   !.durable = r.ticket, !.phase = IF Target = 2 THEN "done" ELSE "next"]
+                   !.durable = r.ticket, !.attempt = 0, !.phase = IF Target = 2 THEN "done" ELSE "next"]
 
 (* An unanswered COMMIT may land before exclusive access returns. *)
 LoseCommit ==
-    /\ CanLoseCut
-    /\ \E result \in {r.saved, Target} :
-          r' = [r EXCEPT !.phase = "away", !.uncertain = TRUE, !.seq = result]
+    \E result \in {r.saved, Target} :
+        r' = [r EXCEPT !.phase = "away", !.uncertain = TRUE, !.seq = result]
 
 Reconnect ==
     IF r.attempt = 3 THEN Finish("fenced")
@@ -57,7 +54,7 @@ Step ==
     /\ UNCHANGED stopping
     /\ IF stopping /\ (~NeedsProof \/ BreakProof) /\ ~BreakDrain THEN Finish("done")
        ELSE CASE r.phase = "next" -> r' = [r EXCEPT !.phase = "send", !.ticket = @ + 1,
-                                            !.attempt = 0, !.holder = 0, !.expected = 0]
+                                            !.holder = 0, !.expected = 0]
                [] r.phase = "send" -> r' = [r EXCEPT !.phase = "commit"]
                [] r.phase = "commit" -> LoseCommit \/ r' = [r EXCEPT !.seq = Target, !.phase = "ack"]
                [] r.phase = "ack" -> Publish
@@ -71,7 +68,6 @@ Step ==
 
 LostSocket ==
     /\ r.phase \in {"inspect", "release", "proof", "reloadSend", "reloadRead", "send"}
-    /\ r.phase # "send" \/ CanLoseCut
     /\ UNCHANGED stopping
     /\ IF BreakReload /\ r.phase \in {"reloadSend", "reloadRead"} THEN Finish("fenced")
        ELSE r' = [r EXCEPT !.phase = "away"]
@@ -87,5 +83,6 @@ TicketFinal == [][(Durable(r) \subseteq Durable(r')) /\ (r.discarded \subseteq r
 ProofBeforeDone == r.phase = "done" => ~r.uncertain /\ r.saved = r.seq
 RetryReload == [][(r.phase \in {"reloadSend", "reloadRead"} /\ ~stopping) => r'.phase # "fenced"]_vars
 StopSafe == [][(stopping /\ ~NeedsProof) => r'.phase \notin {"send", "commit"} \/ r' = r]_vars
+BoundedReplay == [][(r.saved = r'.saved) => r.attempt <= r'.attempt]_vars
 Drain == stopping ~> Done
 =============================================================================

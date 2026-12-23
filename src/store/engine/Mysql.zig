@@ -75,6 +75,7 @@ pub const State = struct {
     login: ?Login = null,
     target: ?wire.Connection.Login = null,
     recovery: ?Recovery = null,
+    recovery_attempts: u8 = 0,
     sending: ?struct { deadline: u64, interest: wire.Connection.Progress = .writable } = null,
     connection_id: u64 = 0,
     generation: u64 = 0,
@@ -180,7 +181,7 @@ const Login = struct {
     }
 };
 
-const reconnect_attempts = 3;
+pub const reconnect_attempts = 3;
 pub const ContentSink = content.ContentSink;
 pub const insert_chunk = rsql.Write(.{
     .sql = "INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(?1,?2,?3)",
@@ -814,11 +815,16 @@ pub fn drain(self: *Mysql) Failure!void {
 fn awakeNs(io: std.Io) u64 {
     return @intCast(std.Io.Clock.awake.now(io).toNanoseconds());
 }
+pub fn memberSettled(self: *Mysql) void {
+    self.state.recovery_attempts = 0;
+}
+
 fn committed(self: *Mysql) void {
     const s = self.state;
     s.committing = false;
     if (track_groups) s.group.committed(if (is_test) &s.testing_metrics else s.counters, if (metrics.enabled) awakeNs(s.io) else 0);
     s.commit_stood = true;
+    self.memberSettled();
     s.endTransaction();
     s.commit_seq += 1;
     s.armed = false;
@@ -1269,6 +1275,7 @@ fn reconnectUnsaved(self: *Mysql) bool {
 
 fn forgetLostTransaction(self: *Mysql) void {
     const s = self.state;
+    forgetEntries(s);
     s.endTransaction();
     s.sink.close();
     s.pass_settled = false;
@@ -1294,7 +1301,6 @@ fn reclaimRequest(s: *State) mysql_open.Reclaim {
 const Recovery = struct {
     const Target = mysql_commit.Target;
     target: Target,
-    attempts: u8 = 0,
     phase: enum { backoff, login, send, answer, release, discard, reload } = .backoff,
     deadline: u64 = 0,
     interest: wire.Connection.Progress = .done,
@@ -1306,12 +1312,16 @@ const Recovery = struct {
         r.deadline = DispatchWake.afterMs(conn.deadline_ms);
     }
 
-    fn retry(r: *Recovery, err: anyerror) error{OwnershipLost}!void {
+    fn exhausted(attempts: u8) bool {
+        return attempts >= reconnect_attempts;
+    }
+
+    fn retry(r: *Recovery, attempts: u8, err: anyerror) error{OwnershipLost}!void {
         switch (err) {
             error.ConnectionLost, error.StoreConnectionLost, error.DeadlineExceeded, error.ConnectFailed => {},
             else => return error.OwnershipLost,
         }
-        if (r.attempts >= reconnect_attempts) return error.OwnershipLost;
+        if (exhausted(attempts)) return error.OwnershipLost;
         r.deadline = DispatchWake.afterMs(1000);
     }
 
@@ -1331,7 +1341,8 @@ const Recovery = struct {
         while (true) switch (r.phase) {
             .backoff => {
                 if (DispatchWake.nowNs() < r.deadline) return null;
-                r.attempts += 1;
+                if (exhausted(s.recovery_attempts)) return error.StoreConnectionLost;
+                s.recovery_attempts += 1;
                 if (comptime @TypeOf(lane) == void) {
                     if (s.target) |old| old.deinit();
                     s.target = null;
@@ -1352,7 +1363,6 @@ const Recovery = struct {
                 r.interest = try conn.stepLogin(&refusal);
                 if (r.interest != .done) return null;
                 s.generation = prepared.newGeneration();
-                forgetEntries(s);
                 r.request = reclaimRequest(s);
                 try r.send(conn);
                 r.phase = .send;
@@ -1441,15 +1451,14 @@ pub const Proof = mysql_commit.Proof;
 test "lane recovery retries only transport loss and preserves the proof target" {
     for (std.enums.values(Recovery.Target)) |target| {
         for ([_]anyerror{ error.ConnectionLost, error.DeadlineExceeded, error.StoreConnectionLost, error.ConnectFailed }) |failure| {
-            var r: Recovery = .{ .target = target, .attempts = 2 };
-            try r.retry(failure);
-            try std.testing.expect(r.phase == .backoff and r.target == target and r.attempts == 2);
-            r.attempts += 1;
-            try std.testing.expectError(error.OwnershipLost, r.retry(failure));
+            var r: Recovery = .{ .target = target };
+            try r.retry(reconnect_attempts - 1, failure);
+            try std.testing.expect(r.phase == .backoff and r.target == target);
+            try std.testing.expectError(error.OwnershipLost, r.retry(reconnect_attempts, failure));
         }
         for ([_]anyerror{ error.CorruptStore, error.StatementFailed, error.LoginRefused, error.ProtocolViolation, error.StoreLocked, error.OutOfMemory, error.PredecessorPending }) |failure| {
             var r: Recovery = .{ .target = target };
-            try std.testing.expectError(error.OwnershipLost, r.retry(failure));
+            try std.testing.expectError(error.OwnershipLost, r.retry(0, failure));
         }
     }
 }
@@ -1479,19 +1488,22 @@ test "lane recovery keeps the attempt budget across reload send and answer loss 
     const lane = try std.testing.allocator.create(Store.Lane);
     defer std.testing.allocator.destroy(lane);
     for ([_]bool{ true, false }) |sending| {
-        state.recovery = .{ .target = .discarded, .phase = .reload, .attempts = 2 };
+        state.recovery = .{ .target = .discarded, .phase = .reload };
+        state.recovery_attempts = 2;
         if (sending) state.sending = .{ .deadline = DispatchWake.afterMs(1000) };
         try std.testing.expectEqual(null, try db.stepRecovery(lane, false));
         try std.testing.expect(state.recovery.?.phase == .backoff);
-        try std.testing.expectEqual(2, state.recovery.?.attempts);
+        try std.testing.expectEqual(2, state.recovery_attempts);
         try std.testing.expectEqual(Recovery.Target.discarded, state.recovery.?.target);
         try std.testing.expectEqual(null, state.sending);
         try std.testing.expectEqual(Proof.abandoned, (try db.stepRecovery(lane, true)).?);
         try std.testing.expect(!db.needsRecovery());
     }
-    state.recovery = .{ .target = .discarded, .phase = .reload, .attempts = 1 };
+    state.recovery = .{ .target = .discarded, .phase = .reload };
+    state.recovery_attempts = 1;
     try std.testing.expectEqual(Proof.abandoned, (try db.stepRecovery(lane, true)).?);
-    state.recovery = .{ .target = .discarded, .phase = .reload, .attempts = reconnect_attempts };
+    state.recovery = .{ .target = .discarded, .phase = .reload };
+    state.recovery_attempts = reconnect_attempts;
     try std.testing.expectError(error.OwnershipLost, db.stepRecovery(lane, false));
     try std.testing.expect(!db.needsRecovery());
 }
@@ -1506,11 +1518,12 @@ test "lane shutdown keeps a proved commit and bounds an unanswered commit" {
     defer std.testing.allocator.destroy(lane);
     db.beginRecovery(.stood);
     try std.testing.expectEqual(Proof.saved, (try db.stepRecovery(lane, true)).?);
-    state.recovery = .{ .target = .sent, .phase = .answer, .attempts = reconnect_attempts - 1 };
+    state.recovery = .{ .target = .sent, .phase = .answer };
+    state.recovery_attempts = reconnect_attempts - 1;
     try std.testing.expectEqual(null, try db.stepRecovery(lane, true));
     try std.testing.expect(state.recovery.?.target == .sent);
     state.recovery.?.phase = .answer;
-    state.recovery.?.attempts += 1;
+    state.recovery_attempts += 1;
     try std.testing.expectError(error.OwnershipLost, db.stepRecovery(lane, true));
     try std.testing.expectEqual(error.CommitOutcomeUnknown, state.failure.?);
 }
@@ -1521,7 +1534,7 @@ pub fn stepRecovery(self: *Mysql, lane: anytype, stopping: bool) Failure!?Proof 
     const proof = (r.advance(self, lane, stopping) catch |err| {
         s.connection.disconnect();
         s.sending = null;
-        r.retry(err) catch |terminal| {
+        r.retry(s.recovery_attempts, err) catch |terminal| {
             s.failure = if (r.target == .sent and err != error.OwnershipLost) error.CommitOutcomeUnknown else terminal;
             s.recovery = null;
             return terminal;
@@ -1536,6 +1549,7 @@ pub fn stepRecovery(self: *Mysql, lane: anytype, stopping: bool) Failure!?Proof 
 fn reconnect(self: *Mysql, target: Recovery.Target) !Proof {
     const s = self.state;
     if (s.login == null) return error.StoreConnectionLost;
+    defer self.memberSettled();
     const retained = s.target;
     s.target = null;
     defer {

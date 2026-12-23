@@ -1317,10 +1317,10 @@ const Home = struct {
         return started;
     }
 
-    fn pace(home: *const Home, busy: bool, now_ns: u64) server_mcp.Pace {
+    fn pace(home: *const Home, busy: bool, can_start: bool, now_ns: u64) server_mcp.Pace {
         const relist = home.relist;
         const listing = if (relist) |owner| owner.listing() else false;
-        return server_mcp.Pace.plan(busy, listing, home.link.unit.idle(), if (relist) |owner| owner.wakeAt() else null, now_ns / std.time.ns_per_ms);
+        return server_mcp.Pace.plan(busy, listing, can_start and home.link.unit.idle(), if (relist) |owner| owner.wakeAt() else null, now_ns / std.time.ns_per_ms);
     }
 
     fn pickCore(home: *Home, native: *NativeTurn) !bool {
@@ -1913,8 +1913,12 @@ fn dispatchHomes(native: *NativeTurn, homes: []Home, schedule: anytype) !void {
             sweep.note(try store_module.MailLoop.advance(&home.mail.?));
         }
         if (run.shared.store.isFenced()) return error.StoreFenced;
-        sweep.note(serviceSignIns(run));
-        if (homes[0].relist) |owner| sweep.note(try owner.serviceShared(server_host.nowNs(run.shared.io) / std.time.ns_per_ms));
+        {
+            const can_start = lifecycle.beginSharedLaunch();
+            defer if (can_start) lifecycle.endLaunch();
+            sweep.note(serviceSignIns(run, can_start));
+            if (homes[0].relist) |owner| sweep.note(try owner.serviceShared(server_host.nowNs(run.shared.io) / std.time.ns_per_ms, can_start));
+        }
         sweep.note(native.advanceDurableLaunches());
         sweep.note(native.advanceBashPreparation());
         sweep.note(advanceBash(run, native.workspace, native.now()));
@@ -1935,7 +1939,7 @@ fn dispatchHomes(native: *NativeTurn, homes: []Home, schedule: anytype) !void {
             }
             mcp_busy = mcp_busy or home.link.mcp.busy();
         }
-        const mcp = homes[0].pace(mcp_busy, server_host.nowNs(run.shared.io));
+        const mcp = homes[0].pace(mcp_busy, lifecycle.launchAllowed(), server_host.nowNs(run.shared.io));
         const busy = sweep.busy() or mcp.busy;
         const outcome: execution_turn.Outcome = if (busy) .continue_immediately else .{ .wait = .idle };
         if (run.shared.store.connectionPauses().nextEnd()) |end| deadline.include(@intCast(@max(0, end)));
@@ -2163,7 +2167,7 @@ const NativeTurn = struct {
         while (self.run.slots.nextBackgroundDue(observed)) |binding| {
             if (!self.promoteBash(binding, "automatic Action promotion")) break;
         }
-        const sign_in_progress = serviceSignIns(self.run);
+        const sign_in_progress = serviceSignIns(self.run, true);
         const hosted_progress = self.hosted.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers, self.run.shared.lifecycle, self, self.controlGeneration());
         const relist_progress = serviceRelist(self.run);
         return advanceBash(self.run, self.workspace, .now(self.run.shared.io, .awake)) or hosted_progress or relist_progress or sign_in_progress;
@@ -2755,14 +2759,14 @@ fn awaitDispatchWake(run: *Run, timeout_ms: u32) void {
     run.shared.lifecycle.awaitDispatchWake(timeout_ms, &.{});
 }
 
-fn serviceSignIns(run: *Run) bool {
+fn serviceSignIns(run: *Run, can_start: bool) bool {
     const worker = run.sign_in_worker orelse return false;
     var progress = false;
     if (worker.takeMcp()) |done| {
         run.settings.mcp_servers.refreshEnded(done.server, done.ended);
         progress = true;
     }
-    return worker.requestMcp(run.settings.mcp_servers) or progress;
+    return (can_start and worker.requestMcp(run.settings.mcp_servers)) or progress;
 }
 
 fn transportWaitMs(slots: *const Slots) u32 {
@@ -2816,7 +2820,8 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     defer waiting.state.deinit();
     var other = servers;
     other[0].transport.http.sign_in = &waiting;
-    try std.testing.expect(serviceSignIns(&run));
+    try std.testing.expect(!serviceSignIns(&run, false));
+    try std.testing.expect(serviceSignIns(&run, true));
     try std.testing.expect(!worker.requestMcp(.{ .servers = &other }));
     try std.testing.expectEqual(first.generation, waiting.state.takeRefresh());
     const thread = try std.Thread.spawn(.{}, AuthWorker.run, .{&worker});
@@ -2824,7 +2829,7 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     const Drive = struct {
         run: *Run,
         fn step(self: *@This()) !bool {
-            _ = serviceSignIns(self.run);
+            _ = serviceSignIns(self.run, true);
             const target = self.run.settings.mcp_servers.servers[0].httpTarget().?;
             return target == .ready and std.mem.eql(u8, target.ready.server.bearer_token, "access.two");
         }
@@ -3872,10 +3877,9 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
         },
         .handoff => |err| {
             run.shared.allocator.destroy(created);
-            if (err == error.LaunchDeferred) {
+            if (run.shared.lifecycle.retryLaunch(err)) {
                 slot.bash_preparing.awaiting_sync = ticket;
                 slot.bash_preparing.stage = .parked;
-                run.shared.lifecycle.wakeDispatch();
                 return;
             }
             switch (err) {
@@ -4830,9 +4834,8 @@ fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, t
     const binding = active.owner.binding;
     run.shared.probes.traceOperation("model_durable", binding);
     submitRequest(run, reactor, slot, ticket) catch |err| {
-        if (err == error.LaunchDeferred) {
+        if (run.shared.lifecycle.retryLaunch(err)) {
             if (active.awaiting_sync == null) run.slots.setLaunchTicket(slot, ticket);
-            run.shared.lifecycle.wakeDispatch();
             return false;
         }
         active.transfer.deinit();
@@ -11078,7 +11081,7 @@ test "Bash cleanup failure during a sibling replacement greeting keeps dispatch 
     }
     try std.testing.expect(state.connection.login_phase == .greeting);
     try std.testing.expect(db.redoPending() and lifecycle.acceptsPreparation() and !lifecycle.launchAllowed());
-    try std.testing.expectError(error.LaunchDeferred, lifecycle.tryLaunch());
+    try std.testing.expectError(error.LaunchPendingRecovery, lifecycle.tryLaunch());
     slot.bash.execution.stdout_capture.cleanup_fault = .persistent;
     defer if (slot.* == .bash) {
         slot.bash.execution.stdout_capture.cleanup_fault = .none;

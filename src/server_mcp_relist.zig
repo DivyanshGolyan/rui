@@ -492,12 +492,12 @@ pub const Relist = struct {
     }
 
     pub fn service(self: *Relist, store: *store_module.Store, now_ms: u64, failure: *?anyerror) bool {
-        return self.serviceListings(store, now_ms, failure);
+        return self.serviceListings(store, now_ms, true, failure);
     }
 
-    pub fn serviceShared(self: *Relist, now_ms: u64) !bool {
+    pub fn serviceShared(self: *Relist, now_ms: u64, can_start: bool) !bool {
         var failure: ?anyerror = null;
-        const moved = self.serviceListings(null, now_ms, &failure);
+        const moved = self.serviceListings(null, now_ms, can_start, &failure);
         if (failure) |err| return err;
         return moved;
     }
@@ -513,18 +513,18 @@ pub const Relist = struct {
         self.install();
         if (landed) |index| self.settle(index, .listed, now_ms);
     }
-    fn serviceListings(self: *Relist, store: ?*store_module.Store, now_ms: u64, failure: *?anyerror) bool {
+    fn serviceListings(self: *Relist, store: ?*store_module.Store, now_ms: u64, can_start: bool, failure: *?anyerror) bool {
         var progress = if (self.publication != null) false else self.applyEdits(store, now_ms) catch |err| {
             failure.* = err;
             return false;
         };
         for (self.servers.slice(), 0..) |server, index| {
-            if (!self.servers.service(self.allocator, server, now_ms)) continue;
+            if (!self.servers.service(self.allocator, server, now_ms, can_start)) continue;
             if (!self.starting) _ = self.ask(index);
             self.rows[index].listen.reset(self.allocator, .{ .reconnect = now_ms });
             progress = true;
         }
-        self.servers.serviceRetired(self.allocator, now_ms);
+        self.servers.serviceRetired(self.allocator, now_ms, can_start);
         if (self.publication != null) return progress;
         for (self.rows[0..self.servers.len]) |*row| {
             const want = row.ask_generation.load(.acquire);
@@ -535,7 +535,7 @@ pub const Relist = struct {
         }
         if (!self.starting) {
             for (self.servers.slice(), self.rows[0..self.servers.len], 0..) |server, *row, index| {
-                if (row.listen.service(self.allocator, self.seed, index, server, now_ms)) _ = self.ask(index);
+                if (row.listen.service(self.allocator, self.seed, index, server, now_ms, can_start)) _ = self.ask(index);
             }
             self.publishViews();
         }
@@ -575,7 +575,7 @@ pub const Relist = struct {
                     progress = true;
                 },
             };
-            if (row.pending == null and self.servers.entries[index].link() != .probing and slot.due(now_ms)) {
+            if (can_start and row.pending == null and self.servers.entries[index].link() != .probing and slot.due(now_ms)) {
                 slot.begin();
                 self.lock();
                 self.publishViewLocked(index);
@@ -722,6 +722,47 @@ pub const Relist = struct {
 
 const listReply = @import("mcp/test_server.zig").listReply;
 
+test "shared MCP pauses new starts while existing exchanges advance and resumes due work" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Script = @import("mcp/test_server.zig");
+    const poll = @import("test_poll");
+    var client: Transport = undefined;
+    try client.init(gpa, io, .{});
+    defer client.deinit();
+    var listening: Script.Listening = .{};
+    var script: Script = .{ .reply = listReply(&.{"read_docs"}), .listening = &listening };
+    try script.start();
+    defer script.stop();
+    var servers = [_]Server{try oneServer(&client, "docs", script.port)};
+    var owner = try Relist.init(gpa, &servers, 1);
+    defer owner.deinit();
+    _ = try owner.serviceShared(0, false);
+    try std.testing.expectEqual(.off, owner.streamState(0));
+    _ = try owner.serviceShared(0, true);
+    try std.testing.expectEqual(.opening, owner.streamState(0));
+    const Paused = struct {
+        fn acknowledged(live: *Relist) !bool {
+            _ = try live.serviceShared(0, false);
+            return live.streamState(0) == .open;
+        }
+        fn listed(live: *Relist) !bool {
+            _ = try live.serviceShared(0, false);
+            return live.publication != null;
+        }
+    };
+    try poll.waitUntil(io, poll.after(io, .fromSeconds(5)), &owner, Paused.acknowledged);
+    _ = owner.ask(0);
+    _ = try owner.serviceShared(0, false);
+    try std.testing.expectEqual(.idle, owner.status(0).state);
+    _ = try owner.serviceShared(0, true);
+    try std.testing.expectEqual(.listing, owner.status(0).state);
+    try poll.waitUntil(io, poll.after(io, .fromSeconds(5)), &owner, Paused.listed);
+    owner.catalogSaved(true, 0);
+    try std.testing.expectEqual(1, owner.status(0).tools);
+    listening.finish();
+}
+
 test "MCP relist publishes names only after the lane saves the complete tool set" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -757,7 +798,7 @@ test "MCP relist publishes names only after the lane saves the complete tool set
         owner: *Relist,
         steps: usize = 0,
         fn step(self: *@This()) !bool {
-            _ = try self.owner.serviceShared(0);
+            _ = try self.owner.serviceShared(0, true);
             if (self.unit.idle()) _ = try self.owner.saveCatalog(self.unit);
             if (!self.unit.idle() and self.unit.advance()) {
                 try std.testing.expectEqual(0, self.owner.status(0).tools);

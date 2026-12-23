@@ -9,6 +9,8 @@ const tool_result = @import("tool_result.zig");
 const action_publication = @import("action_publication.zig");
 const TurnAdmission = @import("execution_turn.zig").Admission;
 
+pub const launchDeferred = server_host.Lifecycle.launchDeferred;
+
 pub const Parts = struct {
     store: *store.Store,
     lifecycle: *server_host.Lifecycle,
@@ -171,8 +173,8 @@ pub const Attempt = struct {
 
     const Stage = enum { admitted, opened, began };
 
-    pub fn wakeDispatch(self: *const Attempt) void {
-        self.parts.lifecycle.wakeDispatch();
+    pub fn retryLaunch(self: *const Attempt, err: anyerror) bool {
+        return self.parts.lifecycle.retryLaunch(err);
     }
 
     pub fn stopped(self: *Attempt) Stop {
@@ -189,9 +191,9 @@ pub const Attempt = struct {
 
     pub fn launchDurable(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, ticket: ?store.Ticket, context: anytype, comptime begin: anytype) Launch {
         const independent_home = self.parts.store.independentHome(&self.binding.session);
-        if (independent_home and !self.parts.store.bindTo(&self.binding.session).available()) return .{ .handoff = error.LaunchDeferred };
         if (independent_home) self.parts.lifecycle.tryLaunch() catch |err| return .{ .handoff = err };
         defer if (independent_home) self.parts.lifecycle.endLaunch();
+        if (independent_home and !self.parts.store.bindTo(&self.binding.session).available()) return .{ .handoff = error.LaunchDeferred };
         self.parts.store.withActionStart(self.binding, ticket, self.admission, start == .channel, .{ .attempt = self, .context = context, .now = now, .held = independent_home }, struct {
             fn handoff(handoff_context: anytype, watch: store.MessageCutoff) !void {
                 const attempt = handoff_context.attempt;

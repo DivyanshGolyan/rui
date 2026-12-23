@@ -471,8 +471,25 @@ pub const Lifecycle = struct {
     pub fn tryLaunch(self: *Lifecycle) !void {
         if (!self.launchGate().tryLock()) return error.LaunchDeferred;
         errdefer self.endLaunch();
-        if (self.acceptsPreparation() and self.authority() == .recovering) return error.LaunchDeferred;
+        if (self.acceptsPreparation() and self.authority() == .recovering) return error.LaunchPendingRecovery;
         if (!self.launchAllowed()) return error.HostDispatchSuppressed;
+    }
+
+    pub fn launchDeferred(err: anyerror) bool {
+        return err == error.LaunchDeferred or err == error.LaunchPendingRecovery;
+    }
+
+    pub fn retryLaunch(self: *Lifecycle, err: anyerror) bool {
+        if (err == error.LaunchDeferred) self.wakeDispatch();
+        return launchDeferred(err);
+    }
+
+    pub fn beginSharedLaunch(self: *Lifecycle) bool {
+        self.tryLaunch() catch |err| {
+            _ = self.retryLaunch(err);
+            return false;
+        };
+        return true;
     }
 
     pub fn endLaunch(self: *Lifecycle) void {
@@ -1692,6 +1709,20 @@ test "SH-129 a StoreFenced echo that fences first still leaves the cause its lin
     try std.testing.expectEqual(FenceLine.none, lifecycle.fence(.stopping, "result observation", error.ResultReadFailed));
     try std.testing.expect(lifecycle.stopping());
     try std.testing.expect(!lifecycle.endsAsAsked());
+}
+
+test "launch contention retries immediately but recovery waits for the ownership wake" {
+    var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null, null);
+    try lifecycle.tryLaunch();
+    try std.testing.expect(!lifecycle.beginSharedLaunch());
+    lifecycle.endLaunch();
+    try std.testing.expect(lifecycle.dispatchWakeIsSet());
+    lifecycle.resetDispatchWake();
+    lifecycle.launchGate().block(std.testing.io, 0);
+    for (0..3) |_| {
+        try std.testing.expect(!lifecycle.beginSharedLaunch());
+        try std.testing.expect(!lifecycle.dispatchWakeIsSet());
+    }
 }
 
 test "SH-125 an effect launch runs only while open, is refused in every other phase, and releases its lock after a failed launch" {

@@ -2530,6 +2530,25 @@ fn insertWithSurvey(lane: *store_core.Lane, id: u64, room: ?usize) !void {
     return insert.run(&entry, store_core.Ordinary.none);
 }
 
+test "store.mysql live a lost COMMIT replays a survey with first-time prepares in result order" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch {};
+    const state = engineOf(storage.testingLane()).mysql.state;
+    const asked = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+    state.generation = @import("engine/mysql_prepared.zig").newGeneration();
+    state.testing_drop = .after_commit;
+    try storage.queue().write(insertWithSurvey, storage.testingLane(), .{ 9000899, null });
+    try std.testing.expectEqual(1, state.testing_shape.reconnects);
+    try std.testing.expect(!storage.isFenced());
+    const before = state.connection.queries;
+    try std.testing.expectEqual(asked, try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
+    try std.testing.expectEqual(before, state.connection.queries);
+    try std.testing.expectEqual(1, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000899", .{}));
+}
+
 test "store.mysql live a lone write saves in one message and carries the survey whenever it fits behind the COMMIT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3879,6 +3898,44 @@ test "store.mysql independent lane proves or replaces a ticket on either side of
             try action_tests.expectResolution(&storage, binding.action_id, "succeeded", "uncertain");
         }
     }
+}
+
+test "store.mysql independent replay renews the reconnect budget only after a saved member" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch {};
+    const first = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "prefix");
+    const second = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "suffix");
+    const prefix = try action_tests.admitTestBash(&storage, &tmp, first.slice(), "prefix");
+    const suffix = try action_tests.admitTestBash(&storage, &tmp, second.slice(), "suffix");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    const state = engineOf(unit.lane).mysql.state;
+    const initial = state.testing_shape.reconnects;
+    const seq = state.commit_seq;
+    try unit.settleAction(settleLaneItem(prefix, "saved"));
+    try holdMember(&unit);
+    state.testing_drop = .before_commit;
+    try unit.settleAction(settleLaneItem(suffix, "unsaved"));
+    while (!unit.advance()) {
+        const replacements = state.testing_shape.reconnects - initial;
+        const limit: u64 = if (state.commit_seq == seq) Mysql.reconnect_attempts else 2 * Mysql.reconnect_attempts + 1;
+        state.testing_drop = if (replacements < limit) .before_commit else .none;
+        unit.awaitForTesting();
+    }
+    try std.testing.expect(storage.isFenced() and !storage.redoPending());
+    try std.testing.expectEqual(initial + 2 * Mysql.reconnect_attempts, state.testing_shape.reconnects);
+    try std.testing.expectEqual(seq + 1, state.commit_seq);
+    const saved = unit.nextDelivery().?;
+    try std.testing.expect(!saved.rejected and (try saved.answer.action.result).kept);
+    try std.testing.expect(unit.nextDelivery().?.rejected);
+    try std.testing.expect(unit.nextDelivery() == null);
 }
 
 test "store.mysql independent reclaim checks the lane lock and epoch before trusting the sequence" {

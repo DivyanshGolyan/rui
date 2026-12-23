@@ -198,8 +198,8 @@ pub const RecoveryGate = struct {
         _ = gate.ownership.fetchOr(bit(index), .release);
     }
 
-    fn resolve(gate: *RecoveryGate, index: u8) void {
-        _ = gate.ownership.fetchAnd(~bit(index), .release);
+    fn resolve(gate: *RecoveryGate, index: u8) bool {
+        return gate.ownership.fetchAnd(~bit(index), .acq_rel) == bit(index);
     }
 };
 
@@ -1091,7 +1091,7 @@ pub const Store = struct {
             rewindLost(each);
             if (self.isFenced()) return error.StoreFenced;
             lost.set(each.index);
-            self.loss().redo.resolve(each.index);
+            each.resolveLoss();
             each.loss.lost_group = false;
         }
         return lost;
@@ -5134,8 +5134,12 @@ pub const Lane = struct {
         return lane.ready.canStartBash(lane.current(), capacity);
     }
 
+    pub fn memberSettled(lane: *Lane) void {
+        lane.engine.mysql.memberSettled();
+    }
+
     pub fn resolveLoss(lane: *Lane) void {
-        lane.host.loss().redo.resolve(lane.index);
+        if (lane.host.loss().redo.resolve(lane.index)) lane.host.notifyDispatch(null);
     }
 
     pub fn inheritedGroup(lane: *const Lane) bool {
@@ -6483,16 +6487,17 @@ test "only the last recovered lane releases the launch veto" {
     var gate: RecoveryGate = .{};
     gate.block(std.testing.io, 0);
     gate.block(std.testing.io, 1);
-    gate.resolve(0);
-    gate.resolve(0);
+    try std.testing.expect(!gate.resolve(0));
+    try std.testing.expect(!gate.resolve(0));
     try std.testing.expectEqual(.recovering, gate.state());
-    gate.resolve(1);
+    try std.testing.expect(gate.resolve(1));
+    try std.testing.expect(!gate.resolve(1));
     try std.testing.expectEqual(.ready, gate.state());
     gate.block(std.testing.io, 0);
     gate.fail();
     gate.block(std.testing.io, 1);
-    gate.resolve(0);
-    gate.resolve(1);
+    try std.testing.expect(!gate.resolve(0));
+    try std.testing.expect(!gate.resolve(1));
     try std.testing.expectEqual(.fenced, gate.state());
 }
 
@@ -6616,6 +6621,16 @@ test "dispatch wake registrations share commits, own lane completions and detach
         var registrations: [2]Store.DispatchRegistration = undefined;
         storage.attachDispatch(&registrations[0], active[0..1], wakes[0].sender());
         storage.attachDispatch(&registrations[1], active[1..], wakes[1].sender());
+        for (active) |*lane| storage.launchGate().block(storage.io, lane.index);
+        for (active, 1..) |*lane, count| {
+            lane.resolveLoss();
+            for (&wakes) |*wake| {
+                try std.testing.expectEqual(count == active.len, wake.isSet());
+                wake.reset();
+            }
+            lane.resolveLoss();
+            try std.testing.expect(!wakes[0].isSet() and !wakes[1].isSet());
+        }
         storage.peerCommitted();
         for (&wakes) |*wake| {
             try std.testing.expect(wake.isSet());

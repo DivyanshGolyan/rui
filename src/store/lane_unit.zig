@@ -1420,6 +1420,8 @@ pub const Unit = struct {
     pub fn advanceGrouped(u: *Unit, may_hold: bool) bool {
         assert(!u.idle());
         const lane = u.lane;
+        const proved = u.retained.proved;
+        defer if (u.idle() or u.retained.proved > proved) lane.memberSettled();
         if (u.phase == .reclaiming) return u.resumeRecovery() catch u.failRecovery();
         if (u.phase == .survey) {
             const s = &u.work.survey;

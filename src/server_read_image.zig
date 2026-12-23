@@ -206,7 +206,7 @@ pub fn startLocal(results: tool_result.Results, active: *Active, input: *const s
     active.profile = @import("tool_record.zig").Runner.read_image.resultProfile(false);
     var source: @import("core_tools.zig").SliceSource = .{ .bytes = bytes };
     if (!try arguments.parse(&source, &active.path)) return preparationFailure(active, error.InvalidImageArguments);
-    start(results, active, ticket) catch |err| return if (err == error.LaunchDeferred) err else preparationFailure(active, err) orelse return err;
+    start(results, active, ticket) catch |err| return if (action_attempt.launchDeferred(err)) err else preparationFailure(active, err) orelse return err;
     return null;
 }
 
@@ -221,7 +221,7 @@ fn start(results: tool_result.Results, active: *Active, ticket: ?store.Ticket) !
     }.begin);
     switch (launch) {
         .started => {},
-        .authority, .handoff => |err| return if (err == error.LaunchDeferred or active.preparation_failure != null) err else active.recordFailure(.{ .store = err }),
+        .authority, .handoff => |err| return if (action_attempt.launchDeferred(err) or active.preparation_failure != null) err else active.recordFailure(.{ .store = err }),
     }
     if (context.local) try openSource(context);
     active.length = (active.source.?.stat(results.io) catch |err| return active.recordFailure(.{ .source = err })).size;
