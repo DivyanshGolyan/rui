@@ -76,6 +76,17 @@ pub const RecoveryOrder = struct {
     }
 };
 
+pub const Parked = struct {
+    session: Id,
+    next: ?*Parked,
+
+    fn contains(first: ?*const Parked, session: Id) bool {
+        var it = first;
+        while (it) |call| : (it = call.next) if (std.mem.eql(u8, &call.session, &session)) return true;
+        return false;
+    }
+};
+
 pub const ReadySet = struct {
     recovery: ?*const RecoveryOrder = null,
     slots: Vec(Slot) = .{},
@@ -218,13 +229,18 @@ pub const ReadySet = struct {
     }
 
     pub fn pickAction(set: *const ReadySet, open: Lanes) ?ActionPick {
+        return set.pickAvailable(open, null);
+    }
+
+    pub fn pickAvailable(set: *const ReadySet, open: Lanes, parked: ?*const Parked) ?ActionPick {
         var best: ?Entry = null;
         var best_lane: Lane = .core;
         for (std.enums.values(Lane)) |lane| {
             if (!open.contains(lane)) continue;
             const lane_entries = set.lanes[@backingInt(lane)].slice();
-            if (lane_entries.len == 0) continue;
-            const head = lane_entries[0];
+            const head = for (lane_entries) |entry| {
+                if (!Parked.contains(parked, set.slots.items[entry.slot].session)) break entry;
+            } else continue;
             if (best == null or entryOrder(head, best.?) == .lt) {
                 best = head;
                 best_lane = lane;

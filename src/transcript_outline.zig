@@ -32,13 +32,17 @@ pub fn writeHead(out: *std.Io.Writer, item: *const facts.Item) error{ WriteFaile
 }
 
 pub fn writeTool(out: *std.Io.Writer, tool: *const Tool) std.Io.Writer.Error!?Note {
-    if (tool.name) |name| {
+    try writeName(out, tool.name);
+    const line = tool.presentation.line orelse return null;
+    return line.description();
+}
+
+pub fn writeName(out: *std.Io.Writer, value: ?Name) std.Io.Writer.Error!void {
+    if (value) |name| {
         const shown = utf8_validation.wholePrefix(name.read) orelse name.read[0..0];
         try out.print(" {s}", .{shown});
         if (shown.len < name.length) try out.writeAll(@import("first_line.zig").ellipsis);
     } else try out.writeAll(" " ++ unavailable_name);
-    const line = tool.presentation.line orelse return null;
-    return line.description();
 }
 
 pub fn writeEnd(out: *std.Io.Writer, note: ?Note) std.Io.Writer.Error!void {

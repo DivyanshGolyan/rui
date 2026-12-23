@@ -1726,8 +1726,10 @@ pub const Store = struct {
         return self.permissionDecision(command, null, faults);
     }
 
+    pub const message_denial = "declined: a new message arrived; ask again if still needed";
+
     pub fn declineForMessage(self: *Store, command: *const command_input.PermissionDecisionCommand, faults: Faults) PermissionDecisionReply {
-        return self.permissionDecision(command, "declined: a new message arrived; ask again if still needed", faults);
+        return self.permissionDecision(command, message_denial, faults);
     }
 
     fn permissionDecision(self: *Store, command: *const command_input.PermissionDecisionCommand, reason: ?[]const u8, faults: Faults) PermissionDecisionReply {
@@ -2458,7 +2460,7 @@ pub const Store = struct {
         return pass;
     }
 
-    fn stampWatch(lane: *Lane, session: *const change_ring.Id) struct { generation: u64, staged: u64 } {
+    pub fn stampWatch(lane: *Lane, session: *const change_ring.Id) struct { generation: u64, staged: u64 } {
         return .{ .generation = lane.host.recordedGeneration(), .staged = if (lane.homes(session)) lane.staged else 0 };
     }
 
@@ -2637,12 +2639,12 @@ pub const Store = struct {
         const held = admitBashHeld(lane, capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len]) |*answer| {
             const result = answer.* catch continue;
-            answer.* = bashWatchedFrom(lane, result);
+            answer.* = actionWatchedFrom(lane, result);
         }
         return held;
     }
 
-    pub fn bashWatchedFrom(lane: *Lane, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
+    pub fn actionWatchedFrom(lane: *Lane, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
         var admission = result orelse return null;
         const watch = &admission.watch.?;
         const stamp = stampWatch(lane, &watch.session);
@@ -2810,19 +2812,31 @@ pub const Store = struct {
     }
 
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, context: anytype, comptime handoff: anytype) !void {
+        return self.withActionStart(binding, ticket, admission, false, context, handoff);
+    }
+
+    pub fn withActionStart(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, channel: bool, context: anytype, comptime handoff: anytype) !void {
         const lane = self.bindTo(&binding.session);
         if (lane.unit != null) {
             const watch = admission orelse return error.MissingLaunchAuthority;
-            const launch = try lane.lockLaunch(binding, ticket orelse return error.MissingLaunchAuthority);
+            const event: Launch.Event = if (channel) .open else .submit;
+            const launch = try lane.lockLaunch(binding, ticket orelse return error.MissingLaunchAuthority, event);
             defer lane.inbox.mutex.unlock(self.io);
             if (watch.cutoff != launch.watch.cutoff or !std.mem.eql(u8, &watch.session, &binding.session)) return error.MissingLaunchAuthority;
             try handoff(context, watch);
-            lane.handedOff(launch);
+            lane.handedOff(launch, event);
             return;
         }
         const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, lane, .{ binding, ticket, admission });
         defer self.queue().release();
         try handoff(context, watch);
+    }
+
+    pub fn dispatchChannel(self: *Store, binding: ActionAttemptBinding, context: anytype, comptime send: anytype) !void {
+        const lane = self.bindTo(&binding.session);
+        const launch = try lane.lockLaunch(binding, null, .write);
+        defer lane.inbox.mutex.unlock(self.io);
+        if (try send(context)) lane.handedOff(launch, .write);
     }
 
     fn withActionDispatchHandoffHeld(lane: *Lane, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
@@ -3715,12 +3729,12 @@ pub const Store = struct {
     ) !void {
         const lane = self.bindTo(&binding.session);
         if (lane.unit != null) {
-            const launch = try lane.lockLaunch(binding, ticket);
+            const launch = try lane.lockLaunch(binding, ticket, .submit);
             defer lane.inbox.mutex.unlock(self.io);
             const original = watch orelse return error.MissingLaunchAuthority;
             if (original.cutoff != launch.watch.cutoff or !std.mem.eql(u8, &original.session, &binding.session)) return error.MissingLaunchAuthority;
             try handoff(context);
-            lane.handedOff(launch);
+            lane.handedOff(launch, .submit);
             return;
         }
         try self.queue().callHeld(withDispatchHandoffHeld, lane, .{ binding, watch, ticket });
@@ -3939,7 +3953,7 @@ pub const Store = struct {
                 if (err == error.SupersededByControl) lane.finishAttempt(.of(item.binding), null);
                 return err;
             };
-            const next = if (lane.engine.batches()) bashWatchedFrom(lane, admitted) else admitted;
+            const next = if (lane.engine.batches()) actionWatchedFrom(lane, admitted) else admitted;
             if (lane.unit != null) lane.finishAttempt(.of(item.binding), if (next) |saved| Lane.provenLaunch(saved, ticket.?) else null);
             return next;
         }
@@ -3957,7 +3971,7 @@ pub const Store = struct {
 
         pub fn answer(slot: *const OutputUnit, lane: *Lane) BashAdmissions.Answer {
             const saved = try slot.run.answer;
-            return if (lane.engine.batches()) saved else bashWatchedFrom(lane, saved);
+            return if (lane.engine.batches()) saved else actionWatchedFrom(lane, saved);
         }
 
         pub fn init(slot: *OutputUnit, self: *Store, item: SettleItem) !void {
@@ -3984,7 +3998,7 @@ pub const Store = struct {
         reservation: ?action_domain.BashReservation,
     ) !?ActionAttemptAdmission {
         const result = try settleModelSuccessHeld(lane, binding, output, imported, faults, reservation);
-        return bashWatchedFrom(lane, result);
+        return actionWatchedFrom(lane, result);
     }
 
     fn settleModelSuccessHeld(
@@ -4474,12 +4488,13 @@ pub const LaneLoan = struct {
         preflight,
         report,
         read,
+        transcript,
         mail,
         proof,
 
         fn mutates(kind: Operation) bool {
             return switch (kind) {
-                .preflight, .report, .read, .proof => false,
+                .preflight, .report, .read, .transcript, .proof => false,
                 else => true,
             };
         }
@@ -4559,8 +4574,26 @@ pub const Launch = struct {
     binding: attempt.LaunchBinding,
     watch: attempt.Watch,
     ticket: Ticket,
-    started: bool = false,
     recheck: bool = false,
+    state: enum { pending, opened, writing, live } = .pending,
+
+    const Event = enum { submit, open, write };
+
+    fn accepts(launch: Launch, event: Event) bool {
+        return switch (launch.state) {
+            .pending => event == .submit or event == .open,
+            .opened, .writing => event == .write,
+            .live => false,
+        };
+    }
+
+    pub fn cutoff(launch: Launch) u64 {
+        return launch.watch.cutoff;
+    }
+
+    pub fn started(launch: Launch) bool {
+        return launch.state == .live or launch.state == .writing;
+    }
 };
 
 const Authority = union(enum) {
@@ -4829,10 +4862,15 @@ pub const Lane = struct {
         lane.inbox.checked = null;
     }
 
-    fn handedOff(lane: *Lane, launch: *Launch) void {
-        std.debug.assert(!launch.started);
-        launch.started = true;
-        if (launch.binding == .action) {
+    fn handedOff(lane: *Lane, launch: *Launch, event: Launch.Event) void {
+        std.debug.assert(launch.accepts(event));
+        const move = launch.binding == .action and !launch.started() and event != .open;
+        launch.state = switch (event) {
+            .submit => .live,
+            .open => .opened,
+            .write => .writing,
+        };
+        if (move) {
             const saved = launch.*;
             const protected = &lane.inbox.protected;
             const removed = protected.remove(.{ .session = saved.binding.session() });
@@ -4861,7 +4899,7 @@ pub const Lane = struct {
     pub fn pendingLaunch(lane: *Lane, session: []const u8) ?attempt.LaunchBinding {
         if (lane.unit == null or session.len != change_ring.id_bytes) return null;
         const saved = lane.sessionLaunch(session[0..change_ring.id_bytes].*) orelse return null;
-        return if (saved.started) null else saved.binding;
+        return if (saved.started()) null else saved.binding;
     }
 
     pub fn finishAttempt(lane: *Lane, binding: attempt.LaunchBinding, successor: ?Launch) void {
@@ -4995,6 +5033,16 @@ pub const Lane = struct {
         try lane.destination().settle(queued, lane.host.servedSet());
         lane.ready.arrive();
         if (!lane.ready.trusted()) return error.OutOfMemory;
+    }
+
+    pub fn parkTranscript(lane: *Lane, entry: *ready_set.Parked, caller: *const action_domain.CoreActionInput) void {
+        std.debug.assert(lane.available() and lane.homes(&caller.binding.session));
+        lane.ready.park(entry, caller.binding.session);
+    }
+
+    pub fn returnedTranscript(lane: *Lane, comptime returned: fn (*ready_set.Parked) bool) ?*ready_set.Parked {
+        std.debug.assert(lane.available());
+        return lane.ready.takeReady(returned);
     }
 
     pub fn current(lane: *const Lane) bool {
@@ -5271,10 +5319,10 @@ pub const Lane = struct {
     pub fn canPrepareBash(lane: *Lane, binding: ActionAttemptBinding) bool {
         if (!lane.available()) return false;
         const launch = lane.sessionLaunch(binding.session) orelse return false;
-        return !launch.started and std.meta.eql(launch.binding, attempt.LaunchBinding.of(binding)) and lane.standingCurrent(&launch);
+        return !launch.started() and std.meta.eql(launch.binding, attempt.LaunchBinding.of(binding)) and lane.standingCurrent(&launch);
     }
 
-    fn lockLaunch(lane: *Lane, binding: anytype, ticket: Ticket) !*Launch {
+    fn lockLaunch(lane: *Lane, binding: anytype, proof: ?Ticket, event: Launch.Event) !*Launch {
         const db = lane.host;
         if (!lane.inbox.mutex.tryLock()) return error.LaunchDeferred;
         errdefer lane.inbox.mutex.unlock(db.io);
@@ -5282,7 +5330,8 @@ pub const Lane = struct {
         if (!allowed(lane) or db.redoPending()) return error.LaunchDeferred;
         const key = lane.authority(.of(binding)) orelse return error.MissingLaunchAuthority;
         const launch = &lane.inbox.protected.getPtr(key).?.*.?;
-        if (launch.started) return error.MissingLaunchAuthority;
+        if (!launch.accepts(event)) return error.MissingLaunchAuthority;
+        const ticket = proof orelse launch.ticket;
         if (ticket.lane != lane.index or ticket.serial < launch.ticket.serial or db.ticketState(ticket) != .durable or db.ticketState(launch.ticket) != .durable) return error.StoreFenced;
         if (lane.pendingMutationHeld(binding.session)) return error.LaunchDeferred;
         if (!lane.standingCurrent(launch)) return error.LaunchDeferred;
@@ -5751,6 +5800,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
         pub const round_budget = 1;
         pub const commit: transition.Commit = .none;
         pub const begin: ?rounds.At = null;
+        pub const Ordinary = error{};
         pub const Result = if (runner == .core) ?CoreWork else ?ReadyAction;
         pub const Scratch = struct {
             selection: action_domain.CoreSelection = .{},
@@ -5807,6 +5857,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
                 .call = if (answers.call) |pick_key| pick_key.key else null,
                 .declined = if (runner == .core and answers.declined != null) answers.declined.?.key else null,
             } else null;
+            if (t.picks == null and t.lane.unit != null) return .{ .done = null };
             const chosen = if (t.picks) |*keys| keys else null;
             const selection = &t.scratch.selection;
             if (runner == .core) selection.queue(r, t.capacity, chosen) else selection.queueRunner(r, t.capacity, chosen);

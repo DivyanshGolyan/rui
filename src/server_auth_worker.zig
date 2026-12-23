@@ -17,6 +17,7 @@ pub fn RefreshClaim(comptime Slot: type) type {
 
 pub const AuthWorker = struct {
     io: std.Io,
+    wake: ?@import("DispatchWake.zig").Sender = null,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     state: State = .idle,
@@ -161,6 +162,7 @@ pub const AuthWorker = struct {
                 self.mutex.lockUncancelable(self.io);
                 self.mcp = self.mcp.next(.{ .end = .{ .server = refresh.server, .ended = ended } });
                 self.condition.broadcast(self.io);
+                if (self.wake) |wake| wake.signal();
                 self.mutex.unlock(self.io);
                 continue;
             }
@@ -173,6 +175,7 @@ pub const AuthWorker = struct {
             };
             self.mutex.lockUncancelable(self.io);
             self.advance(.{ .answer = answer });
+            if (self.wake) |wake| wake.signal();
             self.condition.broadcast(self.io);
             self.mutex.unlock(self.io);
         }

@@ -57,7 +57,7 @@ pub const Reached = union(enum) {
         }
     };
 
-    pub fn lookup(reached: *Reached, r: anytype, session: []const u8, offset: *usize) bool {
+    fn lookup(reached: *Reached, r: anytype, session: []const u8, offset: *usize) bool {
         if (reached.* == .selected) return false;
         const checks = reached.pending.checks.batch(offset.*, @import("../pass_plan.zig").capacity(.write)) orelse return false;
         for (checks.directories, checks.shown) |digest, *shown| r.read(captured, .{ .session = session, .directory_digest = digest }, shown);
@@ -164,8 +164,10 @@ pub const Saving = struct {
         return .{ .candidates = candidates, .session = session.* };
     }
 
-    pub fn begin(saving: *Saving, session: *const rsql.SessionHead, reached: ?*Reached) void {
+    pub fn begin(saving: *Saving, a: anytype, session: *const rsql.SessionHead, reached: ?*Reached, checked: *usize) bool {
+        if (reached) |source| if (source.lookup(a, &session.ref, checked)) return false;
         saving.* = .of(session, if (reached) |source| source.files() catch &.{} else saving.candidates);
+        return true;
     }
 
     pub fn lookupNext(saving: *Saving, a: anytype) bool {
@@ -194,31 +196,28 @@ pub const Saving = struct {
         if (faults.content_import) return error.InjectedContentImportFailure;
         const candidate = &saving.candidates[saving.next];
         const skip = if (saving.session != null) !try admits(saving.found) else saving.repeats(candidate);
-        const id = if (skip) null else try content.ContentCopy.saveSequential(a, &saving.body, candidate.text) orelse return .more;
+        const capture = if (skip) null else try saving.copy(a, candidate) orelse return .more;
         saving.next += 1;
-        return .{ .done = .{
-            .kind = .agents_md,
-            .name_or_directory = candidate.directory,
-            .content_id = id orelse return .{ .done = null },
-            .bytes = saving.body.length,
-        } };
+        return .{ .done = capture };
     }
 
-    pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !bool {
-        return saving.saveBounded(a, faults, null);
+    fn copy(saving: *Saving, a: anytype, candidate: *const Candidate) !?Capture {
+        const id = try content.ContentCopy.saveSequential(a, &saving.body, candidate.text) orelse return null;
+        return .{ .kind = .agents_md, .name_or_directory = candidate.directory, .content_id = id, .bytes = saving.body.length };
+    }
+
+    fn skipUnshown(saving: *Saving, used: usize) bool {
+        if (saving.found != null) {
+            saving.next += 1;
+            return true;
+        }
+        if (used == 0 or saving.body.length <= Candidate.door_bytes -| used) return false;
+        saving.next = @intCast(saving.candidates.len);
+        return true;
     }
 
     pub fn saveBounded(saving: *Saving, a: anytype, faults: store_core.Faults, unshown_bytes: ?*usize) !bool {
-        if (unshown_bytes) |bytes| {
-            if (saving.found != null) {
-                saving.next += 1;
-                return true;
-            }
-            if (bytes.* != 0 and saving.body.length > Candidate.door_bytes -| bytes.*) {
-                saving.next = @intCast(saving.candidates.len);
-                return true;
-            }
-        }
+        if (unshown_bytes) |bytes| if (saving.skipUnshown(bytes.*)) return true;
         const capture = switch (try saving.importNext(a, faults)) {
             .more => return false,
             .done => |result| result orelse return true,
@@ -244,13 +243,16 @@ fn projectedSql(comptime session: []const u8) []const u8 {
     return "coalesce((SELECT max(e.source_capture_sequence) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),0)";
 }
 
+fn pendingFilter(comptime session: []const u8) []const u8 {
+    return "WHERE c.session_ref=" ++ session ++ " AND c.kind='agents_md' AND c.sequence>" ++ projectedSql(session);
+}
+
 pub fn pendingCountSql(comptime session: []const u8) []const u8 {
-    return "(SELECT count(*) FROM context_capture c WHERE c.session_ref=" ++ session ++ " AND c.kind='agents_md' AND c.sequence>" ++ projectedSql(session) ++ ")";
+    return "(SELECT count(*) FROM context_capture c " ++ pendingFilter(session) ++ ")";
 }
 
 pub fn pendingBytesSql(comptime session: []const u8) []const u8 {
-    return "(SELECT coalesce(sum(body.byte_length),0) FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++
-        "WHERE c.session_ref=" ++ session ++ " AND c.kind='agents_md' AND c.sequence>" ++ projectedSql(session) ++ ")";
+    return "(SELECT coalesce(sum(body.byte_length),0) FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++ pendingFilter(session) ++ ")";
 }
 
 pub fn project(comptime last_ordinal: []const u8) type {

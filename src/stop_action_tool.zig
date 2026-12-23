@@ -10,31 +10,57 @@ pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storag
     if (input.arguments.reference.length > core.stop_action_max_argument_bytes) return fail(store, arena, input, "arguments exceed 4096 bytes", faults);
     const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
     try store.readCoreArguments(input, bytes);
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return fail(store, arena, input, "expected an object containing only action", faults),
-    };
-    if (root != .object or root.object.count() != 1 or !root.object.contains("action")) return fail(store, arena, input, "expected an object containing only action", faults);
-    var arguments: core.StopAction = undefined;
-    const check = try core.checkStopAction(arena, bytes, &arguments);
-    if (check == .rejected) return fail(store, arena, input, check.rejected, faults);
+    const arguments = try parse(arena, bytes);
+    if (arguments == .rejected) return fail(store, arena, input, arguments.rejected, faults);
     const stopped = try store.stopAction(input.binding, arguments.action, faults);
-    switch (stopped) {
-        .not_found => return fail(store, arena, input, "action names no Action in your own Session", faults),
-        .invalid_target => return fail(store, arena, input, "an Action cannot stop itself", faults),
-        .selected, .pending => return,
-        .final => {},
+    switch (afterStop(stopped)) {
+        .refused => |reason| return fail(store, arena, input, reason, faults),
+        .done => return,
+        .read => {},
     }
     const result = try arena.create(action_read.Read);
     try store.readAction(&.{ .session = input.session, .action_id = arguments.action }, result);
+    _ = try tool_delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = try render(arena, result) }, faults);
+}
+
+pub const Next = union(enum) { refused: []const u8, done, read };
+
+pub fn afterStop(stopped: anytype) Next {
+    return switch (stopped) {
+        .not_found => .{ .refused = "action names no Action in your own Session" },
+        .invalid_target => .{ .refused = "an Action cannot stop itself" },
+        .selected, .pending => .done,
+        .final => .read,
+    };
+}
+
+pub const Parsed = union(enum) { action: u64, rejected: []const u8 };
+
+pub fn parse(arena: std.mem.Allocator, bytes: []const u8) !Parsed {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .rejected = "expected an object containing only action" },
+    };
+    if (root != .object or root.object.count() != 1 or !root.object.contains("action")) return .{ .rejected = "expected an object containing only action" };
+    var arguments: core.StopAction = undefined;
+    const check = try core.checkStopAction(arena, bytes, &arguments);
+    if (check == .rejected) return .{ .rejected = check.rejected };
+    return .{ .action = arguments.action };
+}
+
+pub fn render(arena: std.mem.Allocator, result: *action_read.Read) ![]const u8 {
     const rendered = try arena.alloc(u8, protocol.action_read_reply.max_bytes);
     var writer: std.Io.Writer = .fixed(rendered);
     try host_reply.renderActionRead(.{ .writer = &writer }, result);
-    _ = try tool_delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = writer.buffered() }, faults);
+    return writer.buffered();
+}
+
+pub fn refusal(arena: std.mem.Allocator, reason: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "Rui could not stop the Action: {s}.", .{reason});
 }
 
 fn fail(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, reason: []const u8, faults: storage.Faults) !void {
-    const text = try std.fmt.allocPrint(arena, "Rui could not stop the Action: {s}.", .{reason});
+    const text = try refusal(arena, reason);
     _ = try tool_delivery.deliver(store, .{ .core = input.binding }, .failed, .{ .text = text }, faults);
 }
 
@@ -80,6 +106,20 @@ test "stop_action settles owned Actions once and suppresses background input" {
                 const args = try std.fmt.allocPrint(arena, "{{\"action\":\"{d}\"}}", .{target});
                 try queueCallsForTesting(&database, &tmp, arena, second, "stop", "stop_action", &.{args});
                 const stop = (try database.nextCoreWork(.fromFree(2, true))).?.action;
+                if (mode == .ended) {
+                    var unit: storage.LaneUnit = .{ .lane = database.bindToRef(session.slice()) };
+                    try std.testing.expect(try unit.submit(.{ .stop = .{ .binding = stop.binding, .target = target, .faults = .{} } }));
+                    while (!unit.advance()) unit.awaitForTesting();
+                    try std.testing.expect(try unit.completion().stopped == .final);
+                    const request: action_read.Request = .{ .session = session, .action_id = target };
+                    const result = try arena.create(action_read.Read);
+                    try std.testing.expect(try unit.submit(.{ .action_read = .{ .arena = arena, .request = &request, .out = result } }));
+                    while (!unit.advance()) unit.awaitForTesting();
+                    try unit.completion().action_read;
+                    const expected = try arena.create(action_read.Read);
+                    try database.readAction(&request, expected);
+                    try std.testing.expectEqualStrings(try render(arena, expected), try render(arena, result));
+                }
                 try run(&database, arena, &stop, .{});
                 if (mode == .running) {
                     try std.testing.expect((try database.actionSupersededByStop(effect.?)) != null);

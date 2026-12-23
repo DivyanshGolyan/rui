@@ -16,6 +16,10 @@ pub fn read(store: *storage.Store, arena: std.mem.Allocator, input: *const stora
     if (input.arguments.reference.length > core.find_tools_max_argument_bytes) return .{ .refusal = core.find_tools_too_long };
     const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
     try store.readCoreArguments(input, bytes);
+    return parse(arena, bytes);
+}
+
+pub fn parse(arena: std.mem.Allocator, bytes: []const u8) !Call {
     var call: Call = .{};
     switch (try core.checkFindTools(arena, bytes, &call.words)) {
         .accepted => {},
