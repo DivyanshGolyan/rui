@@ -77,6 +77,7 @@ const stopped_content: content.Import = blk: {
 pub const Outcome = union(enum) { selected, pending, final: u64, not_found, invalid_target };
 
 pub const Stop = struct {
+    pub const client_operation = .action_stop;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;

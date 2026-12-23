@@ -145,10 +145,6 @@ fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.
             .replay, .session_gone => return prepared,
             .fresh => {},
         }
-        if (dispatch == .host and store.lanes().len > 1) {
-            if (try agents_md_chain.hasGoverningFile(allocator, io, &.{workspace.slice()}) or try hasReferences(allocator, io, text)) return error.UnsupportedMultiLaneCapture;
-            return prepared;
-        }
         prepared.captured = try bindAt(allocator, io, store, command.session.slice(), &.{workspace.slice()}, text);
     }
     return prepared;

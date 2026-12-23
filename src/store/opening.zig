@@ -111,9 +111,13 @@ pub fn hostSummary(offered: *const tool_record.HostToolSet) !store_core.HostTool
 }
 
 pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
+    try validateImportedToolSet(offered);
+    return saveToolSet(self, offered, saveImportedToolSetHeld, {});
+}
+
+pub fn validateImportedToolSet(offered: *const tool_record.HostToolSet) !void {
     if (!offered.valid()) return error.InvalidHostToolSet;
     for (offered.records) |*record| if (record.owner != .imported) return error.InvalidHostToolSet;
-    return saveToolSet(self, offered, saveImportedToolSetHeld, {});
 }
 
 fn saveImportedToolSetHeld(lane: *store_core.Lane, _: void, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {

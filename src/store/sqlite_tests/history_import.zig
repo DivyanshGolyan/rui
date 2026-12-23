@@ -615,6 +615,12 @@ fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
 
     try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 1, "call-1", .{ .succeeded = .{ .text = "notes" } }));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
+    const facts = lookup: {
+        const entry = try store_core.enter(storage.testingLane(), .none);
+        defer entry.release();
+        break :lookup (try entry.lookup(history_import.SealFacts, id)).?;
+    };
+    try std.testing.expectEqual(history_import.SealAnswer.item_unfinished, try @import("../transition.zig").apply(storage.testingLane(), history_import.Seal, .{ .import_id = id, .items = 1, .facts = facts, .refresh = true }, .{}));
     try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(s, .{ .import_id = id, .ordinal = 1 }, tools, .{}));
     try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, id, 1, "call-1", .{ .succeeded = .{ .text = "notes" } }));
 

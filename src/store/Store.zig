@@ -3052,14 +3052,10 @@ pub const Store = struct {
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(lane.scratch(.action)));
         defer lane.releaseScratch();
-        try result.value.save(saving);
-        const text = switch (result.value) {
-            .text => |text| text,
-            .parts => &.{},
-        };
         var stopped: content_parts.Saving = undefined;
-        var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
-        return transition.apply(lane, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .stopped = &stopped, .captures = &captures, .io = self.io, .claimant = result.claimant, .evidence = result.evidence }, faults);
+        var captures: agents_md_domain.Saving = undefined;
+        const item: ActionSettleItem = .{ .binding = binding, .code = code, .result = result, .faults = faults };
+        return transition.apply(lane, action_domain.SettleAttempt, try self.prepareActionSettlement(item, saving, &stopped, &captures), faults);
     }
 
     pub const ActionSettleItem = struct {
@@ -3070,6 +3066,25 @@ pub const Store = struct {
         faults: Faults,
     };
 
+    pub fn prepareActionSettlement(self: *Store, item: ActionSettleItem, saving: *content_parts.Saving, stopped: *content_parts.Saving, captures: *agents_md_domain.Saving) !action_domain.SettleAttempt.Input {
+        try item.result.value.save(saving);
+        captures.* = .{ .candidates = item.result.agents_md };
+        return .{
+            .binding = item.binding,
+            .code = item.code,
+            .evidence = item.result.evidence,
+            .result = switch (item.result.value) {
+                .text => |text| text,
+                .parts => &.{},
+            },
+            .saving = saving,
+            .stopped = stopped,
+            .captures = captures,
+            .io = self.io,
+            .claimant = item.result.claimant,
+        };
+    }
+
     pub const ActionUnit = struct {
         const Settle = action_domain.SettleAttempt;
         run: transition.Run(Settle),
@@ -3078,22 +3093,7 @@ pub const Store = struct {
         stopped: content_parts.Saving,
         captures: agents_md_domain.Saving,
         pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
-            try item.result.value.save(&slot.saving);
-            slot.captures = .{ .candidates = item.result.agents_md };
-            slot.t = .{ .unshown_bytes = 0, .reached = item.reached, .input = .{
-                .binding = item.binding,
-                .code = item.code,
-                .evidence = item.result.evidence,
-                .result = switch (item.result.value) {
-                    .text => |text| text,
-                    .parts => &.{},
-                },
-                .saving = &slot.saving,
-                .stopped = &slot.stopped,
-                .captures = &slot.captures,
-                .io = self.io,
-                .claimant = item.result.claimant,
-            } };
+            slot.t = .{ .unshown_bytes = 0, .reached = item.reached, .input = try self.prepareActionSettlement(item, &slot.saving, &slot.stopped, &slot.captures) };
         }
     };
 
@@ -3610,7 +3610,7 @@ pub const Store = struct {
     }
 
     fn claimAppCallHeld(lane: *Lane, app_lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !transition.Routed(?app_call_steps.Claimed) {
-        return transition.apply(lane, app_call_steps.ClaimNext, .{ .lane = app_lane, .served = served, .handle = handle, .now_ms = now_ms }, faults);
+        return transition.apply(lane, app_call_steps.ClaimNext, .{ .lane = app_lane, .served = served, .handle = handle, .clock = .{ .at = now_ms } }, faults);
     }
 
     pub fn tryAdmitNextModelRetry(
@@ -4444,6 +4444,9 @@ pub const LaneRead = struct {
     query: union(enum) {
         action_page: action_read_domain.Page,
         saved_content: *SavedContent,
+        publication: action_value.Publication,
+        held_call: app_call_steps.Held,
+        import_home: history_import_domain.SealFacts,
         hint: struct { key: []const u8, parent: []const u8, row: configuration_domain.creation_hint.Row, found: store_access.Found = .missing },
         exists: struct { key: []const u8, saved: command_domain.saved_command.Result = undefined },
         permission: struct { command: *const command_input.PermissionDecisionCommand, target: command_domain.PermissionTarget = null },
@@ -4584,8 +4587,9 @@ pub const LaneRead = struct {
                 } else {
                     _ = try tool_set_domain.checkedHead(job.head);
                 },
-                .records, .prefixes, .catalog_source, .fact, .choice, .birth, .exists => if (ran == null) {
+                .records, .prefixes, .publication, .held_call, .catalog_source, .fact, .choice, .birth, .exists, .import_home => if (ran == null) {
                     switch (t.job.query) {
+                        inline .publication, .held_call, .import_home => |*lookup| lookup.queue(r),
                         .records => |*job| job.batch.queue(r, job.set, job.ordinal),
                         .prefixes => |job| job.prefixes.queue(r, job.rows),
                         .catalog_source => |*result| r.read(model_facts_domain.source, .{}, result),
@@ -4666,14 +4670,22 @@ const CommandClaim = struct {
 
 pub fn Mutation(comptime T: type) type {
     return struct {
-        loan: LaneLoan = .{ .kind = T.client_operation, .command_key = if (T.client_operation == .catalog) null else commandKey },
+        loan: LaneLoan = .{ .kind = T.client_operation, .command_key = switch (@as(LaneLoan.Operation, T.client_operation)) {
+            .stop, .configure, .message, .archive, .interrupt, .permission, .session_pin, .session_retry, .action_background, .action_stop, .import_begin => commandKey,
+            else => null,
+        } },
         input: T.Input,
         faults: Faults,
         reply: T.Result = undefined,
 
         fn commandKey(client: *const LaneLoan) []const u8 {
             const job: *const @This() = @fieldParentPtr("loan", client);
-            return if (T.client_operation == .stop) job.input.key else job.input.command.key.slice();
+            return switch (@as(LaneLoan.Operation, T.client_operation)) {
+                .stop => job.input.key,
+                .import_begin => "rui.core/import/begin",
+                .action_background, .action_stop => job.input.source.command.key.slice(),
+                else => job.input.command.key.slice(),
+            };
         }
     };
 }
@@ -4775,10 +4787,26 @@ pub const LaneLoan = struct {
         stop,
         archive,
         interrupt,
+        action_publish,
+        app_claim,
+        app_cutoff,
+        app_settle,
+
+        session_pin,
+        session_retry,
+        action_background,
+        action_stop,
         permission,
         preflight,
         report,
         catalog,
+        import_begin,
+        import_seal,
+        import_tools,
+        import_open,
+        import_settle,
+        import_resolve,
+
         read,
         transcript,
         marker,
@@ -4817,7 +4845,7 @@ pub const LaneLoan = struct {
             if (session.len != 0) return error.MultiLaneRequiresExistingSession;
             if (client.command_key) |key| return .{ .root = key(client) };
             if (client.kind == .marker or client.kind == .snapshot) return .snapshot;
-            if (client.kind == .mail) return .discovery;
+            if (client.kind == .mail or client.kind == .app_claim or client.kind == .app_cutoff or client.kind == .import_tools) return .discovery;
             if (client.kind == .catalog) return .{ .root = catalog_key };
             if (client.kind != .read) return error.MultiLaneRequiresExistingSession;
             const read: *const LaneRead = @fieldParentPtr("loan", client);
@@ -4825,7 +4853,7 @@ pub const LaneLoan = struct {
                 .exists => |lookup| .{ .root = lookup.key },
                 .observe => |observation| .{ .root = observation.key },
                 .catalog, .catalog_source, .fact => .{ .root = catalog_key },
-                .raw, .records, .prefixes, .tool_head, .parts, .corpus, .saved_content => .discovery,
+                .raw, .records, .prefixes, .tool_head, .parts, .corpus, .saved_content, .publication, .held_call, .import_home => .discovery,
                 else => error.SessionNotFound,
             };
         }

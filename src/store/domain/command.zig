@@ -2794,6 +2794,7 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
     const Change = if (kind == .session_pin) session_pin.Change else void;
     const Decision = union(enum) { accept: Change, reject: Rejection };
     return struct {
+        pub const client_operation = @field(store_core.LaneLoan.Operation, @tagName(kind));
         const Self = @This();
         pub const path: transition.Path = .edge;
         pub const rounds = transition.rounds(.{ .saved = .{.always}, .facts = .{.branch} });
