@@ -1898,11 +1898,11 @@ test "fresh creation rejects reused corrupt tool sets" {
                             try message.key.set("reuse-target");
                             message.text = try testingBytesContent(&tmp, "reuse-target-input", "initial");
                             defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-                            try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &receipt, .{}) == .infrastructure_failure);
+                            try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &receipt, .{}) == .session_damaged);
                         } else {
-                            try std.testing.expect((try storage.configureInto(&create, &receipt, .{})) == .infrastructure_failure);
+                            try std.testing.expect((try storage.configureInto(&create, &receipt, .{})) == .session_damaged);
                         }
-                        try std.testing.expect(storage.isFenced());
+                        try std.testing.expect(!storage.isFenced());
                         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
                         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{"reuse-target"}));
                     }
