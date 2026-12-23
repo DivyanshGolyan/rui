@@ -37,8 +37,8 @@ class JudgeTest(unittest.TestCase):
         cases = (
             ('all hold', measured(), good, memory(), (), []),
             ('a failure', measured(), good, memory(), ('boom',), ['correct']),
-            ('below 97 percent', measured(calls=96), good, memory(), (), ['throughput']),
-            ('at 97 percent', measured(calls=97), good, memory(), (), []),
+            ('below 99 percent', measured(calls=98), good, memory(), (), ['throughput']),
+            ('at 99 percent', measured(calls=99), good, memory(), (), []),
             ('slow', measured(), slow, memory(), (), ['delay']),
             ('file cache at the limit without a kill', measured(), good, memory(MEMORY_BYTES + 8192), (), []),
             ('own memory at the limit', measured(), good, memory(own=MEMORY_BYTES), (), []),
@@ -95,8 +95,8 @@ class JudgeTest(unittest.TestCase):
                 self.assertEqual(tool_delays([row], ns(BEGIN), ns(END))[0], delays)
 
     def test_sensitivity_moves_one_threshold_at_a_time(self):
-        verdict = judge(measured(calls=96), calls([.7] * 48), memory())
-        self.assertEqual(verdict['sensitivity'], {'throughput': {.95: True, .97: False, .99: False},
+        verdict = judge(measured(calls=98), calls([.7] * 48), memory())
+        self.assertEqual(verdict['sensitivity'], {'throughput': {.95: True, .97: True, .99: False},
                                                   'delay_s': {.5: False, 1.0: False, 2.0: False}})
 
     def test_calls_per_agent_counts_the_agents_that_made_none(self):

@@ -39,7 +39,7 @@ The load never stops between levels.
 A level passes when all of these hold:
 
 1. Every model call, tool call and turn completes correctly.
-2. The harness makes at least 97% of the model calls that the plan allows when a harness adds no delay at all.
+2. The harness makes at least 99% of the model calls that the plan allows when a harness adds no delay at all.
 3. At least 99 in 100 tool calls add less than one second of delay. Delay runs from the end of the model's reply to the arrival of the next request, minus the tool's planned pause. A call still waiting at the end counts with the delay it has so far.
 4. Memory stays within the limit. A level fails on memory when the kernel kills a process for memory, or when the processes' own memory, the agents' commands included, passes the limit.
 
@@ -53,8 +53,9 @@ A first run grows by half at each level to find the breaking point.
 Three more runs with three different seeds start below that point and grow by 5%.
 The score is the highest number of agents that all three passed.
 
-97% and one second are choices, not facts about users.
-Results therefore show every level, and say whether the order changes at 95% and 99%, or at half a second and two seconds.
+99% and one second are choices, not facts about users.
+The first runs used 97%. It became 99% on 23 December 2026, before anything was published, so that one share covers both calls and delay.
+Results therefore show every level, and say whether the order changes at 95% and 97%, or at half a second and two seconds.
 
 ## What is published
 

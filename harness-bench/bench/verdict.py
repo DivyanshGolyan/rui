@@ -4,7 +4,7 @@ from bench.box import MEMORY_BYTES
 from bench.ledger import NS, distribution
 
 RULES = ('correct', 'throughput', 'delay', 'memory')
-THROUGHPUT = 0.97
+THROUGHPUT = 0.99
 DELAY_S = 1.0
 THROUGHPUT_SENSITIVITY = (0.95, 0.97, 0.99)
 DELAY_SENSITIVITY_S = (0.5, 1.0, 2.0)
@@ -51,7 +51,7 @@ def judge(measured, rows, memory, correct=()):
         if correct:
             found['correct'] = correct[0]
         if share is not None and share < throughput:
-            found['throughput'] = f'calls {share:.1%} of ideal, below {throughput:.0%}'
+            found['throughput'] = f'calls {share:.2%} of ideal, below {throughput:.0%}'
         if delay and delay['p99'] >= delay_s:
             found['delay'] = f"delay p99 {delay['p99']:.2f} s, not below {delay_s:g} s"
         if memory['oom_kills']:
