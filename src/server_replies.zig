@@ -115,6 +115,7 @@ pub const Client = struct {
     report: ?*SessionReportState = null,
     timing: ControlTiming = undefined,
     install: Install = undefined,
+    inheritance: @import("child_environment.zig").Inheritance = .{ .environments = null },
     configuration: *const wire_request.ConfigureCommand = undefined,
     preset: ?*store_module.PresetDecision = null,
     reload: ?*store_module.CapturedSkill = null,
@@ -130,6 +131,7 @@ pub const Client = struct {
 
     pub fn deinit(client: *Client) void {
         if (client.report) |state| state.capture.deinit();
+        client.inheritance.deinit(client.request.memory.child_allocator);
         client.scan.deinit();
         client.request.deinit();
     }
@@ -140,6 +142,20 @@ pub const Client = struct {
 
     pub fn pending(client: *const Client) bool {
         return client.request.state() != .idle;
+    }
+
+    fn initialRead(key: []const u8, session: []const u8, config: ?*const wire_request.Configuration, reload: bool) store_module.ClientRequest.Read {
+        const settings = config orelse return .{ .preflight = .{ .key = key, .session = session } };
+        if (!reload and session.len == 0 and settings.parent.state == .value) return .{ .child = .{ .key = key, .session = settings.parent.value.slice() } };
+        return .{ .exists = .{ .key = key, .session = session } };
+    }
+
+    fn initialWorkspace(result: store_module.ClientRequest.Result, config: *const wire_request.Configuration) ?[]const u8 {
+        return switch (result) {
+            .child => result.child,
+            .exists => if (result.exists) null else skill_owner.rootWorkspace(config),
+            else => unreachable,
+        };
     }
 
     pub fn prepare(client: *Client, self: *Replies, reply: *Reply, prepared: Prepared) !void {
@@ -211,14 +227,13 @@ pub const Client = struct {
                     client.configuration = try replies.resolvePreset(original, alloc, client.preset.?);
                     if (client.preset.?.rejection != null) return client.saveConfigure(replies, null);
                 }
-                if (session.len == 0 or original.reload_skills) return request.submitRead(.{ .exists = .{ .key = original.key.slice(), .session = session } });
+                if (session.len == 0 or original.reload_skills) return request.submitRead(initialRead(original.key.slice(), session, &client.configuration.configuration, original.reload_skills));
             },
-            .exists => if (!result.exists) {
+            .child, .exists => if (initialWorkspace(result, &client.configuration.configuration)) |workspace| {
                 if (original.reload_skills) {
                     if (session.len == 0) return client.unknownSession(replies);
                     return request.submitRead(.{ .skills = session });
                 }
-                const workspace = skill_owner.rootWorkspace(&client.configuration.configuration);
                 return client.saveConfigure(replies, try skill_owner.captureInitial(alloc, replies.allocator, replies.io, workspace, replies.bash_home));
             },
             .skills => {
@@ -241,7 +256,9 @@ pub const Client = struct {
     fn saveConfigure(client: *Client, replies: *Replies, initial: ?*const store_module.InitialSkills) !void {
         const command = client.configuration;
         const receipt = if (command.session.len == 0) try client.request.arena().create(@import("creation_receipt.zig").Configuration) else null;
-        try client.request.write(.configure, command, .{ .initial = initial, .reload = client.reload, .preset = client.preset, .receipt = receipt }, replies.probes.storeFaults(.command));
+        if (command.session.len == 0 and command.configuration.parent.state == .value)
+            client.inheritance = try .init(replies.environments, command.configuration.parent.value.slice(), replies.allocator, client.request.arena());
+        try client.request.write(.configure, command, .{ .committed = client.inheritance.creationCallback(), .initial = initial, .reload = client.reload, .preset = client.preset, .receipt = receipt }, replies.probes.storeFaults(.command));
     }
 
     fn message(client: *Client, replies: *Replies, command: *wire_request.MessageCommand, prepared: Prepared, result: store_module.ClientRequest.Result) !void {
@@ -253,11 +270,10 @@ pub const Client = struct {
         switch (result) {
             .start => {
                 if ((command.text.state == .value) == (prepared.parts != null)) return error.InvalidMessage;
-                if (command.configuration != null) return request.submitRead(.{ .exists = .{ .key = command.key.slice(), .session = session } });
-                return request.submitRead(.{ .preflight = .{ .key = command.key.slice(), .session = session } });
+                return request.submitRead(initialRead(command.key.slice(), session, if (command.configuration) |*conf| conf else null, false));
             },
-            .exists => if (!result.exists) {
-                input = try skill_owner.prepareCreation(alloc, replies.allocator, replies.io, skill_owner.rootWorkspace(&command.configuration.?), replies.bash_home, text);
+            .child, .exists => if (initialWorkspace(result, &command.configuration.?)) |workspace| {
+                input = try skill_owner.prepareCreation(alloc, replies.allocator, replies.io, workspace, replies.bash_home, text);
             },
             .preflight, .agents => {
                 if (result == .preflight) {
@@ -280,7 +296,10 @@ pub const Client = struct {
     fn saveMessage(client: *Client, replies: *Replies, command: *wire_request.MessageCommand, prepared: Prepared, input: skill_owner.PreparedMessage) !void {
         const alloc = client.request.arena();
         const receipt = if (command.configuration != null) try alloc.create(@import("creation_receipt.zig").Configuration) else null;
-        const committed: ?store_module.Store.MessageCommitted = if (replies.environments) |environments| install: {
+        const committed: ?store_module.Store.MessageCommitted = if (command.configuration != null and command.configuration.?.parent.state == .value) inherited: {
+            client.inheritance = try .init(replies.environments, command.configuration.?.parent.value.slice(), replies.allocator, alloc);
+            break :inherited client.inheritance.messageCallback();
+        } else if (replies.environments) |environments| install: {
             client.install = .{ .environments = environments, .offer = prepared.environment.? };
             break :install .{ .context = &client.install, .call = Install.call };
         } else null;
@@ -383,7 +402,7 @@ pub const Replies = struct {
                 if (!self.store.acceptsClient("", inspect.session.slice())) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
             },
             inline .message, .configure, .session_stop, .session_archive, .model_interruption, .permission_decision => |*command, tag| {
-                const session = command.session.slice();
+                var session = command.session.slice();
                 if (tag == .message and session.len != 0 and command.configuration != null) return denied(reply, 501, .unsupported, "multi_lane_message_update_unsupported");
                 if (session.len == 0) {
                     const config = switch (tag) {
@@ -391,7 +410,7 @@ pub const Replies = struct {
                         .message => if (command.configuration) |*value| value else return denied(reply, 501, .unsupported, "multi_lane_missing_configuration"),
                         else => return denied(reply, 501, .unsupported, "multi_lane_missing_session"),
                     };
-                    if (config.parent.state == .value) return denied(reply, 501, .unsupported, "multi_lane_child_unsupported");
+                    if (config.parent.state == .value) session = config.parent.value.slice();
                 }
                 if (!self.store.acceptsClient(command.key.slice(), session)) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
             },

@@ -405,6 +405,7 @@ pub const Unit = struct {
         }
 
         fn answered(g: *Group, work: *const Work, lane: *Lane) bool {
+            if (g.len == 0) return false;
             const last = &g.entries[g.len - 1];
             return switch (work.*) {
                 .mutation => |*m| {
@@ -448,6 +449,8 @@ pub const Unit = struct {
         standing: struct { t: Standing, run: transition.Run(Standing) },
         promote: struct { t: Control, run: transition.Run(Control) },
         preflight: Client.Read,
+        mail: *@import("mail_round.zig").Hop,
+        proof,
         mutation: Mutation,
         read: struct { t: core.LaneRead.Query, run: transition.Run(core.LaneRead.Query) },
         bash: Bash,
@@ -593,7 +596,7 @@ pub const Unit = struct {
             .survey => |*s| .{ .survey = s.result },
             .standing => |*s| .{ .standing = .{ .check = s.t.check, .result = s.run.answer } },
             .promote => |*p| .{ .promote = p.run.provenAnswer(u.lost()) },
-            .preflight, .mutation, .read => .client,
+            .mail, .proof, .preflight, .mutation, .read => .client,
             .model, .action => u.retained.members()[0].result(),
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .prepare => |*q| .{ .preparation = q.run.answer },
@@ -688,11 +691,30 @@ pub const Unit = struct {
         u.beginWrite(p, .{});
     }
 
+    fn startMail(u: *Unit, hop: *@import("mail_round.zig").Hop) void {
+        const lane = u.lane;
+        if (hop.writes()) Lane.startBatch(lane);
+        switch (hop.work) {
+            inline else => |*job| u.running(job.run.beginUnit(lane, &job.t, hop.faults)),
+        }
+    }
+
     pub fn receive(u: *Unit) bool {
         assert(u.idle() or u.continuation(true) == .mutation);
         const lane = u.lane;
         const caller = lane.takeLoan() orelse return false;
         switch (caller.kind) {
+            .mail => {
+                u.select(.mail);
+                const hop: *@import("mail_round.zig").Hop = @alignCast(@fieldParentPtr("loan", caller));
+                u.work.mail = hop;
+                u.startMail(hop);
+            },
+            .proof => {
+                u.select(.proof);
+                lane.finishLoan(caller, {});
+            },
+
             .read => {
                 u.select(.read);
                 const query = &u.work.read;
@@ -863,7 +885,10 @@ pub const Unit = struct {
 
     fn poll(u: *Unit, comptime op: Poll) bool {
         return switch (u.work) {
-            .survey, .preflight, .arguments => unreachable,
+            .proof, .survey, .preflight, .arguments => unreachable,
+            .mail => |hop| switch (hop.work) {
+                inline else => |*p| pollRun(&p.run, op),
+            },
             .mutation => |*mutation| switch (mutation.*) {
                 inline else => |*w| pollRun(&w.run, op),
             },
@@ -887,7 +912,10 @@ pub const Unit = struct {
         if (u.work == .admission) return u.work.admission.finish(u.lane, u.began);
         if (!u.began) return;
         switch (u.work) {
-            .survey, .preflight, .arguments, .admission => unreachable,
+            .proof, .survey, .preflight, .arguments, .admission => unreachable,
+            .mail => |hop| switch (hop.work) {
+                inline else => |*p| p.run.finishUnit(),
+            },
             .page => |*page| switch (page.unit) {
                 inline else => |*p| p.run.finishUnit(),
             },
@@ -926,10 +954,11 @@ pub const Unit = struct {
         };
     }
 
-    fn readOnly(u: *const Unit) bool {
+    fn afterRun(u: *Unit) enum { continue_mail, read, save } {
         return switch (u.work) {
-            .page, .query, .standing, .read, .prepare => true,
-            else => false,
+            .mail => |hop| if (hop.writes()) .save else if (hop.continueLoan()) .continue_mail else .read,
+            .page, .query, .standing, .read, .prepare => .read,
+            else => .save,
         };
     }
 
@@ -985,13 +1014,25 @@ pub const Unit = struct {
         if (u.phase == .running) {
             if (u.began and !u.poll(.advance)) return false;
             u.finishRun();
-            if (u.readOnly()) {
-                u.enterPhase(.idle);
-                if (u.work == .read) lane.finishLoan(&u.work.read.t.job.loan, u.work.read.run.answer);
-                return true;
+            switch (u.afterRun()) {
+                .continue_mail => {
+                    u.enterPhase(.idle);
+                    u.startMail(u.work.mail);
+                    return false;
+                },
+                .read => {
+                    u.enterPhase(.idle);
+                    switch (u.work) {
+                        .mail => |hop| hop.finish(lane, false),
+                        .read => |*q| lane.finishLoan(&q.t.job.loan, q.run.answer),
+                        else => {},
+                    }
+                    return true;
+                },
+                .save => {},
             }
             if (u.retained.ticket == null) u.retained.ticket = lane.groupTicket();
-            const settled = u.retained.len != 0 and u.retained.answered(&u.work, lane);
+            const settled = u.retained.answered(&u.work, lane);
             const extend = settled and u.mayExtend(may_hold);
             u.group = executor.beginGroup(if (extend) lane.groupFacts() else null, .pass_idle, &u.closing);
             if (u.group.plan.result == .hold) {
@@ -1016,6 +1057,7 @@ pub const Unit = struct {
         u.enterPhase(.idle);
         u.retained.resolve(lane, u.lost());
         switch (u.work) {
+            .mail => |hop| hop.finish(lane, u.lost()),
             .mutation => |*mutation| switch (mutation.*) {
                 .message => {},
                 inline else => |*w| w.finish(lane, u.lost()),

@@ -34,15 +34,16 @@ def exercise(mysql, ready, diagnostics, root):
     routes = []
 
     def request(kind, **fields):
-        route = {'session_stop': 'control/session-stop', 'configure': 'configure', 'inspect': 'inspect-session'}[kind]
+        route = {'session_stop': 'control/session-stop', 'configure': 'configure', 'message': 'message', 'inspect': 'inspect-session'}[kind]
         routes.append(kind)
         payload = json.dumps(dict(version=host_process.WIRE_VERSION, kind=kind if kind != 'inspect' else 'inspect_session',
                                   store=ready['store'], **fields), separators=(',', ':')).encode()
         conn = os_semantics.unix_stream()
         conn.settimeout(6)
         conn.connect(ready['socket'])
+        environment = 'X-Rui-Environment-Bytes: 0\r\n' if kind == 'message' else ''
         conn.sendall((f'POST /v1/{route} HTTP/1.1\r\nContent-Type: application/json\r\n'
-                      f'X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(payload)}\r\n\r\n').encode() + payload)
+                      f'{environment}X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(payload)}\r\n\r\n').encode() + payload)
         return conn
 
     def call(kind, **fields):
@@ -62,6 +63,34 @@ def exercise(mysql, ready, diagnostics, root):
         reload_fields = dict(key=f'reload-{i}', session=subject, configuration={}, reload_skills=True)
         assert call('configure', **reload_fields)['answer']['status'] == 'accepted'
         assert call('configure', **reload_fields)['answer']['replayed']
+        child = h2_fixture.codex_wait_configuration(root)
+        child.pop('workspace')
+        child.pop('connection')
+        child['parent'] = subject
+        child_kind = ('configure', 'message')[i]
+        fields = dict(session='', key=f'child-{i}', configuration=child)
+        text = dict(state='value', value='child intake')
+        if child_kind == 'message':
+            fields['text'] = text
+        with contextlib.ExitStack() as clients:
+            with park(mysql, lane):
+                number = len(routes)
+                pending = clients.enter_context(request(child_kind, **fields))
+                host_process.wait_for(lambda: mysql.sql('SELECT COUNT(*) FROM performance_schema.data_lock_waits').strip() != '0',
+                                      'child reservation parked on parent')
+                answer = call('configure', session=other, key=f'free-child-{i}', configuration=dict(label='free'))
+                assert answer['answer']['status'] == 'accepted', answer
+                assert call('message', session=other, key=f'free-message-{i}', text=text)['answer']['status'] == 'accepted'
+                assert call('inspect', session=other)['session']['reference'] == other
+                assert not diagnostics.matching('connection_resources_released', subject=str(number))
+            head, body = h2_fixture.control.read_http_response(pending, timeout=6)
+            assert b' 200 ' in head, (head, body)
+            created = json.loads(body)['answer']
+            assert created['status'] == 'accepted' and not created['replayed'], created
+            replay = call(child_kind, **fields)['answer']
+            assert replay['replayed'] and replay['session'] == created['session'], replay
+        diagnostics.borrower_census(time.monotonic() + 6, routes)
+        print(f'parked child {child_kind} on {lane}, unrelated configure, message and inspect completed before release', flush=True)
         for kind in ['configure', 'session_stop']:
             key = f'held-{i}-{kind}'
             fields = dict(session=subject, key=key)
