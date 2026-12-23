@@ -42,7 +42,7 @@ func TestFxMessages(t *testing.T) {
 		{name: "command list is not acceptance", lines: []string{commands}},
 		{name: "other stop reason", lines: []string{`{"id":3,"result":{"stopReason":"refused"}}`},
 			want: accepted + failed("stop reason refused")},
-		{name: "retry", lines: []string{retry, ended}, want: accepted + failed("fx is retrying a model call: again")},
+		{name: "retry", lines: []string{retry}, fatal: "fx is retrying a model call: again"},
 		{name: "error before acceptance", lines: []string{`{"id":3,"error":{"message":"no"}}`},
 			want: `{"type":"error","agent":3,"turn":2,"reason":"no"}` + "\n"},
 		{name: "error during the turn", lines: []string{chunk, `{"id":3,"error":{"message":"broke"}}`},
@@ -89,6 +89,24 @@ func TestProcessDeathFailsTheTurn(t *testing.T) {
 		if got := users.String(); !strings.Contains(got, want) || !strings.Contains(got, "fx exited: signal: killed") {
 			t.Errorf("accepted %t: sent %q", accept, got)
 		}
+	}
+}
+
+func TestOneStalledProcessDoesNotHoldTheOthers(t *testing.T) {
+	a, g, users := running()
+	unread, stdin := io.Pipe()
+	defer unread.Close()
+	a.agents[4], a.open = &agent{number: 4, session: "t", nextID: newSessionID, process: &process{stdin: stdin}}, 2
+	for _, number := range []int{4, 3} {
+		if err := a.submit(request{Type: "submit", Agent: number, Turn: 2, Text: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.receive(g, []byte(`{"id":3,"result":{"stopReason":"end_turn"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(users.String(), `"settled","agent":3,"turn":2,"status":"done"`) {
+		t.Errorf("sent %q", users.String())
 	}
 }
 

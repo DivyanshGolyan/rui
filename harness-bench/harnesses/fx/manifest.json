@@ -13,4 +13,4 @@
   {"setting": "session_titles false", "why": "A title is an extra model call outside the plan."},
   {"setting": "auto_upgrade false, FX_AUTO_UPGRADE=0", "why": "No request leaves the machine."},
   {"setting": "own HOME and TMPDIR, one HOME for all agents", "why": "No settings or skills from the machine; agents share a HOME as one user's would on a server."},
-  {"setting": "model retries left on: fx has no setting for them", "why": "A retried call is unplanned, so the adapter fails a turn in which fx reports a retry."}]}
+  {"setting": "model retries left on: fx has no setting for them", "why": "A retried call is unplanned, so the adapter fails the run as soon as fx reports a retry."}]}

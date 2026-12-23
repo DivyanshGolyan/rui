@@ -50,7 +50,6 @@ type agent struct {
 	turn     int
 	running  bool
 	accepted bool
-	failure  string
 	closed   bool
 	done     chan struct{}
 }
@@ -147,16 +146,19 @@ func (a *adapter) submit(m request) error {
 		return fmt.Errorf("submit for agent %d, which is not open and idle", m.Agent)
 	}
 	g.nextID++
-	g.turn, g.running, g.accepted, g.failure = m.Turn, true, false, ""
-	err := g.call(g.nextID, "session/prompt", map[string]any{
-		"sessionId": g.session,
-		"prompt":    []map[string]string{{"type": "text", "text": m.Text}},
+	g.turn, g.running, g.accepted = m.Turn, true, false
+	go a.prompt(g, g.nextID, g.session, m.Text)
+	return nil
+}
+
+func (a *adapter) prompt(g *agent, id int, session, text string) {
+	err := g.call(id, "session/prompt", map[string]any{
+		"sessionId": session,
+		"prompt":    []map[string]string{{"type": "text", "text": text}},
 	})
 	if err != nil {
-		g.failure = fmt.Sprintf("write to fx: %v", err)
-		g.process.cmd.Process.Kill()
+		a.fail(fmt.Errorf("agent %d: write to fx: %w", g.number, err))
 	}
-	return nil
 }
 
 func (a *adapter) read(g *agent) {
@@ -249,8 +251,8 @@ func (a *adapter) updated(g *agent, params json.RawMessage) error {
 	if !g.running || p.SessionID != g.session || p.Update.Kind == "available_commands_update" {
 		return nil
 	}
-	if r := p.Update.Meta.Fx.Recovery; r != nil && g.failure == "" {
-		g.failure = "fx is retrying a model call: " + r.Message
+	if r := p.Update.Meta.Fx.Recovery; r != nil {
+		return fmt.Errorf("fx is retrying a model call: %s", r.Message)
 	}
 	return a.accept(g)
 }
@@ -315,11 +317,8 @@ func (a *adapter) promptAnswered(g *agent, e envelope) error {
 		return err
 	}
 	g.running = false
-	if result.StopReason != "end_turn" && g.failure == "" {
-		g.failure = "stop reason " + result.StopReason
-	}
-	if g.failure != "" {
-		settled.Status, settled.Reason = "failed", g.failure
+	if result.StopReason != "end_turn" {
+		settled.Status, settled.Reason = "failed", "stop reason "+result.StopReason
 	}
 	return writeLine(a.users, settled)
 }
