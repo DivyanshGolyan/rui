@@ -11,6 +11,8 @@ A levels `plan.json` drops `warmup_ns` and has:
 | `window_ns`, `min_calls` | Measuring ends when both are reached. |
 | `max_window_ns` | Measuring ends here even without `min_calls`. |
 
+The generator's first line is `listening`. Its `version` is the version of the ledger rows the generator writes, the same number as `version` in `run.json`. The runner starts no harness when it is missing or is not the one it reads.
+
 The runner and generator exchange these lines after `attach` and `prepared`. `prepared` opens no agent.
 
 | Runner | Generator |

@@ -482,7 +482,7 @@ func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
 		d.sampler.finish()
 	}
 	rf := runFile{
-		Version:       1,
+		Version:       ledgerVersion,
 		Status:        status,
 		PlanDigest:    d.plan.Digest,
 		HarnessDigest: d.prof.Digest,

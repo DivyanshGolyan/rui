@@ -12,6 +12,8 @@ import (
 	"harnessbench/loadgen/core"
 )
 
+const ledgerVersion = 2
+
 type timing struct {
 	RequestBytes  int    `json:"request_bytes"`
 	ReplyBytes    int    `json:"reply_bytes"`

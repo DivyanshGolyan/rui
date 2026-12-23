@@ -33,6 +33,7 @@ SETTLE_EXIT_S = 10
 STOP_S = 10
 LOG_TAIL_LINES = 20
 RESULT_FORMAT = 7
+LEDGER_VERSION = 2
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -325,7 +326,11 @@ class Run:
         self.loadgen = Child('loadgen', [
             self.values['loadgen'], 'run', '--plan', str(self.out / 'plan'), *self.values['profile_args'],
             '--out', str(self.out / 'ledger'), '--cpus', str(count)], self.events, self.out / 'loadgen.log', self.root)
-        return self.expect('listening', LISTEN_S)
+        listening = self.expect('listening', LISTEN_S)
+        if listening.get('version') != LEDGER_VERSION:
+            raise UsageError(f"{self.values['loadgen']} writes ledger version {listening.get('version')}, "
+                             f'not {LEDGER_VERSION}; delete it so that it is rebuilt')
+        return listening
 
     def start_adapter(self, listening, argv):
         self.socket_dir = tempfile.mkdtemp(prefix='hb-', dir='/tmp')

@@ -348,7 +348,7 @@ def measure():
         calls=attempt.get('calls', 100), ideal_calls=100, rows=name, health=health)
 
 
-say(type='listening', url='https://127.0.0.1:1', ca_file='/dev/null')
+say(type='listening', url='https://127.0.0.1:1', ca_file='/dev/null', **script.get('listening', {'version': 2}))
 users = socket.socket(socket.AF_UNIX)
 level = tries = 0
 for line in sys.stdin:
@@ -419,6 +419,15 @@ class LevelsTest(unittest.TestCase):
                          bin_dir=self.root / 'bin', say=said.append)
         self.assertEqual(len(said), len(result['levels']))
         return result
+
+    def test_a_generator_with_another_ledger_version_is_refused_before_the_harness_starts(self):
+        for name, listening in (('legacy', {}), ('older', {'version': 1})):
+            with self.subTest(name):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                with self.assertRaisesRegex(run.UsageError, f'{self.root}/bin/loadgen writes ledger version .*delete it'):
+                    self.played([OK], listening=listening)
+                self.assertFalse((self.root / 'out/adapter.log').exists())
+                self.assertFalse((self.root / 'out/result.json').exists())
 
     def test_every_level_passes_and_the_files_are_checked(self):
         result = self.played([OK, OK, OK])

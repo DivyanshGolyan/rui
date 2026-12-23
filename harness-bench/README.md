@@ -41,6 +41,7 @@ To run chosen levels once:
 `--set key=value` names a harness's programs, for example `--set rui=/opt/rui/bin/rui`,
 or `--set codex=/opt/codex --set catalog=/opt/models.json`.
 `--bin-dir` is where the load generator and adapters are built; a program already there is used as it is.
+A load generator that writes another ledger version is refused; delete it so that it is rebuilt.
 `--state-root` holds each run's harness data and agent files. An official run refuses btrfs and tmpfs.
 
 ## Harnesses
