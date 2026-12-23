@@ -131,11 +131,11 @@ fn loadPatterns(self: *Self, source: []const Rule) !void {
     const patterns = try a.alloc(Editor, rules.len);
     for (patterns, rules) |*input, *rule| {
         input.* = .initLocked(try a.alloc(u8, @max(@import("protocol.zig").max_model_bytes + 1, rule.pattern.len)), .pastes_only);
-        if (input.set(rule.pattern, rule.pattern.len) != null) return error.InvalidPattern;
+        const editable = input.set(rule.pattern, rule.pattern.len) == null;
         for (self.patterns) |*previous| {
             if (previous.text().ptr == rule.pattern.ptr) input.rejected = previous.rejected;
         }
-        rule.pattern = input.text();
+        rule.pattern = if (editable) input.text() else try a.dupe(u8, rule.pattern);
     }
     self.pattern_memory.deinit();
     self.pattern_memory = memory;
@@ -187,7 +187,7 @@ fn wipeSource(self: *Self) void {
 fn editor(self: *Self, at: usize) ?*Editor {
     if (self.form.submitted or self.form.screen == .remove or self.file != .hidden) return null;
     const field = switch (Row.atIndex(&self.form, at)) {
-        .rule => |i| return &self.patterns[i],
+        .rule => |i| return if (self.form.rules[i].pattern.ptr == self.patterns[i].text().ptr) &self.patterns[i] else null,
         .field => |field| field,
         else => return null,
     };
@@ -297,7 +297,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             return self.move(ctx, key.mods.shift);
         }
         if (self.activeEditor()) |field| {
-            if (key.matchExact(vaxis.Key.enter, .{}) and Row.atIndex(&self.form, field) != .rule) {
+            if (key.matchExact(vaxis.Key.enter, .{}) and (Row.atIndex(&self.form, field) != .rule or self.editor(field).?.rejected != null)) {
                 if (self.edit(field, input, false) == .submit) return self.move(ctx, false);
                 return ctx.consumeAndRedraw();
             }
@@ -1605,7 +1605,7 @@ test "Connection rule rows validate, scroll and remove through the drawn picker"
 
 test "Connection editor keeps a refused pattern paste blocked when another rule is removed" {
     const target = try testTarget();
-    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .formats = .{ .rules = &.{.{ .pattern = "kept-*x", .family = .messages }} } } } } };
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .formats = .{ .rules = &.{.{ .pattern = "kept-*", .family = .messages }} } } } } };
     var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &.{
         .{ .pattern = "gone-*", .family = .messages },
         .{ .pattern = "kept-*", .family = .messages },
@@ -1621,9 +1621,29 @@ test "Connection editor keeps a refused pattern paste blocked when another rule 
     try drive.row("Save changes");
     try std.testing.expectEqual(0, backend.submitted);
     try std.testing.expectEqualStrings("Review the refused input.", page.issue.?);
-    try drive.send(.{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+    try drive.key(vaxis.Key.enter);
+    try std.testing.expect(!page.panel.choosing());
+    try std.testing.expectEqualStrings("kept-*", page.form.rules[0].pattern);
     try drive.row("Save changes");
     try std.testing.expectEqual(1, backend.submitted);
+}
+
+test "Connection editor opens and keeps a saved pattern its input cannot hold" {
+    const target = try testTarget();
+    const rules = [_]Rule{ .{ .pattern = "odd\u{200b}-*", .family = .messages, .assignment = 0 }, .{ .pattern = "plain-*", .family = .messages, .assignment = 1 } };
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .label = "Gateway v2" } } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &rules } }, &backend);
+    defer drive.deinit();
+    _ = try drive.frame(46, 30);
+    try drive.paste(" v2");
+    drive.editor.panel.place(form_core.first_rule);
+    try drive.send(.{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+    try std.testing.expectEqualStrings(rules[0].pattern, drive.editor.form.rules[0].pattern);
+    try drive.row("Save changes");
+    try std.testing.expectEqual(1, backend.submitted);
+    drive.editor.form.submitted = false;
+    try drive.editor.pickFormat(form_core.first_rule + 1, RequestFormat.labels.len);
+    try std.testing.expectEqualStrings(rules[0].pattern, drive.editor.form.rules[0].pattern);
 }
 
 test "Connection editor keeps a catalog paste on its row when Find formats answers late" {
