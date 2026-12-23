@@ -2086,7 +2086,6 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
         const session = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "damaged-config-{d}", .{index}));
         id.* = session.slice()[0..change_ring.id_bytes].*;
     }
-    if (listing == .changed) std.mem.sort(change_ring.Id, &listed, {}, testingIdLess);
     if (listing.archived()) std.mem.reverse(change_ring.Id, &listed);
     if (!listing.archived()) for ([_]bool{ false, true }) |pending| {
         for (&listed, 0..) |*id, index| {
@@ -2151,7 +2150,7 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
             if (more) window.cursor = if (listing == .archived_from_oldest) .{ .above = page.first.? } else .{ .below = page.last.? };
         } else {
             const page = try protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, cursor);
-            try std.testing.expectEqual(@as(protocol.ListDelta, if (listing == .changed) .changed else .full), page.delta);
+            try std.testing.expectEqual(protocol.ListDelta.full, page.delta);
             try std.testing.expectEqual(count, page.count);
             for (expected, page.rows[0..count]) |*id, *row| try std.testing.expectEqualStrings(id, row.reference.slice());
             more = page.next != null;
@@ -2194,6 +2193,80 @@ test "a session list keeps a healthy parent of a damaged child" {
             const listing = try TestingListing.read(&storage, &tmp, .{});
             try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
             try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
+        }
+    }.run);
+}
+
+fn readClientPage(storage: *Store, tmp: *std.testing.TmpDir, request: protocol.ListSessions) !protocol_reply.SessionListPage {
+    var used = std.atomic.Value(u64).init(0);
+    const bytes = try testingSessionList(storage, tmp, request, &used, 1);
+    defer std.testing.allocator.free(bytes);
+    const file = try tmp.dir.createFile(std.testing.io, "client-page", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writePositionalAll(std.testing.io, bytes, 0);
+    return protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, .{ .after = request.after, .ceiling = request.ceiling, .since = request.since });
+}
+
+test "a changed page whose chat became undecodable answers every healthy chat instead" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const healthy = try configureTestSession(&storage, "refresh-healthy");
+            const damaged = try configureTestSession(&storage, "refresh-damaged");
+            const other = try configureTestSession(&storage, "refresh-other");
+            const before = try readClientPage(&storage, &tmp, .{});
+            try std.testing.expectEqual(3, before.count);
+            try submitTestMessage(&storage, &tmp, "refresh-damaged-input", "refresh-damaged-message", damaged.slice(), "q");
+            try submitTestMessage(&storage, &tmp, "refresh-healthy-input", "refresh-healthy-message", healthy.slice(), "q");
+            try store_testing.exec(&storage, "UPDATE session SET provider='not a name!' WHERE session_ref=?1", .{damaged.slice()});
+            const after = try readClientPage(&storage, &tmp, .{ .since = before.since });
+            try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
+            try std.testing.expectEqual(2, after.count);
+            try std.testing.expectEqualStrings(healthy.slice(), after.rows[0].reference.slice());
+            try std.testing.expectEqualStrings(other.slice(), after.rows[1].reference.slice());
+            try std.testing.expect(after.rows[0].first_message != null);
+        }
+    }.run);
+}
+
+test "a parent counts a child with a private first Message and not a child whose own row is damaged" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "counted-parent");
+            var key: [32]u8 = undefined;
+            for (1..protocol.session_list_page_size) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "counted-filler-{d}", .{index}));
+            const private = try configureTestSession(&storage, "counted-private");
+            const damaged = try configureTestSession(&storage, "counted-damaged");
+            const answer = [_]TestingAnswerPart{.{ .encoded = "done", .decoded = "done" }};
+            try answerTestTurn(&storage, &tmp, private.slice(), "counted-private-answer", &answer);
+            try answerTestTurn(&storage, &tmp, damaged.slice(), "counted-damaged-answer", &answer);
+            try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref IN (?2,?3)", .{ parent.slice(), private.slice(), damaged.slice() });
+            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{private.slice()});
+            const whole = try readClientPage(&storage, &tmp, .{});
+            try std.testing.expectEqual(2, whole.rows[0].descendant_count);
+            try store_testing.exec(&storage, "UPDATE session SET provider='not a name!' WHERE session_ref=?1", .{damaged.slice()});
+            const first = try readClientPage(&storage, &tmp, .{});
+            const second = try readClientPage(&storage, &tmp, .{ .after = first.next.?.after, .ceiling = first.next.?.ceiling });
+            try std.testing.expectEqual(1, second.count);
+            const child = &second.rows[0];
+            try std.testing.expectEqualStrings(private.slice(), child.reference.slice());
+            try std.testing.expect(child.first_message == null and child.work.turn != null);
+            const root = &first.rows[0];
+            try std.testing.expectEqual(1, root.descendant_count);
+            const waiting = session_work.standing(child.work.state, child.work.actions.decide != null) == .needs_you;
+            try std.testing.expectEqual(@intFromBool(waiting), root.descendant_needs_you_count);
+            try std.testing.expectEqual(@max(root.state_change_at, child.state_change_at), root.subtree_state_change_at);
         }
     }.run);
 }

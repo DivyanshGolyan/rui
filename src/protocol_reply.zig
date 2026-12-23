@@ -1537,10 +1537,6 @@ pub const SessionListPage = struct {
         }
 
         fn decode(wire: anytype) !Row {
-            if (!protocol.validSessionId(wire.reference.slice()) or wire.workspace.value.len == 0 or wire.model.value.len == 0) return error.InvalidCharacter;
-            if (wire.parent) |parent| if (!protocol.validSessionId(parent.slice()) or parent.eql(wire.reference.slice())) return error.InvalidCharacter;
-            if (wire.creator) |creator| if (!protocol.validSessionId(creator.slice()) or creator.eql(wire.reference.slice())) return error.InvalidCharacter;
-            if (wire.label) |label| if (!protocol.validLabel(label.slice())) return error.InvalidCharacter;
             var row: Row = .{
                 .read_version = try protocol.SinceToken.parse(wire.read_version.slice()),
                 .archive_state = wire.archive_state.value,
@@ -1571,15 +1567,16 @@ pub const SessionListPage = struct {
                 },
                 .peers = .{ .from_person_at = if (wire.peers.from_person_at) |at| try ActivityPage.id(at, false) else null },
             };
-            if (row.state_change_at < row.created_at or row.subtree_state_change_at < row.state_change_at or row.descendant_needs_you_count > row.descendant_count) return error.InvalidCharacter;
-            if ((row.archive_state == .active) != (row.archive_seq == null)) return error.InvalidCharacter;
             if (wire.first_message) |first| row.first_message = first.value;
-            const work = row.work;
-            if ((work.turn == null) != (work.operation == null)) return error.InvalidCharacter;
-            if (row.first_message) |first| {
-                if (first.position > row.end) return error.InvalidCharacter;
-                if (first.sender == null and row.peers.from_person_at == null) return error.InvalidCharacter;
-            } else if (row.peers.from_person_at != null or work.turn != null) return error.InvalidCharacter;
+            if (!session_list.validRow(
+                row,
+                wire.reference.slice(),
+                if (wire.parent) |*parent| parent.slice() else null,
+                if (wire.creator) |*creator| creator.slice() else null,
+                if (wire.label) |*label| label.slice() else null,
+                wire.model.value.slice(),
+                wire.workspace.value.slice(),
+            )) return error.InvalidCharacter;
             return row;
         }
     };
@@ -2263,8 +2260,7 @@ pub const ArchivedRowRead = struct {
             first_prefix: ?JsonString(session_list.max_first_prefix_bytes),
         };
         const wire = try std.json.innerParse(Wire, allocator, source, options);
-        if (!protocol.validSessionId(wire.reference.slice())) return error.InvalidCharacter;
-        if (wire.label) |label| if (!protocol.validLabel(label.slice())) return error.InvalidCharacter;
+        if (!session_list.validArchivedRow(wire.reference.slice(), if (wire.label) |*label| label.slice() else null)) return error.InvalidCharacter;
         return .{
             .reference = wire.reference,
             .archive_seq = ActivityPage.id(wire.archive_seq, false) catch return error.InvalidCharacter,

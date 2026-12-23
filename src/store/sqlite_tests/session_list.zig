@@ -352,7 +352,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         if (!armed) {
             const listed = try testingSessionList(&storage, &tmp, .{}, &used, 4);
             defer std.testing.allocator.free(listed);
-            try std.testing.expect(std.mem.indexOf(u8, listed, second.slice()) == null);
+            try std.testing.expect(std.mem.indexOf(u8, listed, second.slice()) != null);
             continue;
         }
         var fault: TestingStatementFault = .{ .sql = listStatementForTesting(error.SessionReadFailed, "SELECT session.session_ref,session.archive_seq,session.parent_ref") };
@@ -363,7 +363,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
     }
 }
 
-test "a list leaves out a chat whose first Message's content is private" {
+test "a list shows a chat whose first Message's content is private without that Message" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -376,8 +376,8 @@ test "a list leaves out a chat whose first Message's content is private" {
     var used = std.atomic.Value(u64).init(0);
     const listed = try testingSessionList(&storage, &tmp, .{}, &used, 5);
     defer std.testing.allocator.free(listed);
-    try std.testing.expect(std.mem.indexOf(u8, listed, session.slice()) == null);
-    try std.testing.expect(std.mem.indexOf(u8, listed, "\"sessions\":[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, session.slice()) != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"first_message\":null") != null);
 }
 
 test "a list page of mixed work takes its deepest row's rounds, and one pass per round" {
@@ -921,4 +921,51 @@ test "an archived Session list leaves out a chat stopped at time zero in both pa
         try std.testing.expect(!page.more_above and !page.more_below);
     }
     try std.testing.expect(!storage.isFenced());
+}
+
+test "a session list leaves out a chat whose row the client would refuse, live and archived" {
+    const Case = struct { damage: [:0]const u8, archived: bool };
+    for ([_]Case{
+        .{ .damage = "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1", .archived = false },
+        .{ .damage = "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1", .archived = true },
+        .{ .damage = "UPDATE session SET model='' WHERE session_ref=?1", .archived = false },
+        .{ .damage = "UPDATE session SET archive_seq=-1 WHERE session_ref=?1", .archived = true },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const healthy = try configureTestSession(&storage, "refused-healthy");
+        const broken = try configureTestSession(&storage, "refused-damaged");
+        if (case.archived) for ([_]protocol.Bounded(protocol.max_session_bytes){ broken, healthy }, [_][]const u8{ "refused-first", "refused-second" }) |id, name| {
+            var command: protocol.SessionArchiveCommand = .{ .archived = true };
+            try command.key.set(name);
+            try command.session.set(id.slice());
+            try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
+        };
+        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
+        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
+        try store_testing.sqlite_only.exec(&storage, case.damage, .{broken.slice()});
+        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
+        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
+        const window: session_list.ArchivedWindow = .{ .cursor = .head, .rows = 1 };
+        const request: protocol.ListSessions = if (case.archived) .{ .archive = .archived, .window = window } else .{};
+        var used = std.atomic.Value(u64).init(0);
+        const bytes = try testingSessionList(&storage, &tmp, request, &used, 1);
+        defer std.testing.allocator.free(bytes);
+        const file = try tmp.dir.createFile(std.testing.io, "refused-reply", .{ .read = true });
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, bytes, 0);
+        if (case.archived) {
+            const page = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
+            try std.testing.expectEqual(1, page.count);
+            try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
+            try std.testing.expect(!page.more_below);
+        } else {
+            const page = try protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, .{});
+            try std.testing.expectEqual(1, page.count);
+            try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
+        }
+    }
 }
