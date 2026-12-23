@@ -10,9 +10,7 @@ pub const Phase = enum {
     needs_sign_in,
 };
 
-pub const Refusal = enum { unauthorized, insufficient_scope };
-
-pub const Reason = enum { none, refused, expired, more_scope };
+pub const Reason = enum { none, refused, expired };
 
 pub const Slot = struct {
     phase: Phase = .signed_out,
@@ -46,7 +44,6 @@ pub const Ended = union(enum) {
 pub const Event = union(enum) {
     loaded: ?Loaded,
     unauthorized: u64,
-    insufficient_scope: u64,
     refresh_ended: Ended,
 };
 
@@ -78,10 +75,6 @@ pub fn step(slot: *Slot, event: Event, now_seconds: i64) Effect {
         .unauthorized => |generation| if (generation != slot.generation) .none else switch (slot.phase) {
             .ready => if (slot.refreshed or !slot.has_refresh_token) needsSignIn(slot, .refused) else claim(slot),
             .claimed => if (slot.own_claim) .none else needsSignIn(slot, .refused),
-            .signed_out, .needs_sign_in => .none,
-        },
-        .insufficient_scope => |generation| if (generation != slot.generation) .none else switch (slot.phase) {
-            .ready, .claimed => needsSignIn(slot, .more_scope),
             .signed_out, .needs_sign_in => .none,
         },
         .refresh_ended => |ended| ended: {
@@ -200,9 +193,6 @@ test "every phase answers every event by one table" {
         .{ .from = theirs, .event = .{ .unauthorized = 2 }, .phase = .needs_sign_in, .reason = .refused },
         .{ .from = .{}, .event = .{ .unauthorized = 0 }, .phase = .signed_out },
         .{ .from = needs, .event = .{ .unauthorized = 1 }, .phase = .needs_sign_in, .reason = .refused },
-        .{ .from = fresh, .event = .{ .insufficient_scope = 1 }, .phase = .needs_sign_in, .reason = .more_scope },
-        .{ .from = fresh, .event = .{ .insufficient_scope = 0 }, .phase = .ready },
-        .{ .from = theirs, .event = .{ .insufficient_scope = 2 }, .phase = .needs_sign_in, .reason = .more_scope },
         .{ .from = mine, .event = .{ .refresh_ended = .{ .refreshed = refreshedRecord(3) } }, .phase = .ready },
         .{ .from = mine, .event = .{ .refresh_ended = .{ .refreshed = testLoaded(3, .signed_out, 0, false) } }, .phase = .needs_sign_in, .reason = .refused },
         .{ .from = mine, .event = .{ .refresh_ended = .refused }, .phase = .needs_sign_in, .reason = .refused },

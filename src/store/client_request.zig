@@ -5,6 +5,9 @@ const agents = @import("domain/agents_md.zig");
 const report = @import("domain/session_report_read.zig");
 const parts = @import("domain/content_parts.zig");
 const replies = @import("../command_reply.zig");
+const action_read = @import("../action_read.zig");
+const catalog = @import("../model_catalog.zig");
+const diagnostic = @import("../diagnostic_read.zig");
 const Self = @This();
 
 pub const Wake = core.LaneLoan.Wake;
@@ -67,13 +70,17 @@ fn Reply(comptime kind: Operation) type {
 pub const Result = union(enum) {
     start,
     redirected,
+    action_page: *const action_read.Read,
+    saved_content,
     exists: bool,
     child: ?[]const u8,
     preflight: ?[]const u8,
     agents,
     skills: *const core.Store.SkillsState,
     latest: []const agents.Latest,
-    report,
+    report: ?error{ContentNotFound}!core.AttemptBinding,
+    catalog: []const catalog.Entry,
+    diagnostics: *const diagnostic.Page,
     configure: replies.ConfigureReply,
     message: replies.MessageReply,
     session_stop: Reply(.session_stop),
@@ -97,32 +104,60 @@ pub fn collect(self: *Self) !Result {
     return switch (self.job) {
         .start => unreachable,
         .preflight => |read| .{ .preflight = if (read.answer() == .fresh) read.row.workspace.slice() else null },
-        .report => .report,
+        .report => |page| .{ .report = if (page.failed) |*selection| selection.binding() else null },
         .read => |read| switch (read.query) {
+            .action_page => |page| .{ .action_page = page.out },
+            .saved_content => |saved| if (saved.failure) |err| err else .saved_content,
+            .catalog => |j| .{ .catalog = j.result() },
+            .diagnostics => |j| .{ .diagnostics = j.out },
             .exists => |j| .{ .exists = j.saved != null },
             .agents => .agents,
             .skills => |j| .{ .skills = j.out },
             .latest => |*j| .{ .latest = try j.list.result() },
             .hint => |j| .{ .child = if (j.row.replay) null else j.row.workspace.slice() },
-            .inspect, .permission, .choice, .birth => unreachable,
+            .inspect, .permission, .list, .observe, .fact, .catalog_source, .activity, .parts, .corpus, .activity_page, .raw, .records, .prefixes, .tool_head, .choice, .birth => unreachable,
         },
         inline .configure, .message => |job, tag| @unionInit(Result, @tagName(tag), job.input.reply.*),
         inline else => |job, tag| @unionInit(Result, @tagName(tag), job.reply),
     };
 }
 
+const ReportCapture = @import("domain/report.zig").SessionReportCapture;
 const Target = struct { key: []const u8, session: []const u8 };
+pub const SavedSource = core.LaneRead.SavedContent.Source;
 pub const Read = union(enum) {
+    action_page: *const action_read.Request,
+    saved_content: struct { source: SavedSource, capture: *ReportCapture },
     exists: Target,
     child: Target,
     preflight: Target,
     agents: struct { session: []const u8, query: *core.Store.AgentsMdQuery },
     skills: []const u8,
     latest: []const u8,
+    report: struct {
+        session: []const u8,
+        failed: ?struct { operation: u64, attempt: u64 } = null,
+        full: ?*@import("domain/report.zig").ReportReply = null,
+    },
+    catalog: catalog.Selection,
+    diagnostics: *const diagnostic.Request,
 };
 
 pub fn submitRead(self: *Self, input: Read) !void {
     switch (input) {
+        .action_page => |request| {
+            const out = try self.arena().create(action_read.Read);
+            try self.readJob("", request.session.slice(), .{ .action_page = try .init(self.arena(), request, out) });
+        },
+        .saved_content => |q| {
+            const read = try self.arena().create(core.LaneRead.SavedContent);
+            read.* = .{ .source = q.source, .capture = q.capture, .buffer = try self.arena().alloc(u8, @import("domain/content.zig").ContentReader.content_window_bytes) };
+            const key, const session = switch (q.source) {
+                .result => |key| .{ key, "" },
+                .action => |target| .{ "", target.session },
+            };
+            try self.readJob(key, session, .{ .saved_content = read });
+        },
         .child => |q| {
             const workspace = try self.arena().create(@import("../bounded.zig").Bounded(@import("../workspace_path.zig").max_bytes));
             workspace.* = .{};
@@ -132,7 +167,18 @@ pub fn submitRead(self: *Self, input: Read) !void {
         .preflight => |q| try self.preflight(q.key, q.session),
         .agents => |q| try self.readJob("", q.session, .{ .agents = .{ .session = q.session, .query = q.query } }),
         .skills => |session| try self.readSkills(session),
+        .report => |q| try self.submitReport(q),
         .latest => |session| try self.readJob("", session, .{ .latest = .{ .session = session, .list = .{ .arena = self.arena() } } }),
+        .catalog => |need| {
+            const read = try self.arena().create(@import("domain/model_facts.zig").Reading);
+            read.* = .init(self.arena(), need);
+            try self.readJob(core.catalog_key, "", .{ .catalog = read });
+        },
+        .diagnostics => |request| {
+            const read = try self.arena().create(@import("domain/diagnostic_read.zig").Reading);
+            read.* = .{ .request = request, .out = try self.arena().create(diagnostic.Page) };
+            try self.readJob("", request.session.slice(), .{ .diagnostics = read });
+        },
     }
 }
 
@@ -153,6 +199,15 @@ fn readSkills(self: *Self, session: []const u8) !void {
     const out = try self.arena().create(core.Store.SkillsState);
     out.* = .{};
     try self.readJob("", session, .{ .skills = .{ .reading = .{ .session = session, .allocator = self.arena() }, .out = out } });
+}
+
+fn submitReport(self: *Self, q: @FieldType(Read, "report")) !void {
+    const session = q.session;
+    const page = try self.arena().create(report.CurrentPage);
+    std.debug.assert((q.failed != null) != (q.full != null));
+    page.* = .{ .session = session, .full = q.full };
+    if (q.failed) |selection| page.failed = .{ .session = session, .operation = selection.operation, .attempt = selection.attempt };
+    try self.post(.{ .report = page }, "", session);
 }
 
 pub fn inspect(self: *Self, session: []const u8, visitor: anytype) !void {

@@ -16,12 +16,14 @@ const Command = struct {
     operation: Operation,
     name: ?[]const u8 = null,
     config: ?std.json.Value = null,
+    scope: ?[]const u8 = null,
 
     fn parse(arena: Allocator, bytes: []const u8) !Command {
         const request = try std.json.parseFromSliceLeaky(Command, arena, bytes, .{ .parse_numbers = false });
         if (request.name) |name| {
             if (!hs.validName(name) or request.operation == .list) return error.InvalidServerName;
         } else if (request.operation != .list and request.operation != .reload) return error.ServerNameRequired;
+        if (request.scope != null and request.operation != .sign_in) return error.UnexpectedScope;
         if (request.operation == .add or request.operation == .update) {
             if (request.config == null or request.config.? != .object) return error.ServerConfigRequired;
         } else if (request.config != null) return error.UnexpectedServerConfig;
@@ -134,7 +136,7 @@ pub const Manager = struct {
                 const server = current.?;
                 if (self.auth.directory.len == 0 or server.stdio != null or server.bearer_token.source != .default) return error.SignInUnavailable;
                 const ca_file = if (self.settings.network.ca_file) |*ca| ca.slice() else null;
-                if (request.operation == .sign_in) return try self.auth.signIn(arena, name, server, ca_file);
+                if (request.operation == .sign_in) return try self.auth.signIn(arena, name, server, request.scope, ca_file);
                 const result = try self.auth.signOut(server, ca_file);
                 for (servers.names[0..servers.len], servers.slice()) |*key, *peer| {
                     if (sharesSignIn(peer, server.url.slice())) try self.reconcile(self.settings, key.slice(), true);
@@ -296,6 +298,7 @@ test "MCP management rejects malformed edits before touching settings" {
     try std.testing.expectError(error.ServerNameRequired, Command.parse(a, "{\"operation\":\"remove\"}"));
     try std.testing.expectError(error.InvalidServerName, Command.parse(a, "{\"operation\":\"get\",\"name\":\"a.b\"}"));
     try std.testing.expectError(error.ServerConfigRequired, Command.parse(a, "{\"operation\":\"add\",\"name\":\"docs\"}"));
+    try std.testing.expectError(error.UnexpectedScope, Command.parse(a, "{\"operation\":\"sign_out\",\"name\":\"docs\",\"scope\":\"a\"}"));
     try std.testing.expectError(error.UnexpectedServerConfig, Command.parse(a, "{\"operation\":\"disable\",\"name\":\"docs\",\"config\":{}}"));
 }
 

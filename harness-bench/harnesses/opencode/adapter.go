@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"sync"
 	"time"
 )
@@ -42,12 +41,11 @@ type session struct {
 }
 
 type adapter struct {
-	workDir       string
-	sharedProject bool
-	base          string
-	password      string
-	client        *http.Client
-	fatal         chan error
+	workDir  string
+	base     string
+	password string
+	client   *http.Client
+	fatal    chan error
 
 	writeMu sync.Mutex
 	users   io.Writer
@@ -58,9 +56,9 @@ type adapter struct {
 	opening  int
 }
 
-func newAdapter(workDir, base, password string, sharedProject bool) *adapter {
+func newAdapter(workDir, base, password string) *adapter {
 	return &adapter{
-		workDir: workDir, sharedProject: sharedProject, base: base, password: password,
+		workDir: workDir, base: base, password: password,
 		client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256, IdleConnTimeout: idleConn}},
 		fatal:  make(chan error, 1),
 		agents: map[int]*session{}, sessions: map[string]*session{},
@@ -152,11 +150,7 @@ func (a *adapter) handle(m request) (done bool, err error) {
 }
 
 func (a *adapter) open(agent int) error {
-	dir := a.workDir
-	if !a.sharedProject {
-		dir = filepath.Join(dir, fmt.Sprintf("agent-%d", agent))
-	}
-	query := "?directory=" + url.QueryEscape(dir)
+	query := "?directory=" + url.QueryEscape(a.workDir)
 	response, err := a.do("POST", "/session"+query, struct{}{})
 	if err != nil {
 		return err

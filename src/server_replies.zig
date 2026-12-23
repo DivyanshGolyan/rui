@@ -101,6 +101,20 @@ const Install = struct {
     environments: *SessionEnvironments,
     offer: *SessionEnvironments.Offer,
 
+    fn callback(self: *Install, environments: ?*SessionEnvironments, allocator: std.mem.Allocator, command: *const wire_request.MessageCommand, offer: ?*SessionEnvironments.Offer, inheritance: *@import("child_environment.zig").Inheritance, scratch: std.mem.Allocator) !?store_module.Store.MessageCommitted {
+        if (command.configuration) |*config| if (config.parent.state == .value) {
+            inheritance.* = try .init(environments, config.parent.value.slice(), allocator, scratch);
+            return inheritance.messageCallback();
+        };
+        self.* = .{ .environments = environments orelse return null, .offer = offer.? };
+        return .{ .context = self, .call = call };
+    }
+
+    fn configured(environments: ?*SessionEnvironments, allocator: std.mem.Allocator, command: *const wire_request.ConfigureCommand, scratch: std.mem.Allocator) !@import("child_environment.zig").Inheritance {
+        if (command.session.len != 0 or command.configuration.parent.state != .value) return .{ .environments = null };
+        return .init(environments, command.configuration.parent.value.slice(), allocator, scratch);
+    }
+
     fn call(context: *anyopaque, admission: store_module.Store.MessageAdmission) void {
         const install: *@This() = @ptrCast(@alignCast(context));
         install.environments.offer(admission.session, .{
@@ -110,8 +124,13 @@ const Install = struct {
     }
 };
 
+const ModelRead = struct { snapshot: ModelLists.Snapshot, generation: u64 };
+const ServiceRead = struct { request: *store_module.ClientRequest, models: *ModelRead };
+
 pub const Client = struct {
     request: store_module.ClientRequest,
+    models: ModelRead = undefined,
+    capture: ?*store_module.SessionReportCapture = null,
     report: ?*SessionReportState = null,
     timing: ControlTiming = undefined,
     install: Install = undefined,
@@ -119,20 +138,20 @@ pub const Client = struct {
     configuration: *const wire_request.ConfigureCommand = undefined,
     preset: ?*store_module.PresetDecision = null,
     reload: ?*store_module.CapturedSkill = null,
-    scan: agents_md.Unshown,
-    candidates: []const store_module.AgentsMdCandidate = &.{},
+    preparation: skill_owner.MessagePreparation,
 
     pub fn init(replies: *Replies, wake: store_module.ClientRequest.Wake) Client {
         return .{
             .request = .{ .store = replies.store, .wake = wake, .memory = .init(replies.allocator) },
-            .scan = .init(replies.allocator),
+            .preparation = .init(replies.allocator),
         };
     }
 
     pub fn deinit(client: *Client) void {
+        if (client.capture) |capture| capture.deinit();
         if (client.report) |state| state.capture.deinit();
         client.inheritance.deinit(client.request.memory.child_allocator);
-        client.scan.deinit();
+        client.preparation.deinit();
         client.request.deinit();
     }
 
@@ -144,28 +163,35 @@ pub const Client = struct {
         return client.request.state() != .idle;
     }
 
-    fn initialRead(key: []const u8, session: []const u8, config: ?*const wire_request.Configuration, reload: bool) store_module.ClientRequest.Read {
-        const settings = config orelse return .{ .preflight = .{ .key = key, .session = session } };
-        if (!reload and session.len == 0 and settings.parent.state == .value) return .{ .child = .{ .key = key, .session = settings.parent.value.slice() } };
-        return .{ .exists = .{ .key = key, .session = session } };
-    }
-
-    fn initialWorkspace(result: store_module.ClientRequest.Result, config: *const wire_request.Configuration) ?[]const u8 {
-        return switch (result) {
-            .child => result.child,
-            .exists => if (result.exists) null else skill_owner.rootWorkspace(config),
+    fn savedSource(request: *const wire_request.Request) store_module.ClientRequest.SavedSource {
+        return switch (request.*) {
+            .read_result => |*command| .{ .result = command.key.slice() },
+            inline .read_action_arguments, .read_action_call_id => |*command, tag| .{ .action = .{
+                .session = command.session.slice(),
+                .id = command.action_id,
+                .field = if (tag == .read_action_call_id) .call_id else .arguments,
+            } },
             else => unreachable,
         };
     }
 
     pub fn prepare(client: *Client, self: *Replies, reply: *Reply, prepared: Prepared) !void {
-        switch (prepared.request.*) {
-            .configure, .message, .session_stop, .session_archive, .model_interruption, .permission_decision, .inspect_session => {},
+        const service = switch (prepared.request.*) {
+            .configure, .message, .session_stop, .session_archive, .model_interruption, .permission_decision, .inspect_session, .read_result, .read_action, .read_action_arguments, .read_action_call_id => false,
+            .diagnostics, .model_list, .skill_suggestions => true,
             else => return self.prepare(reply, prepared),
-        }
+        };
         if (!client.pending() and !try self.admit(reply, prepared)) return;
-        client.advance(self, reply, prepared) catch |err| switch (err) {
+        const result = if (service)
+            self.replyService(reply, prepared.request, .{ .request = &client.request, .models = &client.models })
+        else
+            client.advance(self, reply, prepared);
+        result catch |err| switch (err) {
             error.SessionDamaged => return self.refuseRead(reply, "client request", err),
+            error.MultiLaneRequiresExistingSession => switch (prepared.request.*) {
+                .read_action, .read_action_call_id, .read_action_arguments => return self.actionError(reply, error.ActionNotFound),
+                else => return err,
+            },
             error.MultiLaneDispatchUnavailable => return refuse(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
             error.StoreFenced => {
                 self.fenceIfStoreFailed("client request", err);
@@ -178,20 +204,58 @@ pub const Client = struct {
     fn advance(client: *Client, replies: *Replies, reply: *Reply, prepared: Prepared) !void {
         const request = &client.request;
         const result = request.collect() catch |err| {
-            if (prepared.request.* == .inspect_session) {
-                return Replies.refuseRead(replies, reply, "session inspection", err);
+            if (err == error.MultiLaneDispatchUnavailable) return err;
+            switch (prepared.request.*) {
+                .read_result => return replies.resultError(reply, err),
+                .read_action => return replies.actionError(reply, err),
+                .read_action_arguments, .read_action_call_id => return replies.actionContentError(reply, prepared.request.* == .read_action_call_id, err),
+                .inspect_session => |*inspect| {
+                    if (inspect.failed_response != null) return replies.failedResponseRefused(reply, err);
+                    return replies.reportFailure(reply, err);
+                },
+                .configure => if (err == error.SessionNotFound) return client.unknownSession(replies),
+                else => {},
             }
-            if (err == error.SessionNotFound and prepared.request.* == .configure) return client.unknownSession(replies);
             return err;
         };
         if (result == .redirected) return;
         switch (prepared.request.*) {
+            .read_action => |*command| {
+                if (result == .start) return request.submitRead(.{ .action_page = command });
+                try replyJson(reply, 200, protocol.action_read_reply.max_bytes, host_reply.renderActionRead, .{result.action_page});
+            },
+            .read_result, .read_action_arguments, .read_action_call_id => {
+                if (result == .start) {
+                    const capture = try request.arena().create(store_module.SessionReportCapture);
+                    client.capture = capture;
+                    (ReportScratch{ .replies = replies }).begin(capture, prepared.number) catch |err| {
+                        if (err == error.ReportScratchCleanupFailed) return ReportScratch.cleanupFailed(replies, reply, "content scratch cleanup", err);
+                        return replies.refuseRead(reply, "content capture", err);
+                    };
+                    return request.submitRead(.{ .saved_content = .{
+                        .capture = capture,
+                        .source = savedSource(prepared.request),
+                    } });
+                }
+                const report = client.capture.?.seal() catch |err| return replies.refuseRead(reply, "content capture", err);
+                _ = try reply.start(.{ .report = .{ .status = 200, .content_type = "text/plain; charset=utf-8", .value = report } }, .{});
+            },
             .inspect_session => |*inspect| {
+                const session = inspect.session.slice();
+                if (inspect.failed_response) |selection| {
+                    if (result == .start) return request.submitRead(.{ .report = .{
+                        .session = session,
+                        .failed = .{ .operation = selection.operation, .attempt = selection.attempt },
+                    } });
+                    const binding = result.report.? catch |err| return replies.failedResponseRefused(reply, err);
+                    return replies.replyFailedResponse(reply, binding, selection.part, prepared.number);
+                }
                 if (result == .start) {
                     const state = try request.arena().create(SessionReportState);
                     state.begin(replies, prepared.number) catch |err| return replies.reportFailure(reply, err);
                     client.report = state;
-                    return request.inspect(inspect.session.slice(), &state.reply);
+                    if (inspect.profile == .full) return request.submitRead(.{ .report = .{ .session = session, .full = &state.reply } });
+                    return request.inspect(session, &state.reply);
                 }
                 return replies.sendInspection(reply, inspect, client.report.?);
             },
@@ -209,7 +273,10 @@ pub const Client = struct {
                 _ = try replies.answerMutation(reply, prepared.drop, .configure, command.session.slice(), result.configure);
             },
             .message => |*command| {
-                if (result != .message) return client.message(replies, command, prepared, result);
+                if (result != .message) {
+                    const input = try client.preparation.advance(request, replies.allocator, replies.io, replies.bash_home, command, prepared.parts, result) orelse return;
+                    return client.saveMessage(replies, command, prepared, input);
+                }
                 _ = try replies.answerMutation(reply, prepared.drop, .message, command.session.slice(), result.message);
             },
             else => unreachable,
@@ -220,30 +287,25 @@ pub const Client = struct {
         const request = &client.request;
         const alloc = request.arena();
         const session = original.session.slice();
-        switch (result) {
-            .start => {
-                client.configuration = original;
-                if (original.preset != null) {
-                    client.preset = try alloc.create(store_module.PresetDecision);
-                    client.configuration = try replies.resolvePreset(original, alloc, client.preset.?);
-                    if (client.preset.?.rejection != null) return client.saveConfigure(replies, null);
-                }
-                if (session.len == 0 or original.reload_skills) return request.submitRead(initialRead(original.key.slice(), session, &client.configuration.configuration, original.reload_skills));
-            },
-            .child, .exists => if (initialWorkspace(result, &client.configuration.configuration)) |workspace| {
-                if (original.reload_skills) {
-                    if (session.len == 0) return client.unknownSession(replies);
-                    return request.submitRead(.{ .skills = session });
-                }
-                return client.saveConfigure(replies, try skill_owner.captureInitial(alloc, replies.allocator, replies.io, workspace, replies.bash_home));
-            },
-            .skills => {
+        if (result == .start) {
+            client.configuration = original;
+            if (original.preset != null) {
+                client.preset = try alloc.create(store_module.PresetDecision);
+                client.configuration = try replies.resolvePreset(original, alloc, client.preset.?);
+                if (client.preset.?.rejection != null) return client.saveConfigure(replies, null);
+            }
+        }
+        switch (skill_owner.configureStep(original, &client.configuration.configuration, result)) {
+            .read => |read| return request.submitRead(read),
+            .unknown => return client.unknownSession(replies),
+            .capture => |workspace| return client.saveConfigure(replies, try skill_owner.captureInitial(alloc, replies.allocator, replies.io, workspace, replies.bash_home)),
+            .reload => {
                 client.reload = try alloc.create(store_module.CapturedSkill);
                 client.reload.?.* = try skill_owner.reloadCatalog(alloc, replies.allocator, replies.io, result.skills.workspace.slice(), replies.bash_home);
                 if (client.reload.?.* == .reload) return request.submitRead(.{ .latest = session });
             },
             .latest => client.reload.?.reload.agents_md = try agents_md.changedSince(alloc, replies.allocator, replies.io, result.latest),
-            else => unreachable,
+            .save => {},
         }
         return client.saveConfigure(replies, null);
     }
@@ -257,53 +319,14 @@ pub const Client = struct {
     fn saveConfigure(client: *Client, replies: *Replies, initial: ?*const store_module.InitialSkills) !void {
         const command = client.configuration;
         const receipt = if (command.session.len == 0) try client.request.arena().create(@import("creation_receipt.zig").Configuration) else null;
-        if (command.session.len == 0 and command.configuration.parent.state == .value)
-            client.inheritance = try .init(replies.environments, command.configuration.parent.value.slice(), replies.allocator, client.request.arena());
+        client.inheritance = try Install.configured(replies.environments, replies.allocator, command, client.request.arena());
         try client.request.write(.configure, command, .{ .committed = client.inheritance.creationCallback(), .initial = initial, .reload = client.reload, .preset = client.preset, .receipt = receipt }, replies.probes.storeFaults(.command));
-    }
-
-    fn message(client: *Client, replies: *Replies, command: *wire_request.MessageCommand, prepared: Prepared, result: store_module.ClientRequest.Result) !void {
-        const request = &client.request;
-        const alloc = request.arena();
-        const session = command.session.slice();
-        const text: skill_owner.Text = if (prepared.parts) |loan| .{ .parts = loan } else .{ .field = &command.text };
-        var input: skill_owner.PreparedMessage = .{};
-        switch (result) {
-            .start => {
-                if ((command.text.state == .value) == (prepared.parts != null)) return error.InvalidMessage;
-                return request.submitRead(initialRead(command.key.slice(), session, if (command.configuration) |*conf| conf else null, false));
-            },
-            .child, .exists => if (initialWorkspace(result, &command.configuration.?)) |workspace| {
-                input = try skill_owner.prepareCreation(alloc, replies.allocator, replies.io, workspace, replies.bash_home, text);
-            },
-            .preflight, .agents => {
-                if (result == .preflight) {
-                    const workspace = result.preflight orelse return client.saveMessage(replies, command, prepared, input);
-                    _ = try client.scan.prepare(replies.io, &.{workspace}, .{});
-                }
-                switch (try client.scan.next()) {
-                    .query => |query| return request.submitRead(.{ .agents = .{ .session = session, .query = query } }),
-                    .files => |files| client.candidates = files,
-                }
-                if (try skill_owner.hasReferences(alloc, replies.io, text)) return request.submitRead(.{ .skills = session });
-                input.captured = skill_owner.with(null, client.candidates);
-            },
-            .skills => input.captured = skill_owner.with(try skill_owner.bind(alloc, replies.io, text, result.skills.catalog), client.candidates),
-            else => unreachable,
-        }
-        return client.saveMessage(replies, command, prepared, input);
     }
 
     fn saveMessage(client: *Client, replies: *Replies, command: *wire_request.MessageCommand, prepared: Prepared, input: skill_owner.PreparedMessage) !void {
         const alloc = client.request.arena();
         const receipt = if (command.configuration != null) try alloc.create(@import("creation_receipt.zig").Configuration) else null;
-        const committed: ?store_module.Store.MessageCommitted = if (command.configuration != null and command.configuration.?.parent.state == .value) inherited: {
-            client.inheritance = try .init(replies.environments, command.configuration.?.parent.value.slice(), replies.allocator, alloc);
-            break :inherited client.inheritance.messageCallback();
-        } else if (replies.environments) |environments| install: {
-            client.install = .{ .environments = environments, .offer = prepared.environment.? };
-            break :install .{ .context = &client.install, .call = Install.call };
-        } else null;
+        const committed = try client.install.callback(replies.environments, replies.allocator, command, prepared.environment, &client.inheritance, alloc);
         const captured = if (input.captured) |value| captured: {
             const saved = try alloc.create(store_module.MessageCapture);
             saved.* = value;
@@ -398,8 +421,8 @@ pub const Replies = struct {
             return error.InjectedDisconnectFailed;
         }
         if (!self.supportsGeneralRequests()) switch (request.*) {
+            .list_sessions, .observe_command, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content => if (!self.store.crossHomeReady()) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
             .inspect_session => |*inspect| {
-                if (inspect.profile != .current or inspect.failed_response != null) return denied(reply, 501, .unsupported, "multi_lane_report_unsupported");
                 if (!self.store.acceptsClient("", inspect.session.slice())) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
             },
             inline .message, .configure, .session_stop, .session_archive, .model_interruption, .permission_decision => |*command, tag| {
@@ -444,15 +467,13 @@ pub const Replies = struct {
             .read_action_call_id => |*command| Replies.deliverActionContent(self, reply, command, true),
             .inspect_session => |*request_value| try Replies.replyInspectSession(self, reply, request_value, number),
             .list_sessions => |*request_value| try Replies.replyListSessions(self, reply, request_value, number),
-            .diagnostics => |*command| try Replies.replyDiagnostics(self, reply, command),
+            .model_list, .diagnostics, .skill_suggestions => try self.replyService(reply, request, null),
             .session_search => |*command| try Replies.replySessionSearch(self, reply, command),
             .activity_page => |*command| try Replies.replyActivityPage(self, reply, command),
             .activity_search => |*command| try Replies.replyActivitySearch(self, reply, command),
             .public_parts => |*command| try Replies.replyPublicParts(self, reply, command, number),
             .public_part_content => |*command| try Replies.replyPublicPartContent(self, reply, command),
             .activity_content => |*command| try Replies.replyActivityContent(self, reply, command, number),
-            .skill_suggestions => |*command| try Replies.replySkillSuggestions(self, reply, command),
-            .model_list => |*model_request| try Replies.replyModelList(self, reply, model_request),
             .mcp_manage => |manage| try Replies.replyMcpManage(self, reply, manage.command),
             .tools_reload => |*reload| try Replies.replyToolsReload(self, reply, reload),
             .tools_status => try Replies.replyToolsStatus(self, reply),
@@ -484,18 +505,12 @@ pub const Replies = struct {
             error.UnsupportedMultiLaneCapture => return error.UnsupportedMultiLaneCapture,
             else => return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err),
         };
-        const initial_skills = prepared.initial;
-        const captured_skill = prepared.captured;
-        const faults = self.probes.storeFaults(.command);
-        if (command.configuration) |*configuration| if (configuration.parent.state == .value) {
-            var inheritance = @import("child_environment.zig").Inheritance.init(self.environments, configuration.parent.value.slice(), self.allocator, memory.allocator()) catch |err|
-                return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err);
-            defer inheritance.deinit(self.allocator);
-            return self.store.submitHostMessage(command, loan, inheritance.messageCallback(), initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
-        };
-        const environments = self.environments orelse return self.store.submitHostMessage(command, loan, null, initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
-        var install: Install = .{ .environments = environments, .offer = offer };
-        return self.store.submitHostMessage(command, loan, .{ .context = &install, .call = Install.call }, initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
+        var inheritance: @import("child_environment.zig").Inheritance = .{ .environments = null };
+        defer inheritance.deinit(self.allocator);
+        var install: Install = undefined;
+        const committed = install.callback(self.environments, self.allocator, command, offer, &inheritance, memory.allocator()) catch |err|
+            return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err);
+        return self.store.submitHostMessage(command, loan, committed, prepared.initial, if (prepared.captured) |*value| value else null, receipt, self.probes.storeFaults(.command));
     }
 
     pub noinline fn submitConfigure(self: *Replies, command: *const wire_request.ConfigureCommand, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
@@ -550,10 +565,7 @@ pub const Replies = struct {
             @import("session_skills.zig").initial(memory.allocator(), self.allocator, self.io, self.store, command.key.slice(), &command.configuration, self.bash_home) catch |err| return Replies.configureFailure(self, err)
         else
             null;
-        var inheritance = if (command.session.len == 0 and command.configuration.parent.state == .value)
-            @import("child_environment.zig").Inheritance.init(self.environments, command.configuration.parent.value.slice(), self.allocator, memory.allocator()) catch |err| return Replies.configureFailure(self, err)
-        else
-            @import("child_environment.zig").Inheritance{ .environments = null };
+        var inheritance = Install.configured(self.environments, self.allocator, command, memory.allocator()) catch |err| return Replies.configureFailure(self, err);
         defer inheritance.deinit(self.allocator);
         return self.store.configureWithCreationCommittedInto(command, preset, initial_skills, if (reload_capture) |*value| value else null, self.allocator, inheritance.creationCallback(), receipt, self.probes.storeFaults(.command));
     }
@@ -791,13 +803,7 @@ pub const Replies = struct {
     }
 
     noinline fn replyReadResult(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "read_result")) !void {
-        const reference = self.store.commandResult(command.key.slice()) catch |err| switch (err) {
-            error.ResultNotFound => return refuse(fd, 409, .result_unavailable, "result_not_found"),
-            error.ResultNotReady => return refuse(fd, 409, .result_unavailable, "result_not_ready"),
-            error.ResultFailed => return refuse(fd, 409, .result_unavailable, "result_failed"),
-            error.ResultDeleted => return refuse(fd, 409, .result_unavailable, "result_deleted"),
-            else => return Replies.refuseRead(self, fd, "result observation", err),
-        };
+        const reference = self.store.commandResult(command.key.slice()) catch |err| return self.resultError(fd, err);
         const location = self.store.openSessionContent(self.store.bind(), reference) catch |err| return Replies.refuseRead(self, fd, "result content read", err);
         self.deliverContent(fd, .{ .location = location, .start = 0, .stream = true, .public = false });
     }
@@ -805,16 +811,15 @@ pub const Replies = struct {
     noinline fn replyReadAction(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "read_action")) !void {
         const value = try createUnfilled(self.allocator, @import("action_read.zig").Read);
         defer self.allocator.destroy(value);
-        self.store.readAction(command, value) catch |err| switch (err) {
-            error.ActionNotFound => return refuse(fd, 404, .action_unavailable, "action_not_found"),
-            error.InvalidCursor => return refuse(fd, 400, .action_unavailable, "invalid_cursor"),
-            else => return Replies.refuseRead(self, fd, "Action status observation", err),
-        };
+        self.store.readAction(command, value) catch |err| return self.actionError(fd, err);
         try replyJson(fd, 200, protocol.action_read_reply.max_bytes, host_reply.renderActionRead, .{value});
     }
 
     noinline fn replyInspectSession(self: *Replies, fd: *Reply, request_value: *@FieldType(wire_request.Request, "inspect_session"), request_number: u64) !void {
-        if (request_value.failed_response != null) return Replies.replyFailedResponse(self, fd, request_value, request_number);
+        if (request_value.failed_response) |selection| {
+            const binding = self.store.failedResponseBinding(request_value.session.slice(), selection.operation, selection.attempt) catch |err| return self.failedResponseRefused(fd, err);
+            return self.replyFailedResponse(fd, binding, selection.part, request_number);
+        }
         const state = createUnfilled(self.allocator, SessionReportState) catch |err| return self.reportFailure(fd, err);
         defer self.allocator.destroy(state);
         state.begin(self, request_number) catch |err| return self.reportFailure(fd, err);
@@ -836,14 +841,12 @@ pub const Replies = struct {
         if (gated) self.probes.traceSubject("test_gate_waiting", "path", self.probes.hooks.inspection_reply.gate_path.?);
     }
 
-    noinline fn replyFailedResponse(self: *Replies, fd: *Reply, request: *const protocol.InspectSession, request_number: u64) !void {
-        const selection = request.failed_response.?;
-        const binding = self.store.failedResponseBinding(request.session.slice(), selection.operation, selection.attempt) catch |err| return Replies.failedResponseRefused(self, fd, err);
+    noinline fn replyFailedResponse(self: *Replies, fd: *Reply, binding: store_module.AttemptBinding, part: protocol.FailedResponsePart, request_number: u64) !void {
         var storage: store_module.SessionReportCapture = undefined;
         const capture = (ReportScratch{ .replies = self }).capture(&storage, request_number, FailedResponseExport{
             .replies = self,
             .binding = binding,
-            .part = selection.part,
+            .part = part,
         }) catch |err| {
             if (err == error.ReportScratchCleanupFailed) return ReportScratch.cleanupFailed(self, fd, "failed response export scratch cleanup", err);
             return Replies.failedResponseRefused(self, fd, err);
@@ -863,7 +866,7 @@ pub const Replies = struct {
 
     noinline fn replyListSessions(self: *Replies, fd: *Reply, request_value: *@FieldType(wire_request.Request, "list_sessions"), request_number: u64) !void {
         if (request_value.since) |since| {
-            if (request_value.changed == null and self.store.notModified(since)) {
+            if (self.supportsGeneralRequests() and request_value.changed == null and self.store.notModified(since)) {
                 return replyJson(fd, 200, protocol.max_response_bytes, host_reply.renderSessionsNotModified, .{since});
             }
         }
@@ -876,14 +879,52 @@ pub const Replies = struct {
         _ = try fd.start(.{ .report = .{ .status = 200, .content_type = "application/json", .value = page } }, .{});
     }
 
+    fn replyService(self: *Replies, reply: *Reply, request: *wire_request.Request, live: ?ServiceRead) !void {
+        switch (request.*) {
+            .model_list => |*command| {
+                if (live) |read| {
+                    const result = read.request.collect() catch |err| return self.refuseCatalog(reply, err);
+                    if (result == .catalog) return self.sendModelList(reply, command, read.models.generation, read.models.snapshot, result.catalog);
+                }
+                return self.replyModelList(reply, command, live);
+            },
+            .skill_suggestions => |*command| {
+                if (live) |read| if (command.session) |*session| {
+                    const result = read.request.collect() catch |err| return refuseSuggestions(reply, self.skillReadError(err));
+                    if (result == .start) return read.request.submitRead(.{ .skills = session.slice() });
+                    return self.replySkillSuggestions(reply, command, result.skills);
+                };
+                return self.replySkillSuggestions(reply, command, null);
+            },
+            .diagnostics => |*command| {
+                const read = live orelse return self.replyDiagnostics(reply, command);
+                const result = read.request.collect() catch |err| return self.refuseDiagnostics(reply, err);
+                if (result == .start) {
+                    if (!@import("session_id.zig").valid(command.request.session.slice())) return self.refuseDiagnostics(reply, error.SessionNotFound);
+                    return read.request.submitRead(.{ .diagnostics = &command.request });
+                }
+                return sendDiagnostics(reply, command.store.slice(), result.diagnostics);
+            },
+            else => unreachable,
+        }
+    }
+
     noinline fn replyDiagnostics(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "diagnostics")) !void {
-        const wire = @import("diagnostic_wire.zig");
         var page: @import("diagnostic_read.zig").Page = .{};
-        self.store.readDiagnostics(&command.request, &page) catch |err| switch (err) {
-            error.SessionNotFound, error.InvalidCursor => return refuse(fd, 409, .activity_unavailable, "DiagnosticsUnavailable"),
-            else => return Replies.refuseRead(self, fd, "diagnostics", err),
-        };
-        try replyJsonGrowing(fd, 200, wire.max_bytes, wire.render, .{ command.store.slice(), &page });
+        self.store.readDiagnostics(&command.request, &page) catch |err| return self.refuseDiagnostics(fd, err);
+        try sendDiagnostics(fd, command.store.slice(), &page);
+    }
+
+    fn refuseDiagnostics(self: *Replies, fd: *Reply, err: anyerror) void {
+        switch (err) {
+            error.SessionNotFound, error.InvalidCursor => refuse(fd, 409, .activity_unavailable, "DiagnosticsUnavailable"),
+            else => self.refuseRead(fd, "diagnostics", err),
+        }
+    }
+
+    fn sendDiagnostics(fd: *Reply, store: []const u8, page: *const @import("diagnostic_read.zig").Page) !void {
+        const wire = @import("diagnostic_wire.zig");
+        try replyJsonGrowing(fd, 200, wire.max_bytes, wire.render, .{ store, page });
     }
 
     noinline fn replySessionSearch(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "session_search")) !void {
@@ -954,19 +995,28 @@ pub const Replies = struct {
         _ = try fd.start(.{ .report = .{ .status = 200, .content_type = "application/octet-stream", .value = report } }, .{});
     }
 
-    noinline fn replySkillSuggestions(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "skill_suggestions")) !void {
+    noinline fn replySkillSuggestions(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "skill_suggestions"), saved: ?*const store_module.Store.SkillsState) !void {
         const scope: @import("skill_suggestions.zig").Scope = if (command.session) |*session| .{ .session = session.slice() } else .{ .workspace = command.workspace.?.slice() };
-        var page = Replies.readSkillSuggestions(self, self.allocator, scope, command.prefix.slice()) catch |err| {
-            if (err == error.CanonicalStoreFailure) return refuse(fd, 500, .invocation_error, "canonical_store_failure");
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            if (err == error.SessionDamaged) return Replies.refuseRead(self, fd, "skill suggestions", err);
-            return refuse(fd, 409, .activity_unavailable, if (err == error.SessionNotFound) "SessionNotFound" else "skills_unavailable");
-        };
+        const prefix = command.prefix.slice();
+        var page = if (saved) |state| try skill_owner.selectSuggestions(self.allocator, state.catalog, prefix) else self.readSkillSuggestions(self.allocator, scope, prefix) catch |err| return self.refuseSuggestions(fd, err);
         defer page.deinit(self.allocator);
         try replyJsonGrowing(fd, 200, protocol.skill_suggestions_reply.max_bytes, host_reply.renderSkillSuggestions, .{&page});
     }
 
-    noinline fn replyModelList(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "model_list")) !void {
+    fn skillReadError(self: *Replies, err: anyerror) anyerror {
+        if (!self.store.isFenced()) return err;
+        self.lifecycle.fenceDispatch("skill suggestions", err);
+        return error.CanonicalStoreFailure;
+    }
+
+    fn refuseSuggestions(self: *Replies, fd: *Reply, err: anyerror) !void {
+        if (err == error.CanonicalStoreFailure) return refuse(fd, 500, .invocation_error, "canonical_store_failure");
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.SessionDamaged) return self.refuseRead(fd, "skill suggestions", err);
+        return refuse(fd, 409, .activity_unavailable, if (err == error.SessionNotFound) "SessionNotFound" else "skills_unavailable");
+    }
+
+    noinline fn replyModelList(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "model_list"), client: ?ServiceRead) !void {
         if (request.mode == .list and self.lists.request(.list).wake) self.lifecycle.wakeDispatch();
         var generation: u64 = request.generation orelse 0;
         if (request.mode == .refresh) {
@@ -977,7 +1027,7 @@ pub const Replies = struct {
         }
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const a = arena.allocator();
+        const a = if (client) |c| c.request.arena() else arena.allocator();
         const snapshot: ModelLists.Snapshot = switch (request.mode) {
             .list, .snapshot => try self.lists.capture(a, .{ .providers = null }),
             .resolve => try self.lists.capture(a, .{ .resolve = .{ .name = request.connection.?, .id = request.model.?.slice() } }),
@@ -987,22 +1037,30 @@ pub const Replies = struct {
                 try self.lists.capture(a, .status),
             .refresh => .{ .catalog_status = .pending },
         };
-        const facts = self.store.readModelCatalog(a, try snapshot.selection(a)) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            self.lifecycle.fenceDispatch("model catalog", err);
-            return refuse(fd, 500, .invocation_error, "canonical_store_failure");
-        };
+        const need = try snapshot.selection(a);
+        if (need.providers.len == 0 and need.keys.len == 0) return self.sendModelList(fd, request, generation, snapshot, &.{});
+        if (client) |c| {
+            c.models.* = .{ .snapshot = snapshot, .generation = generation };
+            return c.request.submitRead(.{ .catalog = need });
+        }
+        const facts = self.store.readModelCatalog(a, need) catch |err| return self.refuseCatalog(fd, err);
+        return self.sendModelList(fd, request, generation, snapshot, facts);
+    }
+
+    fn refuseCatalog(self: *Replies, fd: *Reply, err: anyerror) !void {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        self.lifecycle.fenceDispatch("model catalog", err);
+        return refuse(fd, 500, .invocation_error, "canonical_store_failure");
+    }
+
+    fn sendModelList(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "model_list"), generation: u64, snapshot: ModelLists.Snapshot, facts: []const @import("model_catalog.zig").Entry) !void {
         if (request.mode == .list or request.mode == .snapshot or request.mode == .resolve) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelList, .{ snapshot, self.usage, facts });
         return replyJsonGrowing(fd, 200, protocol.model_refresh_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelRefresh, .{ snapshot, self.usage, self.instance, request, generation, facts });
     }
 
     pub fn readSkillSuggestions(self: *Replies, allocator: std.mem.Allocator, scope: @import("skill_suggestions.zig").Scope, prefix: []const u8) !@import("skill_suggestions.zig").Page {
         return @import("session_skills.zig").suggestions(allocator, self.allocator, self.io, self.store, scope, prefix, self.bash_home) catch |err| {
-            if (scope == .session and self.store.isFenced()) {
-                self.lifecycle.fenceDispatch("skill suggestions", err);
-                return error.CanonicalStoreFailure;
-            }
-            return err;
+            return if (scope == .session) self.skillReadError(err) else err;
         };
     }
 
@@ -1042,13 +1100,35 @@ pub const Replies = struct {
             self.store.actionCallId(command.session.slice(), command.action_id)
         else
             self.store.actionArguments(command.session.slice(), command.action_id);
-        const resolved = reference catch |err| switch (err) {
-            error.ActionNotFound => return refuse(fd, 404, .action_unavailable, "action_not_found"),
-            error.ContentNotFound => return refuse(fd, 409, .action_unavailable, @errorName(err)),
-            else => return Replies.refuseRead(self, fd, phase, err),
-        };
+        const resolved = reference catch |err| return self.actionContentError(fd, call_id, err);
         const location = self.store.openSessionContent(self.store.bindToRef(command.session.slice()), resolved) catch |err| return Replies.refuseRead(self, fd, phase, err);
         self.deliverContent(fd, .{ .location = location, .start = 0, .stream = true, .public = false });
+    }
+
+    fn resultError(self: *Replies, fd: *Reply, err: anyerror) void {
+        switch (err) {
+            error.ResultNotFound => return refuse(fd, 409, .result_unavailable, "result_not_found"),
+            error.ResultNotReady => return refuse(fd, 409, .result_unavailable, "result_not_ready"),
+            error.ResultFailed => return refuse(fd, 409, .result_unavailable, "result_failed"),
+            error.ResultDeleted => return refuse(fd, 409, .result_unavailable, "result_deleted"),
+            else => return Replies.refuseRead(self, fd, "result observation", err),
+        }
+    }
+
+    fn actionError(self: *Replies, fd: *Reply, err: anyerror) void {
+        switch (err) {
+            error.ActionNotFound => return refuse(fd, 404, .action_unavailable, "action_not_found"),
+            error.InvalidCursor => return refuse(fd, 400, .action_unavailable, "invalid_cursor"),
+            else => return Replies.refuseRead(self, fd, "Action status observation", err),
+        }
+    }
+
+    fn actionContentError(self: *Replies, fd: *Reply, call_id: bool, err: anyerror) void {
+        switch (err) {
+            error.ActionNotFound => return refuse(fd, 404, .action_unavailable, "action_not_found"),
+            error.ContentNotFound => return refuse(fd, 409, .action_unavailable, @errorName(err)),
+            else => return Replies.refuseRead(self, fd, if (call_id) "Action call identity observation" else "Action argument observation", err),
+        }
     }
 
     fn refuseRead(self: *Replies, reply: *Reply, phase: []const u8, err: anyerror) void {

@@ -70,12 +70,15 @@ fn observation(row: saved_selection.Row) error{CorruptStore}!Observation {
     return .{ .action_id = action_id, .selection = selected };
 }
 
-pub fn readSaved(a: anytype, key: []const u8) !Observation {
-    var row: saved_selection.Row = undefined;
-    a.read(saved_selection, .{ .key = key }, &row);
-    try a.run();
-    return observation(row);
-}
+pub const Saved = struct {
+    row: saved_selection.Row,
+    pub fn queue(self: *Saved, a: anytype, key: []const u8) void {
+        a.read(saved_selection, .{ .key = key }, &self.row);
+    }
+    pub fn result(self: *const Saved) !Observation {
+        return observation(self.row);
+    }
+};
 
 pub const Control = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch} });

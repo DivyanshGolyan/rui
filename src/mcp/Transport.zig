@@ -1,6 +1,5 @@
 const std = @import("std");
 const http = @import("http");
-const Refusal = @import("auth_machine.zig").Refusal;
 
 const Transport = @This();
 
@@ -16,10 +15,10 @@ pub const Options = struct {
 pub const Authorization = struct {
     sign_in: *anyopaque,
     generation: u64,
-    refused: *const fn (*anyopaque, u64, Refusal) void,
+    refused: *const fn (*anyopaque, u64) void,
 
-    pub fn report(self: Authorization, refusal: Refusal) void {
-        self.refused(self.sign_in, self.generation, refusal);
+    pub fn report(self: Authorization) void {
+        self.refused(self.sign_in, self.generation);
     }
 };
 

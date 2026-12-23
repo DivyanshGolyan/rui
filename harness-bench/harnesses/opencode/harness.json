@@ -2,8 +2,8 @@
  "transport": {"tls": true, "http2": false, "max_streams": 100},
  "route": "/responses",
  "tools": {
-  "shell": {"name": "bash", "arguments": "{\"command\":${command}}"},
-  "read": {"name": "read", "arguments": "{\"filePath\":${path}}", "result_contains": "<type>file</type>"},
-  "edit": {"name": "edit", "arguments": "{\"filePath\":${path},\"oldString\":${old},\"newString\":${new}}", "result_contains": "Edit applied successfully."}},
+  "shell": {"name": "bash", "arguments": "{\"command\":${command},\"workdir\":${agent_dir}}"},
+  "read": {"name": "read", "arguments": "{\"filePath\":\"${agent_dir|raw}/${path|raw}\"}", "result_contains": "<type>file</type>"},
+  "edit": {"name": "edit", "arguments": "{\"filePath\":\"${agent_dir|raw}/${path|raw}\",\"oldString\":${old},\"newString\":${new}}", "result_contains": "Edit applied successfully."}},
  "aux": [{"name": "title", "match": {"path": "/responses", "no_tools": true, "system_contains": "You are a title generator"}, "reply_text": "A task", "max_per_agent": 1}],
  "users": "line"}

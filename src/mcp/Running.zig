@@ -314,7 +314,13 @@ fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExt
 }
 
 fn finishAnswer(self: *Running, ending: result_text.Ending) Step {
-    return self.finish(.{ .answer = .{ .server_name = self.server_name, .ended = ending } });
+    const missing: ?result_text.Missing = if (self.state == .active and self.channel == .http) missingOf(&self.channel.http.current) else null;
+    return self.finish(.{ .answer = .{ .server_name = self.server_name, .ended = ending, .missing = missing } });
+}
+
+fn missingOf(request: *@import("Request.zig")) ?result_text.Missing {
+    if (request.auth == null or request.authRefusal() != .insufficient_scope) return null;
+    return .of(request.challenge.?.scope);
 }
 
 fn finish(self: *Running, ending: Ended) Step {

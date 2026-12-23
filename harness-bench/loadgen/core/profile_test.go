@@ -195,15 +195,9 @@ func planWith(t *testing.T, objs ...string) *Plan {
 	return &Plan{Agents: [][]Step{rows}}
 }
 
-func TestSharedProjectToolDirectories(t *testing.T) {
-	data, err := os.ReadFile("../../harnesses/opencode/manifest.json")
+func TestOpenCodeToolDirectories(t *testing.T) {
+	profile, err := LoadProfile("../../harnesses/opencode/harness.json")
 	if err != nil {
-		t.Fatal(err)
-	}
-	var manifest struct {
-		Arguments map[string]string `json:"shared_project"`
-	}
-	if err := json.Unmarshal(data, &manifest); err != nil {
 		t.Fatal(err)
 	}
 	work := filepath.Join(t.TempDir(), `a "quoted" folder`)
@@ -227,7 +221,7 @@ func TestSharedProjectToolDirectories(t *testing.T) {
 				continue
 			}
 			kind := row.Action.Kind
-			args, err := (Tool{Arguments: manifest.Arguments[kind]}).Render(row.Action)
+			args, err := profile.Tools[kind].Render(row.Action)
 			var got map[string]string
 			if err != nil || json.Unmarshal([]byte(args), &got) != nil || !reflect.DeepEqual(got, want[kind]) {
 				t.Errorf("%s: arguments %q, %v, want %v", kind, args, err, want[kind])
@@ -296,6 +290,10 @@ func TestHarnessProfilesRender(t *testing.T) {
 		"shell": mustAction(t, `{"kind":"shell","command":"printf '%s\\n' \"a b\"","description":"d","sleep_ns":0,"output_bytes":0}`),
 		"read":  mustAction(t, `{"kind":"read","path":"files/f0.txt","sleep_ns":0,"output_bytes":0}`),
 		"edit":  mustAction(t, `{"kind":"edit","path":"files/f0.txt","old":"p-0-f0-aaaaaa","new":"p-0-1-0-bbbbbb","sleep_ns":0,"output_bytes":0}`),
+	}
+	plan := &Plan{Agents: [][]Step{{{Action: actions["shell"]}, {Action: actions["read"]}, {Action: actions["edit"]}}}}
+	if err := plan.SetWorkDir(t.TempDir()); err != nil {
+		t.Fatal(err)
 	}
 	for _, path := range paths {
 		p, err := LoadProfile(path)

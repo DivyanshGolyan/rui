@@ -194,6 +194,10 @@ pub fn Reply(comptime Capture: type) type {
             }
         }
 
+        pub fn writeTextWindow(reply: *@This(), bytes: []const u8) !void {
+            try (TextSink(*Capture){ .capture = reply.capture }).write(bytes);
+        }
+
         pub fn fullEnd(reply: *@This()) !void {
             try reply.capture.append("]}");
         }

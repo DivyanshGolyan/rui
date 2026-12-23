@@ -273,7 +273,25 @@ const Existing = struct {
     }
 };
 
+pub const SourceQuery = struct {
+    pub const rounds = transition.rounds(.{ .source = .{.always} });
+    pub const round_budget = 1;
+    pub const begin: ?rounds.At = null;
+    pub const commit: transition.Commit = .none;
+    pub const Result = ?Source;
+    pub const Ordinary = store_core.Ordinary.none;
+
+    saved: ?Source = null,
+
+    pub fn step(q: *SourceQuery, r: *transition.Round(SourceQuery), ran: ?rounds.At) !transition.Next(SourceQuery) {
+        if (ran != null) return .{ .done = q.saved };
+        r.read(source, .{}, &q.saved);
+        return .{ .round = .source };
+    }
+};
+
 pub const Save = struct {
+    pub const client_operation = .catalog;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .entries = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
