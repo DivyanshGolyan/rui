@@ -6056,7 +6056,7 @@ pub const CorpusVisit = enum {
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
         error.CorruptStore, error.SessionDamaged => true,
-        error.ContentNotFound, error.RangeOutOfBounds => !Ordinary.contains(Expected, err),
+        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts => !Ordinary.contains(Expected, err),
         else => false,
     };
 }
