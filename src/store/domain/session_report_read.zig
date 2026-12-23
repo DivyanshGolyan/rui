@@ -150,11 +150,15 @@ const selected_queued = rsql.Read(.{
     .cardinality = .each,
 });
 
-const recent_messages = rsql.Read(.{
-    .sql = "SELECT t.turn_id,m.command_key,t.outcome_code FROM turn t @index(turn_session_latest) " ++
-        "CROSS JOIN admission m @index(admission_session_order) " ++
-        "WHERE t.session_ref=?1 AND t.outcome_code IS NOT NULL AND m.session_ref=t.session_ref AND m.turn_id=t.turn_id AND m.retry_turn_id IS NULL " ++
-        "ORDER BY t.turn_id DESC,m.admission_id DESC LIMIT 10",
+const recent_outcome = "(SELECT t.outcome_code FROM turn t WHERE t.session_ref=m.session_ref AND t.turn_id=m.turn_id)";
+
+pub const recent_messages = rsql.Read(.{
+    .sql = "SELECT m.turn_id,m.command_key," ++ recent_outcome ++ " AS outcome_code FROM admission m @index(admission_session_order) " ++
+        "WHERE m.session_ref=?1 AND m.turn_id<=(" ++
+        "SELECT latest.turn_id FROM turn latest @index(turn_session_latest) " ++
+        "WHERE latest.session_ref=?1 AND latest.outcome_code IS NOT NULL ORDER BY latest.turn_id DESC LIMIT 1) " ++
+        "AND m.retry_turn_id IS NULL AND " ++ recent_outcome ++ " IS NOT NULL " ++
+        "ORDER BY m.turn_id DESC,m.admission_id DESC LIMIT 10",
     .Args = struct { session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, command_key: Bounded(idempotency_key.max_bytes), outcome_code: Code },
     .cardinality = .each,
@@ -201,10 +205,10 @@ const background_actions = rsql.Read(.{
     .cardinality = .each,
 });
 
-const unresolved_actions = rsql.Read(.{
+pub const unresolved_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.permission_revision,a.authorized,revision.permission_mode," ++ call_name_columns ++ "," ++
         content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++ content_domain.Field.textColumns("arguments", "tool_call.arguments_content_id") ++ "," ++
-        action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ " FROM action_operation a " ++
+        action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ " FROM action_operation a @index(action_operation_open) " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id " ++
         "CROSS JOIN session_revision revision ON revision.session_ref=a.session_ref AND revision.revision=a.permission_revision " ++

@@ -387,6 +387,9 @@ pub const Unit = struct {
         pub fn init(offered: @import("../tool_record.zig").HostToolSet) !Catalog {
             return .{ .offered = offered, .digest = catalog.toolSetDigest(&offered), .host = try @import("opening.zig").hostSummary(&offered) };
         }
+        pub fn save(c: *const Catalog, db: *Store) !void {
+            return @import("opening.zig").saveHostToolSet(db, &c.offered);
+        }
         fn finish(c: *Catalog, db: *Store, saved: anyerror!?u64) !bool {
             if (try saved) |id| {
                 c.host.set_id = id;

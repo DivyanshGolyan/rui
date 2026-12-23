@@ -339,7 +339,7 @@ pub fn rawExec(storage: *Store, sql: []const u8) !void {
     try run(sql);
 }
 
-const history_tables = .{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command", "session_mail" };
+const history_tables = .{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command", "session_mail", "context_capture", "session_revision", "action_operation" };
 
 pub fn historyStatistics(storage: *Store, comptime freeze: bool) !void {
     mutex.lockUncancelable(std.testing.io);

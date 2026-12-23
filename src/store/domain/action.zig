@@ -191,24 +191,12 @@ test "approval rules render the text the approval statements were built from" {
     );
 }
 
-fn stopSelects(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
-    return rules.of("(source_stop.action_cutoff>={action}.action_id OR source_stop.selected_turn_id={operation}.turn_id)", .{ .action = action, .operation = operation });
+pub fn turnStopped(comptime session: rules.Expr, comptime turn: rules.Expr) rules.Expr {
+    return rules.of("EXISTS(SELECT 1 FROM command source_stop @index(command_stop_turn) WHERE source_stop.session_ref={session} AND source_stop.selected_turn_id={turn})", .{ .session = session, .turn = turn });
 }
 
-fn sessionStop(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
-    return rules.of("source_stop.session_ref={action}.session_ref AND {selects}", .{ .action = action, .selects = stopSelects(action, operation) });
-}
-
-pub fn sessionStopped(comptime session: rules.Expr, comptime selected: rules.Expr) rules.Expr {
-    return sessionStoppedUsing(session, selected, "");
-}
-
-fn sessionStoppedUsing(comptime session: rules.Expr, comptime selected: rules.Expr, comptime index: []const u8) rules.Expr {
-    return rules.of("(EXISTS(SELECT 1 FROM command source_stop" ++ index ++ " WHERE source_stop.session_ref={session} AND {selected}))", .{ .session = session, .selected = selected });
-}
-
-pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "SELECT source_stop.command_key FROM command source_stop @index(command_stop_position) WHERE " ++ rules.render(sessionStop(action, operation));
+fn cutoffStopped(comptime action: []const u8) rules.Expr {
+    return rules.of("coalesce(((SELECT source_stop.action_cutoff FROM command source_stop @index(command_stop_action) WHERE source_stop.session_ref={action}.session_ref ORDER BY source_stop.session_ref DESC,source_stop.action_cutoff DESC LIMIT 1)>={action}.action_id),0)", .{ .action = action });
 }
 
 /// MySQL: statistics give an index on a column that is almost always null one distinct value,
@@ -218,9 +206,16 @@ pub fn directStop(comptime action: []const u8) rules.Expr {
         "EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id={action}.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL))", .{ .action = action });
 }
 
+fn selectedBySessionStop(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
+    return rules.of("({cutoff} OR {turn})", .{
+        .cutoff = cutoffStopped(action),
+        .turn = turnStopped(rules.of("{action}.session_ref", .{ .action = action }), rules.of("{operation}.turn_id", .{ .operation = operation })),
+    });
+}
+
 pub fn actionStopped(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
-    return rules.of("({session} OR {direct})", .{
-        .session = sessionStoppedUsing(rules.of("{action}.session_ref", .{ .action = action }), stopSelects(action, operation), " @index(command_stop_position)"),
+    return rules.of("({selected} OR {direct})", .{
+        .selected = selectedBySessionStop(action, operation),
         .direct = directStop(action),
     });
 }
@@ -232,12 +227,8 @@ pub fn stopCompleted(comptime stop: []const u8, comptime turn: []const u8, compt
 }
 
 test "stop rules render the text the stop statements were built from" {
-    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop @index(command_stop_position) WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id))) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=action.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=action.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("action", "operation")));
-    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop @index(command_stop_position) WHERE source_stop.session_ref=a.session_ref AND (source_stop.action_cutoff>=a.action_id OR source_stop.selected_turn_id=operation.turn_id))) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=a.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=a.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("a", "operation")));
     try std.testing.expectEqualStrings("(stop.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (NULL IS NULL OR t.outcome_position<=NULL))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=stop.session_ref AND selected_action.action_id<=stop.action_cutoff AND (selected_action.acceptance_position IS NULL OR (NULL IS NOT NULL AND selected_action.acceptance_position>NULL)))", comptime rules.render(stopCompleted("stop", "t", rules.of("NULL", .{}))));
     try std.testing.expectEqualStrings("(s.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (?3 IS NULL OR t.outcome_position<=?3))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=s.session_ref AND selected_action.action_id<=s.action_cutoff AND (selected_action.acceptance_position IS NULL OR (?3 IS NOT NULL AND selected_action.acceptance_position>?3)))", comptime rules.render(stopCompleted("s", "t", rules.of("?3", .{}))));
-    try std.testing.expectEqualStrings("SELECT source_stop.command_key FROM command source_stop @index(command_stop_position) WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)", comptime actionStopKeysSql("action", "operation"));
-    try std.testing.expectEqualStrings("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff))", comptime rules.render(sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{}))));
 }
 
 pub fn unresolved(comptime action: []const u8) rules.Expr {
@@ -1175,11 +1166,20 @@ pub const RevokeSender = struct {
     pub fn committed(_: *const RevokeSender) Result {}
 };
 
+/// MySQL: 8.4.13 scans the Session's earlier stops with session_ref equality.
+/// IN with both equal Session references enables a cutoff range per Action.
 pub const SupersedingStops = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT k.id,coalesce((" ++ actionStopKeysSql("action", "operation") ++ " ORDER BY source_stop.command_seq LIMIT 1),'rui.core/action-stop') AS command_key " ++
-        "FROM @rows(?1) k JOIN action_operation action ON action.action_id=k.action_id AND action.session_ref=k.session AND action.parent_operation_id=k.parent_operation_id JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action." ++ action_attempted_sql ++ " AND (EXISTS(" ++ actionStopKeysSql("action", "operation") ++ ") OR " ++ rules.render(directStop("action")) ++ ")",
+    .sql = "WITH candidates AS (SELECT k.session AS session,k.id,min(cutoff.command_seq) AS cutoff_seq," ++
+        "(SELECT min(selecting.command_seq) FROM command selecting @index(command_stop_turn) WHERE selecting.selected_turn_id=operation.turn_id AND selecting.session_ref=action.session_ref) AS turn_seq," ++
+        rules.render(directStop("action")) ++ " AS direct_stop_found " ++
+        "FROM @rows(?1) k JOIN action_operation action ON action.action_id=k.action_id AND action.session_ref=k.session AND action.parent_operation_id=k.parent_operation_id " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        "LEFT JOIN command cutoff @index(command_stop_action) ON cutoff.session_ref IN (action.session_ref,k.session) AND cutoff.action_cutoff>=action.action_id " ++
+        "WHERE action." ++ action_attempted_sql ++ " GROUP BY k.session,k.id,action.action_id,action.session_ref,operation.turn_id) " ++
+        "SELECT c.id,coalesce(chosen.command_key,'rui.core/action-stop') AS command_key FROM candidates c " ++
+        "LEFT JOIN command chosen ON chosen.command_seq=CASE WHEN c.turn_seq IS NULL OR c.cutoff_seq<c.turn_seq THEN c.cutoff_seq ELSE c.turn_seq END " ++
+        "WHERE chosen.command_seq IS NOT NULL OR c.direct_stop_found=1",
     .Args = rsql.RowListOf(struct { id: u64, action_id: u64, parent_operation_id: u64, session: change_ring.Id }, superseded_keys),
     .Row = struct { id: u64, command_key: Bounded(idempotency_key.max_bytes) },
     .cardinality = .each,
