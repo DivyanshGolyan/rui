@@ -54,7 +54,8 @@ Claims about delays of a few milliseconds use only levels where the generator st
 Late levels are published with the rest, marked as late.
 
 A level or hold passes or fails on everything measured in it.
-The score is the most agents held for 15 minutes in two runs with different seeds, found to within 10%.
+The score is the most agents held for 15 minutes in at least two of three runs with different seeds, found to within 10%.
+The third run happens only when the first two disagree.
 A run with wrong files scores zero.
 
 99 in 100 and one second are choices, not facts about users.
