@@ -1602,27 +1602,26 @@ const NativePromotion = struct {
     }
 };
 
-test "Bash cohort fences a count miss that survives the solo retry and tolerates a vanished call" {
+test "Bash cohort leaves out a chat whose count miss survives the solo retry and tolerates a vanished call" {
     try store_testing.forEachEngine(struct {
         const Race = struct {
             storage: *Store,
             persistent: bool,
+            first: u64,
             widths: [2]usize = @splat(0),
             attempts: usize = 0,
 
             fn afterRead(context: *anyopaque, inputs: []const action_domain.AdmitNextBash.Input) !void {
                 const race: *Race = @ptrCast(@alignCast(context));
                 const storage = race.storage;
-                if (race.attempts == race.widths.len) {
-                    if (race.persistent) return error.UnexpectedRetry;
-                    return;
-                }
-                race.widths[race.attempts] = inputs.len;
-                race.attempts += 1;
-                if (race.persistent) {
+                if (race.persistent and inputs[0].id == race.first) {
                     const session: []const u8 = &inputs[0].session;
                     try store_testing.exec(storage, "UPDATE session_state SET next_position=next_position+1 WHERE session_ref=?1", .{session});
-                } else if (race.attempts == 1) {
+                }
+                if (race.attempts == race.widths.len) return;
+                race.widths[race.attempts] = inputs.len;
+                race.attempts += 1;
+                if (!race.persistent and race.attempts == 1) {
                     try store_testing.handDelete(storage, "DELETE FROM action_operation WHERE action_id=?1", .{inputs[0].id});
                 }
             }
@@ -1637,33 +1636,28 @@ test "Bash cohort fences a count miss that survives the solo retry and tolerates
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const first = try shared_fixtures.configureTestSessionWithMode(&storage, "first", "bypass");
-                _ = try NativePromotion.propose(&storage, &tmp, first.slice());
+                const missed = try NativePromotion.propose(&storage, &tmp, first.slice());
                 const second = try shared_fixtures.configureTestSessionWithMode(&storage, "second", "bypass");
                 const survivor = try NativePromotion.propose(&storage, &tmp, second.slice());
                 const capacity: action_domain.Capacity = .fromFree(2, true);
                 _ = try storage.dispatchWork(false, capacity);
-                var race: Race = .{ .storage = &storage, .persistent = persistent };
+                var race: Race = .{ .storage = &storage, .persistent = persistent, .first = missed };
                 var inputs: [2]action_domain.ActionExecutionInput = undefined;
                 var admissions: Store.BashAdmissions = .{
                     .outs = &.{ &inputs[0], &inputs[1] },
                     .testing = .{ .context = &race, .afterRead = Race.afterRead },
                 };
-                const result = storage.admitBash(capacity, 30_000, .{}, &admissions);
-                if (persistent) try std.testing.expectError(error.SetCountMiss, result) else try result;
+                try storage.admitBash(capacity, 30_000, .{}, &admissions);
                 try std.testing.expectEqual([_]usize{ 2, 1 }, race.widths);
-                try std.testing.expectEqual(persistent, storage.isFenced());
-                if (persistent) {
-                    for (admissions.answered()) |answer| try std.testing.expect(try answer == null);
-                } else {
-                    if (try admissions.answered()[0] == null) {
-                        try std.testing.expect(try admissions.answered()[1] == null);
-                        admissions.testing = null;
-                        try storage.admitBash(capacity, 30_000, .{}, &admissions);
-                    }
-                    try std.testing.expectEqual(survivor, (try admissions.answered()[0]).?.permit.binding.action_id);
+                try std.testing.expect(!storage.isFenced());
+                if (try admissions.answered()[0] == null) {
                     try std.testing.expect(try admissions.answered()[1] == null);
+                    admissions.testing = null;
+                    try storage.admitBash(capacity, 30_000, .{}, &admissions);
                 }
-                try std.testing.expectEqual(@as(u64, @intFromBool(!persistent)), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
+                try std.testing.expectEqual(survivor, (try admissions.answered()[0]).?.permit.binding.action_id);
+                try std.testing.expect(try admissions.answered()[1] == null);
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
             }
         }
     }.run);

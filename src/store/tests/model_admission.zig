@@ -4257,25 +4257,61 @@ test "a Turn never continues for a queued message whose row is gone or taken" {
     }.run);
 }
 
-test "a connection leaves out a chat whose open Turn is lost instead of picking its waiting message forever" {
+test "a connection leaves out damaged chats instead of picking them forever, and still starts a healthy one" {
     try store_testing.forEachEngine(struct {
+        const Chat = enum { lost_continuation, lost_open_turn, lost_answered_turn, last_position };
+
         fn run(case: *store_testing.Case) !void {
+            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
+        }
+
+        fn prepare(storage: *Store, tmp: *std.testing.TmpDir, chat: Chat) !Session {
+            const name = @tagName(chat);
+            const session = try configureTestSessionAsk(storage, name);
+            try ModelOracle.submit(storage, tmp, session, "first", @backingInt(chat));
+            if (chat == .last_position) return session;
+            const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            if (chat == .lost_answered_turn) {
+                try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
+                try shared_fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
+                return session;
+            }
+            try settleCallsForTesting(storage, tmp, binding, name, &.{.{ .item_id = "item", .name = if (chat == .lost_continuation) "absent" else "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" }});
+            if (chat == .lost_open_turn) try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
+            return session;
+        }
+
+        fn damage(storage: *Store, session: Session, chat: Chat) !void {
+            switch (chat) {
+                .lost_open_turn, .lost_answered_turn => try store_testing.handDelete(storage, "DELETE FROM turn WHERE session_ref=?1", .{session.slice()}),
+                .last_position => try store_testing.handDelete(storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
+                .lost_continuation => {
+                    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                    defer arena.deinit();
+                    const head = (try store_testing.headForTesting(storage, arena.allocator(), session.slice())).?;
+                    var saved = head;
+                    for ([_][2][]const u8{ .{ ",true,false,false,true,", ",false,false,false,true," }, .{ ",0,0]]", ",1,0]]" } }) |change| {
+                        try std.testing.expectEqual(1, std.mem.count(u8, saved, change[0]));
+                        saved = try std.mem.replaceOwned(u8, arena.allocator(), saved, change[0], change[1]);
+                    }
+                    try store_testing.writeHeadForTesting(storage, session.slice(), saved);
+                },
+            }
+        }
+
+        fn check(case: *store_testing.Case, chats: []const Chat) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch {};
-            const damaged = try configureTestSessionAsk(&storage, "waiting");
-            try ModelOracle.submit(&storage, &tmp, damaged, "asks", 0);
-            const asking = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try settleCallsForTesting(&storage, &tmp, asking, "asks-output", &.{.{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" }});
-            try ModelOracle.submit(&storage, &tmp, damaged, "queued", 0);
+            var sessions: [std.enums.values(Chat).len]Session = undefined;
+            for (chats, sessions[0..chats.len]) |chat, *session| session.* = try prepare(&storage, &tmp, chat);
             const healthy = try configureTestSession(&storage, "healthy");
-            try ModelOracle.submit(&storage, &tmp, healthy, "healthy-input", 0);
+            try ModelOracle.submit(&storage, &tmp, healthy, "healthy-input", 9);
             _ = try storage.dispatchWork(false, .fromFree(2, true));
-            session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
-            defer session_facts.HeadOracle.damaged = null;
-            try store_testing.handDelete(&storage, "DELETE FROM turn WHERE session_ref=?1", .{damaged.slice()});
+            storage.testing_head_oracle = false;
+            for (chats, sessions[0..chats.len]) |chat, session| try damage(&storage, session, chat);
             const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
             defer mapped.unmap();
             mapped.value.init();
@@ -4292,14 +4328,19 @@ test "a connection leaves out a chat whose open Turn is lost instead of picking 
                     unit.stop();
                     unit.detach();
                 }
-                for (0..16) |_| {
+                var kind: model_admission_domain.ModelAdmissionKind = .message;
+                for (0..32) |_| {
                     if (!lane.current()) {
                         _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
                         while (!unit.advance()) unit.awaitForTesting();
                         try unit.completion().survey;
                     }
-                    if (lane.ready.answers(lane.admissionGate(), false, .fromFree(1, true)).message == null) break;
-                    try std.testing.expect(try unit.admit(.message, mapped.value, 1, null, .{}));
+                    const found = lane.ready.answers(lane.admissionGate(), false, .fromFree(1, true));
+                    if (found.message == null and found.continuation == null) break;
+                    if (found.message != null and found.continuation != null) {
+                        kind = if (kind == .message) .tool_continuation else .message;
+                    } else kind = if (found.message == null) .tool_continuation else .message;
+                    try std.testing.expect(try unit.admit(kind, mapped.value, 1, null, .{}));
                     while (!unit.advance()) unit.awaitForTesting();
                     const completed = unit.completion().admission;
                     _ = try completed.result;
@@ -4311,7 +4352,6 @@ test "a connection leaves out a chat whose open Turn is lost instead of picking 
                 } else return error.DispatchNeverSettled;
             }
             try std.testing.expectEqual(1, admitted);
-            try std.testing.expect(!(try storage.dispatchWork(false, .fromFree(1, true))).message);
             try std.testing.expect(!storage.isFenced());
         }
     }.run);

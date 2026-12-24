@@ -2454,7 +2454,7 @@ pub const Store = struct {
             }
             if (result) |_| {
                 if (stale.len != 0 and slot.entry.lane.unit != null) {
-                    slot.entry.lane.readAgainOrLeaveOut(.model, stale.sessions[0]);
+                    slot.entry.lane.readAgainOrLeaveOut(slot.entry.lane.gone_models.getPtr(slot.inputs[0].kind), stale.sessions[0], "AdmitModel");
                     slot.fallback = deferred;
                 } else if (refreshStaleModels(&slot.entry, &stale)) |_| {
                     slot.fallback = deferred or admissions.len == 0;
@@ -5595,7 +5595,8 @@ pub const Lane = struct {
     outbox: change_ring.Outbox = .{},
     survey: Survey = .{},
     staged: u64 = 0,
-    gone_picks: std.EnumArray(PickKind, ?GonePick) = .initFill(null),
+    gone_models: std.EnumArray(ModelAdmissionKind, ?GonePick) = .initFill(null),
+    gone_bash: ?GonePick = null,
     unit: ?*const Phase = null,
     last_member: bool = false,
     inbox: Inbox = .{},
@@ -5666,16 +5667,11 @@ pub const Lane = struct {
             },
             .declined => {},
             .gone => {
-                if (lane.unit != null) lane.readAgainOrLeaveOut(.bash, input.session);
+                if (lane.unit != null) lane.readAgainOrLeaveOut(&lane.gone_bash, input.session, "AdmitBash");
                 return .gone;
             },
             .failed => |err| {
-                if (lane.leaveOutDamaged(input.session, err, "AdmitBash")) return .left;
-                switch (err) {
-                    error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
-                    else => result.* = err,
-                }
-                return err;
+                return if (lane.leaveOutFailed(input.session, err, "AdmitBash")) .left else err;
             },
         }
         return .current;
@@ -5757,21 +5753,21 @@ pub const Lane = struct {
         return lane.ready.leftOut().contains(session);
     }
 
-    const PickKind = enum { model, bash };
     const GonePick = struct { session: change_ring.Id, recorded: u64, staged: u64 };
 
-    fn readAgainOrLeaveOut(lane: *Lane, kind: PickKind, session: change_ring.Id) void {
-        const seen: GonePick = .{ .session = session, .recorded = lane.recorded, .staged = lane.staged };
-        const before = lane.gone_picks.get(kind);
-        if (before != null and std.meta.eql(before.?, seen)) {
-            lane.gone_picks.set(kind, null);
-            return lane.dropDamaged(session, error.CorruptStore, switch (kind) {
-                .model => "AdmitModel",
-                .bash => "AdmitBash",
-            });
+    fn readAgainOrLeaveOut(lane: *Lane, last: *?GonePick, session: change_ring.Id, operation: []const u8) void {
+        const gone: GonePick = .{ .session = session, .recorded = lane.recorded, .staged = lane.staged };
+        const again = last.* != null and std.meta.eql(last.*.?, gone);
+        last.* = if (again) null else gone;
+        if (again) lane.dropDamaged(session, error.CorruptStore, operation) else lane.ready.distrust();
+    }
+
+    pub fn leaveOutFailed(lane: *Lane, session: change_ring.Id, failure: anyerror, operation: []const u8) bool {
+        switch (failure) {
+            error.StatementFailed, error.TooManyLookupKeys => return false,
+            else => lane.dropDamaged(session, failure, operation),
         }
-        lane.gone_picks.set(kind, seen);
-        lane.ready.distrust();
+        return true;
     }
 
     pub fn orLeftOut(lane: *Lane, session: change_ring.Id, operation: []const u8, answer: anytype) anyerror!?@typeInfo(@TypeOf(answer)).error_union.payload {
@@ -5799,8 +5795,7 @@ pub const Lane = struct {
             },
             .deferred => unreachable,
             .failed => |err| {
-                if (err == error.SetCountMiss) return .none;
-                if (!lane.leaveOutDamaged(session, err, "AdmitRetry")) return err;
+                if (!lane.leaveOutFailed(session, err, "AdmitRetry")) return err;
                 return .left;
             },
         }
