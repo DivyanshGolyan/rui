@@ -1568,15 +1568,14 @@ pub const SessionListPage = struct {
                 .peers = .{ .from_person_at = if (wire.peers.from_person_at) |at| try ActivityPage.id(at, false) else null },
             };
             if (wire.first_message) |first| row.first_message = first.value;
-            if (!session_list.validRow(
-                row,
-                wire.reference.slice(),
-                if (wire.parent) |*parent| parent.slice() else null,
-                if (wire.creator) |*creator| creator.slice() else null,
-                if (wire.label) |*label| label.slice() else null,
-                wire.model.value.slice(),
-                wire.workspace.value.slice(),
-            )) return error.InvalidCharacter;
+            if (!session_list.validFields(row, .{
+                .reference = wire.reference.slice(),
+                .parent = if (wire.parent) |*parent| parent.slice() else null,
+                .creator = if (wire.creator) |*creator| creator.slice() else null,
+                .workspace = wire.workspace.value.slice(),
+                .model = wire.model.value.slice(),
+                .label = if (wire.label) |*label| label.slice() else null,
+            })) return error.InvalidCharacter;
             return row;
         }
     };
@@ -1657,7 +1656,7 @@ pub const SessionListPage = struct {
                     if (next.through != null or next.after_reference != null) return error.InvalidSessionPage;
                     const after = decimalId(next.after orelse return error.InvalidSessionPage, false) catch return error.InvalidSessionPage;
                     const ceiling = decimalId(next.ceiling orelse return error.InvalidSessionPage, false) catch return error.InvalidSessionPage;
-                    if (result.count != protocol.session_list_page_size or after <= keyset.after or after >= ceiling or
+                    if (after <= keyset.after or after >= ceiling or
                         ceiling > std.math.maxInt(i64) or (keyset.after != 0 and ceiling != keyset.ceiling)) return error.InvalidSessionPage;
                     result.next = .{ .after = after, .ceiling = ceiling };
                 }
@@ -2260,8 +2259,7 @@ pub const ArchivedRowRead = struct {
             first_prefix: ?JsonString(session_list.max_first_prefix_bytes),
         };
         const wire = try std.json.innerParse(Wire, allocator, source, options);
-        if (!session_list.validArchivedRow(wire.reference.slice(), if (wire.label) |*label| label.slice() else null)) return error.InvalidCharacter;
-        return .{
+        const row: @This() = .{
             .reference = wire.reference,
             .archive_seq = ActivityPage.id(wire.archive_seq, false) catch return error.InvalidCharacter,
             .stopped_at = ActivityPage.id(wire.stopped_at, false) catch return error.InvalidCharacter,
@@ -2269,6 +2267,21 @@ pub const ArchivedRowRead = struct {
             .first = if (wire.first) |first| first.value else null,
             .first_prefix = wire.first_prefix,
         };
+        if (!session_list.validArchivedRow(&.{
+            .reference = row.reference.slice(),
+            .archive_seq = row.archive_seq,
+            .stopped_at = row.stopped_at,
+            .label = if (row.label) |*label| label.slice() else null,
+            .first = if (wire.first) |first| .{
+                .position = first.value.position,
+                .admission = first.value.admission,
+                .admitted_at = first.value.admitted_at,
+                .sender = if (first.value.sender) |sender| sender.session else null,
+                .content = first.value.content,
+            } else null,
+            .first_prefix = if (row.first_prefix) |*prefix| prefix.slice() else null,
+        })) return error.InvalidCharacter;
+        return row;
     }
 };
 
@@ -3748,6 +3761,7 @@ fn listValidationCase1() !void {
         .{ "\"operation\":\"6\"", "\"operation\":null" },
         .{ "\"state\":{\"kind\":\"working\",\"since\":\"1792925300\"}", "\"state\":{\"kind\":\"failed\",\"since\":\"1\",\"code\":\"provider_http_500\",\"resets_at\":\"5\"}" },
         .{ ",\"peers\":{\"from_person_at\":\"1792925001\"}", "" },
+        .{ "\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":null,", "\"first_message\":null,\"ignored\":{\"sender\":null," },
     }, 0..) |case, index| {
         var name_buffer: [32]u8 = undefined;
         const file = try tmp.dir.createFile(io, try std.fmt.bufPrint(&name_buffer, "facts-{d}", .{index}), .{ .read = true });
@@ -3883,6 +3897,19 @@ test "Session list terminal cursor accepts only empty rows without rejecting ini
     const reply = try SessionListReply.decode(io, file, null, .{ .after = 7, .ceiling = 7 }, .{ .report = .{ .bytes = empty.len } });
     try std.testing.expectEqual(@as(usize, 0), reply.page.count);
     try std.testing.expectEqual(@as(?SessionListCursor, null), reply.page.next);
+}
+
+test "Session list reads an empty full page that continues" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "empty-continuing", .{ .read = true });
+    defer file.close(io);
+    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "{\"after\":\"8\",\"ceiling\":\"9\"}}";
+    try file.writePositionalAll(io, wire, 0);
+    const page = try SessionListPage.read(io, file, wire.len, null, .{});
+    try std.testing.expectEqual(@as(usize, 0), page.count);
+    try std.testing.expectEqual(@as(u64, 8), page.next.?.after);
 }
 
 test "Session list rows retain host tool names" {

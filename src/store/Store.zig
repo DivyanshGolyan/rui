@@ -2341,6 +2341,10 @@ pub const Store = struct {
         return self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
     }
 
+    pub fn leavesOut(self: *const Store, session: *const change_ring.Id) bool {
+        return self.bindTo(session).ready.leftOut().contains(session.*);
+    }
+
     fn leaveOutHeld(lane: *Lane, session: change_ring.Id) error{}!void {
         lane.leaveOut(session);
     }
@@ -2884,6 +2888,7 @@ pub const Store = struct {
             };
             const selected = try Group.run(entry, inputs[0..run.len], &answers, options);
             var missed: usize = 0;
+            var left: usize = 0;
             var failure: ?anyerror = null;
             for (selected.slice()) |i| {
                 const at = free[i];
@@ -2891,13 +2896,17 @@ pub const Store = struct {
                     failure = failure orelse err;
                     continue;
                 };
-                if (selection == .gone) {
-                    free[missed] = at;
-                    missed += 1;
-                }
+                if (selection == .current) continue;
+                if (selection == .left) left += 1;
+                free[missed] = at;
+                missed += 1;
             }
             if (failure) |err| return err;
-            if (missed == 0 or surveyed or !ready.trusted()) return;
+            if (left != 0 and left == selected.len and !cold and ready.trusted()) {
+                admissions.chosen = null;
+                continue;
+            }
+            if (missed == left or surveyed or !ready.trusted()) return;
             for (free[selected.len..free_len]) |at| {
                 free[missed] = at;
                 missed += 1;
@@ -2931,7 +2940,10 @@ pub const Store = struct {
     fn admitActionAttemptHeld(lane: *Lane, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
         const self = lane.host;
         try action_domain.validateTimeout(timeout_ms);
-        return transition.apply(lane, action_domain.AdmitSelected, .{ .io = self.io, .selected = selected, .timeout_ms = timeout_ms }, faults);
+        return transition.apply(lane, action_domain.AdmitSelected, .{ .io = self.io, .selected = selected, .timeout_ms = timeout_ms }, faults) catch |err| {
+            if (!lane.leaveOutDamaged(selected.session, err, "AdmitSelected")) return err;
+            return null;
+        };
     }
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         return switch (runner) {
@@ -3448,9 +3460,14 @@ pub const Store = struct {
 
     fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime runner: tool_record.Runner) !PickWork(runner).Result {
         const Query = PickWork(runner);
-        var storage: Query.Scratch = .{};
-        var query: Query = .{ .lane = entry.lane, .capacity = capacity, .scratch = &storage };
-        return transition.run(entry, Query, &query, .{});
+        while (true) {
+            var storage: Query.Scratch = .{};
+            var query: Query = .{ .lane = entry.lane, .capacity = capacity, .scratch = &storage };
+            return transition.run(entry, Query, &query, .{}) catch |err| {
+                if (!query.leaveOutDamaged(err)) return err;
+                continue;
+            };
+        }
     }
 
     pub fn sendAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, faults: Faults) !command_domain.SendResult {
@@ -3642,13 +3659,19 @@ pub const Store = struct {
         job.page = &page;
         while (true) {
             const result = transition.apply(lane, T, job, .{}) catch |err| {
-                const session = page.chosen orelse return err;
+                const chosen = page.chosen orelse return err;
                 if (err != error.SessionDamaged) return err;
-                lane.dropDamaged(session, err, @typeName(T));
-                if (!page.skips(session)) return err;
+                lane.dropDamaged(chosen.session, err, @typeName(T));
+                if (!page.skips(chosen.session)) return err;
                 continue;
             };
-            if (result == .routed or result.done or !page.advance()) return result;
+            switch (result) {
+                .routed => |away| {
+                    if (page.chosen == null or !lane.host.leavesOut(&away)) return result;
+                    page.passChosen();
+                },
+                .done => |recovered| if (recovered or !page.advance()) return result,
+            }
         }
     }
 
@@ -5238,7 +5261,6 @@ pub const Lane = struct {
     }
 
     pub fn publishCrossings(lane: *Lane, crossings: *const session_list_read.RetryCrossings) !void {
-        if (crossings.corrupt) return error.CorruptStore;
         if (crossings.touchedSessions()) |touched| _ = Store.recordCommit(lane, &touched, null);
     }
 
@@ -5531,7 +5553,7 @@ pub const Lane = struct {
         return lane.ready.current(lane.recorded);
     }
 
-    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone } {
+    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone, left } {
         switch (answer.verdict) {
             .deferred => unreachable,
             .committed => |launch| result.* = launch.admit(input, out) catch |err| {
@@ -5544,6 +5566,7 @@ pub const Lane = struct {
                 return .gone;
             },
             .failed => |err| {
+                if (lane.leaveOutDamaged(input.session, err, "AdmitBash")) return .left;
                 switch (err) {
                     error.SetCountMiss, error.StatementFailed, error.ValueRefused, error.TooManyLookupKeys => {},
                     else => result.* = err,
@@ -5620,8 +5643,14 @@ pub const Lane = struct {
     }
 
     pub fn dropDamaged(lane: *Lane, session: change_ring.Id, cause: anyerror, operation: []const u8) void {
-        stderr.print("rui: {s} left out a damaged Session: {s}\n", .{ operation, @errorName(cause) });
+        readiness_domain.reportLeftOut(operation, &session, cause);
         lane.leaveOut(session);
+    }
+
+    pub fn leaveOutDamaged(lane: *Lane, session: change_ring.Id, cause: anyerror, operation: []const u8) bool {
+        if (!sessionDamaged(Ordinary.none, cause)) return false;
+        lane.dropDamaged(session, cause, operation);
+        return lane.ready.leftOut().contains(session);
     }
 
     pub fn leaveOut(lane: *Lane, session: change_ring.Id) void {
@@ -5642,8 +5671,7 @@ pub const Lane = struct {
             .deferred => unreachable,
             .failed => |err| {
                 if (err == error.SetCountMiss) return .none;
-                if (!sessionDamaged(Ordinary.none, err)) return err;
-                lane.dropDamaged(session, err, "AdmitRetry");
+                if (!lane.leaveOutDamaged(session, err, "AdmitRetry")) return err;
                 return .left;
             },
         }
@@ -6379,6 +6407,17 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
         scratch: *Self.Scratch,
         picks: ?action_domain.Picks = null,
         missed: action_domain.Picks.Miss = .{},
+
+        pub fn leaveOutDamaged(t: *const Self, cause: anyerror) bool {
+            const picks = t.picks orelse return false;
+            const session = if (picks.call != null)
+                t.scratch.answers.call.?.session
+            else if (picks.declined != null)
+                t.scratch.answers.declined.?.session
+            else
+                return false;
+            return t.lane.leaveOutDamaged(session, cause, "dispatch pick");
+        }
 
         pub fn failed(t: *Self) void {
             if (t.scratch.refresh != .none) {

@@ -80,18 +80,19 @@ pub const Discover = Discovery(false);
 pub const DiscoverHome = Discovery(true);
 
 fn Discovery(comptime directed: bool) type {
+    const addressed = std.fmt.comptimePrint("@octets(target_ref)={d} AND @octets(sender_ref)={d}", .{ session_id.bytes, session_id.bytes });
     const columns = "target_ref,sender_ref,outbox_id" ++ (if (directed) ",kind" else "");
     const pairs = rsql.Read(.{
         .compound = true,
         .loop_debt = true,
         .sql = "WITH remaining AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
-            "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 ORDER BY sender_ref,outbox_id LIMIT 16)," ++
+            "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 AND " ++ addressed ++ " ORDER BY sender_ref,outbox_id LIMIT 16)," ++
             "later AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
-            "WHERE delivered IS NULL AND target_ref>?1 ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
+            "WHERE delivered IS NULL AND target_ref>?1 AND " ++ addressed ++ " ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
             "page AS (SELECT " ++ columns ++ " FROM remaining UNION ALL SELECT " ++ columns ++ " FROM later) " ++
-            "SELECT target_ref,sender_ref" ++ (if (directed) ",kind" else "") ++ " FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
+            "SELECT target_ref,sender_ref" ++ (if (directed) ",kind='create' AS creating" else "") ++ " FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
         .Args = struct { target: Ref, sender: Ref },
-        .Row = if (directed) struct { target_ref: Ref, sender_ref: Ref, kind: mail.Kind } else struct { target_ref: Ref, sender_ref: Ref },
+        .Row = if (directed) struct { target_ref: Ref, sender_ref: Ref, creating: bool } else struct { target_ref: Ref, sender_ref: Ref },
         .cardinality = .{ .at_most = width },
     });
 
@@ -122,7 +123,7 @@ fn Discovery(comptime directed: bool) type {
                 if (!session_id.valid(row.target_ref.slice()) or !session_id.valid(row.sender_ref.slice())) continue;
                 const key: ready.Key = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
                 if (result.len > 0 and std.meta.eql(result.keys[result.len - 1], key)) continue;
-                if (directed) result.creating[result.len] = row.kind == .create;
+                if (directed) result.creating[result.len] = row.creating;
                 result.keys[result.len] = key;
                 result.len += 1;
             }

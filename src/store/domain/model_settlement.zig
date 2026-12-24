@@ -632,7 +632,7 @@ const ExhaustedChoice = struct {
         if (choice.active.excludes(&row.session.ref, row.operation_id.get())) return true;
         if (choice.page.skips(row.session.ref)) return true;
         choice.chosen = row.*;
-        choice.page.chosen = row.session.ref;
+        choice.page.chosen = .{ .session = row.session.ref, .id = row.operation_id.get() };
         return false;
     }
 };
