@@ -619,7 +619,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         @import("tool_set.zig").modeSql("s") ++ " AS tool_mode,s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id,coalesce(catalog.host_tool_set_id,0) AS host_tool_set_id,s_state.offer_key,s_state.offer_set," ++
         (if (@import("builtin").is_test) tool_offer.stale_sql else "0") ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
-        "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
+        "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution,current.settings_revision AS latest_settings," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
         compaction_writer.hostWroteSql("current", null) ++ " AS latest_host," ++
         operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
         session_facts.instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
@@ -908,6 +908,7 @@ const SelectedRow = struct {
     latest_operation: ?rsql.Positive,
     latest_compaction: ?bool,
     latest_resolution: ?Bounded(outcome_code.max_bytes),
+    latest_settings: ?rsql.Positive,
     latest_provider: ?connection.Name,
     latest_codec: ?provider_name.Codec,
     latest_model: ?Bounded(model_capability.max_model_bytes),
@@ -2272,8 +2273,9 @@ pub const AdmitModel = struct {
                 .resolution = if (facts.latest_resolution) |*code| code.slice() else "",
                 .active = facts.latest_active,
                 .producer = try replay_wire.optionalBinding(facts.latest_provider, facts.latest_codec, if (facts.latest_model) |*model| model.slice() else null),
+                .same_settings = if (facts.latest_settings) |settings| settings.get() == facts.revision.get() else false,
             };
-            compaction.previous = previous_turn.of(try stored.latest(), first_admission, request);
+            compaction.previous = previous_turn.of(try stored.latest(request), first_admission, request);
         }
         var purpose = turn_policy.nextPurpose(compaction);
         var weighed: ?pressure_oracle.Args.Row = null;

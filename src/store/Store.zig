@@ -5621,7 +5621,7 @@ pub const Lane = struct {
         if (sessionDamaged(Expected, err)) return true;
         if (engineFailed(err) or Ordinary.contains(Expected, err)) return false;
         return lane.engine.refusedValue() or switch (err) {
-            error.SelectionChanged, error.StopSelectionChanged, error.ProjectionFailed, error.SessionPositionExhausted => true,
+            error.SelectionChanged, error.StopSelectionChanged, error.ProjectionFailed, error.ColumnRuleRefused, error.SessionPositionExhausted => true,
             else => false,
         };
     }
