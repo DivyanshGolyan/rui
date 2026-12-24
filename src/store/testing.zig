@@ -355,7 +355,7 @@ fn copyTemplate(tmp: *std.testing.TmpDir, io: std.Io, database: []const u8, sele
         return error.SqliteExecFailed;
 }
 
-pub const Engine = enum { sqlite, mysql };
+pub const Engine = growth.Engine;
 
 pub const SyncStall = @import("syncer.zig").Syncer.Stall;
 
@@ -492,13 +492,13 @@ pub fn forEachEngineWith(arguments: anytype, comptime run: anytype) !void {
         return error.RequiredEngineNotBuilt;
     }
     inline for (comptime std.enums.values(Engine)) |engine| {
-        if (engine != .mysql or try mysql_testing.available()) {
+        if ((growth.engine == null or growth.engine.? == engine) and (engine != .mysql or try mysql_testing.available())) {
             var case: Case = .{ .engine = engine };
             @call(.auto, run, arguments ++ .{&case}) catch |err| {
                 std.debug.print("conformance test failed on engine {s}\n", .{@tagName(engine)});
                 return err;
             };
-            if (engine == .mysql) {
+            if (engine == .mysql and growth.engine == null) {
                 mysql_dialect_check.conformancePassed();
                 case.rerun = true;
                 @call(.auto, run, arguments ++ .{&case}) catch |err| {
@@ -579,6 +579,8 @@ pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.Tm
     switch (case.engine) {
         .mysql => {
             try openMysql(storage, tmp, io, options);
+            errdefer storage.close() catch unreachable;
+            if (mysql_testing.neighbours != null) try mysql_testing.analyzeTables(storage);
             for (storage.lanes()) |*lane| engineOf(lane).mysql.state.testing_drop_armed = case.rerun;
         },
         .sqlite => return openSqlite(storage, tmp, io, options),
@@ -2315,4 +2317,79 @@ pub fn settleModelFailureWithTimings(storage: *Store, binding: AttemptBinding, f
 
 pub fn fenceForTesting(storage: *Store, err: anyerror) void {
     store_core.fence(storage, err) catch {};
+}
+
+const growth = @import("work_meter.zig");
+
+pub fn replay(engine: Engine, mixed: bool, n: usize, run: *const fn (bool, usize) anyerror!void) !void {
+    const helpers = @import("tests.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const Peers = struct {
+        var ids: std.Random.DefaultPrng = undefined;
+        fn draw(_: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+            if (bytes.len != protocol.session_id_bytes) return std.testing.io.randomSecure(bytes);
+            ids.random().bytes(bytes);
+        }
+    };
+    Peers.ids = .init(4881);
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.randomSecure = Peers.draw;
+    io.vtable = &vtable;
+    try testingStore(&.{ .engine = engine }, &storage, &tmp, io);
+    {
+        errdefer storage.close() catch unreachable;
+        var key: [64]u8 = undefined;
+        const width = if (mixed) n / 8 else 0;
+        const Session = protocol.Bounded(protocol.max_session_bytes);
+        const sessions = try std.testing.allocator.alloc(Session, n);
+        defer std.testing.allocator.free(sessions);
+        for (sessions, 0..) |*ref, i| {
+            const name = try std.fmt.bufPrint(&key, "peer-{d}", .{i});
+            ref.* = if (i >= width and i < 2 * width) try helpers.configurePeerSender(&storage, name) else try configureTestSession(&storage, name);
+        }
+        if (mixed) {
+            for (0..n) |i| {
+                const input = try std.fmt.bufPrint(&key, "history-{d}", .{i});
+                try submitTestMessage(&storage, &tmp, input, input, sessions[0].slice(), "old");
+                const turn = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                try settleAnswerTestTurn(&storage, &tmp, turn, "peer-answer", &.{.{ .encoded = "ok", .decoded = "ok" }});
+            }
+            for (sessions[width .. 2 * width]) |sender| {
+                const binding = try helpers.proposeMessageAgent(&storage, &tmp, sender.slice(), sessions[0].slice(), "hello");
+                try std.testing.expect(try storage.sendAgentMessage(binding, sessions[0].slice(), .{}) == .queued);
+            }
+        }
+        for (sessions[2 * width ..], 2 * width..) |ref, i| {
+            if (i < 3 * width) {
+                var archive: protocol.SessionArchiveCommand = .{ .session = ref };
+                try archive.key.set(try std.fmt.bufPrint(&key, "archive-{d}", .{i}));
+                try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
+                continue;
+            }
+            const input = try std.fmt.bufPrint(&key, "message-{d}", .{i});
+            try submitTestMessage(&storage, &tmp, input, input, ref.slice(), "run");
+            if (mixed and i >= 7 * width) continue;
+            const turn = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            if (i < 4 * width) {
+                const stop = try helpers.completeSessionStop(try std.fmt.bufPrint(&key, "stop-{d}", .{i}), ref.slice());
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            } else if (i >= 5 * width) try helpers.settleTwoActionsForTesting(&storage, &tmp, turn, try std.fmt.bufPrint(&key, "calls-{d}", .{i}));
+        }
+        try std.testing.expectEqual(n, try queryU64(&storage, "SELECT count(*) FROM session", .{}));
+        try std.testing.expectEqual(if (mixed) n / 8 else 0, try queryU64(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
+    }
+    const saved = Template.bytes;
+    defer Template.bytes = saved;
+    if (engine == .sqlite) {
+        try storage.close();
+        Template.bytes = try tmp.dir.readFileAlloc(io, "store.sqlite3", std.testing.allocator, .unlimited);
+    } else mysql_testing.neighbours = &storage;
+    defer if (engine == .sqlite) std.testing.allocator.free(Template.bytes) else {
+        mysql_testing.neighbours = null;
+        storage.close() catch unreachable;
+    };
+    try run(mixed, n);
 }

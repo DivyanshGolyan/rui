@@ -332,11 +332,33 @@ pub const Engine = union(Kind) {
         }
     }
 
-    pub inline fn nextRow(e: *Engine, statement: ?Statement) Failure!bool {
+    pub fn startMeter(e: *Engine, statement: ?Statement) Failure!u64 {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const meter = @import("work_meter.zig");
+        if (!meter.running()) return 0;
+        meter.rows = 0;
         return switch (e.*) {
+            .mysql => |*m| m.handlerReads(),
+            .sqlite => Sqlite.testVmSteps(statement.?),
+        };
+    }
+
+    pub fn endMeter(e: *Engine, comptime sql: []const u8, statement: ?Statement, before: u64) Failure!void {
+        const meter = @import("work_meter.zig");
+        if (!meter.running()) return;
+        meter.record(sql, switch (e.*) {
+            .mysql => |*m| try m.finishMeasurement(before),
+            .sqlite => Sqlite.testVmSteps(statement.?) -% @as(u32, @intCast(before)),
+        });
+    }
+
+    pub inline fn nextRow(e: *Engine, statement: ?Statement) Failure!bool {
+        const row = try switch (e.*) {
             .sqlite => |*s| s.nextRow(statement),
             .mysql => |*s| s.nextRow(),
         };
+        if (@import("builtin").is_test) @import("work_meter.zig").rows += @intFromBool(row);
+        return row;
     }
 
     pub inline fn decodeRow(e: *Engine, comptime Row: type, statement: ?Statement, row: *Row, heads: ?*rsql.HeadsRead) Failure!void {
@@ -347,10 +369,12 @@ pub const Engine = union(Kind) {
     }
 
     pub inline fn stepWrite(e: *Engine, statement: ?Statement) Failure!u64 {
-        return switch (e.*) {
+        const changed = try switch (e.*) {
             .sqlite => |*s| s.stepWrite(statement),
             .mysql => |*s| s.stepWrite(),
         };
+        if (@import("builtin").is_test) @import("work_meter.zig").rows = changed;
+        return changed;
     }
 
     pub inline fn endStatement(e: *Engine, statement: ?Statement) void {
