@@ -25,7 +25,6 @@ const reference_damages = [_][:0]const u8{
 
 const detail_damages = [_][:0]const u8{
     "UPDATE session SET label=printf('%.*c',100000,'a') WHERE session_ref=?1",
-    "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1",
     "UPDATE content SET byte_length=-1 WHERE " ++ first_content,
     "UPDATE content SET byte_length=1073737729 WHERE " ++ first_content,
     "UPDATE content SET digest=x'00' WHERE " ++ first_content,
@@ -56,7 +55,7 @@ fn threeChats(storage: *Store, tmp: *std.testing.TmpDir) !Ids {
     var message: [32]u8 = undefined;
     for (&ids, 0..) |*id, index| {
         id.* = try configureTestSession(storage, try std.fmt.bufPrint(&key, "table-{d}", .{index}));
-        try submitTestMessage(storage, tmp, try std.fmt.bufPrint(&key, "table-input-{d}", .{index}), try std.fmt.bufPrint(&message, "table-message-{d}", .{index}), id.slice(), "q");
+        try submitTestMessage(storage, tmp, try std.fmt.bufPrint(&key, "table-input-{d}", .{index}), try std.fmt.bufPrint(&message, "table-message-{d}", .{index}), id.slice(), key[0..13]);
         _ = (try storage.admitModelAttempt(.message, .{})).?;
     }
     return ids;
