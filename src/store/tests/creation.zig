@@ -400,6 +400,37 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     }
 }
 
+test "a creation whose frame cannot be read is left out, and another chat's mail is delivered" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store.Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try Ref.from((try testing.configureTestSession(&storage, "parent")).slice());
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            const from = try fixtures.configurePeerSender(&storage, "sender");
+            var spec = try fixtures.testingAgentSpec(&.{}, "ask");
+            spec.parent.state = .value;
+            try spec.parent.value.set(parent.slice());
+            const command: wire.ConfigureCommand = .{ .configuration = spec, .key = try .from("too-large") };
+            const input: Submission = .{ .parent = parent, .source = .configure, .key = command.key.slice(), .digest = command.semanticDigest() };
+            var reply: client_reply.ConfigureReply = undefined;
+            _ = try input.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .preset = null, .initial_skills = null, .reload_capture = null, .allocator = std.testing.allocator, .committed = null, .reply = &reply, .receipt = null });
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{.{ .id = healthy.slice(), .text = "one" }});
+            try std.testing.expect(try storage.sendAgentMessage(first, healthy.slice(), .{}) == .queued);
+            const frame = try testing.queryU64(&storage, "SELECT content_id FROM session_mail WHERE kind='create'", .{});
+            try testing.handDelete(&storage, "UPDATE content SET byte_length=1048576 WHERE content_id=?1", .{frame});
+            for (0..8) |_| {
+                if (!try storage.pollCapturedForTesting(null, .{})) break;
+            } else return error.MailNeverSettled;
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+        }
+    }.run);
+}
+
 test "creation mail C rollback preserves the request and spends no publication" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {

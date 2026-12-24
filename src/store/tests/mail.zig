@@ -1242,6 +1242,34 @@ test "Session mail leaves out a lost sender or a damaged message frame and deliv
     }.run);
 }
 
+test "a stop relayed to a chat whose waiting call has a damaged id is left out, and the other child still stops" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try testing.configureTestSession(&storage, "parent");
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            const damaged = try fixtures.configurePeerSender(&storage, "damaged");
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, damaged.slice(), &.{
+                .{ .id = healthy.slice(), .text = "one" },
+                .{ .id = healthy.slice(), .text = "two" },
+            });
+            for ([_][]const u8{ damaged.slice(), healthy.slice() }) |child| try testing.attach(&storage, parent.slice(), child);
+            try testing.handDelete(&storage, "UPDATE action_operation SET action_id=-1 WHERE action_id=?1", .{first.action_id});
+            const stop = try fixtures.completeSessionStop("parent-stop", parent.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try drainMail(&storage);
+            try std.testing.expect(!storage.isFenced());
+            for ([_][]const u8{ damaged.slice(), healthy.slice() }, 0..) |child, stopped| {
+                try std.testing.expectEqual(stopped, try count(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{child}));
+            }
+        }
+    }.run);
+}
+
 test "Session mail leaves out a recipient whose skill binding is damaged and delivers to the others" {
     try testing.forEachEngine(struct {
         var damaged_ref: change_ring.Id = undefined;
