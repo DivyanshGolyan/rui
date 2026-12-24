@@ -90,6 +90,14 @@ class JudgeTest(unittest.TestCase):
                 self.assertAlmostEqual(verdict['delay_s']['p99'], p99)
                 self.assertEqual(verdict['outcome'] == 'pass', passes)
 
+    def test_a_window_closed_on_more_late_steps_than_a_hundredth_of_its_bound_fails_on_delay(self):
+        bound, late = 1000, 11
+        for steps in (late, 500, bound):
+            with self.subTest(steps=steps):
+                rows = [call(101)] * late + calls([0.1] * (steps - late))
+                verdict = judge(measured(end_ns=ns(112)), rows, memory())
+                self.assertEqual((verdict['outcome'], verdict['failed']), ('fail', ['delay']))
+
     def test_a_call_still_waiting_counts_with_the_delay_it_has_so_far(self):
         cases = (
             ('waiting since the window', call(137), [3]),

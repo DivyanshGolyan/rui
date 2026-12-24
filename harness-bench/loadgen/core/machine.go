@@ -156,6 +156,9 @@ type agent struct {
 	settledNs  int64
 	streaming  *reply
 	owedTool   *reply
+	message    *wait
+	toolResult *wait
+	finish     *wait
 	lastID     string
 	lastCall   int
 }
@@ -191,6 +194,7 @@ type Machine struct {
 	queued   int
 	joined   int
 	level    levelState
+	late     lateSteps
 	failed   bool
 	drained  bool
 	startNs  int64
@@ -276,6 +280,7 @@ func (m *Machine) Step(ev Event) []Effect {
 	default:
 		m.failNone("internal", "internal: unknown event")
 	}
+	m.closeIfDoomed(eventTime(ev))
 	return m.out
 }
 
@@ -375,6 +380,9 @@ func (m *Machine) owe(i int, dueNs, now int64) {
 	a := &m.agents[i]
 	a.prompt, a.history = a.rows[a.next].Prompt, a.rows[a.next].History
 	m.owed[firstLine(a.prompt)] = i
+	if !a.history {
+		a.message = m.startWait(dueNs)
+	}
 	m.setState(i, stSubmit, now)
 	m.emit(Submit{Agent: i, Turn: a.turn, Text: a.prompt, DueNs: dueNs, History: a.history})
 }
@@ -436,6 +444,7 @@ func (m *Machine) onSettled(e Settled) {
 		wrong = "before the model's final answer"
 	default:
 		a.settled, a.settledNs = true, e.Now
+		m.endWait(&a.finish, e.Now)
 		m.completeTurn(e.Agent, e.Now)
 		return
 	}
@@ -509,6 +518,7 @@ func (m *Machine) onFollowUp(i int, e Request) {
 		return
 	}
 	a.owedTool = nil
+	m.endWait(&a.toolResult, e.Now)
 	m.emit(Proof{ResponseID: r.id, State: proof})
 	m.startReply(i, e.Now)
 }
@@ -549,6 +559,7 @@ func holds(output, proof string) bool {
 
 func (m *Machine) startReply(i int, now int64) {
 	a := &m.agents[i]
+	m.endWait(&a.message, now)
 	if m.started && m.ended(now) {
 		cutoff := Step{Agent: i, Turn: a.turn, Call: a.call, HasFinish: true, ReplyBytes: m.hdr.CutoffReplyBytes}
 		m.sendReply(i, cutoff, true, now)
@@ -631,12 +642,18 @@ func (m *Machine) onSent(e Sent) {
 			return
 		}
 		if a.owedTool == r {
+			if !a.history {
+				a.toolResult = m.startWait(e.Now + r.sleepNs)
+			}
 			m.setState(r.agent, stResultDue, e.Now)
 		}
 		m.checkDrained(e.Now)
 		return
 	}
 	a.answered, a.answeredNs = true, e.Now
+	if !a.history && !a.settled {
+		a.finish = m.startWait(e.Now)
+	}
 	waiting := stSubmit
 	if m.settle {
 		waiting = stSettling

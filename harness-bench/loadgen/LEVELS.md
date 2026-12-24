@@ -10,6 +10,7 @@ A levels `plan.json` drops `warmup_ns` and has:
 | `settle_ns` | Time between the last new agent's history and the start of measuring. |
 | `window_ns`, `min_calls` | Measuring ends when both are reached. |
 | `max_window_ns` | Measuring ends here even without `min_calls`. |
+| `delay_limit_ns` | Optional. The delay that makes a step late. |
 
 The generator's first line is `listening`. Its `version` is the version of the ledger rows the generator writes, the same number as `version` in `run.json`. The runner starts no harness when it is missing or is not the one it reads.
 
@@ -30,6 +31,7 @@ The runner and generator exchange these lines after `attach` and `prepared`. `pr
 `next`, `repeat` and `stop` are valid only after `measured`.
 `end_ns` is `begin_ns + window_ns` if `min_calls` replies were sent by then, else just after the reply that reaches `min_calls`, and at most `begin_ns + max_window_ns`.
 The generator closes the window within about 0.1 s of `end_ns`.
+With `delay_limit_ns` in the plan, the window also ends, with `end_ns` at that moment, once the late steps are more than 1 in 100 of the most steps a full window could hold.
 
 Agents keep working while the generator waits for `next`, `repeat` or `stop`.
 A new agent's offset counts from the moment every new agent's history has settled.

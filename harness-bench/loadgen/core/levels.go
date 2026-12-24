@@ -177,6 +177,7 @@ func (m *Machine) beginWindowBefore(ev Event) {
 	l.phase = lvMeasuring
 	l.sent, l.sentMin = 0, 0
 	l.atBegin = m.agentsAt()
+	m.boundSteps()
 	m.emit(Measuring{Level: l.n, BeginNs: m.beginNs})
 }
 

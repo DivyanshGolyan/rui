@@ -42,6 +42,7 @@ The load never stops between levels.
 Then a harness must keep up for 15 minutes.
 A hold is one run at one agent count, measured for 15 minutes after the same 20 seconds of settling.
 Some harnesses keep up for a minute and then slow down or run out of memory, and work that runs all day must not do that.
+Measuring stops early once so many steps are late that the level or hold can no longer pass rule 2.
 
 A level passes when all of these hold:
 
