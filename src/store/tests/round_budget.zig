@@ -41,7 +41,7 @@ const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
 const entering_fixtures = [_][]const u8{ "attemptHeadForTesting", "deriveHeadsForTesting", "loadClaimForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting", "writeClaimForTesting" };
-const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .declineForMessage };
+const dispatched_points = [_]EntryPoint{ .deriveHeads, .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .declineForMessage };
 
 test "every function that enters the Store has a round budget" {
     var found: std.EnumSet(EntryPoint) = .empty;

@@ -180,7 +180,7 @@ const TreeAdmission = struct {
         var serial_tmp = std.testing.tmpDir(.{});
         defer serial_tmp.cleanup();
         var serial: Store = undefined;
-        try store_testing.StoreFork.openCurrent(case, &storage, &tmp, &serial, &serial_tmp);
+        try store_testing.StoreFork.openForComparison(case, &storage, &tmp, &serial, &serial_tmp);
         defer serial.close() catch unreachable;
 
         var actual: [members.len]model.AttemptAdmission = undefined;

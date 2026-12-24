@@ -144,6 +144,14 @@ pub const Outbox = struct {
         return self.touched.mayHave(id, hint) and self.marked_at[index] > after;
     }
 
+    pub fn addressed(self: *const Outbox, after: u64, named: *Named) void {
+        if (!self.dirty) return;
+        if (self.touched.everything or self.touched.controlled_all) named.add(null);
+        for (self.touched.listed(), self.marked_at[0..self.touched.count], 0..) |*entry, at, index| {
+            if (at > after and (self.touched.messaged.isSet(index) or self.touched.controlled.isSet(index))) named.add(&entry.session);
+        }
+    }
+
     pub const HomeOf = *const fn (ref: *const Id, count: u8) u8;
 
     pub fn pending(self: *const Outbox) ?*const TouchedOf(outbox_max) {
@@ -307,6 +315,26 @@ pub const Ring = struct {
         return false;
     }
 
+    pub fn addressed(self: *const Ring, since: u64, pending: ?*const Touched, staged_after: u64, named: *Named) void {
+        if (pending) |touched| {
+            if (touched.everything or touched.controlled_all) named.add(null);
+            for (touched.listed(), 0..) |*entry, index| {
+                if (touched.messaged.isSet(index) or touched.controlled.isSet(index)) named.add(&entry.session);
+            }
+        }
+        if (since < self.controls_forgotten_through) named.add(null);
+        var entries = switch (self.walk(since)) {
+            .forgotten => {
+                named.add(null);
+                return;
+            },
+            .entries => |entries| entries,
+        };
+        while (entries.next()) |visit| {
+            if ((visit.messaged or visit.controlled) and visit.staged > staged_after) named.add(&visit.session);
+        }
+    }
+
     pub fn controls(self: *const Ring, since: u64, pending: ?*const Touched, out: []Id) Controls {
         const every: Controls = .{ .through = self.newest, .every = true };
         if (since < self.controls_forgotten_through) return every;
@@ -336,6 +364,30 @@ pub const Ring = struct {
             count += 1;
         }
         return out[0..count];
+    }
+};
+
+pub const Named = struct {
+    every: bool = false,
+    count: usize = 0,
+    sessions: [Touched.max]Id = undefined,
+
+    fn add(self: *Named, session: ?*const Id) void {
+        if (session) |id| if (self.reaches(id)) return;
+        self.every = session == null or self.count == self.sessions.len;
+        if (self.every) return;
+        self.sessions[self.count] = session.?.*;
+        self.count += 1;
+    }
+
+    pub fn reaches(self: *const Named, session: *const Id) bool {
+        if (self.every) return true;
+        for (self.sessions[0..self.count]) |*id| if (std.mem.eql(u8, id, session)) return true;
+        return false;
+    }
+
+    pub fn none(self: *const Named) bool {
+        return !self.every and self.count == 0;
     }
 };
 
@@ -707,6 +759,52 @@ test "the open batch's marks answer may-have beside the ring, for its own Sessio
     };
     for (cases) |case| try std.testing.expectEqual(case.may, ring.mayHave(case.session, 0, 1, case.hint, case.pending, 0));
     try std.testing.expect(!ring.mayHave(&sibling, 1, 1, .control, &unmarked, 0));
+}
+
+test "a ring and an outbox name every Session that may have a message or a control" {
+    const own: Id = "k7m2qx".*;
+    const sibling: Id = "a00000".*;
+    const absent: Id = "b00000".*;
+    const sessions = [_]*const Id{ &own, &sibling, &absent };
+    var marked = touchedOf(1, &.{ &own, &sibling });
+    marked.mark(&own, .{ .messaged = true });
+    marked.mark(&sibling, .{ .controlled = true });
+    var messaged = touchedOf(1, &.{&own});
+    messaged.mark(&own, .{ .messaged = true });
+    var controlled = touchedOf(1, &.{&own});
+    controlled.mark(&own, .{ .controlled = true });
+    var unmarked = touchedOf(1, &.{&own});
+    var unnamed = touchedOf(1, &.{});
+    unnamed.mark(null, .{ .controlled = true });
+    var overflowed = fullTouches();
+    overflowed.touch("extra0", 1);
+    const touches = [_]?*const Touched{ null, &marked, &messaged, &controlled, &unmarked, &unnamed, &overflowed };
+    for (touches, 0..) |recorded, row| for (touches) |pending| for ([_]bool{ false, true }) |forgotten| {
+        var ring: Ring = .{};
+        if (recorded) |touched| ring.record(1, touched, &@as([Touched.max]u64, @splat(5)));
+        ring.record(2, &unmarked, null);
+        if (forgotten) ring.forget(1);
+        for ([_]u64{ 0, 1, 2 }) |since| for ([_]u64{ 0, 4, 5 }) |staged| {
+            errdefer std.debug.print("recorded {d} since {d} staged {d} forgotten {}\n", .{ row, since, staged, forgotten });
+            var named: Named = .{};
+            ring.addressed(since, pending, staged, &named);
+            for (sessions) |session| {
+                const may = ring.mayHave(session, since, ring.newest, .message, pending, staged) or ring.mayHave(session, since, ring.newest, .control, pending, staged);
+                try std.testing.expect(!may or named.reaches(session));
+                try std.testing.expect(may or named.every or !named.reaches(session));
+            }
+        };
+    };
+    for (touches[1..]) |staged| for ([_]u64{ 0, 4, 5 }) |after| {
+        var outbox: Outbox = .{};
+        outbox.stage(staged.?, 5);
+        var named: Named = .{};
+        outbox.addressed(after, &named);
+        for (sessions) |session| {
+            const may = outbox.mayHave(session, .message, after) or outbox.mayHave(session, .control, after);
+            try std.testing.expectEqual(may, named.reaches(session));
+        }
+    };
 }
 
 test "a row's control mark names its own touched Session, and a Session the batch never touched moves every Session's control" {
