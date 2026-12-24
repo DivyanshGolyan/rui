@@ -4347,8 +4347,8 @@ test "restart recovery on every lane skips damaged Sessions and recovers the oth
             const healthy = try store_testing.configureTestSessionHomedOn(&storage, last, count, "healthy");
             _ = try admitTestBash(&storage, &tmp, healthy.slice(), "healthy");
 
-            readiness_domain.Oracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
-            defer readiness_domain.Oracle.damaged = null;
+            session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
             try store_testing.handDelete(&storage, damage, .{damaged.slice()});
             for (storage.lanes()) |*lane| {
                 var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
@@ -4401,8 +4401,8 @@ test "uncertain Action recovery skips a damaged Session and recovers another Ses
             const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
             _ = try admitTestBash(&storage, &tmp, healthy.slice(), "healthy");
 
-            readiness_domain.Oracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
-            defer readiness_domain.Oracle.damaged = null;
+            session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
             try store_testing.handDelete(&storage, damage, .{damaged.slice()});
             try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
@@ -4445,8 +4445,8 @@ test "restart recovery leaves a Session's later Action alone after its first Act
             const healthy = try store_testing.configureTestSessionHomedOn(&storage, count - 1, count, "healthy");
             _ = try admitTestBash(&storage, &tmp, healthy.slice(), "healthy");
 
-            readiness_domain.Oracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
-            defer readiness_domain.Oracle.damaged = null;
+            session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
             try store_testing.handDelete(&storage, "UPDATE action_operation SET parent_operation_id=(SELECT max(operation_id) FROM model_call),call_ordinal=7 WHERE session_ref=?1 AND call_ordinal=0", .{damaged.slice()});
             for (storage.lanes()) |*lane| {
                 var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
