@@ -4319,7 +4319,7 @@ test "a call that names another chat starts for neither, and the other chat's ow
                     .{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = test_bash_arguments, .decoded_arguments = test_bash_decoded },
                 });
             }
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             const lane = &storage.lanes()[0];
             _ = try storage.dispatchWork(false, .fromFree(1, true));
             try store_testing.handDelete(&storage, "UPDATE action_operation SET session_ref=?2 WHERE session_ref=?1", .{ sessions[0].slice(), sessions[1].slice() });
