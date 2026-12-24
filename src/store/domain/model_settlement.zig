@@ -664,7 +664,7 @@ pub const RecoverExhausted = struct {
         }
         const chosen = t.choice.chosen orelse return .{ .done = .{ .done = false } };
         if (r.discovered(&chosen.session.ref)) |away| return .{ .done = .{ .routed = away } };
-        if (!chosen.turn_open) return error.SessionDamaged;
+        if (!chosen.turn_open) return error.CorruptStore;
         try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
         facts_writer.queueModel(r, chosen.session, chosen.created_seq.get(), .{
             .session = chosen.session.ref,
@@ -672,7 +672,7 @@ pub const RecoverExhausted = struct {
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = retry_policy.maximum_attempts,
         }, .settle, facts_writer.interrupted, null);
-        try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.SelectionChanged);
+        try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.CorruptStore);
         return .commit;
     }
 

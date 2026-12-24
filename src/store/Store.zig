@@ -6169,6 +6169,10 @@ pub const CorpusVisit = enum {
     }
 };
 
+pub fn unsavedFailure(err: anyerror) anyerror {
+    return if (err == error.StaleAttemptBinding) error.SessionDamaged else err;
+}
+
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
         error.CorruptStore, error.SessionDamaged => true,
