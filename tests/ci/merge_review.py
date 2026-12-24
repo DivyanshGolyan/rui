@@ -2,6 +2,7 @@
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 from conflict_alert import COMMIT, github, pages
 from pr_overlap import pr_files
@@ -25,7 +26,7 @@ query($owner:String!, $name:String!) {
   }
 }
 """
-READ_ERRORS = (subprocess.CalledProcessError, OSError, KeyError, TypeError, ValueError, AttributeError)
+READ_ERRORS = (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError, AttributeError)
 NEXT_STEP = ("Get one GPT-6.3 Astra review in a fresh Rui Session that did not write the code. "
              "Use Claude pr-reviewer only if Rui is unreachable. Post with `python3 tests/ci/open_pr.py review` "
              "(docs/agents/landing.md#review-evidence).")
@@ -82,28 +83,23 @@ def fork(api, repo, head, base):
     return sha
 
 
-def same_diff(before, after):
-    def changes(files):
-        result = {}
-        for file in files:
-            patch = file.get("patch")
-            if patch is None:
-                change = file["sha"]
-            else:
-                change = ["@@" if line.startswith("@@") else line for line in patch.split("\n")]
-                if sum(line.startswith(("+", "-")) for line in change) != file["additions"] + file["deletions"]:
-                    return None
-            result[file["filename"]] = (file.get("previous_filename"), file["status"], change)
-        return result
+def merged_tree(main, reviewed, cwd=Path(__file__).parent):
+    def git(*args, timeout=10):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                              timeout=timeout).stdout.strip()
 
-    # GitHub: a comparison lists at most 300 files, so a full list may be cut off.
-    if not before or max(len(before), len(after)) >= 300:
-        return False
-    reviewed = changes(before)
-    return reviewed is not None and reviewed == changes(after)
+    shallow = git("rev-parse", "--is-shallow-repository") == "true"
+    git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+        *(["--unshallow", "--filter=blob:none"] if shallow else []), "origin", main, reviewed, timeout=120)
+    try:
+        return git("merge-tree", "--write-tree", "--no-messages", main, reviewed, timeout=120)
+    except subprocess.CalledProcessError as failure:
+        if failure.returncode == 1:
+            return None
+        raise
 
 
-def same_change(api, repo, reviewed, head, base):
+def same_change(api, repo, reviewed, head, base, merged):
     if reviewed == head:
         return True
     if not ancestor(api, repo, reviewed, head):
@@ -117,10 +113,8 @@ def same_change(api, repo, reviewed, head, base):
             raise ValueError("incomplete review comparison")
         return tree, fork
 
-    def diff(commit):
-        return api("GET", f"repos/{repo}/compare/{base}...{commit}?per_page=1")["files"]
-
-    return endpoints(reviewed) == endpoints(head) or same_diff(diff(reviewed), diff(head))
+    before, after = endpoints(reviewed), endpoints(head)
+    return before == after or merged(after[1], reviewed) == after[0]
 
 
 def rerolled(prior, verdict, head):
@@ -176,7 +170,7 @@ def pull_context(number, repo, api):
     return result["data"]["repository"]["pullRequest"]
 
 
-def checked(number, repo, api, expected_head):
+def checked(number, repo, api, expected_head, merged):
     comments, outcomes, ignored = record(number, repo, api)
     if reason := refusal(number, outcomes, ignored):
         return reason
@@ -201,14 +195,14 @@ def checked(number, repo, api, expected_head):
             return reason
     elif any(not requested_on_base(comments, instant(e["createdAt"]), instant(last["when"])) for e in pr["timelineItems"]["nodes"]):
         return f"PR #{number}'s base changed. Request a fresh review on the current base."
-    if not same_change(api, repo, last["head"], head, base):
+    if not same_change(api, repo, last["head"], head, base, merged):
         return f"PR #{number}'s review does not cover {head[:10]}. Request a fresh review."
     return None
 
 
-def pr_refusal(number, repo=REPO, api=github, *, expected_head=None):
+def pr_refusal(number, repo=REPO, api=github, *, expected_head=None, merged=merged_tree):
     try:
-        return checked(number, repo, api, expected_head)
+        return checked(number, repo, api, expected_head, merged)
     except READ_ERRORS as error:
         return f"PR #{number}: could not verify review evidence ({type(error).__name__})."
 
