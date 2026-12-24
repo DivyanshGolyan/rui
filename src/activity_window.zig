@@ -247,6 +247,7 @@ pub const Projection = struct {
     request: *const Request,
     band: Window.Range,
     width: u64 = initial_width,
+    found: bool = false,
     pending: ?StepRange = null,
     ordinary: [Request.items]Address = undefined,
     last: ?Cursor = null,
@@ -267,6 +268,7 @@ pub const Projection = struct {
 
     pub fn visit(self: *Projection, publication: Publication) error{CorruptStore}!bool {
         const fact = publication.clip(self.window) orelse return true;
+        self.found = true;
         const page = self.page;
         if (fact.steps == 0 or self.request.view == .expanded) {
             self.flush();
@@ -297,11 +299,12 @@ pub const Projection = struct {
 
     pub fn advance(self: *Projection) bool {
         if (self.page.more) return false;
-        self.width = @min(self.width * 4, max_width);
+        self.width = if (self.found) @min(self.width *| 4, max_width) else self.width *| 4;
+        self.found = false;
         switch (self.window.direction) {
             .forward => if (self.band.upper < self.window.end) {
                 self.band.lower = self.band.upper + 1;
-                self.band.upper = @min(self.window.end, self.band.upper + self.width);
+                self.band.upper = @min(self.window.end, self.band.upper +| self.width);
                 return true;
             },
             .backward => if (self.band.lower > 1) {
@@ -394,4 +397,20 @@ test "grouped Activity loads only singletons and continues beyond the whole fina
     page.* = .{ .end = window.end };
     projection = Projection.start(window, &request, page);
     try std.testing.expectError(error.CorruptStore, projection.visit(.{ .position = 3, .ordinal = 1, .steps = 2, .at = null }));
+}
+
+test "Activity crosses a gap of any length in a few reads" {
+    const page = try std.testing.allocator.create(Page);
+    defer std.testing.allocator.destroy(page);
+    const end = std.math.maxInt(i64) - 1;
+    for ([_]Window.Direction{ .forward, .backward }) |direction| {
+        const request: activity_read.ActivityPage = .{ .view = .grouped, .direction = direction, .limit = 3 };
+        const window = try Window.of(&request, end + 1);
+        page.* = .{ .end = end, .direction = direction };
+        var view = Projection.start(window, &request, page);
+        var reads: usize = 1;
+        while (view.advance()) reads += 1;
+        try std.testing.expect(reads <= 32);
+        try std.testing.expectEqual(if (direction == .forward) end else 0, if (direction == .forward) view.band.upper else view.band.lower);
+    }
 }

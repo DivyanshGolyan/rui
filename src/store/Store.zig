@@ -5613,7 +5613,10 @@ pub const Lane = struct {
     pub fn damagedBy(lane: *const Lane, comptime Expected: type, err: anyerror) bool {
         if (sessionDamaged(Expected, err)) return true;
         if (engineFailed(err) or Ordinary.contains(Expected, err)) return false;
-        return lane.engine.refusedValue() or err == error.SelectionChanged or err == error.StopSelectionChanged or err == error.ProjectionFailed;
+        return lane.engine.refusedValue() or switch (err) {
+            error.SelectionChanged, error.StopSelectionChanged, error.ProjectionFailed, error.SessionPositionExhausted => true,
+            else => false,
+        };
     }
 
     pub fn dropDamaged(lane: *Lane, session: change_ring.Id, cause: anyerror, operation: []const u8) void {

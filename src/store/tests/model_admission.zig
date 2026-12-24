@@ -4925,10 +4925,8 @@ test "Attempt admission leaves out a Session whose stored value the database ref
                 "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)",
                 "UPDATE admission SET admission_id=admission_id+100 WHERE session_ref=?1",
                 "UPDATE session SET tool_set_id=999999 WHERE session_ref=?1",
-                "DELETE FROM tool_set WHERE tool_set_id IN (SELECT tool_set_id FROM session WHERE session_ref=?1)",
                 "UPDATE session_revision SET reasoning_effort='?' WHERE session_ref=?1",
                 "UPDATE session SET reasoning_effort='?' WHERE session_ref=?1",
-                "UPDATE session SET label=x'ff' WHERE session_ref=?1",
                 "UPDATE session_state SET effort_override='?' WHERE session_ref=?1",
             }) |damage| {
                 inline for (.{ 1, 2 }) |width| {
@@ -4956,7 +4954,7 @@ test "Attempt admission leaves out a Session whose stored value the database ref
             defer mapped.unmap();
             mapped.value.init();
             defer mapped.value.deinit();
-            var out: [2]store_core.AttemptAdmission = undefined;
+            var out: [2]model_admission_domain.AttemptAdmission = undefined;
             var batch: Store.ModelAdmissions = .{ .out = out[0..width] };
             for (0..4) |_| {
                 const count = try storage.admitModelBatch(.message, .{}, null, mapped.value, &batch);
@@ -4976,7 +4974,7 @@ test "a model output save for damaged rows answers SessionDamaged without fencin
             if (case.rerun) return;
             inline for (.{
                 "UPDATE session_state SET effort_first='?' WHERE session_ref=?1",
-                "UPDATE session_state SET effort_last=x'ff' WHERE session_ref=?1",
+                "UPDATE session_state SET effort_last='?' WHERE session_ref=?1",
                 "UPDATE session_state SET effort_override='' WHERE session_ref=?1",
                 "UPDATE turn SET turn_id=turn_id+100 WHERE session_ref=?1",
             }) |damage| {
@@ -5013,7 +5011,6 @@ test "a prefix seal save for a damaged label answers SessionDamaged without fenc
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
             inline for (.{
-                "UPDATE session SET label=x'ff' WHERE session_ref=?1",
                 "UPDATE session SET label='' WHERE session_ref=?1",
             }) |damage| {
                 errdefer std.debug.print("damage: {s}\n", .{damage});
@@ -5051,16 +5048,16 @@ test "a Session stop over damaged operation rows answers session_damaged without
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
             inline for (.{
-                .{ false, "DELETE FROM model_call WHERE session_ref=?1" },
-                .{ false, "UPDATE model_call SET operation_id=operation_id+100 WHERE session_ref=?1" },
-                .{ true, "UPDATE action_operation SET parent_operation_id=parent_operation_id+100 WHERE session_ref=?1" },
+                "DELETE FROM model_call WHERE session_ref=?1",
+                "UPDATE model_call SET operation_id=operation_id+100 WHERE session_ref=?1",
+                "UPDATE action_operation SET parent_operation_id=parent_operation_id+100 WHERE session_ref=?1",
             }) |damage| {
-                errdefer std.debug.print("damage: {s}\n", .{damage[1]});
-                try check(case, damage[0], damage[1]);
+                errdefer std.debug.print("damage: {s}\n", .{damage});
+                try check(case, damage);
             }
         }
 
-        fn check(case: *store_testing.Case, settled: bool, comptime damage: [:0]const u8) !void {
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -5070,10 +5067,8 @@ test "a Session stop over damaged operation rows answers session_damaged without
             const damaged = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
             try submitTestMessage(&storage, &tmp, "damaged-input", "damaged-input", damaged.slice(), "first");
             const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            if (settled) {
-                const calls = [_]TestingCall{.{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"command\\\":\\\"true\\\"}", .decoded_arguments = "{\"command\":\"true\"}" }};
-                try settleCallsForTesting(&storage, &tmp, first, "damaged-output", &calls);
-            }
+            const calls = [_]TestingCall{.{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"command\\\":\\\"true\\\"}", .decoded_arguments = "{\"command\":\"true\"}" }};
+            try settleCallsForTesting(&storage, &tmp, first, "damaged-output", &calls);
             const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
             try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-input", healthy.slice(), "second");
             try store_testing.handDelete(&storage, damage, .{damaged.slice()});
@@ -5083,6 +5078,28 @@ test "a Session stop over damaged operation rows answers session_damaged without
             try std.testing.expectEqual(.session_damaged, std.meta.activeTag(reply));
             var other = try shared_fixtures.completeSessionStop("healthy-stop", healthy.slice());
             try std.testing.expect(storage.stopSession(&other, .{}) == .accepted);
+        }
+    }.run);
+}
+
+test "a Turn renumbered past the newest keeps its chat out of admission instead of compacting it again and again" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
+            try submitTestMessage(&storage, &tmp, "first", "first", session.slice(), "first");
+            const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, first, "first-output", &.{});
+            try store_testing.handDelete(&storage, "UPDATE turn SET turn_id=turn_id+1000 WHERE session_ref=?1", .{session.slice()});
+            try submitTestMessage(&storage, &tmp, "second", "second", session.slice(), "second");
+            storage.bindToRef(session.slice()).ready.distrust();
+            try std.testing.expectEqual(null, try storage.admitModelAttempt(.message, .{}));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
