@@ -63,7 +63,6 @@ type adapter struct {
 	pending map[int]answer
 	agents  map[int]*thread
 	threads map[string]*thread
-	opening int
 }
 
 func newAdapter(workDir string, server io.Writer) *adapter {
@@ -140,24 +139,48 @@ func (a *adapter) handle(m request) (done bool, err error) {
 			return false, fmt.Errorf("close of agent %d, which is not open", m.Agent)
 		}
 		delete(a.agents, m.Agent)
-		return len(a.agents) == 0 && a.opening == 0, nil
+		return len(a.agents) == 0, nil
 	}
 	return false, fmt.Errorf("generator sent unknown line type %q", m.Type)
 }
 
 func (a *adapter) open(agent int) error {
 	a.mu.Lock()
-	a.opening++
+	if a.agents[agent] != nil {
+		a.mu.Unlock()
+		return fmt.Errorf("agent %d is already open", agent)
+	}
+	a.agents[agent] = &thread{agent: agent}
 	a.mu.Unlock()
+	return a.write(false, reply{Type: "opened", Agent: agent})
+}
+
+func (a *adapter) submit(m request) error {
+	a.mu.Lock()
+	t := a.agents[m.Agent]
+	if t == nil || t.running {
+		a.mu.Unlock()
+		return fmt.Errorf("submit for agent %d, which is not open and idle", m.Agent)
+	}
+	*t = thread{id: t.id, agent: t.agent, turn: m.Turn, running: true}
+	started := t.id != ""
+	a.mu.Unlock()
+	if started {
+		return a.startTurn(t, m)
+	}
+	return a.startThread(t, m)
+}
+
+func (a *adapter) startThread(t *thread, m request) error {
 	params := map[string]any{
-		"cwd":            filepath.Join(a.workDir, fmt.Sprintf("agent-%d", agent)),
+		"cwd":            filepath.Join(a.workDir, fmt.Sprintf("agent-%d", m.Agent)),
 		"approvalPolicy": "never",
 		"sandbox":        "danger-full-access",
 		"ephemeral":      false,
 	}
 	return a.call("thread/start", params, func(result json.RawMessage, failure *rpcError) error {
 		if failure != nil {
-			return fmt.Errorf("thread/start for agent %d: %s", agent, failure.Message)
+			return fmt.Errorf("thread/start for agent %d: %s", m.Agent, failure.Message)
 		}
 		var started struct {
 			Thread struct {
@@ -172,30 +195,21 @@ func (a *adapter) open(agent int) error {
 			return err
 		}
 		if started.ApprovalPolicy != "never" || started.Sandbox.Type != "dangerFullAccess" {
-			return fmt.Errorf("agent %d got approval policy %v and sandbox %q", agent, started.ApprovalPolicy, started.Sandbox.Type)
+			return fmt.Errorf("agent %d got approval policy %v and sandbox %q", m.Agent, started.ApprovalPolicy, started.Sandbox.Type)
 		}
 		a.mu.Lock()
-		t := &thread{id: started.Thread.ID, agent: agent}
-		if t.id == "" || a.threads[t.id] != nil || a.agents[agent] != nil {
+		if started.Thread.ID == "" || a.threads[started.Thread.ID] != nil {
 			a.mu.Unlock()
-			return fmt.Errorf("agent %d did not get its own thread", agent)
+			return fmt.Errorf("agent %d did not get its own thread", m.Agent)
 		}
-		a.threads[t.id], a.agents[agent] = t, t
-		a.opening--
+		t.id = started.Thread.ID
+		a.threads[t.id] = t
 		a.mu.Unlock()
-		return a.write(false, reply{Type: "opened", Agent: agent})
+		return a.startTurn(t, m)
 	})
 }
 
-func (a *adapter) submit(m request) error {
-	a.mu.Lock()
-	t := a.agents[m.Agent]
-	if t == nil || t.running {
-		a.mu.Unlock()
-		return fmt.Errorf("submit for agent %d, which is not open and idle", m.Agent)
-	}
-	*t = thread{id: t.id, agent: t.agent, turn: m.Turn, running: true}
-	a.mu.Unlock()
+func (a *adapter) startTurn(t *thread, m request) error {
 	params := map[string]any{
 		"threadId": t.id,
 		"input":    []map[string]string{{"type": "text", "text": m.Text}},
