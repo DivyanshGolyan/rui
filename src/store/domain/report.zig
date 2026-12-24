@@ -1034,6 +1034,7 @@ pub const WorkRead = struct {
             turn.op = .{ .in_flight = .{ .attempt_at = (row.attempt_at orelse return error.CorruptStore).get() } };
         } else {
             w.cause = row.operation_code orelse return error.CorruptStore;
+            if (w.cause.len == 0) return error.CorruptStore;
             turn.op = .{ .waiting = .{
                 .scheduled_at = (row.retry_scheduled_at orelse return error.CorruptStore).get(),
                 .due_at_ms = row.retry_due_at_ms.?,
