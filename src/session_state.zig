@@ -418,7 +418,7 @@ pub const detail = struct {
             const first_id, const last_id, const skills, const bytes, const parts, const skill_bytes, const first_at, const earliest_at = queue;
             const first = first_id orelse return null;
             const last = last_id orelse return null;
-            if (first == 0 or first > last or (first_at == null) != (earliest_at == null)) return null;
+            if (!inOrder(first, last) or (first_at == null) != (earliest_at == null)) return null;
             state.queue = .{
                 .first = first,
                 .last = last,
@@ -450,7 +450,7 @@ pub const detail = struct {
                 } else null,
             };
         }
-        if (stored.turn) |turn| state.turn = .{
+        if (stored.turn) |turn| state.turn = if (!isId(turn.id) or !isId(turn.operation) or !inOrder(turn.first_admission, turn.input_cutoff)) return null else .{
             .id = turn.id,
             .first_admission = turn.first_admission,
             .input_cutoff = turn.input_cutoff,
@@ -474,6 +474,14 @@ pub const detail = struct {
             },
         };
         return state;
+    }
+
+    fn isId(value: u64) bool {
+        return value != 0 and value <= std.math.maxInt(i64);
+    }
+
+    fn inOrder(first: u64, last: u64) bool {
+        return isId(first) and isId(last) and first <= last;
     }
 
     fn resolutionName(resolution: readiness_rule.Resolution) []const u8 {
@@ -930,7 +938,7 @@ test "every state survives its detail, and text of another version or shape is n
     states[5].turn.?.facts.current.?.retry_due_at_ms = null;
     states[7].open_actions = 2;
     states[7].unattempted = 1;
-    states[7].queue = .{ .first = 9, .last = std.math.maxInt(u64), .at = .{ .first = 4, .earliest = 2 } };
+    states[7].queue = .{ .first = 9, .last = std.math.maxInt(i64), .at = .{ .first = 4, .earliest = 2 } };
     states[7].turn.?.admitted = 3;
     states[6].tree = true;
     states[7].turn.?.facts.current.?.retry_due_at_ms = 1_800_000_000_000;
@@ -940,8 +948,9 @@ test "every state survives its detail, and text of another version or shape is n
     }
     try std.testing.expectEqualStrings(detail.idle_text, detail.encode(.idle).slice());
     const most = std.math.maxInt(u64);
-    const widest: State = .{ .at_base = true, .pending = .{ .instructions = most, .instructions_bytes = most, .agents_md = most, .agents_md_bytes = most }, .tree = true, .open_actions = most, .unattempted = most, .queue = .{ .first = most, .last = most, .skills = most, .weight = .{ .bytes = most, .parts = most, .skill_bytes = most }, .at = .{ .first = most, .earliest = most } }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .admitted = most, .facts = .{
-        .operation = most,
+    const last_id = std.math.maxInt(i64);
+    const widest: State = .{ .at_base = true, .pending = .{ .instructions = most, .instructions_bytes = most, .agents_md = most, .agents_md_bytes = most }, .tree = true, .open_actions = most, .unattempted = most, .queue = .{ .first = last_id, .last = last_id, .skills = most, .weight = .{ .bytes = most, .parts = most, .skill_bytes = most }, .at = .{ .first = most, .earliest = most } }, .turn = .{ .id = last_id, .first_admission = last_id, .input_cutoff = last_id, .admitted = most, .facts = .{
+        .operation = last_id,
         .continues = false,
         .selected = false,
         .retry_start = false,
@@ -958,6 +967,12 @@ test "every state survives its detail, and text of another version or shape is n
         "{\"v\":3,\"queue\":[1,2,0,0,0,0,1,null]}",
         "{\"v\":3,\"queue\":[0,3,0,0,0,0,null,null]}",
         "{\"v\":3,\"queue\":[4,3,0,0,0,0,null,null]}",
+        "{\"v\":3,\"queue\":[1,9223372036854775808,0,0,0,0,null,null]}",
+        "{\"v\":3,\"open\":[0,3,4,40,false,false,false,false,null,null]}",
+        "{\"v\":3,\"open\":[5,0,4,40,false,false,false,false,null,null]}",
+        "{\"v\":3,\"open\":[5,4,3,40,false,false,false,false,null,null]}",
+        "{\"v\":3,\"open\":[5,3,9223372036854775808,40,false,false,false,false,null,null]}",
+        "{\"v\":3,\"open\":[5,3,4,0,false,false,false,false,null,null]}",
         "{\"v\":3,\"queue\":{\"first\":1,\"last\":2}}",
         "{\"v\":3,\"extra\":1}",
         "{\"v\":3,\"open_actions\":-1}",
