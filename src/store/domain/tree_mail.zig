@@ -193,6 +193,7 @@ const release = rsql.Write(.{
 
 pub const Drain = struct {
     pub const path: transition.Path = .edge;
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .head = .{.always}, .payload = .{.raw}, .effects = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -264,8 +265,8 @@ pub const DiscoverHeld = struct {
     pub const round_budget = 1;
     pub const commit: transition.Commit = .none;
     pub const begin: ?rounds.At = null;
-    pub const Input = ?Id;
-    pub const Result = struct { targets: [credit]protocol.Birth = undefined, len: usize, after: ?Id = null };
+    pub const Input = ?Ref;
+    pub const Result = struct { targets: [credit]protocol.Birth = undefined, len: usize, after: ?Ref = null };
     pub const Ordinary = error{};
 
     input: Input,
@@ -273,18 +274,18 @@ pub const DiscoverHeld = struct {
 
     pub fn step(self: *DiscoverHeld, r: *transition.Round(DiscoverHeld), ran: ?rounds.At) !transition.Next(DiscoverHeld) {
         if (ran == null) {
-            r.read(ready_targets, .{ .after = if (self.input) |id| .{ .bytes = id, .len = id.len } else .{} }, &self.rows);
+            r.read(ready_targets, .{ .after = self.input orelse .{} }, &self.rows);
             return .{ .round = .page };
         }
         var result: Result = .{ .len = 0 };
         for (self.rows.slice()) |*row| {
-            if (!session_id.valid(row.target_ref.slice())) return error.CorruptStore;
+            if (!session_id.valid(row.target_ref.slice())) continue;
             const target: protocol.Birth = .{ .ref = row.target_ref.bytes, .id = row.target_birth.get() };
             if (result.len > 0 and result.targets[result.len - 1].eql(target)) continue;
             result.targets[result.len] = target;
             result.len += 1;
         }
-        if (self.rows.len == credit) result.after = result.targets[result.len - 1].ref;
+        if (self.rows.len == credit) result.after = self.rows.slice()[credit - 1].target_ref;
         return .{ .done = result };
     }
 };

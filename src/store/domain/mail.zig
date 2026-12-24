@@ -75,6 +75,7 @@ pub const Posts = struct {
     }
 };
 
+pub const Cursor = struct { target: Ref, sender: Ref };
 pub const Discover = Discovery(false);
 pub const DiscoverHome = Discovery(true);
 
@@ -100,8 +101,8 @@ fn Discovery(comptime directed: bool) type {
         pub const round_budget = 1;
         pub const commit: transition.Commit = .none;
         pub const begin: ?rounds.At = null;
-        pub const Input = ?ready.Key;
-        pub const Result = struct { keys: [width]ready.Key = undefined, creating: if (directed) [width]bool else void = undefined, len: usize = 0, after: ?ready.Key = null };
+        pub const Input = ?Cursor;
+        pub const Result = struct { keys: [width]ready.Key = undefined, creating: if (directed) [width]bool else void = undefined, len: usize = 0, after: ?Cursor = null };
         pub const Ordinary = error{};
 
         input: Input,
@@ -111,21 +112,24 @@ fn Discovery(comptime directed: bool) type {
             if (ran == null) {
                 const cursor = self.input;
                 r.read(pairs, .{
-                    .target = if (cursor) |key| refOf(key.target) else .{},
-                    .sender = if (cursor) |key| refOf(key.sender) else .{},
+                    .target = if (cursor) |last| last.target else .{},
+                    .sender = if (cursor) |last| last.sender else .{},
                 }, &self.rows);
                 return .{ .round = .page };
             }
             var result: Result = .{};
             for (self.rows.slice()) |*row| {
-                if (!session_id.valid(row.target_ref.slice()) or !session_id.valid(row.sender_ref.slice())) return error.CorruptStore;
+                if (!session_id.valid(row.target_ref.slice()) or !session_id.valid(row.sender_ref.slice())) continue;
                 const key: ready.Key = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
                 if (result.len > 0 and std.meta.eql(result.keys[result.len - 1], key)) continue;
                 if (directed) result.creating[result.len] = row.kind == .create;
                 result.keys[result.len] = key;
                 result.len += 1;
             }
-            if (self.rows.len == width) result.after = result.keys[result.len - 1];
+            if (self.rows.len == width) {
+                const last = &self.rows.slice()[width - 1];
+                result.after = .{ .target = last.target_ref, .sender = last.sender_ref };
+            }
             return .{ .done = result };
         }
     };
@@ -280,6 +284,7 @@ pub fn Receive(comptime Hook: type) type {
     return struct {
         const Self = @This();
         pub const path: transition.Path = .edge;
+        pub const answers_damaged = true;
         pub const rounds = transition.rounds(.{ .select = .{.always}, .metadata = .{.branch}, .payload = .{.raw}, .effects = .{.paged} });
         pub const round_budget = 2;
         pub const commit: transition.Commit = .transaction;

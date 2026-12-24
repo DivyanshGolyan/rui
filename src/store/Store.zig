@@ -147,8 +147,8 @@ pub const metrics_enabled = mysql_metrics.enabled;
 pub const MailState = struct {
     seat: mail_seat.Seat = .{},
     pairs: mail_ready.Ready,
-    cursor: ?mail_ready.Key = null,
-    held: ?change_ring.Id = null,
+    cursor: ?@import("domain/mail.zig").Cursor = null,
+    held: ?@import("../bounded.zig").Bounded(change_ring.id_bytes) = null,
     generation: ?u64 = null,
     notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
