@@ -34,6 +34,7 @@ function fail(error) {
 const lines = (input, receive) => createInterface({ input, crlfDelay: Infinity }).on("line", receive);
 
 const MAX_OUTPUT_BYTES = 30_000;
+const MAX_ENGINES = 64;
 
 function shell(cwd, command, signal) {
 	return new Promise((done, reject) => {
@@ -115,7 +116,7 @@ async function fileStore(path) {
 			if (expected !== head) throw new FxFencedError(`expected ${expected}, head ${head}`);
 			const length = Buffer.alloc(4);
 			length.writeUInt32LE(data.length);
-			await file.appendFile(Buffer.concat([length, data]));
+			await file.appendFile(Buffer.concat([length, data])).catch((error) => fail(new Error(`${path}: ${error.message}`)));
 			head = String(++records);
 			return { cursor: head };
 		},
@@ -212,7 +213,9 @@ function work(name) {
 
 function route() {
 	const perProcess = Number(flags["agents-per-process"]);
-	if (!Number.isInteger(perProcess) || perProcess < 1) fail(new Error("--agents-per-process must be a positive integer"));
+	if (!Number.isInteger(perProcess) || perProcess < 1 || perProcess > MAX_ENGINES) {
+		fail(new Error(`--agents-per-process must be 1 to ${MAX_ENGINES}`));
+	}
 	const workers = new Map();
 	const total = { agents: 0, turns: 0, cpu_us: 0, rss: 0 };
 	let connection;

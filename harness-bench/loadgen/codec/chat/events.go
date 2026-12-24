@@ -103,7 +103,11 @@ func (s stream) Append(dst []byte, k int) []byte {
 	}
 	dst = append(dst, `,"finish_reason":`...)
 	dst = append(dst, reason...)
-	return append(dst, "}]}\n\n"...)
+	dst = append(dst, "}]"...)
+	if s.reply.StreamUsage {
+		dst = append(dst, `,"usage":null`...)
+	}
+	return append(dst, "}\n\n"...)
 }
 
 func (s stream) appendHead(dst []byte) []byte {

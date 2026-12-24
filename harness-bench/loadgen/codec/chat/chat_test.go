@@ -75,6 +75,9 @@ func TestStreamOrder(t *testing.T) {
 					kinds = append(kinds, "usage")
 					continue
 				}
+				if strings.Contains(body, `"usage":null`) != tc.reply.StreamUsage {
+					t.Errorf("event %d usage field: %s", k, body)
+				}
 				d := c.Choices[0].Delta
 				text.WriteString(d.Content)
 				for _, tool := range d.ToolCalls {
