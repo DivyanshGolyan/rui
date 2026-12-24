@@ -217,7 +217,7 @@ fn discover(db: *Store, round: *Round) !void {
         const count = @min(page.len, ready.credit / 2);
         round.budget -= count;
         for (page.targets[0..count]) |target| {
-            if (self.left.keys.contains(ready.LeftOut.results(target.ref))) continue;
+            if (self.left.keys.contains(ready.Key.results(target.ref))) continue;
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             if (drainTarget(db, round, target, arena.allocator())) |result| {
@@ -895,7 +895,7 @@ pub const MailLoop = struct {
         loop.prefer_mail = false;
         while (loop.next < loop.results.len) {
             const target = &loop.results.targets[loop.next];
-            if (loop.home.homes(&target.ref) and !loop.left.keys.contains(ready.LeftOut.results(target.ref))) return loop.prepare(&target.ref, .{ .held = target.* });
+            if (loop.home.homes(&target.ref) and !loop.left.keys.contains(ready.Key.results(target.ref))) return loop.prepare(&target.ref, .{ .held = target.* });
             loop.next += 1;
         }
         if (loop.results.after) |after| return loop.post(loop.home, "", .{ .held = .{ .t = .{ .input = after } } });

@@ -13,6 +13,10 @@ pub const Key = struct {
     pub fn of(pair: Pair) Key {
         return .{ .sender = pair.from.ref, .target = pair.to.ref };
     }
+
+    pub fn results(target: Id) Key {
+        return .{ .sender = @splat(0), .target = target };
+    }
 };
 
 pub const Cohort = struct {
@@ -48,10 +52,6 @@ pub const Outcome = enum { cleaned, empty, blocked, damaged, retry };
 
 pub const LeftOut = struct {
     keys: std.AutoHashMapUnmanaged(Key, void) = .empty,
-
-    pub fn results(target: Id) Key {
-        return .{ .sender = @splat(0), .target = target };
-    }
 
     pub fn add(self: *LeftOut, key: Key) !void {
         try self.keys.put(std.heap.c_allocator, key, {});
