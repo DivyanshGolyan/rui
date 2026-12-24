@@ -603,7 +603,8 @@ BUILD_MODULES = {
 RULES += tuple(((module,), targets, tuple(target for target in targets if target not in LINUX_ONLY),
                 "Build module: the targets it defines or builds for")
                for module, targets in BUILD_MODULES.items() if targets != BUILD_HUB)
-UNIT_HARNESS = ("tests/ci/unit_test_runner.py", "tests/ci/store_shards.py", "tests/ci/unit_test_metadata.py",
+UNIT_HARNESS = ("tests/ci/query_growth.py", "tests/ci/query_growth.txt",
+                "tests/ci/unit_test_runner.py", "tests/ci/store_shards.py", "tests/ci/unit_test_metadata.py",
                 "tests/ci/unit_test_names.py")
 RULES += ((UNIT_HARNESS, ("test-native", "test-store"), ("test-native", "test-store"),
            "Unit harness: the generated test runner and shard launcher of the sharded unit roots"),)
