@@ -1264,11 +1264,12 @@ const CoreCall = struct {
 
     fn read(call: *CoreCall, native: *NativeTurn, home: *Home) !void {
         if (try call.argumentLength()) |len| call.bytes = try call.memory.allocator().alloc(u8, len);
-        return call.advanceArguments(native, home, 0);
+        return call.advanceArguments(native, home, 0, {});
     }
 
-    fn advanceArguments(call: *CoreCall, native: *NativeTurn, home: *Home, offset: usize) !void {
+    fn advanceArguments(call: *CoreCall, native: *NativeTurn, home: *Home, offset: usize, received: anyerror!void) !void {
         const unit = &home.link.unit;
+        if (!try unit.readable(call.input.binding.session, "core call arguments", received)) return home.clearCore();
         if (offset == call.bytes.len) return home.executeCore(native);
         if (offset == 0) {
             call.reader = @as(store_module.ContentReader, undefined);
@@ -2112,12 +2113,7 @@ const Home = struct {
                         try call.resumeTranscript(run, unit, completed);
                         return home.park();
                     }
-                    a.result catch |err| {
-                        if (!lane.leaveOutDamaged(call.input.binding.session, err, "core call arguments")) return err;
-                        return home.clearCore();
-                    };
-                    const offset: usize = @intCast(a.start + a.length);
-                    return call.advanceArguments(native, home, offset);
+                    return call.advanceArguments(native, home, @intCast(a.start + a.length), a.result);
                 }
                 try a.result;
                 bash.Preparation.acceptWindow(a.reader, a.start, a.length);

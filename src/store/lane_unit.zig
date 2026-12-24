@@ -1284,6 +1284,10 @@ pub const Unit = struct {
         return true;
     }
 
+    pub fn readable(u: *Unit, session: @import("../change_ring.zig").Id, operation: []const u8, received: anyerror!void) !bool {
+        return try u.lane.orLeftOut(session, operation, received) != null;
+    }
+
     pub fn promote(u: *Unit, binding: action.ActionAttemptBinding) void {
         assert(u.idle());
         u.select(.promote);

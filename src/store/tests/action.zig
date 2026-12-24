@@ -4404,10 +4404,7 @@ test "a chat whose core call can never be settled is left out, and another chat'
             var bytes: [64]u8 = undefined;
             _ = try unit.submit(.{ .arguments = .{ .reader = &reader, .start = 0, .into = bytes[0..@intCast(call.arguments.reference.length)] } });
             while (!unit.advance()) unit.awaitForTesting();
-            unit.completion().arguments.result catch |err| {
-                try std.testing.expect(unit.lane.leaveOutDamaged(call.binding.session, err, "core call arguments"));
-                return;
-            };
+            if (!try unit.readable(call.binding.session, "core call arguments", unit.completion().arguments.result)) return;
             return settle(unit, .resolve_core, .{ .action = call.* });
         }
 
