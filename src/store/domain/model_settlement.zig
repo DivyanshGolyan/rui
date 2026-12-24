@@ -1721,7 +1721,7 @@ pub const SettleSuccess = struct {
             s.positions.event(.context_advanced);
         }
         const last_item = if (output.item_count == 0) row.admission_position.get() else s.first_item_position + output.item_count - 1;
-        const context = try settledContext(row, output_fact, usage, last_item, if (output.item_count == 0) null else seenTotals(row, s.positions.history));
+        const context = try settledContext(row, output_fact, usage, last_item, if (output.item_count == 0) null else try seenTotals(row, s.positions.history));
         const batch: *Batch = r.settlementBatch();
         batch.context = context.encode();
         s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else 0, if (output_fact == .compacted) binding.operation_id else 0);
@@ -1739,14 +1739,15 @@ pub const SettleSuccess = struct {
     }
 };
 
-fn seenTotals(row: *const SettleFactsRow, added: history_totals.Totals) history_totals.Totals {
-    return .{
-        .entry = row.history_entry_bytes + added.entry,
-        .entry_parts = row.history_entry_parts + added.entry_parts,
-        .item = row.history_item_bytes + added.item,
+fn seenTotals(row: *const SettleFactsRow, added: history_totals.Totals) error{CorruptStore}!history_totals.Totals {
+    const stored: history_totals.Totals = try .ofStored(.{
+        .entry = row.history_entry_bytes,
+        .entry_parts = row.history_entry_parts,
+        .item = row.history_item_bytes,
         .result = row.history_result_bytes,
         .result_parts = row.history_result_parts,
-    };
+    });
+    return stored.plus(.{ .entry = added.entry, .entry_parts = added.entry_parts, .item = added.item });
 }
 
 fn settledContext(row: *const SettleFactsRow, output_fact: turn_policy.OutputFact, usage: ?output_format.Usage, last_item: u64, totals: ?history_totals.Totals) error{CorruptStore}!StoredContext {
