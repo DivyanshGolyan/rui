@@ -1220,9 +1220,9 @@ test "Session mail leaves out a lost sender or a damaged message frame and deliv
                 const target = try testing.configureTestSession(&storage, "target");
                 const healthy = try testing.configureTestSession(&storage, "healthy");
                 var senders: [2]wire_protocol.Bounded(wire_protocol.max_session_bytes) = undefined;
-                inline for (.{ "damaged-sender", "healthy-sender" }, .{ target, healthy }, &senders) |name, to, *sender| {
-                    sender.* = try fixtures.configurePeerSender(&storage, name);
-                    const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{.{ .id = to.slice(), .text = "one" }});
+                inline for (.{ "damaged-sender", "healthy-sender" }, .{ target, healthy }, &senders) |name, to, *source| {
+                    source.* = try fixtures.configurePeerSender(&storage, name);
+                    const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, source.slice(), &.{.{ .id = to.slice(), .text = "one" }});
                     try std.testing.expect(try storage.sendAgentMessage(first, to.slice(), .{}) == .queued);
                 }
                 try std.testing.expectEqual(2, try undelivered(&storage));
