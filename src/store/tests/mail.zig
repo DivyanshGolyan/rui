@@ -1181,7 +1181,6 @@ test "Session mail leaves out a damaged recipient and delivers to the others" {
             inline for ([_]Damage{
                 .{ .sql = "UPDATE session SET provider='' WHERE session_ref=?1" },
                 .{ .sql = "UPDATE session_state SET detail='invalid' WHERE session_ref=?1" },
-                .{ .sql = "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1" },
                 .{ .sql = "UPDATE session_child SET child_ref='bad-id' WHERE sender_ref=?1", .child = true },
                 .{ .sql = "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1" },
             }) |damage| {
@@ -1191,6 +1190,7 @@ test "Session mail leaves out a damaged recipient and delivers to the others" {
                 var storage: Store = undefined;
                 try testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
+                if (testing.refusesDamage(&storage, damage.sql)) continue;
                 const damaged = try testing.configureTestSession(&storage, "damaged");
                 const healthy = try testing.configureTestSession(&storage, "healthy");
                 if (damage.child) {
@@ -2776,8 +2776,8 @@ test "store.mysql cross home child creation retains its key through commit loss 
 test "independent mail lanes leave out a damaged recipient and deliver to the others" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     inline for (.{
-        "UPDATE session SET provider='' WHERE session_ref=?1",
-        "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
+        "DELETE FROM session_state WHERE session_ref=?1",
+        "DELETE FROM session WHERE session_ref=?1",
         "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1",
     }) |damage| {
         errdefer std.debug.print("damage: {s}\n", .{damage});

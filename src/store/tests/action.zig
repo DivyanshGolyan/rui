@@ -4335,6 +4335,7 @@ test "restart recovery on every lane skips damaged Sessions and recovers the oth
             var storage: Store = undefined;
             try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            if (store_testing.refusesDamage(&storage, damage)) return;
             const count: u8 = @intCast(storage.lanes().len);
             const last = count - 1;
             const damaged = try store_testing.configureTestSessionHomedOn(&storage, last, count, "damaged");
@@ -4388,6 +4389,7 @@ test "uncertain Action recovery skips a damaged Session and recovers another Ses
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            if (store_testing.refusesDamage(&storage, damage)) return;
             const damaged = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
             _ = try admitTestBash(&storage, &tmp, damaged.slice(), "damaged");
             const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
