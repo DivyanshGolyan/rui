@@ -1200,7 +1200,7 @@ test "Session list refuses a creator cycle under a page root" {
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ right.slice(), left.slice() });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ left.slice(), right.slice() });
             var used = std.atomic.Value(u64).init(0);
-            try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 6));
+            try std.testing.expectError(error.SessionDamaged, testingSessionList(&storage, &tmp, .{}, &used, 6));
         }
     }.run);
 }
@@ -1225,7 +1225,7 @@ test "Session list changed page refuses a creator cycle among batched seeds besi
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &right, &left });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &left, &right });
             var used = std.atomic.Value(u64).init(0);
-            try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{ .since = since }, &used, 6));
+            try std.testing.expectError(error.SessionDamaged, testingSessionList(&storage, &tmp, .{ .since = since }, &used, 6));
         }
 
         fn configure(store: *Store, key: []const u8, place: []const u8) !change_ring.Id {
