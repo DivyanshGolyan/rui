@@ -5922,10 +5922,14 @@ pub const Lane = struct {
         lane.inbox.scan = true;
     }
 
-    fn changedSince(lane: *Lane, generation: u64, staged: u64) bool {
+    fn addressedSinceCut(lane: *Lane) change_ring.Named {
+        const cut = lane.inbox.cut;
         const changes = lane.host.lockChanges();
         defer lane.host.unlockChanges();
-        return lane.outbox.addressedAfter(staged) or changes.addressedSince(generation, if (lane.unit == null) &lane.shard.touched else null, staged);
+        var named: change_ring.Named = .{};
+        lane.outbox.addressed(cut.staged, &named);
+        changes.addressed(cut.generation, if (lane.unit == null) &lane.shard.touched else null, cut.staged, &named);
+        return named;
     }
 
     pub fn canPrepareBash(lane: *Lane, binding: ActionAttemptBinding) bool {
@@ -5959,14 +5963,13 @@ pub const Lane = struct {
         std.debug.assert(lane.available());
         const inbox = &lane.inbox;
         const generation = lane.host.recordedGeneration();
-        if (!inbox.scan) {
-            if (inbox.cut.generation == generation and inbox.cut.staged == lane.staged) return null;
-            inbox.scan = lane.changedSince(inbox.cut.generation, inbox.cut.staged);
-        }
-        if (inbox.scan) {
+        if (!inbox.scan and inbox.cut.generation == generation and inbox.cut.staged == lane.staged) return null;
+        const addressed = lane.addressedSinceCut();
+        if (inbox.scan or !addressed.none()) {
             var permits = inbox.protected.valueIterator();
             while (permits.next()) |entry| {
                 const launch = if (entry.*) |*saved| saved else continue;
+                if (!launch.recheck and !addressed.reaches(&launch.binding.session())) continue;
                 if (lane.standingCurrent(launch)) continue;
                 var check = launch.*;
                 check.watch.generation = generation;
@@ -7081,6 +7084,8 @@ test "standing launches are walked only for a message or a control, and each one
     for (0..3) |_| {
         arrive(&storage, lane, &unrelated, null, .recorded);
         arrive(&storage, lane, &held[0], null, .staged);
+        arrive(&storage, lane, &unrelated, .message, .recorded);
+        arrive(&storage, lane, &unrelated, .control, .staged);
         const before = storage.testing_standing_checks;
         try std.testing.expect(lane.changedLaunch() == null);
         try std.testing.expectEqual(before, storage.testing_standing_checks);

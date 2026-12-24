@@ -112,10 +112,6 @@ pub fn TouchedOf(comptime max_entries: usize) type {
             return hint == .control and self.controlled_all;
         }
 
-        fn addressesAny(self: *const Self) bool {
-            return self.everything or self.controlled_all or self.messaged.findFirstSet() != null or self.controlled.findFirstSet() != null;
-        }
-
         pub fn actionsOf(self: *const Self, id: *const Id) Actions {
             for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return entry.actions;
             return .unknown;
@@ -148,13 +144,12 @@ pub const Outbox = struct {
         return self.touched.mayHave(id, hint) and self.marked_at[index] > after;
     }
 
-    pub fn addressedAfter(self: *const Outbox, after: u64) bool {
-        if (!self.dirty) return false;
-        if (self.touched.everything or self.touched.controlled_all) return true;
-        for (self.marked_at[0..self.touched.count], 0..) |at, index| {
-            if (at > after and (self.touched.messaged.isSet(index) or self.touched.controlled.isSet(index))) return true;
+    pub fn addressed(self: *const Outbox, after: u64, named: *Named) void {
+        if (!self.dirty) return;
+        if (self.touched.everything or self.touched.controlled_all) named.every = true;
+        for (self.touched.listed(), self.marked_at[0..self.touched.count], 0..) |*entry, at, index| {
+            if (at > after and (self.touched.messaged.isSet(index) or self.touched.controlled.isSet(index))) named.add(&entry.session);
         }
-        return false;
     }
 
     pub const HomeOf = *const fn (ref: *const Id, count: u8) u8;
@@ -320,17 +315,24 @@ pub const Ring = struct {
         return false;
     }
 
-    pub fn addressedSince(self: *const Ring, since: u64, pending: ?*const Touched, staged_after: u64) bool {
-        if (pending) |touched| if (touched.addressesAny()) return true;
-        if (since < self.controls_forgotten_through) return true;
+    pub fn addressed(self: *const Ring, since: u64, pending: ?*const Touched, staged_after: u64, named: *Named) void {
+        if (pending) |touched| {
+            if (touched.everything or touched.controlled_all) named.every = true;
+            for (touched.listed(), 0..) |*entry, index| {
+                if (touched.messaged.isSet(index) or touched.controlled.isSet(index)) named.add(&entry.session);
+            }
+        }
+        if (since < self.controls_forgotten_through) named.every = true;
         var entries = switch (self.walk(since)) {
-            .forgotten => return true,
+            .forgotten => {
+                named.every = true;
+                return;
+            },
             .entries => |entries| entries,
         };
         while (entries.next()) |visit| {
-            if ((visit.messaged or visit.controlled) and visit.staged > staged_after) return true;
+            if ((visit.messaged or visit.controlled) and visit.staged > staged_after) named.add(&visit.session);
         }
-        return false;
     }
 
     pub fn controls(self: *const Ring, since: u64, pending: ?*const Touched, out: []Id) Controls {
@@ -362,6 +364,32 @@ pub const Ring = struct {
             count += 1;
         }
         return out[0..count];
+    }
+};
+
+pub const Named = struct {
+    every: bool = false,
+    count: usize = 0,
+    sessions: [Touched.max]Id = undefined,
+
+    fn add(self: *Named, session: *const Id) void {
+        if (self.reaches(session)) return;
+        if (self.count == self.sessions.len) {
+            self.every = true;
+            return;
+        }
+        self.sessions[self.count] = session.*;
+        self.count += 1;
+    }
+
+    pub fn reaches(self: *const Named, session: *const Id) bool {
+        if (self.every) return true;
+        for (self.sessions[0..self.count]) |*id| if (std.mem.eql(u8, id, session)) return true;
+        return false;
+    }
+
+    pub fn none(self: *const Named) bool {
+        return !self.every and self.count == 0;
     }
 };
 
@@ -735,7 +763,7 @@ test "the open batch's marks answer may-have beside the ring, for its own Sessio
     try std.testing.expect(!ring.mayHave(&sibling, 1, 1, .control, &unmarked, 0));
 }
 
-test "a ring and an outbox address some Session exactly when one of them may have a message or a control" {
+test "a ring and an outbox name every Session that may have a message or a control" {
     const own: Id = "k7m2qx".*;
     const sibling: Id = "a00000".*;
     const absent: Id = "b00000".*;
@@ -759,22 +787,25 @@ test "a ring and an outbox address some Session exactly when one of them may hav
         ring.record(2, &unmarked, null);
         if (forgotten) ring.forget(1);
         for ([_]u64{ 0, 1, 2 }) |since| for ([_]u64{ 0, 4, 5 }) |staged| {
-            var any = false;
-            for (sessions) |session| for ([_]Hint{ .message, .control }) |hint| {
-                any = any or ring.mayHave(session, since, ring.newest, hint, pending, staged);
-            };
             errdefer std.debug.print("recorded {d} since {d} staged {d} forgotten {}\n", .{ row, since, staged, forgotten });
-            try std.testing.expectEqual(any, ring.addressedSince(since, pending, staged));
+            var named: Named = .{};
+            ring.addressed(since, pending, staged, &named);
+            for (sessions) |session| {
+                const may = ring.mayHave(session, since, ring.newest, .message, pending, staged) or ring.mayHave(session, since, ring.newest, .control, pending, staged);
+                try std.testing.expect(!may or named.reaches(session));
+                try std.testing.expect(may or named.every or !named.reaches(session));
+            }
         };
     };
     for (touches[1..]) |staged| for ([_]u64{ 0, 4, 5 }) |after| {
         var outbox: Outbox = .{};
         outbox.stage(staged.?, 5);
-        var any = false;
-        for (sessions) |session| for ([_]Hint{ .message, .control }) |hint| {
-            any = any or outbox.mayHave(session, hint, after);
-        };
-        try std.testing.expectEqual(any, outbox.addressedAfter(after));
+        var named: Named = .{};
+        outbox.addressed(after, &named);
+        for (sessions) |session| {
+            const may = outbox.mayHave(session, .message, after) or outbox.mayHave(session, .control, after);
+            try std.testing.expectEqual(may, named.reaches(session));
+        }
     };
 }
 
