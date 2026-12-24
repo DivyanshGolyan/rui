@@ -5545,7 +5545,7 @@ pub const Lane = struct {
             },
             .failed => |err| {
                 switch (err) {
-                    error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
+                    error.SetCountMiss, error.StatementFailed, error.ValueRefused, error.TooManyLookupKeys => {},
                     else => result.* = err,
                 }
                 return err;
@@ -6170,7 +6170,7 @@ pub const CorpusVisit = enum {
             return switch (err) {
                 error.CorpusWitnessRead => .visited,
                 error.CorpusQuantum => .unfinished,
-                error.CorruptStore, error.ContentNotFound, error.RangeOutOfBounds => .damaged,
+                error.CorruptStore, error.ContentNotFound, error.RangeOutOfBounds, error.ValueRefused => .damaged,
                 error.InvalidCorpusProgress => .foreign_progress,
                 else => if (Ordinary.contains(EngineFailure, err)) err else .damaged,
             };
@@ -6184,22 +6184,8 @@ pub fn unsavedFailure(err: anyerror) anyerror {
 
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
-        error.CorruptStore, error.SessionDamaged => true,
+        error.CorruptStore, error.SessionDamaged, error.ValueRefused => true,
         error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts => !Ordinary.contains(Expected, err),
-        else => false,
-    };
-}
-
-fn engineFailed(err: anyerror) bool {
-    return switch (err) {
-        error.StoreConnectionLost,
-        error.CommitOutcomeUnknown,
-        error.OwnershipLost,
-        error.GroupRolledBack,
-        error.OutOfMemory,
-        error.CanonicalStorageFull,
-        error.CanonicalRollbackFailed,
-        => true,
         else => false,
     };
 }
@@ -6273,7 +6259,7 @@ pub const Entry = struct {
     pub fn finishSessionRead(self: Entry, comptime Expected: type, request: []const u8, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
-            if (sessionDamaged(Expected, err) or (self.lane.engine.refusedValue() and !engineFailed(err) and !Ordinary.contains(Expected, err))) {
+            if (sessionDamaged(Expected, err)) {
                 stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ request, @errorName(err) });
                 return error.SessionDamaged;
             }
@@ -6352,7 +6338,6 @@ pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
     lane.shard.touched = .{};
-    lane.engine.clearRefusedValue();
     lane.ready.entering();
     if (@import("builtin").is_test) {
         lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);

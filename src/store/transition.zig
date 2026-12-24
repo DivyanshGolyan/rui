@@ -4,6 +4,7 @@ const round_order = @import("round_order.zig");
 const store_core = @import("Store.zig");
 const ReconcileSet = @import("domain/session_obligation.zig").ReconcileSet;
 const store_access = @import("access.zig");
+const statementRefused = @import("engine.zig").statementRefused;
 const Lane = store_core.Lane;
 const ContentCopy = @import("domain/content.zig").ContentCopy;
 const Faults = store_core.Faults;
@@ -813,7 +814,9 @@ pub fn Run(comptime T: type) type {
 }
 
 fn named(comptime T: type, at: T.rounds.At, err: anytype, access: anytype) (@TypeOf(err) || T.rounds.Error) {
-    if (err == error.StatementFailed) if (T.rounds.failed(at, access)) |failed| return failed;
+    if (statementRefused(err)) if (T.rounds.failed(at, access)) |failed| {
+        return if (failed == error.StatementFailed) err else failed;
+    };
     return err;
 }
 
@@ -909,7 +912,7 @@ fn PlanDeferred(comptime T: type) type {
 
 fn PlanAnswer(comptime T: type) type {
     return struct {
-        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: (T.Failure || PlanGuards(T) || error{ InvalidSession, StatementFailed, TooManyLookupKeys }) },
+        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: (T.Failure || PlanGuards(T) || error{ InvalidSession, StatementFailed, ValueRefused, TooManyLookupKeys }) },
         effect: ?T.Effect = null,
     };
 }
@@ -1362,7 +1365,7 @@ pub fn Plan(comptime T: type) type {
                         const refused = r.waiting.commit.shape == .refused;
                         const result = r.writer.receiveCommit(&r.waiting.commit, &r.survey, r.follow.unsent());
                         r.waiting.on(.received);
-                        result catch |err| return r.abandon(err, refused and err == error.StatementFailed);
+                        result catch |err| return r.abandon(err, refused and statementRefused(err));
                         if (comptime @hasDecl(T, "follow")) T.followed(r.follow.read, &r.plan.answers[0]);
                         return r.scatter();
                     },
@@ -1400,7 +1403,7 @@ pub fn Plan(comptime T: type) type {
             }
 
             fn failed(r: *Resumable, err: Error) ?(Error!Selection) {
-                return r.abandon(err, err == error.StatementFailed or store_core.Ordinary.contains(Guards, err));
+                return r.abandon(err, statementRefused(err) or store_core.Ordinary.contains(Guards, err));
             }
 
             fn abandon(r: *Resumable, err: Error, retryable: bool) ?(Error!Selection) {

@@ -1703,7 +1703,7 @@ pub noinline fn readRun(a: *EdgeReadAccess, comptime Ls: anytype, session_ref: [
 }
 
 fn runFailure(a: *const EdgeReadAccess, comptime Ls: anytype, comptime Watcher: type, lists: *RunState(Ls, Watcher), current: usize, err: RunError(Ls, Watcher)) RunError(Ls, Watcher) {
-    if (err != error.StatementFailed) return err;
+    if (!@import("../engine.zig").statementRefused(err)) return err;
     var failed: ?usize = null;
     inline for (Ls, 0..) |L, i| if (failed == null and i >= current and lists[i].status.queued) {
         if (a.failedOn(L.S) or failedOnFirst(a, L)) failed = i;
