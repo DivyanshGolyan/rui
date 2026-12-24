@@ -1978,7 +1978,9 @@ pub const Unit = struct {
                 inline else => |*w| w.finish(lane, u.lost()),
             },
             .failure => |*f| if (!u.lost()) lane.finishAttempt(.of(f.t.input.binding), null),
-            .claim => {},
+            .claim => |*c| if (!u.lost()) {
+                _ = c.run.provenAnswer(false) catch lane.finishAttempt(.of(c.t.input.binding), null);
+            },
             .retry => |*r| if (r.proven(u.lost())) |saved| {
                 saved.* = Store.watchedFrom(lane, saved.*).?;
                 lane.authorize(saved.*);

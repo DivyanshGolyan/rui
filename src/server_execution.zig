@@ -6745,6 +6745,9 @@ test "forced refresh captures retire before custody publication across Store cla
             link.unit.attach(wake.sender());
             attached = true;
             fixture.run.homes = &links;
+            const lane = link.unit.lane;
+            try lane.inbox.protected.put(std.heap.page_allocator, .{ .session = binding.session }, null);
+            lane.authorize(store_module.Store.watchedFrom(lane, admitted).?);
         }
         defer if (attached) Attached.detach(&fixture.storage, &link.unit, &registration);
         var pending: ?SettleEntry = null;
@@ -6758,10 +6761,12 @@ test "forced refresh captures retire before custody publication across Store cla
             try std.testing.expect(slot.* == .model_refreshing and slot.model_refreshing.claim_saving);
             try Attached.save(&link.unit);
             try Home.finishClaim(&fixture.run, link.unit.completion().claim);
+            try std.testing.expectEqual(claimed or kind == .declined, link.unit.lane.authorized(binding));
             if (kind == .declined) {
                 try Attached.save(&link.unit);
                 try Home.finishFailure(&fixture.run, link.unit.completion().failure);
             }
+            try std.testing.expectEqual(claimed, link.unit.lane.authorized(binding));
             if (claimed) try std.testing.expect(!slot.model_refreshing.claim_saving);
             Attached.detach(&fixture.storage, &link.unit, &registration);
             attached = false;
