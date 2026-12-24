@@ -7468,7 +7468,8 @@ test "failed child mail captures the parent's new Workspace instructions once" {
 test "mail whose text is lost or changed is left out and the next chat still gets its message" {
     const testing = store_module.testing;
     const io = std.testing.io;
-    const text = "content_id IN (SELECT content_id FROM session_mail WHERE target_ref=?1 AND kind='message')";
+    const text = "byte_length=?1";
+    const length = "first /demo".len;
     inline for (.{ "DELETE FROM content WHERE " ++ text, "UPDATE content SET digest=zeroblob(32) WHERE " ++ text, "UPDATE content SET payload=zeroblob(byte_length) WHERE " ++ text }) |damage| {
         errdefer std.debug.print("damage: {s}\n", .{damage});
         var tmp = std.testing.tmpDir(.{});
@@ -7485,7 +7486,8 @@ test "mail whose text is lost or changed is left out and the next chat still get
         });
         _ = try storage.sendAgentMessage(first, target.slice(), .{});
         _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, healthy.slice(), .{});
-        try testing.handDelete(&storage, damage, .{target.slice()});
+        try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE " ++ text, .{length}));
+        try testing.handDelete(&storage, damage, .{length});
         for (0..8) |_| {
             if (!try storage.pollMail(bindMail, .{})) break;
         } else return error.TestUnexpectedResult;

@@ -844,14 +844,18 @@ pub const Probe = if (@import("builtin").is_test) struct {
 } else struct {};
 
 pub const HandEdits = if (@import("builtin").is_test) struct {
-    seen: i64 = 0,
+    seen: ?i64 = 0,
 
     pub fn left(edits: *HandEdits, total: i64) void {
-        edits.seen = total;
+        if (edits.seen != null) edits.seen = total;
+    }
+
+    pub fn finished(edits: *HandEdits) void {
+        edits.seen = null;
     }
 
     pub fn entering(edits: *const HandEdits, total: i64, ready: *Ready) void {
-        if (total == edits.seen) return;
+        if (total == edits.seen orelse return) return;
         ready.left.clearRetainingCapacity();
         ready.distrust();
     }
