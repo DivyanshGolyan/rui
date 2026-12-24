@@ -1181,6 +1181,7 @@ test "Session mail leaves out a damaged recipient and delivers to the others" {
                 "UPDATE session SET provider='' WHERE session_ref=?1",
                 "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
                 "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1",
+                "UPDATE session_mail SET target_ref='éééééé' WHERE target_ref=?1",
             }) |damage| try check(case, damage);
         }
 

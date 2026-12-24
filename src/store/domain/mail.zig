@@ -75,7 +75,9 @@ pub const Posts = struct {
     }
 };
 
-pub const Cursor = struct { target: Ref, sender: Ref };
+const Stored = @import("../../bounded.zig").Bounded(4 * session_id.bytes);
+
+pub const Cursor = struct { target: Stored, sender: Stored };
 pub const Discover = Discovery(false);
 pub const DiscoverHome = Discovery(true);
 
@@ -89,9 +91,9 @@ fn Discovery(comptime directed: bool) type {
             "later AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
             "WHERE delivered IS NULL AND target_ref>?1 ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
             "page AS (SELECT " ++ columns ++ " FROM remaining UNION ALL SELECT " ++ columns ++ " FROM later) " ++
-            "SELECT target_ref,sender_ref" ++ (if (directed) ",kind" else "") ++ " FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
-        .Args = struct { target: Ref, sender: Ref },
-        .Row = if (directed) struct { target_ref: Ref, sender_ref: Ref, kind: mail.Kind } else struct { target_ref: Ref, sender_ref: Ref },
+            "SELECT @bytes(target_ref) AS target,@bytes(sender_ref) AS sender" ++ (if (directed) ",kind" else "") ++ " FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
+        .Args = struct { target: Stored, sender: Stored },
+        .Row = if (directed) struct { target: rsql.Blob(@sizeOf(@FieldType(Stored, "bytes"))), sender: rsql.Blob(@sizeOf(@FieldType(Stored, "bytes"))), kind: mail.Kind } else struct { target: rsql.Blob(@sizeOf(@FieldType(Stored, "bytes"))), sender: rsql.Blob(@sizeOf(@FieldType(Stored, "bytes"))) },
         .cardinality = .{ .at_most = width },
     });
 
@@ -119,8 +121,8 @@ fn Discovery(comptime directed: bool) type {
             }
             var result: Result = .{};
             for (self.rows.slice()) |*row| {
-                if (!session_id.valid(row.target_ref.slice()) or !session_id.valid(row.sender_ref.slice())) continue;
-                const key: ready.Key = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
+                if (!session_id.valid(row.target.slice()) or !session_id.valid(row.sender.slice())) continue;
+                const key: ready.Key = .{ .sender = row.sender.bytes[0..session_id.bytes].*, .target = row.target.bytes[0..session_id.bytes].* };
                 if (result.len > 0 and std.meta.eql(result.keys[result.len - 1], key)) continue;
                 if (directed) result.creating[result.len] = row.kind == .create;
                 result.keys[result.len] = key;
@@ -128,7 +130,7 @@ fn Discovery(comptime directed: bool) type {
             }
             if (self.rows.len == width) {
                 const last = &self.rows.slice()[width - 1];
-                result.after = .{ .target = last.target_ref, .sender = last.sender_ref };
+                result.after = .{ .target = .{ .bytes = last.target.bytes, .len = last.target.len }, .sender = .{ .bytes = last.sender.bytes, .len = last.sender.len } };
             }
             return .{ .done = result };
         }
