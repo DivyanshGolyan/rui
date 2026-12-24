@@ -5179,6 +5179,12 @@ pub const Lane = struct {
         return lane.inbox.pendingHeld(session, null);
     }
 
+    pub fn rollbackHides(lane: *const Lane, cause: anyerror) void {
+        if (lane.engine == .mysql and lane.engine.mysql.rolledBackGroup()) return;
+        if (cause == error.CanonicalRollbackFailed) return;
+        stderr.print("rui: Store work before the failed rollback ended with: {s}\n", .{@errorName(cause)});
+    }
+
     pub fn orderRecovery(lane: *Lane, session: change_ring.Id) !void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
@@ -6209,7 +6215,10 @@ pub const Entry = struct {
         comptime Ordinary.produced(Expected, @TypeOf(result));
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
-            rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
+            rollbackAfterError(self.lane, faults) catch |rollback_err| {
+                self.lane.rollbackHides(err);
+                return self.lane.classify(rollback_err);
+            };
             if (Ordinary.contains(Expected, err)) return err;
             return self.lane.classify(err);
         };
@@ -6218,7 +6227,10 @@ pub const Entry = struct {
     pub fn finishRequest(self: Entry, comptime Expected: type, faults: Faults, request: []const u8, result: anytype) Transaction(@TypeOf(result)) {
         const Result = @TypeOf(result);
         return result catch |err| {
-            rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
+            rollbackAfterError(self.lane, faults) catch |rollback_err| {
+                self.lane.rollbackHides(err);
+                return self.lane.classify(rollback_err);
+            };
             return self.finishSessionRead(Expected, request, @as(Result, err));
         };
     }
@@ -6436,6 +6448,12 @@ pub const BatchExecutor = struct {
 
     pub fn resetSecond(executor: *BatchExecutor) void {
         executor.lane.shard.transaction.second = 0;
+    }
+
+    pub fn rollbackFailed(executor: *BatchExecutor, err: anyerror) void {
+        const lane = executor.lane;
+        if (lane.engine == .mysql and lane.engine.mysql.rolledBackGroup()) return;
+        lane.engine.lastError().printRollbackFailure(err);
     }
 
     pub fn sendRollback(executor: *BatchExecutor, which: write_batch.Control) !bool {
