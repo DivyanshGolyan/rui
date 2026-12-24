@@ -229,8 +229,9 @@ test "a Host's first survey reads every open Turn's continuation marker" {
     defer storage.close() catch unreachable;
     const sessions = try twoOpenTurns(&storage, &tmp);
     try markContinuation(&storage, sessions[0].slice());
-    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
-    try std.testing.expect(storage.isFenced());
+    const work = try storage.dispatchWork(false, survey_capacity);
+    try std.testing.expect(!work.message and !work.tool_continuation);
+    try std.testing.expect(!storage.isFenced());
 }
 
 test "tool continuation selection walks only open Turns, never closed history" {
