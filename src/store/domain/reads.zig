@@ -455,7 +455,7 @@ fn Occupied(comptime forward: bool) type {
             Nearest.of("turn @index(turn_outcome_position)", "session_ref", "outcome_position", "session_ref=?1") ++ " AS ended," ++
             Nearest.of("command @index(command_stop_position)", "session_ref", "stop_position", "session_ref=?1") ++ " AS stopped," ++
             Nearest.of("session_revision @index(session_revision_change)", "session_ref", "change_position", "session_ref=?1") ++ " AS changed," ++
-            Nearest.of("session_inbox @index(session_inbox_feed)", "target_ref", "position", "target_ref=?1 AND kind='ending'") ++ " AS forwarded",
+            Nearest.of("session_inbox @index(session_inbox_feed)", "target_ref", "position", "target_ref=?1") ++ " AS forwarded",
         .Args = PublicationArgs,
         .Row = struct { typed: ?u64, answered: ?u64, called: ?u64, hosted: ?u64, admitted: ?u64, ended: ?u64, stopped: ?u64, changed: ?u64, forwarded: ?u64 },
         .cardinality = .optional,

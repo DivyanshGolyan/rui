@@ -183,6 +183,7 @@ test "Activity reads the same items when a Session's next position is far past i
                 try std.testing.expect(page.count > 0);
             }
             try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=4294967296 WHERE session_ref=?1", .{session.slice()});
+            try store_testing.handDelete(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(1000,?1,'d8mv7p','approval',1,1048576),(1001,?1,'d8mv7p','approval',2,2147483648)", .{session.slice()});
             for (requests, before) |request, page| {
                 const after = try store_core.activityPageForTesting(&storage, request);
                 try std.testing.expectEqualDeep(page.items[0..page.count], after.items[0..after.count]);
