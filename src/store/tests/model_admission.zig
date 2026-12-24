@@ -4921,9 +4921,9 @@ test "Attempt admission leaves out a Session whose stored value the database ref
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
             inline for (.{
-                "UPDATE message_admission SET content_id=999999 WHERE session_ref=?1",
-                "DELETE FROM content WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)",
-                "UPDATE message_admission SET admission_id=admission_id+100 WHERE session_ref=?1",
+                "UPDATE admission SET content_id=999999 WHERE session_ref=?1",
+                "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)",
+                "UPDATE admission SET admission_id=admission_id+100 WHERE session_ref=?1",
                 "UPDATE session SET tool_set_id=999999 WHERE session_ref=?1",
                 "DELETE FROM tool_set WHERE tool_set_id IN (SELECT tool_set_id FROM session WHERE session_ref=?1)",
                 "UPDATE session_revision SET reasoning_effort='?' WHERE session_ref=?1",
@@ -4957,7 +4957,7 @@ test "Attempt admission leaves out a Session whose stored value the database ref
             mapped.value.init();
             defer mapped.value.deinit();
             var out: [2]store_core.AttemptAdmission = undefined;
-            var batch: @typeInfo(@typeInfo(@TypeOf(Store.admitModelBatch)).@"fn".params[5].type.?).pointer.child = .{ .out = out[0..width] };
+            var batch: Store.ModelAdmissions = .{ .out = out[0..width] };
             for (0..4) |_| {
                 const count = try storage.admitModelBatch(.message, .{}, null, mapped.value, &batch);
                 try std.testing.expect(!storage.isFenced());
