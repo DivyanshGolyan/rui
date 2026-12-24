@@ -981,7 +981,7 @@ test "admission fails before COMMIT when a counted write changes other than its 
         .{ .trigger = "CREATE TEMP TRIGGER move_head AFTER INSERT ON main.turn BEGIN UPDATE session_state SET next_position=next_position+1 WHERE session_ref=NEW.session_ref; END", .expected = error.SetCountMiss },
         .{ .trigger = "CREATE TEMP TRIGGER skip_bind BEFORE UPDATE OF turn_id ON main.admission BEGIN SELECT RAISE(IGNORE); END", .expected = null },
         .{ .trigger = "CREATE TEMP TRIGGER skip_message BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=1 BEGIN SELECT RAISE(IGNORE); END", .expected = null },
-        .{ .trigger = "CREATE TEMP TRIGGER skip_instruction BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=2 BEGIN SELECT RAISE(IGNORE); END", .expected = error.InstructionSelectionFailed },
+        .{ .trigger = "CREATE TEMP TRIGGER skip_instruction BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=2 BEGIN SELECT RAISE(IGNORE); END", .expected = null },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

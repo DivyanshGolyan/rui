@@ -42,7 +42,6 @@ pub const Database = *c.sqlite3;
 database: Database,
 statements: sqlite.StatementCache = .{},
 read_blob: ContentBlob = .{},
-refused_value: bool = false,
 
 pub const ContentBlob = struct {
     handle: ?*c.sqlite3_blob = null,
@@ -268,24 +267,42 @@ pub inline fn nextRow(self: *Sqlite, statement: ?Statement) Failure!bool {
 }
 
 fn failed(self: *Sqlite, code: c_int) Failure {
-    self.refused_value = refusesValue(code);
-    return error.StatementFailed;
+    return if (refusesValue(code, std.mem.span(c.sqlite3_errmsg(self.database)))) error.ValueRefused else error.StatementFailed;
 }
 
-fn refusesValue(code: c_int) bool {
+// SQLite: SQLITE_ERROR also reports a statement that no longer compiles, so only its message names a value.
+fn refusesValue(code: c_int, message: []const u8) bool {
     return switch (code & 0xff) {
-        c.SQLITE_ERROR, c.SQLITE_CONSTRAINT, c.SQLITE_MISMATCH, c.SQLITE_TOOBIG => true,
+        c.SQLITE_CONSTRAINT, c.SQLITE_MISMATCH, c.SQLITE_TOOBIG => true,
+        c.SQLITE_ERROR => for ([_][]const u8{ "malformed JSON", "integer overflow", "bad JSON path", "JSON path error" }) |refusal| {
+            if (std.mem.startsWith(u8, message, refusal)) break true;
+        } else false,
         else => false,
     };
 }
 
 test "only a refused value's result code is told apart from an engine failure" {
-    for ([_]c_int{ c.SQLITE_ERROR, c.SQLITE_CONSTRAINT, c.SQLITE_CONSTRAINT_UNIQUE, c.SQLITE_MISMATCH, c.SQLITE_TOOBIG }) |code| {
-        try std.testing.expect(refusesValue(code));
+    for ([_]c_int{ c.SQLITE_CONSTRAINT, c.SQLITE_CONSTRAINT_UNIQUE, c.SQLITE_MISMATCH, c.SQLITE_TOOBIG }) |code| {
+        try std.testing.expect(refusesValue(code, ""));
     }
+    try std.testing.expect(refusesValue(c.SQLITE_ERROR, "malformed JSON"));
+    try std.testing.expect(refusesValue(c.SQLITE_ERROR, "integer overflow"));
+    try std.testing.expect(!refusesValue(c.SQLITE_ERROR, "no such column: item_parts"));
     for ([_]c_int{ c.SQLITE_IOERR, c.SQLITE_IOERR_READ, c.SQLITE_CORRUPT, c.SQLITE_NOTADB, c.SQLITE_NOMEM, c.SQLITE_FULL, c.SQLITE_BUSY, c.SQLITE_LOCKED, c.SQLITE_INTERRUPT }) |code| {
-        try std.testing.expect(!refusesValue(code));
+        try std.testing.expect(!refusesValue(code, "malformed JSON"));
     }
+}
+
+test "a prepared statement whose column disappeared is not a refused value" {
+    var database: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &database));
+    defer _ = c.sqlite3_close(database);
+    try sqlite.exec(database.?, "CREATE TABLE t(parts TEXT)");
+    const statement = try sqlite.prepare(database.?, "SELECT parts FROM t");
+    defer _ = c.sqlite3_finalize(statement);
+    try sqlite.exec(database.?, "ALTER TABLE t RENAME COLUMN parts TO lost");
+    const code = c.sqlite3_step(statement);
+    try std.testing.expect(!refusesValue(code, std.mem.span(c.sqlite3_errmsg(database))));
 }
 
 pub inline fn decodeRow(comptime Row: type, statement: ?Statement, row: *Row, heads: ?*rsql.HeadsRead) error{CorruptStore}!void {
@@ -295,10 +312,7 @@ pub inline fn decodeRow(comptime Row: type, statement: ?Statement, row: *Row, he
 pub inline fn stepWrite(self: *Sqlite, statement: ?Statement) Failure!u64 {
     switch (c.sqlite3_step(handleOf(statement))) {
         c.SQLITE_DONE => {},
-        c.SQLITE_FULL => {
-            self.refused_value = false;
-            return error.CanonicalStorageFull;
-        },
+        c.SQLITE_FULL => return error.CanonicalStorageFull,
         else => |code| return self.failed(code),
     }
     return @intCast(c.sqlite3_changes64(self.database));

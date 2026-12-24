@@ -1043,6 +1043,10 @@ pub fn refusesDamage(storage: *Store, comptime sql: [:0]const u8) bool {
         "UPDATE session_revision SET reasoning_effort='",
         "UPDATE session_state SET effort_",
         "UPDATE session_mail SET target_ref='é",
+        "UPDATE action_operation SET sender_handle=",
+        "UPDATE session_mail SET target_ref='000000",
+        "UPDATE session_mail SET kind=",
+        "INSERT INTO pending_child_result",
     }) |refused| {
         if (std.mem.startsWith(u8, sql, refused)) break true;
     } else false;

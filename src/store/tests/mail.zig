@@ -1182,6 +1182,8 @@ test "Session mail leaves out a damaged recipient and delivers to the others" {
                 "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
                 "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1",
                 "UPDATE session_mail SET target_ref='éééééé' WHERE target_ref=?1",
+                "UPDATE session_mail SET target_ref='0000000000000000000000000' WHERE target_ref=?1",
+                "UPDATE session_mail SET kind='unknown' WHERE target_ref=?1",
             }) |damage| try check(case, damage);
         }
 
@@ -1207,8 +1209,63 @@ test "Session mail leaves out a damaged recipient and delivers to the others" {
             try drainMail(&storage);
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND (kind='message' OR kind='unknown')", .{}));
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+        }
+    }.run);
+}
+
+test "Session mail leaves out a recipient whose skill binding is damaged and delivers to the others" {
+    try testing.forEachEngine(struct {
+        var damaged_ref: change_ring.Id = undefined;
+
+        fn bind(_: std.mem.Allocator, _: *Store, session: []const u8, _: Store.MailBinding) anyerror!?skills_domain.MessageCapture {
+            if (std.mem.eql(u8, session, &damaged_ref)) return error.SessionDamaged;
+            return null;
+        }
+
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const damaged = try testing.configureTestSession(&storage, "damaged");
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            const from = try fixtures.configurePeerSender(&storage, "sender");
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{
+                .{ .id = damaged.slice(), .text = "one" },
+                .{ .id = healthy.slice(), .text = "two" },
+            });
+            try std.testing.expect(try storage.sendAgentMessage(first, damaged.slice(), .{}) == .queued);
+            _ = try sendNext(&storage);
+            damaged_ref = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            for (0..8) |_| {
+                if (!try storage.pollMail(bind, .{})) break;
+            } else return error.TestUnexpectedResult;
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
+            try std.testing.expect(!try storage.pollMail(bind, .{}));
+        }
+    }.run);
+}
+
+test "held result discovery steps over a row without a birth" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const damage = "INSERT INTO pending_child_result(target_ref,target_birth,source_ref,source_birth,turn_id,order_id,kind,frame_content_id,since) VALUES(?1,0,?1,1,1,1,'ending',1,1)";
+            if (testing.refusesDamage(&storage, damage)) return;
+            const damaged = try testing.configureTestSession(&storage, "damaged");
+            try testing.handDelete(&storage, damage, .{damaged.slice()});
+            try std.testing.expectEqual(0, (try mail_round.discoverResults(&storage, null)).len);
+            try drainMail(&storage);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

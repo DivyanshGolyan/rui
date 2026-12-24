@@ -642,8 +642,10 @@ pub const Publication = struct {
     }
 };
 
+pub const workspace_key_source = "SELECT workspace_key FROM session WHERE workspace_digest=?1 AND workspace=?2 ORDER BY created_seq LIMIT 1";
+
 pub const workspace_key = rsql.Read(.{
-    .sql = "SELECT workspace_key FROM session WHERE workspace_digest=?1 AND workspace=?2 ORDER BY created_seq LIMIT 1",
+    .sql = workspace_key_source,
     .Args = struct { digest: [32]u8, workspace: []const u8 },
     .Row = struct { workspace_key: rsql.Positive },
     .cardinality = .optional,
