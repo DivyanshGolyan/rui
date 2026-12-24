@@ -50,10 +50,11 @@ Tool overhead is the time the Host adds to a tool call beyond the tool's own run
 On SQLite, 1,000 more agents cost about 4 MB.
 The Host takes less memory with MySQL because the page cache lives in the MySQL server.
 On MySQL over one connection, Rui keeps up with 1,500 agents and falls just behind at 1,750.
-On 25 December 2026, over the default four connections, Rui kept up with 4,000 agents in three of four runs and with 3,750 or fewer in all of them. It fell behind at 4,500.
-Peak Host memory was 22 MB up to 4,000 agents. MySQL ran on 3 cores, and Rui's temporary files were in memory.
+In those runs, MySQL 8.4 ran on 4 cores with a 6 GB buffer pool, durable commits and 0.15 ms of added network delay each way.
+
+On 25 December 2026, over the default four connections, Rui kept up with 3,500 agents in four of four runs and with 4,000 in three of four. It fell behind at 4,500 in both runs that went that far.
+Peak Host memory was 22 MB up to 4,000 agents. The setup was the same, except that MySQL ran on 3 cores with an 8 GB buffer pool and Rui's temporary files were in memory.
 With them on MySQL's disk, every run kept up with 2,000 agents, but pauses in disk writes stopped some at 2,500.
-MySQL 8.4 ran on 4 cores with a 6 GB buffer pool, durable commits and 0.15 ms of added network delay each way.
 
 ## What the number leaves out
 
