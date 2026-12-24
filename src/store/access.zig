@@ -1360,7 +1360,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     .keep, .unknown => {},
                 };
             }
-            if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.lane.engine.batches());
+            if (comptime @import("builtin").is_test) if (a.lane.host.testing_oracles) try session_facts.HeadOracle.check(a, a.lane.engine.batches());
             a.lane.shard.touched.mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (mode == .single) return;

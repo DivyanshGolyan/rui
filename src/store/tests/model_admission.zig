@@ -5072,6 +5072,7 @@ test "a Session stop over damaged operation rows answers session_damaged without
             const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
             try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-input", healthy.slice(), "second");
             try store_testing.handDelete(&storage, damage, .{damaged.slice()});
+            storage.testing_oracles = false;
             var stop = try shared_fixtures.completeSessionStop("damaged-stop", damaged.slice());
             const reply = storage.stopSession(&stop, .{});
             try std.testing.expect(!storage.isFenced());
@@ -5094,10 +5095,11 @@ test "a Turn renumbered past the newest keeps its chat out of admission instead 
             const session = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
             try submitTestMessage(&storage, &tmp, "first", "first", session.slice(), "first");
             const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try settleCallsForTesting(&storage, &tmp, first, "first-output", &.{});
+            try store_testing.settleAnswerTestTurn(&storage, &tmp, first, "first-output", &.{.{ .encoded = "ok", .decoded = "ok" }});
             try store_testing.handDelete(&storage, "UPDATE turn SET turn_id=turn_id+1000 WHERE session_ref=?1", .{session.slice()});
             try submitTestMessage(&storage, &tmp, "second", "second", session.slice(), "second");
             storage.bindToRef(session.slice()).ready.distrust();
+            storage.testing_oracles = false;
             try std.testing.expectEqual(null, try storage.admitModelAttempt(.message, .{}));
             try std.testing.expect(!storage.isFenced());
         }

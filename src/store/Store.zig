@@ -2260,7 +2260,7 @@ pub const Store = struct {
                 var access: EdgeReadAccess = .open(&entry);
                 defer access.deinit();
                 const result = session_list_read.readSessionList(&access, request, pages, watched);
-                return entry.finishCapture(watched.failed, result);
+                return entry.finishCapture(watched.failed, "Session list read", result);
             }
         };
     }
@@ -6293,11 +6293,11 @@ pub const Entry = struct {
         return (info.error_set || error{SessionDamaged})!info.payload;
     }
 
-    fn finishCapture(self: Entry, ordinary: bool, result: anytype) @TypeOf(result) {
+    fn finishCapture(self: Entry, ordinary: bool, request: []const u8, result: anytype) SessionRead(@TypeOf(result)) {
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
             if (ordinary) return err;
-            return self.lane.classify(err);
+            return self.finishSessionRead(Ordinary.none, request, @as(@TypeOf(result), err));
         };
     }
 
