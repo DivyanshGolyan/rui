@@ -245,6 +245,7 @@ fn pick(random: std.Random, comptime T: type, values: []const T) T {
 }
 
 const long_text: [5000]u8 = @splat('x');
+const Cause = Bounded(session_work.max_code_bytes);
 const max_i64: u64 = std.math.maxInt(i64);
 const numbers = [_]u64{ 0, 1, 2, max_i64, max_i64 + 1, std.math.maxInt(u64) };
 const texts = [_][]const u8{ "", "a", "d8mv7p", "bad-id", "\xff", "a\xffb", " ", "two\nlines", &long_text };
@@ -282,12 +283,12 @@ fn mutatedState(random: std.Random) session_work.WorkState {
     return switch (random.enumValue(session_work.Kind)) {
         .retrying => .{ .retrying = switch (random.uintLessThan(u8, 4)) {
             0 => .{ .since = n, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
-            1 => .{ .since = 1, .due_at_ms = n, .cause = .from("e") catch unreachable, .attempt = 1 },
-            2 => .{ .since = 1, .due_at_ms = 1, .cause = .from("e") catch unreachable, .attempt = n },
+            1 => .{ .since = 1, .due_at_ms = n, .cause = Cause.from("e") catch unreachable, .attempt = 1 },
+            2 => .{ .since = 1, .due_at_ms = 1, .cause = Cause.from("e") catch unreachable, .attempt = n },
             else => .{ .since = 1, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
         } },
         .bash => .{ .bash = .{ .since = n, .call = optionalNumber(random), .description = if (random.boolean()) bounded(random, session_work.max_description_bytes) else null, .running = if (random.boolean()) other else 1, .approvals = if (random.boolean()) pick(random, u64, &numbers) else 0 } },
-        .failed => .{ .failed = .{ .since = n, .code = if (random.boolean()) bounded(random, session_work.max_code_bytes) else .from("provider_temporary_http_429") catch unreachable, .resets_at = optionalNumber(random) } },
+        .failed => .{ .failed = .{ .since = n, .code = if (random.boolean()) bounded(random, session_work.max_code_bytes) else Cause.from("provider_temporary_http_429") catch unreachable, .resets_at = optionalNumber(random) } },
         .stopped => .{ .stopped = .{ .since = n, .cause = random.enumValue(session_work.StopCause) } },
         inline .idle, .pending, .working, .approval, .stopping, .finished => |tag| @unionInit(session_work.WorkState, @tagName(tag), .{ .since = n }),
     };
