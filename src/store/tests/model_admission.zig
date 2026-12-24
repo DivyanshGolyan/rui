@@ -4259,7 +4259,7 @@ test "a Turn never continues for a queued message whose row is gone or taken" {
 
 test "a connection leaves out damaged chats instead of picking them forever, and still starts a healthy one" {
     try store_testing.forEachEngine(struct {
-        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, last_position, endless_pending, zero_context, huge_history, last_version, reused_position };
+        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, huge_history, reused_position, last_position, endless_pending, zero_context, last_version };
 
         fn run(case: *store_testing.Case) !void {
             for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{.numberless_turn}, &.{.endless_pending}, &.{.zero_context}, &.{.huge_history}, &.{.last_version}, &.{.reused_position}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
@@ -4271,6 +4271,7 @@ test "a connection leaves out damaged chats instead of picking them forever, and
             try ModelOracle.submit(storage, tmp, session, "first", @backingInt(chat));
             if (chat == .last_position or chat == .last_version or chat == .zero_context or chat == .endless_pending) return session;
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expectEqualStrings(session.slice(), &binding.session);
             if (chat == .reused_position) {
                 try shared_fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
                 try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
