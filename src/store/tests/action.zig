@@ -4302,6 +4302,93 @@ test "a connection leaves out a chat whose message decline can never be saved, a
     }.run);
 }
 
+test "a chat whose core call can never be settled is left out, and another chat's call settles" {
+    try store_testing.forEachEngine(struct {
+        const Write = enum { resolve_core, find_tools, settle_skill, unavailable };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Write)) |write| try check(case, write);
+        }
+
+        fn pick(unit: *LaneUnit) !action_domain.CoreWork {
+            if (!unit.lane.current()) {
+                _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } });
+                while (!unit.advance()) unit.awaitForTesting();
+                try unit.completion().survey;
+            }
+            _ = try unit.submit(.{ .pick_core = .fromFree(2, true) });
+            while (!unit.advance()) unit.awaitForTesting();
+            return (try unit.completion().core_pick).?;
+        }
+
+        fn sessionOf(work: *const action_domain.CoreWork) []const u8 {
+            return switch (work.*) {
+                .action => |*call| &call.binding.session,
+                .unavailable_arguments => |*call| &call.session,
+                else => unreachable,
+            };
+        }
+
+        fn settle(unit: *LaneUnit, write: Write, work: action_domain.CoreWork) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const captured: @import("../domain/skills.zig").Capture = .{ .invocation = "skill" };
+            const words: @import("../../find_tools_words.zig").FindTools = .{};
+            _ = try unit.submit(.{ .core_write = .{ .faults = .{}, .input = switch (write) {
+                .resolve_core => .{ .resolve_core = .{ .binding = work.action.binding, .code = .succeeded, .result = "done" } },
+                .find_tools => .{ .find_tools = .{ .binding = work.action.binding, .arena = arena.allocator(), .words = &words, .refusal = "refused" } },
+                .settle_skill => .{ .settle_skill = .{ .binding = work.action.binding, .allocator = arena.allocator(), .captured = &captured } },
+                .unavailable => .{ .unavailable = .{ .selected = work.unavailable_arguments, .code = .spawn_failed, .text = action_domain.unavailable_arguments_text } },
+            } } });
+            while (!unit.advance()) unit.awaitForTesting();
+            try unit.completion().core_done;
+        }
+
+        fn check(case: *store_testing.Case, write: Write) !void {
+            errdefer std.debug.print("write: {t}\n", .{write});
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
+            defer storage.close() catch {};
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            inline for (.{ "first", "second" }) |name| {
+                var configure = try completeConfiguration(name, "", workspace, "model-a");
+                configure.configuration.tools = try .of(&.{"read_transcript"});
+                configure.configuration.permission_mode.state = .value;
+                try configure.configuration.permission_mode.value.set("bypass");
+                const session = (try storage.configure(&configure, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-input", session.slice(), "run");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const arguments = "{\\\"chat\\\":\\\"" ++ name ++ "\\\"}";
+                try settleCallsForTesting(&storage, &tmp, binding, name ++ "-calls", &.{
+                    .{ .item_id = "item", .name = "read_transcript", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = arguments, .decoded_arguments = "{\"chat\":\"" ++ name ++ "\"}" },
+                });
+                if (write == .unavailable) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL)", .{binding.operation_id});
+            }
+            storage.testing_head_oracle = false;
+            var wake = try DispatchWake.init();
+            defer wake.deinit();
+            var unit: LaneUnit = .{ .lane = &storage.lanes()[0] };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            const damaged = try pick(&unit);
+            try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{sessionOf(&damaged)});
+            try settle(&unit, write, damaged);
+            const healthy = try pick(&unit);
+            try std.testing.expect(!std.mem.eql(u8, sessionOf(&healthy), sessionOf(&damaged)));
+            try settle(&unit, write, healthy);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{sessionOf(&healthy)}));
+        }
+    }.run);
+}
+
 const lost_permission: [:0]const u8 = "UPDATE action_operation SET permission_revision=permission_revision+999999 WHERE session_ref=?1";
 
 test "a core call whose permission revision is lost never starts, and another chat's does" {

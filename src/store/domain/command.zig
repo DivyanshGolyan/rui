@@ -2220,6 +2220,7 @@ pub const Configure = struct {
 };
 
 pub const ResolveCoreCall = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
