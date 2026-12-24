@@ -11,13 +11,14 @@ import (
 )
 
 type Request struct {
-	Model  string
-	Tools  int
-	Stream bool
-	Object bool
-	System []json.RawMessage
-	Parts  []core.Part
-	Bytes  int
+	Model       string
+	Tools       int
+	Stream      bool
+	Object      bool
+	StreamUsage bool
+	System      []json.RawMessage
+	Parts       []core.Part
+	Bytes       int
 }
 
 func (r Request) Latest() core.Evidence {
@@ -48,11 +49,12 @@ func (r Request) SystemText() string {
 }
 
 type Reply struct {
-	ResponseID string
-	Model      string
-	Text       string
-	ToolName   string
-	Arguments  string
+	ResponseID  string
+	Model       string
+	Text        string
+	ToolName    string
+	Arguments   string
+	StreamUsage bool
 }
 
 type Stream interface {
@@ -178,4 +180,9 @@ func Skip(dec *json.Decoder) error {
 		return fmt.Errorf("request body: %w", err)
 	}
 	return nil
+}
+
+func OpenAIModels(id string) []byte {
+	return JSON(map[string]any{"object": "list",
+		"data": []any{map[string]any{"id": id, "object": "model", "created": 0, "owned_by": "bench"}}})
 }

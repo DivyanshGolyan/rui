@@ -2856,7 +2856,8 @@ pub const Store = struct {
         var free: [transition.cohort_max]u8 = undefined;
         var free_len: usize = admissions.outs.len;
         for (free[0..free_len], 0..) |*at, i| at.* = @intCast(i);
-        var refreshed = false;
+        var reread: [transition.cohort_max]change_ring.Id = undefined;
+        var reread_len: usize = 0;
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
             const cold = try mustSurvey(entry);
@@ -2913,16 +2914,29 @@ pub const Store = struct {
                 missed += 1;
             }
             free_len = missed;
-            if (refreshed) {
-                ready.distrust();
+            if (reread_len != 0) {
+                var dropped = false;
+                for (selected.slice()) |i| {
+                    if (answers[i].verdict != .gone or !contains(reread[0..reread_len], &inputs[i].session)) continue;
+                    entry.lane.dropDamaged(inputs[i].session, error.CorruptStore, "AdmitBash");
+                    dropped = true;
+                }
+                if (!dropped) ready.distrust();
                 continue;
             }
             for (selected.slice()) |i| {
-                if (answers[i].verdict == .gone) try refreshStale(entry, inputs[i].session);
+                if (answers[i].verdict != .gone) continue;
+                try refreshStale(entry, inputs[i].session);
                 if (!ready.trusted()) return;
+                reread[reread_len] = inputs[i].session;
+                reread_len += 1;
             }
-            refreshed = true;
         }
+    }
+
+    fn contains(sessions: []const change_ring.Id, wanted: *const change_ring.Id) bool {
+        for (sessions) |*session| if (std.mem.eql(u8, session, wanted)) return true;
+        return false;
     }
 
     fn oldestBash(entry: *const Entry, capacity: action_domain.Capacity, into: []ready_set.ActionPick) ![]ready_set.ActionPick {
@@ -6425,16 +6439,27 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
         scratch: *Self.Scratch,
         picks: ?action_domain.Picks = null,
         missed: action_domain.Picks.Miss = .{},
+        reread: [2]?change_ring.Id = @splat(null),
 
         pub fn leaveOutDamaged(t: *const Self, cause: anyerror) bool {
             const picks = t.picks orelse return false;
-            const session = if (picks.call != null)
+            const session = t.missedSession() orelse if (picks.call != null)
                 t.scratch.answers.call.?.session
             else if (picks.declined != null)
                 t.scratch.answers.declined.?.session
             else
                 return false;
             return t.lane.leaveOutDamaged(session, cause, "dispatch pick");
+        }
+
+        fn missedSession(t: *const Self) ?change_ring.Id {
+            if (t.missed.declined) return t.scratch.answers.declined.?.session;
+            return if (t.missed.call) t.scratch.answers.call.?.session else null;
+        }
+
+        fn wasReread(t: *const Self, session: change_ring.Id) bool {
+            for (t.reread) |known| if (known) |id| if (std.mem.eql(u8, &id, &session)) return true;
+            return false;
         }
 
         pub fn failed(t: *Self) void {
@@ -6454,18 +6479,20 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
                     if (t.picks) |chosen| t.missed = chosen.missed(selection.ready, selection.declined);
                     if (!t.missed.any()) return .{ .done = try selection.selected(runner) };
                     if (ran == .retry) {
+                        if (t.wasReread(t.missedSession().?)) return error.CorruptStore;
                         ready.distrust();
                         return t.pick(r, .fallback);
                     }
                 },
             }
-            const session = if (t.missed.declined) session: {
+            const session = t.missedSession() orelse return t.pick(r, .retry);
+            if (t.missed.declined) {
                 t.missed.declined = false;
-                break :session scratch.answers.declined.?.session;
-            } else if (t.missed.call) session: {
+                t.reread[0] = session;
+            } else {
                 t.missed.call = false;
-                break :session scratch.answers.call.?.session;
-            } else return t.pick(r, .retry);
+                t.reread[1] = session;
+            }
             scratch.refresh = t.lane.destination().queueStale(&t.lane.reading, r, session);
             return .{ .round = .refresh };
         }
