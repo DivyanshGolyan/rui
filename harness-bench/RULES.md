@@ -26,7 +26,7 @@ Every harness gets the same plan: the same agents, messages, replies, tool calls
 
 - **Pace.** Model reply times, turn lengths and pauses follow the pattern of the author's own coding sessions. Each agent makes about 0.08 model calls a second.
 - **History.** Before an agent is measured, it has a conversation of 2 to 16 short turns, 16 to 128 KB of text. Those turns run through the harness, so it stores them its own way.
-- **Tools.** Eight in ten tool calls run a shell command, one reads a file and one edits a file. Each harness uses the tools it ships. Every agent has its own files.
+- **Tools.** Eight in ten tool calls run a shell command, one reads a file and one edits a file. Each harness uses the tools it ships; one that ships none gets plain shell, read and edit tools from the benchmark. Every agent has its own files.
 - **Proof.** Every shell and read result must carry a value that only a real run of that tool would return. The generator checks for it in the next model request, and the edited files are checked after the run.
 
 Commands run on the same server without a sandbox. Each harness runs with its maintainers' recommended settings for a server, and saves conversations to local disk.

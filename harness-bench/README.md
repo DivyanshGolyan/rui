@@ -66,6 +66,7 @@ A load generator that writes another ledger version is refused; delete it so tha
 | `fx` | `--set fx=` an fx release from `https://releases.fx.sh/v<version>/fx-linux-x86_64.tar.gz` |
 | `opencode` | `--set opencode=` an OpenCode release |
 | `pi-durable` | Node 22 with npm; the adapter installs the locked packages |
+| `fx-library` | Node 22 with npm; the adapter installs the locked packages |
 | `claude-agent-sdk` | Node 22 with npm; the adapter installs the locked packages, Claude Code included |
 | `null` | none; it answers at once, and shows what the bench itself costs |
 
