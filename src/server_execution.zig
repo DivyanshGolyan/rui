@@ -1906,8 +1906,11 @@ const Home = struct {
         const slot = run.slots.find(.{ .binding = binding }) orelse return;
         const active = &slot.model_refreshing;
         if (claimed) {
-            active.claim_saving = false;
-            return;
+            if (launchTicket(run, &answer.binding.session, "credential refresh claim", false)) |ticket| {
+                active.claim_ticket = ticket;
+                active.claim_saving = false;
+                return;
+            }
         }
         if (!run.slots.claimTerminalDelivery(active.owner.token)) return error.DuplicateTerminalDelivery;
         run.slots.retire(slot, run);

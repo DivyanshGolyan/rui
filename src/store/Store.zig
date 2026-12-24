@@ -4922,6 +4922,7 @@ pub const LaneLoan = struct {
     sequence: u64 = 0,
     done: std.Io.Event = .unset,
     result: anyerror!void = error.StoreFenced,
+    unsynced: ?struct { syncer: *Syncer, serial: Syncer.Serial } = null,
     command_key: ?*const fn (*const LaneLoan) []const u8 = null,
 
     const Order = union(enum) {
@@ -4978,7 +4979,9 @@ pub const LaneLoan = struct {
 
     pub fn wait(client: *LaneLoan, io: std.Io) !void {
         client.done.waitUncancelable(io);
-        return client.result;
+        try client.result;
+        const sync = client.unsynced orelse return;
+        if (!sync.syncer.wait(sync.serial)) return error.StoreFenced;
     }
 
     pub fn returned(client: *const LaneLoan) bool {
@@ -5099,7 +5102,7 @@ pub const Lane = struct {
         return lane.inbox.owner == std.Thread.getCurrentId();
     }
 
-    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing, syncing, reclaiming };
+    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing, reclaiming };
     pub fn acceptsClients(lane: *Lane) bool {
         const inbox = &lane.inbox;
         inbox.mutex.lockUncancelable(lane.host.io);
@@ -5190,6 +5193,7 @@ pub const Lane = struct {
         }
         lane.inbox.active = null;
         lane.inbox.mutex.unlock(lane.host.io);
+        client.unsynced = if (lane.engine.batches()) null else .{ .syncer = &lane.syncer, .serial = lane.syncer.asked() };
         if (wake) lane.host.notifyDispatch(null);
         client.finish(lane.host.io, result);
     }
@@ -5437,6 +5441,7 @@ pub const Lane = struct {
         };
         if (inbox.stopping or lane.host.isFenced()) return error.MultiLaneDispatchUnavailable;
         if (origin == .fixture) std.debug.assert(@import("builtin").is_test) else if (origin == .client and inbox.owner == std.Thread.getCurrentId()) return error.RecursiveLaneRequest;
+        client.unsynced = null;
         client.order = try LaneLoan.Order.of(client, session);
         if (client.order == .session) std.debug.assert(lane.homes(&client.order.session));
         inbox.sequence += 1;
@@ -5834,16 +5839,6 @@ pub const Lane = struct {
             .open, .saved => Store.ticketOf(lane, lane.syncer.askHeld()),
             else => null,
         };
-    }
-
-    pub fn walState(lane: *Lane, ticket: Ticket) TicketState {
-        std.debug.assert(ticket.lane == lane.index);
-        return lane.host.ticketState(ticket);
-    }
-
-    pub fn awaitWalForTesting(lane: *Lane, ticket: Ticket) void {
-        std.debug.assert(ticket.lane == lane.index);
-        _ = lane.syncer.wait(ticket.serial);
     }
 
     pub fn requestWalSync(lane: *Lane) ?Ticket {
