@@ -96,6 +96,9 @@ func TestThreadStartsWithTheFirstMessage(t *testing.T) {
 
 	handle(request{Type: "open", Agent: 3})
 	sent(&users, `{"type":"opened","agent":3}`)
+	if _, err := a.handle(request{Type: "open", Agent: 3}); err == nil || !strings.Contains(err.Error(), "already open") {
+		t.Fatalf("second open: %v", err)
+	}
 	sent(&server)
 
 	handle(request{Type: "submit", Agent: 3, Turn: 0, Text: "x"})
