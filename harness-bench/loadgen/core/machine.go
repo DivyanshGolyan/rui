@@ -199,6 +199,10 @@ type Machine struct {
 	out      []Effect
 }
 
+func ReportsSettlement(plan *Plan, profile *Profile) bool {
+	return plan.Header.Version == 2 && profile != nil && profile.Users == "line"
+}
+
 func NewMachine(plan *Plan, profile *Profile) *Machine {
 	m := &Machine{
 		hdr:      plan.Header,
@@ -209,7 +213,7 @@ func NewMachine(plan *Plan, profile *Profile) *Machine {
 		open:     len(plan.Agents),
 		joined:   len(plan.Agents),
 		level:    levelState{rows: plan.Agents},
-		settle:   plan.Header.Version == 2 && profile != nil && profile.Users == "line",
+		settle:   ReportsSettlement(plan, profile),
 	}
 	for i, rows := range plan.Agents {
 		m.agents[i].rows = rows
