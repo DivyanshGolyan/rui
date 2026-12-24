@@ -2769,13 +2769,14 @@ test "store.mysql cross home child creation retains its key through commit loss 
     }
 }
 
-test "independent mail lanes leave out a damaged recipient and deliver to the others" {
+test "independent mail lanes drop mail to a deleted recipient, leave out a damaged one and deliver to the others" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     inline for (.{
-        "DELETE FROM session_state WHERE session_ref=?1",
-        "DELETE FROM session WHERE session_ref=?1",
-        "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1",
-    }) |damage| {
+        .{ "DELETE FROM session_state WHERE session_ref=?1", 0 },
+        .{ "DELETE FROM session WHERE session_ref=?1", 0 },
+        .{ "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1", 1 },
+    }) |expected| {
+        const damage, const undelivered_mail = expected;
         errdefer std.debug.print("damage: {s}\n", .{damage});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -2801,7 +2802,7 @@ test "independent mail lanes leave out a damaged recipient and deliver to the ot
         }
         try std.testing.expect(!db.isFenced());
         try std.testing.expectEqual(1, try testing.queryU64(&db, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{healthy.slice()}));
-        try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
+        try std.testing.expectEqual(undelivered_mail, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
     }
 }
 
