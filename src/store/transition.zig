@@ -815,7 +815,8 @@ pub fn Run(comptime T: type) type {
 
 fn named(comptime T: type, at: T.rounds.At, err: anytype, access: anytype) (@TypeOf(err) || T.rounds.Error) {
     if (statementRefused(err)) if (T.rounds.failed(at, access)) |failed| {
-        return if (failed == error.StatementFailed) err else failed;
+        if (err == error.ValueRefused and !(@hasDecl(T, "Ordinary") and store_core.Ordinary.contains(T.Ordinary, failed))) return err;
+        return failed;
     };
     return err;
 }

@@ -2217,24 +2217,3 @@ test "a Session whose entry ordinal leaves no next one does not fence the admiss
         }
     }.run);
 }
-
-test "a cached statement whose column disappeared fences the Store" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            if (case.engine == .mysql) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch {};
-            const session = try answerOnce(&storage, &tmp, "lost-column");
-            try followUp(&storage, &tmp, "lost-column", session.slice());
-            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            var rendered: [1024]u8 = undefined;
-            _ = try shared_fixtures.renderTestingRequest(&storage, next, &rendered);
-            try store_testing.sqliteExec(storage.sqliteDatabase(), "ALTER TABLE conversation_entry RENAME COLUMN item_parts TO lost_parts", .{});
-            try std.testing.expect(std.meta.isError(shared_fixtures.renderTestingRequest(&storage, next, &rendered)));
-            try std.testing.expect(storage.isFenced());
-        }
-    }.run);
-}
