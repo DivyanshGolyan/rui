@@ -290,11 +290,12 @@ test "exhausted retry recovery skips a damaged Session and ends another Session'
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 var sessions: [2]@import("../../change_ring.zig").Id = undefined;
-                inline for (.{ "damaged", "healthy" }, &sessions) |name, *id| {
-                    const session = try configureTestSession(&storage, name ++ "-config");
+                const lanes: u8 = @intCast(storage.lanes().len);
+                inline for (.{ "damaged", "healthy" }, .{ 0, lanes - 1 }, &sessions) |name, home, *id| {
+                    const session = try store_testing.configureTestSessionHomedOn(&storage, home, lanes, name);
                     id.* = session.slice()[0..id.len].*;
                     try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-message", id, "lost");
                     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
