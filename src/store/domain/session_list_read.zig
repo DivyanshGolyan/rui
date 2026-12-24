@@ -69,7 +69,6 @@ pub const list_failures = .{
     .{ list_rows, error.SessionReadFailed },
     .{ changed_ancestors, error.SessionReadFailed },
     .{ descendant_work, error.SessionReadFailed },
-    .{ creator_cycles, error.SessionReadFailed },
     .{ archived_newest_page, error.SessionReadFailed },
     .{ archived_oldest_page, error.SessionReadFailed },
 } ++ report_domain.work_rows_failures;
@@ -407,7 +406,6 @@ pub const Scratch = struct {
     list_rows: ListRows = .{},
     work_rows: report_domain.WorkRows = .{},
     subtree: SubtreeFold = .{},
-    cycles: CreatorCycles = .{},
 };
 
 pub const Reading = struct {
@@ -420,7 +418,6 @@ pub const Reading = struct {
     changed_refs: []const Id = &.{},
     now: u64 = undefined,
     alone: bool = false,
-    bare: bool = false,
     at: usize = 0,
     kept: usize = 0,
     pub const Stage = enum { window, workspace, candidates, page, rows };
@@ -482,7 +479,6 @@ pub const Reading = struct {
         self.deinit();
         self.mode = .all;
         self.alone = false;
-        self.bare = false;
         self.at = 0;
         self.kept = 0;
         const request = self.request;
@@ -550,12 +546,9 @@ pub const Reading = struct {
         subtree.roots = references;
         subtree.totals = rollups;
         subtree.now_ms = now;
-        subtree.failure = null;
-        scratch.cycles = .{};
-        if (references.len != 0 and !self.bare) {
+        if (references.len != 0) {
             const args = try subtreeArgs(request, references);
             a.readEach(descendant_work, args, std.math.maxInt(u64), subtree);
-            a.readEach(creator_cycles, try cycleArgs(references), 1, &scratch.cycles);
         }
         for (references, works) |*reference, *work| work.* = .{ .session = reference };
         try scratch.work_rows.queue(a, works);
@@ -568,14 +561,10 @@ pub const Reading = struct {
         if (try self.keepRows(references)) {
             self.kept += references.len;
             self.at += references.len;
-            self.bare = false;
         } else if (!self.alone) {
             self.alone = true;
-        } else if (!self.bare and !self.scratch.cycles.found) {
-            self.bare = true;
         } else {
             self.at += 1;
-            self.bare = false;
         }
         if (self.at < self.refs().len) return self.rows(a, db);
         if (self.mode == .changed and self.kept < self.refs().len) return self.full(a);
@@ -584,7 +573,6 @@ pub const Reading = struct {
 
     noinline fn keepRows(self: *Reading, references: []const change_ring.Id) !bool {
         const scratch = self.scratch;
-        if (scratch.subtree.failure != null or scratch.cycles.found) return false;
         scratch.work_rows.finish() catch return false;
         scratch.list_rows.finish() catch return false;
         const list = &scratch.list;
@@ -763,45 +751,6 @@ pub const descendant_work = rsql.Read(.{
     .compound = true,
 });
 
-const creator_cycles = rsql.Read(.{
-    .sql = "WITH RECURSIVE creators(origin,creator_ref) AS (" ++
-        "SELECT session.session_ref,session.creator_ref FROM session WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND session.creator_ref IS NOT NULL" ++
-        " UNION SELECT below.origin,session.creator_ref FROM creators below CROSS JOIN session ON session.session_ref=below.creator_ref WHERE session.creator_ref IS NOT NULL) " ++
-        "SELECT origin FROM creators WHERE creator_ref=origin LIMIT 1",
-    .Args = struct {
-        root0: Bounded(change_ring.id_bytes),
-        root1: Bounded(change_ring.id_bytes),
-        root2: Bounded(change_ring.id_bytes),
-        root3: Bounded(change_ring.id_bytes),
-        root4: Bounded(change_ring.id_bytes),
-        root5: Bounded(change_ring.id_bytes),
-        root6: Bounded(change_ring.id_bytes),
-        root7: Bounded(change_ring.id_bytes),
-    },
-    .Row = struct { origin: SessionText },
-    .cardinality = .each,
-    .compound = true,
-});
-
-const CreatorCycles = struct {
-    decoded: creator_cycles.Row = undefined,
-    found: bool = false,
-
-    pub fn visit(self: *CreatorCycles, _: *const creator_cycles.Row) bool {
-        return self.unreadable();
-    }
-
-    pub fn unreadable(self: *CreatorCycles) bool {
-        self.found = true;
-        return false;
-    }
-};
-
-fn cycleArgs(roots: []const change_ring.Id) !creator_cycles.Args {
-    const slots = try page_slots.refSlots(roots);
-    return .{ .root0 = slots[0], .root1 = slots[1], .root2 = slots[2], .root3 = slots[3], .root4 = slots[4], .root5 = slots[5], .root6 = slots[6], .root7 = slots[7] };
-}
-
 fn subtreeArgs(request: *const session_list.ListSessions, roots: []const change_ring.Id) !descendant_work.Args {
     const slots = try page_slots.refSlots(roots);
     return .{
@@ -831,17 +780,13 @@ const SubtreeFold = struct {
     roots: []const change_ring.Id = &.{},
     totals: []Rollup = &.{},
     now_ms: u64 = 0,
-    failure: ?error{ CorruptStore, ActionReadFailed } = null,
 
     pub fn visit(self: *SubtreeFold, row: *const descendant_work.Row) bool {
-        self.fold(row) catch |err| {
-            self.failure = err;
-        };
+        self.fold(row) catch {};
         return true;
     }
 
-    pub fn unreadable(self: *SubtreeFold) bool {
-        self.failure = error.CorruptStore;
+    pub fn unreadable(_: *SubtreeFold) bool {
         return true;
     }
 
@@ -874,7 +819,7 @@ const settings_columns = "session.session_ref,session.archive_seq,session.parent
 const awaiting_join = " LEFT JOIN action_operation awaiting ON awaiting.action_id=(" ++ report_domain.firstApprovalSql("session.session_ref") ++ ") ";
 
 pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.first_pick_columns ++ " FROM session" ++ report_domain.first_admission_join ++
-    report_domain.first_pick_content_join ++ awaiting_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
+    report_domain.first_pick_content_join ++ awaiting_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND session.created_seq>0";
 
 pub const list_rows = rsql.Read(.{
     .sql = page_slots.statement(list_rows_source),
