@@ -68,7 +68,7 @@ test "Session list pages accepted creation order with exact workspace and fixed 
             var token: [protocol.SinceToken.max_bytes]u8 = undefined;
             const since = (protocol.SinceToken{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) }).format(&token);
             var expected_empty: [256]u8 = undefined;
-            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected_empty, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[],\"delta\":\"full\",\"since\":\"{s}\",\"next\":null}}", .{since}), empty);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected_empty, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[],\"left_out\":[],\"delta\":\"full\",\"since\":\"{s}\",\"next\":null}}", .{since}), empty);
             try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 
             var ids: [10]protocol.Bounded(protocol.max_session_bytes) = undefined;
@@ -252,6 +252,10 @@ test "SUI-58 host_retry_work_version" {
             var reversed_row = try testingListRow(&storage, &tmp, session.slice());
             defer reversed_row.deinit();
             try std.testing.expectEqualStrings("retrying", reversed_row.get(&.{ "work", "state", "kind" }).string);
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
+            const waiting = try storage.publishRetryCrossings(31_000, due - 1);
+            try std.testing.expectEqual(@as(?u64, due), waiting.next);
+            try std.testing.expectEqual(waiting.generation + 1, (try storage.publishRetryCrossings(due - 1, due)).generation);
         }
     }.run);
 }
@@ -1183,7 +1187,7 @@ test "Session list changed page round budget holds for a changed root with sixte
     }.run);
 }
 
-test "Session list leaves out a creator cycle under a page root" {
+test "Session list shows every chat of a creator cycle" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1200,12 +1204,12 @@ test "Session list leaves out a creator cycle under a page root" {
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ right.slice(), left.slice() });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ left.slice(), right.slice() });
             const listing = try TestingListing.read(&storage, &tmp, .{});
-            try std.testing.expectEqual(@as(usize, 2), listing.count);
+            try std.testing.expectEqual(@as(usize, 4), listing.count);
         }
     }.run);
 }
 
-test "Session list changed page leaves out a creator cycle among batched seeds beside a healthy chain" {
+test "Session list refresh answers in full when a changed chat is in a creator cycle" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1225,7 +1229,8 @@ test "Session list changed page leaves out a creator cycle among batched seeds b
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &right, &left });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &left, &right });
             const listing = try TestingListing.read(&storage, &tmp, .{ .since = since });
-            try std.testing.expectEqual(@as(usize, 2), listing.count);
+            try std.testing.expectEqual(protocol.ListDelta.full, listing.delta);
+            try std.testing.expectEqual(@as(usize, 4), listing.count);
         }
 
         fn configure(store: *Store, key: []const u8, place: []const u8) !change_ring.Id {

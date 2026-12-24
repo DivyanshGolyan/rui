@@ -7465,6 +7465,38 @@ test "failed child mail captures the parent's new Workspace instructions once" {
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
 }
 
+test "mail whose text is lost or changed is left out and the next chat still gets its message" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    const text = "byte_length=?1";
+    const length = "first /demo".len;
+    inline for (.{ "DELETE FROM content WHERE " ++ text, "UPDATE content SET digest=zeroblob(32) WHERE " ++ text, "UPDATE content SET payload=zeroblob(byte_length) WHERE " ++ text }) |damage| {
+        errdefer std.debug.print("damage: {s}\n", .{damage});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: store_module.Store = undefined;
+        try testing.testingSqliteStore(&storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        const target = try configureSkillTarget(&storage, &tmp);
+        const healthy = try testing.configureTestSession(&storage, "healthy-target");
+        const caller = try store_module.testingConfigurePeerSender(&storage, "pump-sender");
+        const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
+            .{ .id = target.slice(), .text = "first /demo" },
+            .{ .id = healthy.slice(), .text = "second" },
+        });
+        _ = try storage.sendAgentMessage(first, target.slice(), .{});
+        _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, healthy.slice(), .{});
+        try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE " ++ text, .{length}));
+        try testing.handDelete(&storage, damage, .{length});
+        for (0..8) |_| {
+            if (!try storage.pollMail(bindMail, .{})) break;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expect(!storage.isFenced());
+        try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target.slice()}));
+        try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{healthy.slice()}));
+    }
+}
+
 test "message_agent live delivery drains the older pair head and the pump resumes across both boundaries" {
     const testing = store_module.testing;
     const io = std.testing.io;

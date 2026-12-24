@@ -304,7 +304,7 @@ pub fn renderHostDrain(response: protocol.JsonOut, until_unix_ms: u64) !void {
 
 pub fn renderSessionsNotModified(response: protocol.JsonOut, since: protocol.SinceToken) !void {
     var token: [protocol.SinceToken.max_bytes]u8 = undefined;
-    try response.appendShape(protocol.session_list_reply.head ++ protocol.session_list_reply.last_tail, .{ protocol.ListDelta.not_modified, since.format(&token) });
+    try response.appendShape(protocol.session_list_reply.head ++ protocol.session_list_reply.last_tail, .{ protocol.LeftOutJson{ .references = &.{} }, protocol.ListDelta.not_modified, since.format(&token) });
 }
 
 pub fn renderSkillSuggestions(out: protocol.JsonOut, page: *const skill_suggestions.Page) error{BufferTooLarge}!void {

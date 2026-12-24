@@ -80,7 +80,7 @@ pub const Discover = Discovery(false);
 pub const DiscoverHome = Discovery(true);
 
 fn Discovery(comptime directed: bool) type {
-    const addressed = std.fmt.comptimePrint("@octets(target_ref)={d} AND @octets(sender_ref)={d}", .{ session_id.bytes, session_id.bytes });
+    const addressed = rsql.sessionRefSql("target_ref") ++ " AND " ++ rsql.sessionRefSql("sender_ref");
     const columns = "target_ref,sender_ref,outbox_id" ++ (if (directed) ",kind" else "");
     const pairs = rsql.Read(.{
         .compound = true,
@@ -120,7 +120,6 @@ fn Discovery(comptime directed: bool) type {
             }
             var result: Result = .{};
             for (self.rows.slice()) |*row| {
-                if (!session_id.valid(row.target_ref.slice()) or !session_id.valid(row.sender_ref.slice())) continue;
                 const key: ready.Key = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
                 if (result.len > 0 and std.meta.eql(result.keys[result.len - 1], key)) continue;
                 if (directed) result.creating[result.len] = row.creating;
