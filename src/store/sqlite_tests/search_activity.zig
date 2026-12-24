@@ -1160,6 +1160,10 @@ test "a damaged index row leaves out its own message, and later messages stay se
         "UPDATE corpus_publication SET kind=99 WHERE key=1",
         "UPDATE corpus_publication SET kind=-9223372036854775808 WHERE key=1",
         "UPDATE corpus_publication SET position=0 WHERE key=1",
+        "UPDATE corpus_publication SET position=2 WHERE key=1",
+        "UPDATE corpus_publication SET position=3 WHERE key=1",
+        "UPDATE corpus_publication SET key=549755813886 WHERE key=1",
+        "UPDATE corpus_publication SET key=549755813885 WHERE key=1",
         "UPDATE corpus_publication SET key=-1 WHERE key=1",
         "UPDATE corpus_publication SET key=9223372036854775807 WHERE key=1",
         "UPDATE corpus_fts SET field=99 WHERE rowid IN (SELECT rowid FROM corpus_fts ORDER BY rowid LIMIT 1)",
@@ -1177,12 +1181,15 @@ test "a damaged index row leaves out its own message, and later messages stay se
         if (indexed) try std.testing.expect(!try storage.catchUpCorpus());
         try store_testing.sqlite_only.exec(&storage, damage, .{});
         try submitTestMessage(&storage, &tmp, "later", "later", session.slice(), "amber later");
+        try submitTestMessage(&storage, &tmp, "last", "last", session.slice(), "amber last");
         while (try storage.catchUpCorpus()) {}
         const page = try std.testing.allocator.create(api.Page);
         defer std.testing.allocator.destroy(page);
         try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
         try std.testing.expectEqual(.ready, page.status);
-        try std.testing.expectEqual(1, page.count);
+        try std.testing.expectEqual(2, page.count);
+        try std.testing.expectEqualStrings("amber last", page.hits[0].witnesses[0].snippet.slice());
+        try std.testing.expectEqualStrings("amber later", page.hits[1].witnesses[0].snippet.slice());
         try std.testing.expect(page.next == null and !page.catching_up);
         try std.testing.expect(!storage.isFenced());
     };

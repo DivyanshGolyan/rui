@@ -473,8 +473,9 @@ pub fn searchCorpus(self: *Sqlite, source: *const store_core.Entry, request: *co
 const Corpus = struct {
     const stride = search_cursor.stride;
     const last_key = std.math.maxInt(i64) / stride - 1;
-    const key_in_range = std.fmt.comptimePrint("key<={d}", .{last_key});
-    const latest_key = "SELECT max(key) FROM corpus_publication WHERE " ++ key_in_range;
+    const widest_key_gap = "1024";
+    const latest_key = "SELECT tail.key FROM corpus_publication tail WHERE tail.key<=coalesce(corpus_indexed,0)+" ++ widest_key_gap ++
+        " OR EXISTS(SELECT 1 FROM corpus_publication near WHERE near.key<tail.key AND near.key>=tail.key-" ++ widest_key_gap ++ ") ORDER BY tail.key DESC LIMIT 1";
     const wordByte = search_cursor.wordByte;
     const CursorState = search_cursor.Cursor;
     const scan_limit = 128;
@@ -500,7 +501,8 @@ const Corpus = struct {
         std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
         std.debug.assert(kind != .label);
         const stmt = try self.cachedStatic("INSERT INTO corpus_publication(key,session_ref,position,kind) " ++
-            "SELECT 1+max(coalesce(corpus_indexed,0)+(coalesce(corpus_field,0)!=0 OR coalesce(corpus_byte_offset,0)!=0 OR coalesce(corpus_chunk,0)!=0 OR coalesce(corpus_skipping,0)!=0),coalesce((" ++ latest_key ++ "),0)),?1,?2,?3 FROM store WHERE slot=1");
+            "SELECT 1+max(coalesce(corpus_indexed,0)+(coalesce(corpus_field,0)!=0 OR coalesce(corpus_byte_offset,0)!=0 OR coalesce(corpus_chunk,0)!=0 OR coalesce(corpus_skipping,0)!=0),coalesce((" ++ latest_key ++ "),0)),?1,?2,?3 FROM store WHERE slot=1 " ++
+            "ON CONFLICT(session_ref,position) DO UPDATE SET key=excluded.key,kind=excluded.kind");
         defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
         try sqlite.bindU64(stmt, 2, position);
@@ -573,7 +575,7 @@ const Corpus = struct {
             const candidate = (try newest(db, candidate_query, cursor.before)) orelse return;
             cursor.before = candidate.key;
             const hit = &out.hits[out.count];
-            const publication = try metadata(self, .exact, candidate.key) orelse continue;
+            const publication = try metadata(self, candidate.key, candidate.key) orelse continue;
             const item = publication.item orelse continue;
             if (!cursor.start.admits(item.kind, item.archived)) continue;
             hit.session = item.session;
@@ -620,7 +622,7 @@ const Corpus = struct {
         indexer.budget = byte_budget;
         for (0..batch_limit) |_| {
             if (state.indexed == state.latest or indexer.budget == 0) break;
-            const publication = try metadata(self, .next, state.indexed) orelse {
+            const publication = try metadata(self, state.indexed + 1, state.latest) orelse {
                 try removeChunks(self, state.indexed + 1, last_key);
                 state.indexed = state.latest;
                 state.progress = .{};
@@ -769,12 +771,12 @@ const Corpus = struct {
         return .{ .key = @divTrunc(c.sqlite3_column_int64(stmt, 0), stride), .linked = c.sqlite3_column_int(stmt, 1) != 0 };
     }
 
-    fn metadata(self: *Sqlite, comptime select: enum { exact, next }, key: i64) !?Publication {
+    fn metadata(self: *Sqlite, first: i64, last: i64) !?Publication {
         const stmt = try self.cachedStatic("SELECT s.session_ref,s.label,p.position,s.archive_seq IS NOT NULL,p.key,p.kind " ++
-            "FROM corpus_publication p LEFT JOIN session s USING(session_ref) WHERE p.key" ++
-            (if (select == .next) ">?1 AND p." ++ key_in_range ++ " ORDER BY p.key LIMIT 1" else "=?1"));
+            "FROM corpus_publication p LEFT JOIN session s USING(session_ref) WHERE p.key BETWEEN ?1 AND ?2 ORDER BY p.key LIMIT 1");
         defer sqlite.resetCached(stmt);
-        try sqlite.bindI64(stmt, 1, key);
+        try sqlite.bindI64(stmt, 1, first);
+        try sqlite.bindI64(stmt, 2, last);
         if (!try row(stmt)) return null;
         var item: Publication.Item = undefined;
         const readable = try readSession(stmt, &item);
@@ -837,7 +839,8 @@ const Corpus = struct {
         try sqlite.bindI64(stmt, 2, key * stride);
         try sqlite.bindI64(stmt, 3, (key + 1) * stride);
         if (!try row(stmt)) return false;
-        const text = c.sqlite3_column_text(stmt, 0) orelse return false;
+        if (c.sqlite3_column_type(stmt, 0) == c.SQLITE_NULL) return false;
+        const text = c.sqlite3_column_text(stmt, 0) orelse return error.OutOfMemory;
         const length: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
         const field = std.enums.fromInt(api.Field, c.sqlite3_column_int(stmt, 1)) orelse return false;
         const part = c.sqlite3_column_int64(stmt, 2);
