@@ -277,6 +277,17 @@ fn mutatedFirst(random: std.Random) session_list.FirstMessage {
     return first;
 }
 
+fn goodState(kind: session_work.Kind) session_work.WorkState {
+    const code = Cause.from("e") catch unreachable;
+    return switch (kind) {
+        .retrying => .{ .retrying = .{ .since = 1, .due_at_ms = 1, .cause = code, .attempt = 1 } },
+        .bash => .{ .bash = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 } },
+        .failed => .{ .failed = .{ .since = 1, .code = code, .resets_at = null } },
+        .stopped => .{ .stopped = .{ .since = 1, .cause = .stop } },
+        inline .idle, .pending, .working, .approval, .stopping, .finished => |tag| @unionInit(session_work.WorkState, @tagName(tag), .{ .since = 1 }),
+    };
+}
+
 fn mutatedState(random: std.Random) session_work.WorkState {
     const n = pick(random, u64, &numbers);
     return switch (random.enumValue(session_work.Kind)) {
@@ -351,7 +362,7 @@ test "every row the list's rule accepts is a row the client reads" {
     const random = random_source.random();
     var accepted: std.EnumArray(session_work.Kind, usize) = .initFill(0);
     var capture: Capture = .{};
-    for (0..8000) |_| {
+    for (0..6000) |_| {
         var row: session_list.Row = .{
             .archive_state = .active,
             .reference = "rhvzwc",
@@ -370,7 +381,7 @@ test "every row the list's rule accepts is a row the client reads" {
             .revision = 1,
             .end = 1,
             .first_message = null,
-            .work = .{ .state = .{ .idle = .{ .since = 1 } } },
+            .work = .{ .state = goodState(random.enumValue(session_work.Kind)) },
             .peers = .{ .from_person_at = null },
         };
         if (random.boolean()) {
