@@ -588,6 +588,12 @@ pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.Tm
 pub const StoreFork = struct {
     mysql_name: Bounded(39) = .{},
 
+    pub fn openForComparison(case: *const Case, source: *Store, source_tmp: *std.testing.TmpDir, dest: *Store, tmp: *std.testing.TmpDir) !void {
+        try openCurrent(case, source, source_tmp, dest, tmp);
+        errdefer dest.close() catch unreachable;
+        try opening.deriveHeads(source);
+    }
+
     pub fn openCurrent(case: *const Case, source: *Store, source_tmp: *std.testing.TmpDir, dest: *Store, tmp: *std.testing.TmpDir) !void {
         switch (case.engine) {
             .sqlite => _ = try open(case, source, source_tmp, dest, tmp),
@@ -752,7 +758,7 @@ fn editsEffort(comptime sql: []const u8) bool {
 }
 
 fn forgetEffort(storage: *Store) !void {
-    if (storage.queue().owned() or storage.isFenced()) return;
+    if (storage.queue().lockedForTesting() or storage.isFenced()) return;
     try rawExec(storage, "UPDATE session_state SET effort_binding=NULL WHERE effort_binding IS NOT NULL", .{});
 }
 
@@ -847,7 +853,7 @@ const base_operation_backfill = "UPDATE session_state SET context_base_operation
     "AND m.admission_position=session_state.context_base_position AND m.purpose=1 AND m.resolution_code='compacted'),0) WHERE context_base_position<>0 AND context_base_operation=0";
 
 fn rederiveHeads(storage: *Store) !void {
-    if (storage.queue().owned() or storage.isFenced()) return;
+    if (storage.queue().lockedForTesting() or storage.isFenced()) return;
     const active = storage.lanes();
     var seen: [store_core.compiled_lanes]i64 = undefined;
     for (active, seen[0..active.len]) |*lane, *saved| {
@@ -1410,7 +1416,7 @@ pub const ReplyDigest = struct {
     }
 
     fn isCommitCounter(comptime T: type) bool {
-        return T == change_ring.Token or T == change_ring.SessionToken or T == store_core.Store.RetryDeadlineRead or T == @import("../attempt.zig").MessageCutoff or T == @import("../attempt.zig").Watch;
+        return T == change_ring.Token or T == change_ring.SessionToken or T == @import("../attempt.zig").MessageCutoff or T == @import("../attempt.zig").Watch;
     }
 
     fn isSessionText(comptime T: type) bool {

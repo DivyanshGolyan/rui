@@ -350,7 +350,7 @@ class LaneWireCostTest(unittest.TestCase):
         for bucket, count in (holds or {}).items():
             hold_counts[bucket] = count
         slot_words = [n for words in slots for n in words] + [0] * (47 * (64 - len(slots)))
-        words = [rounds, 10 * rounds, commits, inline, calls, query_ms * 1_000_000, *groups, commits, *[0] * 17]
+        words = [rounds, 10 * rounds, commits, inline, calls, query_ms * 1_000_000, *groups, commits, *[0] * (13 if version == 10 else 17)]
         words += [0] * 57 + slot_words + [0] * 7
         words += [index, lanes, wait_ms * 1_000_000, *hold_counts]
         if version in (8, 9):
@@ -486,6 +486,15 @@ class LaneWireCostTest(unittest.TestCase):
         self.assertNotIn('admit_joined', cost['sets'])
         self.assertNotIn('admit_fallbacks', cost['sets'])
         self.assertEqual((cost['sets']['page_joined'], cost['sets']['page_fallbacks']), (5, 1))
+
+    def test_version_10_counts_group_idle_without_pass_reasons(self):
+        before = self.lane(0, 1, version=10)
+        after = bytearray(self.lane(0, 1, groups=[0, 1], rounds=1, version=10))
+        after[73 * 8] = 0
+        after[(73 + 11) * 8] = 1
+        cost = mysql_cost._lane_delta(mysql_cost._unpack(before)[1], mysql_cost._unpack(after)[1])
+        self.assertEqual(cost['commit_causes']['group_idle'], 1)
+        self.assertNotIn('pass_idle', cost['commit_causes'])
 
     def test_a_version_7_parent_and_a_version_8_head_are_both_read(self):
         import tempfile

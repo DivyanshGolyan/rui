@@ -187,9 +187,7 @@ const retry_crossings = rsql.Read(.{
 });
 
 const next_retry_crossing = rsql.Read(.{
-    .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) " ++
-        "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
         "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 " ++
         "ORDER BY o.retry_due_at_ms LIMIT 1",
@@ -199,11 +197,17 @@ const next_retry_crossing = rsql.Read(.{
 });
 
 pub const RetryCrossings = struct {
+    next: next_retry_crossing.Result = null,
     decoded: retry_crossings.Row = undefined,
     touched: change_ring.Touched = .{},
 
     pub fn queue(self: *RetryCrossings, a: anytype, from: u64, now: u64) void {
         a.readEach(retry_crossings, .{ .after = @min(from, now), .through = @max(from, now) }, change_ring.Touched.max + 1, self);
+        a.read(next_retry_crossing, .{ .after = now }, &self.next);
+    }
+
+    pub fn nextDue(self: *const RetryCrossings) u64 {
+        return if (self.next) |row| row.retry_due_at_ms else std.math.maxInt(u64);
     }
 
     pub fn visit(self: *RetryCrossings, row: *const retry_crossings.Row) bool {
@@ -222,12 +226,9 @@ pub const RetryCrossings = struct {
     }
 };
 
-pub fn retryCrossings(a: anytype, from: u64, now: u64, crossings: *RetryCrossings) !?u64 {
-    var next: next_retry_crossing.Result = null;
+pub fn retryCrossings(a: anytype, from: u64, now: u64, crossings: *RetryCrossings) !void {
     crossings.queue(a, from, now);
-    a.read(next_retry_crossing, .{ .after = now }, &next);
     try store_access.runAs(a, error.SessionReadFailed);
-    return if (next) |row| row.retry_due_at_ms else null;
 }
 
 test "retry crossings publish a commit only when a Session crossed its deadline" {

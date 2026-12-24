@@ -90,7 +90,6 @@ pub const names = [_][]const u8{
     "test-sqlite-cache-kib",
     "test-sqlite-cache-spill-off",
     "test-sqlite-diagnostics",
-    "test-suppress-first-control-hint",
     "text",
     "text-file",
     "text-output",

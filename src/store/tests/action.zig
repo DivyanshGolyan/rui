@@ -12,6 +12,9 @@ const content_domain = @import("../domain/content.zig");
 const store_testing = @import("../testing.zig");
 const change_ring = @import("../../change_ring.zig");
 const store_slice = @import("../../store_slice.zig");
+const attempt = @import("../../attempt.zig");
+const DispatchWake = @import("../../DispatchWake.zig");
+const LaneUnit = @import("../lane_unit.zig").Unit;
 const ActionSettlement = action_domain.ActionSettlement;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const ContentReader = content_domain.ContentReader;
@@ -407,7 +410,7 @@ test "stopped action attempt through transition keeps the caller's saving and st
 
 fn settleActionUnit(storage: *Store, item: Store.ActionSettleItem) !ActionSettlement {
     var unit: @import("../lane_unit.zig").Unit = .{ .lane = storage.bindTo(&item.binding.session) };
-    try unit.settleAction(item);
+    try unit.settleAction(item, false);
     while (!unit.advance()) unit.awaitForTesting();
     return unit.completion().action.result;
 }
@@ -4117,7 +4120,7 @@ test "a Bash admission plan's writes joining an open MySQL group carry the ready
             try std.testing.expect(try shared_fixtures.settleLaunchCall(&storage, &tmp, model, action_domain.Capacity.fromFree(0, false), .{}, &input, false) == null);
             _ = try storage.dispatchWork(false, available);
             try std.testing.expect(storage.testingLane().ready.current(storage.recordedGeneration()));
-            const deferral = storage.queue().deferOnThisThread();
+            const deferral = storage.queue().groupForTesting();
             defer deferral.end();
             _ = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
             try std.testing.expect(storage.testingLane().ready.current(storage.recordedGeneration()));
@@ -4181,7 +4184,7 @@ test "L1 a core call's arguments read through readCoreArguments and decodeAgentM
                 var input: action_domain.CoreActionInput = undefined;
                 input.session = sender;
                 {
-                    const deferral = storage.queue().deferOnThisThread();
+                    const deferral = storage.queue().groupForTesting();
                     defer deferral.end();
                     var calls_buffer: [24]u8 = undefined;
                     try settleCallsForTesting(&storage, &tmp, model, try std.fmt.bufPrint(&calls_buffer, "calls-{d}", .{home}), &.{call});
@@ -4240,6 +4243,8 @@ test "a damaged Session's message decline is left out and other core work is sti
 
 test "dispatch work read leaves a damaged Session out and still offers another Session's work" {
     try store_testing.forEachEngine(struct {
+        const Driver = enum { store_changed, store_rebuilt, units };
+        const capacity: action_domain.Capacity = .fromFree(2, true);
         const damages = [_][:0]const u8{
             "DELETE FROM action_operation WHERE session_ref=?1",
             "DELETE FROM session_revision WHERE session_ref=?1",
@@ -4249,6 +4254,7 @@ test "dispatch work read leaves a damaged Session out and still offers another S
             "UPDATE model_call SET session_ref='bad' WHERE session_ref=?1",
             "UPDATE model_call SET turn_id=turn_id+999999 WHERE session_ref=?1",
             "UPDATE action_operation SET action_id=0 WHERE session_ref=?1",
+            "UPDATE model_call SET tool_set_id=tool_set_id+999999 WHERE session_ref=?1",
             "UPDATE model_call SET resolution_code=99 WHERE session_ref=?1",
             "DELETE FROM model_output_item WHERE session_ref=?1",
             "UPDATE model_output_item SET session_ref='bad' WHERE session_ref=?1",
@@ -4267,16 +4273,16 @@ test "dispatch work read leaves a damaged Session out and still offers another S
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
             var failed = false;
-            inline for (damages) |damage| for ([_]bool{ false, true }) |rebuild| {
-                check(case, damage, rebuild) catch |err| {
-                    std.debug.print("{s} rebuild={}: {s}\n", .{ damage, rebuild, @errorName(err) });
+            inline for (damages) |damage| for (std.enums.values(Driver)) |driver| {
+                check(case, damage, driver) catch |err| {
+                    std.debug.print("{s} {t}: {s}\n", .{ damage, driver, @errorName(err) });
                     failed = true;
                 };
             };
             try std.testing.expect(!failed);
         }
 
-        fn check(case: *store_testing.Case, comptime damage: [:0]const u8, rebuild: bool) !void {
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8, driver: Driver) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4289,32 +4295,72 @@ test "dispatch work read leaves a damaged Session out and still offers another S
             try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-input", healthy.slice(), "run");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, binding, "healthy-calls");
-            const capacity: action_domain.Capacity = .fromFree(2, true);
             _ = try storage.dispatchWork(false, capacity);
 
             session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
             defer session_facts.HeadOracle.damaged = null;
             try store_testing.handDelete(&storage, damage, .{damaged.slice()});
-            const lane = storage.bindToRef(healthy.slice());
-            if (rebuild) lane.ready.distrust() else {
-                lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
-                lane.ready.through = 0;
+            var started: Started = .{ .healthy = healthy.slice(), .damaged = damaged.slice() };
+            switch (driver) {
+                .units => for (storage.lanes()) |*lane| try startOnUnit(lane, &started),
+                .store_changed, .store_rebuilt => {
+                    const lane = storage.bindToRef(healthy.slice());
+                    if (driver == .store_rebuilt) lane.ready.distrust() else {
+                        lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+                        lane.ready.through = 0;
+                    }
+                    _ = try storage.dispatchWork(false, capacity);
+                    while (try storage.admitNextActionAttempt(capacity, 30_000, .{})) |next| {
+                        try started.count(next.permit.binding);
+                        _ = try storage.dispatchWork(false, capacity);
+                    }
+                },
             }
-            _ = try storage.dispatchWork(false, capacity);
-            var from_healthy: usize = 0;
-            var from_damaged: usize = 0;
-            while (try storage.admitNextActionAttempt(capacity, 30_000, .{})) |next| {
-                if (std.mem.eql(u8, healthy.slice(), &next.permit.binding.session)) {
-                    from_healthy += 1;
-                } else {
-                    try std.testing.expectEqualStrings(damaged.slice(), &next.permit.binding.session);
-                    from_damaged += 1;
-                }
-                try std.testing.expect(from_healthy <= 2 and from_damaged <= 2);
-                _ = try storage.dispatchWork(false, capacity);
-            }
-            try std.testing.expectEqual(2, from_healthy);
+            try std.testing.expectEqual(2, started.from_healthy);
             try std.testing.expect(!storage.isFenced());
+        }
+
+        const Started = struct {
+            healthy: []const u8,
+            damaged: []const u8,
+            from_healthy: usize = 0,
+            from_damaged: usize = 0,
+
+            fn count(started: *Started, binding: attempt.ActionAttemptBinding) !void {
+                if (std.mem.eql(u8, started.healthy, &binding.session)) {
+                    started.from_healthy += 1;
+                } else {
+                    try std.testing.expectEqualStrings(started.damaged, &binding.session);
+                    started.from_damaged += 1;
+                }
+                try std.testing.expect(started.from_healthy <= 2 and started.from_damaged <= 2);
+            }
+        };
+
+        fn startOnUnit(lane: *store_core.Lane, started: *Started) !void {
+            lane.ready.distrust();
+            var wake = try DispatchWake.init();
+            defer wake.deinit();
+            var unit: LaneUnit = .{ .lane = lane };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            var input: action_domain.ActionExecutionInput = undefined;
+            for (0..16) |_| {
+                if (!lane.current()) {
+                    try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = capacity } }));
+                    while (!unit.advance()) unit.awaitForTesting();
+                    try unit.completion().survey;
+                }
+                if (!try unit.pickBash(.{ .out = &input, .capacity = capacity, .timeout_ms = 30_000 }, .{})) return;
+                while (!unit.advance()) unit.awaitForTesting();
+                const next = try unit.completion().bash orelse continue;
+                try started.count(next.permit.binding);
+                lane.finishAttempt(.of(next.permit.binding), null);
+            }
+            return error.DispatchNeverSettled;
         }
     }.run);
 }
@@ -4374,7 +4420,7 @@ test "a chat that lost one of its reply's calls, or is marked to continue too ea
     }.run);
 }
 
-test "a core call that is gone or cannot be read counts as progress, and another chat's Bash call still starts" {
+test "a core call that is gone or cannot be read gives way at once, and another chat's Bash call still starts" {
     try store_testing.forEachEngine(struct {
         const unreadable: [:0]const u8 = "DELETE FROM session_revision WHERE session_ref=?1";
         const gone: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1";
@@ -4406,9 +4452,8 @@ test "a core call that is gone or cannot be read counts as progress, and another
             lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
             if (rebuild) lane.ready.distrust();
             _ = try storage.dispatchWork(false, capacity);
-            const corrections = storage.readyCorrections();
             try std.testing.expect(try storage.nextCoreWork(capacity) == null);
-            try std.testing.expect(storage.readyCorrections() != corrections);
+            try std.testing.expect(!lane.eligible(.core) and lane.eligible(.bash));
             try std.testing.expectEqual(damage.ptr == unreadable.ptr, lane.ready.leftOut().contains(id));
             _ = try storage.dispatchWork(false, capacity);
             const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?;

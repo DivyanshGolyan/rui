@@ -19,7 +19,6 @@ pub fn open(self: *Store, io: std.Io, database_path: []const u8, selector: []con
 pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8, options: OpenOptions) !void {
     try self.openEngine(io, target, selector, options, @import("mail_pump.zig").driver);
     errdefer self.close() catch {};
-    self.queue().opened();
     try deriveHeads(self);
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
         self.adoptHostTools(.{ .set_id = 0, .verified_builtins = true });
@@ -40,19 +39,8 @@ fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !transit
 }
 
 pub fn deriveHeads(self: *Store) !void {
-    if (self.lanes().len > 1) return deriveHeadsByHome(self);
-    var derived: head_derivation.CheckHeads.Scratch = undefined;
-    var after: change_ring.Id = undefined;
-    var checked: []const u8 = "";
-    while (try self.queue().write(deriveHeadsHeld, self.bind(), .{ checked, &derived })) |last| {
-        after = last;
-        checked = &after;
-    }
-}
-
-fn deriveHeadsByHome(self: *Store) !void {
     const lanes = self.lanes();
-    var derived: head_derivation.CheckHeads.Scratch = undefined;
+    var derived: head_derivation.Scratch = undefined;
     var page: head_derivation.Page = .{};
     var selected: [head_derivation.Page.capacity]rsql.SessionHead = undefined;
     var after: change_ring.Id = undefined;
@@ -74,7 +62,7 @@ pub fn readPage(self: *Store, after: []const u8, page: *head_derivation.Page) !v
     return self.queue().write(readPageHeld, self.bind(), .{ after, page });
 }
 
-pub fn deriveSelected(self: *Store, lane: *store_core.Lane, selected: []const rsql.SessionHead, derived: *head_derivation.CheckHeads.Scratch) !void {
+pub fn deriveSelected(self: *Store, lane: *store_core.Lane, selected: []const rsql.SessionHead, derived: *head_derivation.Scratch) !void {
     return self.queue().write(deriveSelectedHeld, lane, .{ selected, derived });
 }
 
@@ -85,13 +73,9 @@ fn readPageHeld(lane: *store_core.Lane, after: []const u8, page: *head_derivatio
     return entry.finish(store_core.Ordinary.none, transition.run(&entry, head_derivation.ReadPage, &read, .{}));
 }
 
-fn deriveSelectedHeld(lane: *store_core.Lane, selected: []const rsql.SessionHead, derived: *head_derivation.CheckHeads.Scratch) !void {
+fn deriveSelectedHeld(lane: *store_core.Lane, selected: []const rsql.SessionHead, derived: *head_derivation.Scratch) !void {
     for (selected) |*head| if (!lane.homes(&head.ref)) return error.SessionOutsideLane;
     return transition.apply(lane, head_derivation.RepairPage, .{ .selected = selected, .derived = derived }, .{});
-}
-
-fn deriveHeadsHeld(lane: *store_core.Lane, after: []const u8, derived: *head_derivation.CheckHeads.Scratch) !?change_ring.Id {
-    return transition.apply(lane, head_derivation.CheckHeads, .{ .after = after, .derived = derived }, .{});
 }
 
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
