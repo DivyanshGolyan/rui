@@ -246,6 +246,10 @@ pub const Encoder = struct {
                         out.content(1, .json_string_v1);
                         out.literal("\",\"arguments\":\"");
                         out.content(2, .json_string_v1);
+                        if (self.carry.version.declaresTools()) {
+                            out.literal("\",\"namespace\":\"");
+                            out.content(0, .json_string_v1);
+                        }
                         out.literal("\"");
                     },
                 }
@@ -833,7 +837,7 @@ fn valueEnd(reader: *const json.Reader, kind: json.Kind) u64 {
 const max_word_bytes = 256;
 
 const Judge = struct {
-    client_clock: bool,
+    version: Version,
     source: enum { assistant_response, compaction, terminal },
     base: u64,
     id: ?Range,
@@ -1098,7 +1102,8 @@ const Judge = struct {
         };
     }
 
-    fn reset(self: *Judge, operation: ?codec_abi.Operation) void {
+    fn reset(self: *Judge, version: Version, operation: ?codec_abi.Operation) void {
+        self.version = version;
         self.source = if (operation) |op| switch (op) {
             .assistant_response => .assistant_response,
             .compaction => .compaction,
@@ -1106,7 +1111,6 @@ const Judge = struct {
         self.base = 0;
         self.id = null;
         self.call = @splat(.{ .start = 0, .length = 0 });
-        self.client_clock = false;
         self.depth = 0;
         self.ignored = 0;
         self.result = .{};
@@ -1176,7 +1180,7 @@ const Judge = struct {
                     value.word = Word.of(reader);
                     if (self.depth != 0 and self.frames[self.depth - 1].key == .effort) {
                         const word = reader.text() orelse "";
-                        if (!self.client_clock or !std.mem.eql(u8, word, "disabled"))
+                        if (!self.version.codec().clientClock() or !std.mem.eql(u8, word, "disabled"))
                             value.effort = replayed(effortAtTop(std.meta.stringToEnum(codec_abi.Effort, word))) orelse .other;
                     }
                 }
@@ -1348,13 +1352,13 @@ const Judge = struct {
                             .true_value => return error.UnsupportedAsyncCall,
                             else => return error.InvalidJsonLiteral,
                         }
-                        const local = self.client_clock and (try rules.get(.name)).is(.curr_time);
+                        const local = self.version.codec().clientClock() and (try rules.get(.name)).is(.curr_time);
                         if (local and !(try rules.get(.namespace)).is(.clock)) return error.UnsupportedCallControl;
                         inline for (.{ .namespace, .encrypted_function_args }) |name| {
                             const value = try rules.get(name);
                             switch (value.shape) {
                                 .absent, .null_value => {},
-                                .string => if (value.length != 0 and !(name == .namespace and local)) return error.UnsupportedCallControl,
+                                .string => if (value.length != 0 and !(name == .namespace and (local or self.version.declaresTools()))) return error.UnsupportedCallControl,
                                 else => return error.ExpectedJsonString,
                             }
                         }
@@ -1516,7 +1520,7 @@ const Named = struct {
 };
 
 pub const Stream = struct {
-    client_clock: bool = false,
+    version: Version,
     operation: codec_abi.Operation,
     completed: bool,
     done_marker: bool,
@@ -1526,7 +1530,7 @@ pub const Stream = struct {
 pub fn begin(version: Version, operation: codec_abi.Operation) Stream {
     return .{
         .operation = operation,
-        .client_clock = version.codec().clientClock(),
+        .version = version,
         .completed = false,
         .done_marker = false,
         .cut_item = false,
@@ -1552,7 +1556,7 @@ pub const InterpretScratch = struct {
     judge: Judge,
     failed: codec_abi.Failed,
 
-    fn init(self: *InterpretScratch, operation: codec_abi.Operation) void {
+    fn init(self: *InterpretScratch, version: Version, operation: codec_abi.Operation) void {
         self.type = null;
         self.path = @splat(.other);
         self.in_item = false;
@@ -1560,7 +1564,7 @@ pub const InterpretScratch = struct {
             for (values) |*member| member.count = 0;
         }
         self.details_reason.count = 0;
-        self.judge.reset(operation);
+        self.judge.reset(version, operation);
         self.failed = .{ .reason = .reported_provider_failure, .refusal = null, .report = .{ .code = null, .message = null } };
     }
 
@@ -1685,8 +1689,7 @@ fn failedOf(scratch: *const InterpretScratch, err: Failure) codec_abi.Failed {
 const Verdict = @FieldType(codec_abi.Event, "what");
 
 fn verdict(stream: *Stream, scratch: *InterpretScratch, data: []const u8, at: *codec_abi.At) Failure!Verdict {
-    scratch.init(stream.operation);
-    scratch.judge.client_clock = stream.client_clock;
+    scratch.init(stream.version, stream.operation);
     if (std.mem.eql(u8, data, "[DONE]")) {
         if (!stream.completed or stream.done_marker) return error.ContradictoryProviderOutput;
         stream.done_marker = true;
@@ -1918,7 +1921,7 @@ pub fn nextMember(version: Version, data: []const u8, cursor: *codec_abi.Cursor)
     while (true) switch (cursor.scope) {
         .item => {
             const member = nextKey(data, &cursor.offset) orelse return null;
-            switch (itemMember(data, cursor, &member)) {
+            switch (itemMember(version, data, cursor, &member)) {
                 .parts => |array| {
                     cursor.scope = .array;
                     cursor.array = array;
@@ -1995,8 +1998,8 @@ fn slice(data: []const u8, range: Range) []const u8 {
     return data[@intCast(range.start)..][0..@intCast(range.length)];
 }
 
-fn itemMember(data: []const u8, cursor: *const codec_abi.Cursor, member: *const ObjectMember) union(enum) { neutral, bag, parts: codec_abi.PartArray } {
-    const Name = enum { type, created_by, role, phase, content, summary, name, call_id, arguments };
+fn itemMember(version: Version, data: []const u8, cursor: *const codec_abi.Cursor, member: *const ObjectMember) union(enum) { neutral, bag, parts: codec_abi.PartArray } {
+    const Name = enum { type, created_by, role, phase, content, summary, name, call_id, arguments, namespace };
     const name = json.decodedTag(Name, slice(data, member.key)) orelse return .bag;
     if (name == .type or name == .created_by) return .neutral;
     const array: codec_abi.PartArray = switch (cursor.kind) {
@@ -2013,6 +2016,7 @@ fn itemMember(data: []const u8, cursor: *const codec_abi.Cursor, member: *const 
         },
         .function_call => return switch (name) {
             .name, .call_id, .arguments => .neutral,
+            .namespace => if (version.declaresTools()) .neutral else .bag,
             else => .bag,
         },
         .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => return .bag,
@@ -2148,9 +2152,8 @@ fn partKind(kind: codec_abi.OutputKind, array: codec_abi.PartArray, word: ?Word)
 
 noinline fn terminalOf(version: Version, data: []const u8, whole: Range) Failure!codec_abi.Member {
     var judge: Judge = undefined;
-    judge.reset(null);
+    judge.reset(version, null);
     judge.base = whole.start;
-    judge.client_clock = version.codec().clientClock();
     var reader: json.Reader = undefined;
     try reader.read(slice(data, whole), &judge);
     const kind = try judge.identity();
@@ -2629,7 +2632,7 @@ test "only a client clock response accepts a clock call and it requires the exac
     const Case = struct { version: Version = .client_clock, operation: codec_abi.Operation = .assistant_response, event: []const u8, failure: ?codec_abi.Reason = null };
     for ([_]Case{
         .{ .event = clock },
-        .{ .event = clock, .version = .two, .failure = invalid },
+        .{ .event = clock, .version = .one, .failure = invalid },
         .{ .event = flat, .version = .two },
         .{ .event = flat, .failure = invalid },
         .{ .event = head ++ "\"curr_time\",\"namespace\":\"other\"}}", .failure = invalid },
@@ -2646,6 +2649,43 @@ test "only a client clock response accepts a clock call and it requires the exac
             try std.testing.expect(result.what == .item);
             try std.testing.expectEqual(codec_abi.OutputKind.function_call, result.what.item.kind);
         }
+    }
+}
+
+test "a function call may name a namespace only where the request declares the tools" {
+    const head = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"c\",\"status\":\"completed\",\"call_id\":\"k\",\"arguments\":\"{}\",\"name\":";
+    const Case = struct { event: []const u8, plain: bool = false, declared: bool = false };
+    for ([_]Case{
+        .{ .event = head ++ "\"bash\"}}", .plain = true, .declared = true },
+        .{ .event = head ++ "\"bash\",\"namespace\":null}}", .plain = true, .declared = true },
+        .{ .event = head ++ "\"bash\",\"namespace\":\"\"}}", .plain = true, .declared = true },
+        .{ .event = head ++ "\"bash\",\"namespace\":\"bash\"}}", .declared = true },
+        .{ .event = head ++ "\"bash\",\"namespace\":\"other\"}}", .declared = true },
+    }) |case| for (std.enums.values(Version)) |version| {
+        var stream = begin(version, .assistant_response);
+        const result = interpretEvent(&stream, &testing_scratch, case.event);
+        if (if (version.declaresTools()) case.declared else case.plain) {
+            try std.testing.expect(result.what == .item);
+        } else {
+            try std.testing.expect(result.what == .failed);
+            try std.testing.expectEqual(codec_abi.Reason.unsupported_call_control, result.what.failed.reason);
+        }
+    };
+}
+
+const encoding_steps = @import("encoding_steps.zig");
+
+test "a replayed function call names its own namespace only where the request declares the tools" {
+    const call = encoding_steps.step(.{ .output_open = .{ .kind = .function_call, .phase = .unphased, .omit_reasoning_text = false } }, 0b111, .{ "bash", "k", "{}" });
+    const plain = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"k\",\"arguments\":\"{}\"";
+    for (std.enums.values(Version)) |version| {
+        var bytes: [256]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&bytes);
+        var encoder: Encoder = .{ .carry = initial(version, null) };
+        try encoding_steps.encodeSteps(&encoder, &.{call}, &writer);
+        const written = writer.buffered();
+        const item = written[std.mem.indexOfScalar(u8, written, '{').?..];
+        try std.testing.expectEqualStrings(if (version.declaresTools()) plain ++ ",\"namespace\":\"bash\"" else plain, item);
     }
 }
 
