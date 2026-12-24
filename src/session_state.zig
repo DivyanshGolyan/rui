@@ -377,32 +377,32 @@ pub const detail = struct {
     }
 
     const Stored = struct {
-        v: u64,
+        v: u63,
         tree: bool = false,
-        open_actions: u64 = 0,
-        unattempted: u64 = 0,
-        queue: ?[8]?u64 = null,
-        pending: ?[4]u64 = null,
+        open_actions: u63 = 0,
+        unattempted: u63 = 0,
+        queue: ?[8]?u63 = null,
+        pending: ?[4]u63 = null,
         at_base: bool = false,
-        open: ?struct { u64, u64, u64, u64, bool, bool, bool, bool, ?u64, ?struct { []const u8, ?u64, u64, u64, u64, u64, u64 } } = null,
+        open: ?struct { u63, u63, u63, u63, bool, bool, bool, bool, ?u63, ?struct { []const u8, ?u63, u63, u63, u63, u63, u63 } } = null,
         turn: ?struct {
-            id: u64,
-            first_admission: u64,
-            input_cutoff: u64,
-            operation: u64,
+            id: u63,
+            first_admission: u63,
+            input_cutoff: u63,
+            operation: u63,
             continues: bool,
             selected: bool,
             retry_start: bool,
             responded: bool,
-            admitted_at: ?u64 = null,
+            admitted_at: ?u63 = null,
             current: ?struct {
                 resolution: []const u8,
-                retry_due_at_ms: ?u64 = null,
-                attempt: u64,
-                proposals: u64,
-                calls: u64,
-                unanswered: u64,
-                unbound: u64,
+                retry_due_at_ms: ?u63 = null,
+                attempt: u63,
+                proposals: u63,
+                calls: u63,
+                unanswered: u63,
+                unbound: u63,
             } = null,
         } = null,
     };
@@ -450,11 +450,11 @@ pub const detail = struct {
                 } else null,
             };
         }
-        if (stored.turn) |turn| state.turn = .{
+        if (stored.turn) |turn| state.turn = if (turn.id == 0 or turn.operation == 0 or turn.first_admission == 0 or turn.first_admission > turn.input_cutoff) return null else .{
             .id = turn.id,
             .first_admission = turn.first_admission,
             .input_cutoff = turn.input_cutoff,
-            .admitted = turn.admitted_at,
+            .admitted = if (turn.admitted_at) |at| at else null,
             .facts = .{
                 .operation = turn.operation,
                 .continues = turn.continues,
@@ -464,7 +464,7 @@ pub const detail = struct {
                 .current = if (turn.current) |current| .{
                     .own = true,
                     .resolution = resolutionOf(current.resolution) orelse return null,
-                    .retry_due_at_ms = current.retry_due_at_ms,
+                    .retry_due_at_ms = if (current.retry_due_at_ms) |due| due else null,
                     .attempt_ordinal = current.attempt,
                     .proposals = current.proposals,
                     .calls = current.calls,
@@ -926,11 +926,11 @@ test "every state survives its detail, and text of another version or shape is n
     states[1].turn.?.facts.continues = true;
     states[1].turn.?.facts.selected = true;
     states[2].turn.?.facts.current = null;
-    states[5].open_actions = std.math.maxInt(u64);
+    states[5].open_actions = std.math.maxInt(i64);
     states[5].turn.?.facts.current.?.retry_due_at_ms = null;
     states[7].open_actions = 2;
     states[7].unattempted = 1;
-    states[7].queue = .{ .first = 9, .last = std.math.maxInt(u64), .at = .{ .first = 4, .earliest = 2 } };
+    states[7].queue = .{ .first = 9, .last = std.math.maxInt(i64), .at = .{ .first = 4, .earliest = 2 } };
     states[7].turn.?.admitted = 3;
     states[6].tree = true;
     states[7].turn.?.facts.current.?.retry_due_at_ms = 1_800_000_000_000;
@@ -939,7 +939,7 @@ test "every state survives its detail, and text of another version or shape is n
         try std.testing.expectEqual(@as(?State, state), detail.decode(text.slice()));
     }
     try std.testing.expectEqualStrings(detail.idle_text, detail.encode(.idle).slice());
-    const most = std.math.maxInt(u64);
+    const most = std.math.maxInt(i64);
     const widest: State = .{ .at_base = true, .pending = .{ .instructions = most, .instructions_bytes = most, .agents_md = most, .agents_md_bytes = most }, .tree = true, .open_actions = most, .unattempted = most, .queue = .{ .first = most, .last = most, .skills = most, .weight = .{ .bytes = most, .parts = most, .skill_bytes = most }, .at = .{ .first = most, .earliest = most } }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .admitted = most, .facts = .{
         .operation = most,
         .continues = false,
@@ -958,9 +958,16 @@ test "every state survives its detail, and text of another version or shape is n
         "{\"v\":3,\"queue\":[1,2,0,0,0,0,1,null]}",
         "{\"v\":3,\"queue\":[0,3,0,0,0,0,null,null]}",
         "{\"v\":3,\"queue\":[4,3,0,0,0,0,null,null]}",
+        "{\"v\":3,\"queue\":[1,9223372036854775808,0,0,0,0,null,null]}",
+        "{\"v\":3,\"open\":[0,3,4,40,false,false,false,false,null,null]}",
+        "{\"v\":3,\"open\":[5,0,4,40,false,false,false,false,null,null]}",
+        "{\"v\":3,\"open\":[5,4,3,40,false,false,false,false,null,null]}",
+        "{\"v\":3,\"open\":[5,3,9223372036854775808,40,false,false,false,false,null,null]}",
+        "{\"v\":3,\"open\":[5,3,4,0,false,false,false,false,null,null]}",
         "{\"v\":3,\"queue\":{\"first\":1,\"last\":2}}",
         "{\"v\":3,\"extra\":1}",
         "{\"v\":3,\"open_actions\":-1}",
+        "{\"v\":3,\"open_actions\":9223372036854775808}",
         "{\"v\":3,\"turn\":{\"id\":5}}",
         "{\"v\":3,\"turn\":{\"id\":5,\"first_admission\":3,\"input_cutoff\":4,\"operation\":40,\"continues\":false,\"selected\":false,\"retry_start\":false,\"responded\":false,\"current\":{\"resolution\":\"shrug\",\"attempt\":1,\"proposals\":0,\"calls\":0,\"unanswered\":0,\"unbound\":0}}}",
     };

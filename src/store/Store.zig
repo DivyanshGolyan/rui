@@ -2374,6 +2374,7 @@ pub const Store = struct {
     }
 
     pub fn admitModelBatch(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions) !usize {
+        comptime std.debug.assert(@import("builtin").is_test);
         batch.len = 0;
         var completion: Queue.Completion = .rejected;
         errdefer if (completion == .rejected) discardAdmissions(batch, start);
@@ -2797,6 +2798,7 @@ pub const Store = struct {
     }
 
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
         std.debug.assert(admissions.outs.len != 0 and admissions.outs.len <= transition.cohort_max);
         defer admissions.chosen = null;
         while (true) {
@@ -3447,6 +3449,7 @@ pub const Store = struct {
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
+        comptime std.debug.assert(@import("builtin").is_test);
         const order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.core});
         for (order.lanes[0..order.len]) |index| {
             const lane = &self.lanes()[index];
@@ -3721,6 +3724,7 @@ pub const Store = struct {
     };
 
     pub fn admitRetryBatch(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions) !usize {
+        comptime std.debug.assert(@import("builtin").is_test);
         batch.len = 0;
         var route: RetryRoute = .{};
         var completion: Queue.Completion = .rejected;

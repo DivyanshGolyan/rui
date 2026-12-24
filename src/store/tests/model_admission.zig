@@ -4259,10 +4259,10 @@ test "a Turn never continues for a queued message whose row is gone or taken" {
 
 test "a connection leaves out damaged chats instead of picking them forever, and still starts a healthy one" {
     try store_testing.forEachEngine(struct {
-        const Chat = enum { lost_continuation, lost_open_turn, lost_answered_turn, last_position };
+        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, last_position };
 
         fn run(case: *store_testing.Case) !void {
-            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
+            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{.numberless_turn}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
         }
 
         fn prepare(storage: *Store, tmp: *std.testing.TmpDir, chat: Chat) !Session {
@@ -4276,7 +4276,7 @@ test "a connection leaves out damaged chats instead of picking them forever, and
                 try shared_fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
                 return session;
             }
-            try settleCallsForTesting(storage, tmp, binding, name, &.{.{ .item_id = "item", .name = if (chat == .lost_continuation) "absent" else "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" }});
+            try settleCallsForTesting(storage, tmp, binding, name, &.{.{ .item_id = "item", .name = if (chat == .lost_open_turn) "bash" else "absent", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" }});
             if (chat == .lost_open_turn) try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
             return session;
         }
@@ -4285,16 +4285,17 @@ test "a connection leaves out damaged chats instead of picking them forever, and
             switch (chat) {
                 .lost_open_turn, .lost_answered_turn => try store_testing.handDelete(storage, "DELETE FROM turn WHERE session_ref=?1", .{session.slice()}),
                 .last_position => try store_testing.handDelete(storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
-                .lost_continuation => {
+                .lost_continuation, .numberless_turn => {
                     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
                     defer arena.deinit();
-                    const head = (try store_testing.headForTesting(storage, arena.allocator(), session.slice())).?;
-                    var saved = head;
-                    for ([_][2][]const u8{ .{ ",true,false,false,true,", ",false,false,false,true," }, .{ ",0,0]]", ",1,0]]" } }) |change| {
-                        try std.testing.expectEqual(1, std.mem.count(u8, saved, change[0]));
-                        saved = try std.mem.replaceOwned(u8, arena.allocator(), saved, change[0], change[1]);
+                    const detail = @import("../../session_state.zig").detail;
+                    var state = detail.decode((try store_testing.headForTesting(storage, arena.allocator(), session.slice())).?).?;
+                    const turn = &state.turn.?;
+                    if (chat == .numberless_turn) turn.first_admission = 0 else {
+                        turn.facts.continues = false;
+                        turn.facts.current.?.unanswered = 1;
                     }
-                    try store_testing.writeHeadForTesting(storage, session.slice(), saved);
+                    try store_testing.writeHeadForTesting(storage, session.slice(), detail.encode(state).slice());
                 },
             }
         }
