@@ -221,7 +221,7 @@ fn markContinuation(storage: *Store, session: []const u8) !void {
     try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&buffer, "UPDATE session_state SET turn_continues=1,detail=replace(detail,'\"continues\":false','\"continues\":true') WHERE session_ref='{s}'", .{session}, 0));
 }
 
-test "a Host's first survey reads every open Turn's continuation marker" {
+test "a Host's first survey leaves out an open Turn marked to continue too early" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;

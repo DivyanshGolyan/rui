@@ -1033,7 +1033,14 @@ pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !v
 
 pub fn refusesDamage(storage: *Store, comptime sql: [:0]const u8) bool {
     if (storage.kind() == .sqlite) return false;
-    return comptime std.mem.startsWith(u8, sql, "UPDATE session SET provider='") or std.mem.startsWith(u8, sql, "UPDATE session_state SET detail='");
+    return comptime for ([_][]const u8{
+        "UPDATE session SET provider='",
+        "UPDATE session_state SET detail='",
+        "UPDATE model_output_item SET field_metadata=",
+        "UPDATE content SET digest=",
+    }) |refused| {
+        if (std.mem.startsWith(u8, sql, refused)) break true;
+    } else false;
 }
 
 pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NULL,call_id_content_id=NULL," ++

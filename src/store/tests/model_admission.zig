@@ -1559,6 +1559,7 @@ test "the dispatch work read leaves out a Session whose blocked Operations are m
                 }
                 try std.testing.expect(!storage.isFenced());
                 try expectNoModelWork(&storage);
+                try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
             }
         }
     }.run);

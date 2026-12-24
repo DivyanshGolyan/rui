@@ -7764,7 +7764,7 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
 
-test "stop delivery fences dispatch on a damaged frame and still fences after restart" {
+test "stop delivery leaves out a damaged frame and tries it again after restart" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
@@ -7778,20 +7778,22 @@ test "stop delivery fences dispatch on a damaged frame and still fences after re
     const stop = try store_module.testingCompleteSessionStop("stop-conflict", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     try testing.exec(&storage, "UPDATE session_mail SET inline_value=X'020000' WHERE kind='stop'", .{});
-    try expectDeliveryFence(&storage);
+    try expectDeliveryLeftOut(&storage);
     try storage.close();
     try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
-    try expectDeliveryFence(&storage);
+    try expectDeliveryLeftOut(&storage);
 }
 
-fn expectDeliveryFence(storage: *store_module.Store) !void {
+fn expectDeliveryLeftOut(storage: *store_module.Store) !void {
     var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    try std.testing.expectError(error.Fence, native.pollMail());
-    try std.testing.expect(!host.lifecycle.launchAllowed());
+    while (try native.pollMail()) {}
+    try std.testing.expect(host.lifecycle.launchAllowed());
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(storage, "SELECT count(*) FROM session_mail WHERE kind='stop'", .{}));
 }
 
 test "failed admission releases its reservation and fences the Store and dispatch" {
