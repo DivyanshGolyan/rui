@@ -53,6 +53,20 @@ class LocalMerge:
     tree: str | None = None
 
 
+def merge_pair(main_sha, head, cwd=None, timeout=10):
+    try:
+        merge = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", main_sha, head],
+                               cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return LocalMerge("unavailable")
+    if merge.returncode == 1:
+        return LocalMerge("conflict")
+    tree = merge.stdout.strip()
+    if merge.returncode == 0 and COMMIT.fullmatch(tree):
+        return LocalMerge("clean", tree)
+    return LocalMerge("unavailable")
+
+
 def local_merge_trees(main_sha, candidates):
     candidates = {number: head for number, head in candidates.items()
                   if type(number) is int and COMMIT.fullmatch(head)}
@@ -73,17 +87,7 @@ def local_merge_trees(main_sha, candidates):
         number, head = candidate
         if fetched.get(str(number)) != head:
             return LocalMerge("moved")
-        try:
-            merge = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", main_sha, head],
-                                   capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            return LocalMerge("unavailable")
-        if merge.returncode == 1:
-            return LocalMerge("conflict")
-        tree = merge.stdout.strip()
-        if merge.returncode == 0 and COMMIT.fullmatch(tree):
-            return LocalMerge("clean", tree)
-        return LocalMerge("unavailable")
+        return merge_pair(main_sha, head)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         return dict(zip(candidates, pool.map(merge_one, candidates.items()), strict=True))

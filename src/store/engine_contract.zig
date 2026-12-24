@@ -839,7 +839,7 @@ fn planRetries(case: *store_testing.Case) !void {
         try std.testing.expectEqualSlices(usize, &.{0}, selected.slice());
         const failed = @intFromBool(faults == 2);
         if (failed == 1) {
-            const expected = if (kind == .count) error.SetCountMiss else error.StatementFailed;
+            const expected = if (kind == .count) error.SetCountMiss else error.ValueRefused;
             try std.testing.expectEqual(expected, answers[0].verdict.failed);
             try std.testing.expect(answers[0].effect == null);
         }
