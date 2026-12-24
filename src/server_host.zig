@@ -717,7 +717,7 @@ pub const Probes = struct {
         if (!self.hooks.phase_trace) return;
         if (publication.*) |*value| value.record(trace.slice());
         if (self.hooks.observation_plan == .mixed_timing and self.observation != null) return;
-        if (!stderr.tryAcquire()) {
+        if (!self.acquireTrace()) {
             self.trace_lost.store(true, .release);
             return;
         }
@@ -737,6 +737,15 @@ pub const Probes = struct {
             return;
         };
         if (!stderr.writeHeld(trace.slice())) self.trace_lost.store(true, .release);
+    }
+
+    fn acquireTrace(self: *Probes) bool {
+        const attempts = 20;
+        for (0..attempts) |_| {
+            if (stderr.tryAcquire()) return true;
+            self.io.sleep(.fromMicroseconds(100), .awake) catch return false;
+        }
+        return false;
     }
 
     pub fn noteUnprocessedCompletions(self: *Probes, count: u64) bool {
