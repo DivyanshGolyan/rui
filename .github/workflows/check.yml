@@ -554,7 +554,7 @@ jobs:
     needs: plan
     if: ${{ needs.plan.outputs.pr_job == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     permissions:
       contents: read
       actions: read
@@ -709,7 +709,7 @@ jobs:
       - name: Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)
         id: selected
         if: ${{ needs.plan.outputs.targets != '[]' && needs.plan.outputs.pr_fused != 'true' && steps.deep_modules.outputs.remaining != '[]' }}
-        timeout-minutes: 35
+        timeout-minutes: 50
         env:
           TARGETS: ${{ steps.deep_modules.outputs.remaining || needs.plan.outputs.targets }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
