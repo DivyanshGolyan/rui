@@ -485,9 +485,9 @@ pub const Providers = struct {
     }
 
     pub fn serving(self: *const Providers, name: connection.Name, codec: connection.Codec) error{ SessionDamaged, IncompatibleConnection }!*const Served {
-        const served = self.get(name) orelse return error.SessionDamaged;
-        _ = try served.requestUrl(codec);
-        return served;
+        const found = self.get(name) orelse return error.SessionDamaged;
+        _ = try found.requestUrl(codec);
+        return found;
     }
 
     pub fn any(self: *const Providers) bool {
