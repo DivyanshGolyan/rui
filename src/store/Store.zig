@@ -6371,7 +6371,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
             const scratch = t.scratch;
             const selection = &scratch.selection;
             switch (ran orelse return t.pick(r, .pick)) {
-                .refresh => try t.lane.destination().settle(&scratch.refresh, t.lane.host.servedSet()),
+                .refresh => t.lane.destination().settle(&scratch.refresh, t.lane.host.servedSet()),
                 .pick, .retry, .fallback => {
                     if (t.picks) |chosen| t.missed = chosen.missed(selection.ready, selection.declined);
                     if (!t.missed.any()) return .{ .done = try selection.selected(runner) };

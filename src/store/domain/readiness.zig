@@ -1300,9 +1300,9 @@ test "interleaved readiness reads keep their own heads and Actions when settled 
     try right.head(two, 22);
     try left.action(one, 33);
     try right.action(two, 44);
-    try onlyHome(&second).settle(&stale, &served);
+    onlyHome(&second).settle(&stale, &served);
     try std.testing.expect(first.current(0));
-    try onlyHome(&first).settle(&catch_up, &served);
+    onlyHome(&first).settle(&catch_up, &served);
     try std.testing.expect(first.current(1) and second.current(7));
     try PendingRows.expectPicks(&first, one, 11, 33);
     try PendingRows.expectPicks(&second, two, 22, 44);
@@ -1476,7 +1476,7 @@ test "L1 S2a a local catch-up reads only the ring visits its home owns" {
     try std.testing.expectEqualSlices(u8, &owned, &reading.sessions[0]);
     try rows.head(owned, 11);
     try rows.action(owned, 33);
-    try local.settle(&catch_up, &served);
+    local.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 5), ready.through);
     try PendingRows.expectPicks(&ready, owned, 11, 33);
 }
@@ -1494,7 +1494,7 @@ test "L1 S2a a local catch-up over only foreign changes reads nothing and moves 
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
     var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
     try std.testing.expectEqual(@as(usize, 0), catch_up.sessions.len);
-    try local.settle(&catch_up, &served);
+    local.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 3), ready.through);
     try std.testing.expectEqual(@as(usize, 0), ready.modelsReady());
 }
@@ -1550,8 +1550,8 @@ test "L1 S2a singleton catch-ups over different homes keep their own heads and A
     try right.head(two, 22);
     try left.action(one, 33);
     try right.action(two, 44);
-    try home_one.settle(&other, &served);
-    try home_zero.settle(&catch_up, &served);
+    home_one.settle(&other, &served);
+    home_zero.settle(&catch_up, &served);
     try PendingRows.expectPicks(&first, one, 11, 33);
     try PendingRows.expectPicks(&second, two, 22, 44);
 }
