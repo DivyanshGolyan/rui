@@ -35,6 +35,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
     if event_name != 'pull_request' or promotion:
         p['policy_skips'] = []
     ready_pr = event_name == 'pull_request' and not draft_run
+    compile_instead = p.get('compile_instead', []) if ready_pr else []
     focused_diagnostic = event_name == 'workflow_dispatch' and not (full_selection or promotion or compile_only)
     quarantine = ('promotion' if promotion
                   else 'admission' if p['retry'] else 'off')
@@ -64,6 +65,9 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p['typecheck_macos'] = False
         p['retry'] = False
     elif ready_pr:
+        if compile_instead:
+            p['fast_targets'] = [target for target in p['fast_targets'] if target == 'deep-modules']
+            p['reasons'] = ['Generated statement table alone: compile rui and the unit binaries, run deep-modules and no suite']
         p['carried'] = sorted(set(carried) & set(p['fast_targets']))
         p['targets'] = [target for target in p['fast_targets'] if target not in p['carried']]
         p['native_targets'] = []
@@ -101,6 +105,8 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
     if pr_job and p.get('unit_compile_required', False):
         if not {'test', 'check', 'check-full'} & set(compile_targets):
             compile_targets = sorted(set(compile_targets) | {'test'})
+    if compile_instead:
+        compile_targets = sorted(set(compile_targets) | set(compile_instead))
     p['linux_compile_targets'] = compile_targets
     live_mysql = pr_job and bool(p.get('mysql_migration', False)) and 'test-store' in p['targets']
     pr_fused = (ready_pr and pr_job and bool(p['targets']) and compile_targets == p['targets']
