@@ -29,15 +29,16 @@ type (
 		BeginNs int64  `json:"begin_ns"`
 	}
 	measuredMsg struct {
-		Type       string    `json:"type"`
-		Level      int       `json:"level"`
-		Agents     int       `json:"agents"`
-		BeginNs    int64     `json:"begin_ns"`
-		EndNs      int64     `json:"end_ns"`
-		Calls      int       `json:"calls"`
-		IdealCalls int       `json:"ideal_calls"`
-		Rows       string    `json:"rows"`
-		Health     healthOut `json:"health"`
+		Type         string    `json:"type"`
+		Level        int       `json:"level"`
+		Agents       int       `json:"agents"`
+		BeginNs      int64     `json:"begin_ns"`
+		EndNs        int64     `json:"end_ns"`
+		Calls        int       `json:"calls"`
+		IdealCalls   int       `json:"ideal_calls"`
+		StoppedEarly bool      `json:"stopped_early,omitempty"`
+		Rows         string    `json:"rows"`
+		Health       healthOut `json:"health"`
 	}
 )
 
@@ -174,7 +175,7 @@ func (d *driver) closeWindow(e core.Measured) {
 	sampled.finish()
 	rows, messages, users := d.lv.snapshot(e.BeginNs, e.EndNs)
 	msg := measuredMsg{Type: "measured", Level: e.Level, Agents: e.Agents, BeginNs: e.BeginNs, EndNs: e.EndNs,
-		IdealCalls: e.IdealCalls, Rows: fmt.Sprintf("levels/%d-%d.ndjson", e.Level, e.Repeat)}
+		IdealCalls: e.IdealCalls, StoppedEarly: e.StoppedEarly, Rows: fmt.Sprintf("levels/%d-%d.ndjson", e.Level, e.Repeat)}
 	path := filepath.Join(d.out, msg.Rows)
 	go func() {
 		var sent []*callRow

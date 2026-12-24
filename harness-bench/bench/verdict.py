@@ -40,6 +40,7 @@ def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
     ideal = measured['ideal_calls']
     share = measured['calls'] / ideal if ideal > 0 else None
     health = measured.get('health')
+    stopped_early = measured.get('stopped_early', False)
     invalid = []
     if not health:
         invalid = ['the level records no generator health']
@@ -64,7 +65,8 @@ def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
         invalid, share, delay, by_kind = [], None, None, dict.fromkeys(by_kind)
     found = {} if invalid else failures(DELAY_S)
     sensitivity = {} if invalid else {
-        'delay_s': {value: not failures(value) for value in DELAY_SENSITIVITY_S}}
+        'delay_s': {value: not failures(value) for value in DELAY_SENSITIVITY_S
+                    if value <= DELAY_S or not stopped_early}}
     failed = [rule for rule in RULES if rule in found]
     return {'outcome': 'invalid' if invalid else 'fail' if failed else 'pass', 'failed': failed,
             'reasons': invalid or [found[rule] for rule in failed], 'calls': measured['calls'], 'ideal_calls': ideal,
