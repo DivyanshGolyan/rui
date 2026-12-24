@@ -118,7 +118,7 @@ test "contradictory work inputs damage their Session and leave the Store unfence
     }
 }
 
-test "canonical report and Action read failures damage their Session, and a dispatch read fences later commands" {
+test "canonical report and Action read failures damage their Session, and dispatch leaves it out" {
     var report_tmp = std.testing.tmpDir(.{});
     defer report_tmp.cleanup();
     var report_store: Store = undefined;
@@ -182,27 +182,15 @@ test "canonical report and Action read failures damage their Session, and a disp
                     break :blk {};
                 } else |err| err,
                 .arguments => if (storage.actionArguments(allocated_session_2.slice(), try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{}))) |_| {} else |err| err,
-                .execution => blk: {
+                .execution => {
                     var input: ActionExecutionInput = undefined;
-                    _ = (storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}, &input) catch |err| break :blk err) orelse {
-                        try std.testing.expect(std.mem.indexOf(u8, damage, "SET name_content_id") != null);
-                        try std.testing.expect(!storage.isFenced());
-                        continue;
-                    };
-                    break :blk {};
+                    try std.testing.expect(try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}, &input) == null);
+                    try std.testing.expect(!storage.isFenced());
+                    continue;
                 },
             };
-            switch (route) {
-                .report, .arguments => {
-                    try std.testing.expectError(error.SessionDamaged, result);
-                    try std.testing.expect(!storage.isFenced());
-                },
-                .execution => {
-                    try std.testing.expectError(error.CorruptStore, result);
-                    try std.testing.expect(storage.isFenced());
-                    try std.testing.expectError(error.StoreFenced, storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}));
-                },
-            }
+            try std.testing.expectError(error.SessionDamaged, result);
+            try std.testing.expect(!storage.isFenced());
         }
     }
 }
