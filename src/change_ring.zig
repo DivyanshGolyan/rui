@@ -146,7 +146,7 @@ pub const Outbox = struct {
 
     pub fn addressed(self: *const Outbox, after: u64, named: *Named) void {
         if (!self.dirty) return;
-        if (self.touched.everything or self.touched.controlled_all) named.every = true;
+        if (self.touched.everything or self.touched.controlled_all) named.add(null);
         for (self.touched.listed(), self.marked_at[0..self.touched.count], 0..) |*entry, at, index| {
             if (at > after and (self.touched.messaged.isSet(index) or self.touched.controlled.isSet(index))) named.add(&entry.session);
         }
@@ -317,15 +317,15 @@ pub const Ring = struct {
 
     pub fn addressed(self: *const Ring, since: u64, pending: ?*const Touched, staged_after: u64, named: *Named) void {
         if (pending) |touched| {
-            if (touched.everything or touched.controlled_all) named.every = true;
+            if (touched.everything or touched.controlled_all) named.add(null);
             for (touched.listed(), 0..) |*entry, index| {
                 if (touched.messaged.isSet(index) or touched.controlled.isSet(index)) named.add(&entry.session);
             }
         }
-        if (since < self.controls_forgotten_through) named.every = true;
+        if (since < self.controls_forgotten_through) named.add(null);
         var entries = switch (self.walk(since)) {
             .forgotten => {
-                named.every = true;
+                named.add(null);
                 return;
             },
             .entries => |entries| entries,
@@ -372,13 +372,11 @@ pub const Named = struct {
     count: usize = 0,
     sessions: [Touched.max]Id = undefined,
 
-    fn add(self: *Named, session: *const Id) void {
-        if (self.reaches(session)) return;
-        if (self.count == self.sessions.len) {
-            self.every = true;
-            return;
-        }
-        self.sessions[self.count] = session.*;
+    fn add(self: *Named, session: ?*const Id) void {
+        if (session) |id| if (self.reaches(id)) return;
+        self.every = session == null or self.count == self.sessions.len;
+        if (self.every) return;
+        self.sessions[self.count] = session.?.*;
         self.count += 1;
     }
 
