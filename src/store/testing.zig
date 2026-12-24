@@ -2322,6 +2322,7 @@ pub fn fenceForTesting(storage: *Store, err: anyerror) void {
 }
 
 const growth = @import("work_meter.zig");
+pub const self_checks = @import("self_checks.zig");
 
 pub fn replay(engine: Engine, mixed: bool, n: usize, run: *const fn (bool, usize) anyerror!void) !void {
     const helpers = @import("tests.zig");
