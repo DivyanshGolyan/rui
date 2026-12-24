@@ -1161,7 +1161,7 @@ pub fn allowFailingStatements(storage: *Store) !void {
             sqlite.c.sqlite3_result_error_code(context, sqlite.c.SQLITE_IOERR);
         }
     }.run;
-    try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(storage.sqliteDatabase(), "rui_disk_failure", 0, sqlite.c.SQLITE_UTF8 | sqlite.c.SQLITE_INNOCUOUS, null, failure, null, null, null));
+    try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(storage.sqliteDatabase(), "rui_disk_failure", 0, sqlite.c.SQLITE_UTF8 | sqlite.c.SQLITE_DETERMINISTIC | sqlite.c.SQLITE_INNOCUOUS, null, failure, null, null, null));
 }
 
 pub fn failReadsOf(storage: *Store, comptime table: []const u8) !void {

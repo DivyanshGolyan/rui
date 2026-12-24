@@ -268,7 +268,8 @@ test "a failed instruction revision write commits neither the revision nor its i
         revision = observed.revision;
         instructions_length = observed.instructions.length;
         instructions_digest = observed.instructions.digest;
-        try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER fail_instruction_revision BEFORE INSERT ON main.session_revision WHEN NEW.revision>1 AND NEW.instructions_updated=1 BEGIN SELECT RAISE(ABORT,'injected'); END");
+        try store_testing.allowFailingStatements(&storage);
+        try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER fail_instruction_revision BEFORE INSERT ON main.session_revision WHEN NEW.revision>1 AND NEW.instructions_updated=1 BEGIN SELECT rui_disk_failure(); END");
         var update: wire_request.ConfigureCommand = .{};
         try update.key.set("instruction-atomic-update");
         try update.session.set(session.slice());
