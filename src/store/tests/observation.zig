@@ -416,7 +416,7 @@ test "store.mysql a serving observation takes a second trip only for a Session o
     var serving: Serving = .{};
     try serving.attach(&storage);
     defer serving.detach();
-    var seen: std.StaticBitSet(3) = .initEmpty();
+    var seen: std.StaticBitSet(3) = .empty;
     for (&keys, &sessions) |*key, *session| {
         var reader: Reader = .{ .storage = &storage, .key = key };
         const trips: usize = if (storage.bindRoot(key) == storage.bindToRef(session.slice())) 1 else 2;
