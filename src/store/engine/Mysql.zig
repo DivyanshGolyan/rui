@@ -247,6 +247,7 @@ pub fn openLane(io: std.Io, options: wire.Options, selector: []const u8, store_o
         connect.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .wait_ns = &counters.wait_ns, .io = io };
     }
     errdefer if (metrics.enabled) state.counters.destroy();
+    errdefer |err| if (is_test and err == error.ServerRefused) std.debug.print("MySQL refused a test Store: {s}\n", .{refusal.buffered()});
     if (state.login != null) {
         state.target = try state.connection.openRetained(connect, state.login.?.options(), &refusal);
     } else try state.connection.open(connect, &refusal);
