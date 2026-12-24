@@ -326,7 +326,7 @@ const ArchivedPage = struct {
                 }
             }
         }
-        shown.* = .{ .reference = held.session_ref.slice(), .archive_seq = held.archive_seq.get(), .stopped_at = stopped_at, .label = null, .first = null, .first_prefix = null };
+        shown.* = .{ .reference = held.session_ref.slice(), .archive_seq = held.archive_seq.get(), .stopped_at = stopped_at, .label = null, .first = null, .first_prefix = null, .unreadable = true };
         if (session_list.validArchivedRow(shown)) page.count += 1;
         return true;
     }
@@ -406,6 +406,7 @@ pub const Scratch = struct {
     list_rows: ListRows = .{},
     work_rows: report_domain.WorkRows = .{},
     subtree: SubtreeFold = .{},
+    left_out: [session_list.session_list_page_size]Id = undefined,
 };
 
 pub const Reading = struct {
@@ -420,6 +421,7 @@ pub const Reading = struct {
     alone: bool = false,
     at: usize = 0,
     kept: usize = 0,
+    left: usize = 0,
     pub const Stage = enum { window, workspace, candidates, page, rows };
 
     pub fn deinit(self: *Reading) void {
@@ -481,6 +483,7 @@ pub const Reading = struct {
         self.alone = false;
         self.at = 0;
         self.kept = 0;
+        self.left = 0;
         const request = self.request;
         const bound: u64 = if (request.after == 0) std.math.maxInt(i64) else request.ceiling;
         const page = &self.scratch.page;
@@ -564,11 +567,18 @@ pub const Reading = struct {
         } else if (!self.alone) {
             self.alone = true;
         } else {
+            self.leaveOut(&references[0]);
             self.at += 1;
         }
         if (self.at < self.refs().len) return self.rows(a, db);
         if (self.mode == .changed and self.kept < self.refs().len) return self.full(a);
         return null;
+    }
+
+    fn leaveOut(self: *Reading, reference: *const Id) void {
+        if (self.mode != .all) return;
+        self.scratch.left_out[self.left] = reference.*;
+        self.left += 1;
     }
 
     noinline fn keepRows(self: *Reading, references: []const change_ring.Id) !bool {
@@ -604,7 +614,7 @@ pub const Reading = struct {
         }
         const page = &self.scratch.page;
         const since = self.version.format(&token);
-        try visitor.tail(if (page.more) .{ .full = .{ .since = since, .after = page.last, .ceiling = page.maximum.row.?.ceiling } } else .{ .last = .{ .delta = .full, .since = since } });
+        try visitor.tail(if (page.more) .{ .full = .{ .left_out = self.scratch.left_out[0..self.left], .since = since, .after = page.last, .ceiling = page.maximum.row.?.ceiling } } else .{ .last = .{ .left_out = self.scratch.left_out[0..self.left], .delta = .full, .since = since } });
     }
 };
 

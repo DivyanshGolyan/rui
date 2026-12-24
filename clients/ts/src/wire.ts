@@ -1177,6 +1177,7 @@ export interface components {
             label: string | null;
             first: components["schemas"]["FirstMessage"] | null;
             first_prefix: string | null;
+            unreadable: boolean;
         };
         AvailableContent: {
             /** @constant */
@@ -2055,6 +2056,7 @@ export interface components {
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["SessionRow"][];
+            left_out: string[];
             /** @enum {string} */
             delta: "not_modified" | "changed" | "full";
             since: string;
@@ -2067,6 +2069,7 @@ export interface components {
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["SessionRow"][];
+            left_out: string[];
             /** @enum {string} */
             delta: "not_modified" | "changed" | "full";
             since: string;
@@ -2079,6 +2082,7 @@ export interface components {
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["SessionRow"][];
+            left_out: string[];
             /** @enum {string} */
             delta: "not_modified" | "changed" | "full";
             since: string;

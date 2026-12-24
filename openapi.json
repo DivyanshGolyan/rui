@@ -4605,6 +4605,9 @@
                 "type": "null"
               }
             ]
+          },
+          "unreadable": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -4613,7 +4616,8 @@
           "stopped_at",
           "label",
           "first",
-          "first_prefix"
+          "first_prefix",
+          "unreadable"
         ],
         "additionalProperties": false
       },
@@ -8989,6 +8993,16 @@
                   "$ref": "#/components/schemas/SessionRow"
                 }
               },
+              "left_out": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 6,
+                  "x-rui-max-bytes": 6
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
               "delta": {
                 "type": "string",
                 "enum": [
@@ -9022,6 +9036,7 @@
               "version",
               "type",
               "sessions",
+              "left_out",
               "delta",
               "since",
               "next"
@@ -9042,6 +9057,16 @@
                 "items": {
                   "$ref": "#/components/schemas/SessionRow"
                 }
+              },
+              "left_out": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 6,
+                  "x-rui-max-bytes": 6
+                },
+                "maxItems": 8,
+                "uniqueItems": true
               },
               "delta": {
                 "type": "string",
@@ -9078,6 +9103,7 @@
               "version",
               "type",
               "sessions",
+              "left_out",
               "delta",
               "since",
               "next"
@@ -9099,6 +9125,16 @@
                   "$ref": "#/components/schemas/SessionRow"
                 }
               },
+              "left_out": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 6,
+                  "x-rui-max-bytes": 6
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
               "delta": {
                 "type": "string",
                 "enum": [
@@ -9119,6 +9155,7 @@
               "version",
               "type",
               "sessions",
+              "left_out",
               "delta",
               "since",
               "next"

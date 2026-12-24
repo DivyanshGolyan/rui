@@ -19,6 +19,7 @@ A stop also excludes unselected input between a Turn's failure and its successor
 Stop completion proves neither remote provider termination nor the end of billing, and is not safe resource release.
 Concurrent use of one Session by retrying callers is outside expected usage.
 `rui session stop --all` does not stop a Session that starts work after its listing page is read.
+It also asks every Session that the listing left out as damaged to stop, whether or not that Session has work.
 
 ### Pinning a Session
 
