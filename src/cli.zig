@@ -3856,15 +3856,15 @@ fn stopAllSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void
     var traversal = protocol_reply.SessionTraversal.init(null);
     var asked: usize = 0;
     var failed: usize = 0;
+    var damaged: usize = 0;
 
     while (true) {
         const page = readSessionPage(init, store, null, .active, traversal.cursor) catch |err| {
             if (asked != 0) stderr.diagnostic("rui: the Session listing failed after {d} stops ({s}); Sessions it had not listed yet were not stopped.\n", .{ asked, @tagName(caller_error.of(err)) });
             return err;
         };
-        for (page.rows[0..page.count]) |*row| {
-            if (!row.work.actions.stop) continue;
-            const session = row.reference.slice();
+        var targets: [protocol.session_list_page_size][]const u8 = undefined;
+        for (page.stopTargets(&targets)) |session| {
             asked += 1;
             stderr.diagnostic("rui: stopping {s}\n", .{session});
             sendSessionStop(init, parsed, .{ .store = store, .session = session }, target) catch |err| {
@@ -3875,15 +3875,18 @@ fn stopAllSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void
                 failed += 1;
             };
         }
+        damaged += page.omitted().len;
+        for (page.omitted()) |*reference| stderr.diagnostic("rui: Session {s} is damaged, so it was not asked to stop. To stop it, run `rui session stop {s}`.\n", .{ reference.slice(), reference.slice() });
         if (!traversal.advance(&page)) break;
     }
-    switch (StopAllEnd.of(asked, failed)) {
+    switch (StopAllEnd.of(.{ .asked = asked, .failed = failed, .damaged = damaged })) {
         .none_to_stop => stderr.diagnostic("rui: no Session in this Store has work to stop.\n", .{}),
         .stopped => {},
         .some_failed => {
             stderr.diagnostic("rui: {d} of {d} stops failed.\n", .{ failed, asked });
             return error.CallerFailure;
         },
+        .some_damaged => return error.CallerFailure,
     }
 }
 
@@ -3891,22 +3894,29 @@ const StopAllEnd = enum {
     none_to_stop,
     stopped,
     some_failed,
+    some_damaged,
 
-    fn of(asked: usize, failed: usize) StopAllEnd {
-        if (failed != 0) return .some_failed;
-        return if (asked == 0) .none_to_stop else .stopped;
+    const Counts = struct { asked: usize, failed: usize, damaged: usize };
+
+    fn of(counts: Counts) StopAllEnd {
+        if (counts.failed != 0) return .some_failed;
+        if (counts.damaged != 0) return .some_damaged;
+        return if (counts.asked == 0) .none_to_stop else .stopped;
     }
 };
 
-test "stopping every Session ends by how many stops were asked and failed" {
-    const Row = struct { asked: usize, failed: usize, want: StopAllEnd };
+test "stopping every Session ends by how many stops were asked and failed and how many Sessions were damaged" {
+    const Row = struct { asked: usize, failed: usize, damaged: usize = 0, want: StopAllEnd };
     for ([_]Row{
         .{ .asked = 0, .failed = 0, .want = .none_to_stop },
         .{ .asked = 1, .failed = 0, .want = .stopped },
         .{ .asked = 5, .failed = 0, .want = .stopped },
         .{ .asked = 1, .failed = 1, .want = .some_failed },
         .{ .asked = 5, .failed = 2, .want = .some_failed },
-    }) |row| try std.testing.expectEqual(row.want, StopAllEnd.of(row.asked, row.failed));
+        .{ .asked = 5, .failed = 2, .damaged = 1, .want = .some_failed },
+        .{ .asked = 5, .failed = 0, .damaged = 1, .want = .some_damaged },
+        .{ .asked = 0, .failed = 0, .damaged = 1, .want = .some_damaged },
+    }) |row| try std.testing.expectEqual(row.want, StopAllEnd.of(.{ .asked = row.asked, .failed = row.failed, .damaged = row.damaged }));
 }
 
 fn interruptModel(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
@@ -5006,6 +5016,7 @@ fn sessionPage(init: std.process.Init, store: []const u8, workspace: ?[]const u8
     }
     if (page.count != 0 and rows.logicalPos() != 0) rows.interface.writeByte(',') catch return rows.err.?;
     page.writeRowsJson(&rows.interface) catch return rows.err.?;
+    for (page.omitted()) |*reference| stderr.diagnostic("rui: Session {s} is damaged, so it is not listed.\n", .{reference.slice()});
     return traversal.advance(page);
 }
 
