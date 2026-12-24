@@ -169,7 +169,8 @@ pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
         " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
-const continuation_ready_sql = "active.outcome_at=0 AND " ++ continues_sql ++
+const settled_to_continue_sql = "NOT EXISTS(SELECT 1 FROM model_call current WHERE current.operation_id=active.operation_id AND (CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END)=0)";
+const continuation_ready_sql = "active.outcome_at=0 AND " ++ continues_sql ++ " AND " ++ settled_to_continue_sql ++
     " AND NOT " ++ session_facts.active_turn_selected_sql ++
     " AND NOT EXISTS(SELECT 1" ++ waitingFromSql("active.session_ref") ++ " AND " ++ takes_later_input_sql ++ ")";
 
