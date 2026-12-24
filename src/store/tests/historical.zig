@@ -2200,7 +2200,7 @@ test "a Session whose entry ordinal leaves no next one does not fence the admiss
                     try std.testing.expectEqual(error.SessionDamaged, err);
                     continue;
                 } orelse continue;
-                try std.testing.expectEqualStrings(peer.slice(), next.permit.binding.session.slice());
+                try std.testing.expectEqualStrings(peer.slice(), &next.permit.binding.session);
                 admitted += 1;
             }
             try std.testing.expectEqual(1, admitted);
