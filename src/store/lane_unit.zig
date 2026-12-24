@@ -1082,7 +1082,7 @@ pub const Unit = struct {
         };
     }
 
-    fn declined(u: *Unit, job: *@FieldType(Work, "decline")) anyerror!void {
+    fn declineAnswer(u: *Unit, job: *@FieldType(Work, "decline")) anyerror!void {
         return u.servedCore(job.command.session.slice()[0..@import("../session_id.zig").bytes].*, if (job.run.provenAnswer(u.lost())) |reply| {
             _ = Store.noteControl(u.lane, reply);
         } else |err| err);
@@ -1162,7 +1162,7 @@ pub const Unit = struct {
                 if (reply.model == .selected or reply.model == .pending) core.announce(u.lane, .control);
                 break :answer reply.model;
             } else |err| err },
-            .decline => |*job| .{ .core_done = u.declined(job) },
+            .decline => |*job| .{ .core_done = u.declineAnswer(job) },
             .action_read => |*job| .{ .action_read = job.run.answer },
             inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = u.servedCore(job.t.owner().session, if (job.run.provenAnswer(u.lost())) |_| {} else |err| err) },
             .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },
