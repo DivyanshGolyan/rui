@@ -1176,42 +1176,45 @@ test "opening skips missing Session state while delivering mail to other recipie
 
 test "Session mail leaves out a damaged recipient and delivers to the others" {
     try testing.forEachEngine(struct {
+        const Damage = struct { sql: [:0]const u8, child: bool = false };
+
         fn run(case: *testing.Case) !void {
-            const Damage = struct { sql: [:0]const u8, child: bool = false };
             inline for ([_]Damage{
                 .{ .sql = "UPDATE session SET provider='' WHERE session_ref=?1" },
                 .{ .sql = "UPDATE session_state SET detail='invalid' WHERE session_ref=?1" },
                 .{ .sql = "UPDATE session_child SET child_ref='bad-id' WHERE sender_ref=?1", .child = true },
                 .{ .sql = "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1" },
-            }) |damage| {
-                errdefer std.debug.print("damage: {s}\n", .{damage.sql});
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                if (testing.refusesDamage(&storage, damage.sql)) continue;
-                const damaged = try testing.configureTestSession(&storage, "damaged");
-                const healthy = try testing.configureTestSession(&storage, "healthy");
-                if (damage.child) {
-                    const child = try testing.configureTestSession(&storage, "child");
-                    try testing.attach(&storage, damaged.slice(), child.slice());
-                }
-                const from = try fixtures.configurePeerSender(&storage, "sender");
-                const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{
-                    .{ .id = damaged.slice(), .text = "one" },
-                    .{ .id = healthy.slice(), .text = "two" },
-                });
-                try std.testing.expect(try storage.sendAgentMessage(first, damaged.slice(), .{}) == .queued);
-                _ = try sendNext(&storage);
-                try std.testing.expectEqual(2, try undelivered(&storage));
-                try testing.handDelete(&storage, damage.sql, .{damaged.slice()});
-                try drainMail(&storage);
-                try std.testing.expect(!storage.isFenced());
-                try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
-                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
-                try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+            }) |damage| try check(case, damage);
+        }
+
+        fn check(case: *testing.Case, comptime damage: Damage) !void {
+            errdefer std.debug.print("damage: {s}\n", .{damage.sql});
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (testing.refusesDamage(&storage, damage.sql)) return;
+            const damaged = try testing.configureTestSession(&storage, "damaged");
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            if (damage.child) {
+                const child = try testing.configureTestSession(&storage, "child");
+                try testing.attach(&storage, damaged.slice(), child.slice());
             }
+            const from = try fixtures.configurePeerSender(&storage, "sender");
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{
+                .{ .id = damaged.slice(), .text = "one" },
+                .{ .id = healthy.slice(), .text = "two" },
+            });
+            try std.testing.expect(try storage.sendAgentMessage(first, damaged.slice(), .{}) == .queued);
+            _ = try sendNext(&storage);
+            try std.testing.expectEqual(2, try undelivered(&storage));
+            try testing.handDelete(&storage, damage.sql, .{damaged.slice()});
+            try drainMail(&storage);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
+            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
         }
     }.run);
 }
