@@ -1186,6 +1186,7 @@ pub const Unit = struct {
             .reclaiming => !u.idle() and u.phase != .reclaiming,
             .held => u.phase == .running,
             .closing => u.phase == .running or u.held(),
+            .landing => u.phase == .closing or u.phase == .reclaiming,
             .survey, .preflight, .arguments, .running => u.idle(),
         });
         u.phase = phase;
@@ -1603,6 +1604,7 @@ pub const Unit = struct {
             .preflight => u.work.preflight.awaitAnswer(),
             .running => _ = u.poll(.wait),
             .closing => u.closing.awaitAnswer(),
+            .landing => _ = u.lane.syncer.wait(u.lane.syncer.asked()),
         }
     }
 
@@ -1616,6 +1618,7 @@ pub const Unit = struct {
             .arguments => u.work.arguments.reader.rawAnswered(),
             .running => !u.began or u.poll(.ready),
             .closing => !u.group.started or u.closing.answered(),
+            .landing => u.lane.host.ticketState(u.retained.ticket.?) != .pending,
         };
     }
 
@@ -1754,6 +1757,11 @@ pub const Unit = struct {
                 u.enterPhase(.closing);
             },
             .closing => {},
+            .landing => return switch (lane.host.ticketState(u.retained.ticket.?)) {
+                .pending => false,
+                .durable => u.proven(),
+                .lost, .redone => u.failRecovery(),
+            },
         }
         if (u.group.started) switch (u.closing.advance()) {
             .pending => return false,
@@ -1906,9 +1914,21 @@ pub const Unit = struct {
         const finished = executor.endGroup(u.group);
         u.settlement = classifySettlement(finished, lane.host.isFenced(), u.group.cut != null);
         if (u.settlement == .failed) return u.failRecovery();
-        if (!lane.engine.batches() and (u.group.plan.result == .commit or u.group.plan.before == .saved))
+        if (!lane.engine.batches() and (u.group.plan.result == .commit or u.group.plan.before == .saved)) {
             u.retained.ticket = lane.requestWalSync() orelse return u.failRecovery();
+            if (u.publishesToMemory()) {
+                u.enterPhase(.landing);
+                return false;
+            }
+        }
         return u.proven();
+    }
+
+    fn publishesToMemory(u: *const Unit) bool {
+        return switch (u.work) {
+            .catalog_save, .mcp_catalog => true,
+            else => false,
+        };
     }
 
     fn proven(u: *Unit) bool {

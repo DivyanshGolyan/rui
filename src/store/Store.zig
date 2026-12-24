@@ -5094,7 +5094,7 @@ pub const Lane = struct {
         return lane.inbox.owner == std.Thread.getCurrentId();
     }
 
-    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing, reclaiming };
+    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing, landing, reclaiming };
     pub fn acceptsClients(lane: *Lane) bool {
         const inbox = &lane.inbox;
         inbox.mutex.lockUncancelable(lane.host.io);
