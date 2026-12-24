@@ -57,7 +57,7 @@ pub const Request = struct {
     }
 };
 
-pub fn readRequest(fd: std.posix.fd_t, buffer: *[8192]u8) !?Request {
+pub fn readRequest(fd: std.posix.fd_t, buffer: []u8) !?Request {
     var used: usize = 0;
     const body_start = while (true) {
         const count = try std.posix.read(fd, buffer[used..]);

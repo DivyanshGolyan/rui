@@ -9250,7 +9250,7 @@ test "accepted chat preference failures reach the terminal on completion and dep
         read_failure: bool,
 
         pub fn answer(_: *@This(), fd: std.posix.fd_t) !void {
-            var request_buffer: [8192]u8 = undefined;
+            var request_buffer: [protocol.max_environment_bytes + 8192]u8 = undefined;
             const request = try wire.readRequest(fd, &request_buffer) orelse return;
             if (!request.is("/v1/message")) return error.UnexpectedRequest;
             const message = EmptySessionOwner.message;
