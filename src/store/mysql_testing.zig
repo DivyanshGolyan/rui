@@ -5659,7 +5659,7 @@ test "store.mysql independent lane leaves a damaged Session's model failure and 
     const binding = unit.completion().admission.saved[0].permit.binding;
     try testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{ref.slice()});
     try unit.queueFailure(std.testing.allocator, .{ .model = .{ .binding = binding, .failure = .{ .uncorrelated = "provider_prepare" }, .disposition = .ordinary, .faults = .{} } });
-    try std.testing.expect(try unit.startFailure());
+    try std.testing.expect(try unit.startFailure(false));
     try finishIndependent(&unit);
     try std.testing.expectError(error.SessionDamaged, unit.completion().failure.result);
     try std.testing.expect(!storage.isFenced());

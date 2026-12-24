@@ -1532,7 +1532,7 @@ const HoldSleep = struct {
 
     fn sleep(_: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
         requested = timeout;
-        traced_before = countTraces(read_fd, phase) catch std.math.maxInt(usize);
+        traced_before +|= countTraces(read_fd, phase) catch std.math.maxInt(usize);
     }
 };
 
