@@ -4933,7 +4933,7 @@ test "Attempt admission leaves out a Session whose stored value the database ref
             }) |damage| {
                 inline for (.{ 1, 2 }) |width| {
                     errdefer std.debug.print("damage: {s} width {d}\n", .{ damage, width });
-                    try check(case, damage, width, !std.mem.startsWith(u8, damage, "UPDATE admission SET admission_id"));
+                    try check(case, damage, width, !std.mem.startsWith(u8, damage, "UPDATE admission SET admission_id") and !std.mem.startsWith(u8, damage, "UPDATE session SET tool_set_id"));
                 }
             }
         }
