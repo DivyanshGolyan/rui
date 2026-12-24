@@ -2013,7 +2013,7 @@ fn heldSync(lost: bool) !void {
         unit.detach();
     }
     const key = "wal-proof";
-    var path: [@import("../protocol.zig").max_workspace_bytes]u8 = undefined;
+    var path: [@import("../workspace_path.zig").max_bytes]u8 = undefined;
     var configure = try testing.completeConfiguration(key, "", try testing.canonicalCwd(io, &path), "model-a");
     var reply: @import("../command_reply.zig").ConfigureReply = undefined;
     var create: core.Mutation(commands.Configure) = .{ .input = .{
