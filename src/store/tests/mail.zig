@@ -2800,7 +2800,7 @@ test "independent mail lanes leave out a damaged recipient and deliver to the ot
             while (try homes.sweep()) : (sweeps += 1) try std.testing.expect(sweeps < 1000);
         }
         try std.testing.expect(!db.isFenced());
-        try std.testing.expectEqual(1, (try db.inspectSessionForTesting(healthy.slice())).pending_messages);
+        try std.testing.expectEqual(1, try testing.queryU64(&db, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{healthy.slice()}));
         try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
     }
 }
