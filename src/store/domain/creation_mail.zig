@@ -184,7 +184,7 @@ const State = struct {
 
     fn read(self: *State, r: anytype) !mail.Stage {
         if (!self.metadata.private or self.metadata.form != 0 or self.metadata.byte_length == 0) return error.CorruptStore;
-        self.bytes = try r.declarationArena().alloc(u8, self.metadata.byte_length);
+        self.bytes = r.declarationArena().alloc(u8, self.metadata.byte_length) catch return error.CorruptStore;
         _ = try self.more(r);
         return .payload;
     }
@@ -199,7 +199,7 @@ const State = struct {
 
     fn decode(self: *State, r: anytype, address: protocol.Address) !void {
         if (!std.mem.eql(u8, &content_string.digest(self.bytes), &self.metadata.digest)) return error.CorruptStore;
-        self.request = try codec.decode(r.declarationArena(), self.bytes, codec.FrozenCreation);
+        self.request = codec.decode(r.declarationArena(), self.bytes, codec.FrozenCreation) catch return error.CorruptStore;
         const key = &self.request.key;
         const pair = if (self.reply == null) address.pair else address.pair.reversed();
         if (key.outbox_id != (if (self.reply) |reply| reply.request_id else address.id) or

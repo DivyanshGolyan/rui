@@ -201,7 +201,7 @@ pub const MailState = struct {
     generation: ?u64 = null,
     notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
-    left: @import("mail_round.zig").LeftOut = .{},
+    left: @import("mail_left_out.zig") = .{},
     parked: ?*anyopaque = null,
 };
 
