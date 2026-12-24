@@ -1040,6 +1040,7 @@ pub fn refusesDamage(storage: *Store, comptime sql: [:0]const u8) bool {
         "UPDATE content SET digest=",
         "UPDATE action_operation SET sender_handle=",
         "UPDATE session_mail SET target_ref='000000",
+        "UPDATE session_mail SET target_ref=?2",
         "UPDATE session_mail SET kind=",
         "INSERT INTO pending_child_result",
         "UPDATE action_operation SET action_id=0",

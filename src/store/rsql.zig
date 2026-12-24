@@ -245,6 +245,11 @@ pub fn sessionHeadColumnsOf(comptime session: []const u8) []const u8 {
 
 pub const session_head_columns = sessionHeadColumnsOf("s");
 
+pub fn sessionRefSql(comptime column: []const u8) []const u8 {
+    const session_id = @import("../session_id.zig");
+    return std.fmt.comptimePrint("(@octets({s})={d} AND @charset({s},'{s}'))", .{ column, session_id.bytes, column, session_id.alphabet });
+}
+
 pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "next_position", "detail", "provider", "importing" };
 
 pub const SessionHead = statement_inputs.SessionHead;
