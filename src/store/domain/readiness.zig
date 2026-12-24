@@ -335,7 +335,7 @@ pub const Ready = struct {
     rebuilds: u64 = 0,
     covered: ?change_ring.Touched = null,
     held: bool = false,
-    left: std.AutoHashMapUnmanaged(change_ring.Id, ?ready_set.Readiness) = .empty,
+    left: ready_set.LeftOut = .empty,
 
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
@@ -510,6 +510,10 @@ pub const Ready = struct {
 
     pub fn canStartBash(ready: *const Ready, caught_up: bool, capacity: action_domain.Capacity) bool {
         return caught_up and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
+    }
+
+    pub fn leftOut(ready: *const Ready) *const ready_set.LeftOut {
+        return &ready.left;
     }
 
     pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {

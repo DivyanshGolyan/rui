@@ -40,6 +40,8 @@ pub const Readiness = struct {
     }
 };
 
+pub const LeftOut = std.AutoHashMapUnmanaged(Id, ?Readiness);
+
 pub const Pick = struct { session: Id, key: u64 };
 pub const RetryWait = struct { operation: u64, due_at_ms: u64 };
 pub const Waiting = struct { session: Id, operation: u64, due_at_ms: u64, provider: ?Bucket };
