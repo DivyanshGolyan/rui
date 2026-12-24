@@ -1,308 +1,453 @@
 const std = @import("std");
+const session_list_reply = @import("session_list_reply.zig");
 const change_ring = @import("change_ring.zig");
 const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const session_list = @import("session_list.zig");
+const session_id = @import("session_id.zig");
 const session_work = @import("session_work.zig");
+const content_string = @import("content_string.zig");
+const Bounded = @import("bounded.zig").Bounded;
 const store = @import("store.zig");
 const store_testing = store.testing;
 const sqlite = store.testingSqlite;
 const Store = store.Store;
-const TestingAnswerPart = store_testing.TestingAnswerPart;
-const answerTestTurn = store_testing.answerTestTurn;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
 const testingSessionList = store.testingSessionList;
 
-const damaged_chats = 28;
+const first_content = "content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)";
 
-const DamagedListing = enum {
-    full,
-    changed,
-    archived_from_newest,
-    archived_from_oldest,
-
-    fn broken(at: usize) bool {
-        const width = protocol.session_list_page_size;
-        return at == 1 or at == 5 or (at >= width and at < 2 * width);
-    }
-
-    fn archived(listing: DamagedListing) bool {
-        return listing == .archived_from_newest or listing == .archived_from_oldest;
-    }
+const shared_damages = [_][:0]const u8{
+    "UPDATE session SET session_ref=substr(session_ref,1,5) WHERE session_ref=?1",
+    "UPDATE session SET session_ref='' WHERE session_ref=?1",
+    "UPDATE content SET byte_length=-1 WHERE " ++ first_content,
+    "UPDATE content SET byte_length=1073737729 WHERE " ++ first_content,
+    "UPDATE content SET digest=x'00' WHERE " ++ first_content,
+    "UPDATE content SET private=1 WHERE " ++ first_content,
+    "UPDATE admission SET sender_session_ref='bad-id' WHERE session_ref=?1",
 };
 
-fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void {
+const live_damages = [_][:0]const u8{
+    "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1",
+    "UPDATE session SET model='' WHERE session_ref=?1",
+    "UPDATE session SET created_at=0 WHERE session_ref=?1",
+    "UPDATE session_state SET next_position=0 WHERE session_ref=?1",
+    "UPDATE admission SET source_kind=NULL WHERE session_ref=?1",
+};
+
+const damages_every_schema_admits = [_][:0]const u8{
+    "UPDATE content SET byte_length=1073737729 WHERE " ++ first_content,
+    "UPDATE content SET private=1 WHERE " ++ first_content,
+    "UPDATE admission SET sender_session_ref='bad-id' WHERE session_ref=?1",
+};
+
+const chats = 3;
+const Ids = [chats]protocol.Bounded(protocol.max_session_bytes);
+
+fn threeChats(storage: *Store, tmp: *std.testing.TmpDir) !Ids {
+    var ids: Ids = undefined;
+    var key: [32]u8 = undefined;
+    var message: [32]u8 = undefined;
+    for (&ids, 0..) |*id, index| {
+        id.* = try configureTestSession(storage, try std.fmt.bufPrint(&key, "table-{d}", .{index}));
+        try submitTestMessage(storage, tmp, try std.fmt.bufPrint(&key, "table-input-{d}", .{index}), try std.fmt.bufPrint(&message, "table-message-{d}", .{index}), id.slice(), "q");
+        _ = (try storage.admitModelAttempt(.message, .{})).?;
+    }
+    return ids;
+}
+
+fn archiveChats(storage: *Store, ids: *const Ids) !void {
+    var key: [32]u8 = undefined;
+    for (ids, 0..) |*id, index| {
+        var command: protocol.SessionArchiveCommand = .{ .archived = true };
+        try command.key.set(try std.fmt.bufPrint(&key, "table-archive-{d}", .{index}));
+        try command.session.set(id.slice());
+        try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
+    }
+}
+
+fn expectArchived(storage: *Store, tmp: *std.testing.TmpDir, expected: []const protocol.Bounded(protocol.max_session_bytes)) !void {
+    for ([_]session_list.ArchivedCursor{ .head, .tail }) |start| {
+        var window: session_list.ArchivedWindow = .{ .cursor = start, .rows = 1 };
+        var shown: usize = 0;
+        while (true) {
+            var used = std.atomic.Value(u64).init(0);
+            const bytes = try testingSessionList(storage, tmp, .{ .archive = .archived, .window = window }, &used, 1);
+            defer std.testing.allocator.free(bytes);
+            const file = try tmp.dir.createFile(std.testing.io, "archived-page", .{ .read = true });
+            defer file.close(std.testing.io);
+            try file.writePositionalAll(std.testing.io, bytes, 0);
+            const page = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
+            for (page.rows[0..page.count]) |*row| {
+                const index = if (start == .head) expected.len - 1 - shown else shown;
+                try std.testing.expectEqualStrings(expected[index].slice(), row.reference.slice());
+                shown += 1;
+            }
+            if (start == .head) {
+                if (!page.more_below) break;
+                window.cursor = .{ .below = page.last.? };
+            } else {
+                if (!page.more_above) break;
+                window.cursor = .{ .above = page.first.? };
+            }
+        }
+        try std.testing.expectEqual(expected.len, shown);
+    }
+}
+
+fn expectListed(page: *const protocol_reply.SessionListPage, ids: *const Ids) !void {
+    try std.testing.expectEqual(2, page.count);
+    try std.testing.expectEqualStrings(ids[0].slice(), page.rows[0].reference.slice());
+    try std.testing.expectEqualStrings(ids[2].slice(), page.rows[1].reference.slice());
+}
+
+fn expectLeftOut(case: *store_testing.Case, comptime sql: [:0]const u8, archived: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
-    var listed: [damaged_chats]change_ring.Id = undefined;
-    var key: [32]u8 = undefined;
-    for (&listed, 0..) |*id, index| {
-        const session = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "damaged-config-{d}", .{index}));
-        id.* = session.slice()[0..change_ring.id_bytes].*;
+    const ids = try threeChats(&storage, &tmp);
+    if (archived) try archiveChats(&storage, &ids);
+    try damage(&storage, sql, .{ids[1].slice()});
+    if (archived) {
+        try expectArchived(&storage, &tmp, &.{ ids[0], ids[2] });
+    } else {
+        var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+        const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
+        for ([_]?[]const u8{ null, path }) |scope| {
+            const full = try readScopedPage(&storage, &tmp, scope, .{});
+            try expectListed(&full, &ids);
+        }
+        var changed = try readScopedPage(&storage, &tmp, null, .{ .since = since });
+        if (changed.delta == .changed) changed = try readScopedPage(&storage, &tmp, null, changed.next.?);
+        try std.testing.expectEqual(protocol.ListDelta.full, changed.delta);
+        try expectListed(&changed, &ids);
     }
-    if (listing.archived()) std.mem.reverse(change_ring.Id, &listed);
-    if (!listing.archived()) for ([_]bool{ false, true }) |pending| {
-        for (&listed, 0..) |*id, index| {
-            if (!DamagedListing.broken(index) or (index % 3 == 2) != pending) continue;
-            var file: [32]u8 = undefined;
-            var message: [32]u8 = undefined;
-            try submitTestMessage(&storage, &tmp, try std.fmt.bufPrint(&file, "damaged-input-{d}", .{index}), try std.fmt.bufPrint(&message, "damaged-message-{d}", .{index}), id, try std.fmt.bufPrint(&key, "words {d}", .{index}));
-            if (!pending) _ = (try storage.admitModelAttempt(.message, .{})).?;
-        }
-    };
-    if (listing.archived()) {
-        var index: usize = damaged_chats;
-        while (index > 0) {
-            index -= 1;
-            var command: protocol.SessionArchiveCommand = .{ .archived = true };
-            try command.key.set(try std.fmt.bufPrint(&key, "damaged-archive-{d}", .{index}));
-            try command.session.set(&listed[index]);
-            try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
-        }
-    }
-    var healthy: [damaged_chats]change_ring.Id = undefined;
-    var total: usize = 0;
-    for (&listed, 0..) |*id, index| {
-        const listed_anyway = !listing.archived() and index % 3 == 2;
-        if (!DamagedListing.broken(index) or listed_anyway) {
-            healthy[total] = id.*;
-            total += 1;
-        }
-        if (!DamagedListing.broken(index)) continue;
-        if (listing.archived())
-            try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_seq=(SELECT archive_seq FROM session WHERE session_ref=?1)", .{id})
-        else switch (index % 3) {
-            0 => try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{id}),
-            1 => try store_testing.handDelete(&storage, "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1", .{id}),
-            else => try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{id}),
-        }
-    }
+    try std.testing.expect(!storage.isFenced());
+}
 
-    const width = protocol.session_list_page_size;
-    var cursor: protocol_reply.SessionListCursor = .{ .since = if (listing == .changed) since else null };
-    var window: session_list.ArchivedWindow = .{ .cursor = if (listing == .archived_from_oldest) .tail else .head, .rows = width };
-    var shown: usize = 0;
-    var more = true;
-    var page_number: u64 = 0;
-    while (more) : (page_number += 1) {
-        const request: protocol.ListSessions = if (listing.archived())
-            .{ .archive = .archived, .window = window }
-        else
-            .{ .after = cursor.after, .ceiling = cursor.ceiling, .since = cursor.since, .changed = cursor.changed };
-        var used = std.atomic.Value(u64).init(0);
-        const bytes = try testingSessionList(&storage, &tmp, request, &used, 1);
-        defer std.testing.allocator.free(bytes);
-        var name: [32]u8 = undefined;
-        const file = try tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "reply-{d}", .{page_number}), .{ .read = true });
-        defer file.close(std.testing.io);
-        try file.writePositionalAll(std.testing.io, bytes, 0);
-        const count = @min(width, total - shown);
-        const from = if (listing == .archived_from_oldest) total - shown - count else shown;
-        const expected = healthy[from..][0..count];
-        if (listing.archived()) {
-            const page = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
-            try std.testing.expectEqual(count, page.count);
-            for (expected, page.rows[0..count]) |*id, *row| try std.testing.expectEqualStrings(id, row.reference.slice());
-            more = if (listing == .archived_from_oldest) page.more_above else page.more_below;
-            if (more) window.cursor = if (listing == .archived_from_oldest) .{ .above = page.first.? } else .{ .below = page.last.? };
-        } else {
-            const page = try protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, cursor);
-            if (listing == .changed and shown == 0 and page.delta == .changed) {
-                for (page.rows[0..page.count]) |*row| {
-                    for (healthy[0..total]) |*id| {
-                        if (std.mem.eql(u8, id, row.reference.slice())) break;
-                    } else return error.DamagedChatListed;
-                }
-                cursor = page.next orelse return error.DamagedChatDropped;
-                continue;
+test "a chat whose row the client could not read is left out of every kind of page" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            switch (case.engine) {
+                .sqlite => inline for (shared_damages ++ live_damages, 0..) |sql, index| try check(case, sql, index < shared_damages.len),
+                .mysql => inline for (damages_every_schema_admits) |sql| try check(case, sql, true),
             }
-            try std.testing.expectEqual(protocol.ListDelta.full, page.delta);
-            try std.testing.expectEqual(count, page.count);
-            for (expected, page.rows[0..count]) |*id, *row| try std.testing.expectEqualStrings(id, row.reference.slice());
-            more = page.next != null;
-            if (page.next) |next| cursor = next;
         }
-        shown += count;
-        try std.testing.expectEqual(shown < total, more);
-    }
-    try std.testing.expectEqual(total, shown);
-    try std.testing.expect(!storage.isFenced());
-    if (!listing.archived()) try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-message", &listed[0], "still here");
-}
 
-test "a session list leaves out chats whose rows are damaged and keeps order and paging, for every kind of page" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
-            for (std.enums.values(DamagedListing)) |listing| try expectDamagedPages(case, listing);
+        fn check(case: *store_testing.Case, comptime sql: [:0]const u8, archives: bool) !void {
+            errdefer std.debug.print("damage: {s}\n", .{sql});
+            try expectLeftOut(case, sql, false);
+            if (archives) try expectLeftOut(case, sql, true);
         }
     }.run);
 }
 
-fn readClientPage(storage: *Store, tmp: *std.testing.TmpDir, request: protocol.ListSessions) !protocol_reply.SessionListPage {
-    var used = std.atomic.Value(u64).init(0);
-    const bytes = try testingSessionList(storage, tmp, request, &used, 1);
-    defer std.testing.allocator.free(bytes);
-    const file = try tmp.dir.createFile(std.testing.io, "client-page", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writePositionalAll(std.testing.io, bytes, 0);
-    return protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, .{ .after = request.after, .ceiling = request.ceiling, .since = request.since });
-}
-
-test "a changed page whose chat became unreadable answers every healthy chat instead" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const healthy = try configureTestSession(&storage, "refresh-healthy");
-            const damaged = try configureTestSession(&storage, "refresh-damaged");
-            const other = try configureTestSession(&storage, "refresh-other");
-            const before = try readClientPage(&storage, &tmp, .{});
-            try std.testing.expectEqual(3, before.count);
-            try submitTestMessage(&storage, &tmp, "refresh-damaged-input", "refresh-damaged-message", damaged.slice(), "q");
-            try submitTestMessage(&storage, &tmp, "refresh-healthy-input", "refresh-healthy-message", healthy.slice(), "q");
-            try store_testing.handDelete(&storage, "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1", .{damaged.slice()});
-            const after = try readClientPage(&storage, &tmp, .{ .since = before.since });
-            try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
-            try std.testing.expectEqual(2, after.count);
-            try std.testing.expectEqualStrings(healthy.slice(), after.rows[0].reference.slice());
-            try std.testing.expectEqualStrings(other.slice(), after.rows[1].reference.slice());
-            try std.testing.expect(after.rows[0].first_message != null);
-        }
-    }.run);
-}
-
-test "a parent counts a child with a private first Message and not a child whose own row is damaged" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const parent = try configureTestSession(&storage, "counted-parent");
-            var key: [32]u8 = undefined;
-            for (1..protocol.session_list_page_size) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "counted-filler-{d}", .{index}));
-            const private = try configureTestSession(&storage, "counted-private");
-            const damaged = try configureTestSession(&storage, "counted-damaged");
-            const answer = [_]TestingAnswerPart{.{ .encoded = "done", .decoded = "done" }};
-            try answerTestTurn(&storage, &tmp, private.slice(), "counted-private-answer", &answer);
-            try answerTestTurn(&storage, &tmp, damaged.slice(), "counted-damaged-answer", &answer);
-            try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref IN (?2,?3)", .{ parent.slice(), private.slice(), damaged.slice() });
-            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{private.slice()});
-            const whole = try readClientPage(&storage, &tmp, .{});
-            try std.testing.expectEqual(2, whole.rows[0].descendant_count);
-            try store_testing.handDelete(&storage, "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1", .{damaged.slice()});
-            const first = try readClientPage(&storage, &tmp, .{});
-            const second = try readClientPage(&storage, &tmp, .{ .after = first.next.?.after, .ceiling = first.next.?.ceiling });
-            try std.testing.expectEqual(1, second.count);
-            const child = &second.rows[0];
-            try std.testing.expectEqualStrings(private.slice(), child.reference.slice());
-            try std.testing.expect(child.first_message.?.content == .unavailable and child.work.turn != null);
-            const root = &first.rows[0];
-            try std.testing.expectEqual(1, root.descendant_count);
-            const waiting = session_work.standing(child.work.state, child.work.actions.decide != null) == .needs_you;
-            try std.testing.expectEqual(@intFromBool(waiting), root.descendant_needs_you_count);
-            try std.testing.expectEqual(@max(root.state_change_at, child.state_change_at), root.subtree_state_change_at);
-        }
-    }.run);
-}
-
-test "an archived Session list leaves out a chat stopped at time zero in both paging directions" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var ids: [3]protocol.Bounded(protocol.max_session_bytes) = undefined;
-    var key: [32]u8 = undefined;
-    for (&ids, 0..) |*id, index| {
-        id.* = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "zero-stop-{d}", .{index}));
-        var command: protocol.SessionArchiveCommand = .{ .archived = true };
-        try command.key.set(try std.fmt.bufPrint(&key, "zero-stop-archive-{d}", .{index}));
-        try command.session.set(id.slice());
-        try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
-    }
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE command SET stopped_at=0 WHERE command_seq=(SELECT archive_seq FROM session WHERE session_ref=?1)", .{ids[1].slice()});
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
-    for ([_]session_list.ArchivedCursor{ .head, .tail }) |cursor| {
-        const window: session_list.ArchivedWindow = .{ .cursor = cursor, .rows = 2 };
-        var used = std.atomic.Value(u64).init(0);
-        const bytes = try testingSessionList(&storage, &tmp, .{ .archive = .archived, .window = window }, &used, 1);
-        defer std.testing.allocator.free(bytes);
-        const file = try tmp.dir.createFile(std.testing.io, "zero-stop-reply", .{ .read = true });
-        defer file.close(std.testing.io);
-        try file.writePositionalAll(std.testing.io, bytes, 0);
-        const page = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
-        try std.testing.expectEqual(2, page.count);
-        try std.testing.expectEqualStrings(ids[2].slice(), page.rows[0].reference.slice());
-        try std.testing.expectEqualStrings(ids[0].slice(), page.rows[1].reference.slice());
-        try std.testing.expect(!page.more_above and !page.more_below);
-    }
-    try std.testing.expect(!storage.isFenced());
-}
-
-test "a session list leaves out a chat whose row the client would refuse, live and archived" {
-    const Case = struct { damage: [:0]const u8, archived: bool };
-    for ([_]Case{
-        .{ .damage = "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1", .archived = false },
-        .{ .damage = "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1", .archived = true },
-        .{ .damage = "UPDATE session SET model='' WHERE session_ref=?1", .archived = false },
-        .{ .damage = "UPDATE session SET archive_seq=-1 WHERE session_ref=?1", .archived = true },
-    }) |case| {
+test "an archived list leaves out a chat whose stop command is not its own, and keeps the owner" {
+    inline for (.{ .{ 1, 0 }, .{ 0, 1 } }) |pair| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
         try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const healthy = try configureTestSession(&storage, "refused-healthy");
-        const broken = try configureTestSession(&storage, "refused-damaged");
-        if (case.archived) for ([_]protocol.Bounded(protocol.max_session_bytes){ broken, healthy }, [_][]const u8{ "refused-first", "refused-second" }) |id, name| {
-            var command: protocol.SessionArchiveCommand = .{ .archived = true };
-            try command.key.set(name);
-            try command.session.set(id.slice());
-            try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
-        };
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-        if (!case.archived) try store_testing.sqlite_only.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ healthy.slice(), broken.slice() });
-        try store_testing.sqlite_only.exec(&storage, case.damage, .{broken.slice()});
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
-        const window: session_list.ArchivedWindow = .{ .cursor = .head, .rows = 1 };
-        const request: protocol.ListSessions = if (case.archived) .{ .archive = .archived, .window = window } else .{};
-        var used = std.atomic.Value(u64).init(0);
-        const bytes = try testingSessionList(&storage, &tmp, request, &used, 1);
-        defer std.testing.allocator.free(bytes);
-        const file = try tmp.dir.createFile(std.testing.io, "refused-reply", .{ .read = true });
-        defer file.close(std.testing.io);
-        try file.writePositionalAll(std.testing.io, bytes, 0);
-        if (case.archived) {
-            const page = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
-            try std.testing.expectEqual(1, page.count);
-            try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
-            try std.testing.expect(!page.more_below);
-        } else {
-            const page = try protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, .{});
-            try std.testing.expectEqual(1, page.count);
-            try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
-            try std.testing.expectEqual(0, page.rows[0].descendant_count);
-        }
+        const ids = try threeChats(&storage, &tmp);
+        try archiveChats(&storage, &ids);
+        const owned = try store_testing.queryU64(&storage, "SELECT archive_seq FROM session WHERE session_ref=?1", .{ids[pair[1]].slice()});
+        try damage(&storage, "UPDATE session SET archive_seq=?2 WHERE session_ref=?1", .{ ids[pair[0]].slice(), owned });
+        try expectArchived(&storage, &tmp, &.{ ids[pair[1]], ids[2] });
     }
 }
 
+test "a session list pages past chats with unusable references, full pages staying short or empty" {
+    const width = protocol.session_list_page_size;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var healthy: [width]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    var total: usize = 0;
+    var key: [32]u8 = undefined;
+    for (0..3 * width) |index| {
+        const session = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "reference-{d}", .{index}));
+        if (index < 2 * width) {
+            try damage(&storage, "UPDATE session SET session_ref=substr(session_ref,1,5) WHERE session_ref=?1", .{session.slice()});
+            continue;
+        }
+        healthy[total] = session;
+        total += 1;
+    }
+    var cursor: protocol_reply.SessionListCursor = .{};
+    var shown: usize = 0;
+    var pages: usize = 0;
+    while (true) {
+        const page = try readScopedPage(&storage, &tmp, null, cursor);
+        pages += 1;
+        for (page.rows[0..page.count]) |*row| {
+            try std.testing.expectEqualStrings(healthy[shown].slice(), row.reference.slice());
+            shown += 1;
+        }
+        cursor = page.next orelse break;
+    }
+    try std.testing.expectEqual(3, pages);
+    try std.testing.expectEqual(total, shown);
+}
+
+test "a list refresh in one workspace answers in full when the workspace key is unreadable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
+    const ids = try threeChats(&storage, &tmp);
+    const before = try readScopedPage(&storage, &tmp, path, .{});
+    try damage(&storage, "UPDATE session SET workspace_key=0 WHERE session_ref=?1", .{ids[0].slice()});
+    const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
+    try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
+    try std.testing.expectEqual(chats, after.count);
+}
+
+const Capture = struct {
+    bytes: [96 * 1024]u8 = undefined,
+    length: usize = 0,
+    buffered: usize = 0,
+
+    pub fn append(self: *Capture, text: []const u8) !void {
+        if (text.len > self.bytes.len - self.length) return error.NoSpaceLeft;
+        @memcpy(self.bytes[self.length..][0..text.len], text);
+        self.length += text.len;
+    }
+
+    const Sink = struct {
+        capture: *Capture,
+        failure: ?error{NoSpaceLeft} = null,
+        interface: std.Io.Writer,
+
+        fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *Sink = @fieldParentPtr("interface", writer);
+            self.put(writer.buffered()) catch return error.WriteFailed;
+            writer.end = 0;
+            var written: usize = 0;
+            for (data, 0..) |part, index| for (0..if (index == data.len - 1) splat else 1) |_| {
+                self.put(part) catch return error.WriteFailed;
+                written += part.len;
+            };
+            return written;
+        }
+
+        fn put(self: *Sink, text: []const u8) !void {
+            self.capture.append(text) catch |err| {
+                self.failure = err;
+                return err;
+            };
+        }
+    };
+
+    pub fn sink(self: *Capture, buffer: []u8) Sink {
+        return .{ .capture = self, .interface = .{ .vtable = &.{ .drain = Sink.drain }, .buffer = buffer } };
+    }
+};
+
+fn pick(random: std.Random, comptime T: type, values: []const T) T {
+    return values[random.uintLessThan(usize, values.len)];
+}
+
+const long_text: [5000]u8 = @splat('x');
+const Cause = Bounded(session_work.max_code_bytes);
+const max_i64: u64 = std.math.maxInt(i64);
+const numbers = [_]u64{ 0, 1, 2, max_i64, max_i64 + 1, std.math.maxInt(u64) };
+const texts = [_][]const u8{ "", "a", "d8mv7p", "bad-id", "\xff", "a\xffb", " ", "two\nlines", &long_text };
+
+fn bounded(random: std.Random, comptime capacity: usize) Bounded(capacity) {
+    const text = pick(random, []const u8, &texts);
+    var value: Bounded(capacity) = .{ .bytes = @splat(0), .len = @min(text.len, capacity) };
+    @memcpy(value.bytes[0..value.len], text[0..value.len]);
+    return value;
+}
+
+fn optionalNumber(random: std.Random) ?u64 {
+    return if (random.boolean()) pick(random, u64, &numbers) else null;
+}
+
+fn mutatedFirst(random: std.Random) session_list.FirstMessage {
+    var first: session_list.FirstMessage = .{ .position = 1, .admission = 1, .admitted_at = 1, .sender = null, .content = .unavailable };
+    const n = pick(random, u64, &numbers);
+    const length = pick(random, u64, &.{ 0, 1, content_string.max_bytes, content_string.max_bytes + 1, max_i64 + 1 });
+    switch (random.uintLessThan(u8, 7)) {
+        0 => first.position = n,
+        1 => first.admission = n,
+        2 => first.admitted_at = n,
+        3 => first.sender = bounded(random, session_id.max_reference_bytes),
+        4 => first.content = .{ .value = .{ .text = .{ .length = length, .digest = @splat(0) } } },
+        5 => first.content = .{ .value = .{ .parts = .{ .identity = .{ .length = length, .digest = @splat(0) }, .owner = .{ .message = n } } } },
+        else => first.content = .{ .value = .{ .parts = .{ .identity = .{ .length = 1, .digest = @splat(0) }, .owner = .{ .action = n } } } },
+    }
+    return first;
+}
+
+fn goodState(kind: session_work.Kind) session_work.WorkState {
+    const code = Cause.from("e") catch unreachable;
+    return switch (kind) {
+        .retrying => .{ .retrying = .{ .since = 1, .due_at_ms = 1, .cause = code, .attempt = 1 } },
+        .bash => .{ .bash = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 } },
+        .failed => .{ .failed = .{ .since = 1, .code = code, .resets_at = null } },
+        .stopped => .{ .stopped = .{ .since = 1, .cause = .stop } },
+        inline .idle, .pending, .working, .approval, .stopping, .finished => |tag| @unionInit(session_work.WorkState, @tagName(tag), .{ .since = 1 }),
+    };
+}
+
+fn mutatedState(random: std.Random) session_work.WorkState {
+    const n = pick(random, u64, &numbers);
+    return switch (random.enumValue(session_work.Kind)) {
+        .retrying => .{ .retrying = switch (random.uintLessThan(u8, 4)) {
+            0 => .{ .since = n, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
+            1 => .{ .since = 1, .due_at_ms = n, .cause = Cause.from("e") catch unreachable, .attempt = 1 },
+            2 => .{ .since = 1, .due_at_ms = 1, .cause = Cause.from("e") catch unreachable, .attempt = n },
+            else => .{ .since = 1, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
+        } },
+        .bash => bash: {
+            var bash: session_work.WorkState.Bash = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 };
+            switch (random.uintLessThan(u8, 5)) {
+                0 => bash.since = n,
+                1 => bash.call = n,
+                2 => bash.description = bounded(random, session_work.max_description_bytes),
+                3 => bash.running = n,
+                else => bash.approvals = n,
+            }
+            break :bash .{ .bash = bash };
+        },
+        .failed => .{ .failed = .{ .since = n, .code = if (random.boolean()) bounded(random, session_work.max_code_bytes) else Cause.from("provider_temporary_http_429") catch unreachable, .resets_at = optionalNumber(random) } },
+        .stopped => .{ .stopped = .{ .since = n, .cause = random.enumValue(session_work.StopCause) } },
+        inline .idle, .pending, .working, .approval, .stopping, .finished => |tag| @unionInit(session_work.WorkState, @tagName(tag), .{ .since = n }),
+    };
+}
+
+fn mutate(random: std.Random, row: *session_list.Row) void {
+    const n = pick(random, u64, &numbers);
+    const text = pick(random, []const u8, &texts);
+    const optional = optionalNumber(random);
+    switch (random.uintLessThan(u8, 27)) {
+        0 => row.reference = text,
+        1 => row.parent = text,
+        2 => row.creator = text,
+        3 => row.workspace = text,
+        4 => row.model = text,
+        5 => row.label = text,
+        6 => row.pin_order = optional,
+        7 => row.archive_seq = optional,
+        8 => row.created_at = n,
+        9 => row.state_change_at = n,
+        10 => row.subtree_state_change_at = n,
+        11 => row.descendant_count = n,
+        12 => row.descendant_needs_you_count = n,
+        13 => row.revision = n,
+        14 => row.end = n,
+        15 => row.peers.from_person_at = optional,
+        16 => row.work.turn = optional,
+        17 => row.work.operation = optional,
+        18 => row.work.first_action = optional,
+        19 => row.first_message = if (random.boolean()) null else mutatedFirst(random),
+        20 => row.work.actions.decide = optional,
+        21 => row.work.actions.retry_offer = optional,
+        22 => row.work.actions.interrupt = .{ .turn = n, .operation = pick(random, u64, &numbers) },
+        23 => row.archive_state = .archived,
+        24 => row.provider.len = if (random.boolean()) 0 else row.provider.len,
+        else => row.work.state = mutatedState(random),
+    }
+}
+
+fn expectReads(tmp: *std.testing.TmpDir, capture: *const Capture, comptime Page: type, arguments: anytype) !void {
+    const file = try tmp.dir.createFile(std.testing.io, "property", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writePositionalAll(std.testing.io, capture.bytes[0..capture.length], 0);
+    _ = try @call(.auto, Page.read, .{ std.testing.io, file, capture.length } ++ arguments);
+}
+
+test "every row the list's rule accepts is a row the client reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var random_source = std.Random.DefaultPrng.init(0x5151);
+    const random = random_source.random();
+    var accepted: std.EnumArray(session_work.Kind, usize) = .initFill(0);
+    var capture: Capture = .{};
+    for (0..6000) |_| {
+        var row: session_list.Row = .{
+            .archive_state = .active,
+            .reference = "rhvzwc",
+            .parent = null,
+            .workspace = "/w",
+            .provider = @import("connection.zig").Name.parse("openai").?,
+            .model = "m",
+            .tools = &.{},
+            .permission_mode = .ask,
+            .label = null,
+            .created_at = 1,
+            .state_change_at = 1,
+            .subtree_state_change_at = 1,
+            .descendant_count = 0,
+            .descendant_needs_you_count = 0,
+            .revision = 1,
+            .end = 1,
+            .first_message = null,
+            .work = .{ .state = goodState(random.enumValue(session_work.Kind)) },
+            .peers = .{ .from_person_at = null },
+        };
+        if (random.boolean()) {
+            row.first_message = .{ .position = 1, .admission = 1, .admitted_at = 1, .sender = null, .content = .unavailable };
+            row.peers.from_person_at = 1;
+        }
+        for (0..1 + random.uintLessThan(u8, 2)) |_| mutate(random, &row);
+        if (!session_list.validRow(&row)) continue;
+        accepted.getPtr(row.work.state).* += 1;
+        capture.length = 0;
+        var reply: session_list_reply.Reply(Capture) = .{ .capture = &capture };
+        try reply.head();
+        try reply.row(&row);
+        var token: [change_ring.Token.max_bytes]u8 = undefined;
+        try reply.tail(.{ .last = .{ .delta = .full, .since = row.read_version.format(&token) } });
+        errdefer std.debug.print("{s}\n", .{capture.bytes[0..capture.length]});
+        try expectReads(&tmp, &capture, protocol_reply.SessionListPage, .{ null, protocol_reply.SessionListCursor{} });
+    }
+    for (accepted.values) |count| try std.testing.expect(count > 10);
+}
+
+test "every archived row the list's rule accepts is a row the client reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var random_source = std.Random.DefaultPrng.init(0xa5c1);
+    const random = random_source.random();
+    var accepted: usize = 0;
+    var capture: Capture = .{};
+    for (0..4000) |_| {
+        var row: session_list.ArchivedRow = .{ .reference = "rhvzwc", .archive_seq = 1, .stopped_at = 1, .label = null, .first = null, .first_prefix = null };
+        for (0..1 + random.uintLessThan(u8, 2)) |_| switch (random.uintLessThan(u8, 6)) {
+            0 => row.reference = pick(random, []const u8, &texts),
+            1 => row.archive_seq = pick(random, u64, &numbers),
+            2 => row.stopped_at = pick(random, u64, &numbers),
+            3 => row.label = pick(random, []const u8, &texts),
+            4 => row.first_prefix = pick(random, []const u8, &texts),
+            else => row.first = mutatedFirst(random),
+        };
+        if (!session_list.validArchivedRow(&row)) continue;
+        accepted += 1;
+        capture.length = 0;
+        var reply: session_list_reply.Reply(Capture) = .{ .capture = &capture };
+        try reply.head();
+        try reply.archivedRow(&row);
+        try reply.tail(.{ .window = .{ .since = "00000000000000000000000000000000.0", .first = row.archive_seq, .last = row.archive_seq, .more_above = false, .more_below = false } });
+        errdefer std.debug.print("{s}\n", .{capture.bytes[0..capture.length]});
+        try expectReads(&tmp, &capture, protocol_reply.ArchivedWindowPage, .{session_list.ArchivedWindow{ .cursor = .head, .rows = 1 }});
+    }
+    try std.testing.expect(accepted > 500);
+}
+
 fn damage(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
+    if (storage.kind() == .mysql) return store_testing.handDelete(storage, sql, args);
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
     defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF") catch unreachable;
     try store_testing.handDelete(storage, sql, args);
@@ -321,70 +466,6 @@ fn readScopedPage(storage: *Store, tmp: *std.testing.TmpDir, scope: ?[]const u8,
     defer file.close(std.testing.io);
     try file.writePositionalAll(std.testing.io, bytes, 0);
     return protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, scope, cursor);
-}
-
-test "a session list steps past chats with unusable references at a page boundary, in every scope" {
-    const width = protocol.session_list_page_size;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
-    var healthy: [2 * width]protocol.Bounded(protocol.max_session_bytes) = undefined;
-    var total: usize = 0;
-    var key: [32]u8 = undefined;
-    for (0..4 * width) |index| {
-        const session = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "reference-{d}", .{index}));
-        if (index >= width - 1 and index < 3 * width - 1) {
-            try damage(&storage, "UPDATE session SET session_ref=substr(session_ref,1,5) WHERE session_ref=?1", .{session.slice()});
-            continue;
-        }
-        healthy[total] = session;
-        total += 1;
-    }
-    try std.testing.expectEqual(healthy.len, total);
-    for ([_]?[]const u8{ null, path }) |scope| {
-        var cursor: protocol_reply.SessionListCursor = .{};
-        var shown: usize = 0;
-        while (true) {
-            const page = try readScopedPage(&storage, &tmp, scope, cursor);
-            for (page.rows[0..page.count]) |*row| {
-                try std.testing.expectEqualStrings(healthy[shown].slice(), row.reference.slice());
-                shown += 1;
-            }
-            cursor = page.next orelse break;
-        }
-        try std.testing.expectEqual(total, shown);
-    }
-    try std.testing.expect(!storage.isFenced());
-}
-
-test "a changed page of one workspace answers in full when a changed chat no longer belongs to it" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
-            const healthy = try configureTestSession(&storage, "scoped-healthy");
-            const moved = try configureTestSession(&storage, "scoped-moved");
-            const before = try readScopedPage(&storage, &tmp, path, .{});
-            try submitTestMessage(&storage, &tmp, "scoped-moved-input", "scoped-moved-message", moved.slice(), "q");
-            try submitTestMessage(&storage, &tmp, "scoped-healthy-input", "scoped-healthy-message", healthy.slice(), "q");
-            try store_testing.handDelete(&storage, "UPDATE session SET workspace='/elsewhere' WHERE session_ref=?1", .{moved.slice()});
-            const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
-            try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
-            try std.testing.expectEqual(1, after.count);
-            try std.testing.expectEqualStrings(healthy.slice(), after.rows[0].reference.slice());
-            try std.testing.expect(after.rows[0].first_message != null);
-        }
-    }.run);
 }
 
 test "a chat waiting to retry without a saved cause leaves the list and its parent's counts" {
@@ -418,54 +499,4 @@ fn expectUncounted(comptime sql: [:0]const u8) !void {
     try std.testing.expectEqualStrings(parent.slice(), page.rows[0].reference.slice());
     try std.testing.expectEqual(0, page.rows[0].descendant_count);
     try std.testing.expectEqual(page.rows[0].state_change_at, page.rows[0].subtree_state_change_at);
-}
-
-test "a damaged first Message costs a chat its preview and never makes it look empty, live and archived" {
-    const first_content = "content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)";
-    const Case = struct { damage: [:0]const u8, value: bool = false };
-    inline for ([_]Case{
-        .{ .damage = "UPDATE content SET byte_length=-1 WHERE " ++ first_content },
-        .{ .damage = "UPDATE content SET digest=x'00' WHERE " ++ first_content },
-        .{ .damage = "UPDATE content SET private=1 WHERE " ++ first_content },
-        .{ .damage = "UPDATE admission SET sender_session_ref='bad-id' WHERE session_ref=?1" },
-        .{ .damage = "UPDATE content SET payload=x'ff41',byte_length=2 WHERE " ++ first_content, .value = true },
-    }) |case| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: Store = undefined;
-        try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-        defer storage.close() catch unreachable;
-        const ids = [_]protocol.Bounded(protocol.max_session_bytes){ try configureTestSession(&storage, "preview-first"), try configureTestSession(&storage, "preview-damaged"), try configureTestSession(&storage, "preview-last") };
-        for (ids, [_][]const u8{ "preview-input-0", "preview-input-1", "preview-input-2" }) |id, name| try submitTestMessage(&storage, &tmp, name, name, id.slice(), name);
-        if (case.value) try store_testing.sqlite_only.exec(&storage, case.damage, .{ids[1].slice()}) else try damage(&storage, case.damage, .{ids[1].slice()});
-        const page = try readScopedPage(&storage, &tmp, null, .{});
-        try std.testing.expectEqual(ids.len, page.count);
-        for (ids, page.rows[0..page.count], 0..) |id, *row, index| {
-            try std.testing.expectEqualStrings(id.slice(), row.reference.slice());
-            try std.testing.expectEqual(index != 1 or case.value, row.first_message.?.content == .value);
-        }
-        var key: [32]u8 = undefined;
-        for (ids, 0..) |id, index| {
-            var command: protocol.SessionArchiveCommand = .{ .archived = true };
-            try command.key.set(try std.fmt.bufPrint(&key, "preview-archive-{d}", .{index}));
-            try command.session.set(id.slice());
-            try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
-        }
-        for ([_]session_list.ArchivedCursor{ .head, .tail }) |cursor| {
-            const window: session_list.ArchivedWindow = .{ .cursor = cursor, .rows = ids.len };
-            var used = std.atomic.Value(u64).init(0);
-            const bytes = try testingSessionList(&storage, &tmp, .{ .archive = .archived, .window = window }, &used, 1);
-            defer std.testing.allocator.free(bytes);
-            const file = try tmp.dir.createFile(std.testing.io, "preview-window", .{ .read = true });
-            defer file.close(std.testing.io);
-            try file.writePositionalAll(std.testing.io, bytes, 0);
-            const archived = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
-            try std.testing.expectEqual(ids.len, archived.count);
-            for (archived.rows[0..archived.count]) |*row| {
-                const damaged = row.reference.eql(ids[1].slice());
-                try std.testing.expectEqual(!damaged or case.value, row.first.?.content == .value);
-                try std.testing.expectEqual(!damaged, row.first_prefix != null);
-            }
-        }
-    }
 }

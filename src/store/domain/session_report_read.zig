@@ -1,4 +1,5 @@
 const std = @import("std");
+const statementRefused = @import("../engine.zig").statementRefused;
 const provider_route = @import("../../provider_route.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const session_id = @import("../../session_id.zig");
@@ -648,9 +649,11 @@ pub const CurrentPage = struct {
             return false;
         }
         loan.receiveAnswer() catch |err| {
-            if (err == error.StatementFailed and self.stage == .full) return loan.full.?.failure();
-            if (err == error.StatementFailed and self.failed != null) return error.OperationReadFailed;
-            if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse err;
+            if (statementRefused(err) and self.stage == .full) return loan.full.?.failure();
+            if (statementRefused(err) and self.failed != null) return error.OperationReadFailed;
+            if (statementRefused(err) and self.stage != .settings) if (store_access.failedName(a, current_failures)) |name| {
+                if (name != error.StatementFailed) return name;
+            };
             return err;
         };
         if (self.failed != null) return true;

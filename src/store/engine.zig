@@ -27,6 +27,7 @@ pub const Failure = error{
     StatementPrepareFailed,
     OutOfMemory,
     StatementFailed,
+    ValueRefused,
     CanonicalStorageFull,
     CanonicalRollbackFailed,
     CorruptStore,
@@ -47,6 +48,10 @@ pub const Failure = error{
     ColumnRuleRefused,
     FailedAfterCommit,
 };
+
+pub fn statementRefused(err: anyerror) bool {
+    return err == error.StatementFailed or err == error.ValueRefused;
+}
 
 pub const ContentRow = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8, slot: u8 = 0 };
 
@@ -332,20 +337,6 @@ pub const Engine = union(Kind) {
             .sqlite => |*s| s.nextRow(statement),
             .mysql => |*s| s.nextRow(),
         };
-    }
-
-    pub inline fn refusedValue(e: *const Engine) bool {
-        return switch (e.*) {
-            .sqlite => |*s| s.refused_value,
-            .mysql => |*s| s.state.refused_value,
-        };
-    }
-
-    pub inline fn clearRefusedValue(e: *Engine) void {
-        switch (e.*) {
-            .sqlite => |*s| s.refused_value = false,
-            .mysql => |*s| s.state.refused_value = false,
-        }
     }
 
     pub inline fn decodeRow(e: *Engine, comptime Row: type, statement: ?Statement, row: *Row, heads: ?*rsql.HeadsRead) Failure!void {

@@ -2151,33 +2151,41 @@ test "history seek skips earlier messages in this Session and its peers" {
     }.run);
 }
 
-fn startAnswered(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+fn answerOnce(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     const session = try configureTestSession(storage, name);
     try submitTestMessage(storage, tmp, name ++ "-one", name ++ "-one", session.slice(), "question");
     const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqualStrings(session.slice(), &first.session);
     try settleItemsForTesting(storage, tmp, first, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
-    try submitTestMessage(storage, tmp, name ++ "-two", name ++ "-two", session.slice(), "follow-up");
     return session;
+}
+
+fn followUp(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8, session: []const u8) !void {
+    try submitTestMessage(storage, tmp, name ++ "-two", name ++ "-two", session, "follow-up");
 }
 
 test "a stored value a request's statement refuses answers SessionDamaged without fencing, and another Session still works" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const session = try startAnswered(&storage, &tmp, "refused-parts");
-            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try store_testing.handDelete(&storage, "UPDATE conversation_entry SET item_parts='[[' WHERE session_ref=?1 AND item_parts IS NOT NULL", .{session.slice()});
-            var rendered: [1024]u8 = undefined;
-            try std.testing.expectError(error.SessionDamaged, shared_fixtures.renderTestingRequest(&storage, next, &rendered));
-            try std.testing.expect(!storage.isFenced());
-            _ = try startAnswered(&storage, &tmp, "refused-peer");
-            const peer = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            _ = try shared_fixtures.renderTestingRequest(&storage, peer, &rendered);
-            try std.testing.expect(!storage.isFenced());
+            inline for (.{ "[[", &@as([101]u8, @splat('[')) ++ &@as([101]u8, @splat(']')) }) |parts| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try answerOnce(&storage, &tmp, "refused-parts");
+                try followUp(&storage, &tmp, "refused-parts", session.slice());
+                const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try store_testing.handDelete(&storage, "UPDATE conversation_entry SET item_parts='" ++ parts ++ "' WHERE session_ref=?1 AND item_parts IS NOT NULL", .{session.slice()});
+                var rendered: [1024]u8 = undefined;
+                try std.testing.expectError(error.SessionDamaged, shared_fixtures.renderTestingRequest(&storage, next, &rendered));
+                try std.testing.expect(!storage.isFenced());
+                const other = try answerOnce(&storage, &tmp, "refused-peer");
+                try followUp(&storage, &tmp, "refused-peer", other.slice());
+                const peer = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                _ = try shared_fixtures.renderTestingRequest(&storage, peer, &rendered);
+                try std.testing.expect(!storage.isFenced());
+            }
         }
     }.run);
 }
@@ -2190,8 +2198,10 @@ test "a Session whose entry ordinal leaves no next one does not fence the admiss
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const session = try startAnswered(&storage, &tmp, "refused-full");
-            const peer = try startAnswered(&storage, &tmp, "refused-next");
+            const session = try answerOnce(&storage, &tmp, "refused-full");
+            const peer = try answerOnce(&storage, &tmp, "refused-next");
+            try followUp(&storage, &tmp, "refused-full", session.slice());
+            try followUp(&storage, &tmp, "refused-next", peer.slice());
             try store_testing.handDelete(&storage, "UPDATE conversation_entry SET entry_ordinal=9223372036854775807 WHERE session_ref=?1 AND entry_ordinal=2", .{session.slice()});
             var admitted: usize = 0;
             for (0..3) |_| {

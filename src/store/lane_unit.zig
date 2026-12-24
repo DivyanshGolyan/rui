@@ -322,7 +322,7 @@ const Restart = struct {
             const item = pending.item;
             if (!lane.recoveryTurn(item.session)) continue;
             self.selected = index;
-            self.page = .{ .after = item.id - 1, .mode = .{ .recheck = item } };
+            self.page = .{ .after = item.id - 1, .mode = .{ .recheck = item }, .left = lane.ready.leftOut() };
             return pending.kind;
         }
         return null;
@@ -1024,7 +1024,9 @@ pub const Unit = struct {
     fn hostedAdmission(u: *Unit, job: *Job(action.AdmitSelected)) !?action.ActionAttemptAdmission {
         const answer = job.run.provenAnswer(u.lost());
         var admitted = (answer catch null) orelse {
-            u.lane.releaseSession(job.t.input.selected.session);
+            const session = job.t.input.selected.session;
+            u.lane.releaseSession(session);
+            if (answer) |_| {} else |err| if (u.lane.leaveOutDamaged(session, err, "AdmitSelected")) return null;
             return answer;
         };
         admitted.watch = job.t.watch();
@@ -1050,7 +1052,7 @@ pub const Unit = struct {
             .hosted_admit => |*m| .{ .hosted_admit = u.hostedAdmission(m) },
             .mcp_hand => |*m| .{ .mcp_hand = if (m.run.provenAnswer(u.lost())) u.lane.finishAttempt(.of(m.t.input.binding), null) else |err| err },
             inline .mcp_refuse, .mcp_input, .hosted_check, .mcp_tasks => |*job, tag| @unionInit(Result, @tagName(tag), job.run.provenAnswer(u.lost())),
-            .pick_core => |*job| .{ .core_pick = job.run.answer },
+            .pick_core => |*job| .{ .core_pick = job.run.answer catch |err| if (job.t.leaveOutDamaged(err)) null else err },
             .skill_context => |*job| answer: {
                 defer job.t.reading.deinit();
                 break :answer .{ .skill_context = job.run.answer };
