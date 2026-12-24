@@ -4921,6 +4921,7 @@ test "Attempt admission leaves out a Session whose stored value the database ref
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
             inline for (.{
+                "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1",
                 "UPDATE admission SET content_id=999999 WHERE session_ref=?1",
                 "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)",
                 "UPDATE admission SET admission_id=admission_id+100 WHERE session_ref=?1",

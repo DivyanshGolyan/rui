@@ -1403,7 +1403,7 @@ pub fn Plan(comptime T: type) type {
             }
 
             fn failed(r: *Resumable, err: Error) ?(Error!Selection) {
-                return r.abandon(err, err == error.StatementFailed or err == error.SelectionChanged or err == error.ProjectionFailed or store_core.Ordinary.contains(Guards, err));
+                return r.abandon(err, err == error.StatementFailed or err == error.SelectionChanged or err == error.ProjectionFailed or err == error.SessionPositionExhausted or store_core.Ordinary.contains(Guards, err));
             }
 
             fn abandon(r: *Resumable, err: Error, retryable: bool) ?(Error!Selection) {
