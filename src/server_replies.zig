@@ -731,7 +731,7 @@ pub const Replies = struct {
             if (result == .app_claim) break :claimed result.app_claim;
             const saved = try client.arena().create(@TypeOf(handle));
             saved.* = handle;
-            return client.submit(.{ .claim = .{ .input = .{ .lane = command.lane.slice(), .served = command.served[0..command.served_len], .handle = saved, .clock = .{ .real = self.io } }, .faults = self.probes.storeFaults(.command) } });
+            return client.submit(.{ .claim = .{ .input = .{ .lane = command.lane.slice(), .served = command.served[0..command.served_len], .handle = saved, .clock = .{ .real = self.io }, .open = lines.openLine() }, .faults = self.probes.storeFaults(.command) } });
         } else self.store.claimAppCall(command.lane.slice(), command.served[0..command.served_len], &handle, @intCast(@max(std.Io.Clock.real.now(self.io).toMilliseconds(), 0)), self.probes.storeFaults(.command)) catch |err|
             return Replies.refuseRead(self, fd, "app call claim", err);
         const call = claimed orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)});
