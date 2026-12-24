@@ -46,11 +46,12 @@ func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 	gotNs := clock.Now()
 
 	sse := d.codec.Stream(codec.Reply{
-		ResponseID: rep.ResponseID,
-		Model:      scanned.Model,
-		Text:       codec.Text(d.plan.Header.ReplyLine, rep.Step.ReplyBytes),
-		ToolName:   rep.ToolName,
-		Arguments:  rep.Arguments,
+		ResponseID:  rep.ResponseID,
+		Model:       scanned.Model,
+		Text:        codec.Text(d.plan.Header.ReplyLine, rep.Step.ReplyBytes),
+		ToolName:    rep.ToolName,
+		Arguments:   rep.Arguments,
+		StreamUsage: scanned.StreamUsage,
 	})
 	t := timing{
 		RequestBytes: scanned.Bytes,
@@ -214,6 +215,10 @@ func (s *replyWriter) write(lo, hi int) string {
 	if err == nil {
 		s.t.ReplyBytes += len(s.buf)
 		err = s.rc.Flush()
+		closedAfterReading := hi == s.sse.End()+1 && s.ctx.Err() != nil && core.ReportsSettlement(s.d.plan, s.d.prof)
+		if closedAfterReading {
+			err = nil
+		}
 	}
 	done := clock.Now()
 	s.t.BlockedNs += done - begin

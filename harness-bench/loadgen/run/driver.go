@@ -230,7 +230,7 @@ func (d *driver) usersDialer(raw json.RawMessage) (func() (users.Client, error),
 			return nil, errors.New("attach needs one users socket before go")
 		}
 		var settled func(users.Settlement)
-		if d.plan.Header.Version == 2 {
+		if core.ReportsSettlement(d.plan, d.prof) {
 			settled = func(s users.Settlement) { d.post(settledEvent{s: s}) }
 		}
 		return func() (users.Client, error) { return users.DialLine(l.Socket, settled) }, nil

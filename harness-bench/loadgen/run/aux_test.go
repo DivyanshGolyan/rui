@@ -19,6 +19,7 @@ func TestMalformedRequestRedaction(t *testing.T) {
 		{"openai-responses", "/responses", `{"input":[@]}`, "invalid syntax at byte", "@"},
 		{"anthropic-messages", "/v1/messages", `{"messages":"SECRET"}`, "messages is not an array", "SECRET"},
 		{"anthropic-messages", "/v1/messages", `{"messages":987654321e999}`, "messages is not an array", "987654321"},
+		{"openai-chat", "/chat/completions", `{"messages":"SECRET"}`, "messages is not an array", "SECRET"},
 	} {
 		t.Run(tc.wire+"/"+tc.problem, func(t *testing.T) {
 			dir := t.TempDir()
