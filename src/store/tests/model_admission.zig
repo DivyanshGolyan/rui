@@ -240,7 +240,13 @@ test "each transition that lets a Turn continue without input makes it selectabl
     }.run);
 }
 
-test "the dispatch work read fences a Store holding a continuation for a Turn waiting on its tool results" {
+fn expectNoModelWork(storage: *Store) !void {
+    const work = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+    try std.testing.expect(!work.message and !work.tool_continuation);
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "the dispatch work read leaves out a Session holding a continuation for a Turn waiting on its tool results" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -255,13 +261,12 @@ test "the dispatch work read fences a Store holding a continuation for a Turn wa
             try submitTestMessage(&storage, &tmp, "premature-input", "premature-input", session.slice(), "more");
             try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id<>0", .{});
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-            try std.testing.expect(storage.isFenced());
+            try expectNoModelWork(&storage);
         }
     }.run);
 }
 
-test "a survey fences the Store when a commit writes a Session whose open Turn's facts disagree" {
+test "a survey leaves out a Session a commit wrote when its open Turn's facts disagree" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             inline for (.{
@@ -281,9 +286,7 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
                 try store_testing.withoutForeignKeys(&storage, edit, .{session.slice()});
                 storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
                 try submitTestMessage(&storage, &tmp, "written-more", "written-more", session.slice(), "more");
-                if (case.engine == .sqlite or case.rerun)
-                    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-                try std.testing.expect(storage.isFenced());
+                try expectNoModelWork(&storage);
             }
         }
     }.run);
@@ -581,7 +584,7 @@ test "production turn preserves skipped continuation preference through actual S
     }.run);
 }
 
-test "the dispatch work read fences structurally incomplete current tool calls" {
+test "the dispatch work read leaves out structurally incomplete current tool calls" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { action, call }{ .action, .call };
@@ -610,8 +613,7 @@ test "the dispatch work read fences structurally incomplete current tool calls" 
                 try settleCallsForTesting(&storage, &tmp, source, metadata[index], &calls);
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{});
                 if (corruption == .call) try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal IS NOT NULL", .{});
-                try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-                try std.testing.expect(storage.isFenced());
+                try expectNoModelWork(&storage);
             }
         }
     }.run);
@@ -1531,7 +1533,7 @@ test "the plain reads and the admission rule select what the scoped selection st
     }.run);
 }
 
-test "the dispatch work read fences a Store whose blocked Operations are malformed" {
+test "the dispatch work read leaves out a Session whose blocked Operations are malformed" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Malformed = enum { unrecorded, premature };
@@ -1556,14 +1558,13 @@ test "the dispatch work read fences a Store whose blocked Operations are malform
                     },
                 }
                 try std.testing.expect(!storage.isFenced());
-                try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-                try std.testing.expect(storage.isFenced());
+                try expectNoModelWork(&storage);
             }
         }
     }.run);
 }
 
-test "the dispatch work read fences a Store whose blocked Operation's calls fail the tool outcome rule" {
+test "the dispatch work read leaves out a Session whose blocked Operation's calls fail the tool outcome rule" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1577,8 +1578,7 @@ test "the dispatch work read fences a Store whose blocked Operation's calls fail
             try settleTwoActionsForTesting(&storage, &tmp, first, "outcome-admission");
             try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE item_kind=3", .{});
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-            try std.testing.expect(storage.isFenced());
+            try expectNoModelWork(&storage);
         }
     }.run);
 }
