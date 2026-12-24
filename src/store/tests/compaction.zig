@@ -790,9 +790,9 @@ test "compaction selected newest base damage never falls back to an older base, 
                     try view.openContent((try view.openOutput(selected.position)).bag.?, &reader);
                     defer reader.close();
                     var bytes: [4096]u8 = undefined;
-                    try std.testing.expectError(error.CorruptStore, reader.read(0, &bytes));
+                    try std.testing.expectError(error.SessionDamaged, reader.read(0, &bytes));
                 }
-                try std.testing.expectEqual(corruption == .payload, storage.isFenced());
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);

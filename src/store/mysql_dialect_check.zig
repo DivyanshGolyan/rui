@@ -960,6 +960,54 @@ test "a MySQL Store at the migration baseline with its rows takes every migratio
     writeRecord();
 }
 
+test "MySQL upgrade restores the names of the forced unique keys, again after an interrupted step" {
+    const io = std.testing.io;
+    {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        _ = connection() orelse return if (state == .absent) error.SkipZigTest else error.MysqlUnavailable;
+    }
+    defer {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        restoreNamed("USE " ++ database_sql);
+    }
+    const before = 185;
+    const retired = "SELECT count(DISTINCT INDEX_NAME) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA='" ++ history_sql ++
+        "' AND TABLE_NAME='model_output_item' AND INDEX_NAME='model_output_history'";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var built = try @import("history.zig").build(io, .mysql, &tmp, &.{ .format = before, .baseline_rows = false });
+    defer built.deinit();
+    {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        try expectSameResults(&.{retired}, &.{"SELECT 1"});
+    }
+    inline for (schema.mysql_forced_uniques) |key| {
+        try built.exec("ALTER TABLE " ++ key.table ++ " RENAME INDEX " ++ key.column ++ " TO renamed_" ++ key.column);
+    }
+    try built.exec(schema.mysqlMigration(before));
+    try std.testing.expectEqual(before, try built.storedFormat());
+    try built.upgrade();
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    try expectCatalog(history_sql, .plain);
+    try expectSameResults(&.{retired}, &.{"SELECT 0"});
+    const config = (try configured()).?;
+    const probe = try std.testing.allocator.create(mysql_connection.Connection);
+    defer std.testing.allocator.destroy(probe);
+    var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer refusal.deinit();
+    try probe.open(.{ .address = .{ .unix_socket = config.socket }, .user = "root", .password = config.password, .database = names.history }, &refusal.writer);
+    defer @import("engine/mysql_open.zig").closeOwned(probe);
+    var found: u32 = 0;
+    _ = try @import("engine/mysql_open.zig").open(probe, io, .{ .database = names.history, .found_schema_version = &found }, built.root());
+    try std.testing.expectEqual(schema.schema_version, found);
+    done.migrations += 1;
+    writeRecord();
+}
+
 test "schema 82 MySQL migration backfills input sources and preserves admissions" {
     const io = std.testing.io;
     mutex.lockUncancelable(io);

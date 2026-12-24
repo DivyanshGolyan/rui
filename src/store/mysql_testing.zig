@@ -341,11 +341,14 @@ pub fn rawExec(storage: *Store, sql: []const u8) !void {
 
 const history_tables = .{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command", "session_mail", "context_capture", "session_revision", "action_operation" };
 
+const frozen_statistics = " STATS_PERSISTENT=1, STATS_AUTO_RECALC=0";
+const default_statistics = " STATS_PERSISTENT=DEFAULT, STATS_AUTO_RECALC=DEFAULT";
+
 pub fn historyStatistics(storage: *Store, comptime freeze: bool) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
-    const options = if (freeze) " STATS_PERSISTENT=1, STATS_AUTO_RECALC=0" else " STATS_PERSISTENT=DEFAULT, STATS_AUTO_RECALC=DEFAULT";
+    const options = if (freeze) frozen_statistics else default_statistics;
     inline for (history_tables) |table| try run("ALTER TABLE " ++ table ++ options);
 }
 
@@ -353,6 +356,28 @@ fn historyTableList() []const u8 {
     var text: []const u8 = "";
     inline for (history_tables) |table| text = text ++ (if (text.len == 0) "" else ",") ++ table;
     return text;
+}
+
+pub fn statisticsSayEmpty(storage: *Store, comptime table: []const u8) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    try run("ALTER TABLE " ++ table ++ frozen_statistics);
+    try analyze("ANALYZE TABLE " ++ table);
+    var buffer: [256]u8 = undefined;
+    var changed: i64 = 0;
+    try root.query(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_table_stats SET n_rows=1,clustered_index_size=1,sum_of_other_index_sizes=0 WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try drain(&root, &changed);
+    if (changed == 0) return error.StatisticsNotForged;
+    try run(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_index_stats SET stat_value=LEAST(stat_value,1) WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try run("FLUSH TABLE " ++ table);
+}
+
+pub fn restoreStatistics(storage: *Store, comptime table: []const u8) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    try run("ALTER TABLE " ++ table ++ default_statistics);
 }
 
 pub const ActivityTables = struct {
@@ -410,6 +435,10 @@ pub fn analyzeTables(storage: *Store) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
+    try analyze(statement);
+}
+
+fn analyze(statement: []const u8) !void {
     try root.query(statement);
     errdefer drainAfterFailure();
     const Row = struct { table: Bounded(256), op: Bounded(32), msg_type: Bounded(32), msg_text: Bounded(1024) };
@@ -1719,6 +1748,9 @@ test "store.mysql live admission checks the index plan domain without pinning un
             if (comptime !change.forceable_only or schema.mysqlCanForceIndex(index.name))
                 try Alter.refuses(name, &tmp, index.table, change.alter, change.restore, &epoch);
         }
+    }
+    inline for (schema.mysql_forced_uniques) |key| {
+        try Alter.refuses(name, &tmp, key.table, "RENAME INDEX " ++ key.column ++ " TO renamed_probe", "RENAME INDEX renamed_probe TO " ++ key.column, &epoch);
     }
     try Alter.refuses(name, &tmp, "model_call", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(9),admission_position)", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(16),admission_position)", &epoch);
     try Alter.refuses(name, &tmp, "session", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest(1),created_seq)", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest,created_seq)", &epoch);
@@ -5456,6 +5488,54 @@ test "store.mysql independent lane leaves a damaged Session's model failure and 
     try finishIndependent(&unit);
     try std.testing.expectError(error.SessionDamaged, unit.completion().failure.result);
     try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql independent lane leaves out a damaged Session's approval decline and picks healthy work" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const fixtures = @import("tests.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const lane = &storage.lanes()[1];
+    var waiting: usize = 0;
+    var index: usize = 0;
+    while (waiting < 2) : (index += 1) {
+        try std.testing.expect(index < 64);
+        var names: [3][32]u8 = undefined;
+        const ref = try fixtures.configureTestSessionAsk(&storage, try std.fmt.bufPrint(&names[0], "decline-{d}", .{index}));
+        if (storage.bindToRef(ref.slice()) != lane) continue;
+        waiting += 1;
+        const message = try std.fmt.bufPrint(&names[1], "run-{d}", .{index});
+        try testing.submitTestMessage(&storage, &tmp, message, message, ref.slice(), "run");
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try fixtures.settleTwoActionsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&names[2], "calls-{d}", .{index}));
+        const next = try std.fmt.bufPrint(&names[1], "next-{d}", .{index});
+        try testing.submitTestMessage(&storage, &tmp, next, next, ref.slice(), "new instructions");
+    }
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = lane };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    const first = (try pickDecline(&unit)).?;
+    var decline: @import("../command_input.zig").PermissionDecisionCommand = .{ .session = first.session, .action_id = first.action_id };
+    try decline.key.set("damaged-decline");
+    try testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{first.session.slice()});
+    _ = try unit.submit(.{ .decline = .{ .decision = decline, .faults = .{} } });
+    try finishIndependent(&unit);
+    try unit.completion().core_done;
+    try std.testing.expect(!storage.isFenced());
+    const healthy = (try pickDecline(&unit)).?;
+    try std.testing.expect(!std.mem.eql(u8, healthy.session.slice(), first.session.slice()));
+}
+
+fn pickDecline(unit: *LaneUnit) !?@FieldType(@import("domain/action.zig").CoreWork, "auto_deny") {
+    try surveyIndependent(unit);
+    _ = try unit.submit(.{ .pick_core = .fromFree(2, true) });
+    try finishIndependent(unit);
+    return (try unit.completion().core_pick orelse return null).auto_deny;
 }
 
 pub const HostSchedule = struct {

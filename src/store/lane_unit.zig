@@ -990,6 +990,11 @@ pub const Unit = struct {
         };
     }
 
+    fn declinedDamaged(u: *Unit, command: *const @import("../command_input.zig").PermissionDecisionCommand, err: anyerror) anyerror!void {
+        if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
+        u.lane.dropDamaged(command.session.slice()[0..@import("../session_id.zig").bytes].*, err, "Message approval decline");
+    }
+
     fn leavingDamaged(u: *Unit, prep: *Preparation, result: anyerror!void) anyerror!void {
         result catch |err| {
             if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
@@ -1056,7 +1061,7 @@ pub const Unit = struct {
             } else |err| err },
             .decline => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |reply| {
                 _ = Store.noteControl(u.lane, reply);
-            } else |err| err },
+            } else |err| u.declinedDamaged(&job.command, err) },
             .action_read => |*job| .{ .action_read = job.run.answer },
             inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |_| {} else |err| err },
             .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },

@@ -5346,7 +5346,7 @@ fn settlementFailed(run: *Run, entry: *SettleEntry, err: anyerror) ModelOutcome 
         .superseded => run.shared.probes.traceOperation("model_settlement_superseded", entry.owner.binding),
         .contradictory => rejectContradictoryOutput(run, rejected, answered, err, settling.http_status),
         .ask_again => saveImmediateFailure(run, entry.owner.binding, answered.rejection("summary_called_tool", "the summary called a tool", .empty).withEvidence(answered.outputEvidence(.{ .provider = .unsupported_output }, settling.http_status, .inapplicable)), .{ .retryable = .{ .waits_ms = run.settings.limits.retry_waits_ms } }),
-        .damaged => saveImmediateFailure(run, entry.owner.binding, .{ .uncorrelated = model_adapter.preparationFailureCode(err) }, .ordinary),
+        .damaged => saveImmediateFailure(run, entry.owner.binding, .{ .uncorrelated = model_adapter.preparationFailureCode(error.SessionDamaged) }, .ordinary),
         .fence => run.storeFailure("model output import", err),
     }
     return if (failure.provesModel()) .served else .none;
@@ -8864,7 +8864,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             }
         } else try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
         var admitted = (try storage.admitNextModelAttempt(.{})).?;
-        if (damaged) try store_module.testing.exec(
+        if (case == .damaged) try store_module.testing.exec(
             &storage,
             "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)",
             .{configured.accepted.session.slice()},
