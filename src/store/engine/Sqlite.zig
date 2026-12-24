@@ -297,10 +297,11 @@ test "a prepared statement whose column disappeared is not a refused value" {
     var database: ?*c.sqlite3 = null;
     try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &database));
     defer _ = c.sqlite3_close(database);
-    try sqlite.exec(database.?, "CREATE TABLE t(parts TEXT)");
-    const statement = try sqlite.prepare(database.?, "SELECT parts FROM t");
+    const opened = database.?;
+    try sqlite.exec(opened, "CREATE TABLE t(parts TEXT)");
+    const statement = try sqlite.prepare(opened, "SELECT parts FROM t");
     defer _ = c.sqlite3_finalize(statement);
-    try sqlite.exec(database.?, "ALTER TABLE t RENAME COLUMN parts TO lost");
+    try sqlite.exec(opened, "ALTER TABLE t RENAME COLUMN parts TO lost");
     const code = c.sqlite3_step(statement);
     try std.testing.expect(!refusesValue(code, std.mem.span(c.sqlite3_errmsg(database))));
 }
