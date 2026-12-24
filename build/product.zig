@@ -25,7 +25,7 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
     if (cohort_width == null) cohort_width = b.option(u8, "cohort-width", "Benchmarks only: the most chats one Store cohort steps together, 1 to 16 (default 16)") orelse 16;
     if (cohort_width.? == 0 or cohort_width.? > 16) @panic("cohort-width is 1 to 16: the Store reserves room for 16 and a benchmark may only narrow it");
     options.addOption(u8, "cohort_width", cohort_width.?);
-    if (store_lanes == null) store_lanes = b.option(u8, "store-lanes", "Physical MySQL Store lanes, 1 to 16 (default 1)") orelse 1;
+    if (store_lanes == null) store_lanes = b.option(u8, "store-lanes", "Physical MySQL Store lanes, 1 to 16 (default 4); SQLite always uses one") orelse 4;
     if (store_lanes.? == 0 or store_lanes.? > 16) @panic("store-lanes is 1 to 16: the Store reserves room for 16 lanes");
     options.addOption(u8, "store_lanes", store_lanes.?);
     const keys = rsqlKeys(b);
