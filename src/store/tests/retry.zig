@@ -322,7 +322,7 @@ test "a due retry whose call contradicts itself is left out, and another chat's 
                     admitted += 1;
                 }
             } else return error.DispatchNeverSettled;
-            try std.testing.expectEqual(1, admitted);
+            try std.testing.expectEqual(retry_policy.maximum_attempts - 1, admitted);
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
