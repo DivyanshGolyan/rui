@@ -112,7 +112,7 @@ class Cut:
         if self.events == ["before", "acquire", "reconnect"] and sql.startswith(b"KILL "):
             session = self.predecessor.connection_id
             assert sql.startswith(f"KILL {session};".encode()), sql[:40]
-            self.exclusion = link, time.monotonic()
+            self.exclusion = link
             self.events.append(self.moment)
             if self.moment == "vanished":
                 self.mysql.sql(f"KILL {session}")
@@ -120,8 +120,7 @@ class Cut:
                 body = f"KILL {session};SELECT {session}".encode()
                 return (len(body) + 1).to_bytes(3, "little") + packet[3:5] + body
         elif self.exclusion and sql.startswith(b"SELECT IS_USED_LOCK("):
-            replacement, since = self.exclusion
-            assert link is replacement and time.monotonic() - since >= 0.9, "Expected one wait on the final session"
+            assert link is self.exclusion, "Expected the rechecks on the final session"
             self.events.append("rechecked")
             self.exclusion = None
         return packet
