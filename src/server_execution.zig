@@ -8869,11 +8869,14 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)",
             .{configured.accepted.session.slice()},
         );
-        if (case == .damaged_content) try store_module.testing.exec(
-            &storage,
-            "UPDATE content SET private=0,payload=zeroblob(byte_length) WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)",
-            .{configured.accepted.session.slice()},
-        );
+        if (case == .damaged_content) {
+            try store_module.testing.exec(
+                &storage,
+                "UPDATE content SET private=0 WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)",
+                .{configured.accepted.session.slice()},
+            );
+            try store_module.testing.zeroContent(&storage, "SELECT content_id FROM conversation_entry");
+        }
         if (case == .replaced) try store_module.testing.exec(
             &storage,
             "UPDATE model_call SET attempt_ordinal=2 WHERE session_ref=?1",
