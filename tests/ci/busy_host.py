@@ -223,7 +223,7 @@ def exercise(binary, root, host_env, mode):
     ceiling = HELD + WORKERS if mode in ("baseline", "capped") else None
     work = prepare(root, families)
     store = root / "history"
-    endpoint = fixture.Endpoint(memory.h2_tls(root), HELD, sse=True, named_answers=True, held=True)
+    endpoint = fixture.Endpoint(memory.h2_tls(root), 1, sse=True, named_answers=True, held=True)
     endpoint.held_bytes = 16
     endpoint.max_streams = HELD + WORKERS + 2
     endpoint.script_headers = [("x-codex-turn-state", STATE)]
@@ -360,7 +360,9 @@ def exercise(binary, root, host_env, mode):
             if i < HELD:
                 send(i, f"hold{i}", f"hold{i}")
         memory.held_exactly(endpoint, HELD)
-        assert endpoint.held.wait(30) and len(endpoint.held_prefixes) == HELD
+        memory.host_process.wait_for(
+            lambda: len(endpoint.held_prefixes) == HELD, f"{HELD} answers started", timeout=30,
+        )
         endpoint.sse = False
         rows = {
             "cold": steady(),
