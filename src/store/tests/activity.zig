@@ -855,8 +855,8 @@ test "completed tool labels trust admission while model replay authenticates pay
             try view.openContent(name, &reader);
             defer reader.close();
             var buffer: [4096]u8 = undefined;
-            try std.testing.expectError(error.CorruptStore, reader.read(0, buffer[0..@intCast(name.length)]));
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, reader.read(0, buffer[0..@intCast(name.length)]));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

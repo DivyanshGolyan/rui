@@ -1390,7 +1390,7 @@ test "a one-lane model write finishes before a waiting client succeeds or fails"
 test "a failure save for a Session whose rows are missing damages only that Session" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            inline for (.{ "session_state", "session" }) |table| {
+            inline for (.{ "session_state", "session", "turn", "model_call" }) |table| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;

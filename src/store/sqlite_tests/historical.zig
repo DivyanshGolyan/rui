@@ -314,12 +314,12 @@ test "historical preparation rejects missing extra and reordered sibling classif
                         try view.openContent(output.bag.?, &reader);
                         defer reader.close();
                         var buffer: [4096]u8 = undefined;
-                        try std.testing.expectError(error.CorruptStore, reader.read(0, buffer[0..@intCast(output.bag.?.length)]));
+                        try std.testing.expectError(error.SessionDamaged, reader.read(0, buffer[0..@intCast(output.bag.?.length)]));
                         break;
                     },
                 }
             }
-            try std.testing.expectEqual(bytes_fault, storage.isFenced());
+            try std.testing.expect(!storage.isFenced());
         }
     }
 }
