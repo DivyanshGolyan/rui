@@ -522,6 +522,10 @@ pub const Ready = struct {
         return &ready.left;
     }
 
+    pub fn leavesAnyOut(ready: *const Ready) bool {
+        return ready.left.count() != 0;
+    }
+
     pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {
         ready.left.put(allocator, session, ready.set.heldRow(session)) catch return ready.distrust();
         ready.set.apply(allocator, session, null) catch return ready.distrust();
@@ -542,7 +546,7 @@ pub const Ready = struct {
 
     pub fn matchesSurvey(ready: *const Ready) bool {
         comptime std.debug.assert(@import("builtin").is_test);
-        return ready.trusted() and ready.left.count() == 0;
+        return ready.trusted() and !ready.leavesAnyOut();
     }
 
     pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
