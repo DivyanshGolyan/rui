@@ -421,6 +421,10 @@ pub const Connection = struct {
         self.context = null;
     }
 
+    pub fn inRow(self: *const Connection) bool {
+        return !self.lost and self.client.state == .row;
+    }
+
     pub fn isReady(self: *const Connection) bool {
         return !self.lost and self.client.isReady();
     }
