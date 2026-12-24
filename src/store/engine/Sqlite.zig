@@ -42,6 +42,7 @@ pub const Database = *c.sqlite3;
 database: Database,
 statements: sqlite.StatementCache = .{},
 read_blob: ContentBlob = .{},
+refused_value: bool = false,
 
 pub const ContentBlob = struct {
     handle: ?*c.sqlite3_blob = null,
@@ -258,23 +259,47 @@ pub inline fn discard(statement: ?Statement) void {
     if (statement) |bound| sqlite.resetUnstepped(@ptrCast(bound));
 }
 
-pub inline fn nextRow(statement: ?Statement) Failure!bool {
+pub inline fn nextRow(self: *Sqlite, statement: ?Statement) Failure!bool {
     return switch (c.sqlite3_step(handleOf(statement))) {
         c.SQLITE_ROW => true,
         c.SQLITE_DONE => false,
-        else => error.StatementFailed,
+        else => |code| self.failed(code),
     };
+}
+
+fn failed(self: *Sqlite, code: c_int) Failure {
+    self.refused_value = refusesValue(code);
+    return error.StatementFailed;
+}
+
+fn refusesValue(code: c_int) bool {
+    return switch (code & 0xff) {
+        c.SQLITE_ERROR, c.SQLITE_CONSTRAINT, c.SQLITE_MISMATCH, c.SQLITE_TOOBIG => true,
+        else => false,
+    };
+}
+
+test "only a refused value's result code is told apart from an engine failure" {
+    for ([_]c_int{ c.SQLITE_ERROR, c.SQLITE_CONSTRAINT, c.SQLITE_CONSTRAINT_UNIQUE, c.SQLITE_MISMATCH, c.SQLITE_TOOBIG }) |code| {
+        try std.testing.expect(refusesValue(code));
+    }
+    for ([_]c_int{ c.SQLITE_IOERR, c.SQLITE_IOERR_READ, c.SQLITE_CORRUPT, c.SQLITE_NOTADB, c.SQLITE_NOMEM, c.SQLITE_FULL, c.SQLITE_BUSY, c.SQLITE_LOCKED, c.SQLITE_INTERRUPT }) |code| {
+        try std.testing.expect(!refusesValue(code));
+    }
 }
 
 pub inline fn decodeRow(comptime Row: type, statement: ?Statement, row: *Row, heads: ?*rsql.HeadsRead) error{CorruptStore}!void {
     return sqlite.decodeRow(Row, handleOf(statement), row, heads);
 }
 
-pub inline fn stepWrite(self: *const Sqlite, statement: ?Statement) Failure!u64 {
+pub inline fn stepWrite(self: *Sqlite, statement: ?Statement) Failure!u64 {
     switch (c.sqlite3_step(handleOf(statement))) {
         c.SQLITE_DONE => {},
-        c.SQLITE_FULL => return error.CanonicalStorageFull,
-        else => return error.StatementFailed,
+        c.SQLITE_FULL => {
+            self.refused_value = false;
+            return error.CanonicalStorageFull;
+        },
+        else => |code| return self.failed(code),
     }
     return @intCast(c.sqlite3_changes64(self.database));
 }

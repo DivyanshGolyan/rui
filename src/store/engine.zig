@@ -329,9 +329,23 @@ pub const Engine = union(Kind) {
 
     pub inline fn nextRow(e: *Engine, statement: ?Statement) Failure!bool {
         return switch (e.*) {
-            .sqlite => Sqlite.nextRow(statement),
+            .sqlite => |*s| s.nextRow(statement),
             .mysql => |*s| s.nextRow(),
         };
+    }
+
+    pub inline fn refusedValue(e: *const Engine) bool {
+        return switch (e.*) {
+            .sqlite => |*s| s.refused_value,
+            .mysql => |*s| s.state.refused_value,
+        };
+    }
+
+    pub inline fn clearRefusedValue(e: *Engine) void {
+        switch (e.*) {
+            .sqlite => |*s| s.refused_value = false,
+            .mysql => |*s| s.state.refused_value = false,
+        }
     }
 
     pub inline fn decodeRow(e: *Engine, comptime Row: type, statement: ?Statement, row: *Row, heads: ?*rsql.HeadsRead) Failure!void {

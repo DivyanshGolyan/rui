@@ -6250,7 +6250,7 @@ pub const Entry = struct {
     pub fn finishSessionRead(self: Entry, comptime Expected: type, request: []const u8, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
-            if (sessionDamaged(Expected, err)) {
+            if (sessionDamaged(Expected, err) or (self.lane.engine.refusedValue() and !Ordinary.contains(Expected, err))) {
                 stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ request, @errorName(err) });
                 return error.SessionDamaged;
             }
@@ -6329,6 +6329,7 @@ pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
     lane.shard.touched = .{};
+    lane.engine.clearRefusedValue();
     lane.ready.entering();
     if (@import("builtin").is_test) {
         lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);
