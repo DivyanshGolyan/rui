@@ -171,7 +171,7 @@ test "a read whose statement the database interrupts stops the Host" {
     try std.testing.expect(storage.isFenced());
 }
 
-test "a public part whose read the database refuses stops the Host" {
+test "a public part whose read fails in the database stops the Host" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -194,14 +194,15 @@ test "damage found while saving the model catalog stops the Host, since no Sessi
     try std.testing.expect(storage.isFenced());
 }
 
-test "a command whose write the database refuses stops the Host" {
+test "a command whose write fails in the database stops the Host" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "victim");
-    try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.command BEGIN SELECT RAISE(ABORT,'refused'); END");
+    try store_testing.allowFailingStatements(&storage);
+    try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.command BEGIN SELECT rui_disk_failure(); END");
     try std.testing.expect(storage.stopSession(&.{ .session = session, .key = try .from("failed") }, .{}) == .infrastructure_failure);
     try std.testing.expect(storage.isFenced());
 }
