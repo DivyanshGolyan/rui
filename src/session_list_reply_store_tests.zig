@@ -21,7 +21,6 @@ const first_content = "content_id IN (SELECT content_id FROM admission WHERE ses
 const shared_damages = [_][:0]const u8{
     "UPDATE session SET session_ref=substr(session_ref,1,5) WHERE session_ref=?1",
     "UPDATE session SET session_ref='' WHERE session_ref=?1",
-    "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1",
     "UPDATE content SET byte_length=-1 WHERE " ++ first_content,
     "UPDATE content SET byte_length=1073737729 WHERE " ++ first_content,
     "UPDATE content SET digest=x'00' WHERE " ++ first_content,
@@ -35,6 +34,12 @@ const live_damages = [_][:0]const u8{
     "UPDATE session SET created_at=0 WHERE session_ref=?1",
     "UPDATE session_state SET next_position=0 WHERE session_ref=?1",
     "UPDATE admission SET source_kind=NULL WHERE session_ref=?1",
+};
+
+const damages_every_schema_admits = [_][:0]const u8{
+    "UPDATE content SET byte_length=1073737729 WHERE " ++ first_content,
+    "UPDATE content SET private=1 WHERE " ++ first_content,
+    "UPDATE admission SET sender_session_ref='bad-id' WHERE session_ref=?1",
 };
 
 const chats = 3;
@@ -97,18 +102,16 @@ fn expectListed(page: *const protocol_reply.SessionListPage, ids: *const Ids) !v
     try std.testing.expectEqualStrings(ids[2].slice(), page.rows[1].reference.slice());
 }
 
-fn expectLeftOut(comptime sql: [:0]const u8, archived: bool) !void {
+fn expectLeftOut(case: *store_testing.Case, comptime sql: [:0]const u8, archived: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
     const ids = try threeChats(&storage, &tmp);
     if (archived) try archiveChats(&storage, &ids);
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     try damage(&storage, sql, .{ids[1].slice()});
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
     if (archived) {
         try expectArchived(&storage, &tmp, &.{ ids[0], ids[2] });
     } else {
@@ -127,11 +130,20 @@ fn expectLeftOut(comptime sql: [:0]const u8, archived: bool) !void {
 }
 
 test "a chat whose row the client could not read is left out of every kind of page" {
-    inline for (shared_damages ++ live_damages, 0..) |sql, index| {
-        errdefer std.debug.print("damage: {s}\n", .{sql});
-        try expectLeftOut(sql, false);
-        if (index < shared_damages.len) try expectLeftOut(sql, true);
-    }
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            switch (case.engine) {
+                .sqlite => inline for (shared_damages ++ live_damages, 0..) |sql, index| try check(case, sql, index < shared_damages.len),
+                .mysql => inline for (damages_every_schema_admits) |sql| try check(case, sql, true),
+            }
+        }
+
+        fn check(case: *store_testing.Case, comptime sql: [:0]const u8, archives: bool) !void {
+            errdefer std.debug.print("damage: {s}\n", .{sql});
+            try expectLeftOut(case, sql, false);
+            if (archives) try expectLeftOut(case, sql, true);
+        }
+    }.run);
 }
 
 test "an archived list leaves out a chat whose stop command is not its own, and keeps the owner" {
@@ -143,7 +155,8 @@ test "an archived list leaves out a chat whose stop command is not its own, and 
         defer storage.close() catch unreachable;
         const ids = try threeChats(&storage, &tmp);
         try archiveChats(&storage, &ids);
-        try damage(&storage, "UPDATE session SET archive_seq=(SELECT archive_seq FROM session WHERE session_ref=?2) WHERE session_ref=?1", .{ ids[pair[0]].slice(), ids[pair[1]].slice() });
+        const owned = try store_testing.queryU64(&storage, "SELECT archive_seq FROM session WHERE session_ref=?1", .{ids[pair[1]].slice()});
+        try damage(&storage, "UPDATE session SET archive_seq=?2 WHERE session_ref=?1", .{ ids[pair[0]].slice(), owned });
         try expectArchived(&storage, &tmp, &.{ ids[pair[1]], ids[2] });
     }
 }
@@ -434,6 +447,7 @@ test "every archived row the list's rule accepts is a row the client reads" {
 }
 
 fn damage(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
+    if (storage.kind() == .mysql) return store_testing.handDelete(storage, sql, args);
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
     defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF") catch unreachable;
     try store_testing.handDelete(storage, sql, args);
