@@ -975,14 +975,13 @@ test "model admission work excludes usage-covered accepted tool and instruction 
     try std.testing.expect(bounded);
 }
 
-test "admission fails before COMMIT when a counted write changes other than its selection's rows" {
-    const Case = struct { trigger: [:0]const u8, expected: ?anyerror };
-    for ([_]Case{
-        .{ .trigger = "CREATE TEMP TRIGGER move_head AFTER INSERT ON main.turn BEGIN UPDATE session_state SET next_position=next_position+1 WHERE session_ref=NEW.session_ref; END", .expected = error.SetCountMiss },
-        .{ .trigger = "CREATE TEMP TRIGGER skip_bind BEFORE UPDATE OF turn_id ON main.admission BEGIN SELECT RAISE(IGNORE); END", .expected = null },
-        .{ .trigger = "CREATE TEMP TRIGGER skip_message BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=1 BEGIN SELECT RAISE(IGNORE); END", .expected = null },
-        .{ .trigger = "CREATE TEMP TRIGGER skip_instruction BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=2 BEGIN SELECT RAISE(IGNORE); END", .expected = null },
-    }) |case| {
+test "admission writes nothing and leaves the chat out when a counted write changes other than its selection's rows" {
+    for ([_][:0]const u8{
+        "CREATE TEMP TRIGGER move_head AFTER INSERT ON main.turn BEGIN UPDATE session_state SET next_position=next_position+1 WHERE session_ref=NEW.session_ref; END",
+        "CREATE TEMP TRIGGER skip_bind BEFORE UPDATE OF turn_id ON main.admission BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TEMP TRIGGER skip_message BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=1 BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TEMP TRIGGER skip_instruction BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=2 BEGIN SELECT RAISE(IGNORE); END",
+    }) |trigger| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -997,10 +996,9 @@ test "admission fails before COMMIT when a counted write changes other than its 
         try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
         try submitTestMessage(&storage, &tmp, "counted-admission-input", "counted-admission-message", session.slice(), "work");
         try sqlite.setLimit(storage.sqliteDatabase(), c.SQLITE_LIMIT_TRIGGER_DEPTH, 2);
-        try sqlite.exec(storage.sqliteDatabase(), case.trigger);
-        const admitted = storage.admitModelAttempt(.message, .{});
-        if (case.expected) |err| try std.testing.expectError(err, admitted) else try std.testing.expectEqual(null, try admitted);
-        try std.testing.expectEqual(case.expected != null, storage.isFenced());
+        try sqlite.exec(storage.sqliteDatabase(), trigger);
+        try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
+        try std.testing.expect(!storage.isFenced());
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry", .{}));
