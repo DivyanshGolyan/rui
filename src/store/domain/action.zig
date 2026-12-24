@@ -640,11 +640,11 @@ pub const RecoveryPage = struct {
     mode: union(enum) { first, discover, recheck: Item } = .first,
     rows: [width]Item = undefined,
     len: usize = 0,
-    chosen: ?change_ring.Id = null,
-    host: ?*const store_core.Store = null,
+    chosen: ?Item = null,
+    left: ?*const ready_set.LeftOut = null,
 
     pub fn skips(page: *const RecoveryPage, session: change_ring.Id) bool {
-        return if (page.host) |host| host.leavesOut(&session) else false;
+        return if (page.left) |left| left.contains(session) else false;
     }
 
     pub fn limit(page: *const RecoveryPage) u64 {
@@ -664,6 +664,10 @@ pub const RecoveryPage = struct {
 
     pub fn unreadable(page: *RecoveryPage, id: u64) void {
         _ = page.accepts(@splat(0), id);
+    }
+
+    pub fn passChosen(page: *RecoveryPage) void {
+        page.after = page.chosen.?.id;
     }
 
     pub fn advance(page: *RecoveryPage) bool {
@@ -1540,7 +1544,7 @@ const UncertainChoice = struct {
         if (row.session.len != change_ring.id_bytes) return true;
         if (choice.page.skips(row.session.bytes)) return true;
         choice.chosen = row.action_id.get();
-        choice.page.chosen = row.session.bytes;
+        choice.page.chosen = .{ .session = row.session.bytes, .id = row.action_id.get() };
         return false;
     }
 };
@@ -1597,7 +1601,7 @@ pub const RecoverUncertain = struct {
             },
             .facts => {
                 const found = t.facts orelse {
-                    if (r.discovered(&t.input.page.chosen.?)) |away| return .{ .done = .{ .routed = away } };
+                    if (r.discovered(&t.input.page.chosen.?.session)) |away| return .{ .done = .{ .routed = away } };
                     return error.SessionDamaged;
                 };
                 if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
@@ -1804,6 +1808,7 @@ pub const AdmitSelected = struct {
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
+    pub const answers_damaged = true;
 
     input: Input,
     facts: ?ReadyFacts = undefined,

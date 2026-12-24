@@ -64,6 +64,16 @@ test("session lists keep archive visibility across pages and expose independent 
 	}
 });
 
+test("a session list keeps walking after an empty page that says there is more", async () => {
+	const after: string[] = [];
+	const sessions = new Sessions({ exchange: async (_path, build) => {
+		after.push(JSON.parse(build("/store")).after);
+		return Buffer.from(JSON.stringify({ sessions: [], next: after.length === 1 ? { after: "8", ceiling: "23" } : null }));
+	} });
+	assert.deepEqual(await sessions.list(), []);
+	assert.deepEqual(after, ["0", "8"]);
+});
+
 test("archival reaches an idle watcher only through the Host's nudge, and submits no Message", { timeout: 5000 }, async (t) => {
 	const controller = new AbortController();
 	let archiveRequests = 0;

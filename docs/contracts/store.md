@@ -59,7 +59,7 @@ Provider labels and codec names are open by design (Divyansh, 2026-10-31 provide
 
 Some facts are stored although derivable, because they key an index or because the rationale is not recoverable from code:
 
-- `turn.continuation_operation_id` keys the `turn_tool_continuation` partial index, so continuation selection walks only ready Turns; a missed write would leave the Turn waiting forever, hence the full check that fences.
+- `turn.continuation_operation_id` keys the `turn_tool_continuation` partial index, so continuation selection walks only ready Turns; a missed write would leave the Turn waiting forever, hence dispatch checks each open Turn it reads and leaves out a chat whose stored Turn disagrees, without fencing the Store.
 - An Action's `authorized` keys the admission index, which cannot see revisions or decisions; a denial is the `denied` Resolution, kept apart from `authorized` by a CHECK.
 - `model_call.auth_refresh_claimed` exists because without it no rule could allow exactly one refresh per Operation after a refreshed 401 and an intervening transient failure.
 - Three partial indexes that are empty in a valid Store let activity revalidation prove that no row lacks its position without reading history.

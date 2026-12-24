@@ -4253,6 +4253,7 @@ test "dispatch work read leaves a damaged Session out and still offers another S
             "UPDATE action_operation SET call_ordinal=call_ordinal+999 WHERE session_ref=?1",
             "UPDATE model_call SET session_ref='bad' WHERE session_ref=?1",
             "UPDATE model_call SET turn_id=turn_id+999999 WHERE session_ref=?1",
+            "UPDATE action_operation SET action_id=0 WHERE session_ref=?1",
             "UPDATE model_call SET resolution_code=99 WHERE session_ref=?1",
             "DELETE FROM model_output_item WHERE session_ref=?1",
             "UPDATE model_output_item SET session_ref='bad' WHERE session_ref=?1",
@@ -4304,13 +4305,15 @@ test "dispatch work read leaves a damaged Session out and still offers another S
                 lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
                 lane.ready.through = 0;
             }
-            for (0..2) |_| {
-                const work = try storage.dispatchWork(false, capacity);
-                try std.testing.expect(!storage.isFenced());
-                try std.testing.expect(work.bash or work.core);
-                const held = lane.ready.set.heldRow(healthy.slice()[0..@sizeOf(change_ring.Id)].*) orelse return error.HealthySessionLeftOut;
-                try std.testing.expect(held.actions.get(.bash) != null);
+            _ = try storage.dispatchWork(false, capacity);
+            var admitted: usize = 0;
+            while (try storage.admitNextActionAttempt(capacity, 30_000, .{})) |next| : (admitted += 1) {
+                try std.testing.expectEqualStrings(healthy.slice(), &next.permit.binding.session);
+                try std.testing.expect(admitted < 2);
+                _ = try storage.dispatchWork(false, capacity);
             }
+            try std.testing.expectEqual(2, admitted);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

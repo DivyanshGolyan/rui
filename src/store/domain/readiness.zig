@@ -163,6 +163,10 @@ const Found = struct {
     }
 };
 
+pub fn reportLeftOut(operation: []const u8, session: *const change_ring.Id, cause: anyerror) void {
+    stderr.print("rui: {s} left out damaged Session {s}: {s}\n", .{ operation, session, @errorName(cause) });
+}
+
 const Batch = struct {
     sessions: []const change_ring.Id,
     found: []Found,
@@ -518,17 +522,24 @@ pub const Ready = struct {
         return caught_up and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
-    pub fn leavesOut(ready: *const Ready, session: change_ring.Id) bool {
-        return ready.left.contains(session);
-    }
-
     pub fn leavesAnyOut(ready: *const Ready) bool {
         return ready.left.count() != 0;
     }
 
     pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {
-        ready.left.put(allocator, session, ready.set.heldRow(session)) catch return ready.distrust();
-        ready.set.apply(allocator, session, null) catch return ready.distrust();
+        _ = ready.exclude(session, ready.set.heldRow(session));
+    }
+
+    fn exclude(ready: *Ready, session: change_ring.Id, row: ?ready_set.Readiness) bool {
+        ready.left.put(allocator, session, row) catch {
+            ready.distrust();
+            return false;
+        };
+        ready.set.apply(allocator, session, null) catch {
+            ready.distrust();
+            return false;
+        };
+        return true;
     }
 
     fn changed(ready: *Ready, session: change_ring.Id, row: ?ready_set.Readiness) !void {
@@ -715,11 +726,12 @@ pub const Ready = struct {
                     for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
                         const i = homes.homeIndex(&id);
                         if (stale[i]) continue;
-                        homes.readies[i].changed(id, found.readiness(served)) catch return homes.distrust();
                         if (!found.consistent()) {
-                            stderr.print("rui: dispatch work read left out a damaged Session: {s}\n", .{@errorName(error.CorruptStore)});
-                            homes.readies[i].leaveOut(id);
+                            reportLeftOut("dispatch work read", &id, error.CorruptStore);
+                            if (!homes.readies[i].exclude(id, found.readiness(served))) return homes.distrust();
+                            continue;
                         }
+                        homes.readies[i].changed(id, found.readiness(served)) catch return homes.distrust();
                     }
                     for (homes.readies[0..homes.len], 0..) |ready, i| {
                         if (stale[i]) {

@@ -102,6 +102,13 @@ const Run = struct {
         self.shared.lifecycle.storeFailure(self.shared.store, phase, err);
     }
 
+    fn callUnsaved(self: *Run, session: *const change_ring.Id, phase: []const u8, err: anyerror) void {
+        const cause = store_module.unsavedFailure(err);
+        if (cause == error.SupersededByControl) return;
+        if (cause == error.SessionDamaged) self.shared.store.leaveOut(session.*) catch |left| self.storeFailure(phase, left);
+        self.storeFailure(phase, cause);
+    }
+
     fn homeOf(self: *Run, session: *const change_ring.Id) *LaneLink {
         const lane = self.shared.store.bindTo(session);
         for (self.homes) |home| if (home.unit.lane == lane) return home;
@@ -4614,7 +4621,7 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
         claim.dropped +|= 1;
     }
     const claimed = run.shared.store.claimModelAuthRefreshObserved(owner.binding, claim) catch |err| {
-        if (err != error.SupersededByControl) run.storeFailure("credential refresh claim", err);
+        run.callUnsaved(&owner.binding.session, "credential refresh claim", err);
         slot.provider.transfer.deinit();
         retireAnsweredResponse(response);
         run.release(slot);
@@ -4839,7 +4846,7 @@ fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, t
             },
             .fence => {
                 stderr.print("rui: provider launch failed for operation {d}: {s}\n", .{ binding.operation_id, @errorName(err) });
-                run.storeFailure("dispatch handoff", err);
+                run.callUnsaved(&binding.session, "dispatch handoff", err);
             },
             else => unreachable,
         }
@@ -5647,9 +5654,7 @@ fn saveFailure(
         run.shared.probes.storeFaults(.model_failure),
         if (floor) |f| f.completedFloor() else null,
     ) catch |err| {
-        const cause = store_module.unsavedFailure(err);
-        if (cause == error.SessionDamaged) run.shared.store.leaveOut(binding.session) catch |left| run.storeFailure("model failure save", left);
-        if (cause != error.SupersededByControl) run.storeFailure("model failure save", cause);
+        run.callUnsaved(&binding.session, "model failure save", err);
         return .finished;
     };
     if (!settled) return .prepare_floor;
@@ -5701,7 +5706,7 @@ fn advancePendingFailure(run: *Run) bool {
     }
     if (!pending.floor.ready) {
         _ = run.shared.store.advanceHistoryFloorFor(&owner.binding.session, &pending.floor) catch |err| {
-            if (err != error.SupersededByControl) run.storeFailure("overflow floor preparation", err);
+            run.callUnsaved(&owner.binding.session, "overflow floor preparation", err);
             active.deinit();
             run.release(slot);
         };
@@ -6478,7 +6483,7 @@ test "HTTP error capture retires before execution custody" {
 }
 
 test "forced refresh captures retire before custody publication across Store claims" {
-    const Case = enum { superseded, unreadable_store, declined, changed, unchanged, accepted, issuer_unavailable };
+    const Case = enum { superseded, replaced, unreadable_store, declined, changed, unchanged, accepted, issuer_unavailable };
     const Scene = struct {
         tmp: std.testing.TmpDir,
         storage: store_module.Store,
@@ -6636,6 +6641,7 @@ test "forced refresh captures retire before custody publication across Store cla
                 try stop.session.set(session.slice());
                 try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
             },
+            .replaced => try store_module.testing.handDelete(&fixture.storage, "UPDATE model_call SET attempt_ordinal=2 WHERE session_ref=?1", .{session.slice()}),
             .unreadable_store => try store_module.testingFailReadsOf(&fixture.storage, "model_call"),
             .declined => try std.testing.expect(try fixture.storage.claimModelAuthRefresh(binding)),
             .changed, .unchanged, .accepted, .issuer_unavailable => {},
@@ -6667,6 +6673,7 @@ test "forced refresh captures retire before custody publication across Store cla
         try std.testing.expectEqual(@as(u64, 17), fixture.host.scratch_used.load(.acquire));
         try std.testing.expectEqual(!claimed, Boundary.retirement_observed);
         try std.testing.expectEqual(kind != .unreadable_store, fixture.host.lifecycle.launchAllowed());
+        try std.testing.expectEqual(kind == .replaced, fixture.storage.leavesOut(&binding.session));
         if (claimed) {
             try std.testing.expect(slot.* == .model_refreshing);
             try std.testing.expectEqualDeep(provider_facts.answered(401), slot.model_refreshing.evidence.primary);
@@ -6698,6 +6705,7 @@ test "forced refresh captures retire before custody publication across Store cla
         } else {
             try std.testing.expect(slot.* == .free);
             if (kind == .declined) try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{ .primary = provider_facts.answered(401), .capture = .disabled, .renewal = proactive });
+            if (kind == .replaced) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=0 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
             if (kind == .superseded) try expectSavedEvidence(&fixture.storage, session.slice(), binding, null);
             if (kind == .declined) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code='provider_http_401'", .{binding.operation_id}));
             if (kind == .superseded) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=0 AND last_failure_code IS NULL AND interrupted_by_command_key='refresh-custody-stop'", .{binding.operation_id}));
@@ -10534,7 +10542,7 @@ test "pending compound overflow advances round robin while another completion se
 }
 
 test "pending compound overflow cancellation fence and shutdown release partial floor owners" {
-    for ([_]enum { stop_cursor, stop_ready, fence, redo, lost_all, shutdown }{ .stop_cursor, .stop_ready, .fence, .redo, .lost_all, .shutdown }) |mode| {
+    for ([_]enum { damaged, stop_cursor, stop_ready, fence, redo, lost_all, shutdown }{ .damaged, .stop_cursor, .stop_ready, .fence, .redo, .lost_all, .shutdown }) |mode| {
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
@@ -10545,12 +10553,18 @@ test "pending compound overflow cancellation fence and shutdown release partial 
         try fixture.stage(0, owner);
         const pending = fixture.run.slots.at(0).model_failure_preparing.response.state(PendingFailure);
         var steps: usize = 0;
-        while (if (mode == .stop_ready) !pending.floor.ready else pending.floor.cursor == null) : (steps += 1) {
+        while (if (mode == .stop_ready) !pending.floor.ready else mode != .damaged and pending.floor.cursor == null) : (steps += 1) {
             try std.testing.expect(steps < 256);
             try std.testing.expect(advancePendingFailure(&fixture.run));
         }
         try std.testing.expect(fixture.host.scratch_used.load(.acquire) >= @sizeOf(PendingFailure));
         switch (mode) {
+            .damaged => {
+                try store_module.testing.handDelete(&fixture.storage, "DELETE FROM session_revision WHERE session_ref=?1", .{fixture.sessions[0].slice()});
+                try std.testing.expect(advancePendingFailure(&fixture.run));
+                try std.testing.expect(fixture.host.lifecycle.launchAllowed());
+                try std.testing.expect(fixture.storage.leavesOut(&owner.binding.session));
+            },
             .stop_cursor, .stop_ready => {
                 var stop: protocol.SessionStopCommand = .{};
                 try stop.key.set("pending-stop");
