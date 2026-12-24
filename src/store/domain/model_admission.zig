@@ -593,6 +593,10 @@ fn disagreeingContinuationSql(comptime scope: []const u8) []const u8 {
         "(CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END) LIMIT 1";
 }
 
+pub fn brokenTurnSql(comptime session: []const u8) []const u8 {
+    return "(" ++ session_facts.hasUnboundCallSql(session) ++ " OR EXISTS(" ++ disagreeingContinuationSql("active.session_ref=" ++ session ++ " AND ") ++ "))";
+}
+
 const Disagrees = struct { disagrees: u64 };
 
 const disagreeing_continuation_in = rsql.Read(.{

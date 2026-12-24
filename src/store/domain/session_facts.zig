@@ -229,7 +229,7 @@ test "only writes to what a Session's readiness reads move it" {
 
 pub const session_heads = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,state.detail " ++
+    .sql = "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,state.detail," ++ @import("model_admission.zig").brokenTurnSql("s.session_ref") ++ " AS broken " ++
         "FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
     .Args = Named,
     .Row = HeadRow,
@@ -250,8 +250,10 @@ pub const HeadRow = struct {
     provider: connection.Name,
     importing: bool,
     detail: ?Bounded(session_state.detail.max_bytes),
+    broken: bool,
 
     pub fn stored(row: *const HeadRow) ?session_state.State {
+        if (row.broken) return null;
         const text = if (row.detail) |*text| text else return null;
         return session_state.detail.decode(text.slice());
     }

@@ -1,0 +1,9 @@
+{
+  "name": "harness-bench-fx",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.19.0" },
+  "dependencies": {
+    "libfx": "0.0.21"
+  }
+}
