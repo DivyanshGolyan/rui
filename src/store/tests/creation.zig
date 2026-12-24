@@ -245,7 +245,7 @@ test "creation mail abort wins the create watermark and retains both names" {
     }.run);
 }
 
-test "creation mail F fences a changed claim and cleans up a replaced caller without resolving it" {
+test "creation mail F refuses a changed claim and cleans up a replaced caller without resolving it" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             try mailCreation(case, .attached_agent, .wrong_claim);
@@ -355,8 +355,8 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_received WHERE through_id=?1", .{posted.id}));
     if (scenario == .wrong_claim) {
         try testing.exec(&storage, "UPDATE action_operation SET peer_outbox_id=peer_outbox_id+1", .{});
-        try std.testing.expectError(error.CorruptStore, driver.deliver(&hook, false, .{}));
-        try std.testing.expect(storage.isFenced() and hook.result == null);
+        try std.testing.expectError(error.SessionDamaged, driver.deliver(&hook, false, .{}));
+        try std.testing.expect(!storage.isFenced() and hook.result == null);
         return;
     }
     if (scenario == .gone) {
