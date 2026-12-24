@@ -12,7 +12,7 @@ const rsql = @import("../rsql.zig");
 const wire = @import("../wire/mysql_connection.zig");
 const row_decoder = @import("../mysql_row.zig");
 const literal = @import("../mysql_literal.zig");
-const meter = @import("../neighbours.zig");
+const meter = @import("../work_meter.zig");
 const prepared = @import("mysql_prepared.zig");
 const content = @import("mysql_content.zig");
 const mysql_open = @import("mysql_open.zig");
@@ -925,7 +925,27 @@ pub fn discardBatch(self: *Mysql) Failure!void {
 pub fn discard(_: *Mysql, _: ?engine.Statement) void {}
 
 pub fn handlerReads(self: *Mysql) Failure!u64 {
-    return @import("../mysql_testing.zig").readHandlerStatus(&self.state.connection) catch return error.CorruptStore;
+    return readHandlerStatus(&self.state.connection) catch return error.CorruptStore;
+}
+
+pub fn readHandlerStatus(source: *wire.Connection) !u64 {
+    const Row = struct { name: Bounded(64), value: Bounded(32) };
+    var columns: row_decoder.Columns(Row) = undefined;
+    var total: u64 = 0;
+    var count: usize = 0;
+    while (true) switch (try source.next()) {
+        .columns => |n| columns = try row_decoder.readColumns(Row, source, n),
+        .row => {
+            var row: Row = undefined;
+            try row_decoder.decodeRow(Row, &columns, source, &row);
+            total += try std.fmt.parseInt(u64, row.value.slice(), 10);
+            count += 1;
+        },
+        .rows_end => break,
+        else => return error.QueryFailed,
+    };
+    try std.testing.expect(count >= 7);
+    return total;
 }
 
 pub fn finishMeasurement(self: *Mysql, initial: u64) Failure!u64 {

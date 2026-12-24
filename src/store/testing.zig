@@ -355,7 +355,7 @@ fn copyTemplate(tmp: *std.testing.TmpDir, io: std.Io, database: []const u8, sele
         return error.SqliteExecFailed;
 }
 
-pub const Engine = enum { sqlite, mysql };
+pub const Engine = growth.Engine;
 
 pub const SyncStall = @import("syncer.zig").Syncer.Stall;
 
@@ -2277,9 +2277,9 @@ pub fn fenceForTesting(storage: *Store, err: anyerror) void {
     store_core.fence(storage, err) catch {};
 }
 
-const growth = @import("neighbours.zig");
+const growth = @import("work_meter.zig");
 
-pub fn replay(engine: Engine, mixed: bool, n: usize) !void {
+pub fn replay(engine: Engine, mixed: bool, n: usize, run: *const fn (bool, usize) anyerror!void) !void {
     const helpers = @import("tests.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2349,5 +2349,5 @@ pub fn replay(engine: Engine, mixed: bool, n: usize) !void {
         mysql_testing.neighbours = null;
         storage.close() catch unreachable;
     };
-    try growth.run(mixed, n);
+    try run(mixed, n);
 }

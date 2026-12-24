@@ -1,64 +1,13 @@
 const std = @import("std");
 const testing = @import("testing.zig");
-const db = @import("engine.zig");
+const meter = @import("work_meter.zig");
 
-pub var engine: ?testing.Engine = null;
-var active = false;
-var sample: usize = 0;
-pub threadlocal var rows: u64 = 0;
-
-pub fn Inventory(comptime sql: []const u8) type {
-    return struct {
-        comptime {
-            @setEvalBranchQuota(100 * sql.len + 100_000);
-            const marker = "rui-growth\x1f" ++ sql ++ "\x1c";
-            const bytes = marker[0..marker.len].*;
-            @export(&bytes, .{ .name = std.fmt.comptimePrint("growth_{x}", .{std.hash.Wyhash.hash(0, sql)}) });
-        }
-    };
-}
-
-pub fn mysql() bool {
-    return active and engine == .mysql;
-}
-
-pub fn start(e: *db.Engine, stmt: ?db.Statement) db.Failure!u64 {
-    if (!active) return 0;
-    rows = 0;
-    if (mysql()) return e.mysql.handlerReads();
-    return @import("engine/Sqlite.zig").testVmSteps(stmt.?);
-}
-
-pub fn record(e: *db.Engine, comptime sql: []const u8, stmt: ?db.Statement, before: u64) db.Failure!void {
-    if (!active) return;
-    const work = if (mysql()) try e.mysql.finishMeasurement(before) else @import("engine/Sqlite.zig").testVmSteps(stmt.?) -% @as(u32, @intCast(before));
-    const Peak = struct {
-        const statement = sql;
-        threadlocal var last: usize = 0;
-        threadlocal var best: f64 = 0;
-    };
-    const rate = @as(f64, @floatFromInt(work)) / @as(f64, @floatFromInt(@max(rows, 1)));
-    if (Peak.last == sample and rate <= Peak.best) return;
-    Peak.last = sample;
-    Peak.best = rate;
-    emit(Peak.statement, work);
-}
-
-fn emit(sql: []const u8, work: u64) void {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(sql, &digest, .{});
-    std.debug.print("W {s} {d} {d}\n", .{ std.fmt.bytesToHex(digest[0..5].*, .lower), work, rows });
-}
-
-pub fn run(mixed: bool, n: usize) !void {
+fn run(mixed: bool, n: usize) !void {
     for (if (mixed) mixed_cases else waiting_cases) |name| {
         std.debug.print("CASE {d} {s} {s}\n", .{ n, if (mixed) "mixed" else "waiting", name });
         for (@import("builtin").test_functions) |scenario| {
             if (!std.mem.eql(u8, scenario.name, name)) continue;
-            sample += 1;
-            active = true;
-            defer active = false;
-            try scenario.func();
+            try meter.measure(scenario.func);
             break;
         } else return error.UnknownScenario;
     }
@@ -66,10 +15,10 @@ pub fn run(mixed: bool, n: usize) !void {
 
 test "query growth with neighbouring chats" {
     const target = std.mem.span(std.c.getenv("RUI_NEIGHBOURS") orelse return error.SkipZigTest);
-    engine = std.meta.stringToEnum(testing.Engine, target).?;
-    defer engine = null;
+    meter.engine = std.meta.stringToEnum(meter.Engine, target).?;
+    defer meter.engine = null;
     for ([_]bool{ false, true }) |mixed| {
-        for ([_]usize{ 32, 512 }) |n| try testing.replay(engine.?, mixed, n);
+        for ([_]usize{ 32, 512 }) |n| try testing.replay(meter.engine.?, mixed, n, run);
     }
 }
 

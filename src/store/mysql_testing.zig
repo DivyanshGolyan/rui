@@ -2077,27 +2077,7 @@ pub fn handlerReads(storage: *Store) !u64 {
 
 pub fn connectionReads(source: *wire.Connection) !u64 {
     try source.query("SHOW SESSION STATUS LIKE 'Handler_read%'");
-    return readHandlerStatus(source);
-}
-
-pub fn readHandlerStatus(source: *wire.Connection) !u64 {
-    const Row = struct { name: protocol.Bounded(64), value: protocol.Bounded(32) };
-    var columns: rows.Columns(Row) = undefined;
-    var total: u64 = 0;
-    var count: usize = 0;
-    while (true) switch (try source.next()) {
-        .columns => |n| columns = try rows.readColumns(Row, source, n),
-        .row => {
-            var row: Row = undefined;
-            try rows.decodeRow(Row, &columns, source, &row);
-            total += try std.fmt.parseInt(u64, row.value.slice(), 10);
-            count += 1;
-        },
-        .rows_end => break,
-        else => return error.QueryFailed,
-    };
-    try std.testing.expect(count >= 7);
-    return total;
+    return @import("engine/Mysql.zig").readHandlerStatus(source);
 }
 
 const HistoryReads = struct {

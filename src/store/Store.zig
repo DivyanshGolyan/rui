@@ -6608,13 +6608,12 @@ pub const BatchExecutor = struct {
             const Ceiling = IdentityCeiling(column);
             const statement = try lane.engine.statementFor(Ceiling, false);
             defer lane.engine.endStatement(statement);
-            const meter = @import("neighbours.zig");
-            if (@import("builtin").is_test) _ = meter.Inventory(Ceiling.text);
-            const before = if (@import("builtin").is_test) try meter.start(&lane.engine, statement) else 0;
+            if (@import("builtin").is_test) _ = @import("work_meter.zig").Inventory(Ceiling.text);
+            const before = if (@import("builtin").is_test) try lane.engine.startMeter(statement) else 0;
             if (!(lane.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
             var row: Ceiling.Row = undefined;
             try lane.engine.decodeRow(Ceiling.Row, statement, &row, null);
-            if (@import("builtin").is_test) try meter.record(&lane.engine, Ceiling.text, statement, before);
+            if (@import("builtin").is_test) try lane.engine.endMeter(Ceiling.text, statement, before);
             const reserved = if (column == .birth_id) row.reserved else 0;
             read.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
         };
