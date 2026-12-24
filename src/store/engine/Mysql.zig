@@ -5,6 +5,7 @@ const timing = @import("../ticket_timing.zig");
 const metrics = @import("mysql_metrics.zig");
 const engine = @import("../engine.zig");
 const Store = @import("../Store.zig");
+const stderr = @import("../../stderr.zig");
 const provider_route = @import("../../provider_route.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const rsql = @import("../rsql.zig");
@@ -416,6 +417,10 @@ pub const ServerErrorText = struct {
     sql_state: [5]u8 = @splat('0'),
     bytes: [240]u8 = undefined,
     len: u8 = 0,
+
+    pub fn printRollbackFailure(self: ServerErrorText, err: anyerror) void {
+        stderr.print("rui: Store rollback failed: {s}{f}\n", .{ @errorName(err), self });
+    }
 
     fn keep(self: *ServerErrorText, err: wire.mysql.ServerError) void {
         const kept = err.message[0..@min(err.message.len, self.bytes.len)];
@@ -993,7 +998,7 @@ pub fn sendRollback(self: *Mysql, which: engine.Control) Failure!bool {
         s.connection.batch().writeAll("ROLLBACK") catch return error.BindFailed;
         try self.sendBatch();
     } else s.connection.query("ROLLBACK") catch |err| {
-        Store.printRollbackFailure(err, self.lastError());
+        self.lastError().printRollbackFailure(err);
         return self.lost();
     };
     return true;
@@ -1003,7 +1008,7 @@ pub fn receiveRollback(self: *Mysql, which: engine.Control) Failure!void {
     const s = self.state;
     _ = self.stepWrite() catch |err| {
         if (which != .rollback_to) return err;
-        Store.printRollbackFailure(err, self.lastError());
+        self.lastError().printRollbackFailure(err);
         return self.lost();
     };
     s.endTransaction();

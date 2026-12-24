@@ -1329,7 +1329,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             comptime std.debug.assert(transacts or mode == .single);
             _ = result catch |err| {
                 a.abandon(faults) catch |failed| {
-                    store_core.rollbackHides(a.lane, err);
+                    a.lane.rollbackHides(err);
                     return failed;
                 };
                 return err;
