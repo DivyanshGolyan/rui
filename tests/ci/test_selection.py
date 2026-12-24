@@ -1286,6 +1286,7 @@ class SelectionTest(unittest.TestCase):
         expression = re.search(r'if: \$\{\{ (.*?) \}\}', suites)[1]
         self.assertIn('!cancelled()', expression)
         expression = re.sub(r'!(?!=)', 'not ', expression.replace('&&', 'and').replace('||', 'or'))
+        expression = expression.replace('inputs.release-version', 'version')
         self.assertIn('always()', gate)
         script = dedent(gate.split('run: |\n', 1)[1].split('\n      - ', 1)[0])
         self.assertNotIn('UNIT', script)
@@ -1298,15 +1299,21 @@ class SelectionTest(unittest.TestCase):
                                                  NATIVE_RESULT=native))
                 self.assertEqual(result.returncode == 0, build == native == 'success')
         needs = SimpleNamespace(plan=SimpleNamespace(outputs=SimpleNamespace(native='true')),
-                                macos_build=SimpleNamespace(result='success'))
-        self.assertTrue(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs}))
+                                macos_build=SimpleNamespace(result='success'),
+                                darwin_archive=SimpleNamespace(result='skipped'))
+        self.assertTrue(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs, 'version': ''}))
+        for archive in ('success', 'failure', 'cancelled', 'abandoned', 'skipped'):
+            with self.subTest(archive=archive):
+                needs.darwin_archive.result = archive
+                self.assertEqual(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs,
+                                                   'version': '1.2.3'}), archive == 'success')
         needs.macos_build.result = 'skipped'
-        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs}))
+        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs, 'version': ''}))
         needs.macos_build.result = 'success'
         needs.plan.outputs.native = 'false'
-        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs}))
+        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs, 'version': ''}))
         needs.plan.outputs.native = 'true'
-        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: True, 'needs': needs}))
+        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: True, 'needs': needs, 'version': ''}))
         for plan in ('failure', 'cancelled', 'skipped'):
             result = subprocess.run(['bash', '-e', '-c', script], capture_output=True,
                                     env=dict(os.environ, PLAN_RESULT=plan, BUILD_RESULT='success',
