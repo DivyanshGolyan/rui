@@ -2454,7 +2454,7 @@ pub const Store = struct {
             }
             if (result) |_| {
                 if (stale.len != 0 and slot.entry.lane.unit != null) {
-                    slot.entry.lane.readAgainOrLeaveOut(slot.entry.lane.gone_models.getPtr(slot.inputs[0].kind), stale.sessions[0], "AdmitModel");
+                    slot.entry.lane.readAgainOrLeaveOut(.of(slot.inputs[0].kind), stale.sessions[0], "AdmitModel");
                     slot.fallback = deferred;
                 } else if (refreshStaleModels(&slot.entry, &stale)) |_| {
                     slot.fallback = deferred or admissions.len == 0;
@@ -5598,9 +5598,7 @@ pub const Lane = struct {
     outbox: change_ring.Outbox = .{},
     survey: Survey = .{},
     staged: u64 = 0,
-    gone_models: std.EnumArray(ModelAdmissionKind, ?IdlePick) = .initFill(null),
-    gone_bash: ?IdlePick = null,
-    served_core: ?IdlePick = null,
+    idle_picks: std.EnumArray(PickKind, ?IdlePick) = .initFill(null),
     unit: ?*const Phase = null,
     last_member: bool = false,
     inbox: Inbox = .{},
@@ -5671,7 +5669,7 @@ pub const Lane = struct {
             },
             .declined => {},
             .gone => {
-                if (lane.unit != null) lane.readAgainOrLeaveOut(&lane.gone_bash, input.session, "AdmitBash");
+                if (lane.unit != null) lane.readAgainOrLeaveOut(.bash, input.session, "AdmitBash");
                 return .gone;
             },
             .failed => |err| {
@@ -5757,18 +5755,33 @@ pub const Lane = struct {
         return lane.ready.leftOut().contains(session);
     }
 
+    pub const PickKind = enum {
+        message,
+        open_turn_message,
+        tool_continuation,
+        retry,
+        bash,
+        core,
+
+        fn of(kind: ModelAdmissionKind) PickKind {
+            return switch (kind) {
+                inline else => |known| @field(PickKind, @tagName(known)),
+            };
+        }
+    };
     const IdlePick = struct { session: change_ring.Id, recorded: u64, staged: u64 };
 
-    pub fn leaveOutRepeated(lane: *Lane, last: *?IdlePick, session: change_ring.Id, operation: []const u8) bool {
+    pub fn leaveOutRepeated(lane: *Lane, kind: PickKind, session: change_ring.Id, operation: []const u8) bool {
         const idle: IdlePick = .{ .session = session, .recorded = lane.recorded, .staged = lane.staged };
+        const last = lane.idle_picks.getPtr(kind);
         const again = last.* != null and std.meta.eql(last.*.?, idle);
         last.* = if (again) null else idle;
         if (again) lane.dropDamaged(session, error.CorruptStore, operation);
         return again;
     }
 
-    fn readAgainOrLeaveOut(lane: *Lane, last: *?IdlePick, session: change_ring.Id, operation: []const u8) void {
-        if (!lane.leaveOutRepeated(last, session, operation)) lane.ready.distrust();
+    fn readAgainOrLeaveOut(lane: *Lane, kind: PickKind, session: change_ring.Id, operation: []const u8) void {
+        if (!lane.leaveOutRepeated(kind, session, operation)) lane.ready.distrust();
     }
 
     pub fn leaveOutFailed(lane: *Lane, session: change_ring.Id, failure: anyerror, operation: []const u8) bool {
@@ -5797,7 +5810,7 @@ pub const Lane = struct {
     pub fn retryAnswer(lane: *Lane, session: change_ring.Id, verdict: anytype) !RetryAnswer {
         switch (verdict) {
             .committed => |admission| return .{ .admitted = admission },
-            .declined => return .none,
+            .declined => return if (lane.leaveOutRepeated(.retry, session, "AdmitRetry")) .left else .none,
             .gone => {
                 lane.leaveOut(session);
                 return .left;

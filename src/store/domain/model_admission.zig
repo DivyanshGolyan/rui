@@ -718,23 +718,23 @@ pub const StoredContext = struct {
 
     const Stored = struct {
         usage: ?struct {
-            uncached: ?u64 = null,
-            cache_read: ?u64 = null,
-            cache_write: ?u64 = null,
-            output: ?u64 = null,
-            position: u64,
-            result: u64,
-            floor: u64,
+            uncached: ?u63 = null,
+            cache_read: ?u63 = null,
+            cache_write: ?u63 = null,
+            output: ?u63 = null,
+            position: u63,
+            result: u63,
+            floor: u63,
             provider: []const u8,
             codec: []const u8,
             model: []const u8,
             base: ?StoredBase = null,
-            totals: ?[5]u64 = null,
+            totals: ?[5]u63 = null,
         } = null,
         base: ?StoredBase = null,
     };
 
-    const StoredBase = struct { position: u64, floor: u64, provider: []const u8, codec: []const u8, model: []const u8, host: u1 };
+    const StoredBase = struct { position: u63, floor: u63, provider: []const u8, codec: []const u8, model: []const u8, host: u1 };
 
     pub fn encode(self: *const StoredContext) Text {
         var out: Text = .{};
@@ -785,7 +785,7 @@ pub const StoredContext = struct {
         const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), value, .{}) catch return error.CorruptStore;
         var context: StoredContext = .{};
         if (stored.base) |*base| context.base = try baseOf(base);
-        if (stored.usage) |*usage| context.usage = .{
+        if (stored.usage) |*usage| context.usage = if (usage.position == 0 or usage.result == 0) return error.CorruptStore else .{
             .counts = if (usage.uncached) |uncached| .{
                 .uncached = uncached,
                 .cache_read = usage.cache_read orelse return error.CorruptStore,
@@ -803,6 +803,7 @@ pub const StoredContext = struct {
     }
 
     fn baseOf(base: *const StoredBase) error{CorruptStore}!Base {
+        if (base.position == 0) return error.CorruptStore;
         return .{ .position = base.position, .floor = base.floor, .binding = try bindingOf(base.provider, base.codec, base.model), .host = base.host == 1 };
     }
 
@@ -2326,7 +2327,7 @@ pub const AdmitModel = struct {
                         .frontier = coverage.frontier,
                         .snapshot = stored.snapshot,
                     }, .{
-                        .bytes = selection.message_bytes + selection.skill_bytes + pending.agents_md_bytes + pending.instructions_bytes +
+                        .bytes = selection.message_bytes +| selection.skill_bytes +| pending.agents_md_bytes +| pending.instructions_bytes +|
                             (if (coverage.covered == 0) facts.baseline_instructions_bytes else 0),
                         .parts = selection.message_parts,
                     });
@@ -2866,6 +2867,32 @@ test "a stored context decodes what it encodes and treats no text as no usage an
     const decoded = try StoredContext.decode(stored.encode().slice());
     try std.testing.expectEqualStrings("m\"odel", decoded.usage.?.binding.model.slice());
     try std.testing.expect(decoded.usage.?.counts == null and decoded.base == null);
+}
+
+test "every number damaged in a stored context is refused or still makes a row" {
+    const binding: StoredContext.Binding = .{ .provider = connection.Name.parse("codex").?, .codec = .@"openai-responses/2", .model = try .from("m") };
+    const base: StoredContext.Base = .{ .position = 71, .floor = 72, .binding = binding, .host = true };
+    const stored: StoredContext = .{
+        .usage = .{ .counts = .{ .uncached = 73, .cache_read = 74, .cache_write = 75, .output = 76 }, .position = 77, .result = 78, .floor = 79, .binding = binding, .base = base, .totals = .{ .entry = 81, .entry_parts = 82, .item = 83, .result = 84, .result_parts = 85 } },
+        .base = base,
+    };
+    const text = stored.encode();
+    var refused: usize = 0;
+    for (71..86) |number| for ([_][]const u8{ "0", "1", "9223372036854775807", "9223372036854775808", "18446744073709551615" }) |value| {
+        if (number == 80) continue;
+        var name: [2]u8 = undefined;
+        _ = try std.fmt.bufPrint(&name, "{d}", .{number});
+        const damaged = try std.mem.replaceOwned(u8, std.testing.allocator, text.slice(), &name, value);
+        defer std.testing.allocator.free(damaged);
+        try std.testing.expect(!std.mem.eql(u8, damaged, text.slice()));
+        const context = StoredContext.decode(damaged) catch |err| {
+            try std.testing.expectEqual(error.CorruptStore, err);
+            refused += 1;
+            continue;
+        };
+        _ = context.row(true, binding.of());
+    };
+    try std.testing.expectEqual(14 * 2 + 3, refused);
 }
 
 test "queued-input rules render the text the admission statements were built from" {

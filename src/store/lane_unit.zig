@@ -1088,7 +1088,7 @@ pub const Unit = struct {
             _ = try u.lane.orLeftOut(session, operation, answer);
             return;
         };
-        _ = u.lane.leaveOutRepeated(&u.lane.served_core, session, operation);
+        _ = u.lane.leaveOutRepeated(.core, session, operation);
         return answer;
     }
 

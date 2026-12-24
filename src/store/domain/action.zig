@@ -1734,6 +1734,7 @@ pub const RetireOne = struct {
 };
 
 pub const ResolveSelected = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;

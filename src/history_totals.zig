@@ -53,7 +53,12 @@ pub fn uncovered(totals: Totals, coverage: Coverage, pending: Pending) Uncovered
     if (totals.entry < seen.entry or totals.item < seen.item or totals.result < seen.result or
         totals.entry_parts < seen.entry_parts or totals.result_parts < seen.result_parts) return .unknown;
     if (totals.entry_parts != seen.entry_parts or totals.result_parts != seen.result_parts or pending.parts != 0) return .parts;
-    return .{ .bytes = (totals.entry - seen.entry) + (totals.item - seen.item) + (totals.result - seen.result) + pending.bytes };
+    return .{ .bytes = (totals.entry - seen.entry) +| (totals.item - seen.item) +| (totals.result - seen.result) +| pending.bytes };
+}
+
+test "history too large for a sum weighs as the largest number" {
+    const huge = std.math.maxInt(i64);
+    try std.testing.expectEqual(Uncovered{ .bytes = std.math.maxInt(u64) }, uncovered(.{ .entry = huge, .item = huge }, .{ .covered = 0, .frontier = 0, .snapshot = null }, .{ .bytes = 3 }));
 }
 
 test "uncovered bytes count what the measured call did not see" {
