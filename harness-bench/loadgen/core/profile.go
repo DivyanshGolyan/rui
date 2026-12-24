@@ -47,7 +47,11 @@ type toolFile struct {
 	ResultContains *string `json:"result_contains"`
 }
 
-var defaultRoutes = map[string]string{"openai-responses": "/responses", "anthropic-messages": "/v1/messages"}
+var defaultRoutes = map[string]string{
+	"openai-responses":   "/responses",
+	"anthropic-messages": "/v1/messages",
+	"openai-chat":        "/chat/completions",
+}
 
 var profileKeys = []string{"version", "name", "wire", "transport", "tools", "aux", "users"}
 
@@ -76,7 +80,7 @@ func parseProfile(data []byte) (*Profile, error) {
 	case f.Name == "":
 		return nil, errors.New("name is empty")
 	case defaultRoutes[f.Wire] == "":
-		return nil, fmt.Errorf("wire %q is not openai-responses or anthropic-messages", f.Wire)
+		return nil, fmt.Errorf("wire %q is not openai-responses, anthropic-messages or openai-chat", f.Wire)
 	case f.Route != nil && *f.Route == "":
 		return nil, errors.New("route is empty")
 	case f.Users != "rui" && f.Users != "line":

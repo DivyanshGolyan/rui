@@ -23,7 +23,4 @@ func (Codec) Message(r codec.Reply) []byte {
 		Usage: usage{Input: 7, Output: 11, Total: 18}}})
 }
 
-func (Codec) Models(id string) []byte {
-	return codec.JSON(map[string]any{"object": "list",
-		"data": []any{map[string]any{"id": id, "object": "model", "created": 0, "owned_by": "bench"}}})
-}
+func (Codec) Models(id string) []byte { return codec.OpenAIModels(id) }

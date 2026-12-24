@@ -122,8 +122,8 @@ Make `harnesses/<name>/` with:
 1. An adapter that follows [PROTOCOL.md](PROTOCOL.md).
 2. `harness.json`: the tool names and argument forms the fake model uses for this harness, and what a successful tool result contains. Copy [harnesses/rui/harness.json](harnesses/rui/harness.json).
    In arguments, `${agent_dir}` expands to the absolute agent directory as a JSON string. Use `${agent_dir|raw}` inside a quoted path.
-   `wire` is `openai-responses` or `anthropic-messages`. `route` is the path of the model call, by default
-   `/responses` or `/v1/messages`; a query string is allowed. `model_url` ends with the route.
+   `wire` is `openai-responses`, `anthropic-messages` or `openai-chat`. `route` is the path of the model call, by default
+   `/responses`, `/v1/messages` or `/chat/completions`; a query string is allowed. `model_url` ends with the route.
    `aux` lists calls the harness makes on its own ([timing contract](loadgen/contract.md#8-auxiliary-calls)), for example
    `{"name": "title", "match": {"path": "/v1/messages", "no_tools": true}, "reply_text": "A task", "max_per_agent": 1}`.
    `transport` is what the harness's HTTP client can use: `{"tls": true, "http2": true, "max_streams": 100}` offers HTTP/2 and HTTP/1.1,
