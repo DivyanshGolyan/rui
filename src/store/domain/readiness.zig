@@ -380,8 +380,15 @@ pub const Ready = struct {
     }
 
     pub fn crossed(ready: *const Ready, from: u64, now: u64) bool {
-        const first = ready.set.nextRetryDue(@min(from, now), null) orelse return false;
-        return first <= @max(from, now);
+        const after = @min(from, now);
+        const through = @max(from, now);
+        if (ready.set.nextRetryDue(after, null)) |first| if (first <= through) return true;
+        var left = ready.left.valueIterator();
+        while (left.next()) |held| {
+            const wait = (held.* orelse continue).retry_open orelse continue;
+            if (wait.due_at_ms > after and wait.due_at_ms <= through) return true;
+        }
+        return false;
     }
 
     pub fn orderAdmissions(ready: *Ready, order: ?*const ready_set.RecoveryOrder) void {
@@ -1639,6 +1646,20 @@ test "L1 S3d a catch-up takes the current write's Action knowledge over an earli
         const sessions = Ready.scope(ring.newest, &reading, &ring, null, &touched, &held).?;
         try std.testing.expectEqual(@as(usize, 1), sessions.len);
         try std.testing.expectEqual(pair[1], reading.actions[0]);
+    }
+}
+
+test "a retry deadline still crosses for a Session left out" {
+    const id = "s00001".*;
+    for ([_]bool{ false, true }) |left| {
+        var ready: Ready = .{ .through = 7 };
+        defer ready.deinit();
+        try ready.rebuilt(id, .{ .provider = null, .retry_open = .{ .operation = 1, .due_at_ms = 40 } });
+        if (left) ready.leaveOut(id);
+        try std.testing.expect(!ready.crossed(0, 39));
+        try std.testing.expect(ready.crossed(39, 40));
+        try std.testing.expect(ready.crossed(40, 39));
+        try std.testing.expect(!ready.crossed(40, 41));
     }
 }
 
