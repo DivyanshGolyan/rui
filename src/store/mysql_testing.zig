@@ -6264,11 +6264,17 @@ fn queueRecoveryTool(storage: *Store, tmp: *std.testing.TmpDir, home: u8, compti
     }});
 }
 
-fn awaitToolLoss(unit: *LaneUnit) !void {
+fn holdToolLoss(unit: *LaneUnit) !void {
+    engineOf(unit.lane).mysql.state.testing_hold_recovery = true;
     while (unit.phase != .reclaiming) {
         try std.testing.expect(!unit.advance());
         if (unit.phase != .reclaiming) unit.awaitForTesting();
     }
+}
+
+fn recoverToolLoss(unit: *LaneUnit) !void {
+    engineOf(unit.lane).mysql.state.testing_hold_recovery = false;
+    try finishIndependent(unit);
 }
 
 test "store.mysql independent core and MCP writes prove or replay while the sibling commits and shared task discovery survives loss" {
@@ -6313,12 +6319,12 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
         .binding = remote,
         .handle = .{ .server = "docs", .task_id = "page-42", .ttl_ms = 60000, .poll_interval_ms = 500 },
     } } });
-    try awaitToolLoss(lost);
+    try holdToolLoss(lost);
     const ticket = lost.retained.ticket.?;
     try finishIndependent(sibling);
     try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(sibling.retained.ticket.?));
     try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
-    try finishIndependent(lost);
+    try recoverToolLoss(lost);
     try core.completion().core_done;
     try mcp.completion().mcp_hand;
     try std.testing.expectEqual(if (drop == .before_commit) store_core.TicketState.redone else .durable, storage.ticketState(ticket));
@@ -6328,9 +6334,9 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
     var page: [2]@import("domain/action_task.zig").Open = undefined;
     engineOf(core.lane).mysql.state.testing_drop = .next_pass;
     _ = try core.submit(.{ .mcp_tasks = .{ .after = 0, .out = &page } });
-    try awaitToolLoss(&core);
+    try holdToolLoss(&core);
     try surveyIndependent(&mcp);
-    try finishIndependent(&core);
+    try recoverToolLoss(&core);
     try std.testing.expectEqual(1, try core.completion().mcp_tasks);
     try std.testing.expectEqualDeep(remote, page[0].binding);
     try std.testing.expectEqualStrings("docs", page[0].server.slice());

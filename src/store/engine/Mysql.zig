@@ -97,6 +97,7 @@ pub const State = struct {
     testing_elapsed_ns: if (is_test) u64 else void = if (is_test) 0 else {},
     testing_drop_armed: if (is_test) bool else void = if (is_test) false else {},
     testing_pause_reload: if (is_test) bool else void = if (is_test) false else {},
+    testing_hold_recovery: if (is_test) bool else void = if (is_test) false else {},
     testing_drop: if (is_test) enum { none, before_commit, after_commit, after_commit_answer, next_pass } else void = if (is_test) .none else {},
 
     fn endTransaction(s: *State) void {
@@ -1618,6 +1619,7 @@ test "lane shutdown keeps a proved commit and bounds an unanswered commit" {
 
 pub fn stepRecovery(self: *Mysql, lane: anytype, stopping: bool) Failure!?Proof {
     const s = self.state;
+    if (is_test and s.testing_hold_recovery) return null;
     const r = &s.recovery.?;
     const proof = (r.advance(self, lane, stopping) catch |err| {
         s.connection.disconnect();
