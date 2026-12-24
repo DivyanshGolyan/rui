@@ -464,7 +464,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
         const touched = &a.lane.shard.touched;
-        if (batches or !a.lane.host.testing_head_oracle or touched.everything or touched.count == 0) return;
+        if (batches or !a.lane.host.testing_oracles or touched.everything or touched.count == 0) return;
         const passes = a.lane.host.testingAccessPasses().*;
         defer a.lane.host.testingAccessPasses().* = passes;
         var remaining = touched.listed();
