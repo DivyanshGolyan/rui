@@ -245,15 +245,14 @@ test "retry crossings publish a commit only when a Session crossed its deadline"
 
 const archived_page_capacity = session_list.max_window_rows + 1;
 
-const archived_columns = "session.archive_seq,session.session_ref,ostop.stopped_at,session.label," ++
-    report_domain.first_pick_columns ++ "," ++
+const archived_columns = "session.archive_seq,session.session_ref,ostop.stopped_at," ++
+    report_domain.first_pick_columns ++ ",session.label," ++
     content_domain.Field.publicTextHead("first_content", 512) ++ " AS first_prefix";
 
 const ArchivedWindowRow = struct {
     archive_seq: rsql.Positive,
     session_ref: SessionText,
     stopped_at: ?rsql.Positive,
-    label: ?Bounded(tool_presentation.max_label_bytes),
     first_admission: ?rsql.Positive,
     first_position: ?rsql.Positive,
     first_admitted_at: ?rsql.Positive,
@@ -263,6 +262,7 @@ const ArchivedWindowRow = struct {
     first_content_digest: ?[32]u8,
     first_content_private: ?bool,
     first_content_form: ?u8,
+    label: ?Bounded(tool_presentation.max_label_bytes),
     first_prefix: ?rsql.Blob(session_list.max_first_prefix_bytes),
 };
 
@@ -292,6 +292,8 @@ pub const archived_oldest_page = rsql.Read(.{
     .Row = ArchivedWindowRow,
     .cardinality = .each,
 });
+
+const undecoded_admission: rsql.Positive = .of(1);
 
 const ArchivedPage = struct {
     decoded: ArchivedWindowRow = undefined,
@@ -326,7 +328,7 @@ const ArchivedPage = struct {
                 }
             }
         }
-        shown.* = .{ .reference = held.session_ref.slice(), .archive_seq = held.archive_seq.get(), .stopped_at = stopped_at, .label = null, .first = null, .first_prefix = null, .unreadable = true };
+        shown.* = .{ .reference = held.session_ref.slice(), .archive_seq = held.archive_seq.get(), .stopped_at = stopped_at, .label = null, .first = null, .first_prefix = null, .unreadable = held.first_admission != null };
         if (session_list.validArchivedRow(shown)) page.count += 1;
         return true;
     }
@@ -334,6 +336,7 @@ const ArchivedPage = struct {
     fn forgetDecoded(page: *ArchivedPage) void {
         page.decoded.session_ref = .{};
         page.decoded.stopped_at = null;
+        page.decoded.first_admission = undecoded_admission;
     }
 
     fn reset(page: *ArchivedPage) void {
