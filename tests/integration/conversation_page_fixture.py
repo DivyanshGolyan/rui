@@ -6,7 +6,7 @@ import tempfile
 from control_fixture import configure, inspect_execution, message, observe, start_host, successful_sse, raw_request
 import host_process
 from host_fixture import conversation_rows, dispose_endpoint, request, row_kind
-from host_process import canonical_fixture_root, stop_host_cleanly, stop_process, TestHTTPServer, wait_for
+from host_process import canonical_fixture_root, stop_host_cleanly, TestHTTPServer, wait_for
 
 
 def whole_stream_shape(length):
@@ -85,15 +85,15 @@ def whole_stream_shape(length):
             head, body = request(fields["socket"], store, "/v1/activity-content", "activity_content", session, **identity)
             if length <= 4096:
                 assert head.startswith(b"HTTP/1.1 500 "), (length, head, len(body))
-                assert json.loads(body)["code"] == "canonical_store_failure", body
+                assert json.loads(body)["code"] == "SessionDamaged", body
             else:
                 assert head.startswith(b"HTTP/1.1 200 "), head
                 assert f"Content-Length: {length}\r\n".encode() in head, head
                 sent = ((length - 1) // 4096) * 4096
                 assert body == (b"y" + expected[1:])[:sent] and len(body) < length, (length, len(body))
-                assert b"HTTP/1.1" not in body and b"canonical_store_failure" not in body
-            assert process.wait(timeout=5) == 1, "canonical corruption did not shut down Host"
-            stop_process(process)
+                assert b"HTTP/1.1" not in body and b"SessionDamaged" not in body
+            configure(state, store, "healthy-config")
+            stop_host_cleanly(process)
             process = None
             print(f"whole stream {length} bytes: exact escape-heavy framing and digest no-false-success witness passed")
         finally:

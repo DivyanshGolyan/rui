@@ -78,9 +78,6 @@ test "failure facts fold the winning 401 claim and its retry exactly once" {
             try std.testing.expectEqual(1, page.count);
             try std.testing.expect(page.rows[0].claimed and !page.rows[0].settled);
             try std.testing.expectEqualDeep(claim, page.rows[0].evidence.?);
-            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
-            try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
-            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=NULL WHERE edge=1", .{});
             const legacy: model.ModelFailure = .{ .uncorrelated = "provider_http_401" };
             const failure = legacy.withEvidence(.{
                 .primary = .{ .cause = .interrupted, .effect = .possible },
@@ -99,6 +96,14 @@ test "failure facts fold the winning 401 claim and its retry exactly once" {
             try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call", .{}), row.retry_due_ms.?);
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
             try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
+            try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
+
+            const unsettled = try configureTestSession(&storage, "facts-unsettled-config");
+            try submitTestMessage(&storage, &tmp, "unsettled-input", "unsettled-message", unsettled.slice(), "retry");
+            const open = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expect(try storage.claimModelAuthRefreshObserved(open, claim));
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
+            try request.session.set(unsettled.slice());
             try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
             try std.testing.expect(!storage.isFenced());
         }

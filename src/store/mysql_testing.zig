@@ -1749,6 +1749,9 @@ test "store.mysql live admission checks the index plan domain without pinning un
                 try Alter.refuses(name, &tmp, index.table, change.alter, change.restore, &epoch);
         }
     }
+    inline for (schema.mysql_forced_uniques) |key| {
+        try Alter.refuses(name, &tmp, key.table, "RENAME INDEX " ++ key.column ++ " TO renamed_probe", "RENAME INDEX renamed_probe TO " ++ key.column, &epoch);
+    }
     try Alter.refuses(name, &tmp, "model_call", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(9),admission_position)", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(16),admission_position)", &epoch);
     try Alter.refuses(name, &tmp, "session", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest(1),created_seq)", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest,created_seq)", &epoch);
 

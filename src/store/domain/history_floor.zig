@@ -121,7 +121,7 @@ pub const item_bytes_sql = itemBytesSql(.automatic);
 pub const history_item_bytes_sql = itemBytesSql(.history);
 
 fn itemBytesSql(comptime by: enum { automatic, history }) []const u8 {
-    const path = if (by == .history) " @index(model_output_history)" else "";
+    const path = if (by == .history) " @mysql_unique(session_ref)" else "";
     return "SELECT coalesce(sum(coalesce(item_extras.byte_length,0) + " ++
         "coalesce(parts.item_part_bytes,0) + " ++
         "coalesce(name.byte_length+call_id.byte_length+arguments.byte_length,0)),0) " ++

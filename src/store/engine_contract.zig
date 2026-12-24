@@ -2623,13 +2623,6 @@ fn compoundTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, r
         try std.testing.expect(!try replies.keep(storage.advancePartsPressure(pressure_map.value)));
         try meter.stop(.advancePartsPressure);
     }
-    {
-        pressure_map.value.init(session.slice(), 0, 0, 0, std.math.maxInt(i64));
-        defer pressure_map.value.deinit();
-        meter.start();
-        try std.testing.expect(!try replies.keep(storage.advanceReportPressure(pressure_map.value)));
-        try meter.stop(.advanceReportPressure);
-    }
     var public_reader = try @import("domain/public_parts.zig").Reader.init(session, owner);
     defer public_reader.deinit();
     meter.start();
@@ -2785,7 +2778,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     _ = try storage.dispatchWork(false, .fromFree(1, true));
     try std.testing.expect(storage.testingLane().current());
     meter.start();
-    const lane_count = try @import("tests/model_admission.zig").admitUnit(storage.testingLane(), .{}, lane_mapped.value, &lane_batch);
+    const lane_count = try @import("tests/model_admission.zig").admitUnit(storage.testingLane(), .message, .{}, lane_mapped.value, &lane_batch);
     try meter.stop(.admitModelLane);
     try std.testing.expectEqual(@as(usize, 1), lane_count);
     try settleItemsForTesting(storage, tmp, lane_out[0].permit.binding, &.{item}, "hi");
@@ -3963,9 +3956,9 @@ test "SH-205 plan fits the Store scratch reservation" {
     const Model = @import("domain/model_admission.zig").AdmitModel;
     const Admission = transition.Plan(Model);
     try std.testing.expectEqual(104, @sizeOf(Model.Context));
-    try std.testing.expectEqual(7792, @sizeOf(Admission));
-    try std.testing.expectEqual(10448, Admission.groupBytes(2));
-    try std.testing.expectEqual(83486, Admission.groupBytes(transition.cohort_max));
+    try std.testing.expectEqual(7800, @sizeOf(Admission));
+    try std.testing.expectEqual(10464, Admission.groupBytes(2));
+    try std.testing.expectEqual(83614, Admission.groupBytes(transition.cohort_max));
     try std.testing.expectEqual(6768, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(2320, @sizeOf(transition.Plan(TestingCohortDating)));
 }
