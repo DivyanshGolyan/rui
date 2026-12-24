@@ -2664,7 +2664,7 @@ pub const Store = struct {
         var picks: [inputs.len]ready_set.Pick = undefined;
         var refreshed = false;
         while (true) {
-            const cold = !entry.lane.current();
+            const cold = try mustSurvey(entry);
             const width = if (select.target != null or cold) width: {
                 const session = select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
                 if (select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
@@ -2700,6 +2700,11 @@ pub const Store = struct {
             if (refreshed) ready.distrust();
             refreshed = true;
         }
+    }
+
+    fn mustSurvey(entry: *const Entry) !bool {
+        if (!entry.lane.current() and entry.lane.ready.left.count() != 0) try refreshSelection(entry);
+        return !entry.lane.current();
     }
 
     fn refreshSelection(entry: *const Entry) !void {
@@ -2848,7 +2853,7 @@ pub const Store = struct {
         var refreshed = false;
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-            const cold = !entry.lane.current();
+            const cold = try mustSurvey(entry);
             const surveyed = cold or admissions.chosen != null;
             const run = if (admissions.chosen) |pick| chosen_run: {
                 picks[0] = pick;
@@ -3759,8 +3764,7 @@ pub const Store = struct {
         var chosen_len = route.chosen_len;
         var next_scheduled = scheduled;
         while (true) {
-            if (!entry.lane.current() and ready.left.count() != 0) try refreshSelection(entry);
-            const cold = !entry.lane.current();
+            const cold = try mustSurvey(entry);
             const sessions = if (chosen_len != 0) route.chosen[0..chosen_len] else if (!cold) ready: {
                 const admitted = readiness_domain.admitted(entry.lane.admissionGate());
                 if (next_scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
