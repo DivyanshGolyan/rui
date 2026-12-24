@@ -4360,18 +4360,9 @@ test "a connection leaves out damaged chats instead of picking them forever, and
                     const completed = unit.completion().admission;
                     _ = try completed.result;
                     for (completed.saved) |answer| {
+                        try std.testing.expectEqualStrings(healthy.slice(), &answer.session);
                         lane.finishAttempt(.of(answer.permit.binding), null);
-                        if (std.mem.eql(u8, healthy.slice(), &answer.session)) {
-                            admitted += 1;
-                        } else {
-                            const weighed_by_content = std.mem.findScalar(Chat, chats, .huge_history).?;
-                            try std.testing.expectEqualStrings(sessions[weighed_by_content].slice(), &answer.session);
-                        }
-                    }
-                    while (mapped.value.next() != .idle) {
-                        if (!try unit.submit(.{ .prepare = mapped.value })) break;
-                        while (!unit.advance()) unit.awaitForTesting();
-                        try unit.completion().preparation;
+                        admitted += 1;
                     }
                 } else return error.DispatchNeverSettled;
             }

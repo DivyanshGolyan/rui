@@ -22,6 +22,11 @@ pub const Totals = struct {
         }
     }
 
+    pub fn ofStored(stored: Totals) error{CorruptStore}!Totals {
+        inline for (@typeInfo(Totals).@"struct".field_names) |name| if (@field(stored, name) > std.math.maxInt(u48)) return error.CorruptStore;
+        return stored;
+    }
+
     pub fn plus(self: Totals, more: Totals) Totals {
         return .{
             .entry = self.entry + more.entry,
@@ -56,9 +61,14 @@ pub fn uncovered(totals: Totals, coverage: Coverage, pending: Pending) Uncovered
     return .{ .bytes = (totals.entry - seen.entry) +| (totals.item - seen.item) +| (totals.result - seen.result) +| pending.bytes };
 }
 
-test "history too large for a sum weighs as the largest number" {
-    const huge = std.math.maxInt(i64);
-    try std.testing.expectEqual(Uncovered{ .bytes = std.math.maxInt(u64) }, uncovered(.{ .entry = huge, .item = huge }, .{ .covered = 0, .frontier = 0, .snapshot = null }, .{ .bytes = 3 }));
+test "stored totals no chat could reach are corrupt" {
+    inline for (.{ "entry", "entry_parts", "item", "result", "result_parts" }) |name| {
+        var totals: Totals = .{};
+        @field(totals, name) = std.math.maxInt(u48);
+        try std.testing.expectEqual(totals, try totals.ofStored());
+        @field(totals, name) += 1;
+        try std.testing.expectError(error.CorruptStore, totals.ofStored());
+    }
 }
 
 test "uncovered bytes count what the measured call did not see" {

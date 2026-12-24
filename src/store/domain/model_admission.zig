@@ -1532,14 +1532,14 @@ test "pressure checks seek the compaction base by Session and admission position
     }
 }
 
-fn historyTotals(facts: *const SelectedRow) history_totals.Totals {
-    return .{
+fn historyTotals(facts: *const SelectedRow) error{CorruptStore}!history_totals.Totals {
+    return .ofStored(.{
         .entry = facts.history_entry_bytes,
         .entry_parts = facts.history_entry_parts,
         .item = facts.history_item_bytes,
         .result = facts.history_result_bytes,
         .result_parts = facts.history_result_parts,
-    };
+    });
 }
 
 pub const candidate_bytes_sql = candidate_bytes.sql;
@@ -2259,6 +2259,7 @@ pub const AdmitModel = struct {
         const state = head.state orelse return error.CorruptStore;
         if (selection.skills != 0 and (state.queue orelse return error.CorruptStore).skills != facts.waiting_skills) return error.CorruptStore;
         const pending = state.pending;
+        const totals = try historyTotals(facts);
         const compacts = configuration_domain.compactsWith(facts.codec, facts.host_compacts);
         const policy = model_capability.compactionPolicy(facts.model.slice(), compacts, if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
         var compaction: turn_policy.CompactionFacts = .{
@@ -2322,7 +2323,7 @@ pub const AdmitModel = struct {
                     }
                 },
                 .candidate => |limit| {
-                    const uncovered = history_totals.uncovered(historyTotals(facts), .{
+                    const uncovered = history_totals.uncovered(totals, .{
                         .covered = coverage.covered,
                         .frontier = coverage.frontier,
                         .snapshot = stored.snapshot,
