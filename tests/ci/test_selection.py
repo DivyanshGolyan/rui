@@ -882,6 +882,9 @@ class SelectionTest(unittest.TestCase):
 
         workers = workflow.split("  linux_early_units:\n", 1)[1].split("  linux:\n", 1)[0]
         units, processes = workers.split("  linux_suites:\n", 1)
+        pr = workflow.split("  pr_linux:\n", 1)[1].split("  linux_build:\n", 1)[0]
+        self.assertEqual(re.findall(r"RUI_QUERY_GROWTH[:=] *(\w+)", pr), ["sqlite", "sqlite"])
+        self.assertIn("RUI_QUERY_GROWTH: mysql", units)
         self.assertIn("mysql: 'true'", units)
         self.assertIn("postgres: 'true'", units)
         self.assertIn("live_engine_step.py verify mysql", units)

@@ -210,11 +210,16 @@ const tool_continuation_selection_in = rsql.Read(.{
 
 const PickedSession = struct { session: []const u8 };
 
+fn answeredWithInputWaiting(state: *const @import("../../session_state.zig").State) bool {
+    if (state.queue == null) return false;
+    const current = (state.turn orelse return false).facts.current orelse return false;
+    return current.resolution == .resolved and current.resolution.resolved == .answer;
+}
+
 fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
     const head = heads.committed(&context.head.ref) orelse return error.CorruptStore;
     const oldest = rsql.Positive.optional(context.waiting_id);
-    if (head.state) |*state| if (oldest != (if (state.queue) |waiting| waiting.first else null)) return error.CorruptStore;
     const queue: admission_rule.Queue = .{
         .oldest = if (context.waiting_id) |first| .{ .admission = first.get(), .retry = context.first_retry == first } else null,
         .second = rsql.Positive.optional(context.waiting_second),
@@ -223,6 +228,7 @@ fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate:
         .retry = context.first_retry != null,
     };
     const chosen = try session_facts.chosen(.of(kind, &queue, oldest), gate, head) orelse return null;
+    if (kind == .tool_continuation and oldest == null and answeredWithInputWaiting(&head.state.?)) return error.CorruptStore;
     return .{
         .session = context.head,
         .first_admission = .of(chosen.first_admission),

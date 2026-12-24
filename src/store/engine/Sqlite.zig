@@ -258,6 +258,10 @@ pub inline fn discard(statement: ?Statement) void {
     if (statement) |bound| sqlite.resetUnstepped(@ptrCast(bound));
 }
 
+pub fn testVmSteps(statement: Statement) u32 {
+    return @bitCast(c.sqlite3_stmt_status(handleOf(statement), c.SQLITE_STMTSTATUS_VM_STEP, 0));
+}
+
 pub inline fn nextRow(statement: ?Statement) Failure!bool {
     return switch (c.sqlite3_step(handleOf(statement))) {
         c.SQLITE_ROW => true,
