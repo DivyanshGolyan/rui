@@ -362,7 +362,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
     }
 }
 
-test "a list shows a chat whose first Message's content is private without that Message" {
+test "a list shows a chat whose first Message's content is private with that Message unavailable" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -376,7 +376,8 @@ test "a list shows a chat whose first Message's content is private without that 
     const listed = try testingSessionList(&storage, &tmp, .{}, &used, 5);
     defer std.testing.allocator.free(listed);
     try std.testing.expect(std.mem.indexOf(u8, listed, session.slice()) != null);
-    try std.testing.expect(std.mem.indexOf(u8, listed, "\"first_message\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"first_message\":null") == null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"sender\":null,\"content\":{\"type\":\"unavailable\"}") != null);
 }
 
 test "a list page of mixed work takes its deepest row's rounds, and one pass per round" {
