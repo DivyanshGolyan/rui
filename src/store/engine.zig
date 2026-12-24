@@ -27,6 +27,7 @@ pub const Failure = error{
     StatementPrepareFailed,
     OutOfMemory,
     StatementFailed,
+    ValueRefused,
     CanonicalStorageFull,
     CanonicalRollbackFailed,
     CorruptStore,
@@ -47,6 +48,10 @@ pub const Failure = error{
     ColumnRuleRefused,
     FailedAfterCommit,
 };
+
+pub fn statementRefused(err: anyerror) bool {
+    return err == error.StatementFailed or err == error.ValueRefused;
+}
 
 pub const ContentRow = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8, slot: u8 = 0 };
 
@@ -349,7 +354,7 @@ pub const Engine = union(Kind) {
 
     pub inline fn nextRow(e: *Engine, statement: ?Statement) Failure!bool {
         const row = try switch (e.*) {
-            .sqlite => Sqlite.nextRow(statement),
+            .sqlite => |*s| s.nextRow(statement),
             .mysql => |*s| s.nextRow(),
         };
         if (@import("builtin").is_test) @import("work_meter.zig").rows += @intFromBool(row);

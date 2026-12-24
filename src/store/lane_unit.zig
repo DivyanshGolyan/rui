@@ -1087,16 +1087,25 @@ pub const Unit = struct {
         };
     }
 
-    fn declinedDamaged(u: *Unit, command: *const @import("../command_input.zig").PermissionDecisionCommand, err: anyerror) anyerror!void {
-        if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
-        u.lane.dropDamaged(command.session.slice()[0..@import("../session_id.zig").bytes].*, err, "Message approval decline");
+    fn declineAnswer(u: *Unit, job: *@FieldType(Work, "decline")) anyerror!void {
+        return u.servedCore(job.command.session.slice()[0..@import("../session_id.zig").bytes].*, if (job.run.provenAnswer(u.lost())) |reply| {
+            _ = Store.noteControl(u.lane, reply);
+        } else |err| err);
+    }
+
+    fn servedCore(u: *Unit, session: @import("../change_ring.zig").Id, answer: anyerror!void) anyerror!void {
+        const operation = u.failurePhase().?;
+        answer catch |err| if (err != error.StaleActionAttemptBinding) {
+            _ = try u.lane.orLeftOut(session, operation, answer);
+            return;
+        };
+        _ = u.lane.leaveOutRepeated(.core, session, operation);
+        return answer;
     }
 
     fn leavingDamaged(u: *Unit, prep: *Preparation, result: anyerror!void) anyerror!void {
         result catch |err| {
-            if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
-            const session = prep.owner();
-            u.lane.dropDamaged(session, err, "AdmitModel");
+            _ = try u.lane.orLeftOut(prep.owner(), "AdmitModel", @as(anyerror!void, err));
             prep.deinit();
         };
     }
@@ -1113,9 +1122,10 @@ pub const Unit = struct {
     }
 
     fn hostedAdmission(u: *Unit, job: *Job(action.AdmitSelected)) !?action.ActionAttemptAdmission {
-        const answer = job.run.provenAnswer(u.lost());
+        const session = job.t.input.selected.session;
+        const answer = u.lane.selectedAnswer(session, job.run.provenAnswer(u.lost()));
         var admitted = (answer catch null) orelse {
-            u.lane.releaseSession(job.t.input.selected.session);
+            u.lane.releaseSession(session);
             return answer;
         };
         admitted.watch = job.t.watch();
@@ -1142,7 +1152,7 @@ pub const Unit = struct {
             .hosted_admit => |*m| .{ .hosted_admit = u.hostedAdmission(m) },
             .mcp_hand => |*m| .{ .mcp_hand = if (m.run.provenAnswer(u.lost())) u.lane.finishAttempt(.of(m.t.input.binding), null) else |err| err },
             inline .mcp_refuse, .mcp_input, .hosted_check, .mcp_tasks => |*job, tag| @unionInit(Result, @tagName(tag), job.run.provenAnswer(u.lost())),
-            .pick_core => |*job| .{ .core_pick = job.run.answer },
+            .pick_core => |*job| .{ .core_pick = if (job.t.orLeftOut(job.run.answer)) |picked| picked orelse null else |err| err },
             .skill_context => |*job| answer: {
                 defer job.t.reading.deinit();
                 break :answer .{ .skill_context = job.run.answer };
@@ -1157,11 +1167,9 @@ pub const Unit = struct {
                 if (reply.model == .selected or reply.model == .pending) core.announce(u.lane, .control);
                 break :answer reply.model;
             } else |err| err },
-            .decline => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |reply| {
-                _ = Store.noteControl(u.lane, reply);
-            } else |err| u.declinedDamaged(&job.command, err) },
+            .decline => |*job| .{ .core_done = u.declineAnswer(job) },
             .action_read => |*job| .{ .action_read = job.run.answer },
-            inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |_| {} else |err| err },
+            inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = u.servedCore(job.t.owner().session, if (job.run.provenAnswer(u.lost())) |_| {} else |err| err) },
             .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },
             .failure, .claim => unreachable,
             .catalog_source => |*q| .{ .catalog_source = q.run.answer },
@@ -1284,6 +1292,10 @@ pub const Unit = struct {
         s.t = .{ .check = check };
         u.running(s.run.beginUnit(u.lane, &s.t, .{}));
         return true;
+    }
+
+    pub fn readable(u: *Unit, session: @import("../change_ring.zig").Id, operation: []const u8, received: anyerror!void) !bool {
+        return try u.lane.orLeftOut(session, operation, received) != null;
     }
 
     pub fn promote(u: *Unit, binding: action.ActionAttemptBinding) void {
