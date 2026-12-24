@@ -214,6 +214,10 @@ func (s *replyWriter) write(lo, hi int) string {
 	if err == nil {
 		s.t.ReplyBytes += len(s.buf)
 		err = s.rc.Flush()
+		// Codex closes the stream once it has read response.completed, which can be before Flush returns.
+		if hi == s.sse.End()+1 && s.ctx.Err() != nil {
+			err = nil
+		}
 	}
 	done := clock.Now()
 	s.t.BlockedNs += done - begin

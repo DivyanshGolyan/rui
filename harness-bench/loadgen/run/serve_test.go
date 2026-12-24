@@ -86,6 +86,7 @@ func TestStreamFlushError(t *testing.T) {
 		{name: "first batch flush", step: paced, failFlush: firstFlush, wantReason: errFlush.Error()},
 		{name: "whole small reply due at once", failFlush: firstFlush, wantReason: errFlush.Error()},
 		{name: "cancelled after completed batch", step: paced, cancelOn: completed, wantSent: true, outcome: "cancelled"},
+		{name: "cancelled during completed batch flush", step: paced, cancelOn: completed, failFlush: contains(completed), wantSent: true, outcome: "cancelled"},
 		{name: "flushed trailer", step: paced, wantSent: true, wantDone: true, outcome: "flushed"},
 		{name: "cutoff", wantSent: true, wantDone: true, outcome: "flushed"},
 		{name: "cancelled before completed batch", step: paced, preCancel: true, wantReason: cancelled},
