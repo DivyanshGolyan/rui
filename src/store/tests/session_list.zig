@@ -252,50 +252,61 @@ test "SUI-58 host_retry_work_version" {
     }.run);
 }
 
-test "a lane publishing a retry crossing proves it for line subscribers with no later write" {
+test "a lane publishing a retry crossing proves it for line subscribers with no later write, also for a chat that lost its Session state" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Unit = @import("../lane_unit.zig").Unit;
             const Wake = @import("../../DispatchWake.zig");
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const session = try configureTestSession(&storage, "crossing-config");
-            try submitTestMessage(&storage, &tmp, "crossing-input", "crossing-message", session.slice(), "retry");
-            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
-            const due = try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call WHERE resolution_code IS NULL", .{});
-            try storage.settle();
-            var wake = try Wake.init();
-            defer wake.deinit();
-            var registration: Store.DispatchRegistration = undefined;
-            storage.attachDispatch(&registration, storage.lanes(), wake.sender());
-            defer storage.detachDispatch(&registration);
-            var unit: Unit = .{ .lane = storage.bindTo(&binding.session) };
-            unit.attach(wake.sender());
-            defer {
-                unit.stop();
-                while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
-                unit.detach();
+            for ([_]bool{ false, true }) |damaged| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "crossing-config");
+                try submitTestMessage(&storage, &tmp, "crossing-input", "crossing-message", session.slice(), "retry");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                const due = try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call WHERE resolution_code IS NULL", .{});
+                if (damaged) try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
+                try storage.settle();
+                var wake = try Wake.init();
+                defer wake.deinit();
+                var registration: Store.DispatchRegistration = undefined;
+                storage.attachDispatch(&registration, storage.lanes(), wake.sender());
+                defer storage.detachDispatch(&registration);
+                var unit: Unit = .{ .lane = storage.bindTo(&binding.session) };
+                unit.attach(wake.sender());
+                defer {
+                    unit.stop();
+                    while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+                    unit.detach();
+                }
+                try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } }));
+                while (!unit.advance()) unit.awaitForTesting();
+                try unit.completion().survey;
+                var commits: CommitCounter = .{};
+                var counted: store_core.CommitSubscriber = .{ .context = &commits, .notify = CommitCounter.notify };
+                storage.commitSubscriber().store(&counted, .release);
+                defer storage.commitSubscriber().store(null, .release);
+                const Due = struct {
+                    fn publish(lane_unit: *Unit, times: *Unit.Crossings, now: u64) !void {
+                        try std.testing.expect(try lane_unit.publishDue(times, now));
+                        while (!lane_unit.advance()) lane_unit.awaitForTesting();
+                        try lane_unit.completion().survey;
+                    }
+                };
+                const before = storage.commitGeneration();
+                var clock: Unit.Crossings = .{};
+                try Due.publish(&unit, &clock, due - 1);
+                try std.testing.expectEqual(before, storage.commitGeneration());
+                try std.testing.expect(!try unit.publishDue(&clock, due - 1));
+                try Due.publish(&unit, &clock, due);
+                try std.testing.expectEqual(before + 1, storage.commitGeneration());
+                while (@atomicLoad(usize, &commits.count, .acquire) == 0) try std.Thread.yield();
+                try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
+                try std.testing.expectEqual(@as(usize, 1), commits.count);
             }
-            try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } }));
-            while (!unit.advance()) unit.awaitForTesting();
-            try unit.completion().survey;
-            var commits: CommitCounter = .{};
-            var counted: store_core.CommitSubscriber = .{ .context = &commits, .notify = CommitCounter.notify };
-            storage.commitSubscriber().store(&counted, .release);
-            defer storage.commitSubscriber().store(null, .release);
-            const before = storage.commitGeneration();
-            var clock: Unit.Crossings = .{};
-            try std.testing.expect(try unit.publishDue(&clock, due));
-            while (!unit.advance()) unit.awaitForTesting();
-            try unit.completion().survey;
-            try std.testing.expectEqual(before + 1, storage.commitGeneration());
-            while (@atomicLoad(usize, &commits.count, .acquire) == 0) try std.Thread.yield();
-            try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
-            try std.testing.expectEqual(@as(usize, 1), commits.count);
         }
     }.run);
 }
