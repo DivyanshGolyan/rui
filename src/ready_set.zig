@@ -343,6 +343,20 @@ pub const ReadySet = struct {
         return &set.slots.items[set.sessions.items[at].slot].row;
     }
 
+    pub fn heldRow(set: *const ReadySet, session: Id) ?Readiness {
+        const retrying_at = lowerId(set.retrying_ids.slice(), session);
+        const retrying_held = retrying_at < set.retrying_ids.len and std.mem.eql(u8, &set.retrying_ids.items[retrying_at], &session);
+        const wait: ?Waiting = for (set.retries.slice()) |waiting| {
+            if (std.mem.eql(u8, &waiting.session, &session)) break waiting;
+        } else null;
+        const stored = set.rowOf(session);
+        if (stored == null and !retrying_held and wait == null) return null;
+        var row: Readiness = if (stored) |found| found.* else .{ .provider = if (wait) |w| w.provider else null };
+        row.retrying = retrying_held;
+        row.retry_open = if (wait) |w| .{ .operation = w.operation, .due_at_ms = w.due_at_ms } else null;
+        return row;
+    }
+
     fn claimSlot(set: *ReadySet, session: Id, at: usize) u32 {
         const slot: u32 = if (set.free.len > 0) blk: {
             set.free.len -= 1;

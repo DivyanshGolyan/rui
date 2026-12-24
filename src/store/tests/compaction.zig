@@ -964,7 +964,7 @@ test "compaction new Turn evaluates pressure independently of stopped overflow r
     }.run);
 }
 
-test "compaction purpose admission fences a missing latest Turn Operation" {
+test "compaction purpose admission sets aside a Session missing its latest Turn Operation" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -978,8 +978,8 @@ test "compaction purpose admission fences a missing latest Turn Operation" {
             try storage.settleModelAttemptFailure(original, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
             try store_testing.exec(&storage, "UPDATE turn SET operation_id=99999", .{});
             try submitTestMessage(&storage, &tmp, "later", "later", session.slice(), "new input");
-            try std.testing.expectError(error.CorruptStore, storage.admitNextModelAttempt(.{}));
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -1391,7 +1391,7 @@ test "bounded compound admission invalidates revised and stopped work and releas
     }.run);
 }
 
-test "canonical compound pressure fences a missing complete index before a pending image can select compaction" {
+test "canonical compound pressure leaves out a chat missing its complete index before a pending image can select compaction" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]bool{ false, true }) |under_limit| {
@@ -1415,8 +1415,10 @@ test "canonical compound pressure fences a missing complete index before a pendi
                 try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{session.slice()});
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part", .{}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
-                try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.message, .{}));
-                try std.testing.expect(storage.isFenced());
+                const good = try configureTestSession(&storage, "intact");
+                try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
+                try std.testing.expect((try storage.inspectSessionForTesting(good.slice())).found);
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);

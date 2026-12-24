@@ -1090,7 +1090,17 @@ test "model admission keeps a saved sibling across observation and refresh error
         const result = storage.admitModelBatch(.message, .{}, null, mapped.value, &batch);
         if (fault == .rollback) store_testing.failCommits(&storage, false);
         if (fault == .refresh) read.disarm(storage.sqliteDatabase());
-        try std.testing.expectError(if (fault == .refresh) error.StatementFailed else error.CorruptStore, result);
+        switch (fault) {
+            .damaged => {
+                try std.testing.expectEqual(1, try result);
+                try std.testing.expect(!storage.isFenced());
+            },
+            .rollback => {
+                try std.testing.expectError(error.StoreFenced, result);
+                try std.testing.expect(storage.isFenced());
+            },
+            .refresh => try std.testing.expectError(error.StatementFailed, result),
+        }
         try std.testing.expectEqual(@intFromBool(fault == .refresh), read.failed);
         const saved = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{healthy.slice()});
         try std.testing.expectEqual(@intFromBool(fault != .rollback), saved);

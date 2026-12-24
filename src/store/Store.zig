@@ -2327,10 +2327,25 @@ pub const Store = struct {
     pub fn advanceModelAdmissionReads(self: *Store, preparation: *model_admission_domain.AdmissionPreparation) !bool {
         if (!preparation.pending() or preparation.pendingReady()) return false;
         errdefer preparation.deinit();
+        const session = preparation.owner();
+        self.readModelAdmission(preparation) catch |err| {
+            if (err != error.SessionDamaged) return err;
+            try self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
+            preparation.deinit();
+        };
+        return true;
+    }
+
+    fn leaveOutHeld(lane: *Lane, session: change_ring.Id) error{}!void {
+        lane.leaveOut(session);
+    }
+
+    fn readModelAdmission(self: *Store, preparation: *model_admission_domain.AdmissionPreparation) !void {
         if (preparation.phase == .weighing) {
             if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-        } else _ = try self.advanceHistoryFloorFor(&preparation.floor_session, preparation.floor.?.value);
-        return true;
+        } else {
+            _ = try self.advanceHistoryFloorFor(&preparation.floor_session, preparation.floor.?.value);
+        }
     }
 
     pub const ModelAdmissions = model_admission_domain.Admissions;
@@ -2425,7 +2440,7 @@ pub const Store = struct {
             var deferred = false;
             if (slot.run.outcome) |selected| {
                 deferred = model_admission_domain.AdmitModel.Input.oldestDeferred(slot.answers[0..slot.width], selected);
-                result = model_admission_domain.AdmitModel.Input.gather(slot.inputs[0..slot.width], slot.answers[0..slot.width], selected, &admissions, &stale);
+                result = model_admission_domain.AdmitModel.Input.gather(slot.entry.lane, slot.inputs[0..slot.width], slot.answers[0..slot.width], selected, &admissions, &stale);
             } else |err| {
                 result = err;
             }
@@ -2574,24 +2589,12 @@ pub const Store = struct {
         return self.queue().run(advancePartsPressureHeld, self.bindTo(read.owner()), .{read});
     }
 
-    pub fn advanceReportPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
-        return self.queue().run(advanceReportPressureHeld, self.bindTo(read.owner()), .{read});
-    }
-
-    fn advanceReportPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finishSessionRead(Ordinary.none, "session report pressure", read.step(&access));
-    }
-
     fn advancePartsPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
         const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(error{}, read.step(&access));
+        return entry.finishSessionRead(Ordinary.none, "Session size read", read.step(&access));
     }
 
     noinline fn admitModelsWatched(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
@@ -2649,45 +2652,66 @@ pub const Store = struct {
             const offer = try T.FreezeOffer.run(entry, work.freeze.offered, faults);
             return .{ .next = .{ .select = .{ .target = work.freeze.session, .offer = offer } } };
         }
-        const store = entry.lane.host;
         const ready = &entry.lane.ready;
-        if (work.select.skip != null and batch.out.len > 1 and !entry.lane.current()) {
-            var reader = ReadAccess.open(entry);
-            defer reader.deinit();
-            errdefer ready.distrust();
-            var queued = catchUpReady(entry.lane, &reader, false, null);
-            defer queued.discard();
-            try reader.run();
-            try entry.lane.destination().settle(&queued, store.servedSet());
-        }
+        if (work.select.skip != null and batch.out.len > 1 and !entry.lane.current()) try refreshSelection(entry);
+        var select = work.select;
         var inputs: [transition.cohort_max]T.Input = undefined;
         var contexts: [inputs.len]T.Context = undefined;
         var picks: [inputs.len]ready_set.Pick = undefined;
         var refreshed = false;
         while (true) {
             const cold = !entry.lane.current();
-            const width = if (work.select.target != null or cold) width: {
-                const session = work.select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
-                if (work.select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
-                if (work.select.target == null and !entry.lane.homes(&session)) return .{ .next = .{ .select = .{ .target = session, .skip = work.select.skip } } };
-                inputs[0] = T.input(entry.lane, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
-                inputs[0].offer = work.select.offer;
+            const width = if (select.target != null or cold) width: {
+                const session = select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
+                if (select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
+                if (select.target == null and !entry.lane.homes(&session)) return .{ .next = .{ .select = .{ .target = session, .skip = select.skip } } };
+                inputs[0] = T.input(entry.lane, admission_kind, session, 0, if (select.skip == null) preparation else null, &contexts[0]);
+                inputs[0].offer = select.offer;
                 inputs[0].starting = starting;
                 break :width 1;
-            } else model_admission_domain.AdmitModel.Input.cohort(entry.lane, admission_kind, work.select.skip, preparation, starting, picks[0..@min(batch.out.len, picks.len)], &inputs, &contexts).len;
+            } else model_admission_domain.AdmitModel.Input.cohort(entry.lane, admission_kind, select.skip, preparation, starting, picks[0..@min(batch.out.len, picks.len)], &inputs, &contexts).len;
             if (width == 0) return .{ .done = 0 };
             var stale: T.Stale = .{};
             const pass = try T.admit(entry, inputs[0..width], preparation, faults, batch, &stale);
             try refreshStaleModels(entry, &stale);
-            if (pass == .next or pass.done != 0 or preparation.pending() or cold or work.select.target != null) return pass;
+            if (stale.damaged_len != 0) {
+                if (cold) {
+                    try refreshSelection(entry);
+                    for (stale.damaged[0..stale.damaged_len]) |session| entry.lane.leaveOut(session);
+                }
+                if (preparation.pending()) for (stale.damaged[0..stale.damaged_len]) |session| {
+                    if (std.mem.eql(u8, &session, &preparation.owner())) {
+                        preparation.deinit();
+                        break;
+                    }
+                };
+            }
+            if (pass == .next or pass.done != 0 or preparation.pending()) return pass;
+            if (stale.damaged_len != 0 and entry.lane.current()) {
+                select.target = null;
+                select.offer = .{};
+                continue;
+            }
+            if (select.target != null or cold) return pass;
             if (refreshed) ready.distrust();
             refreshed = true;
         }
     }
 
+    fn refreshSelection(entry: *const Entry) !void {
+        var reader = ReadAccess.open(entry);
+        defer reader.deinit();
+        errdefer entry.lane.ready.distrust();
+        var queued = catchUpReady(entry.lane, &reader, false, null);
+        defer queued.discard();
+        try reader.run();
+        try entry.lane.destination().settle(&queued, entry.lane.host.servedSet());
+    }
+
     fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
         const ready = &entry.lane.ready;
         if (!ready.trusted() or stale.len == 0) return;
+        entry.lane.survey.kept = .none;
         var reader = ReadAccess.open(entry);
         defer reader.deinit();
         errdefer ready.distrust();
@@ -3363,7 +3387,7 @@ pub const Store = struct {
             ready.distrust();
             return err;
         };
-        if (@import("builtin").is_test) if (ready.trusted())
+        if (@import("builtin").is_test) if (ready.matchesSurvey())
             oracle.expectWork(ready, work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| {
                 oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity);
                 std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
@@ -3722,46 +3746,65 @@ pub const Store = struct {
         const width = @min(batch.out.len - batch.len, picked.len);
         if (width == 0) return batch.len;
         const ready = &entry.lane.ready;
-        const sessions = if (route.chosen_len != 0) route.chosen[0..route.chosen_len] else if (entry.lane.current()) ready: {
-            const admitted = readiness_domain.admitted(entry.lane.admissionGate());
-            if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-            break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
-        } else surveyed: {
-            var access: ReadAccess = .open(entry);
-            defer access.deinit();
-            const found = try model_admission_domain.surveyDueRetries(&access, active, now_ms, scheduled, picked[0..width]);
-            var kept: usize = 0;
-            for (found) |due| {
-                if (entry.lane.homes(&due.session)) {
-                    picked[kept] = due;
-                    kept += 1;
-                } else {
-                    route.routed[route.routed_len] = due;
-                    route.routed_len += 1;
+        var chosen_len = route.chosen_len;
+        var next_scheduled = scheduled;
+        while (true) {
+            const cold = !entry.lane.current();
+            const sessions = if (chosen_len != 0) route.chosen[0..chosen_len] else if (!cold) ready: {
+                const admitted = readiness_domain.admitted(entry.lane.admissionGate());
+                if (next_scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
+                break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
+            } else surveyed: {
+                var access: ReadAccess = .open(entry);
+                defer access.deinit();
+                const found = try model_admission_domain.surveyDueRetries(&access, active, now_ms, next_scheduled, picked[0..width]);
+                var kept: usize = 0;
+                for (found) |due| {
+                    if (entry.lane.homes(&due.session)) {
+                        picked[kept] = due;
+                        kept += 1;
+                    } else {
+                        route.routed[route.routed_len] = due;
+                        route.routed_len += 1;
+                    }
+                }
+                break :surveyed picked[0..kept];
+            };
+            chosen_len = 0;
+            next_scheduled = null;
+            if (sessions.len == 0) return batch.len;
+            var inputs: [transition.cohort_max]T.Input = undefined;
+            for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
+            var answers: [transition.cohort_max]Group.Answer = undefined;
+            const selected = try Group.run(entry, inputs[0..sessions.len], &answers, .{
+                .faults = faults,
+                .credit = width,
+                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
+            });
+            var failure: ?anyerror = null;
+            var left: [transition.cohort_max]change_ring.Id = undefined;
+            var left_len: usize = 0;
+            for (selected.slice()) |index| {
+                const session = inputs[index].session;
+                if (entry.lane.retryAnswer(session, answers[index].verdict)) |answer| switch (answer) {
+                    .admitted => |admission| batch.add(watchedFrom(entry.lane, admission).?),
+                    .none => {},
+                    .left => {
+                        left[left_len] = session;
+                        left_len += 1;
+                    },
+                } else |err| if (failure == null) {
+                    failure = err;
                 }
             }
-            break :surveyed picked[0..kept];
-        };
-        if (sessions.len == 0) return batch.len;
-        var inputs: [transition.cohort_max]T.Input = undefined;
-        for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
-        var answers: [transition.cohort_max]Group.Answer = undefined;
-        const selected = try Group.run(entry, inputs[0..sessions.len], &answers, .{
-            .faults = faults,
-            .credit = width,
-            .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
-        });
-        var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
-        for (selected.slice()) |index| switch (answers[index].verdict) {
-            .committed => |admission| batch.add(watchedFrom(entry.lane, admission).?),
-            .declined, .gone => {},
-            .deferred => unreachable,
-            .failed => |err| if (err != error.SetCountMiss and failure == null) {
-                failure = err;
-            },
-        };
-        if (failure) |err| return err;
-        return batch.len;
+            if (failure) |err| return err;
+            if (left_len == 0) return batch.len;
+            if (cold) {
+                try refreshSelection(entry);
+                for (left[0..left_len]) |session| entry.lane.leaveOut(session);
+            }
+            if (batch.len != route.base or !entry.lane.current()) return batch.len;
+        }
     }
 
     pub fn readRequestPage(self: *Store, page: *RequestPage) !void {
@@ -4048,7 +4091,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, work.step(&access));
+        return entry.finishSessionRead(Ordinary.none, "AdmitModel", work.step(&access));
     }
 
     pub fn settleModelAttemptFailurePrepared(
@@ -5136,6 +5179,12 @@ pub const Lane = struct {
         return lane.inbox.pendingHeld(session, null);
     }
 
+    pub fn rollbackHides(lane: *const Lane, cause: anyerror) void {
+        if (lane.engine == .mysql and lane.engine.mysql.rolledBackGroup()) return;
+        if (cause == error.CanonicalRollbackFailed) return;
+        stderr.print("rui: Store work before the failed rollback ended with: {s}\n", .{@errorName(cause)});
+    }
+
     pub fn orderRecovery(lane: *Lane, session: change_ring.Id) !void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
@@ -5552,6 +5601,36 @@ pub const Lane = struct {
     pub fn requestStarting(lane: *Lane, start: ?historical_domain.RequestStart) ?model_admission_domain.AdmitModel.Starting {
         const chosen = start orelse return null;
         return if (lane.engine.batches()) .{ .start = chosen, .selector = lane.host.storedSelector() } else null;
+    }
+
+    pub fn dropDamaged(lane: *Lane, session: change_ring.Id, cause: anyerror, operation: []const u8) void {
+        stderr.print("rui: {s} left out a damaged Session: {s}\n", .{ operation, @errorName(cause) });
+        lane.leaveOut(session);
+    }
+
+    pub fn leaveOut(lane: *Lane, session: change_ring.Id) void {
+        lane.survey.kept = .none;
+        lane.ready.leaveOut(session);
+    }
+
+    pub const RetryAnswer = union(enum) { admitted: AttemptAdmission, none, left };
+
+    pub fn retryAnswer(lane: *Lane, session: change_ring.Id, verdict: anytype) !RetryAnswer {
+        switch (verdict) {
+            .committed => |admission| return .{ .admitted = admission },
+            .declined => return .none,
+            .gone => {
+                lane.leaveOut(session);
+                return .left;
+            },
+            .deferred => unreachable,
+            .failed => |err| {
+                if (err == error.SetCountMiss) return .none;
+                if (!sessionDamaged(Ordinary.none, err)) return err;
+                lane.dropDamaged(session, err, "AdmitRetry");
+                return .left;
+            },
+        }
     }
 
     pub fn oldestAdmissionPicks(lane: *Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, picks: []ready_set.Pick) []ready_set.Pick {
@@ -6136,7 +6215,10 @@ pub const Entry = struct {
         comptime Ordinary.produced(Expected, @TypeOf(result));
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
-            rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
+            rollbackAfterError(self.lane, faults) catch |rollback_err| {
+                self.lane.rollbackHides(err);
+                return self.lane.classify(rollback_err);
+            };
             if (Ordinary.contains(Expected, err)) return err;
             return self.lane.classify(err);
         };
@@ -6145,7 +6227,10 @@ pub const Entry = struct {
     pub fn finishRequest(self: Entry, comptime Expected: type, faults: Faults, request: []const u8, result: anytype) Transaction(@TypeOf(result)) {
         const Result = @TypeOf(result);
         return result catch |err| {
-            rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
+            rollbackAfterError(self.lane, faults) catch |rollback_err| {
+                self.lane.rollbackHides(err);
+                return self.lane.classify(rollback_err);
+            };
             return self.finishSessionRead(Expected, request, @as(Result, err));
         };
     }
@@ -6363,6 +6448,12 @@ pub const BatchExecutor = struct {
 
     pub fn resetSecond(executor: *BatchExecutor) void {
         executor.lane.shard.transaction.second = 0;
+    }
+
+    pub fn rollbackFailed(executor: *BatchExecutor, err: anyerror) void {
+        const lane = executor.lane;
+        if (lane.engine == .mysql and lane.engine.mysql.rolledBackGroup()) return;
+        lane.engine.lastError().printRollbackFailure(err);
     }
 
     pub fn sendRollback(executor: *BatchExecutor, which: write_batch.Control) !bool {

@@ -400,6 +400,19 @@ pub fn sqliteHasIndex(comptime name: []const u8) bool {
     }
 }
 
+pub const ForcedUnique = struct { table: []const u8, column: []const u8 };
+
+pub const mysql_forced_uniques = [_]ForcedUnique{
+    .{ .table = "action_operation", .column = "parent_operation_id" },
+    .{ .table = "session", .column = "created_seq" },
+    .{ .table = "model_output_item", .column = "session_ref" },
+};
+
+pub fn mysqlCanForceUnique(table: []const u8, column: []const u8) bool {
+    for (mysql_forced_uniques) |key| if (std.mem.eql(u8, key.table, table) and std.mem.eql(u8, key.column, column)) return true;
+    return false;
+}
+
 pub fn mysqlCanForceIndex(comptime name: []const u8) bool {
     comptime {
         @setEvalBranchQuota(objects_quota);
@@ -625,6 +638,9 @@ pub fn catalogSql(comptime database: []const u8) [:0]const u8 {
         for (indexes) |index| if (mysqlCanForceIndex(index.name)) {
             forced = forced ++ " OR (" ++ binary("TABLE_NAME") ++ "='" ++ index.table ++ "' AND " ++ binary("INDEX_NAME") ++ "='" ++ index.name ++ "')";
         };
+        for (mysql_forced_uniques) |key| {
+            forced = forced ++ " OR (" ++ binary("TABLE_NAME") ++ "='" ++ key.table ++ "' AND " ++ binary("INDEX_NAME") ++ "='" ++ key.column ++ "')";
+        }
         const in = "information_schema.";
         const text = "SELECT CONCAT('t '," ++ binary("TABLE_NAME") ++ ",' '," ++ binary("ENGINE") ++ ",' '," ++ binary("TABLE_COLLATION") ++ ") FROM " ++ in ++
             "TABLES WHERE TABLE_SCHEMA=" ++ database ++ " AND TABLE_TYPE='BASE TABLE'" ++
@@ -730,9 +746,9 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
             if (checks != 0 and form == .strict) lines = lines ++ .{std.fmt.comptimePrint("k {s} {d}", .{ table.name, checks })};
             var flags: []const bool = &.{true};
             var forced_names: []const []const u8 = &.{""};
-            for (table.uniques) |_| {
+            for (table.uniques) |unique| {
                 flags = flags ++ .{true};
-                forced_names = forced_names ++ .{""};
+                forced_names = forced_names ++ .{if (mysqlCanForceUnique(table.name, unique[0])) " " ++ unique[0] else ""};
             }
             for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
                 flags = flags ++ .{index.unique};
@@ -1426,6 +1442,57 @@ test "MySQL indexes every table's stamp columns and SQLite indexes none" {
             try std.testing.expect(std.mem.indexOf(u8, sqlite_ddl, index) == null);
         }
     };
+}
+
+test "no declared index repeats or only begins another index or key of its table on either engine" {
+    @setEvalBranchQuota(objects_quota);
+    inline for (.{ rsql.Dialect.sqlite, rsql.Dialect.mysql }) |dialect| {
+        inline for (indexes, 0..) |index, at| {
+            if (dialect == .mysql or comptime onSqlite(index)) {
+                const columns = comptime if (dialect == .mysql) mysqlIndexColumns(index) else index.columns;
+                const table = comptime tables[tablePosition(&tables, index.table)];
+                if (index.where == null or dialect == .mysql) {
+                    for ([_][]const []const u8{table.primary_key} ++ table.uniques) |key| {
+                        if (!index.unique or columns.len == key.len) try std.testing.expect(!leads(columns, key));
+                    }
+                }
+                inline for (indexes, 0..) |other, other_at| {
+                    if (at != other_at and comptime std.mem.eql(u8, index.table, other.table) and (dialect == .mysql or onSqlite(other))) {
+                        const other_columns = comptime if (dialect == .mysql) mysqlIndexColumns(other) else other.columns;
+                        const same_rows = dialect == .mysql or other.where == null and index.where == null or
+                            other.where != null and index.where != null and std.mem.eql(u8, other.where.?, index.where.?);
+                        if (same_rows and (!index.unique or other.unique and columns.len == other_columns.len)) {
+                            try std.testing.expect(!leads(columns, other_columns));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn leads(columns: []const []const u8, key: []const []const u8) bool {
+    if (columns.len > key.len) return false;
+    for (columns, key[0..columns.len]) |column, part| if (!std.mem.eql(u8, column, part)) return false;
+    return true;
+}
+
+test "each forced unique key is the one MySQL names for its first column, and its catalog line ends in that name" {
+    @setEvalBranchQuota(objects_quota);
+    const lines = catalogLinesForTesting(.strict);
+    inline for (mysql_forced_uniques) |forced| {
+        var keys_begun: usize = 0;
+        for (tables[comptime tablePosition(&tables, forced.table)].uniques) |unique| {
+            if (std.mem.eql(u8, unique[0], forced.column)) keys_begun += 1;
+        }
+        try std.testing.expectEqual(1, keys_begun);
+        for (indexes) |index| if (std.mem.eql(u8, index.table, forced.table)) try std.testing.expect(!std.mem.eql(u8, index.name, forced.column));
+        var named: usize = 0;
+        for (lines) |line| {
+            if (std.mem.startsWith(u8, line, "i " ++ forced.table ++ " u " ++ forced.column) and std.mem.endsWith(u8, line, " BTREE YES " ++ forced.column)) named += 1;
+        }
+        try std.testing.expectEqual(1, named);
+    }
 }
 
 test "fresh MySQL schemas use ordinary indexes for history and report pages" {

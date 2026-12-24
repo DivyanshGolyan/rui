@@ -1026,6 +1026,9 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
 
 pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (storage.kind() == .mysql) return mysql_testing.execWithoutForeignKeys(storage, sql, args);
+    const database = storage.sqliteDatabase();
+    try sqlite.exec(database, "PRAGMA ignore_check_constraints=ON");
+    defer sqlite.exec(database, "PRAGMA ignore_check_constraints=OFF") catch @panic("check constraints stayed off");
     return sqlite_only.withoutForeignKeys(storage, sql, args);
 }
 

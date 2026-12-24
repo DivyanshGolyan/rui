@@ -339,9 +339,9 @@ test "canonical compound pressure classifies invalid forms alone and beside vali
                     try expectMalformedPressurePreparationForTesting(&storage, session.slice());
                     try std.testing.expectError(error.SessionDamaged, tests.testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
                 } else {
-                    try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.message, .{}));
+                    try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
                 }
-                try std.testing.expectEqual(!report, storage.isFenced());
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }
@@ -369,8 +369,8 @@ test "a floor rejects unknown Message content forms instead of dropping their un
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
     try store_testing.sqlite_only.exec(&storage, "UPDATE content SET form=2 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='floor-form-large')", .{});
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
-    try std.testing.expectError(error.CorruptStore, storage.settleModelAttemptFailure(compaction, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{}));
-    try std.testing.expect(storage.isFenced());
+    try std.testing.expectError(error.SessionDamaged, storage.settleModelAttemptFailure(compaction, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{}));
+    try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT count(*) FROM model_call WHERE operation_id=?1 AND history_floor IS NULL AND history_level IS NULL AND resolution_code IS NULL", .{compaction.operation_id}));
 }
 

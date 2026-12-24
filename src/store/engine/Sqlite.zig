@@ -477,6 +477,9 @@ pub fn searchCorpus(self: *Sqlite, source: *const store_core.Entry, request: *co
 const Corpus = struct {
     const stride = search_cursor.stride;
     const last_key = std.math.maxInt(i64) / stride - 1;
+    const widest_key_gap = "1024";
+    const latest_key = "SELECT tail.key FROM corpus_publication tail WHERE tail.key<=coalesce(corpus_indexed,0)+" ++ widest_key_gap ++
+        " OR EXISTS(SELECT 1 FROM corpus_publication near WHERE near.key<tail.key AND near.key>=tail.key-" ++ widest_key_gap ++ ") ORDER BY tail.key DESC LIMIT 1";
     const wordByte = search_cursor.wordByte;
     const CursorState = search_cursor.Cursor;
     const scan_limit = 128;
@@ -502,7 +505,8 @@ const Corpus = struct {
         std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
         std.debug.assert(kind != .label);
         const stmt = try self.cachedStatic("INSERT INTO corpus_publication(key,session_ref,position,kind) " ++
-            "SELECT 1+max(coalesce(corpus_indexed,0)+(coalesce(corpus_field,0)!=0 OR coalesce(corpus_byte_offset,0)!=0 OR coalesce(corpus_chunk,0)!=0 OR coalesce(corpus_skipping,0)!=0),coalesce((SELECT max(key) FROM corpus_publication),0)),?1,?2,?3 FROM store WHERE slot=1");
+            "SELECT 1+max(coalesce(corpus_indexed,0)+(coalesce(corpus_field,0)!=0 OR coalesce(corpus_byte_offset,0)!=0 OR coalesce(corpus_chunk,0)!=0 OR coalesce(corpus_skipping,0)!=0),coalesce((" ++ latest_key ++ "),0)),?1,?2,?3 FROM store WHERE slot=1 " ++
+            "ON CONFLICT(session_ref,position) DO UPDATE SET key=excluded.key,kind=excluded.kind");
         defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
         try sqlite.bindU64(stmt, 2, position);
@@ -519,7 +523,7 @@ const Corpus = struct {
     };
 
     fn checkpoint(self: *Sqlite) !Checkpoint {
-        const stmt = try self.cachedStatic("SELECT corpus_generation,corpus_indexed,corpus_initial,coalesce((SELECT max(key) FROM corpus_publication),0),corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping,store_id FROM store WHERE slot=1");
+        const stmt = try self.cachedStatic("SELECT corpus_generation,corpus_indexed,corpus_initial,coalesce((" ++ latest_key ++ "),0),corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping,store_id FROM store WHERE slot=1");
         defer sqlite.resetCached(stmt);
         if (!try row(stmt)) return error.CorruptStore;
         var result: Checkpoint = .{ .generation = .{}, .indexed = c.sqlite3_column_int64(stmt, 1), .initial = c.sqlite3_column_int64(stmt, 2), .latest = c.sqlite3_column_int64(stmt, 3), .progress = .{
@@ -575,7 +579,7 @@ const Corpus = struct {
             const candidate = (try newest(db, candidate_query, cursor.before)) orelse return;
             cursor.before = candidate.key;
             const hit = &out.hits[out.count];
-            const publication = try metadata(self, .exact, candidate.key) orelse continue;
+            const publication = try metadata(self, candidate.key, candidate.key) orelse continue;
             const item = publication.item orelse continue;
             if (!cursor.start.admits(item.kind, item.archived)) continue;
             hit.session = item.session;
@@ -622,7 +626,7 @@ const Corpus = struct {
         indexer.budget = byte_budget;
         for (0..batch_limit) |_| {
             if (state.indexed == state.latest or indexer.budget == 0) break;
-            const publication = try metadata(self, .next, state.indexed) orelse {
+            const publication = try metadata(self, state.indexed + 1, state.latest) orelse {
                 try removeChunks(self, state.indexed + 1, last_key);
                 state.indexed = state.latest;
                 state.progress = .{};
@@ -771,20 +775,23 @@ const Corpus = struct {
         return .{ .key = @divTrunc(c.sqlite3_column_int64(stmt, 0), stride), .linked = c.sqlite3_column_int(stmt, 1) != 0 };
     }
 
-    fn metadata(self: *Sqlite, comptime select: enum { exact, next }, key: i64) !?Publication {
+    fn metadata(self: *Sqlite, first: i64, last: i64) !?Publication {
         const stmt = try self.cachedStatic("SELECT s.session_ref,s.label,p.position,s.archive_seq IS NOT NULL,p.key,p.kind " ++
-            "FROM corpus_publication p LEFT JOIN session s USING(session_ref) WHERE p.key" ++
-            (if (select == .next) ">?1 ORDER BY p.key LIMIT 1" else "=?1"));
+            "FROM corpus_publication p LEFT JOIN session s USING(session_ref) WHERE p.key BETWEEN ?1 AND ?2 ORDER BY p.key LIMIT 1");
         defer sqlite.resetCached(stmt);
-        try sqlite.bindI64(stmt, 1, key);
+        try sqlite.bindI64(stmt, 1, first);
+        try sqlite.bindI64(stmt, 2, last);
         if (!try row(stmt)) return null;
-        _ = try sqlite.readPositive(stmt, 2);
-        const kind = std.enums.fromInt(api.Kind, try sqlite.readPositive(stmt, 5) - 1) orelse return error.CorruptStore;
-        if (kind == .label) return error.CorruptStore;
         var item: Publication.Item = undefined;
         const readable = try readSession(stmt, &item);
-        item.kind = kind;
-        return .{ .key = c.sqlite3_column_int64(stmt, 4), .item = if (readable) item else null };
+        const kind = publishedKind(c.sqlite3_column_int64(stmt, 5));
+        if (kind) |known| item.kind = known;
+        return .{ .key = c.sqlite3_column_int64(stmt, 4), .item = if (readable and kind != null) item else null };
+    }
+
+    fn publishedKind(stored: i64) ?api.Kind {
+        const kind = std.enums.fromInt(api.Kind, std.math.sub(i64, stored, 1) catch return null) orelse return null;
+        return if (kind == .label) null else kind;
     }
 
     fn readSession(stmt: *c.sqlite3_stmt, item: anytype) !bool {
@@ -836,15 +843,15 @@ const Corpus = struct {
         try sqlite.bindI64(stmt, 2, key * stride);
         try sqlite.bindI64(stmt, 3, (key + 1) * stride);
         if (!try row(stmt)) return false;
-        const text = c.sqlite3_column_text(stmt, 0) orelse return error.CorruptStore;
+        if (c.sqlite3_column_type(stmt, 0) == c.SQLITE_NULL) return false;
+        const text = c.sqlite3_column_text(stmt, 0) orelse return error.OutOfMemory;
         const length: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
-        const field = std.enums.fromInt(api.Field, c.sqlite3_column_int(stmt, 1)) orelse return error.CorruptStore;
+        const field = std.enums.fromInt(api.Field, c.sqlite3_column_int(stmt, 1)) orelse return false;
         const part = c.sqlite3_column_int64(stmt, 2);
-        const base = std.math.cast(u64, c.sqlite3_column_int64(stmt, 3)) orelse return error.CorruptStore;
-        const ordinal = if (part == -1) null else std.math.cast(u32, part) orelse return error.CorruptStore;
+        const base = std.math.cast(u64, c.sqlite3_column_int64(stmt, 3)) orelse return false;
+        const ordinal = if (part == -1) null else std.math.cast(u32, part) orelse return false;
         const matched = matchText(out, field, ordinal, base, text[0..length], word, words) catch |err| return if (err == error.InvalidUtf8) false else err;
-        if (!matched) return error.CorruptStore;
-        return true;
+        return matched;
     }
 
     fn matchText(out: *api.Witness, field: api.Field, part: ?u32, base: u64, body: []const u8, word: search_cursor.Term, words: []const search_cursor.Term) !bool {
