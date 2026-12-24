@@ -11,6 +11,7 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const rsql = @import("../rsql.zig");
 const wire = @import("../wire/mysql_connection.zig");
 const row_decoder = @import("../mysql_row.zig");
+const heap_unfilled = @import("../../heap_unfilled.zig");
 const literal = @import("../mysql_literal.zig");
 const meter = @import("../work_meter.zig");
 const prepared = @import("mysql_prepared.zig");
@@ -265,18 +266,9 @@ pub fn openLane(io: std.Io, options: wire.Options, selector: []const u8, store_o
     return .{ .state = state };
 }
 
-/// std.mem: Allocator.create, destroy and `= undefined` fill memory with 0xAA in safe builds, which makes
-/// every page resident; the raw calls leave untouched pages unbacked.
 fn createState(login: ?Login, io: std.Io) error{OutOfMemory}!*State {
-    const state: *State = @ptrCast(@alignCast(allocator.rawAlloc(@sizeOf(State), .of(State), @returnAddress()) orelse return error.OutOfMemory));
-    const info = @typeInfo(State).@"struct";
-    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
-        if (comptime std.mem.eql(u8, name, "connection")) continue;
-        const default: *const Field = @ptrCast(@alignCast(attrs.default_value_ptr orelse @compileError("State." ++ name ++ " needs a default")));
-        @field(state, name) = default.*;
-    }
-    state.login = login;
-    state.io = io;
+    const state = try heap_unfilled.createUnfilled(allocator, State);
+    heap_unfilled.initUnfilled(state, .{ .login = login, .io = io }, &.{"connection"});
     return state;
 }
 
