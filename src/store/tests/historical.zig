@@ -2151,7 +2151,7 @@ test "history seek skips earlier messages in this Session and its peers" {
     }.run);
 }
 
-fn startAnswered(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8) !@TypeOf(try configureTestSession(storage, name)) {
+fn startAnswered(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     const session = try configureTestSession(storage, name);
     try submitTestMessage(storage, tmp, name ++ "-one", name ++ "-one", session.slice(), "question");
     const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
