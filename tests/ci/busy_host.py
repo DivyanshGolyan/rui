@@ -361,7 +361,9 @@ def exercise(binary, root, host_env, mode):
                 send(i, f"hold{i}", f"hold{i}")
         memory.held_exactly(endpoint, HELD)
         memory.host_process.wait_for(
-            lambda: len(endpoint.held_prefixes) == HELD, f"{HELD} answers started", timeout=30,
+            lambda: int(ask("inspect_session", session=sessions[0])["execution"]["scratch_used_bytes"]),
+            f"the start of {HELD} answers in the Host", timeout=30,
+            ready=lambda used: used == HELD * endpoint.held_bytes,
         )
         endpoint.sse = False
         rows = {
