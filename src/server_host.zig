@@ -741,9 +741,9 @@ pub const Probes = struct {
 
     fn acquireTrace(self: *Probes) bool {
         const attempts = 20;
-        for (0..attempts) |_| {
+        for (0..attempts) |attempt| {
+            if (attempt != 0) self.io.sleep(.fromMicroseconds(100), .awake) catch return false;
             if (stderr.tryAcquire()) return true;
-            self.io.sleep(.fromMicroseconds(100), .awake) catch return false;
         }
         return false;
     }
@@ -1633,6 +1633,36 @@ test "SH-128 each configured test hold traces once then asks for its delay, unco
     try withTraceSink(std.testing.io, .bash_cleanup, .{}, tmp.dir, unconfiguredBashCase);
     try withTraceSink(std.testing.io, .dispatch, .{ .retry_recovery_gate_path = try std.fmt.bufPrint(&retry_buffer, "{s}/retry-gate", .{root}) }, tmp.dir, retryCase);
     try withTraceSink(std.testing.io, .bash_cleanup, .{ .bash_reclaim_gate_path = try std.fmt.bufPrint(&bash_buffer, "{s}/bash-gate", .{root}) }, tmp.dir, bashCase);
+}
+
+const ReleasingSleep = struct {
+    var remaining: usize = 0;
+
+    fn sleep(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+        remaining -= 1;
+        if (remaining == 0) stderr.release();
+    }
+};
+
+fn contendedCase(probes: *Probes, _: c_int, _: std.Io.Dir) anyerror!void {
+    probes.traceSubject("contended", "path", "kept");
+    try std.testing.expectEqual(@as(usize, 0), ReleasingSleep.remaining);
+    try std.testing.expectEqual(@as(u64, 1), probes.trace_sequence);
+    try std.testing.expect(!probes.trace_lost.load(.acquire));
+    try std.testing.expect(stderr.tryAcquire());
+}
+
+test "a trace line waits for another writer to let go of stderr" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var vtable = std.testing.io.vtable.*;
+    vtable.sleep = ReleasingSleep.sleep;
+    var io = std.testing.io;
+    io.vtable = &vtable;
+    for ([_]usize{ 1, 19 }) |held| {
+        ReleasingSleep.remaining = held;
+        try withTraceSink(io, .control, .{}, tmp.dir, contendedCase);
+    }
 }
 
 test "SH-124 Host phases only move forward and the phase readers follow them" {
