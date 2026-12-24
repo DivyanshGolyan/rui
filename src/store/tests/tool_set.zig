@@ -3143,6 +3143,59 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
     }.run);
 }
 
+test "a claim whose line closed while it waited leaves the call and its restarts to the next line" {
+    try store_testing.forEachEngine(struct {
+        const Request = @import("../client_request.zig");
+        const Unit = @import("../lane_unit.zig").Unit;
+
+        const OnlyLineTwo = struct {
+            fn contains(_: *const anyopaque, line: u64) bool {
+                return line == 2;
+            }
+        };
+
+        fn notify(_: *anyopaque) void {}
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const call = try appCall(&storage, &tmp, "closed-claim", "bypass", safe_ask_tool, &buffer);
+            const now = (try waitUntil(&storage, call.action_id)).? - 1;
+            storage.instance[0..4].* = .{ 0, 0, 0, 7 };
+            const open: app_call_domain.OpenLine = .{ .context = &storage, .contains = OnlyLineTwo.contains };
+            const closed: app_call_domain.Claimant = .{ .instance = hostId(7), .line = 1 };
+            const next: app_call_domain.Claimant = .{ .instance = hostId(7), .line = 2 };
+            const handles = [_][32]u8{ closed.handle(1), closed.handle(2), next.handle(1) };
+            _ = (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &handles[0], now, .{})).?;
+            try std.testing.expect(try storage.cutOffAppCall(open));
+            var wake = try @import("../../DispatchWake.zig").init();
+            defer wake.deinit();
+            var unit: Unit = .{ .lane = &storage.lanes()[0] };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            var request: Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
+            defer request.deinit();
+            for (handles[1..], [_]?u64{ null, call.action_id }) |*handle, expected| {
+                try request.submit(.{ .claim = .{ .input = .{ .lane = call.root, .served = &.{safeAskDigest()}, .handle = handle, .clock = .{ .at = now }, .open = open }, .faults = .{} } });
+                const claimed = while (true) {
+                    while (request.state() == .waiting) if (unit.receive(false)) unit.settleForTesting();
+                    const result = try request.collect();
+                    if (result != .redirected) break result.app_claim;
+                };
+                try std.testing.expectEqual(expected, if (claimed) |held| held.binding.action_id else null);
+                if (expected == null) try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{call.action_id}));
+            }
+        }
+    }.run);
+}
+
 test "Action diagnostics keep each interrupted offer after the App succeeds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

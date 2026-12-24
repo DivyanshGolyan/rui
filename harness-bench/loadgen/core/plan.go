@@ -34,6 +34,8 @@ type Header struct {
 	MinCalls    int   `json:"min_calls"`
 	MaxWindowNs int64 `json:"max_window_ns"`
 
+	DelayLimitNs int64 `json:"delay_limit_ns"`
+
 	Seed json.RawMessage `json:"seed"`
 }
 
@@ -218,6 +220,8 @@ func (h Header) check() error {
 		return errors.New("turn_timeout_ns must be positive")
 	case h.WarmupNs < 0 || h.WindowNs < 0 || h.DrainNs < 0 || h.CutoffReplyBytes < 0:
 		return errors.New("warmup_ns, window_ns, drain_ns and cutoff_reply_bytes must not be negative")
+	case h.DelayLimitNs < 0 || h.Mode != "levels" && h.DelayLimitNs != 0:
+		return errors.New("delay_limit_ns needs mode levels and must not be negative")
 	}
 	switch h.Mode {
 	case "fixed":

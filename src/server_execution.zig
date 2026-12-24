@@ -4,6 +4,7 @@ const diagnostics = @import("diagnostic.zig");
 const std = @import("std");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
+const heap_unfilled = @import("heap_unfilled.zig");
 const listing_slot = @import("listing_slot.zig");
 const tool_result = @import("tool_result.zig");
 const server_mcp = @import("server_mcp.zig");
@@ -1505,7 +1506,8 @@ const CoreCall = struct {
 const Home = struct {
     relist: ?*server_mcp_relist.Relist = null,
     core_call: ?*CoreCall = null,
-    mail: ?store_module.MailLoop = null,
+    mail_loop: store_module.MailLoop = undefined,
+    mail: ?*store_module.MailLoop = null,
     link: LaneLink,
     loans: [store_module.LaneUnit.Group.capacity]SettlementLoan = undefined,
     scratch: *LaneScratch,
@@ -1516,6 +1518,17 @@ const Home = struct {
     timers: ActionTimers = .{},
     turns: execution_turn.HomeTurns = .{},
     abandoned: execution_turn.AbandonedSweep = .{},
+
+    fn init(home: *Home, lane: *store_module.Store.WaitingLane, scratch: *LaneScratch) void {
+        heap_unfilled.initUnfilled(home, .{ .scratch = scratch }, &.{ "mail_loop", "link", "loans", "tokens" });
+        heap_unfilled.initUnfilled(&home.link, .{}, &.{"unit"});
+        home.link.unit.init(lane);
+    }
+
+    fn startMail(home: *Home, db: *store_module.Store, faults: store_module.Faults) void {
+        home.mail_loop.init(db, home.link.unit.lane, faults, session_skills.mail_files);
+        home.mail = &home.mail_loop;
+    }
 
     pub fn start(home: *Home, native: *NativeTurn, now: ?u64) !bool {
         if (home.takeParked()) |call| {
@@ -2184,7 +2197,7 @@ fn drainHomes(native: *NativeTurn, homes: []Home) void {
             }
         }
         var drained = true;
-        for (homes) |*home| if (home.mail) |*mail| {
+        for (homes) |*home| if (home.mail) |mail| {
             if (store_module.MailLoop.drain(mail)) home.mail = null else drained = false;
         };
         if (Home.drainPending(homes, &sweep)) drained = false;
@@ -2204,7 +2217,7 @@ fn drainHomes(native: *NativeTurn, homes: []Home) void {
         home.messages.deinit();
         home.continuations.deinit();
     }
-    run.shared.allocator.free(homes);
+    heap_unfilled.freeUnfilled(run.shared.allocator, Home, homes);
     run.homes = &.{};
 }
 
@@ -2212,14 +2225,14 @@ fn serveHomes(native: *NativeTurn, owned: []store_module.Store.WaitingLane, sche
     const run = native.run;
     const lifecycle = run.shared.lifecycle;
     native.workspace.lane0.idle();
-    const homes = try run.shared.allocator.alloc(Home, owned.len);
+    const homes = try heap_unfilled.allocUnfilled(run.shared.allocator, Home, owned.len);
     var links: [store_module.max_lanes]*LaneLink = undefined;
     for (homes, owned, 0..) |*home, *lane, i| {
         const scratch = laneScratch(native.workspace, lane.index, false) orelse {
-            run.shared.allocator.free(homes);
+            heap_unfilled.freeUnfilled(run.shared.allocator, Home, homes);
             return error.OutOfMemory;
         };
-        home.* = .{ .link = .{ .unit = .{ .lane = lane } }, .scratch = scratch };
+        home.init(lane, scratch);
         links[i] = &home.link;
     }
     var discovery: server_mcp.Discovery = .{};
@@ -2228,7 +2241,7 @@ fn serveHomes(native: *NativeTurn, owned: []store_module.Store.WaitingLane, sche
     run.homes = links[0..homes.len];
     for (homes) |*home| {
         home.link.unit.attach(lifecycle.dispatchSender());
-        home.mail = store_module.MailLoop.init(run.shared.store, home.link.unit.lane, run.shared.probes.storeFaults(.action_result), session_skills.mail_files);
+        home.startMail(run.shared.store, run.shared.probes.storeFaults(.action_result));
     }
     lifecycle.finishHomeStartup();
     defer drainHomes(native, homes);
@@ -2236,6 +2249,21 @@ fn serveHomes(native: *NativeTurn, owned: []store_module.Store.WaitingLane, sche
         lifecycle.fenceDispatch("execution lanes", err);
         if (comptime @TypeOf(schedule) != @TypeOf(null)) return err;
     };
+}
+
+test "starting a connection leaves most of its block unwritten" {
+    const page = 4096;
+    const homes = try heap_unfilled.allocUnfilled(std.testing.allocator, Home, 1);
+    defer heap_unfilled.freeUnfilled(std.testing.allocator, Home, homes);
+    const bytes = std.mem.sliceAsBytes(homes);
+    @memset(bytes, 0x5a);
+    homes[0].init(undefined, undefined);
+    homes[0].startMail(undefined, .{});
+    var written: usize = 0;
+    var chunks = std.mem.window(u8, bytes, page, page);
+    while (chunks.next()) |chunk| written += @intFromBool(!std.mem.allEqual(u8, chunk, 0x5a));
+    try std.testing.expect(bytes.len > 30 * page);
+    try std.testing.expect(written < 10);
 }
 
 test "home turns give a sparse retry the next first pick with one shared credit" {
@@ -12438,11 +12466,11 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     for (homes, storage.lanes()) |*home, *lane| {
         home.* = .{ .link = .{ .unit = .{ .lane = lane } }, .scratch = undefined };
         home.link.unit.attach(parts.lifecycle.dispatchSender());
-        home.mail = store_module.MailLoop.init(&storage, lane, .{}, session_skills.mail_files);
+        home.startMail(&storage, .{});
     }
     defer if (!drained) for (homes) |*home| {
         home.clearCore();
-        while (!store_module.MailLoop.drain(&home.mail.?)) {}
+        while (!store_module.MailLoop.drain(home.mail.?)) {}
         home.link.unit.stop();
         home.link.unit.detach();
     };
