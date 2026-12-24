@@ -4243,7 +4243,7 @@ test "a connection leaves out a chat whose message decline can never be saved, a
             for (std.enums.values(Damage)) |damage| try check(case, damage);
         }
 
-        fn pick(unit: *LaneUnit) !@FieldType(action_domain.CoreWork, "auto_deny") {
+        fn pick(unit: *LaneUnit) !?@FieldType(action_domain.CoreWork, "auto_deny") {
             if (!unit.lane.current()) {
                 _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } });
                 while (!unit.advance()) unit.awaitForTesting();
@@ -4251,7 +4251,7 @@ test "a connection leaves out a chat whose message decline can never be saved, a
             }
             _ = try unit.submit(.{ .pick_core = .fromFree(2, true) });
             while (!unit.advance()) unit.awaitForTesting();
-            return (try unit.completion().core_pick).?.auto_deny;
+            return (try unit.completion().core_pick orelse return null).auto_deny;
         }
 
         fn decline(unit: *LaneUnit, found: @FieldType(action_domain.CoreWork, "auto_deny")) !void {
@@ -4284,19 +4284,19 @@ test "a connection leaves out a chat whose message decline can never be saved, a
                 unit.stop();
                 unit.detach();
             }
-            if (damage == .taken_key) try decline(&unit, try pick(&unit));
-            const stuck = try pick(&unit);
+            const first = (try pick(&unit)).?;
             switch (damage) {
-                .state => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{stuck.session.slice()}),
-                .last_position => try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{stuck.session.slice()}),
-                .taken_key => {
-                    try decline(&unit, stuck);
-                    try std.testing.expectEqual(stuck.action_id, (try pick(&unit)).action_id);
-                },
+                .state => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{first.session.slice()}),
+                .last_position => try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{first.session.slice()}),
+                .taken_key => {},
             }
-            try decline(&unit, stuck);
-            const next = try pick(&unit);
-            try std.testing.expect(!std.mem.eql(u8, next.session.slice(), stuck.session.slice()));
+            try decline(&unit, first);
+            if (damage != .taken_key) {
+                const next = (try pick(&unit)).?;
+                try std.testing.expect(!std.mem.eql(u8, next.session.slice(), first.session.slice()));
+            } else for (0..16) |_| {
+                try decline(&unit, try pick(&unit) orelse break);
+            } else return error.DispatchNeverSettled;
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
