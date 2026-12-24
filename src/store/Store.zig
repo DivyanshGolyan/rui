@@ -3757,6 +3757,7 @@ pub const Store = struct {
         var chosen_len = route.chosen_len;
         var next_scheduled = scheduled;
         while (true) {
+            if (!entry.lane.current() and ready.left.count() != 0) try refreshSelection(entry);
             const cold = !entry.lane.current();
             const sessions = if (chosen_len != 0) route.chosen[0..chosen_len] else if (!cold) ready: {
                 const admitted = readiness_domain.admitted(entry.lane.admissionGate());
