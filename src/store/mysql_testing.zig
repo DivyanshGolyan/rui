@@ -5845,6 +5845,11 @@ fn restartWithProvider(served: bool) !void {
         }
         var clock: LaneUnit.Crossings = .{};
         const before = storage.commitGeneration();
+        try std.testing.expect(try home.publishDue(&clock, due - 1));
+        try finishIndependent(&home);
+        try home.completion().survey;
+        try std.testing.expectEqual(before, storage.commitGeneration());
+        try std.testing.expectEqual(due, clock.next);
         try std.testing.expect(!try home.publishDue(&clock, due - 1));
         try std.testing.expect(try home.publishDue(&clock, due));
         try finishIndependent(&home);
