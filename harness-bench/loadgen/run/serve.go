@@ -212,7 +212,9 @@ func (s *replyWriter) write(lo, hi int) string {
 		s.t.SelfLateNs = late
 	}
 	n, err := s.w.Write(s.buf)
-	if err == nil {
+	if err != nil {
+		n = 0
+	} else {
 		err = s.rc.Flush()
 	}
 	closedAfterReading := hi == s.sse.End()+1 && s.ctx.Err() != nil && core.ReportsSettlement(s.d.plan, s.d.prof)
