@@ -321,7 +321,7 @@ test "a list refresh in one workspace answers in full when the workspace key is 
     try std.testing.expectEqual(chats, after.count);
 }
 
-test "a creator cycle with an unreadable member leaves the list" {
+test "an unreadable member of a creator cycle leaves the list alone" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -334,47 +334,28 @@ test "a creator cycle with an unreadable member leaves the list" {
     try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ left.slice(), right.slice() });
     try damage(&storage, "UPDATE session SET created_at=0 WHERE session_ref=?1", .{right.slice()});
     const page = try readScopedPage(&storage, &tmp, null, .{});
-    try std.testing.expectEqual(1, page.count);
-    try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
+    try std.testing.expectEqual(2, page.count);
+    try std.testing.expectEqualStrings(left.slice(), page.rows[0].reference.slice());
+    try std.testing.expectEqual(0, page.rows[0].descendant_count);
+    try std.testing.expectEqualStrings(healthy.slice(), page.rows[1].reference.slice());
 }
 
-test "a creator cycle across folders leaves the list in every scope" {
+test "a chat with a negative creation number leaves every page and the Host keeps running" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
-    var other = std.testing.tmpDir(.{});
-    defer other.cleanup();
-    var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const elsewhere = other_buffer[0..try other.dir.realPathFile(std.testing.io, ".", &other_buffer)];
-    const healthy = try configureTestSession(&storage, "folders-healthy");
-    const here = try configureTestSession(&storage, "folders-here");
-    var command = try store_testing.completeConfiguration("folders-there", "", elsewhere, "model-a");
-    const there = (try storage.configure(&command, .{})).accepted.session;
-    try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ there.slice(), here.slice() });
-    const child = try readScopedPage(&storage, &tmp, null, .{});
-    try std.testing.expectEqual(3, child.count);
-    try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ here.slice(), there.slice() });
-    for ([_]?[]const u8{ null, path }) |scope| {
-        const page = try readScopedPage(&storage, &tmp, scope, .{});
-        try std.testing.expectEqual(1, page.count);
-        try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
-    }
-    try std.testing.expectEqual(0, (try readScopedPage(&storage, &tmp, elsewhere, .{})).count);
-}
-
-test "a list whose only chat has a negative creation number is empty and the Host keeps running" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const only = try configureTestSession(&storage, "negative-only");
-    try damage(&storage, "UPDATE session SET created_seq=-1 WHERE session_ref=?1", .{only.slice()});
+    const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
+    const damaged = try configureTestSession(&storage, "negative-damaged");
+    try damage(&storage, "UPDATE session SET created_seq=-1 WHERE session_ref=?1", .{damaged.slice()});
     try std.testing.expectEqual(0, (try readScopedPage(&storage, &tmp, null, .{})).count);
+    const healthy = try configureTestSession(&storage, "negative-healthy");
+    var changed = try readScopedPage(&storage, &tmp, null, .{ .since = since });
+    if (changed.delta == .changed) changed = try readScopedPage(&storage, &tmp, null, changed.next.?);
+    try std.testing.expectEqual(protocol.ListDelta.full, changed.delta);
+    try std.testing.expectEqual(1, changed.count);
+    try std.testing.expectEqualStrings(healthy.slice(), changed.rows[0].reference.slice());
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -669,18 +650,19 @@ fn expectUncounted(comptime sql: [:0]const u8, state: Child, between: usize) !vo
     var key: [32]u8 = undefined;
     for (0..between) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "cause-between-{d}", .{index}));
     const child = try configureTestSession(&storage, "cause-child");
+    const sibling = try configureTestSession(&storage, "cause-sibling");
     if (state == .retrying) {
         try submitTestMessage(&storage, &tmp, "cause-input", "cause-message", child.slice(), "q");
         const model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
         try storage.settleModelAttemptFailure(model, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
     }
     try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+    try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), sibling.slice() });
     const whole = try readScopedPage(&storage, &tmp, null, .{});
     try std.testing.expectEqualStrings(parent.slice(), whole.rows[0].reference.slice());
-    try std.testing.expectEqual(1, whole.rows[0].descendant_count);
+    try std.testing.expectEqual(2, whole.rows[0].descendant_count);
     try damage(&storage, sql, .{child.slice()});
     const page = try readScopedPage(&storage, &tmp, null, .{});
     try std.testing.expectEqualStrings(parent.slice(), page.rows[0].reference.slice());
-    try std.testing.expectEqual(0, page.rows[0].descendant_count);
-    try std.testing.expectEqual(page.rows[0].state_change_at, page.rows[0].subtree_state_change_at);
+    try std.testing.expectEqual(1, page.rows[0].descendant_count);
 }

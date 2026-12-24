@@ -6896,6 +6896,17 @@ fn creatorEdgesCase() !void {
     try expectOrder(&state, &.{ "A", "A child", "B", "B child" });
 }
 
+test "chats that name each other as creator are drawn as roots of their own" {
+    var state = try opened(&.{
+        session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "A", .creator = "b4n8wd".*, .descendant_count = 1 }),
+        session("b4n8wd", .{ .finished = ago(20) }, .{ .label = "B", .creator = "a1b2c3".*, .descendant_count = 1 }),
+    });
+    defer testRelease(&state);
+    state.sidebar = test_sidebar_days;
+    try arrange(&state);
+    try expectOrder(&state, &.{ "A", "B" });
+}
+
 const test_sidebar_days = [4]u64{ test_now_s + 82800, test_now_s - 3600, test_now_s - 90000, test_now_s - 608400 };
 
 test "sidebar calendar reuses today's boundaries and refreshes across either midnight" {
