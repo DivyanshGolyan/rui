@@ -376,33 +376,37 @@ pub const detail = struct {
         try w.writeAll("}");
     }
 
+    const Id = u63;
+    const Time = u63;
+    const Count = u48;
+
     const Stored = struct {
-        v: u63,
+        v: u64,
         tree: bool = false,
-        open_actions: u63 = 0,
-        unattempted: u63 = 0,
-        queue: ?[8]?u63 = null,
-        pending: ?[4]u63 = null,
+        open_actions: Count = 0,
+        unattempted: Count = 0,
+        queue: ?struct { ?Id, ?Id, ?Count, ?Count, ?Count, ?Count, ?Time, ?Time } = null,
+        pending: ?[4]Count = null,
         at_base: bool = false,
-        open: ?struct { u63, u63, u63, u63, bool, bool, bool, bool, ?u63, ?struct { []const u8, ?u63, u63, u63, u63, u63, u63 } } = null,
+        open: ?struct { Id, Id, Id, Id, bool, bool, bool, bool, ?Time, ?struct { []const u8, ?Time, Count, Count, Count, Count, Count } } = null,
         turn: ?struct {
-            id: u63,
-            first_admission: u63,
-            input_cutoff: u63,
-            operation: u63,
+            id: Id,
+            first_admission: Id,
+            input_cutoff: Id,
+            operation: Id,
             continues: bool,
             selected: bool,
             retry_start: bool,
             responded: bool,
-            admitted_at: ?u63 = null,
+            admitted_at: ?Time = null,
             current: ?struct {
                 resolution: []const u8,
-                retry_due_at_ms: ?u63 = null,
-                attempt: u63,
-                proposals: u63,
-                calls: u63,
-                unanswered: u63,
-                unbound: u63,
+                retry_due_at_ms: ?Time = null,
+                attempt: Count,
+                proposals: Count,
+                calls: Count,
+                unanswered: Count,
+                unbound: Count,
             } = null,
         } = null,
     };
@@ -926,7 +930,7 @@ test "every state survives its detail, and text of another version or shape is n
     states[1].turn.?.facts.continues = true;
     states[1].turn.?.facts.selected = true;
     states[2].turn.?.facts.current = null;
-    states[5].open_actions = std.math.maxInt(i64);
+    states[5].open_actions = std.math.maxInt(u48);
     states[5].turn.?.facts.current.?.retry_due_at_ms = null;
     states[7].open_actions = 2;
     states[7].unattempted = 1;
@@ -939,14 +943,15 @@ test "every state survives its detail, and text of another version or shape is n
         try std.testing.expectEqual(@as(?State, state), detail.decode(text.slice()));
     }
     try std.testing.expectEqualStrings(detail.idle_text, detail.encode(.idle).slice());
-    const most = std.math.maxInt(i64);
-    const widest: State = .{ .at_base = true, .pending = .{ .instructions = most, .instructions_bytes = most, .agents_md = most, .agents_md_bytes = most }, .tree = true, .open_actions = most, .unattempted = most, .queue = .{ .first = most, .last = most, .skills = most, .weight = .{ .bytes = most, .parts = most, .skill_bytes = most }, .at = .{ .first = most, .earliest = most } }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .admitted = most, .facts = .{
-        .operation = most,
+    const id = std.math.maxInt(i64);
+    const count = std.math.maxInt(u48);
+    const widest: State = .{ .at_base = true, .pending = .{ .instructions = count, .instructions_bytes = count, .agents_md = count, .agents_md_bytes = count }, .tree = true, .open_actions = count, .unattempted = count, .queue = .{ .first = id, .last = id, .skills = count, .weight = .{ .bytes = count, .parts = count, .skill_bytes = count }, .at = .{ .first = id, .earliest = id } }, .turn = .{ .id = id, .first_admission = id, .input_cutoff = id, .admitted = id, .facts = .{
+        .operation = id,
         .continues = false,
         .selected = false,
         .retry_start = false,
         .responded = false,
-        .current = .{ .own = true, .resolution = .{ .resolved = .context_overflow }, .retry_due_at_ms = most, .attempt_ordinal = most, .proposals = most, .calls = most, .unanswered = most, .unbound = most },
+        .current = .{ .own = true, .resolution = .{ .resolved = .context_overflow }, .retry_due_at_ms = id, .attempt_ordinal = count, .proposals = count, .calls = count, .unanswered = count, .unbound = count },
     } } };
     try std.testing.expectEqual(@as(?State, widest), detail.decode(detail.encode(widest).slice()));
     const refused = [_][]const u8{
@@ -967,7 +972,8 @@ test "every state survives its detail, and text of another version or shape is n
         "{\"v\":3,\"queue\":{\"first\":1,\"last\":2}}",
         "{\"v\":3,\"extra\":1}",
         "{\"v\":3,\"open_actions\":-1}",
-        "{\"v\":3,\"open_actions\":9223372036854775808}",
+        "{\"v\":3,\"open_actions\":281474976710656}",
+        "{\"v\":3,\"pending\":[1,281474976710656,0,0]}",
         "{\"v\":3,\"turn\":{\"id\":5}}",
         "{\"v\":3,\"turn\":{\"id\":5,\"first_admission\":3,\"input_cutoff\":4,\"operation\":40,\"continues\":false,\"selected\":false,\"retry_start\":false,\"responded\":false,\"current\":{\"resolution\":\"shrug\",\"attempt\":1,\"proposals\":0,\"calls\":0,\"unanswered\":0,\"unbound\":0}}}",
     };
