@@ -640,11 +640,11 @@ pub const RecoveryPage = struct {
     mode: union(enum) { first, discover, recheck: Item } = .first,
     rows: [width]Item = undefined,
     len: usize = 0,
-    chosen: ?change_ring.Id = null,
-    host: ?*const store_core.Store = null,
+    chosen: ?Item = null,
+    left: ?*const ready_set.LeftOut = null,
 
     pub fn skips(page: *const RecoveryPage, session: change_ring.Id) bool {
-        return if (page.host) |host| host.leavesOut(&session) else false;
+        return if (page.left) |left| left.contains(session) else false;
     }
 
     pub fn unreadable(page: *RecoveryPage, id: u64) void {
@@ -664,6 +664,10 @@ pub const RecoveryPage = struct {
             .discover => false,
             .recheck => |wanted| std.meta.eql(item, wanted),
         };
+    }
+
+    pub fn passChosen(page: *RecoveryPage) void {
+        page.after = page.chosen.?.id;
     }
 
     pub fn advance(page: *RecoveryPage) bool {
