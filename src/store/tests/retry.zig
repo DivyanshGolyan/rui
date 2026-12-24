@@ -284,6 +284,7 @@ test "exhausted retry recovery skips a damaged Session and ends another Session'
                 "UPDATE session_state SET open_turn_id=0,open_call_id=0 WHERE session_ref=?1",
                 "DELETE FROM session WHERE session_ref=?1",
                 "DELETE FROM turn WHERE session_ref=?1",
+                "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
             }) |damage| {
                 errdefer std.debug.print("damage: {s}\n", .{damage});
                 var tmp = std.testing.tmpDir(.{});
