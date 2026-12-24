@@ -31,7 +31,7 @@ def calls_per_agent(agents, rows, begin_ns, end_ns):
     return {'min': min(counts), 'max': max(counts), **distribution(counts)}
 
 
-def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE, window_ns=0):
+def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
     begin, end = measured['begin_ns'], measured['end_ns']
     delays, overlaps = step_delays(rows, begin, end)
     steps = [one for kind in delays.values() for one in kind]
@@ -40,7 +40,7 @@ def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE, window_ns=0
     ideal = measured['ideal_calls']
     share = measured['calls'] / ideal if ideal > 0 else None
     health = measured.get('health')
-    stopped_early = end - begin < window_ns
+    stopped_early = measured.get('stopped_early', False)
     invalid = []
     if not health:
         invalid = ['the level records no generator health']

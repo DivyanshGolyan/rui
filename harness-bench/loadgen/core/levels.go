@@ -26,6 +26,7 @@ type (
 		Level, Repeat, Agents int
 		BeginNs, EndNs        int64
 		IdealCalls            int
+		StoppedEarly          bool
 	}
 )
 
@@ -214,9 +215,9 @@ func (m *Machine) countSent(now int64) {
 	}
 	if l.sent >= m.hdr.MinCalls {
 		if l.sentMin >= m.hdr.MinCalls {
-			m.closeWindow(minEnd)
+			m.closeWindow(minEnd, false)
 		} else {
-			m.closeWindow(now + 1)
+			m.closeWindow(now+1, false)
 		}
 	}
 }
@@ -229,16 +230,16 @@ func (m *Machine) closeOnTime(now int64) {
 	minEnd, maxEnd := m.beginNs+m.hdr.WindowNs, m.beginNs+m.hdr.MaxWindowNs
 	switch {
 	case l.sentMin >= m.hdr.MinCalls && now >= minEnd+closeSlackNs:
-		m.closeWindow(minEnd)
+		m.closeWindow(minEnd, false)
 	case now >= maxEnd+closeSlackNs:
-		m.closeWindow(maxEnd)
+		m.closeWindow(maxEnd, false)
 	}
 }
 
-func (m *Machine) closeWindow(end int64) {
+func (m *Machine) closeWindow(end int64, stoppedEarly bool) {
 	l := &m.level
 	l.phase = lvWaiting
 	m.endNs = end
 	m.emit(Measured{Level: l.n, Repeat: l.repeat, Agents: m.joined, BeginNs: m.beginNs, EndNs: end,
-		IdealCalls: IdealCalls(l.atBegin, l.rows, m.beginNs, end)})
+		IdealCalls: IdealCalls(l.atBegin, l.rows, m.beginNs, end), StoppedEarly: stoppedEarly})
 }

@@ -31,7 +31,7 @@ The runner and generator exchange these lines after `attach` and `prepared`. `pr
 `next`, `repeat` and `stop` are valid only after `measured`.
 `end_ns` is `begin_ns + window_ns` if `min_calls` replies were sent by then, else just after the reply that reaches `min_calls`, and at most `begin_ns + max_window_ns`.
 The generator closes the window within about 0.1 s of `end_ns`.
-With `delay_limit_ns` in the plan, the window also ends, with `end_ns` at that moment, once the late steps are more than 1 in 100 of the most steps a full window could hold.
+With `delay_limit_ns` in the plan, the window also ends, with `end_ns` at that moment, once the completed late steps are more than 1 in 100 of the most steps a full window could hold. Its `measured` line then has `"stopped_early": true`; other `measured` lines omit the key.
 
 Agents keep working while the generator waits for `next`, `repeat` or `stop`.
 A new agent's offset counts from the moment every new agent's history has settled.

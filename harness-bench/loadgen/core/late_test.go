@@ -41,8 +41,8 @@ func startLate(t *testing.T, turns int, delayLimit, settle int64, action *Action
 
 func closed(effs []Effect) bool {
 	for _, e := range effs {
-		if _, ok := e.(Measured); ok {
-			return true
+		if measured, ok := e.(Measured); ok {
+			return measured.StoppedEarly
 		}
 	}
 	return false
@@ -101,7 +101,10 @@ func TestDoomedAtTheThreshold(t *testing.T) {
 					if step.delay >= limit {
 						late++
 					}
-					threshold := tt.doomed && 100*late > r.m.late.most
+					if r.m.hdr.DelayLimitNs != 0 && r.m.late.most != 400 {
+						t.Fatalf("bound %d, want 400", r.m.late.most)
+					}
+					threshold := tt.doomed && late == 5
 					if step.closed != threshold {
 						t.Fatalf("step %d: late %d of at most %d, closed %v", i, late, r.m.late.most, step.closed)
 					}
@@ -128,33 +131,54 @@ func (r *lateRun) callTool(message int64) (sent int64) {
 	return sent
 }
 
-func TestWaitingAndCarriedStepsCount(t *testing.T) {
+func TestOnlyCompletedLateStepsCount(t *testing.T) {
 	const settle = 10000 * ms
 	begin := int64(1400*ms + settle)
-	shell := func(sleep int64) *Action { return shellAct("true", sleep) }
 
-	t.Run("a waiting tool result counts once its pause and the limit have passed", func(t *testing.T) {
-		r := startLate(t, 4, limit, 0, shell(5000*ms))
-		late := r.callTool(0) + 5000*ms + limit + closeSlackNs
-		if r.step(Tick{Now: late - 1}) {
-			t.Fatal("closed early")
-		}
-		if !r.step(Tick{Now: late}) {
-			t.Fatal("did not close")
+	t.Run("an on-time settlement delivered after a later tick does not stop", func(t *testing.T) {
+		r := startLate(t, 4, limit, 0, nil)
+		r.step(Due{Agent: 0, Now: r.now})
+		r.step(Accepted{Agent: 0, Turn: 1, Now: r.now})
+		reply := r.request("a1", r.now)
+		sent := r.now + 400*ms
+		r.step(Sent{ResponseID: reply.ResponseID, Now: sent})
+		if r.step(Tick{Now: sent + 1025*ms}) || r.step(Settled{Agent: 0, Turn: 1, Now: sent + 999*ms}) {
+			t.Fatal("stopped")
 		}
 	})
-	t.Run("a message waiting since before the window counts", func(t *testing.T) {
+	t.Run("the planned pause is not delay", func(t *testing.T) {
+		for _, late := range []int64{0, 1} {
+			r := startLate(t, 4, limit, 0, shellAct("true", 5000*ms))
+			next := r.callTool(0) + 5000*ms + limit - 1 + late
+			if r.step(Tick{Now: next + limit}) {
+				t.Fatal("stopped on a waiting step")
+			}
+			effs := r.m.Step(req("a1", next, res("r2-call", "Exit code: 0.")))
+			if closed(effs) != (late == 1) {
+				t.Fatalf("late by %d: %+v", late, effs)
+			}
+		}
+	})
+	t.Run("a message waiting since before the window is in the bound and counts when late", func(t *testing.T) {
 		r := startLate(t, 4, limit, settle, nil)
 		r.step(Due{Agent: 0, Now: r.now})
-		if r.step(Tick{Now: begin}) || !r.step(Tick{Now: begin + 500*ms}) {
-			t.Fatal("want a close once a reply could have ended")
+		r.step(Accepted{Agent: 0, Turn: 1, Now: r.now})
+		if r.step(Tick{Now: begin}) {
+			t.Fatal("stopped on a waiting step")
+		}
+		calls, messages, _ := ideal(r.m.level.atBegin, r.m.level.rows, begin, begin+101000*ms)
+		if r.m.late.most != 1+calls+messages {
+			t.Fatalf("bound %d, calls %d, messages %d", r.m.late.most, calls, messages)
+		}
+		if !closed(r.m.Step(req("a1", begin+500*ms))) {
+			t.Fatal("did not stop")
 		}
 	})
 	t.Run("a step late and finished before the window does not count", func(t *testing.T) {
-		r := startLate(t, 4, limit, settle, shell(20000*ms))
+		r := startLate(t, 4, limit, settle, shellAct("true", 20000*ms))
 		r.callTool(2 * limit)
-		if r.step(Tick{Now: begin + 500*ms}) || r.m.late.waiting+r.m.late.done != 0 {
-			t.Fatalf("counted %d and %d", r.m.late.waiting, r.m.late.done)
+		if r.step(Tick{Now: begin + 500*ms}) || r.m.late.done != 0 {
+			t.Fatalf("counted %d", r.m.late.done)
 		}
 	})
 }
