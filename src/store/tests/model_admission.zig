@@ -4259,17 +4259,17 @@ test "a Turn never continues for a queued message whose row is gone or taken" {
 
 test "a connection leaves out damaged chats instead of picking them forever, and still starts a healthy one" {
     try store_testing.forEachEngine(struct {
-        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, last_position };
+        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, last_position, endless_pending };
 
         fn run(case: *store_testing.Case) !void {
-            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{.numberless_turn}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
+            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{.numberless_turn}, &.{.endless_pending}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
         }
 
         fn prepare(storage: *Store, tmp: *std.testing.TmpDir, chat: Chat) !Session {
             const name = @tagName(chat);
             const session = try configureTestSessionAsk(storage, name);
             try ModelOracle.submit(storage, tmp, session, "first", @backingInt(chat));
-            if (chat == .last_position) return session;
+            if (chat == .last_position or chat == .endless_pending) return session;
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             if (chat == .lost_answered_turn) {
                 try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
@@ -4285,15 +4285,19 @@ test "a connection leaves out damaged chats instead of picking them forever, and
             switch (chat) {
                 .lost_open_turn, .lost_answered_turn => try store_testing.handDelete(storage, "DELETE FROM turn WHERE session_ref=?1", .{session.slice()}),
                 .last_position => try store_testing.handDelete(storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
-                .lost_continuation, .numberless_turn => {
+                .lost_continuation, .numberless_turn, .endless_pending => {
                     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
                     defer arena.deinit();
                     const detail = @import("../../session_state.zig").detail;
                     var state = detail.decode((try store_testing.headForTesting(storage, arena.allocator(), session.slice())).?).?;
-                    const turn = &state.turn.?;
-                    if (chat == .numberless_turn) turn.first_admission = 0 else {
-                        turn.facts.continues = false;
-                        turn.facts.current.?.unanswered = 1;
+                    switch (chat) {
+                        .numberless_turn => state.turn.?.first_admission = 0,
+                        .endless_pending => state.pending = .{ .instructions = 1, .instructions_bytes = std.math.maxInt(i64), .agents_md = 1, .agents_md_bytes = std.math.maxInt(i64) },
+                        .lost_continuation => {
+                            state.turn.?.facts.continues = false;
+                            state.turn.?.facts.current.?.unanswered = 1;
+                        },
+                        else => unreachable,
                     }
                     try store_testing.writeHeadForTesting(storage, session.slice(), detail.encode(state).slice());
                 },

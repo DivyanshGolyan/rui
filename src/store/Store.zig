@@ -5599,8 +5599,9 @@ pub const Lane = struct {
     outbox: change_ring.Outbox = .{},
     survey: Survey = .{},
     staged: u64 = 0,
-    gone_models: std.EnumArray(ModelAdmissionKind, ?GonePick) = .initFill(null),
-    gone_bash: ?GonePick = null,
+    gone_models: std.EnumArray(ModelAdmissionKind, ?IdlePick) = .initFill(null),
+    gone_bash: ?IdlePick = null,
+    served_core: ?IdlePick = null,
     unit: ?*const Phase = null,
     last_member: bool = false,
     inbox: Inbox = .{},
@@ -5757,13 +5758,18 @@ pub const Lane = struct {
         return lane.ready.leftOut().contains(session);
     }
 
-    const GonePick = struct { session: change_ring.Id, recorded: u64, staged: u64 };
+    const IdlePick = struct { session: change_ring.Id, recorded: u64, staged: u64 };
 
-    fn readAgainOrLeaveOut(lane: *Lane, last: *?GonePick, session: change_ring.Id, operation: []const u8) void {
-        const gone: GonePick = .{ .session = session, .recorded = lane.recorded, .staged = lane.staged };
-        const again = last.* != null and std.meta.eql(last.*.?, gone);
-        last.* = if (again) null else gone;
-        if (again) lane.dropDamaged(session, error.CorruptStore, operation) else lane.ready.distrust();
+    pub fn leaveOutRepeated(lane: *Lane, last: *?IdlePick, session: change_ring.Id, operation: []const u8) bool {
+        const idle: IdlePick = .{ .session = session, .recorded = lane.recorded, .staged = lane.staged };
+        const again = last.* != null and std.meta.eql(last.*.?, idle);
+        last.* = if (again) null else idle;
+        if (again) lane.dropDamaged(session, error.CorruptStore, operation);
+        return again;
+    }
+
+    fn readAgainOrLeaveOut(lane: *Lane, last: *?IdlePick, session: change_ring.Id, operation: []const u8) void {
+        if (!lane.leaveOutRepeated(last, session, operation)) lane.ready.distrust();
     }
 
     pub fn leaveOutFailed(lane: *Lane, session: change_ring.Id, failure: anyerror, operation: []const u8) bool {
