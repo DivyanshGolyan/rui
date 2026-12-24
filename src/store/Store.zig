@@ -226,6 +226,7 @@ pub const Store = struct {
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
+    testing_oracles: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -4417,7 +4418,6 @@ pub const OpenOptions = struct {
     migration_notice: ?store_schema.MigrationNotice = null,
     host_tool_set: ?*const tool_record.HostToolSet = &tool_record.built_in_tool_set,
     testing_oracle: if (@import("builtin").is_test) ?TestingOracle else void = if (@import("builtin").is_test) null else {},
-    testing_oracles: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     fn acquired(options: OpenOptions, stage: Acquisition) !void {
         if (@import("builtin").is_test and options.testing_fail_after == stage) return error.InjectedOpenFailure;
