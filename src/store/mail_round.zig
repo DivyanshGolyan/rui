@@ -16,6 +16,22 @@ const Capture = @import("domain/skills.zig").MessageCapture;
 const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
 const Ref = @import("../bounded.zig").Bounded(@import("../session_id.zig").bytes);
+const stderr = @import("../stderr.zig");
+
+pub const LeftOut = struct {
+    keys: std.AutoHashMapUnmanaged(ready.Key, void) = .empty,
+
+    pub fn add(self: *LeftOut, key: ready.Key) !void {
+        try self.keys.put(std.heap.c_allocator, key, {});
+        if (std.meta.eql(key, ready.Key.results(key.target))) {
+            stderr.print("rui: held results for Session {s} are left out until Rui restarts\n", .{&key.target});
+        } else stderr.print("rui: mail from Session {s} to Session {s} is left out until Rui restarts\n", .{ &key.sender, &key.target });
+    }
+
+    pub fn deinit(self: *LeftOut) void {
+        self.keys.deinit(std.heap.c_allocator);
+    }
+};
 const alloc = std.heap.c_allocator;
 const Binder = Store.Binder;
 
@@ -764,7 +780,7 @@ pub const MailLoop = struct {
     pair: usize = 0,
     generation: ?u64 = null,
     blocked: bool = false,
-    left: ready.LeftOut = .{},
+    left: LeftOut = .{},
 
     pub fn init(db: *Store, home: *Lane, faults: core.Faults, files: capture.Files) MailLoop {
         return .{ .db = db, .home = home, .faults = faults, .files = files };

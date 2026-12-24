@@ -80,7 +80,7 @@ pub const Discover = Discovery(false);
 pub const DiscoverHome = Discovery(true);
 
 fn Discovery(comptime directed: bool) type {
-    const addressed = rsql.sessionRefSql("target_ref") ++ " AND " ++ rsql.sessionRefSql("sender_ref");
+    const addressed = @import("../access.zig").sessionRefSql("target_ref") ++ " AND " ++ @import("../access.zig").sessionRefSql("sender_ref");
     const columns = "target_ref,sender_ref,outbox_id" ++ (if (directed) ",kind" else "");
     const pairs = rsql.Read(.{
         .compound = true,
