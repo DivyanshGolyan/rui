@@ -241,19 +241,20 @@ const open_call_sql = "(s_state.open_turn_id=o.turn_id AND s_state.open_call_id=
 
 const attempt_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
+    .sql = "SELECT " ++ standing_columns ++ ",o.session_ref=?5 AS same_session,o.purpose AS compaction,o.admission_position," ++
         "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN " ++ open_call_sql ++ " ELSE 0 END AS turn_open," ++
         "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ child_domain.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
         "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
-        "FROM model_call o LEFT JOIN session s ON s.session_ref=o.session_ref LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1 AND o.session_ref=?5",
+        "FROM model_call o LEFT JOIN session s ON s.session_ref=o.session_ref LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false, session: []const u8 },
     .Row = struct {
         turn_id: i64,
         attempt_ordinal: i64,
         resolved: bool,
         interrupted: bool,
+        same_session: bool,
         compaction: bool,
         admission_position: rsql.Positive,
         retry_waiting: bool,
@@ -268,8 +269,9 @@ const attempt_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-fn currentAttempt(facts: *const attempt_facts.Result, binding: AttemptBinding) error{ StaleAttemptBinding, SupersededByControl }!*const attempt_facts.Row {
-    const row = &(facts.* orelse return error.StaleAttemptBinding);
+fn currentAttempt(facts: *const attempt_facts.Result, binding: AttemptBinding) error{ CorruptStore, StaleAttemptBinding, SupersededByControl }!*const attempt_facts.Row {
+    const row = &(facts.* orelse return error.CorruptStore);
+    if (!row.same_session) return error.StaleAttemptBinding;
     try attemptStanding(row, binding);
     return row;
 }
@@ -569,7 +571,7 @@ pub const SettleFailure = struct {
                     .closes => |close| {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
-                        try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
+                        try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.CorruptStore);
                         if (close.fillsContext()) try child_domain.propagate(r, &row.session.ref, row.birth_id.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
                     },
                 }
