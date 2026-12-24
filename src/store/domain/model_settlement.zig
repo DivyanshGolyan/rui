@@ -598,12 +598,12 @@ fn optionalText(text: []const u8) ?[]const u8 {
 
 const exhausted_attempts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT o.turn_id,o.operation_id,s.created_seq," ++ rsql.session_head_columns ++ "," ++
+    .sql = "SELECT o.operation_id,o.turn_id,s.created_seq," ++ rsql.session_head_columns ++ "," ++
         open_call_sql ++ " AS turn_open " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " AND o.operation_id>?1 ORDER BY o.operation_id LIMIT ?2",
     .Args = struct { after: u64, limit: u64 },
-    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, created_seq: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
+    .Row = struct { operation_id: rsql.Positive, turn_id: rsql.Positive, created_seq: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
     .cardinality = .each,
 });
 
@@ -620,16 +620,25 @@ const ExhaustedChoice = struct {
     page: *action_domain.RecoveryPage,
     active: ActiveOperationFilter,
     chosen: ?exhausted_attempts.Row = null,
+    decoded: exhausted_attempts.Row = undefined,
+
+    pub fn unreadable(choice: *ExhaustedChoice) bool {
+        choice.page.unreadable(choice.decoded.operation_id.get());
+        return true;
+    }
 
     pub fn visit(choice: *ExhaustedChoice, row: *const exhausted_attempts.Row) bool {
         if (!choice.page.accepts(row.session.ref, row.operation_id.get())) return true;
         if (choice.active.excludes(&row.session.ref, row.operation_id.get())) return true;
+        if (choice.page.skips(row.session.ref)) return true;
         choice.chosen = row.*;
+        choice.page.chosen = row.session.ref;
         return false;
     }
 };
 
 pub const RecoverExhausted = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .scan = .{ .always, error.RetryRecoveryFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -648,13 +657,14 @@ pub const RecoverExhausted = struct {
         if (ran == null) {
             const page = t.input.page;
             page.len = 0;
+            page.chosen = null;
             t.choice = .{ .active = t.input.active, .page = page };
             r.readEach(exhausted_attempts, .{ .after = page.after, .limit = page.limit() }, page.limit(), &t.choice);
             return .{ .round = .scan };
         }
         const chosen = t.choice.chosen orelse return .{ .done = .{ .done = false } };
         if (r.discovered(&chosen.session.ref)) |away| return .{ .done = .{ .routed = away } };
-        if (!chosen.turn_open) return error.SelectionChanged;
+        if (!chosen.turn_open) return error.CorruptStore;
         try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
         facts_writer.queueModel(r, chosen.session, chosen.created_seq.get(), .{
             .session = chosen.session.ref,
@@ -662,7 +672,7 @@ pub const RecoverExhausted = struct {
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = retry_policy.maximum_attempts,
         }, .settle, facts_writer.interrupted, null);
-        try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.SelectionChanged);
+        try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.CorruptStore);
         return .commit;
     }
 

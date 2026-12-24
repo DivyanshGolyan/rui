@@ -328,7 +328,12 @@ const Restart = struct {
         return null;
     }
 
-    fn finish(self: *Restart, lane: *Lane, active: action.ActiveOperationFilter, answer: transition.Routed(bool)) !bool {
+    fn finish(self: *Restart, lane: *Lane, active: action.ActiveOperationFilter, proven: anyerror!transition.Routed(bool)) !bool {
+        const answer = proven catch |err| damaged: {
+            if (err != error.SessionDamaged or self.scanning != null) return err;
+            lane.dropDamaged(self.queue.items[self.selected].item.session, err, "recovery after a restart");
+            break :damaged transition.Routed(bool){ .done = false };
+        };
         if (answer == .routed) return error.WrongRecoveryHome;
         if (self.scanning) |kind| {
             for (self.page.rows[0..self.page.len]) |item| {
@@ -985,8 +990,9 @@ pub const Unit = struct {
 
     fn leftDamaged(u: *Unit, binding: LaunchBinding, result: anyerror!void) anyerror!void {
         result catch |err| {
-            if (err == error.SessionDamaged) u.lane.dropDamaged(binding.session(), err, "model failure save");
-            return err;
+            const cause = core.unsavedFailure(err);
+            if (cause == error.SessionDamaged) u.lane.dropDamaged(binding.session(), err, "model failure save");
+            return cause;
         };
     }
 
@@ -1074,7 +1080,7 @@ pub const Unit = struct {
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .prepare => |*q| .{ .preparation = u.leavingDamaged(q.task.prep, q.run.answer) },
             .freeze => |*f| .{ .preparation = u.leavingDamaged(f.prep, f.prep.frozen(f.run.provenAnswer(u.lost()))) },
-            inline .uncertain, .exhausted => |*r| .{ .recovery = if (r.run.provenAnswer(u.lost())) |answer| u.restart.finish(u.lane, r.t.input.active, answer) else |err| err },
+            inline .uncertain, .exhausted => |*r| .{ .recovery = u.restart.finish(u.lane, r.t.input.active, r.run.provenAnswer(u.lost())) },
             .retry => |*r| .{ .admission = .{ .saved = r.saved[0 .. r.result catch 0], .result = r.result, .fallback = false } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
