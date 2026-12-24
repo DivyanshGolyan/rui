@@ -30,6 +30,7 @@ Every harness gets the same plan: the same agents, messages, replies, tool calls
 - **Proof.** Every shell and read result must carry a value that only a real run of that tool would return. The generator checks for it in the next model request, and the edited files are checked after the run.
 
 Commands run on the same server without a sandbox. Each harness runs with its maintainers' recommended settings for a server, and saves conversations to local disk.
+A library whose own storage falls behind, but which lets the application supply it, writes to a plain append-only file from the benchmark instead. Its manifest says so.
 
 ## When a harness breaks
 
