@@ -4921,19 +4921,20 @@ test "Attempt admission leaves out a Session whose stored value the database ref
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
             inline for (.{
-                "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1",
-                "UPDATE admission SET content_id=999999 WHERE session_ref=?1",
-                "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)",
-                "UPDATE admission SET admission_id=admission_id+100 WHERE session_ref=?1",
-                "UPDATE session SET tool_set_id=999999 WHERE session_ref=?1",
-                "UPDATE session_revision SET reasoning_effort='?' WHERE session_ref=?1",
-                "UPDATE session SET reasoning_effort='?' WHERE session_ref=?1",
-                "UPDATE session_state SET effort_override='?' WHERE session_ref=?1",
-                "UPDATE session_revision SET instructions_updated=0 WHERE session_ref=?1",
-            }) |damage| {
+                .{ "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", true },
+                .{ "UPDATE admission SET content_id=999999 WHERE session_ref=?1", true },
+                .{ "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", true },
+                .{ "UPDATE admission SET admission_id=admission_id+100 WHERE session_ref=?1", false },
+                .{ "UPDATE session SET tool_set_id=999999 WHERE session_ref=?1", false },
+                .{ "UPDATE session_revision SET reasoning_effort='?' WHERE session_ref=?1", false },
+                .{ "UPDATE session SET reasoning_effort='?' WHERE session_ref=?1", true },
+                .{ "UPDATE session_state SET effort_override='?' WHERE session_ref=?1", true },
+                .{ "UPDATE session_revision SET instructions_updated=0 WHERE session_ref=?1", true },
+            }) |row| {
+                const damage, const excluded = row;
                 inline for (.{ 1, 2 }) |width| {
                     errdefer std.debug.print("damage: {s} width {d}\n", .{ damage, width });
-                    try check(case, damage, width, !std.mem.startsWith(u8, damage, "UPDATE admission SET admission_id") and !std.mem.startsWith(u8, damage, "UPDATE session SET tool_set_id"));
+                    try check(case, damage, width, excluded);
                 }
             }
         }
@@ -4965,14 +4966,16 @@ test "Attempt admission leaves out a Session whose stored value the database ref
             var out: [2]model_admission_domain.AttemptAdmission = undefined;
             var batch: Store.ModelAdmissions = .{ .out = out[0..width] };
             var healthy_admitted = false;
+            var damaged_admitted = false;
             for (0..4) |_| {
                 const count = try storage.admitModelBatch(.message, .{}, null, mapped.value, &batch);
                 try std.testing.expect(!storage.isFenced());
                 for (out[0..count]) |admitted| {
-                    if (std.mem.eql(u8, &admitted.session, healthy.slice())) healthy_admitted = true else try std.testing.expect(!excluded);
+                    if (std.mem.eql(u8, &admitted.session, healthy.slice())) healthy_admitted = true else damaged_admitted = true;
                 }
             }
             try std.testing.expect(healthy_admitted);
+            try std.testing.expectEqual(excluded, !damaged_admitted);
             if (!excluded) return;
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{damaged.slice()}));
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1", .{damaged.slice()}));
