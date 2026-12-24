@@ -158,7 +158,7 @@ test "a stop posted to a Store lane answers SessionDamaged for a damaged Session
             const thread = try std.Thread.spawn(.{}, Client.run, .{&client});
             defer thread.join();
             while (!client.done.load(.acquire)) {
-                _ = unit.receive();
+                _ = unit.receive(false);
                 while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
             }
             try std.testing.expect(client.damaged);
@@ -180,7 +180,7 @@ test "readServerTasks returns a task handed on lane 1 inside an open group and a
             const held = try startServerTask(&storage, &tmp, 1, "lane-read-task");
             const handle: action_task.Handle = .{ .server = "docs", .task_id = "lane-read-task-1", .ttl_ms = 1_800_000, .poll_interval_ms = null };
             {
-                const deferral = storage.queue().deferOnThisThread();
+                const deferral = storage.queue().groupForTesting();
                 defer deferral.end();
                 try storage.handActionToServer(held, handle, .{});
                 try expectOneServerTask(&storage, held, "lane-read-task-1");
@@ -201,11 +201,12 @@ test "client app loans claim across homes, replay publication and settle only on
         fn receive(request: *Request, units: []Unit) !Request.Result {
             while (true) {
                 for (units) |*unit| {
-                    if (!unit.receive()) continue;
+                    if (!unit.receive(false)) continue;
                     while (!unit.advance()) {
                         try std.testing.expect(request.state() == .waiting);
                         unit.awaitForTesting();
                     }
+                    unit.settleForTesting();
                     break;
                 } else return error.TestUnexpectedResult;
                 try std.testing.expect(request.state() == .returned);
@@ -296,8 +297,8 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
         fn notify(_: *anyopaque) void {}
 
         fn step(unit: *Unit) bool {
-            if (!unit.receive()) return false;
-            while (!unit.advance()) unit.awaitForTesting();
+            if (!unit.receive(false)) return false;
+            unit.settleForTesting();
             return true;
         }
 
@@ -365,14 +366,14 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
             for (&queued) |*other_request| other_request.* = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
             defer for (&queued) |*other_request| other_request.deinit();
             try queued[0].write(.session_stop, &stops[0], {}, .{});
-            try std.testing.expect(units[last].receive());
+            try std.testing.expect(units[last].receive(false));
             try queued[1].write(.session_stop, &stops[1], {}, .{});
             try queued[2].write(.session_stop, &stops[2], {}, .{});
             try claiming.submit(claim);
             try std.testing.expect(step(&units[0]));
             try std.testing.expect(try claiming.collect() == .redirected);
             try std.testing.expect(!step(&units[0]));
-            while (!units[last].advance()) units[last].awaitForTesting();
+            units[last].settleForTesting();
             _ = try finish(&queued[0], units);
             _ = try finish(&queued[1], units);
             try std.testing.expect((try finish(&queued[2], units)).session_stop == .accepted);
@@ -416,7 +417,7 @@ test "a client app cut-off reuses its page and mutation across scans" {
             for (0..32) |scan| {
                 try request.submit(.{ .cut_off = .{ .context = &wake, .contains = closed } });
                 while (request.state() == .waiting) for (units) |*unit| {
-                    if (unit.receive()) while (!unit.advance()) unit.awaitForTesting();
+                    if (unit.receive(false)) unit.settleForTesting();
                 };
                 try std.testing.expect(!(try request.collect()).app_cutoff);
                 if (scan == 0) held = request.memory.queryCapacity();
@@ -439,8 +440,8 @@ test "concurrent client imports take separate ids, one per source, and share one
                 while (request.state() == .waiting) {
                     var moved = false;
                     for (units) |*unit| {
-                        if (!unit.receive()) continue;
-                        while (!unit.advance()) unit.awaitForTesting();
+                        if (!unit.receive(false)) continue;
+                        unit.settleForTesting();
                         moved = true;
                     }
                     if (!moved) return error.TestUnexpectedResult;
@@ -483,9 +484,9 @@ test "concurrent client imports take separate ids, one per source, and share one
                 var sources: [2]history.Source = undefined;
                 for (&sources, 0..) |*source, index| source.* = .{ .system = "pi-durable", .version = "1", .id = if (shared_source) prefix else if (index == 0) "apart/one" else "apart/two" };
                 for (&requests, sessions, sources) |*request, *session, source| try request.importWrite(.import_begin, session.slice(), .{ .source = source, .transcript_version = @as(u32, 1) }, .{});
-                try std.testing.expect(units[0].receive());
-                if (units.len > 1) try std.testing.expect(!units[last].receive());
-                while (!units[0].advance()) units[0].awaitForTesting();
+                try std.testing.expect(units[0].receive(false));
+                if (units.len > 1) try std.testing.expect(!units[last].receive(false));
+                units[0].settleForTesting();
                 const first = (try finish(&requests[0], units)).import_begin.begun;
                 const second = (try finish(&requests[1], units)).import_begin;
                 if (shared_source) {
@@ -504,8 +505,8 @@ test "concurrent client imports take separate ids, one per source, and share one
                 while (ids[0] == null or ids[1] == null) for (&requests, &ids) |*request, *id| {
                     if (id.* != null) continue;
                     if (request.state() == .waiting) {
-                        try std.testing.expect(units[0].receive());
-                        while (!units[0].advance()) units[0].awaitForTesting();
+                        try std.testing.expect(units[0].receive(false));
+                        units[0].settleForTesting();
                     } else {
                         const result = try request.collect();
                         if (result != .redirected) id.* = result.import_tools;
@@ -560,7 +561,7 @@ test "heldAppCall returns a claim made on lane 1 inside an open group and after 
             const handle = storage.appClaimant(1).handle(1);
             const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
             {
-                const deferral = storage.queue().deferOnThisThread();
+                const deferral = storage.queue().groupForTesting();
                 defer deferral.end();
                 try std.testing.expect((try storage.claimAppCall(session.slice(), &served, &handle, due - 1, .{})) != null);
                 try std.testing.expect((try storage.heldAppCall(&handle)) != null);
@@ -585,7 +586,7 @@ test "nextAppCallDue sees an app call settled on lane 1 inside an open group and
             const model = try startAppTurn(&storage, &tmp, session);
             var inside: u64 = undefined;
             {
-                const deferral = storage.queue().deferOnThisThread();
+                const deferral = storage.queue().groupForTesting();
                 defer deferral.end();
                 try settleAppCalls(&storage, &tmp, model);
                 inside = try appCallDue(&storage);

@@ -648,7 +648,7 @@ pub const Relist = struct {
         stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers.entries[index].name()});
     }
 
-    fn compose(self: *Relist, named: bool, base: ?*const tools.HostToolSet, landed: ?usize) !Publication {
+    fn compose(self: *Relist, base: ?*const tools.HostToolSet, landed: ?usize) !Publication {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         errdefer scratch.deinit();
         const arena = scratch.allocator();
@@ -684,15 +684,14 @@ pub const Relist = struct {
         }
         const backing = try builder.finish();
         errdefer backing.deinit();
-        var names = if (named) try Names.init(self.allocator, &published) else Names{};
+        var names = try Names.init(self.allocator, &published);
         errdefer names.deinit();
         const catalog = try store_module.LaneUnit.Catalog.init(published);
         return .{ .scratch = scratch, .view = view, .next = next, .backing = backing, .report = report, .landed = landed, .catalog = catalog, .names = names };
     }
 
     noinline fn publish(self: *Relist, store: ?*store_module.Store, base: ?*const tools.HostToolSet, landed: ?usize) !Result {
-        const named = if (store) |db| db.lanes().len > 1 else true;
-        self.publication = self.compose(named, base, landed) catch |err| {
+        self.publication = self.compose(base, landed) catch |err| {
             if (err != error.OutOfMemory and err != error.WriteFailed) return err;
             const index = landed orelse return err;
             self.diagnoseFailure(index);
@@ -775,6 +774,15 @@ test "shared MCP pauses new starts while existing exchanges advance and resumes 
 }
 
 test "MCP relist publishes names only after the lane saves the complete tool set" {
+    try publishAfter(.mysql);
+}
+
+test "MCP relist publishes names only once SQLite's save is on disk" {
+    try publishAfter(.held);
+    try publishAfter(.lost);
+}
+
+fn publishAfter(save: enum { mysql, held, lost }) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var client: Transport = undefined;
@@ -791,15 +799,19 @@ test "MCP relist publishes names only after the lane saves the complete tool set
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var db: store_module.Store = undefined;
-    try store_module.testing.openLiveMysqlLanes(&db, &tmp);
+    if (save == .mysql) try store_module.testing.openLiveMysqlLanes(&db, &tmp) else try store_module.testing.testingSqliteStore(&db, &tmp, io);
     defer db.close() catch unreachable;
+    try db.settle();
     var wake = try @import("DispatchWake.zig").init();
     defer wake.deinit();
     const unit = try gpa.create(store_module.LaneUnit);
     defer gpa.destroy(unit);
     unit.* = .{ .lane = db.bind() };
     unit.attach(wake.sender());
+    var stall: store_module.testing.SyncStall = .{};
+    if (save != .mysql) db.holdSyncForTesting(&stall);
     defer {
+        stall.open.set(io);
         unit.stop();
         unit.detach();
     }
@@ -807,10 +819,21 @@ test "MCP relist publishes names only after the lane saves the complete tool set
     const Drive = struct {
         unit: *store_module.LaneUnit,
         owner: *Relist,
+        storage: *store_module.Store,
+        stall: *store_module.testing.SyncStall,
+        lose: bool,
         steps: usize = 0,
+        landings: usize = 0,
         fn step(self: *@This()) !bool {
             _ = try self.owner.serviceShared(0, true);
             if (self.unit.idle()) _ = try self.owner.saveCatalog(self.unit);
+            if (self.unit.phase == .landing and !self.stall.open.isSet()) {
+                try std.testing.expect(!self.unit.advance());
+                try std.testing.expectEqual(0, self.owner.status(0).tools);
+                self.landings += 1;
+                if (self.lose) self.storage.syncerForTesting().testing_fault.store(true, .release);
+                self.stall.open.set(std.testing.io);
+            }
             if (!self.unit.idle() and self.unit.advance()) {
                 try std.testing.expectEqual(0, self.owner.status(0).tools);
                 const done = try self.unit.completion().mcp_catalog;
@@ -821,9 +844,18 @@ test "MCP relist publishes names only after the lane saves the complete tool set
             return false;
         }
     };
-    var drive: Drive = .{ .owner = &owner, .unit = unit };
+    var drive: Drive = .{ .owner = &owner, .unit = unit, .storage = &db, .stall = &stall, .lose = save == .lost };
     const poll = @import("test_poll");
-    try poll.waitUntil(io, poll.after(io, .fromSeconds(20)), &drive, Drive.step);
+    const deadline = poll.after(io, .fromSeconds(20));
+    if (save == .lost) {
+        try std.testing.expectError(error.StoreFenced, poll.waitUntil(io, deadline, &drive, Drive.step));
+        try std.testing.expectEqual(1, drive.landings);
+        try std.testing.expectEqual(0, owner.status(0).tools);
+        try std.testing.expect(owner.status(0).state != .idle);
+        return;
+    }
+    try poll.waitUntil(io, deadline, &drive, Drive.step);
+    if (save == .held) try std.testing.expectEqual(1, drive.landings);
     try std.testing.expect(drive.steps > 1);
     try std.testing.expectEqual(1, owner.status(0).tools);
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -887,6 +919,9 @@ test "a re-list of one server decides every server's names from the lists now in
     try std.testing.expectEqual(@as(?usize, null), set.find("search"));
     try std.testing.expectEqualStrings("docs", set.records[set.find("docs__search").?].server);
     try std.testing.expectEqualStrings("notes", set.records[set.find("notes__search").?].server);
+    const names = try owner.publishedNames(observed.allocator(), "docs");
+    try std.testing.expectEqual(1, names.len);
+    try std.testing.expectEqualStrings("docs__search", names[0]);
     try std.testing.expectEqual(1, owner.status(0).tools);
     try std.testing.expectEqual(0, owner.status(0).left_out);
 

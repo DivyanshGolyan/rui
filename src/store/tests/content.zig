@@ -192,6 +192,83 @@ test "content verification failure rolls back new imports and deduplicated input
     }.run);
 }
 
+test "a client's write that fails answers infrastructure_failure for every command and fault, and fences the Store" {
+    try store_testing.forEachEngine(struct {
+        const Request = @import("../client_request.zig");
+        const Unit = @import("../lane_unit.zig").Unit;
+        const Command = enum { configure, instructions, message, session_pin };
+
+        fn notify(_: *anyopaque) void {}
+
+        fn receive(request: *Request, units: []Unit) !Request.Result {
+            while (request.state() == .waiting) {
+                var moved = false;
+                for (units) |*unit| {
+                    if (!unit.receive(false)) continue;
+                    unit.settleForTesting();
+                    moved = true;
+                }
+                if (!moved) return error.TestUnexpectedResult;
+            }
+            return request.collect();
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            for (std.enums.values(Command)) |kind| for ([_]store_core.Faults{ .{ .content_read = true }, .{ .content_import = true }, .{ .before_commit = true } }) |faults| {
+                if (kind == .session_pin and !faults.before_commit) continue;
+                if (kind == .configure and !faults.before_commit) continue;
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var cwd: [std.fs.max_path_bytes]u8 = undefined;
+                const workspace = try canonicalCwd(std.testing.io, &cwd);
+                const session = try configureTestSession(&storage, "faulted");
+                var wake = try @import("../../DispatchWake.zig").init();
+                defer wake.deinit();
+                const units = try std.testing.allocator.alloc(Unit, storage.lanes().len);
+                defer std.testing.allocator.free(units);
+                for (storage.lanes(), units) |*lane, *unit| {
+                    unit.* = .{ .lane = lane };
+                    unit.attach(wake.sender());
+                }
+                defer for (units) |*unit| {
+                    unit.stop();
+                    unit.detach();
+                };
+                var request: Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = notify } };
+                defer request.deinit();
+
+                var configure = try completeConfiguration("write", "", workspace, "model-a");
+                if (kind == .instructions) configure.configuration.instructions = try testingContent(&tmp, "instructions", 'b', 64);
+                defer configure.removeTemporaryContent(std.testing.io) catch unreachable;
+                const file = try tmp.dir.createFile(std.testing.io, "text", .{ .read = true });
+                try file.writeStreamingAll(std.testing.io, "faulted text");
+                var message = try store_testing.completeMessage("write", session.slice(), file, "faulted text");
+                defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+                var pin: @import("../../command_input.zig").SessionPinCommand = .{};
+                try pin.key.set("write");
+                try pin.session.set(session.slice());
+
+                switch (kind) {
+                    .configure, .instructions => try request.write(.configure, &configure, .{ .committed = null, .initial = null, .reload = null, .preset = null, .receipt = null }, faults),
+                    .message => try request.write(.message, &message, .{ .initial = null, .captured = null, .committed = null, .receipt = null, .parts = null }, faults),
+                    .session_pin => try request.write(.session_pin, &pin, {}, faults),
+                }
+                switch (try receive(&request, units)) {
+                    .configure => |reply| try std.testing.expect(reply == .infrastructure_failure),
+                    .message => |reply| try std.testing.expect(reply == .infrastructure_failure),
+                    .session_pin => |reply| try std.testing.expect(reply == .infrastructure_failure),
+                    else => return error.TestUnexpectedResult,
+                }
+                try std.testing.expect(storage.isFenced());
+            };
+        }
+    }.run);
+}
+
 test "content import reads once and rolls back sources that change during reading" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
