@@ -2097,6 +2097,10 @@ const NativeTurn = struct {
         return self.run.shared.store.stagedWrites();
     }
 
+    pub fn chatsLeftOut(self: *const NativeTurn) u64 {
+        return self.run.shared.store.chatsLeftOut();
+    }
+
     pub fn publishRetryCrossings(self: *NativeTurn, from: u64, now_ms: u64) error{Fence}!execution_turn.DeadlineRead {
         const read = self.run.shared.store.publishRetryCrossings(from, now_ms) catch |err| {
             self.run.storeFailure("retry deadline read", err);

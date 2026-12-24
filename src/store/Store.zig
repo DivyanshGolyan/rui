@@ -221,6 +221,7 @@ pub const Store = struct {
     io: std.Io,
     selector: Bounded(store_path.max_bytes),
     commit_generation: std.atomic.Value(u64) = .init(0),
+    chats_left_out: std.atomic.Value(u64) = .init(0),
     changes: *Guarded(change_ring.Ring),
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
@@ -3925,6 +3926,10 @@ pub const Store = struct {
         return self.commit_generation.load(.acquire);
     }
 
+    pub fn chatsLeftOut(self: *const Store) u64 {
+        return self.chats_left_out.load(.acquire);
+    }
+
     pub fn controlGeneration(self: *const Store) u64 {
         return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.load(.acquire);
     }
@@ -5661,6 +5666,7 @@ pub const Lane = struct {
     pub fn leaveOut(lane: *Lane, session: change_ring.Id) void {
         lane.survey.kept = .none;
         lane.ready.leaveOut(session);
+        _ = lane.host.chats_left_out.fetchAdd(1, .release);
     }
 
     pub const RetryAnswer = union(enum) { admitted: AttemptAdmission, none, left };
