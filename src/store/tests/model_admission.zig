@@ -1533,7 +1533,7 @@ test "the plain reads and the admission rule select what the scoped selection st
     }.run);
 }
 
-test "the dispatch work read leaves out a Session whose blocked Operations are malformed" {
+test "the first model pick leaves out a Session whose blocked Operations are malformed" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Malformed = enum { unrecorded, premature };
@@ -1558,6 +1558,7 @@ test "the dispatch work read leaves out a Session whose blocked Operations are m
                     },
                 }
                 try std.testing.expect(!storage.isFenced());
+                try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
                 try expectNoModelWork(&storage);
             }
         }
