@@ -836,12 +836,13 @@ pub const ArchivedRow = struct {
         label: ?[]const u8,
         first: ?FirstMessage,
         first_prefix: ?[]const u8,
+        unreadable: bool = false,
 
-        pub const json_shape = .{ "{\"reference\":", Hole{ .string = session_id_bytes }, ",\"archive_seq\":\"", Hole.decimal, "\",\"stopped_at\":\"", Hole.decimal, "\",\"label\":", Hole{ .optional_string = max_label_bytes }, ",\"first\":", Hole{ .optional_json = FirstMessage }, ",\"first_prefix\":", Hole{ .optional_string = session_list.max_first_prefix_bytes }, "}" };
+        pub const json_shape = .{ "{\"reference\":", Hole{ .string = session_id_bytes }, ",\"archive_seq\":\"", Hole.decimal, "\",\"stopped_at\":\"", Hole.decimal, "\",\"label\":", Hole{ .optional_string = max_label_bytes }, ",\"first\":", Hole{ .optional_json = FirstMessage }, ",\"first_prefix\":", Hole{ .optional_string = session_list.max_first_prefix_bytes }, ",\"unreadable\":", Hole.boolean, "}" };
         pub const max_json_bytes = shapeBytes(json_shape);
 
         pub fn writeJson(self: *const Fields, out: *std.Io.Writer) !void {
-            try writeShape(out, json_shape, .{ self.reference, self.archive_seq, self.stopped_at, self.label, self.first, self.first_prefix });
+            try writeShape(out, json_shape, .{ self.reference, self.archive_seq, self.stopped_at, self.label, self.first, self.first_prefix, self.unreadable });
         }
     };
     comptime {
@@ -849,13 +850,29 @@ pub const ArchivedRow = struct {
     }
 };
 
+pub const LeftOutJson = struct {
+    references: []const change_ring.Id,
+
+    pub const openapi_references = true;
+    pub const max_json_bytes = jsonListBytes(session_list_page_size, maximumJsonStringBytes(session_id_bytes)) + "[]".len;
+
+    pub fn writeJson(self: *const LeftOutJson, out: *std.Io.Writer) !void {
+        try out.writeByte('[');
+        for (self.references, 0..) |*reference, index| {
+            if (index != 0) try out.writeByte(',');
+            try out.print("\"{s}\"", .{reference});
+        }
+        try out.writeByte(']');
+    }
+};
+
 pub const session_list_reply = struct {
     pub const head = .{"{\"version\":\"" ++ wire_version ++ "\",\"type\":\"session_list\",\"sessions\":["};
-    const facts = .{ "],\"delta\":\"", Hole{ .tag = ListDelta }, "\",\"since\":\"", Hole{ .text = SinceToken.max_bytes }, "\",\"next\":" };
+    const facts = .{ "],\"left_out\":", Hole{ .json = LeftOutJson }, ",\"delta\":\"", Hole{ .tag = ListDelta }, "\",\"since\":\"", Hole{ .text = SinceToken.max_bytes }, "\",\"next\":" };
     pub const full_tail = facts ++ .{ "{\"after\":\"", Hole.decimal, "\",\"ceiling\":\"", Hole.decimal, "\"}}" };
     pub const changed_tail = facts ++ .{ "{\"through\":\"", Hole.decimal, "\",\"after_reference\":", Hole{ .string = session_id_bytes }, "}}" };
     pub const last_tail = facts ++ .{"null}"};
-    pub const window_tail = facts ++ .{ "{\"first\":", Hole.optional_id, ",\"last\":", Hole.optional_id, ",\"more_above\":", Hole.boolean, ",\"more_below\":", Hole.boolean, "}}" };
+    pub const window_tail = .{ "],\"delta\":\"", Hole{ .tag = ListDelta }, "\",\"since\":\"", Hole{ .text = SinceToken.max_bytes }, "\",\"next\":{\"first\":", Hole.optional_id, ",\"last\":", Hole.optional_id, ",\"more_above\":", Hole.boolean, ",\"more_below\":", Hole.boolean, "}}" };
     pub const max_bytes = shapeBytes(head) + @max(jsonListBytes(session_list_page_size, SessionRow.max_json_bytes), jsonListBytes(session_list.max_window_rows, ArchivedRow.Fields.max_json_bytes)) + maxShapeBytes(.{ full_tail, changed_tail, last_tail, window_tail });
 };
 
@@ -3848,7 +3865,7 @@ test "Archived window wire: the window and its row limit decode both ways, refus
     try row.writeJson(&row_out);
     try std.testing.expectEqualStrings(
         "{\"reference\":\"k7m2qx\",\"archive_seq\":\"42\",\"stopped_at\":\"1700\",\"label\":null,\"first\":{\"position\":\"3\",\"admission\":\"7\",\"admitted_at\":\"90\",\"sender\":null,\"content\":{\"type\":\"text\",\"bytes\":\"5\",\"sha256\":\"" ++
-            @as([64]u8, @splat('0')) ++ "\"}},\"first_prefix\":\"hello\"}",
+            @as([64]u8, @splat('0')) ++ "\"}},\"first_prefix\":\"hello\",\"unreadable\":false}",
         row_out.buffered(),
     );
     comptime std.debug.assert(ArchivedRow.Fields.max_json_bytes <= session_list.ArchivedRow.max_json_bytes);

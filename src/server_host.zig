@@ -1644,10 +1644,23 @@ const ReleasingSleep = struct {
     }
 };
 
-fn contendedCase(probes: *Probes, _: c_int, _: std.Io.Dir) anyerror!void {
-    probes.traceSubject("contended", "path", "kept");
-    try std.testing.expectEqual(@as(usize, 0), ReleasingSleep.remaining);
-    try std.testing.expectEqual(@as(u64, 1), probes.trace_sequence);
+fn contendedCase(probes: *Probes, _: c_int, dir: std.Io.Dir) anyerror!void {
+    const output = try dir.createFile(std.testing.io, "stderr", .{ .read = true });
+    defer output.close(std.testing.io);
+    const saved = std.c.dup(2);
+    if (saved < 0) return error.TestRedirectFailed;
+    defer _ = std.c.close(saved);
+    {
+        if (std.c.dup2(output.handle, 2) != 2) return error.TestRedirectFailed;
+        defer std.debug.assert(std.c.dup2(saved, 2) == 2);
+        probes.traceSubject("contended", "path", "kept");
+    }
+    var bytes: [1024]u8 = undefined;
+    const written = bytes[0..try output.readPositionalAll(std.testing.io, &bytes, 0)];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "\n"));
+    const line = try std.json.parseFromSlice(struct { rui_test_phase: []const u8, subject_kind: []const u8, subject: []const u8, trace_lost: bool }, std.testing.allocator, written, .{ .ignore_unknown_fields = true });
+    defer line.deinit();
+    try std.testing.expectEqualDeep(@TypeOf(line.value){ .rui_test_phase = "contended", .subject_kind = "path", .subject = "kept", .trace_lost = false }, line.value);
     try std.testing.expect(!probes.trace_lost.load(.acquire));
     try std.testing.expect(stderr.tryAcquire());
 }

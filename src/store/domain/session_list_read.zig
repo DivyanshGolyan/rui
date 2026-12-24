@@ -78,7 +78,7 @@ fn runList(a: anytype) !void {
 }
 
 const list_ceiling = rsql.Read(.{
-    .sql = "SELECT coalesce(max(created_seq),0) AS ceiling FROM session",
+    .sql = "SELECT coalesce(max(created_seq),0) AS ceiling FROM session WHERE created_seq>0",
     .Args = struct {},
     .Row = struct { ceiling: u64 },
     .cardinality = .each,
@@ -101,37 +101,64 @@ const workspace_list_page = rsql.Read(.{
     .cardinality = .each,
 });
 
-const workspace_key = configuration_domain.workspace_key;
+const workspace_key = rsql.Read(.{
+    .sql = "SELECT workspace_key,created_seq FROM session WHERE workspace_digest=?1 AND workspace=?2 ORDER BY created_seq LIMIT 1",
+    .Args = struct { digest: [32]u8, workspace: []const u8 },
+    .Row = struct { workspace_key: rsql.Positive, created_seq: rsql.Positive },
+    .cardinality = .each,
+});
+
+const WorkspaceKey = struct {
+    decoded: workspace_key.Row = undefined,
+    key: u64 = 0,
+    failed: bool = true,
+
+    pub fn visit(self: *WorkspaceKey, row: *const workspace_key.Row) bool {
+        self.key = row.workspace_key.get();
+        self.failed = self.key != row.created_seq.get();
+        return false;
+    }
+
+    pub fn unreadable(_: *WorkspaceKey) bool {
+        return false;
+    }
+};
 
 const ListPage = struct {
     const Row = struct { created_seq: rsql.Positive, session_ref: SessionText };
 
+    decoded: Row = undefined,
     refs: [session_list.session_list_page_size]change_ring.Id = undefined,
     count: usize = 0,
+    taken: usize = 0,
     last: u64 = 0,
     more: bool = false,
-    failure: ?error{CorruptStore} = null,
     maximum: reads_domain.First(list_ceiling.Row) = .{},
 
-    fn nextSlot(page: *ListPage, seq: u64) ?*change_ring.Id {
-        const maximum = page.maximum.row orelse return null;
-        if (seq > maximum.ceiling) return null;
-        if (page.count < page.refs.len) return &page.refs[page.count];
-        page.more = true;
-        return null;
+    fn take(page: *ListPage, seq: u64) bool {
+        const maximum = page.maximum.row orelse return false;
+        if (seq > maximum.ceiling) return false;
+        if (page.taken == page.refs.len) {
+            page.more = true;
+            return false;
+        }
+        page.taken += 1;
+        page.last = seq;
+        return true;
     }
 
     pub fn visit(page: *ListPage, row: *const Row) bool {
-        const slot = page.nextSlot(row.created_seq.get()) orelse return false;
+        if (!page.take(row.created_seq.get())) return false;
         const ref = row.session_ref.slice();
-        if (ref.len != change_ring.id_bytes) {
-            page.failure = error.CorruptStore;
-            return false;
+        if (session_id.valid(ref)) {
+            page.refs[page.count] = ref[0..change_ring.id_bytes].*;
+            page.count += 1;
         }
-        slot.* = ref[0..change_ring.id_bytes].*;
-        page.last = row.created_seq.get();
-        page.count += 1;
         return true;
+    }
+
+    pub fn unreadable(page: *ListPage) bool {
+        return page.take(page.decoded.created_seq.get());
     }
 };
 
@@ -151,7 +178,6 @@ const retry_crossings = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
-        "JOIN session_state state ON state.session_ref=o.session_ref " ++
         "JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 AND o.retry_due_at_ms<=?2 LIMIT " ++ std.fmt.comptimePrint("{d}", .{change_ring.Touched.max + 1}),
@@ -161,21 +187,21 @@ const retry_crossings = rsql.Read(.{
 });
 
 pub const RetryCrossings = struct {
+    decoded: retry_crossings.Row = undefined,
     touched: change_ring.Touched = .{},
-    corrupt: bool = false,
 
     pub fn queue(self: *RetryCrossings, a: anytype, from: u64, now: u64) void {
         a.readEach(retry_crossings, .{ .after = @min(from, now), .through = @max(from, now) }, change_ring.Touched.max + 1, self);
     }
 
     pub fn visit(self: *RetryCrossings, row: *const retry_crossings.Row) bool {
-        const ref = row.session_ref.slice();
-        if (ref.len != change_ring.id_bytes) {
-            self.corrupt = true;
-            return false;
-        }
-        self.touched.touch(ref, row.workspace_key.get());
+        self.touched.touch(row.session_ref.slice(), row.workspace_key.get());
         return !self.touched.everything;
+    }
+
+    pub fn unreadable(self: *RetryCrossings) bool {
+        self.touched.everything = true;
+        return false;
     }
 
     pub fn touchedSessions(self: *const RetryCrossings) ?change_ring.Touched {
@@ -187,7 +213,6 @@ pub const RetryCrossings = struct {
 pub fn retryCrossings(a: anytype, from: u64, now: u64, crossings: *RetryCrossings) !void {
     crossings.queue(a, from, now);
     try store_access.runAs(a, error.SessionReadFailed);
-    if (crossings.corrupt) return error.CorruptStore;
 }
 
 test "retry crossings publish a commit only when a Session crossed its deadline" {
@@ -205,15 +230,14 @@ test "retry crossings publish a commit only when a Session crossed its deadline"
 
 const archived_page_capacity = session_list.max_window_rows + 1;
 
-const archived_columns = "session.archive_seq,session.session_ref,ostop.stopped_at,session.label," ++
-    report_domain.first_pick_columns ++ "," ++
+const archived_columns = "session.archive_seq,session.session_ref,ostop.stopped_at," ++
+    report_domain.first_pick_columns ++ ",session.label," ++
     content_domain.Field.publicTextHead("first_content", 512) ++ " AS first_prefix";
 
 const ArchivedWindowRow = struct {
     archive_seq: rsql.Positive,
     session_ref: SessionText,
-    stopped_at: rsql.Positive,
-    label: ?Bounded(tool_presentation.max_label_bytes),
+    stopped_at: ?rsql.Positive,
     first_admission: ?rsql.Positive,
     first_position: ?rsql.Positive,
     first_admitted_at: ?rsql.Positive,
@@ -223,17 +247,21 @@ const ArchivedWindowRow = struct {
     first_content_digest: ?[32]u8,
     first_content_private: ?bool,
     first_content_form: ?u8,
+    label: ?Bounded(tool_presentation.max_label_bytes),
     first_prefix: ?rsql.Blob(session_list.max_first_prefix_bytes),
 };
 
-const archived_window_join = " FROM session @index(session_tab) LEFT JOIN command ostop ON ostop.command_seq=session.archive_seq" ++ report_domain.first_admission_join ++
+const readable_archived = "@octets(session.session_ref)=" ++ std.fmt.comptimePrint("{d}", .{session_id.bytes}) ++
+    " AND @charset(session.session_ref,'" ++ session_id.alphabet ++ "') ";
+
+const archived_window_join = " FROM session @index(session_tab) CROSS JOIN command ostop ON ostop.command_seq=session.archive_seq AND ostop.session_ref=session.session_ref AND ostop.stopped_at>0" ++ report_domain.first_admission_join ++
     report_domain.first_pick_content_join ++ " ";
 
 pub const archived_newest_source = "SELECT " ++ archived_columns ++ archived_window_join ++
-    "WHERE session.archive_seq<?1 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' " ++
+    "WHERE session.archive_seq<?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' AND " ++ readable_archived ++
     "ORDER BY session.archive_seq DESC LIMIT ?2";
 pub const archived_oldest_source = "SELECT " ++ archived_columns ++ archived_window_join ++
-    "WHERE session.archive_seq>?1 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' " ++
+    "WHERE session.archive_seq>?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' AND " ++ readable_archived ++
     "ORDER BY session.archive_seq LIMIT ?2";
 
 pub const archived_newest_page = rsql.Read(.{
@@ -250,46 +278,75 @@ pub const archived_oldest_page = rsql.Read(.{
     .cardinality = .each,
 });
 
+const undecoded_admission: rsql.Positive = .of(1);
+
 const ArchivedPage = struct {
     decoded: ArchivedWindowRow = undefined,
     rows: [archived_page_capacity]ArchivedWindowRow = undefined,
     count: usize = 0,
-    failure: ?error{CorruptStore} = null,
+    stepped: usize = 0,
     shown: [archived_page_capacity]session_list.ArchivedRow = undefined,
     more_above: bool = false,
     more_below: bool = false,
 
     pub fn visit(page: *ArchivedPage, row: *const ArchivedWindowRow) bool {
-        if (page.count == page.rows.len or row.session_ref.slice().len != change_ring.id_bytes) {
-            page.failure = error.CorruptStore;
-            return false;
+        return page.take(row, .whole);
+    }
+
+    pub fn unreadable(page: *ArchivedPage) bool {
+        return page.take(&page.decoded, .partial);
+    }
+
+    fn take(page: *ArchivedPage, row: *const ArchivedWindowRow, decoded: enum { whole, partial }) bool {
+        page.stepped += 1;
+        const held = &page.rows[page.count];
+        held.* = row.*;
+        page.forgetDecoded();
+        const stopped_at = (held.stopped_at orelse return true).get();
+        const shown = &page.shown[page.count];
+        if (decoded == .whole) {
+            if (archivedValues(held, stopped_at)) |values| {
+                shown.* = values;
+                if (session_list.validArchivedRow(shown)) {
+                    page.count += 1;
+                    return true;
+                }
+            }
         }
-        page.rows[page.count] = row.*;
-        page.count += 1;
+        shown.* = .{ .reference = held.session_ref.slice(), .archive_seq = held.archive_seq.get(), .stopped_at = stopped_at, .label = null, .first = null, .first_prefix = null, .unreadable = held.first_admission != null };
+        if (session_list.validArchivedRow(shown)) page.count += 1;
         return true;
+    }
+
+    fn forgetDecoded(page: *ArchivedPage) void {
+        page.decoded.session_ref = .{};
+        page.decoded.stopped_at = null;
+        page.decoded.first_admission = undecoded_admission;
     }
 
     fn reset(page: *ArchivedPage) void {
         page.count = 0;
-        page.failure = null;
-    }
-
-    fn settle(page: *ArchivedPage, size: usize) error{CorruptStore}!bool {
-        if (page.failure) |err| return err;
-        const beyond = page.count > size;
-        page.count = @min(page.count, size);
-        return beyond;
-    }
-
-    fn held(page: *ArchivedPage) []ArchivedWindowRow {
-        return page.rows[0..page.count];
+        page.stepped = 0;
+        page.forgetDecoded();
     }
 
     fn edges(page: *const ArchivedPage) struct { first: ?u64, last: ?u64 } {
         if (page.count == 0) return .{ .first = null, .last = null };
-        return .{ .first = page.rows[0].archive_seq.get(), .last = page.rows[page.count - 1].archive_seq.get() };
+        return .{ .first = page.shown[0].archive_seq, .last = page.shown[page.count - 1].archive_seq };
     }
 };
+
+fn archivedValues(row: *ArchivedWindowRow, stopped_at: u64) ?session_list.ArchivedRow {
+    row.label = saved_label.labelWords(row.label);
+    return .{
+        .reference = row.session_ref.slice(),
+        .archive_seq = row.archive_seq.get(),
+        .stopped_at = stopped_at,
+        .label = if (row.label) |*label| label.slice() else null,
+        .first = report_domain.firstMessage(row) catch return null,
+        .first_prefix = firstPrefix(if (row.first_prefix) |*prefix| prefix else null),
+    };
+}
 
 fn firstPrefix(blob: ?*const rsql.Blob(session_list.max_first_prefix_bytes)) ?[]const u8 {
     const bytes = utf8_validation.completePrefix((blob orelse return null).slice());
@@ -297,32 +354,22 @@ fn firstPrefix(blob: ?*const rsql.Blob(session_list.max_first_prefix_bytes)) ?[]
 }
 
 fn queueWindow(a: anytype, window: session_list.ArchivedWindow, page: *ArchivedPage) void {
-    page.reset();
-    const cursor = window.cursor;
     const limit: u64 = @as(u64, window.rows) + 1;
-    switch (cursor) {
-        .head, .below => a.readEach(archived_newest_page, .{ .below = if (cursor == .head) std.math.maxInt(i64) else cursor.below, .limit = limit }, limit, page),
-        .tail, .above => a.readEach(archived_oldest_page, .{ .above = if (cursor == .tail) 0 else cursor.above, .limit = limit }, limit, page),
+    switch (window.cursor) {
+        .head => a.readEach(archived_newest_page, .{ .below = std.math.maxInt(i64), .limit = limit }, limit, page),
+        .below => |key| a.readEach(archived_newest_page, .{ .below = key, .limit = limit }, limit, page),
+        .tail => a.readEach(archived_oldest_page, .{ .above = 0, .limit = limit }, limit, page),
+        .above => |key| a.readEach(archived_oldest_page, .{ .above = key, .limit = limit }, limit, page),
     }
 }
 
-fn settleWindow(window: session_list.ArchivedWindow, page: *ArchivedPage) !void {
+fn settleWindow(window: session_list.ArchivedWindow, page: *ArchivedPage) void {
     const newest = window.cursor == .head or window.cursor == .below;
-    const more = try page.settle(window.rows);
+    const more = page.stepped > window.rows;
+    page.count = @min(page.count, window.rows);
     page.more_below = if (newest) more else window.cursor == .above;
     page.more_above = if (newest) window.cursor == .below else more;
-    if (!newest) std.mem.reverse(ArchivedWindowRow, page.held());
-    for (page.held(), page.shown[0..page.count]) |*row, *shown| {
-        row.label = saved_label.labelWords(row.label);
-        shown.* = .{
-            .reference = row.session_ref.slice(),
-            .archive_seq = row.archive_seq.get(),
-            .stopped_at = row.stopped_at.get(),
-            .label = if (row.label) |*label| label.slice() else null,
-            .first = try report_domain.firstMessage(row),
-            .first_prefix = firstPrefix(if (row.first_prefix) |*prefix| prefix else null),
-        };
-    }
+    if (!newest) std.mem.reverse(session_list.ArchivedRow, page.shown[0..page.count]);
 }
 
 fn visitWindow(version: change_ring.Token, page: *const ArchivedPage, visitor: anytype) !void {
@@ -347,6 +394,7 @@ pub const Scratch = struct {
     list_rows: ListRows = .{},
     work_rows: report_domain.WorkRows = .{},
     subtree: SubtreeFold = .{},
+    left_out: [session_list.session_list_page_size]Id = undefined,
 };
 
 pub const Reading = struct {
@@ -354,10 +402,14 @@ pub const Reading = struct {
     scratch: *Scratch,
     version: change_ring.Token = undefined,
     mode: session_list.ListSessions.Read = undefined,
-    workspace: workspace_key.Result = null,
+    workspace: WorkspaceKey = .{},
     candidates: ChangedCandidates = .{},
     changed_refs: []const Id = &.{},
     now: u64 = undefined,
+    alone: bool = false,
+    at: usize = 0,
+    kept: usize = 0,
+    left: usize = 0,
     pub const Stage = enum { window, workspace, candidates, page, rows };
 
     pub fn deinit(self: *Reading) void {
@@ -373,12 +425,13 @@ pub const Reading = struct {
             self.mode = request.read(self.version.instance, self.version.generation);
             switch (self.mode) {
                 .window => |window| {
+                    scratch.archived.reset();
                     queueWindow(a, window, &scratch.archived);
                     return .window;
                 },
                 .changed => {
                     if (request.workspace) |*scope| {
-                        a.read(workspace_key, .{ .digest = store_core.workspaceDigest(scope.slice()), .workspace = scope.slice() }, &self.workspace);
+                        a.readEach(workspace_key, .{ .digest = store_core.workspaceDigest(scope.slice()), .workspace = scope.slice() }, 1, &self.workspace);
                         return .workspace;
                     }
                     return self.changed(a, db, null);
@@ -388,26 +441,18 @@ pub const Reading = struct {
         };
         switch (stage) {
             .window => {
-                try settleWindow(self.mode.window, &scratch.archived);
+                settleWindow(self.mode.window, &scratch.archived);
                 return null;
             },
-            .workspace => return self.changed(a, db, if (self.workspace) |row| row.workspace_key.get() else 0),
+            .workspace => return if (self.workspace.failed) self.full(a) else self.changed(a, db, self.workspace.key),
             .candidates => {
-                if (self.candidates.failure) |err| return err;
-                if (self.candidates.ids.count() > delta_limit) return self.full(a);
+                if (self.candidates.failed or self.candidates.ids.count() > delta_limit) return self.full(a);
                 self.settleCandidates();
             },
             .page => {
-                if (scratch.page.failure) |err| return err;
                 if (scratch.page.maximum.row == null) return error.SessionReadFailed;
             },
-            .rows => {
-                try scratch.work_rows.finish();
-                if (scratch.subtree.failure) |err| return err;
-                try scratch.list_rows.finish();
-                try self.settleRows();
-                return null;
-            },
+            .rows => return self.settleRows(a, db),
         }
         return self.rows(a, db);
     }
@@ -416,9 +461,17 @@ pub const Reading = struct {
         return if (self.mode == .changed) self.changed_refs[0..@min(self.changed_refs.len, session_list.session_list_page_size)] else self.scratch.page.refs[0..self.scratch.page.count];
     }
 
+    fn wanted(self: *Reading) []const change_ring.Id {
+        return if (self.alone) self.refs()[self.at..][0..1] else self.refs();
+    }
+
     fn full(self: *Reading, a: anytype) Stage {
         self.deinit();
         self.mode = .all;
+        self.alone = false;
+        self.at = 0;
+        self.kept = 0;
+        self.left = 0;
         const request = self.request;
         const bound: u64 = if (request.after == 0) std.math.maxInt(i64) else request.ceiling;
         const page = &self.scratch.page;
@@ -472,43 +525,75 @@ pub const Reading = struct {
     fn rows(self: *Reading, a: anytype, db: anytype) !?Stage {
         const request = self.request;
         const scratch = self.scratch;
-        const references = self.refs();
+        const references = self.wanted();
         const now_ms = try store_core.readUnixMilliseconds(db.io);
         const list = &scratch.list;
-        const works = list.works[0..references.len];
+        const works = list.works[self.kept..][0..references.len];
         const now = std.math.cast(u64, now_ms) orelse return error.IntegerOutOfRange;
         self.now = now;
-        const rollups = list.rollups[0..references.len];
+        const rollups = list.rollups[self.kept..][0..references.len];
         @memset(rollups, .{});
         const subtree = &scratch.subtree;
         subtree.roots = references;
         subtree.totals = rollups;
         subtree.now_ms = now;
-        subtree.failure = null;
         if (references.len != 0) {
             const args = try subtreeArgs(request, references);
             a.readEach(descendant_work, args, std.math.maxInt(u64), subtree);
         }
         for (references, works) |*reference, *work| work.* = .{ .session = reference };
         try scratch.work_rows.queue(a, works);
-        try scratch.list_rows.queue(a, references);
+        try scratch.list_rows.queue(a, references, self.kept);
         return if (references.len == 0) null else .rows;
     }
 
-    noinline fn settleRows(self: *Reading) !void {
-        const list = &self.scratch.list;
-        for (self.refs(), 0..) |*reference, index| {
-            const row = &self.scratch.list_rows.rows[index];
-            list.shown[index] = try rowValues(reference, &list.works[index], &list.rollups[index], self.now, row, &list.names[index]);
-            list.shown[index].read_version = self.version;
+    fn settleRows(self: *Reading, a: anytype, db: anytype) !?Stage {
+        const references = self.wanted();
+        if (try self.keepRows(references)) {
+            self.kept += references.len;
+            self.at += references.len;
+        } else if (!self.alone) {
+            self.alone = true;
+        } else {
+            self.leaveOut(&references[0]);
+            self.at += 1;
         }
+        if (self.at < self.refs().len) return self.rows(a, db);
+        if (self.mode == .changed and self.kept < self.refs().len) return self.full(a);
+        return null;
+    }
+
+    fn leaveOut(self: *Reading, reference: *const Id) void {
+        if (self.mode != .all) return;
+        self.scratch.left_out[self.left] = reference.*;
+        self.left += 1;
+    }
+
+    noinline fn keepRows(self: *Reading, references: []const change_ring.Id) !bool {
+        const scratch = self.scratch;
+        scratch.work_rows.finish() catch return false;
+        scratch.list_rows.finish() catch return false;
+        const list = &scratch.list;
+        for (references, self.kept..) |*reference, index| {
+            const row = &scratch.list_rows.rows[index];
+            if (self.request.workspace) |*scope| {
+                if (!std.mem.eql(u8, row.workspace.slice(), scope.slice())) return false;
+            }
+            list.shown[index] = rowValues(reference, &list.works[index], &list.rollups[index], self.now, row, &list.names[index]) catch |err| {
+                if (err == error.CorruptStore) return false;
+                return err;
+            };
+            list.shown[index].read_version = self.version;
+            if (!session_list.validRow(&list.shown[index])) return false;
+        }
+        return true;
     }
 
     pub fn visit(self: *Reading, visitor: anytype) !void {
         if (self.mode == .window) return visitWindow(self.version, &self.scratch.archived, visitor);
         try visitor.head();
         const references = self.refs();
-        for (self.scratch.list.shown[0..references.len]) |*row| try visitor.row(row);
+        for (self.scratch.list.shown[0..self.kept]) |*row| try visitor.row(row);
         var token: [change_ring.Token.max_bytes]u8 = undefined;
         if (self.mode == .changed) {
             const through = self.mode.changed.through;
@@ -517,7 +602,7 @@ pub const Reading = struct {
         }
         const page = &self.scratch.page;
         const since = self.version.format(&token);
-        try visitor.tail(if (page.more) .{ .full = .{ .since = since, .after = page.last, .ceiling = page.maximum.row.?.ceiling } } else .{ .last = .{ .delta = .full, .since = since } });
+        try visitor.tail(if (page.more) .{ .full = .{ .left_out = self.scratch.left_out[0..self.left], .since = since, .after = page.last, .ceiling = page.maximum.row.?.ceiling } } else .{ .last = .{ .left_out = self.scratch.left_out[0..self.left], .delta = .full, .since = since } });
     }
 };
 
@@ -586,17 +671,20 @@ fn idOrder(after: Id, ref: Id) std.math.Order {
 }
 
 const ChangedCandidates = struct {
+    decoded: changed_ancestors.Row = undefined,
     ids: std.AutoHashMapUnmanaged(Id, void) = .empty,
-    failure: ?error{CorruptStore} = null,
+    failed: bool = false,
 
     pub fn visit(self: *ChangedCandidates, row: *const changed_ancestors.Row) bool {
         const ref = row.session_ref.slice();
-        if (ref.len != change_ring.id_bytes or row.cycle) {
-            self.failure = error.CorruptStore;
-            return false;
-        }
+        if (!session_id.valid(ref) or row.cycle) return self.unreadable();
         if (self.ids.count() <= delta_limit) self.ids.putAssumeCapacity(ref[0..change_ring.id_bytes].*, {});
         return self.ids.count() <= delta_limit;
+    }
+
+    pub fn unreadable(self: *ChangedCandidates) bool {
+        self.failed = true;
+        return false;
     }
 
     fn less(_: void, left: Id, right: Id) bool {
@@ -622,14 +710,13 @@ fn clockColumnsSql(comptime session: []const u8) []const u8 {
 
 pub const descendant_work_source = descendantWorkSource();
 fn descendantWorkSource() []const u8 {
-    return "WITH RECURSIVE descendants(origin,root_creator,session_ref,workspace_digest,workspace) AS (" ++
-        "SELECT session.session_ref,session.creator_ref,session.session_ref,session.workspace_digest,session.workspace FROM session " ++
+    return "WITH RECURSIVE descendants(origin,session_ref,workspace_digest,workspace) AS (" ++
+        "SELECT session.session_ref,session.session_ref,session.workspace_digest,session.workspace FROM session " ++
         "WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR (session.workspace_digest=?10 AND session.workspace=?9))" ++ archive_membership.filterSql("session", "?11") ++
-        " UNION SELECT parent.origin,parent.root_creator,session.session_ref,session.workspace_digest,session.workspace FROM descendants parent CROSS JOIN session @index(session_creator) " ++
+        " UNION SELECT parent.origin,session.session_ref,session.workspace_digest,session.workspace FROM descendants parent CROSS JOIN session @index(session_creator) " ++
         "ON session.creator_ref=parent.session_ref AND session.workspace_digest=parent.workspace_digest AND session.workspace=parent.workspace " ++
         "WHERE 1=1" ++ archive_membership.filterSql("session", "?11") ++ ") " ++
-        "SELECT member.origin,work_session.session_ref,work_session.created_at," ++ clockColumnsSql("work_session.session_ref") ++
-        ",(member.root_creator IS NOT NULL AND member.session_ref=member.root_creator) AS cycle," ++
+        "SELECT member.origin,work_session.session_ref,work_session.created_at," ++ nextPositionSql("work_session.session_ref") ++ " AS next_position," ++ clockColumnsSql("work_session.session_ref") ++ "," ++
         report_domain.workColumns() ++ " " ++
         "FROM descendants member CROSS JOIN session work_session ON work_session.session_ref=member.session_ref " ++
         report_domain.work_joins ++ "WHERE member.session_ref<>member.origin";
@@ -653,10 +740,10 @@ pub const descendant_work = rsql.Read(.{
         origin: SessionText,
         session_ref: SessionText,
         created_at: rsql.Positive,
+        next_position: rsql.Positive,
         clock_started_at: ?rsql.Positive,
         clock_approval_entered_at: ?rsql.Positive,
         clock_approval_left_at: ?rsql.Positive,
-        cycle: bool,
     }),
     .cardinality = .each,
     .compound = true,
@@ -691,18 +778,18 @@ const SubtreeFold = struct {
     roots: []const change_ring.Id = &.{},
     totals: []Rollup = &.{},
     now_ms: u64 = 0,
-    failure: ?error{ CorruptStore, ActionReadFailed } = null,
 
     pub fn visit(self: *SubtreeFold, row: *const descendant_work.Row) bool {
-        self.fold(row) catch |err| {
-            self.failure = err;
-            return false;
-        };
+        self.fold(row) catch {};
+        return true;
+    }
+
+    pub fn unreadable(_: *SubtreeFold) bool {
         return true;
     }
 
     fn fold(self: *SubtreeFold, row: *const descendant_work.Row) error{ CorruptStore, ActionReadFailed }!void {
-        if (row.origin.slice().len != change_ring.id_bytes or row.session_ref.slice().len != change_ring.id_bytes or row.cycle) return error.CorruptStore;
+        if (row.origin.slice().len != change_ring.id_bytes or !session_id.valid(row.session_ref.slice())) return error.CorruptStore;
         var index: usize = 0;
         while (index < self.roots.len and !std.mem.eql(u8, row.origin.slice(), &self.roots[index])) : (index += 1) {}
         if (index == self.roots.len) return error.CorruptStore;
@@ -716,7 +803,12 @@ const SubtreeFold = struct {
     }
 };
 
-const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref,session.workspace,session.provider,session.model," ++ tool_set.currentNamesSql("session", false) ++ " AS tools,session.permission_mode,session.label,session.created_at,session.revision,coalesce((SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref),(SELECT max(entry.session_position) FROM conversation_entry entry WHERE entry.session_ref=session.session_ref)+1,1) AS next_position," ++
+fn nextPositionSql(comptime session: []const u8) []const u8 {
+    return "coalesce((SELECT state.next_position FROM session_state state WHERE state.session_ref=" ++ session ++ ")," ++
+        "(SELECT max(entry.session_position) FROM conversation_entry entry WHERE entry.session_ref=" ++ session ++ ")+1,1)";
+}
+
+const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref,session.workspace,session.provider,session.model," ++ tool_set.currentNamesSql("session", false) ++ " AS tools,session.permission_mode,session.label,session.created_at,session.revision," ++ nextPositionSql("session.session_ref") ++ " AS next_position," ++
     archive_membership.stateSql("session") ++ " AS archive_state," ++
     "(SELECT pin_command.command_seq FROM command pin_command WHERE pin_command.command_key=session.pin_command_key) AS pin_order," ++
     "(" ++ report_domain.personMessageSql("session.session_ref") ++ ") AS from_person_at," ++
@@ -725,7 +817,7 @@ const settings_columns = "session.session_ref,session.archive_seq,session.parent
 const awaiting_join = " LEFT JOIN action_operation awaiting ON awaiting.action_id=(" ++ report_domain.firstApprovalSql("session.session_ref") ++ ") ";
 
 pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.first_pick_columns ++ " FROM session" ++ report_domain.first_admission_join ++
-    report_domain.first_pick_content_join ++ awaiting_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
+    report_domain.first_pick_content_join ++ awaiting_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND session.created_seq>0";
 
 pub const list_rows = rsql.Read(.{
     .sql = page_slots.statement(list_rows_source),
@@ -776,9 +868,11 @@ const ListScratch = struct {
 const ListRows = struct {
     decoded: ListRow = undefined,
     rows: [session_list.session_list_page_size]ListRow = undefined,
+    into: []ListRow = &.{},
     slots: page_slots.PageSlots(error{CorruptStore}) = .{},
 
-    fn queue(rows: *ListRows, a: anytype, references: []const change_ring.Id) error{CorruptStore}!void {
+    fn queue(rows: *ListRows, a: anytype, references: []const change_ring.Id, from: usize) error{CorruptStore}!void {
+        rows.into = rows.rows[from..];
         try rows.slots.bind(null, references);
         if (rows.slots.args()) |args| a.readEach(list_rows, args, std.math.maxInt(u64), rows);
     }
@@ -788,7 +882,11 @@ const ListRows = struct {
     }
 
     fn take(rows: *ListRows, row: *const ListRow) error{CorruptStore}!void {
-        rows.rows[try rows.slots.slotOf(row.session_ref.slice())] = row.*;
+        rows.into[try rows.slots.slotOf(row.session_ref.slice())] = row.*;
+    }
+
+    pub fn unreadable(rows: *ListRows) bool {
+        return rows.slots.keep(error.CorruptStore);
     }
 
     fn finish(rows: *const ListRows) error{CorruptStore}!void {

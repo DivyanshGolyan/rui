@@ -51,6 +51,7 @@ pub fn PageSlots(comptime Failure: type) type {
                 const ref: []const u8 = if (field) |name| @field(item, name) else item;
                 slot.* = RefSlot.from(ref) catch return error.CorruptStore;
             }
+            if (refs.len != 0) @memset(self.refs[refs.len..], self.refs[0]);
         }
 
         pub fn args(self: *const Self) ?Args {
@@ -114,7 +115,7 @@ fn expectMatchesOwnSlots() !void {
         try slots.bind(null, &refs);
         const bound = slots.args().?;
         inline for (@typeInfo(Args).@"struct".field_names, 0..) |name, index| {
-            const want: []const u8 = if (index < count) &refs[index] else "";
+            const want: []const u8 = if (index < count) &refs[index] else &refs[0];
             try std.testing.expectEqualStrings(want, @field(bound, name).slice());
         }
         var index: usize = count;
