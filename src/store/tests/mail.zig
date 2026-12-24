@@ -2159,7 +2159,7 @@ const Independent = struct {
             unit.attach(wake.sender());
         }
         for (&self.loops, db.lanes()) |*loop, *lane| {
-            loop.* = .init(db, lane, .{}, files);
+            loop.init(db, lane, .{}, files);
         }
     }
 

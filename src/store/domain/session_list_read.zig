@@ -636,7 +636,7 @@ pub fn readSessionList(a: anytype, request: *const session_list.ListSessions, sc
 pub const delta_limit = 256;
 
 pub const changed_ancestors_source = "WITH RECURSIVE ancestors(origin,session_ref,creator_ref,depth) AS (" ++
-    "SELECT seed.session_ref,session.session_ref,session.creator_ref,1 FROM session JOIN session seed ON seed.creator_ref=session.session_ref " ++
+    "SELECT @ordered seed.session_ref,session.session_ref,session.creator_ref,1 FROM session seed @mysql_primary(session_ref) JOIN session ON session.session_ref=seed.creator_ref " ++
     "WHERE seed.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR session.workspace=?9)" ++ archive_membership.filterSql("session", "?10") ++
     " UNION ALL SELECT child.origin,session.session_ref,session.creator_ref,child.depth+1 FROM session JOIN ancestors child ON child.creator_ref=session.session_ref " ++
     "WHERE child.depth<" ++ std.fmt.comptimePrint("{d}", .{delta_limit}) ++ " AND (?9 IS NULL OR session.workspace=?9)" ++ archive_membership.filterSql("session", "?10") ++ ") " ++
@@ -724,14 +724,14 @@ fn clockColumnsSql(comptime session: []const u8) []const u8 {
 pub const descendant_work_source = descendantWorkSource();
 fn descendantWorkSource() []const u8 {
     return "WITH RECURSIVE descendants(origin,session_ref,workspace_digest,workspace) AS (" ++
-        "SELECT session.session_ref,session.session_ref,session.workspace_digest,session.workspace FROM session " ++
+        "SELECT session.session_ref,session.session_ref,session.workspace_digest,session.workspace FROM session @mysql_primary(session_ref) " ++
         "WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR (session.workspace_digest=?10 AND session.workspace=?9))" ++ archive_membership.filterSql("session", "?11") ++
         " UNION SELECT parent.origin,session.session_ref,session.workspace_digest,session.workspace FROM descendants parent CROSS JOIN session @index(session_creator) " ++
         "ON session.creator_ref=parent.session_ref AND session.workspace_digest=parent.workspace_digest AND session.workspace=parent.workspace " ++
         "WHERE 1=1" ++ archive_membership.filterSql("session", "?11") ++ ") " ++
-        "SELECT member.origin,work_session.session_ref,work_session.created_at," ++ nextPositionSql("work_session.session_ref") ++ " AS next_position," ++ clockColumnsSql("work_session.session_ref") ++ "," ++
+        "SELECT @ordered member.origin,work_session.session_ref,work_session.created_at," ++ nextPositionSql("work_session.session_ref") ++ " AS next_position," ++ clockColumnsSql("work_session.session_ref") ++ "," ++
         report_domain.workColumns() ++ " " ++
-        "FROM descendants member CROSS JOIN session work_session ON work_session.session_ref=member.session_ref " ++
+        "FROM descendants member CROSS JOIN session work_session @mysql_primary(session_ref) ON work_session.session_ref=member.session_ref " ++
         report_domain.work_joins ++ "WHERE member.session_ref<>member.origin";
 }
 pub const descendant_work = rsql.Read(.{
@@ -829,7 +829,7 @@ const settings_columns = "session.session_ref,session.archive_seq,session.parent
 
 const awaiting_join = " LEFT JOIN action_operation awaiting ON awaiting.action_id=(" ++ report_domain.firstApprovalSql("session.session_ref") ++ ") ";
 
-pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.first_pick_columns ++ " FROM session" ++ report_domain.first_admission_join ++
+pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.first_pick_columns ++ " FROM session @mysql_primary(session_ref)" ++ report_domain.first_admission_join ++
     report_domain.first_pick_content_join ++ awaiting_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND session.created_seq>0";
 
 pub const list_rows = rsql.Read(.{

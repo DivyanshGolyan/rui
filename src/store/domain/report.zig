@@ -747,7 +747,7 @@ pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.
 
 pub const work_rows_source = workRowsSource();
 fn workRowsSource() []const u8 {
-    return "SELECT work_session.session_ref AS work_ref," ++ workColumns() ++ " FROM session work_session " ++ work_joins ++
+    return "SELECT work_session.session_ref AS work_ref," ++ workColumns() ++ " FROM session work_session @mysql_primary(session_ref) " ++ work_joins ++
         "WHERE work_session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
 }
 pub const work_rows = rsql.Read(.{

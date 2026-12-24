@@ -254,6 +254,17 @@ def main():
             assert limited_url.encode() not in out + err and limited_password.encode() not in out + err
             released()
             assert admission_snapshot() == before, f"limited login {privileges} changed durable state"
+        lanes = int(sql(f"SELECT COUNT(*) FROM {database}.store_lane"))
+        if lanes > 1:
+            for limit in ("MAX_USER_CONNECTIONS", "MAX_CONNECTIONS_PER_HOUR"):
+                crowded, crowded_password = "rui_full_" + secrets.token_hex(6), secrets.token_hex(24)
+                limited_logins.append((crowded, "SELECT, INSERT, UPDATE"))
+                sql(f"CREATE USER '{crowded}'@'localhost' IDENTIFIED BY '{crowded_password}' WITH {limit} {lanes - 1};"
+                    f"GRANT SELECT, INSERT, UPDATE ON {database}.* TO '{crowded}'@'localhost'")
+                crowded_url = f"mysql://{crowded}:{crowded_password}@{quote(socket, safe='')}/{database}"
+                full = frame_host.refusal(launch(dict(good, store={"mysql": {"url": {"value": crowded_url}}})), [crowded_password])
+                assert full["code"] == "mysql_unreachable" and limit in full["message"], full
+                released()
         host = launch(good)
         assert ready(host) == store_id, "a Host restart changed the durable Store id"
         close(host)
@@ -272,23 +283,28 @@ def main():
         assert ready(host) == store_id, "the Store id changed across a Host restart"
         assert frame_host.post(sock, "inspect-session", request)["session"]["reference"] == session
         private(host)
-        def sole_owner():
-            connection = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'")
-            assert connection.isdecimal(), f"expected one Host connection, got {connection.splitlines()}"
+        def connections():
+            held = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'").splitlines()
             owner = sql(f"SELECT IS_USED_LOCK('{database}')")
-            assert owner == connection, f"Host connection {connection} does not own the Store lock: {owner!r}"
-            return connection
+            return held if len(held) == lanes and owner in held else None
 
-        connection = sole_owner()
-        sql(f"KILL CONNECTION {connection}")
+        def kill(held):
+            return ";".join(f"KILL CONNECTION {connection}" for connection in held)
+
+        killed = connections()
+        assert killed, "the Host does not hold one connection for each lane, with the Store lock on one of them"
+        sql(kill(killed))
         def served():
             with contextlib.suppress(OSError, AssertionError):
                 return frame_host.post(sock, "inspect-session", request)["session"]["reference"] == session
             return False
         host_process.wait_for(served, "the Host to serve again after its MySQL connection was killed", timeout=10)
         assert host.poll() is None, f"a lost connection ended the Host: {frame_host.output(host)!r}"
-        replacement = sole_owner()
-        assert replacement != connection, "the Host did not replace its killed MySQL connection"
+        def replaced():
+            held = connections()
+            return held if held and not set(held) & set(killed) else None
+
+        replacements = host_process.wait_for(replaced, "the Host to replace every killed MySQL connection", timeout=10)
 
         def expect_fenced(child):
             code = child.wait(timeout=20)
@@ -301,14 +317,14 @@ def main():
             released()
 
         advance = f"UPDATE {database}.store SET epoch=epoch+1 WHERE slot=1"
-        sql(f"LOCK TABLES {database}.store WRITE;{advance};KILL CONNECTION {replacement};UNLOCK TABLES")
+        sql(f"LOCK TABLES {database}.store WRITE;{advance};{kill(replacements)};UNLOCK TABLES")
         with contextlib.suppress(OSError, AssertionError):
             frame_host.post(sock, "inspect-session", request)
         expect_fenced(host)
 
         host = launch(good)
         assert ready(host) == store_id
-        sole_owner()
+        assert connections(), "the restarted Host does not hold one connection for each lane"
         sql(advance)
         with contextlib.suppress(OSError, AssertionError):
             frame_host.post(sock, "configure", dict(create, key="mysql-epoch-probe"))

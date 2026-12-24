@@ -397,6 +397,7 @@ pub fn restoreStatistics(storage: *Store, comptime table: []const u8) !void {
     defer mutex.unlock(std.testing.io);
     try use(storage);
     try run("ALTER TABLE " ++ table ++ default_statistics);
+    try analyze("ANALYZE TABLE " ++ table);
 }
 
 pub const ActivityTables = struct {
@@ -4045,14 +4046,11 @@ fn proveMessageOrder(order: MessageOrder, drop: Drop) !void {
         try std.testing.expect(if (first) unit.settlement == .committed_but_fenced else unit.settlement == .durable);
     } else {
         if (drop == .after_commit) {
-            while (unit.phase != .reclaiming) {
-                try std.testing.expect(!unit.advance());
-                unit.awaitForTesting();
-            }
+            try holdLoss(&unit);
             unit.stop();
             try std.testing.expect(!submission.loan.returned());
         }
-        try finishIndependent(&unit);
+        try recoverLoss(&unit);
     }
     try submission.loan.result;
     try std.testing.expectEqual(if (drop == .before_commit) store_core.TicketState.redone else .durable, storage.ticketState(ticket));
@@ -4101,11 +4099,9 @@ test "store.mysql independent lane proves or replaces a ticket on either side of
             }
             try std.testing.expectEqual(1, unit.retained.unresolved().len);
             state.testing_drop = .before_commit;
-            while (unit.phase != .reclaiming) {
-                try std.testing.expect(!unit.advance());
-                unit.awaitForTesting();
-            }
+            try holdLoss(&unit);
             state.testing_drop = .next_pass;
+            state.testing_hold_recovery = false;
         }
         while (!unit.advance()) unit.awaitForTesting();
         if (drop == .before_commit) try std.testing.expectEqual(initial + 3, state.testing_shape.reconnects);
@@ -6223,17 +6219,14 @@ test "store.mysql independent reclaim holds the veto across two losses and leave
         if (both) right.testing_drop = .after_commit;
         try b.settleAction(settleLaneItem(pair.actions[1], "right"), false);
         try a.settleAction(settleLaneItem(pair.actions[0], "left"), false);
-        while (a.phase != .reclaiming) {
-            try std.testing.expect(!a.advance());
-            if (a.phase == .running or a.phase == .closing) a.awaitForTesting();
-        }
+        try holdLoss(&a);
         try std.testing.expect(storage.redoPending());
         try finishIndependent(&b);
         try std.testing.expectEqual(both, right_id != right.connection_id);
         try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(b.retained.ticket.?));
         try std.testing.expect(storage.redoPending());
         if (!both) left.testing_drop = .before_commit;
-        try finishIndependent(&a);
+        try recoverLoss(&a);
         try std.testing.expectEqual(@as(u64, if (both) 1 else 2), left.testing_shape.reconnects);
         try std.testing.expect(!storage.redoPending() and !storage.isFenced());
         try action_tests.expectResolution(&storage, pair.actions[0].action_id, "succeeded", "left");
@@ -6304,11 +6297,17 @@ fn queueRecoveryTool(storage: *Store, tmp: *std.testing.TmpDir, home: u8, compti
     }});
 }
 
-fn awaitToolLoss(unit: *LaneUnit) !void {
+fn holdLoss(unit: *LaneUnit) !void {
+    engineOf(unit.lane).mysql.state.testing_hold_recovery = true;
     while (unit.phase != .reclaiming) {
         try std.testing.expect(!unit.advance());
         if (unit.phase != .reclaiming) unit.awaitForTesting();
     }
+}
+
+fn recoverLoss(unit: *LaneUnit) !void {
+    engineOf(unit.lane).mysql.state.testing_hold_recovery = false;
+    try finishIndependent(unit);
 }
 
 test "store.mysql independent core and MCP writes prove or replay while the sibling commits and shared task discovery survives loss" {
@@ -6353,12 +6352,12 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
         .binding = remote,
         .handle = .{ .server = "docs", .task_id = "page-42", .ttl_ms = 60000, .poll_interval_ms = 500 },
     } } });
-    try awaitToolLoss(lost);
+    try holdLoss(lost);
     const ticket = lost.retained.ticket.?;
     try finishIndependent(sibling);
     try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(sibling.retained.ticket.?));
     try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
-    try finishIndependent(lost);
+    try recoverLoss(lost);
     try core.completion().core_done;
     try mcp.completion().mcp_hand;
     try std.testing.expectEqual(if (drop == .before_commit) store_core.TicketState.redone else .durable, storage.ticketState(ticket));
@@ -6368,9 +6367,9 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
     var page: [2]@import("domain/action_task.zig").Open = undefined;
     engineOf(core.lane).mysql.state.testing_drop = .next_pass;
     _ = try core.submit(.{ .mcp_tasks = .{ .after = 0, .out = &page } });
-    try awaitToolLoss(&core);
+    try holdLoss(&core);
     try surveyIndependent(&mcp);
-    try finishIndependent(&core);
+    try recoverLoss(&core);
     try std.testing.expectEqual(1, try core.completion().mcp_tasks);
     try std.testing.expectEqualDeep(remote, page[0].binding);
     try std.testing.expectEqualStrings("docs", page[0].server.slice());

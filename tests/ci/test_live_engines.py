@@ -179,7 +179,7 @@ class LeaseTest(unittest.TestCase):
                     pass
 
     def test_every_external_consumer_holds_the_shared_lease(self):
-        for filename in ("host_status_integration.py", "settings_mysql_integration.py"):
+        for filename in ("host_status_integration.py", "mysql_loss_integration.py", "settings_mysql_integration.py"):
             source = (ROOT / "tests/integration" / filename).read_text()
             self.assertIn("with live_engines.mysql_lease(os.environ):", source)
 

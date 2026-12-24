@@ -45,6 +45,7 @@ pub const Error = error{
 pub const OpenError = Error || mysql.OptionsError || tls.ContextError || error{
     LoginRefused,
     ServerRefused,
+    ConnectionLimit,
     ConnectFailed,
     HostNotFound,
     InvalidHost,
@@ -1003,7 +1004,11 @@ pub fn accessDenied(code: u16) bool {
     };
 }
 
-fn loginError(code: u16, login_sent: bool) error{ LoginRefused, ServerRefused } {
+fn loginError(code: u16, login_sent: bool) error{ LoginRefused, ServerRefused, ConnectionLimit } {
+    switch (code) {
+        1040, 1203, 1226 => return error.ConnectionLimit,
+        else => {},
+    }
     if (!login_sent) return error.ServerRefused;
     if (accessDenied(code)) return error.LoginRefused;
     return switch (code) {
@@ -1278,7 +1283,7 @@ test "a refused login reports the server's error and closes" {
 test "handshake server errors distinguish connection refusals from login refusals" {
     const Case = struct { code: u16, login_sent: bool, expected: OpenError };
     const cases = [_]Case{
-        .{ .code = 1040, .login_sent = false, .expected = error.ServerRefused },
+        .{ .code = 1040, .login_sent = false, .expected = error.ConnectionLimit },
         .{ .code = 1045, .login_sent = false, .expected = error.ServerRefused },
         .{ .code = 1142, .login_sent = false, .expected = error.ServerRefused },
         .{ .code = 1143, .login_sent = false, .expected = error.ServerRefused },
@@ -1291,7 +1296,9 @@ test "handshake server errors distinguish connection refusals from login refusal
         .{ .code = 1251, .login_sent = true, .expected = error.LoginRefused },
         .{ .code = 1524, .login_sent = true, .expected = error.LoginRefused },
         .{ .code = 1130, .login_sent = true, .expected = error.LoginRefused },
-        .{ .code = 1040, .login_sent = true, .expected = error.ServerRefused },
+        .{ .code = 1040, .login_sent = true, .expected = error.ConnectionLimit },
+        .{ .code = 1203, .login_sent = true, .expected = error.ConnectionLimit },
+        .{ .code = 1226, .login_sent = true, .expected = error.ConnectionLimit },
         .{ .code = 1129, .login_sent = true, .expected = error.ServerRefused },
         .{ .code = 1105, .login_sent = true, .expected = error.ServerRefused },
     };
