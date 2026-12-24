@@ -288,31 +288,33 @@ test "exhausted retry recovery skips a damaged Session and ends another Session'
                 "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
                 "DELETE FROM session WHERE session_ref=?1",
                 "DELETE FROM turn WHERE session_ref=?1",
-            }) |damage| {
-                errdefer std.debug.print("damage: {s}\n", .{damage});
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                if (store_testing.refusesDamage(&storage, damage)) continue;
-                var sessions: [2]@import("../../change_ring.zig").Id = undefined;
-                inline for (.{ "damaged", "healthy" }, &sessions) |name, *id| {
-                    const session = try configureTestSession(&storage, name ++ "-config");
-                    id.* = session.slice()[0..id.len].*;
-                    try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-message", id, "lost");
-                    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                    try std.testing.expect(try storage.claimModelAuthRefresh(binding));
-                    for (1..retry_policy.maximum_attempts) |_| _ = (try shared.admitRetryForTesting(&storage)).?;
-                }
-                Oracle.damaged = sessions[0];
-                defer Oracle.damaged = null;
-                try store_testing.handDelete(&storage, damage, .{&sessions[0]});
-                try std.testing.expect(try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
-                try std.testing.expect(!try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
-                try std.testing.expect(!storage.isFenced());
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='retry_exhausted'", .{&sessions[1]}));
+            }) |damage| try check(case, damage);
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8) !void {
+            errdefer std.debug.print("damage: {s}\n", .{damage});
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (store_testing.refusesDamage(&storage, damage)) return;
+            var sessions: [2]@import("../../change_ring.zig").Id = undefined;
+            inline for (.{ "damaged", "healthy" }, &sessions) |name, *id| {
+                const session = try configureTestSession(&storage, name ++ "-config");
+                id.* = session.slice()[0..id.len].*;
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-message", id, "lost");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try std.testing.expect(try storage.claimModelAuthRefresh(binding));
+                for (1..retry_policy.maximum_attempts) |_| _ = (try shared.admitRetryForTesting(&storage)).?;
             }
+            Oracle.damaged = sessions[0];
+            defer Oracle.damaged = null;
+            try store_testing.handDelete(&storage, damage, .{&sessions[0]});
+            try std.testing.expect(try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
+            try std.testing.expect(!try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='retry_exhausted'", .{&sessions[1]}));
         }
     }.run);
 }
