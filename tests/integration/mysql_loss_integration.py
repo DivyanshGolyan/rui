@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import socket
 import ssl
 import subprocess
@@ -20,6 +21,7 @@ from urllib.parse import quote, urlsplit
 
 import h2_fixture
 import host_process
+import live_engines
 import model_fixture
 import os_semantics
 
@@ -455,8 +457,6 @@ def run_case(binary, lanes, moment, certs, url, client, upstream):
 
 
 def main():
-    native = tuple(os.environ.get(name) for name in ("RUI_MYSQL_URL", "RUI_MYSQL_CLIENT", "RUI_MYSQL_SOCKET"))
-    host_process.enter()
     parser = argparse.ArgumentParser(description=__doc__)
     for lanes in LANES:
         parser.add_argument(f"--rui-{lanes}", type=Path)
@@ -469,8 +469,11 @@ def main():
         parser.error("fence cases require --rui-1")
     if args.moment in MULTI and not (args.rui_2 or args.rui_4):
         parser.error("multi-lane cases require --rui-2 or --rui-4")
-    if not all(native):
-        parser.error("run this fixture under mysql_native.py run")
+    socket_path, password = (os.environ.get(name) for name in live_engines.MYSQL_START[:2])
+    if not socket_path or not password:
+        assert "mysql" not in os.environ.get(live_engines.REQUIRE, "").split(","), "CI required MySQL but did not supply it"
+        print("MySQL connection loss: skipped (no RUI_TEST_MYSQL_* server)")
+        return
     started = time.monotonic()
     failed = []
     with tempfile.TemporaryDirectory() as folder:
@@ -478,6 +481,12 @@ def main():
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", certs / "key",
                         "-out", certs / "cert", "-days", "1", "-subj", "/CN=localhost", "-addext",
                         "subjectAltName=DNS:localhost"], capture_output=True, check=True)
+        login = certs / "client.cnf"
+        login.touch(mode=0o600)
+        login.write_text(f'[client]\nuser=root\npassword="{password}"\nsocket="{socket_path}"\n')
+        client = os.environ.get("RUI_MYSQL_CLIENT") or shlex.join(
+            ["mysql", f"--defaults-extra-file={login}", "--batch", "--skip-column-names"])
+        native = f"mysql://root:{password}@localhost/", client, socket_path
         for lanes, binary in binaries:
             for moment in ([args.moment] if args.moment else MOMENTS):
                 if moment in MULTI and lanes == 1:
@@ -497,4 +506,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    host_process.enter()
+    with live_engines.mysql_lease(os.environ):
+        main()

@@ -135,7 +135,7 @@ const store_migrations = @import("../src/store/migrations.zig");
 pub const schema_version: u32 = store_migrations.baseline + store_migrations.steps.len;
 
 var cohort_width: ?u8 = null;
-var store_lanes: ?u8 = null;
+pub var store_lanes: ?u8 = null;
 var metrics_prefix: ?[]const u8 = null;
 var rsql_collect: ?bool = null;
 

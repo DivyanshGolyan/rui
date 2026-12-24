@@ -461,6 +461,11 @@ pub fn build(b: *std.Build) void {
     const settings_step = b.step("settings-integration", "Run SQLite and MySQL settings documents: readiness, safe credentials, ownership and stdin liveness");
     settings_step.dependOn(&settings_integration.step);
     settings_step.dependOn(&mysql_settings_integration.step);
+    const mysql_loss_integration = screen_module.screenCommand(b, screen, &.{"python3"});
+    mysql_loss_integration.addFileArg(b.path("tests/integration/mysql_loss_integration.py"));
+    mysql_loss_integration.addArg(b.fmt("--rui-{d}", .{product.store_lanes.?}));
+    mysql_loss_integration.addFileArg(release_safe);
+    settings_step.dependOn(&mysql_loss_integration.step);
 
     const ts_client = b.addSystemCommand(&.{"python3"});
     ts_client.addFileArg(b.path("tests/integration/host_process.py"));

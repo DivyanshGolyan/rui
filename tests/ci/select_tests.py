@@ -96,7 +96,7 @@ FIXTURES = {
     "preference-policy-integration": ((I + "preference_policy_integration.py",), (I + "preference_policy.zig",), ()),
     "mysql-wire-integration": ((I + "mysql_wire_integration.py",), (), ()),
     "skills-integration": ((I + "skills_integration.py",), (), ()),
-    "settings-integration": ((I + "settings_integration.py", I + "settings_mysql_integration.py", I + "settings_fixture.py", I + "typescript_configure_fixture.py", I + "store_rounds_cases.py", I + "attached_creation_cases.py"), (I + "mysql_launch_admin.zig",), ()),
+    "settings-integration": ((I + "settings_integration.py", I + "settings_mysql_integration.py", I + "mysql_loss_integration.py", I + "settings_fixture.py", I + "typescript_configure_fixture.py", I + "store_rounds_cases.py", I + "attached_creation_cases.py"), (I + "mysql_launch_admin.zig",), ()),
     "ts-client": ((I + "host_process.py", "clients/ts/test/settings-host.test.ts", "clients/ts/test/mcp-stdio-host.test.ts"), (), ()),
     "pause-socket-test": ((I + "pause_socket_test.py", I + "pause_client.py"), ("src/pause_socket_fixture.zig",), ("src/testing/pause.zig", "src/testing/pause_socket.zig")),
     "request-wait-integration": ((I + "request_wait_integration.py", I + "attached_creation_cases.py"), (), ()),
