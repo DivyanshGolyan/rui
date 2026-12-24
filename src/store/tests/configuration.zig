@@ -31,15 +31,20 @@ test "a negative content id in saved settings reads as damage" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
-            inline for (.{ "instructions_id", "output_schema_id", "compaction_instructions_id", "metadata_id" }) |column| {
-                errdefer std.debug.print("column: {s}\n", .{column});
+            inline for (.{
+                "UPDATE session SET instructions_content_id=-1 WHERE session_ref=?1",
+                "UPDATE session SET output_schema_content_id=-1 WHERE session_ref=?1",
+                "UPDATE session_revision SET compaction_instructions_content_id=-1 WHERE session_ref=?1",
+                "UPDATE session_revision SET metadata_content_id=-1 WHERE session_ref=?1",
+            }) |damage| {
+                errdefer std.debug.print("damage: {s}\n", .{damage});
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const session = try configureTestSession(&storage, "damaged");
-                try store_testing.handDelete(&storage, "UPDATE session SET " ++ column ++ "=-1 WHERE session_ref=?1", .{session.slice()});
+                try store_testing.handDelete(&storage, damage, .{session.slice()});
                 try std.testing.expectError(error.CorruptStore, store_core.readSessionForTesting(&storage, session.slice()));
             }
         }
