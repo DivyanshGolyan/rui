@@ -6,6 +6,7 @@ const store_path = @import("store_path.zig");
 const workspace_path = @import("workspace_path.zig");
 const change_ring = @import("change_ring.zig");
 const cli_value = @import("cli_value.zig");
+const ToolsField = @import("command_input.zig").ToolsField;
 const connection = @import("connection.zig");
 const session_work = @import("session_work.zig");
 const content_value = @import("content_value.zig");
@@ -104,6 +105,7 @@ pub const RowText = struct {
 
 pub fn validRow(row: *const Row) bool {
     if (connection.Name.parse(row.provider.slice()) == null) return false;
+    _ = ToolsField.of(row.tools) catch return false;
     return validFields(row, .{ .reference = row.reference, .parent = row.parent, .creator = row.creator, .workspace = row.workspace, .model = row.model, .label = row.label });
 }
 
