@@ -238,8 +238,8 @@ class OpenPrTest(unittest.TestCase):
                     self.assertEqual(target, "main")
                     if path.endswith("/pulls/9"):
                         return dict(draft, commits=1)
-                    if "/pulls/9/commits?" in path:
-                        return [] if status == "unreadable" else [{"sha": head}]
+                    if f"/compare/main...{head}?" in path:
+                        return {"commits": [] if status == "unreadable" else [{"sha": head}]}
                     if "/commits/" in path:
                         return [{"number": n, "merged_at": "today", "head": {"sha": str(n)}} for n in (7, 8)]
                     self.assertIn("/compare/", path)

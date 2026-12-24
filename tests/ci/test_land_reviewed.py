@@ -73,8 +73,8 @@ class LandReviewedTest(unittest.TestCase):
             return {"total_count": 1, "jobs": [self.job]}
         if f"/commits/{HEAD}/check-runs?" in path:
             return {"total_count": 1 + len(self.other), "check_runs": [self.check, *self.other]}
-        if "/pulls/7/commits?" in path:
-            return [{"sha": HEAD}]
+        if f"/compare/main...{HEAD}?" in path:
+            return {"commits": [{"sha": HEAD}]}
         if f"/commits/{HEAD}/pulls?" in path:
             return [self.pr]
         self.fail(path)
@@ -230,18 +230,20 @@ class LandReviewedTest(unittest.TestCase):
                           {"number": 5, "merged_at": "2026-12-07T10:00:00Z", "head": {"sha": "p5"}}],
                    "c2": [{"number": 7, "merged_at": None, "head": {"sha": "h7"}},
                           {"number": 4, "merged_at": "2026-12-07T09:00:00Z", "head": {"sha": "p4"}}]}
+        listed = [{"sha": "c1"}, *({"sha": f"own{n}"} for n in range(300)), {"sha": "c2"}]
         for contained, missing in (({"p5", "p4"}, []), ({"p4"}, [5]), (set(), [4, 5])):
             with self.subTest(contained=contained):
                 def api(method, path):
-                    if path.startswith("repos/DivyanshGolyan/rui/pulls/7/commits?"):
-                        return [{"sha": "c1"}, {"sha": "c2"}] if "page=1" in path else []
+                    if path.startswith("repos/DivyanshGolyan/rui/compare/main...c2?"):
+                        page = int(path.rsplit("=", 1)[1])
+                        return {"commits": listed[(page - 1) * 100:page * 100]}
                     if "/commits/" in path:
-                        return commits[path.rsplit("/", 2)[1]]
+                        return commits.get(path.rsplit("/", 2)[1], [])
                     base = path.rsplit("/", 1)[1].split("...")[0]
                     return {"status": "ahead" if base in contained else "diverged"}
-                self.assertEqual(land_reviewed.missing_parents(api, {"number": 7, "head": {"sha": "c2"}, "commits": 2}), missing)
-        lone = lambda method, path: [{"sha": "c1"}] if "/pulls/7/commits?" in path else [{"number": 7, "merged_at": None}]
-        self.assertEqual(land_reviewed.missing_parents(lone, {"number": 7, "head": {"sha": "c1"}, "commits": 1}), [])
+                self.assertEqual(land_reviewed.missing_parents(api, {"number": 7, "base": {"ref": "main"}, "head": {"sha": "c2"}, "commits": len(listed)}), missing)
+        lone = lambda method, path: {"commits": [{"sha": "c1"}]} if "/compare/main...c1?" in path else [{"number": 7, "merged_at": None}]
+        self.assertEqual(land_reviewed.missing_parents(lone, {"number": 7, "base": {"ref": "main"}, "head": {"sha": "c1"}, "commits": 1}), [])
 
 
 if __name__ == "__main__":
