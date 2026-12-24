@@ -1,14 +1,13 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { open, readFile, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { createFxAgent } from "libfx";
-import { local } from "libfx/durable-local";
+import { createFxEngine, FxFencedError } from "libfx";
 
 const { values: flags } = parseArgs({
 	options: {
@@ -36,10 +35,10 @@ const lines = (input, receive) => createInterface({ input, crlfDelay: Infinity }
 
 const MAX_OUTPUT_BYTES = 30_000;
 
-function shell({ command }, { context, signal }) {
+function shell(cwd, command, signal) {
 	return new Promise((done, reject) => {
 		const child = spawn("/bin/bash", ["-c", command], {
-			cwd: context.cwd,
+			cwd,
 			detached: true,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
@@ -74,21 +73,21 @@ const parameters = (...names) => ({
 	additionalProperties: false,
 });
 
-const tools = [
+const toolsIn = (cwd) => [
 	{
 		name: "shell",
 		description: "Run a bash command in the working directory.",
 		inputSchema: parameters("command"),
 		idempotent: false,
 		writes: true,
-		execute: shell,
+		execute: ({ command }, { signal }) => shell(cwd, command, signal),
 	},
 	{
 		name: "read_file",
 		description: "Read a text file.",
 		inputSchema: parameters("path"),
 		idempotent: true,
-		execute: ({ path }, { context, signal }) => readFile(resolve(context.cwd, path), { encoding: "utf8", signal }),
+		execute: ({ path }, { signal }) => readFile(resolve(cwd, path), { encoding: "utf8", signal }),
 	},
 	{
 		name: "edit_file",
@@ -96,8 +95,8 @@ const tools = [
 		inputSchema: parameters("path", "old_string", "new_string"),
 		idempotent: false,
 		writes: true,
-		async execute({ path, old_string, new_string }, { context, signal }) {
-			const file = resolve(context.cwd, path);
+		async execute({ path, old_string, new_string }, { signal }) {
+			const file = resolve(cwd, path);
 			const parts = (await readFile(file, { encoding: "utf8", signal })).split(old_string);
 			if (parts.length !== 2) throw new Error(`old_string occurs ${parts.length - 1} times in ${path}`);
 			await writeFile(file, parts.join(new_string), { signal });
@@ -106,51 +105,68 @@ const tools = [
 	},
 ];
 
+async function fileStore(path) {
+	const file = await open(path, "ax");
+	let head = null;
+	let records = 0;
+	return {
+		load: async () => ({}),
+		async append({ expected, data }) {
+			if (expected !== head) throw new FxFencedError(`expected ${expected}, head ${head}`);
+			const length = Buffer.alloc(4);
+			length.writeUInt32LE(data.length);
+			await file.appendFile(Buffer.concat([length, data]));
+			head = String(++records);
+			return { cursor: head };
+		},
+		close: () => file.close(),
+	};
+}
+
 function work(name) {
 	if (config.ca_file) {
 		tls.setDefaultCACertificates([...tls.getCACertificates("default"), readFileSync(config.ca_file, "utf8")]);
 	}
-	const sessions = new Map();
+	const conversations = new Map();
 	let turns = 0;
 	const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+	const fatalEvents = new Set(["transport.retry", "transport.error", "journal.error"]);
 
-	const fatalEvents = new Set([
-		"transport.retry",
-		"transport.error",
-		"session.error",
-		"session.fenced",
-		"session.refused",
-		"ui.error",
-		"journal.error",
-		"checkpoint.error",
-	]);
-
-	const agent = createFxAgent({
-		provider: {
-			name: "benchmark",
-			baseUrl: config.model_url.replace(/\/chat\/completions$/, ""),
-			models: { [config.model]: { contextWindow: 1_000_000, supportsToolUse: true } },
-		},
-		model: config.model,
-		backend: "native",
-		durability: local({ dir: join(config.state_dir, "sessions", name) }),
-		tools,
-		onEvent(event) {
-			if (fatalEvents.has(event.type) || (event.type === "transport.response" && event.status !== 200)) fail(new Error(JSON.stringify(event)));
-		},
-	});
-
-	async function open(index) {
-		const id = await agent.newSessionId();
-		sessions.set(index, agent.session(id, { context: { cwd: resolve(config.work_dir, `agent-${index}`) } }));
+	async function openAgent(index) {
+		const store = await fileStore(join(config.state_dir, `agent-${index}.records`));
+		const engine = await createFxEngine({
+			provider: {
+				name: "benchmark",
+				baseUrl: config.model_url.replace(/\/chat\/completions$/, ""),
+				models: { [config.model]: { contextWindow: 1_000_000, supportsToolUse: true } },
+			},
+			model: config.model,
+			backend: "native",
+			persistence: store,
+			tools: toolsIn(resolve(config.work_dir, `agent-${index}`)),
+			onEvent(event) {
+				if (fatalEvents.has(event.type) || (event.type === "transport.response" && event.status !== 200)) {
+					fail(new Error(JSON.stringify(event)));
+				}
+			},
+		});
+		conversations.set(index, { engine, store });
 		send({ type: "opened", agent: index });
 	}
 
+	async function run(queued) {
+		const turn = await queued;
+		for await (const _ of turn);
+		return turn.result;
+	}
+
 	async function submit({ agent: index, turn, text }) {
-		let prompted;
+		let result;
 		try {
-			prompted = sessions.get(index).prompt(text);
-			await prompted.accepted;
+			const queued = conversations.get(index).engine.followUp(text);
+			result = run(queued);
+			result.catch(() => {});
+			await queued.accepted;
 		} catch (error) {
 			send({ type: "error", agent: index, turn, reason: String(error?.message ?? error) });
 			return;
@@ -158,8 +174,8 @@ function work(name) {
 		send({ type: "accepted", agent: index, turn });
 		let reason;
 		try {
-			const { stopReason, error } = await prompted.result;
-			if (stopReason !== "end_turn") reason = [stopReason, error?.message].filter(Boolean).join(": ");
+			const { stopReason } = await result;
+			if (stopReason !== "end_turn") reason = stopReason;
 		} catch (error) {
 			reason = String(error?.message ?? error);
 		}
@@ -168,16 +184,21 @@ function work(name) {
 	}
 
 	async function finish() {
-		await agent.close();
+		await Promise.all(
+			[...conversations.values()].map(async ({ engine, store }) => {
+				await engine.close();
+				await store.close();
+			}),
+		);
 		const { user, system } = process.cpuUsage();
-		const stats = { type: "stats", agents: sessions.size, turns, cpu_us: user + system, rss: process.memoryUsage.rss() };
+		const stats = { type: "stats", agents: conversations.size, turns, cpu_us: user + system, rss: process.memoryUsage.rss() };
 		process.stdout.write(`${JSON.stringify(stats)}\n`, () => process.exit(0));
 	}
 
 	let finishing = false;
 	lines(process.stdin, (line) => {
 		const message = JSON.parse(line);
-		if (message.type === "open") open(message.agent).catch(fail);
+		if (message.type === "open") openAgent(message.agent).catch(fail);
 		else if (message.type === "submit") submit(message).catch(fail);
 		else if (message.type === "finish") {
 			finishing = true;
