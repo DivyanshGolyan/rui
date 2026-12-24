@@ -15,6 +15,7 @@ const execution_owner = @import("execution_owner.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
 const HostDiagnostics = @import("HostDiagnostics.zig");
 const store_module = @import("store.zig");
+const self_checks = @import("store/self_checks.zig");
 
 const Store = store_module.Store;
 const testing = store_module.testing;
@@ -1159,6 +1160,8 @@ const Sweep = struct {
     variants: []const Variant,
 
     fn init(sweep: *Sweep, variants: []const Variant, names: ?[]const []const u8) !void {
+        self_checks.testing_on = false;
+        errdefer self_checks.testing_on = true;
         sweep.memory = .init(gpa);
         errdefer sweep.memory.deinit();
         sweep.variants = variants;
@@ -1187,6 +1190,7 @@ const Sweep = struct {
     }
 
     fn deinit(sweep: *Sweep) void {
+        self_checks.testing_on = true;
         sweep.provider.stop();
         sweep.tmp.cleanup();
         sweep.memory.deinit();

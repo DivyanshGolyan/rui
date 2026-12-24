@@ -961,7 +961,6 @@ pub const SettingsRead = struct {
     repeat: SettingsVisitor(settings_only) = undefined,
     first: bool,
     stored: StoredBoundary = undefined,
-    oracles: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
     ahead: ?ReadAhead = null,
 
     pub fn init(view: *RequestPage, out: *HistoricalSettings, selector: *const Bounded(store_path.max_bytes)) SettingsRead {
@@ -973,7 +972,6 @@ pub const SettingsRead = struct {
 
     pub fn queue(read: *SettingsRead, a: anytype) void {
         const view = read.view;
-        if (@import("builtin").is_test) read.oracles = a.lane.host.testing_oracles;
         if (read.first) {
             read.initial.queue(read, a);
         } else {
@@ -1096,7 +1094,7 @@ pub const SettingsRead = struct {
     fn keepStoredBoundary(read: *SettingsRead) error{CorruptStore}!bool {
         const view = read.view;
         const known = known: {
-            const row = try read.stored.boundary(if (@import("builtin").is_test) read.oracles else false) orelse break :known false;
+            const row = try read.stored.boundary() orelse break :known false;
             try keepOutputBoundary(view, &row, requestBinding(read.out), .oracle);
             break :known view.compound_inputs != null and read.stored.declaresKnown(view.tool_set_id, declarationAnchor(keysOf(view)));
         };
@@ -1489,8 +1487,8 @@ const StoredBoundary = struct {
     declarable: u64,
     previous_position: ?u64,
 
-    fn boundary(stored: *const StoredBoundary, checked: bool) error{CorruptStore}!?Boundary {
-        if (checked and stored.oracle_base != if (stored.operation_id) |id| id.get() else null) return error.CorruptStore;
+    fn boundary(stored: *const StoredBoundary) error{CorruptStore}!?Boundary {
+        if (@import("../self_checks.zig").enabled() and stored.oracle_base != if (stored.operation_id) |id| id.get() else null) return error.CorruptStore;
         if (stored.stored_base != 0 and stored.operation_id == null) return null;
         var out: Boundary = undefined;
         inline for (@typeInfo(Boundary).@"struct".field_names) |name| {
@@ -1559,7 +1557,7 @@ fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.
     const parts_before = if (row.first_parts) |first| first != 0 and first < row.admission_position.get() else true;
     view.compound_inputs = switch (compound) {
         .read => row.compound_inputs,
-        .oracle => if (parts_before) null else if (row.compound_inputs) return error.CorruptStore else false,
+        .oracle => if (parts_before) null else if (@import("../self_checks.zig").enabled() and row.compound_inputs) return error.CorruptStore else false,
     };
     view.output_boundary = row.admission_position.get();
     view.selected_base = if (row.operation_id) |id| id.get() else 0;

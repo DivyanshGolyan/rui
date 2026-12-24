@@ -163,9 +163,9 @@ pub const Offered = struct {
         return std.hash.Wyhash.hash(rules, std.mem.sliceAsBytes(&ids)) >> 1 | 1;
     }
 
-    pub fn decided(sets: Offered, stored_key: u64, stored_set: u64, oracle_stale: bool, checked: bool) error{CorruptStore}!?u64 {
+    pub fn decided(sets: Offered, stored_key: u64, stored_set: u64, oracle_stale: bool) error{CorruptStore}!?u64 {
         if (stored_set == 0 or stored_key != sets.key()) return null;
-        if (checked and oracle_stale == (stored_set == sets.loaded orelse sets.allowed)) return error.CorruptStore;
+        if (@import("../self_checks.zig").enabled() and oracle_stale == (stored_set == sets.loaded orelse sets.allowed)) return error.CorruptStore;
         return stored_set;
     }
 };
