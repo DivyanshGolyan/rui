@@ -227,15 +227,6 @@ test "only writes to what a Session's readiness reads move it" {
     inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesReadiness(case.sql));
 }
 
-pub const session_heads = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,state.detail," ++ @import("model_admission.zig").brokenTurnSql("s.session_ref") ++ " AS broken " ++
-        "FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
-    .Args = Named,
-    .Row = HeadRow,
-    .cardinality = .each,
-});
-
 pub fn readinessOf(importing: bool, head: session_state.State) readiness_rule.Session {
     return .{
         .provider = null,
@@ -244,24 +235,6 @@ pub fn readinessOf(importing: bool, head: session_state.State) readiness_rule.Se
         .turn = if (head.turn) |turn| turn.facts else null,
     };
 }
-
-pub const HeadRow = struct {
-    session_ref: Ref,
-    provider: connection.Name,
-    importing: bool,
-    detail: ?Bounded(session_state.detail.max_bytes),
-    broken: bool,
-
-    pub fn stored(row: *const HeadRow) ?session_state.State {
-        if (row.broken) return null;
-        const text = if (row.detail) |*text| text else return null;
-        return session_state.detail.decode(text.slice());
-    }
-
-    pub fn session(row: *const HeadRow, head: session_state.State) readiness_rule.Session {
-        return readinessOf(row.importing, head);
-    }
-};
 
 pub const SessionRow = struct {
     session_ref: Ref,

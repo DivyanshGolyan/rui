@@ -1699,10 +1699,6 @@ pub const SessionListPage = struct {
             targets[count] = row.reference.slice();
             count += 1;
         }
-        for (page.omitted()) |*reference| {
-            targets[count] = reference.slice();
-            count += 1;
-        }
         return targets[0..count];
     }
 
@@ -1714,7 +1710,7 @@ pub const SessionListPage = struct {
     }
 };
 
-test "stopping every Session stops the listed ones with work and every one the list left out" {
+test "stopping every Session selects the listed ones with work and none the list left out" {
     var page: SessionListPage = .{ .count = 2, .left_out = .{ .count = 1 } };
     for (page.rows[0..2], [_][]const u8{ "aaaaaa", "bbbbbb" }, [_]bool{ false, true }) |*row, reference, stop| {
         row.* = .{};
@@ -1724,9 +1720,8 @@ test "stopping every Session stops the listed ones with work and every one the l
     try page.left_out.values[0].value.set("cccccc");
     var targets: [protocol.session_list_page_size][]const u8 = undefined;
     const stopped = page.stopTargets(&targets);
-    try std.testing.expectEqual(2, stopped.len);
+    try std.testing.expectEqual(1, stopped.len);
     try std.testing.expectEqualStrings("bbbbbb", stopped[0]);
-    try std.testing.expectEqualStrings("cccccc", stopped[1]);
 }
 
 pub const ArchivedWindowPage = struct {

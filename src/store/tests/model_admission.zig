@@ -10,6 +10,7 @@ const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
 const change_ring = @import("../../change_ring.zig");
+const session_facts = @import("../domain/session_facts.zig");
 const ready_set = @import("../../ready_set.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const tool_defs = @import("../../tools.zig");
@@ -285,6 +286,8 @@ test "a survey leaves out a Session a commit wrote when its open Turn's facts di
                 _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
                 try store_testing.withoutForeignKeys(&storage, edit, .{session.slice()});
                 storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+                session_facts.HeadOracle.damaged = session.slice()[0..@sizeOf(change_ring.Id)].*;
+                defer session_facts.HeadOracle.damaged = null;
                 try submitTestMessage(&storage, &tmp, "written-more", "written-more", session.slice(), "more");
                 try expectNoModelWork(&storage);
             }
