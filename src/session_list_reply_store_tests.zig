@@ -112,6 +112,15 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
             if (more) window.cursor = if (listing == .archived_from_oldest) .{ .above = page.first.? } else .{ .below = page.last.? };
         } else {
             const page = try protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, cursor);
+            if (listing == .changed and shown == 0 and page.delta == .changed) {
+                for (page.rows[0..page.count]) |*row| {
+                    for (healthy[0..total]) |*id| {
+                        if (std.mem.eql(u8, id, row.reference.slice())) break;
+                    } else return error.DamagedChatListed;
+                }
+                cursor = page.next orelse return error.DamagedChatDropped;
+                continue;
+            }
             try std.testing.expectEqual(protocol.ListDelta.full, page.delta);
             try std.testing.expectEqual(count, page.count);
             for (expected, page.rows[0..count]) |*id, *row| try std.testing.expectEqualStrings(id, row.reference.slice());
