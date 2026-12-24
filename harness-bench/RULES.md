@@ -62,6 +62,7 @@ A run with wrong files scores zero.
 
 99 in 100 and one second are choices, not facts about users.
 Results therefore show every level, and say whether the order changes at half a second or two seconds.
+A level that was stopped early has no result for two seconds.
 We also publish the share of model calls a harness made, out of those the plan allows when a harness adds no delay at all.
 
 ## What is published

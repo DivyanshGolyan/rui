@@ -396,7 +396,7 @@ class Run:
     def judged(self, measured, rows, begin, end):
         current = self.current
         memory = self.memory()
-        judgement = verdict.judge(measured, rows, memory, size=self.size)
+        judgement = verdict.judge(measured, rows, memory, size=self.size, window_ns=self.header['window_ns'])
         return {'level': current['level'], 'agents': current['agents'], **judgement, 'memory': memory,
                 **level_rates(measured, begin, end), 'pressure': pressure_of(begin, end),
                 'begin_ns': measured['begin_ns'], 'end_ns': measured['end_ns'], 'health': measured.get('health')}

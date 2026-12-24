@@ -155,6 +155,14 @@ class JudgeTest(unittest.TestCase):
         verdict = judge(measured(), calls([.7] * 48), memory())
         self.assertEqual(verdict['sensitivity'], {'delay_s': {.5: False, 1.0: True, 2.0: True}})
 
+    def test_a_window_stopped_early_says_nothing_about_a_longer_limit(self):
+        made = measured()
+        window = made['end_ns'] - made['begin_ns']
+        for longer, limits in ((0, [.5, 1.0, 2.0]), (1, [.5, 1.0])):
+            with self.subTest(longer=longer):
+                verdict = judge(made, calls([1.5] * 48), memory(), window_ns=window + longer)
+                self.assertEqual(verdict['sensitivity'], {'delay_s': {limit: limit == 2.0 for limit in limits}})
+
     def test_calls_per_agent_counts_the_agents_that_made_none(self):
         rows = [call(110), call(111), call(112, agent=1), call(99, agent=1), call(113, kind='message', agent=2)]
         verdict = judge(measured(agents=3), rows, memory())

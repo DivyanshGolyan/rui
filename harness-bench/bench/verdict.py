@@ -31,7 +31,7 @@ def calls_per_agent(agents, rows, begin_ns, end_ns):
     return {'min': min(counts), 'max': max(counts), **distribution(counts)}
 
 
-def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
+def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE, window_ns=0):
     begin, end = measured['begin_ns'], measured['end_ns']
     delays, overlaps = step_delays(rows, begin, end)
     steps = [one for kind in delays.values() for one in kind]
@@ -40,6 +40,7 @@ def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
     ideal = measured['ideal_calls']
     share = measured['calls'] / ideal if ideal > 0 else None
     health = measured.get('health')
+    stopped_early = end - begin < window_ns
     invalid = []
     if not health:
         invalid = ['the level records no generator health']
@@ -64,7 +65,8 @@ def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
         invalid, share, delay, by_kind = [], None, None, dict.fromkeys(by_kind)
     found = {} if invalid else failures(DELAY_S)
     sensitivity = {} if invalid else {
-        'delay_s': {value: not failures(value) for value in DELAY_SENSITIVITY_S}}
+        'delay_s': {value: not failures(value) for value in DELAY_SENSITIVITY_S
+                    if value <= DELAY_S or not stopped_early}}
     failed = [rule for rule in RULES if rule in found]
     return {'outcome': 'invalid' if invalid else 'fail' if failed else 'pass', 'failed': failed,
             'reasons': invalid or [found[rule] for rule in failed], 'calls': measured['calls'], 'ideal_calls': ideal,
