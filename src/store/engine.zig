@@ -328,10 +328,12 @@ pub const Engine = union(Kind) {
     }
 
     pub inline fn nextRow(e: *Engine, statement: ?Statement) Failure!bool {
-        return switch (e.*) {
+        const row = try switch (e.*) {
             .sqlite => Sqlite.nextRow(statement),
             .mysql => |*s| s.nextRow(),
         };
+        if (@import("builtin").is_test) @import("neighbours.zig").rows += @intFromBool(row);
+        return row;
     }
 
     pub inline fn decodeRow(e: *Engine, comptime Row: type, statement: ?Statement, row: *Row, heads: ?*rsql.HeadsRead) Failure!void {
@@ -342,10 +344,12 @@ pub const Engine = union(Kind) {
     }
 
     pub inline fn stepWrite(e: *Engine, statement: ?Statement) Failure!u64 {
-        return switch (e.*) {
+        const changed = try switch (e.*) {
             .sqlite => |*s| s.stepWrite(statement),
             .mysql => |*s| s.stepWrite(),
         };
+        if (@import("builtin").is_test) @import("neighbours.zig").rows = changed;
+        return changed;
     }
 
     pub inline fn endStatement(e: *Engine, statement: ?Statement) void {

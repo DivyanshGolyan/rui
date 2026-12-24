@@ -694,7 +694,7 @@ jobs:
           unset TMPDIR
           if [ -n "$RUI_POLICY_TMPDIR" ]; then export TMPDIR="$RUI_POLICY_TMPDIR"; fi
           bash .github/actions/policy/beside.sh -- bash -euo pipefail -c '
-            TMPDIR="$RUI_ACCEPTANCE_TMPDIR" python3 -B tests/ci/run_selected.py "$TARGETS" --in-place --quarantine "$QUARANTINE"
+            TMPDIR="$RUI_ACCEPTANCE_TMPDIR" RUI_QUERY_GROWTH=sqlite python3 -B tests/ci/run_selected.py "$TARGETS" --in-place --quarantine "$QUARANTINE"
             zig build --fetch=all'
           if ! grep -qx 'policy=success' "$GITHUB_OUTPUT"; then
             echo '::error::Policy checks did not pass for the combined build and acceptance.'
@@ -713,6 +713,7 @@ jobs:
           TARGETS: ${{ steps.deep_modules.outputs.remaining || needs.plan.outputs.targets }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_STORE_MYSQL_ONLY: ${{ needs.plan.outputs.pr_mysql_tests }}
+          RUI_QUERY_GROWTH: sqlite
         run: |
           set -euo pipefail
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -1103,6 +1104,7 @@ jobs:
       - name: Run the selected unit roots with the live databases
         timeout-minutes: 45
         env:
+          RUI_QUERY_GROWTH: mysql
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
         run: |

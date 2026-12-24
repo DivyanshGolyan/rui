@@ -1554,6 +1554,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn queueStatement(a: *Self, comptime S: type, args: anytype, runner: Runner, target: @FieldType(Queued, "target")) bool {
+            if (comptime @import("builtin").is_test and (path == .loop or S.kind == .read)) _ = @import("neighbours.zig").Inventory(S.text);
             if (comptime path == .loop and !@import("builtin").is_test) if (comptime rsql.loopError(S)) |message| @compileError(message);
             if (comptime S.kind == .write) a.checkOwners(S, args);
             a.ensureOpen();
@@ -1630,10 +1631,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn named(comptime S: type, comptime step: fn (*Self, *const Queued) Error!void) Runner {
             return &struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
+                    const meter = @import("neighbours.zig");
+                    const before = if (@import("builtin").is_test) try meter.start(&a.lane.engine, entry.statement) else 0;
                     step(a, entry) catch |err| {
                         a.failed_sql = S.sql.ptr;
                         return err;
                     };
+                    if (@import("builtin").is_test) try meter.record(&a.lane.engine, S.text, entry.statement, before);
                 }
             }.run;
         }
