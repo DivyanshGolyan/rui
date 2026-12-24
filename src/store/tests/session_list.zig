@@ -36,7 +36,7 @@ const CommitCounter = struct {
     count: usize = 0,
     fn notify(context: *anyopaque) void {
         const self: *CommitCounter = @ptrCast(@alignCast(context));
-        self.count += 1;
+        _ = @atomicRmw(usize, &self.count, .Add, 1, .release);
     }
 };
 
@@ -165,12 +165,10 @@ test "retry crossings skip missing Session state and publish only the healthy de
             }
             try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
             const baseline = try storage.publishRetryCrossings(0, 0);
-            try std.testing.expectEqual(2, baseline.next);
             const skipped = try storage.publishRetryCrossings(0, 1);
-            try std.testing.expectEqual(baseline.generation, skipped.generation);
+            try std.testing.expectEqual(baseline, skipped);
             const crossing = try storage.publishRetryCrossings(1, 2);
-            try std.testing.expectEqual(baseline.generation + 1, crossing.generation);
-            try std.testing.expectEqual(null, crossing.next);
+            try std.testing.expectEqual(baseline + 1, crossing);
         }
     }.run);
 }
@@ -220,13 +218,12 @@ test "SUI-58 host_retry_work_version" {
             storage.commitSubscriber().store(&counted, .release);
             defer storage.commitSubscriber().store(null, .release);
             const baseline = try storage.publishRetryCrossings(31_000, due - 1);
-            try std.testing.expectEqual(full.since.generation, baseline.generation);
-            try std.testing.expectEqual(@as(?u64, due), baseline.next);
+            try std.testing.expectEqual(full.since.generation, baseline);
             storage.io.vtable = &after;
             try std.testing.expectEqual(@as(usize, 0), commits.count);
             const crossing = try storage.publishRetryCrossings(due - 1, due);
             try std.testing.expectEqual(@as(usize, 0), commits.count);
-            try std.testing.expectEqual(baseline.generation + 1, crossing.generation);
+            try std.testing.expectEqual(baseline + 1, crossing);
             const delta = try TestingListing.read(&storage, &tmp, .{ .since = full.since });
             try std.testing.expectEqual(@as(usize, 1), commits.count);
             try std.testing.expectEqual(protocol.ListDelta.changed, delta.delta);
@@ -237,20 +234,67 @@ test "SUI-58 host_retry_work_version" {
             var request: protocol.ActivityPage = .{};
             try request.session.set(session.slice());
             const activity = try store_core.activityPageForTesting(&storage, request);
-            try std.testing.expectEqual(crossing.generation, activity.work.read_version.generation);
+            try std.testing.expectEqual(crossing, activity.work.read_version.generation);
             try std.testing.expect(activity.work.work.state == .pending);
             try std.testing.expectEqual(@import("../../session_work.zig").Standing.queued, @import("../../session_work.zig").standing(activity.work.work.state, activity.work.work.actions.decide != null));
             const unchanged = try storage.publishRetryCrossings(due, due + 1);
-            try std.testing.expectEqual(crossing.generation, unchanged.generation);
+            try std.testing.expectEqual(crossing, unchanged);
             storage.io.vtable = &before;
             const reversed = try storage.publishRetryCrossings(due + 1, due - 1);
-            try std.testing.expectEqual(unchanged.generation + 1, reversed.generation);
-            try std.testing.expectEqual(@as(?u64, due), reversed.next);
+            try std.testing.expectEqual(unchanged + 1, reversed);
             const reverse_delta = try TestingListing.read(&storage, &tmp, .{ .since = delta.since });
             try reverse_delta.expectReferences(&.{session.slice()[0..change_ring.id_bytes].*});
             var reversed_row = try testingListRow(&storage, &tmp, session.slice());
             defer reversed_row.deinit();
             try std.testing.expectEqualStrings("retrying", reversed_row.get(&.{ "work", "state", "kind" }).string);
+        }
+    }.run);
+}
+
+test "a lane publishing a retry crossing proves it for line subscribers with no later write" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const Unit = @import("../lane_unit.zig").Unit;
+            const Wake = @import("../../DispatchWake.zig");
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "crossing-config");
+            try submitTestMessage(&storage, &tmp, "crossing-input", "crossing-message", session.slice(), "retry");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+            const due = try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call WHERE resolution_code IS NULL", .{});
+            try storage.settle();
+            var wake = try Wake.init();
+            defer wake.deinit();
+            var registration: Store.DispatchRegistration = undefined;
+            storage.attachDispatch(&registration, storage.lanes(), wake.sender());
+            defer storage.detachDispatch(&registration);
+            var unit: Unit = .{ .lane = storage.bindTo(&binding.session) };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+                unit.detach();
+            }
+            try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } }));
+            while (!unit.advance()) unit.awaitForTesting();
+            try unit.completion().survey;
+            var commits: CommitCounter = .{};
+            var counted: store_core.CommitSubscriber = .{ .context = &commits, .notify = CommitCounter.notify };
+            storage.commitSubscriber().store(&counted, .release);
+            defer storage.commitSubscriber().store(null, .release);
+            const before = storage.commitGeneration();
+            var clock: Unit.Crossings = .{};
+            try std.testing.expect(try unit.publishDue(&clock, due));
+            while (!unit.advance()) unit.awaitForTesting();
+            try unit.completion().survey;
+            try std.testing.expectEqual(before + 1, storage.commitGeneration());
+            while (@atomicLoad(usize, &commits.count, .acquire) == 0) try std.Thread.yield();
+            try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
+            try std.testing.expectEqual(@as(usize, 1), commits.count);
         }
     }.run);
 }
@@ -350,7 +394,7 @@ test "a since listing answers only the Sessions changed since its token, or ever
                 try std.testing.expectEqual(storage.commit_generation.load(.acquire), restarted.since.generation);
             }
             {
-                const deferral = storage.queue().deferOnThisThread();
+                const deferral = storage.queue().groupForTesting();
                 defer deferral.end();
                 _ = try Change.configure(&storage, &commands, &ids[0], workspace);
             }

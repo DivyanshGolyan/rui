@@ -260,6 +260,14 @@ pub fn admitted(gate: connection_pause.Gate) ready_set.Providers {
     return out;
 }
 
+pub fn heldProviders(gate: connection_pause.Gate) ready_set.Providers {
+    var out: ready_set.Providers = .empty;
+    for (gate.served.items(), 0..) |entry, position| {
+        if (gate.served.route(entry.name.slice()) != .unserved and gate.pauses.holds(entry.name.slice())) out.set(position);
+    }
+    return out;
+}
+
 pub fn openLanes(capacity: action_domain.Capacity) ready_set.Lanes {
     const work = capacity.workInput();
     var out: ready_set.Lanes = .empty;

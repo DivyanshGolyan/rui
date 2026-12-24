@@ -54,7 +54,6 @@ pub const Hooks = struct {
     retention_removal: bool = false,
     inspection_reply: Hold = .{},
     control_gate: ?ControlGate = null,
-    suppress_first_control_hint: bool = false,
     observe_allowance: bool = false,
     phase_trace: bool = false,
     pause_fd: if (test_pause.enabled) ?c_int else void = if (test_pause.enabled) null else {},
@@ -202,7 +201,6 @@ pub const Tuning = struct {
         hooks.bash_reclaim_gate_path = parsed.get("test-bash-cleanup-gate-path");
         const control_gate_keys = parsed.get("test-control-gate-keys");
         const control_gate_path = parsed.get("test-control-gate-path");
-        if (parsed.has("test-suppress-first-control-hint")) hooks.suppress_first_control_hint = true;
         if (parsed.has("test-sqlite-diagnostics")) hooks.sqlite_diagnostics = true;
         if (parsed.has("test-sqlite-cache-spill-off")) limits.sqlite_cache_spill = false;
         if (try parsed.number(u32, "test-sqlite-cache-kib")) |kib| limits.sqlite_cache_kib = kib;
@@ -305,13 +303,11 @@ pub const Lifecycle = struct {
     io: std.Io,
     lease: *platform.StoreLease,
     phase: std.atomic.Value(Phase) = .init(.open),
-    controls_changed: std.atomic.Value(bool) = .init(false),
     turns_paused: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(Stop) = .init(.unasked),
     drain_until_ns: std.atomic.Value(u64) = .init(0),
     homes_started: std.Io.Event = .unset,
     dispatch_wake: DispatchWake = .{},
-    testing_wait: if (@import("builtin").is_test) ?struct { context: *anyopaque, run: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     intake_wake: ?std.posix.fd_t = null,
     local_gate: store_module.Store.LaunchGate = .{},
     diagnostics: ?*HostDiagnostics = null,
@@ -504,12 +500,7 @@ pub const Lifecycle = struct {
     }
 
     pub fn storeFailure(self: *Lifecycle, store: *store_module.Store, phase: []const u8, err: anyerror) void {
-        switch (err) {
-            error.StoreFenced, error.StoreConnectionLost, error.GroupRolledBack, error.CanonicalRollbackFailed, error.CanonicalStoreFailure => {
-                if (store.queue().defers() and store.lanes().len == 1 and store.redoPending()) return;
-            },
-            else => {},
-        }
+        _ = store;
         self.fenceDispatch(phase, err);
     }
 
@@ -545,18 +536,6 @@ pub const Lifecycle = struct {
         if (self.intake_wake) |fd| _ = std.c.write(fd, "x", 1);
     }
 
-    pub fn noteControlsChanged(self: *Lifecycle) void {
-        self.controls_changed.store(true, .release);
-    }
-
-    pub fn takeControlsChanged(self: *Lifecycle) bool {
-        return self.controls_changed.swap(false, .acq_rel);
-    }
-
-    pub fn controlsChangedPending(self: *const Lifecycle) bool {
-        return self.controls_changed.load(.acquire);
-    }
-
     pub fn setTurnsPaused(self: *Lifecycle, paused: bool) void {
         self.turns_paused.store(paused, .release);
     }
@@ -566,7 +545,6 @@ pub const Lifecycle = struct {
     }
 
     pub fn awaitHomes(self: *Lifecycle, storage: *store_module.Store) !void {
-        if (storage.lanes().len == 1) return;
         self.homes_started.waitUncancelable(self.io);
         for (storage.lanes()) |*lane| if (!lane.acceptsClients()) return error.MultiLaneDispatchUnavailable;
     }
@@ -588,7 +566,6 @@ pub const Lifecycle = struct {
     }
 
     pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32, waiting: []const *store_module.Store.WaitingLane) void {
-        if (comptime @import("builtin").is_test) if (self.testing_wait) |hook| return hook.run(hook.context);
         store_module.Store.awaitDispatch(waiting, self.dispatch_wake.waitUntil(DispatchWake.afterMs(timeout_ms)));
     }
 
@@ -614,7 +591,6 @@ pub const Probes = struct {
     trace_sequence: u64 = 0,
     trace_lost: std.atomic.Value(bool) = .init(false),
     observation: ?TestObservation = null,
-    control_hint_suppressed: std.atomic.Value(bool) = .init(false),
     last_unprocessed_completions: ?u64 = null,
 
     pub fn init(io: std.Io, hooks: Hooks) Probes {
@@ -765,10 +741,6 @@ pub const Probes = struct {
         }
         self.last_unprocessed_completions = count;
         return true;
-    }
-
-    pub fn suppressFirstControlHint(self: *Probes) bool {
-        return self.hooks.suppress_first_control_hint and !self.control_hint_suppressed.swap(true, .acq_rel);
     }
 
     fn holdRetryRecovery(self: *Probes) ?[]const u8 {

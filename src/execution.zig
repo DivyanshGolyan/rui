@@ -1,3 +1,4 @@
+const store_slice = @import("store_slice.zig");
 const std = @import("std");
 const attempt = @import("attempt.zig");
 const model_timing = @import("model_timing.zig");
@@ -592,19 +593,40 @@ pub const CustodyPool = struct {
     }
 
     pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp) ?attempt.ActionAttemptBinding {
+        return self.nextBackgroundFor(observed, null);
+    }
+
+    pub fn nextBackgroundFor(self: *CustodyPool, observed: std.Io.Clock.Timestamp, home: ?store_slice.Home) ?attempt.ActionAttemptBinding {
         const reserver = self.reserverOnly();
-        while (reserver.started.first.index()) |index| {
+        var next = reserver.started.first;
+        while (next.index()) |index| {
+            next = self.records.usable()[index].started_link.next;
             const record = &self.records.usable()[index];
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire) or record.background_checked) {
                 Started.remove(&reserver.started, self.records.usable(), index);
                 continue;
             }
             if (observed.durationTo(record.background_due.?).raw.nanoseconds > 0) return null;
+            if (home) |target| if (!target.owns(&record.binding.action.session)) continue;
             Started.remove(&reserver.started, self.records.usable(), index);
             record.background_checked = true;
             return record.binding.action;
         }
         return null;
+    }
+
+    pub fn backgroundWaitMs(self: *CustodyPool, scanned: std.Io.Clock.Timestamp, now: std.Io.Clock.Timestamp, limit: u64) u64 {
+        var next = self.reserverOnly().started.first;
+        while (next.index()) |index| {
+            const record = &self.records.usable()[index];
+            next = record.started_link.next;
+            const due = record.background_due.?;
+            if (scanned.durationTo(due).raw.nanoseconds <= 0) continue;
+            const remaining = now.durationTo(due).raw.nanoseconds;
+            if (remaining <= 0) return 0;
+            return @intCast(@min(limit, @divFloor(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+        }
+        return limit;
     }
 
     fn linkDue(self: *CustodyPool, index: usize) void {
@@ -1543,8 +1565,13 @@ test "background checks come due in due order, whatever the launch order, record
         try pool.consumeLaunchAuthority(tokens[launch.index], .{ .action = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = launch.index } }, at(@intCast(order * 10)), launch.after);
     }
     try std.testing.expect(pool.claimTerminalDelivery(tokens[1]));
+    try std.testing.expectEqual(1, pool.backgroundWaitMs(at(49), at(49), 25));
+    try std.testing.expectEqual(0, pool.backgroundWaitMs(at(49), at(50), 25));
+    try std.testing.expectEqual(25, pool.backgroundWaitMs(at(50), at(51), 25));
+    const owner = store_slice.home("abcdef", 2);
+    try std.testing.expect(pool.nextBackgroundFor(at(50), .{ .index = 1 - owner, .count = 2 }) == null);
     try std.testing.expect(pool.nextBackgroundDue(at(49)) == null);
-    try std.testing.expectEqual(@as(u64, 0), pool.nextBackgroundDue(at(50)).?.action_id);
+    try std.testing.expectEqual(@as(u64, 0), pool.nextBackgroundFor(at(50), .{ .index = owner, .count = 2 }).?.action_id);
     try std.testing.expect(pool.nextBackgroundDue(at(99)) == null);
     try std.testing.expectEqual(@as(u64, 3), pool.nextBackgroundDue(at(125)).?.action_id);
     try std.testing.expect(pool.nextBackgroundDue(at(125)) == null);

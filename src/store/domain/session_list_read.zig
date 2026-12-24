@@ -160,19 +160,6 @@ const retry_crossings = rsql.Read(.{
     .cardinality = .each,
 });
 
-const next_retry_crossing = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) " ++
-        "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
-        "JOIN session_state state ON state.session_ref=o.session_ref " ++
-        "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
-        " AND o.retry_due_at_ms>?1 " ++
-        "ORDER BY o.retry_due_at_ms LIMIT 1",
-    .Args = struct { after: u64 },
-    .Row = struct { retry_due_at_ms: u64 },
-    .cardinality = .optional,
-});
-
 pub const RetryCrossings = struct {
     touched: change_ring.Touched = .{},
     corrupt: bool = false,
@@ -197,13 +184,10 @@ pub const RetryCrossings = struct {
     }
 };
 
-pub fn retryCrossings(a: anytype, from: u64, now: u64, crossings: *RetryCrossings) !?u64 {
-    var next: next_retry_crossing.Result = null;
+pub fn retryCrossings(a: anytype, from: u64, now: u64, crossings: *RetryCrossings) !void {
     crossings.queue(a, from, now);
-    a.read(next_retry_crossing, .{ .after = now }, &next);
     try store_access.runAs(a, error.SessionReadFailed);
     if (crossings.corrupt) return error.CorruptStore;
-    return if (next) |row| row.retry_due_at_ms else null;
 }
 
 test "retry crossings publish a commit only when a Session crossed its deadline" {

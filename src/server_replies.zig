@@ -210,23 +210,8 @@ pub const Client = struct {
             else => {},
         }
         const result = request.collect() catch |err| {
-            if (err == error.MultiLaneDispatchUnavailable) return err;
-            switch (prepared.request.*) {
-                .read_result => return replies.resultError(reply, err),
-                .read_action => return replies.actionError(reply, err),
-                .read_action_arguments, .read_action_call_id => return replies.actionContentError(reply, prepared.request.* == .read_action_call_id, err),
-
-                .action_publish => return replies.publicationFailed(reply, err),
-                .app_call_result => if (err == error.StaleActionAttemptBinding) return replies.answerAppResult(reply, false) else return replies.refuseRead(reply, "app call result", err),
-                .app_call_claim => return replies.refuseRead(reply, "app call claim", err),
-                .inspect_session => |*inspect| {
-                    if (inspect.failed_response != null) return replies.failedResponseRefused(reply, err);
-                    return replies.reportFailure(reply, err);
-                },
-                .configure => if (err == error.SessionNotFound) return client.unknownSession(replies),
-                else => {},
-            }
-            return err;
+            if (err == error.SessionNotFound and prepared.request.* == .configure) return client.unknownSession(replies);
+            return replies.requestFailed(reply, prepared.request, err);
         };
         if (result == .redirected) return;
         switch (prepared.request.*) {
@@ -258,22 +243,25 @@ pub const Client = struct {
             .app_call_result => |*command| return replies.replyAppCallResult(reply, command, request, result),
             .inspect_session => |*inspect| {
                 const session = inspect.session.slice();
-                if (inspect.failed_response) |selection| {
-                    if (result == .start) return request.submitRead(.{ .report = .{
+                switch (inspectStep(inspect, result == .start)) {
+                    .unknown => return replies.requestFailed(reply, prepared.request, error.SessionNotFound),
+                    .read_failed => |selection| return request.submitRead(.{ .report = .{
                         .session = session,
                         .failed = .{ .operation = selection.operation, .attempt = selection.attempt },
-                    } });
-                    const binding = result.report.? catch |err| return replies.failedResponseRefused(reply, err);
-                    return replies.replyFailedResponse(reply, binding, selection.part, prepared.number);
+                    } }),
+                    .answer_failed => |selection| {
+                        const binding = result.report.? catch |err| return replies.failedResponseRefused(reply, err);
+                        return replies.replyFailedResponse(reply, binding, selection.part, prepared.number);
+                    },
+                    .read => |profile| {
+                        const state = try request.arena().create(SessionReportState);
+                        state.begin(replies, prepared.number) catch |err| return replies.reportFailure(reply, err);
+                        client.report = state;
+                        if (profile == .full) return request.submitRead(.{ .report = .{ .session = session, .full = &state.reply } });
+                        return request.inspect(session, &state.reply);
+                    },
+                    .answer => return replies.sendInspection(reply, inspect, client.report.?),
                 }
-                if (result == .start) {
-                    const state = try request.arena().create(SessionReportState);
-                    state.begin(replies, prepared.number) catch |err| return replies.reportFailure(reply, err);
-                    client.report = state;
-                    if (inspect.profile == .full) return request.submitRead(.{ .report = .{ .session = session, .full = &state.reply } });
-                    return request.inspect(session, &state.reply);
-                }
-                return replies.sendInspection(reply, inspect, client.report.?);
             },
             inline .session_stop, .session_archive, .model_interruption, .session_pin, .session_retry, .action_background, .action_stop, .permission_decision => |*command, tag| {
                 const kind = comptime @field(command_spec.CommandKind, @tagName(tag));
@@ -297,6 +285,20 @@ pub const Client = struct {
             },
             else => unreachable,
         }
+    }
+
+    const InspectStep = union(enum) {
+        unknown,
+        read_failed: protocol.FailedResponseExport,
+        answer_failed: protocol.FailedResponseExport,
+        read: protocol.ReportProfile,
+        answer,
+    };
+
+    fn inspectStep(inspect: *const protocol.InspectSession, starting: bool) InspectStep {
+        if (starting and !@import("session_id.zig").valid(inspect.session.slice())) return .unknown;
+        if (inspect.failed_response) |selection| return if (starting) .{ .read_failed = selection } else .{ .answer_failed = selection };
+        return if (starting) .{ .read = inspect.profile } else .answer;
     }
 
     fn configure(client: *Client, replies: *Replies, original: *const wire_request.ConfigureCommand, result: store_module.ClientRequest.Result) !void {
@@ -377,8 +379,10 @@ pub const Replies = struct {
     bash_home: ?[]const u8,
     open_lines: ?*const line_intake.OpenLines,
 
-    pub fn supportsGeneralRequests(self: *const Replies) bool {
-        return self.store.lanes().len <= 1;
+    live: bool = false,
+
+    pub fn serveStore(self: *Replies) void {
+        self.live = true;
     }
 
     fn fenceIfStoreFailed(self: *Replies, phase: []const u8, err: anyerror) void {
@@ -436,8 +440,7 @@ pub const Replies = struct {
         if (prepared.drop == .during_admission and socket_os.shutdown(prepared.socket, std.c.SHUT.RDWR) == .failed) {
             return error.InjectedDisconnectFailed;
         }
-        if (!self.supportsGeneralRequests()) switch (request.*) {
-            .app_call_claim => if (self.store.lanes().len > 1) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
+        if (self.live) switch (request.*) {
             .list_sessions, .observe_command, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content => if (!self.store.crossHomeReady()) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
             .inspect_session => |*inspect| {
                 if (!self.store.acceptsClient("", inspect.session.slice())) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
@@ -497,15 +500,6 @@ pub const Replies = struct {
         }
     }
 
-    fn publishControlHint(self: *Replies, command_key: []const u8) void {
-        if (self.probes.suppressFirstControlHint()) {
-            self.probes.traceSubject("control_hint_suppressed", "command_key", command_key);
-            return;
-        }
-        self.lifecycle.noteControlsChanged();
-        self.probes.traceSubject("control_hint_published", "command_key", command_key);
-    }
-
     const MessageError = store_module.Store.MessageRefusal || error{OutOfMemory};
 
     pub noinline fn submitMessage(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, receipt: ?*@import("creation_receipt.zig").Configuration) MessageError!store_module.MessageReply {
@@ -517,7 +511,8 @@ pub const Replies = struct {
         defer offer.deinit(self.allocator);
         var memory: std.heap.ArenaAllocator = .init(self.allocator);
         defer memory.deinit();
-        const prepared = skill_owner.prepareHostMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, loan) catch |err| switch (err) {
+        const dispatch: store_module.Store.MessageDispatch = if (self.live) .host else .direct;
+        const prepared = skill_owner.prepareHostMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, loan, dispatch) catch |err| switch (err) {
             error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
             else => return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err),
         };
@@ -526,7 +521,7 @@ pub const Replies = struct {
         var install: Install = undefined;
         const committed = install.callback(self.environments, self.allocator, command, offer, &inheritance, memory.allocator()) catch |err|
             return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err);
-        return self.store.submitHostMessage(command, loan, committed, prepared.initial, if (prepared.captured) |*value| value else null, receipt, self.probes.storeFaults(.command));
+        return self.store.submitHostMessage(dispatch, command, loan, committed, prepared.initial, if (prepared.captured) |*value| value else null, receipt, self.probes.storeFaults(.command));
     }
 
     pub noinline fn submitConfigure(self: *Replies, command: *const wire_request.ConfigureCommand, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
@@ -535,7 +530,7 @@ pub const Replies = struct {
         defer memory.deinit();
         var decision: store_module.PresetDecision = undefined;
         const resolved = self.resolvePreset(command, memory.allocator(), &decision) catch |err| return self.configureFailure(err);
-        if (decision.rejection != null) return self.store.configureWithCreationCommittedInto(command, &decision, null, null, self.allocator, null, receipt, self.probes.storeFaults(.command));
+        if (decision.rejection != null) return self.store.configureWithCreationCommittedInto(if (self.live) .host else .direct, command, &decision, null, null, self.allocator, null, receipt, self.probes.storeFaults(.command));
         return self.configureCapturedSkills(resolved, &decision, receipt);
     }
 
@@ -583,7 +578,7 @@ pub const Replies = struct {
             null;
         var inheritance = Install.configured(self.environments, self.allocator, command, memory.allocator()) catch |err| return Replies.configureFailure(self, err);
         defer inheritance.deinit(self.allocator);
-        return self.store.configureWithCreationCommittedInto(command, preset, initial_skills, if (reload_capture) |*value| value else null, self.allocator, inheritance.creationCallback(), receipt, self.probes.storeFaults(.command));
+        return self.store.configureWithCreationCommittedInto(if (self.live) .host else .direct, command, preset, initial_skills, if (reload_capture) |*value| value else null, self.allocator, inheritance.creationCallback(), receipt, self.probes.storeFaults(.command));
     }
 
     fn submitControl(self: *Replies, comptime kind: command_spec.CommandKind, command: *const @FieldType(wire_request.Request, @tagName(kind)), faults: store_module.Faults) host_reply.MutationResult(kind) {
@@ -602,7 +597,7 @@ pub const Replies = struct {
 
     fn mutationAnswer(self: *Replies, allocator: std.mem.Allocator, drop: DropMode, comptime kind: command_spec.CommandKind, subject: host_reply.MutationSubject(kind), result: host_reply.MutationResult(kind)) !?Answer {
         if (result == .infrastructure_failure) {
-            if (!self.supportsGeneralRequests() and !self.store.isFenced()) return try Answer.json(allocator, 503, protocol.max_control_error_response_bytes, .reserved, host_reply.renderStatic, .{ protocol.ErrorType.host_unavailable, "multi_lane_dispatch_unavailable" });
+            if (self.live and !self.store.isFenced()) return try Answer.json(allocator, 503, protocol.max_control_error_response_bytes, .reserved, host_reply.renderStatic, .{ protocol.ErrorType.host_unavailable, "multi_lane_dispatch_unavailable" });
             self.lifecycle.fenceDispatch(command_spec.spec(kind).fence_message, error.CanonicalStoreFailure);
         }
         if (drop == .after_commit and result != .infrastructure_failure and result != .session_damaged) return null;
@@ -617,7 +612,7 @@ pub const Replies = struct {
 
     fn answerControl(self: *Replies, fd: *Reply, drop: DropMode, comptime kind: command_spec.CommandKind, subject: host_reply.MutationSubject(kind), result: host_reply.MutationResult(kind), timing: ControlTiming, key: []const u8) !void {
         comptime std.debug.assert(command_spec.spec(kind).is_control);
-        if (result == .accepted) Replies.publishControlHint(self, key);
+        if (result == .accepted) self.probes.traceSubject("control_accepted", "command_key", key);
         const answer = (try Replies.mutationAnswer(self, server_reply.allocatorOf(fd), drop, kind, subject, result)) orelse return;
         _ = try fd.start(answer, .{ .timing = timing });
     }
@@ -629,7 +624,7 @@ pub const Replies = struct {
     }
 
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
-        if (if (!self.supportsGeneralRequests()) !self.lifecycle.acceptsPreparation() or self.store.isFenced() else !self.lifecycle.launchAllowed()) {
+        if (if (self.live) !self.lifecycle.acceptsPreparation() or self.store.isFenced() else !self.lifecycle.launchAllowed()) {
             const fence = @import("host_fence.zig");
             if (self.lifecycle.retainedCause()) |cause|
                 return replyJson(fd, 503, fence.max_bytes, fence.render, .{ self.lease.paths.store_identity.slice(), self.instance, cause });
@@ -679,7 +674,7 @@ pub const Replies = struct {
     }
 
     noinline fn replyMessage(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "message"), drop: DropMode, client_environment: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
-        if ((command.text.state == .value) == (parts != null)) return error.InvalidMessage;
+        _ = try skill_owner.messageText(command, parts);
         const receipt = if (command.configuration != null) try createUnfilled(self.allocator, @import("creation_receipt.zig").Configuration) else null;
         defer if (receipt) |value| self.allocator.destroy(value);
         const result = Replies.submitMessageInput(self, command, client_environment.?, parts, receipt) catch |err| {
@@ -923,7 +918,7 @@ pub const Replies = struct {
 
     noinline fn replyListSessions(self: *Replies, fd: *Reply, request_value: *@FieldType(wire_request.Request, "list_sessions"), request_number: u64) !void {
         if (request_value.since) |since| {
-            if (self.supportsGeneralRequests() and request_value.changed == null and self.store.notModified(since)) {
+            if (request_value.changed == null and self.store.notModified(since)) {
                 return replyJson(fd, 200, protocol.max_response_bytes, host_reply.renderSessionsNotModified, .{since});
             }
         }
@@ -1160,6 +1155,21 @@ pub const Replies = struct {
         const resolved = reference catch |err| return self.actionContentError(fd, call_id, err);
         const location = self.store.openSessionContent(self.store.bindToRef(command.session.slice()), resolved) catch |err| return Replies.refuseRead(self, fd, phase, err);
         self.deliverContent(fd, .{ .location = location, .start = 0, .stream = true, .public = false });
+    }
+
+    fn requestFailed(self: *Replies, reply: *Reply, request: *const wire_request.Request, err: anyerror) !void {
+        if (err == error.MultiLaneDispatchUnavailable) return err;
+        switch (request.*) {
+            .read_result => self.resultError(reply, err),
+            .read_action => self.actionError(reply, err),
+            .read_action_arguments => self.actionContentError(reply, false, err),
+            .read_action_call_id => self.actionContentError(reply, true, err),
+            .action_publish => return self.publicationFailed(reply, err),
+            .app_call_result => if (err == error.StaleActionAttemptBinding) return self.answerAppResult(reply, false) else self.refuseRead(reply, "app call result", err),
+            .app_call_claim => self.refuseRead(reply, "app call claim", err),
+            .inspect_session => |*inspect| if (inspect.failed_response != null) self.failedResponseRefused(reply, err) else self.reportFailure(reply, err),
+            else => return err,
+        }
     }
 
     fn resultError(self: *Replies, fd: *Reply, err: anyerror) void {
@@ -2171,10 +2181,9 @@ test "configure parent inherits the Host environment only after a fresh creation
     try std.testing.expectEqual(count, environments.len);
 }
 
-test "every accepted control publishes exactly one hint before reply handling" {
+test "every accepted control is traced exactly once before reply handling" {
     const native = @import("posix");
     const Probe = struct {
-        host: *Fixture,
         observation: *TestObservation,
         accepted: bool,
         allocations: usize = 0,
@@ -2187,7 +2196,7 @@ test "every accepted control publishes exactly one hint before reply handling" {
         fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.allocations += 1;
-            self.ordered = self.ordered and self.host.lifecycle.controlsChangedPending() == self.accepted and
+            self.ordered = self.ordered and
                 self.observation.shared.state.load(.acquire) == @as(u64, if (self.accepted) 2 else 0);
             return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
         }
@@ -2247,14 +2256,13 @@ test "every accepted control publishes exactly one hint before reply handling" {
                         else => {},
                     }
                     const accepted = result == .accepted;
-                    var probe: Probe = .{ .host = &host, .observation = &observation, .accepted = accepted };
+                    var probe: Probe = .{ .observation = &observation, .accepted = accepted };
                     var reply: Reply = undefined;
                     reply.init(std.testing.io, probe.allocator(), null);
                     defer reply.deinit();
                     const key = try protocol.Bounded(protocol.max_key_bytes).from("control-domain");
                     const timing = ControlTiming.init(host.probes, host.io, key, @tagName(kind), 1);
                     try Replies.answerControl(&replies, &reply, if (drop) .after_commit else .none, kind, MutationWitness.subject(kind), result, timing, key.slice());
-                    try std.testing.expectEqual(accepted, host.lifecycle.controlsChangedPending());
                     try std.testing.expectEqual(@as(u64, if (accepted) 2 else 0), observation.shared.state.load(.acquire));
                     try std.testing.expect(probe.ordered);
                     const dropped = drop and result != .infrastructure_failure and result != .session_damaged;
@@ -2270,7 +2278,7 @@ test "every accepted control publishes exactly one hint before reply handling" {
                     const count = native.read(descriptors[0], &bytes, bytes.len);
                     if (accepted) {
                         try std.testing.expect(count > 0);
-                        try std.testing.expect(std.mem.indexOf(u8, bytes[0..@intCast(count)], "control_hint_published") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, bytes[0..@intCast(count)], "control_accepted") != null);
                         try std.testing.expect(std.mem.indexOf(u8, bytes[0..@intCast(count)], key.slice()) != null);
                     } else try std.testing.expect(count < 0 and std.posix.errno(count) == .AGAIN);
                 }
@@ -2881,6 +2889,212 @@ test "MCP management refuses a Host without a manager" {
     try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "\"code\":\"mcp_unavailable\"") != null);
 }
 
+test "a serving Host answers a Session list since the current token as not modified" {
+    try UnchangedList.run(&.{ .engine = .sqlite });
+}
+
+test "a serving Host on MySQL answers a Session list since the current token as not modified" {
+    try onMysql(UnchangedList.run, false);
+}
+
+const UnchangedList = struct {
+    fn run(case: *const store_module.testing.Case) !void {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+        var storage: store_module.Store = undefined;
+        try store_module.testing.testingStore(case, &storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        var lease: platform.StoreLease = undefined;
+        lease.paths = .{};
+        try lease.paths.store_identity.set(root);
+        try lease.paths.scratch.set(root);
+        var host: Fixture = .{ .io = io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage, .instance = @splat(0x7e) };
+        var host_parts: TestParts = undefined;
+        var retention = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 1 << 20 }, &.{});
+        host.retention = &retention;
+        host_parts.attach(&host, &lease);
+        var execution_state: execution_owner.Execution = undefined;
+        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        replies.serveStore();
+        var request: wire_request.Request = .{ .list_sessions = .{ .since = .{ .instance = storage.instance, .generation = storage.commitGeneration() } } };
+        var reply: Reply = undefined;
+        reply.init(io, std.testing.allocator, null);
+        defer reply.deinit();
+        try replies.replyListSessions(&reply, &request.list_sessions, 1);
+        const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
+        defer std.testing.allocator.free(wire);
+        try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "\"delta\":\"not_modified\"") != null);
+    }
+};
+
+test "a serving Host answers a command observation after a sibling's commit without reading it" {
+    try SiblingCommit.run(&.{ .engine = .sqlite });
+}
+
+test "a serving Host on MySQL answers a command observation after a sibling's commit without reading it" {
+    try onMysql(SiblingCommit.run, false);
+}
+
+const SiblingCommit = struct {
+    fn run(case: *const store_module.testing.Case) !void {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+        var storage: store_module.Store = undefined;
+        try store_module.testing.testingStore(case, &storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        var configure = try store_module.testingCompleteConfiguration("tier-create", "", root, "model-a");
+        try std.testing.expect(try storage.configure(&configure, .{}) == .accepted);
+        var observed: store_module.Observed = undefined;
+        try storage.observeCommand("tier-create", null, &observed);
+        const first = observed.full.token.?;
+        try configure.key.set("tier-sibling");
+        try std.testing.expect(try storage.configure(&configure, .{}) == .accepted);
+        try storage.settle();
+        var wake = try @import("DispatchWake.zig").init();
+        defer wake.deinit();
+        var unit: store_module.LaneUnit = .{ .lane = storage.testingLane() };
+        unit.attach(wake.sender());
+        defer {
+            unit.stop();
+            unit.detach();
+        }
+        var done: std.atomic.Value(bool) = .init(false);
+        var failed: ?anyerror = null;
+        const reader = try std.Thread.spawn(.{}, observe, .{ &storage, first, &observed, &failed, &done });
+        var reads: usize = 0;
+        while (!done.load(.acquire)) {
+            if (!unit.receive(false)) {
+                try std.Thread.yield();
+                continue;
+            }
+            reads += 1;
+            while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+        }
+        reader.join();
+        if (failed) |err| return err;
+        try std.testing.expectEqual(@as(usize, 0), reads);
+        try std.testing.expect(observed.not_modified.generation > first.generation);
+    }
+
+    fn observe(storage: *store_module.Store, since: @import("change_ring.zig").SessionToken, out: *store_module.Observed, failed: *?anyerror, done: *std.atomic.Value(bool)) void {
+        storage.observeCommand("tier-create", since, out) catch |err| {
+            failed.* = err;
+        };
+        done.store(true, .release);
+    }
+};
+
+test "a serving Host saves the refusal of a command whose Session reference names nothing" {
+    try MissingSession.run(&.{ .engine = .sqlite });
+}
+
+test "a serving Host on MySQL saves the refusal of a command whose Session reference names nothing" {
+    try onMysql(MissingSession.run, false);
+}
+
+const MissingSession = struct {
+    fn notify(_: *anyopaque) void {}
+
+    fn run(case: *const store_module.testing.Case) !void {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+        var storage: store_module.Store = undefined;
+        try store_module.testing.testingStore(case, &storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        var lease: platform.StoreLease = undefined;
+        lease.paths = .{};
+        try lease.paths.store_identity.set(root);
+        try lease.paths.scratch.set(root);
+        var host: Fixture = .{ .io = io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+        var host_parts: TestParts = undefined;
+        host_parts.attach(&host, &lease);
+        var execution_state: execution_owner.Execution = undefined;
+        execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+        var retention = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 8 << 20 }, &.{});
+        host.retention = &retention;
+        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        replies.serveStore();
+        var wake = try @import("DispatchWake.zig").init();
+        defer wake.deinit();
+        var unit: store_module.LaneUnit = .{ .lane = storage.testingLane() };
+        unit.attach(wake.sender());
+        defer {
+            unit.stop();
+            unit.detach();
+        }
+        const text = try tmp.dir.createFile(io, "text", .{ .read = true });
+        defer text.close(io);
+        try text.writeStreamingAll(io, "hello");
+
+        const targets = [_]struct { session: []const u8, code: []const u8 }{
+            .{ .session = "bad", .code = "invalid_session_reference" },
+            .{ .session = "abcdefg", .code = "invalid_session_reference" },
+            .{ .session = "ABCDEF", .code = "invalid_session_reference" },
+            .{ .session = "absent", .code = "unknown_session" },
+        };
+        const kinds = [_]std.meta.Tag(wire_request.Request){ .configure, .message, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision };
+        var number: usize = 0;
+        for (targets) |target| inline for (kinds) |kind| {
+            number += 1;
+            var request: wire_request.Request = @unionInit(wire_request.Request, @tagName(kind), .{});
+            const command = &@field(request, @tagName(kind));
+            try command.store.set(root);
+            try command.session.set(target.session);
+            var key: [32]u8 = undefined;
+            try command.key.set(try std.fmt.bufPrint(&key, "names-nothing-{d}", .{number}));
+            if (kind == .configure) command.reload_skills = true;
+            if (kind == .message) command.text = .{ .state = .value, .file = text, .length = 5, .digest = protocol.contentDigest("hello") };
+            for ([_][]const u8{ "\"replayed\":false", "\"replayed\":true" }) |replayed| {
+                var client = Client.init(&replies, .{ .context = &replies, .notify = notify });
+                client.request.fixture = true;
+                defer client.deinit();
+                const body = try send(&replies, &client, &unit, &request);
+                defer std.testing.allocator.free(body);
+                errdefer std.debug.print("{s} {s}: {s}\n", .{ @tagName(kind), target.session, body });
+                try std.testing.expect(std.mem.indexOf(u8, body, "\"status\":\"rejected\"") != null);
+                if (kind != .model_interruption and kind != .permission_decision) try std.testing.expect(std.mem.indexOf(u8, body, target.code) != null);
+                try std.testing.expect(std.mem.indexOf(u8, body, replayed) != null);
+            }
+        };
+        var inspect: wire_request.Request = .{ .inspect_session = .{} };
+        try inspect.inspect_session.store.set(root);
+        try inspect.inspect_session.session.set("bad");
+        var client = Client.init(&replies, .{ .context = &replies, .notify = notify });
+        client.request.fixture = true;
+        defer client.deinit();
+        const body = try send(&replies, &client, &unit, &inspect);
+        defer std.testing.allocator.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "multi_lane") == null);
+        try std.testing.expect(!storage.isFenced());
+    }
+
+    fn send(replies: *Replies, client: *Client, unit: *store_module.LaneUnit, request: *wire_request.Request) ![]u8 {
+        var retained: ?named_scratch.Owner = null;
+        var reply: Reply = undefined;
+        reply.init(std.testing.io, std.testing.allocator, null);
+        defer reply.deinit();
+        const prepared: Prepared = .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 992, .accepted_at_ns = 0, .request = request, .environment = null, .parts = null, .retained_scratch = &retained };
+        while (true) {
+            try client.prepare(replies, &reply, prepared);
+            if (!client.pending()) break;
+            if (!unit.receive(false)) return error.TestUnexpectedResult;
+            while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+        }
+        const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
+        defer std.testing.allocator.free(wire);
+        return std.testing.allocator.dupe(u8, server_reply.bodyOf(wire));
+    }
+};
+
 test "history import inbox resumes user, instructions, recorded calls and head before sealing" {
     const Check = struct {
         fn notify(_: *anyopaque) void {}
@@ -2899,7 +3113,7 @@ test "history import inbox resumes user, instructions, recorded calls and head b
                 if (!client.pending()) break;
                 try std.testing.expect(reply.body == .none);
                 for (units) |*unit| {
-                    if (!unit.receive()) continue;
+                    if (!unit.receive(false)) continue;
                     while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
                     break;
                 } else return error.TestUnexpectedResult;
@@ -2933,6 +3147,7 @@ test "history import inbox resumes user, instructions, recorded calls and head b
     var retention = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 8 << 20 }, &.{});
     host.retention = &retention;
     var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies.serveStore();
     var wake = try @import("DispatchWake.zig").init();
     defer wake.deinit();
     const units = try std.testing.allocator.alloc(store_module.LaneUnit, width);
@@ -2978,4 +3193,25 @@ test "history import inbox resumes user, instructions, recorded calls and head b
     try Check.send(&replies, units, &request, "{\"sealed\":false,\"landed\":\"5\"}");
     request.history_import_seal.item_count = lines.len;
     try Check.send(&replies, units, &request, "{\"sealed\":true,\"landed\":\"5\"}");
+}
+
+fn onMysql(comptime run: anytype, rerun: bool) !void {
+    run(&.{ .engine = .mysql, .rerun = rerun }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
+}
+
+test "an inspection reads what it asks for once and answers from it, and refuses an unusable name first" {
+    const failed: protocol.FailedResponseExport = .{ .operation = 1, .attempt = 2, .part = .body };
+    for ([_]struct { bool, ?protocol.FailedResponseExport, bool, std.meta.Tag(Client.InspectStep) }{
+        .{ true, null, true, .read },
+        .{ true, null, false, .answer },
+        .{ true, failed, true, .read_failed },
+        .{ true, failed, false, .answer_failed },
+        .{ false, null, true, .unknown },
+        .{ false, failed, true, .unknown },
+    }) |case| {
+        const valid, const selection, const starting, const expected = case;
+        var inspect: protocol.InspectSession = .{ .failed_response = selection };
+        try inspect.session.set(if (valid) "000001" else "x");
+        try std.testing.expectEqual(expected, std.meta.activeTag(Client.inspectStep(&inspect, starting)));
+    }
 }

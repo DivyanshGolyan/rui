@@ -246,7 +246,7 @@ pub fn openLane(io: std.Io, options: wire.Options, selector: []const u8, store_o
         connect.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .wait_ns = &counters.wait_ns, .io = io };
     }
     errdefer if (metrics.enabled) state.counters.destroy();
-    if (spec.count > 1 and state.login != null) {
+    if (state.login != null) {
         state.target = try state.connection.openRetained(connect, state.login.?.options(), &refusal);
     } else try state.connection.open(connect, &refusal);
     errdefer if (state.target) |target| target.deinit();
@@ -1248,7 +1248,7 @@ fn settleLostCommit(self: *Mysql) Failure!void {
         .abandoned => unreachable,
         .saved => {
             s.failure = null;
-            s.changes +|= 1;
+            self.noteUnansweredChange();
             self.committed();
             return self.sendAgain(reads, assignments);
         },
@@ -1330,10 +1330,6 @@ pub fn noteCohort(self: *Mysql, name: []const u8, members: usize, before: metric
         const after = self.metricSample();
         self.state.counters.ranCohort(name, members, after.trips - before.trips, after.wait_ns - before.wait_ns);
     }
-}
-
-pub fn notePass(self: *Mysql, widths: std.enums.EnumArray(metrics.Width, usize)) void {
-    if (metrics.enabled) self.state.counters.passed(widths);
 }
 
 pub fn noteHomes(self: *Mysql, touched: *const change_ring.Touched) void {
@@ -1504,6 +1500,10 @@ const Recovery = struct {
         };
     }
 };
+
+pub fn noteUnansweredChange(self: *Mysql) void {
+    self.state.changes +|= 1;
+}
 
 pub fn needsRecovery(self: *const Mysql) bool {
     return self.state.recovery != null;

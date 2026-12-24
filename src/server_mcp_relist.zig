@@ -648,7 +648,7 @@ pub const Relist = struct {
         stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers.entries[index].name()});
     }
 
-    fn compose(self: *Relist, named: bool, base: ?*const tools.HostToolSet, landed: ?usize) !Publication {
+    fn compose(self: *Relist, base: ?*const tools.HostToolSet, landed: ?usize) !Publication {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         errdefer scratch.deinit();
         const arena = scratch.allocator();
@@ -684,15 +684,14 @@ pub const Relist = struct {
         }
         const backing = try builder.finish();
         errdefer backing.deinit();
-        var names = if (named) try Names.init(self.allocator, &published) else Names{};
+        var names = try Names.init(self.allocator, &published);
         errdefer names.deinit();
         const catalog = try store_module.LaneUnit.Catalog.init(published);
         return .{ .scratch = scratch, .view = view, .next = next, .backing = backing, .report = report, .landed = landed, .catalog = catalog, .names = names };
     }
 
     noinline fn publish(self: *Relist, store: ?*store_module.Store, base: ?*const tools.HostToolSet, landed: ?usize) !Result {
-        const named = if (store) |db| db.lanes().len > 1 else true;
-        self.publication = self.compose(named, base, landed) catch |err| {
+        self.publication = self.compose(base, landed) catch |err| {
             if (err != error.OutOfMemory and err != error.WriteFailed) return err;
             const index = landed orelse return err;
             self.diagnoseFailure(index);
@@ -887,6 +886,9 @@ test "a re-list of one server decides every server's names from the lists now in
     try std.testing.expectEqual(@as(?usize, null), set.find("search"));
     try std.testing.expectEqualStrings("docs", set.records[set.find("docs__search").?].server);
     try std.testing.expectEqualStrings("notes", set.records[set.find("notes__search").?].server);
+    const names = try owner.publishedNames(observed.allocator(), "docs");
+    try std.testing.expectEqual(1, names.len);
+    try std.testing.expectEqualStrings("docs__search", names[0]);
     try std.testing.expectEqual(1, owner.status(0).tools);
     try std.testing.expectEqual(0, owner.status(0).left_out);
 
