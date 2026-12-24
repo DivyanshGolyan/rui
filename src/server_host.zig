@@ -505,6 +505,10 @@ pub const Lifecycle = struct {
 
     pub fn storeFailure(self: *Lifecycle, store: *store_module.Store, phase: []const u8, err: anyerror) void {
         switch (err) {
+            error.SessionDamaged => {
+                stderr.print("rui: {s} dropped work for a damaged Session\n", .{phase});
+                return;
+            },
             error.StoreFenced, error.StoreConnectionLost, error.GroupRolledBack, error.CanonicalRollbackFailed, error.CanonicalStoreFailure => {
                 if (store.queue().defers() and store.lanes().len == 1 and store.redoPending()) return;
             },

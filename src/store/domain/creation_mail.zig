@@ -34,10 +34,10 @@ const Handles = struct {
     fn next(self: *Handles, r: anytype, req: *const codec.FrozenCreation) !bool {
         if (self.keys.count == 0) {
             const s = &req.settings;
-            for ([_]?i64{ s.instructions_id, s.output_schema_id, s.compaction_instructions_id, s.metadata_id }) |maybe| {
+            for ([_]?u64{ s.instructions_id, s.output_schema_id, s.compaction_instructions_id, s.metadata_id }) |maybe| {
                 const id = maybe orelse continue;
-                if (id <= 0) return error.CorruptStore;
-                self.add(@intCast(id), true, null);
+                if (id == 0) return error.CorruptStore;
+                self.add(id, true, null);
             }
             if (req.catalog) |entry| {
                 self.add(entry.catalog_content_id, false, null);
@@ -121,11 +121,14 @@ pub const Hook = struct {
             .payload => {
                 if (try state.more(r)) return .payload;
                 try state.decode(r, envelope.address);
-                if (envelope.gone) {
+                if (envelope.gone and state.request.action != null) {
                     birth_claim.finish(r, &state.request);
                     return .done;
                 }
-                if (state.reply != null) return state.prepareFinish(r, self.projection);
+                if (state.reply != null) {
+                    state.parent_gone = envelope.gone;
+                    return state.prepareFinish(r, self.projection);
+                }
                 if (self.abort) {
                     if (!@import("builtin").is_test) return error.CorruptStore;
                     return state.respond(r, batch, .aborted, null);
@@ -164,6 +167,7 @@ const State = struct {
     request: codec.FrozenCreation = undefined,
     result: ?commands.CreationResult = null,
     reply: ?codec.Reply = null,
+    parent_gone: bool = false,
     work: union(enum) { handles: Handles, install: commands.FrozenInstall } = .{ .handles = .{} },
     task: content.content_metadata.Row = undefined,
     selection: configuration.FrozenSelection = .{},
@@ -226,7 +230,7 @@ const State = struct {
         const key = &req.key;
         const success = self.reply.?.outcome == .created;
         if ((success and req.task_content_id != null) != (self.reply.?.admission != null)) return error.CorruptStore;
-        self.edge.checkBirth(r, .{ .session = key.sender.ref, .parent_seq = key.sender.seq, .child = try .from(key.child()), .child_seq = key.target.seq });
+        if (!self.parent_gone) self.edge.checkBirth(r, .{ .session = key.sender.ref, .parent_seq = key.sender.seq, .child = try .from(key.child()), .child_seq = key.target.seq });
         if (req.action) |*action| {
             r.read(actions.claimed_action, .{ .action_id = action.action_id, .sender = &key.sender.ref, .birth = key.sender.seq, .outbox_id = key.outbox_id, .name_digest = content_string.digest("start_agent") }, &self.claim);
             r.read(turn.stopped_turn, .{ .turn_id = action.turn_id, .resolving_action_id = action.action_id }, &self.stopped);
@@ -250,7 +254,7 @@ const State = struct {
         const reply = self.reply.?;
         const success = reply.outcome == .created;
         birth_claim.finish(r, req);
-        if (self.edge.matches.count != @intFromBool(req.parent() != null)) return error.CorruptStore;
+        if (self.edge.matches.count != @intFromBool(!self.parent_gone and req.parent() != null)) return error.CorruptStore;
         if (!success) try self.edge.apply(r);
         if (req.action) |action| {
             const claim = self.claim orelse return error.CorruptStore;

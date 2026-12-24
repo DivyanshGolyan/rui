@@ -45,7 +45,7 @@ func (d *driver) serveAux(w http.ResponseWriter, r *http.Request, req codec.Requ
 	if !d.post(auxEvent{row: row, aux: aux}) {
 		return
 	}
-	reply := codec.Reply{ResponseID: id, Model: req.Model, Text: aux.ReplyText}
+	reply := codec.Reply{ResponseID: id, Model: req.Model, Text: aux.ReplyText, StreamUsage: req.StreamUsage}
 	contentType, body := "application/json", []byte(nil)
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/count_tokens"), strings.HasSuffix(r.URL.Path, "/input_tokens"):

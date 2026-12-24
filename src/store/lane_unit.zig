@@ -328,7 +328,12 @@ const Restart = struct {
         return null;
     }
 
-    fn finish(self: *Restart, lane: *Lane, active: action.ActiveOperationFilter, answer: transition.Routed(bool)) !bool {
+    fn finish(self: *Restart, lane: *Lane, active: action.ActiveOperationFilter, proven: anyerror!transition.Routed(bool)) !bool {
+        const answer = proven catch |err| damaged: {
+            if (err != error.SessionDamaged or self.scanning != null) return err;
+            lane.dropDamaged(self.queue.items[self.selected].item.session, err, "recovery after a restart");
+            break :damaged transition.Routed(bool){ .done = false };
+        };
         if (answer == .routed) return error.WrongRecoveryHome;
         if (self.scanning) |kind| {
             for (self.page.rows[0..self.page.len]) |item| {
@@ -388,11 +393,9 @@ const Retry = struct {
     fn gather(retry: *Retry) !usize {
         const selected = try retry.run.outcome;
         if (selected.slice().len == 0) return 0;
-        switch (retry.answer[0].verdict) {
-            .committed => |saved| retry.saved[0] = saved,
-            .failed => |err| return if (err == error.SetCountMiss) 0 else err,
-            .gone, .declined => return 0,
-            .deferred => unreachable,
+        switch (try retry.entry.lane.retryAnswer(retry.input[0].session, retry.answer[0].verdict)) {
+            .admitted => |saved| retry.saved[0] = saved,
+            .none, .left => return 0,
         }
         return 1;
     }
@@ -985,6 +988,28 @@ pub const Unit = struct {
         action: struct { binding: action.ActionAttemptBinding, result: anyerror!action.ActionSettlement },
     };
 
+    fn leftDamaged(u: *Unit, binding: LaunchBinding, result: anyerror!void) anyerror!void {
+        result catch |err| {
+            const cause = core.unsavedFailure(err);
+            if (cause == error.SessionDamaged) u.lane.dropDamaged(binding.session(), err, "model failure save");
+            return cause;
+        };
+    }
+
+    fn declinedDamaged(u: *Unit, command: *const @import("../command_input.zig").PermissionDecisionCommand, err: anyerror) anyerror!void {
+        if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
+        u.lane.dropDamaged(command.session.slice()[0..@import("../session_id.zig").bytes].*, err, "Message approval decline");
+    }
+
+    fn leavingDamaged(u: *Unit, prep: *Preparation, result: anyerror!void) anyerror!void {
+        result catch |err| {
+            if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
+            const session = prep.owner();
+            u.lane.dropDamaged(session, err, "AdmitModel");
+            prep.deinit();
+        };
+    }
+
     pub fn completion(u: *Unit) Result {
         if (u.borrowed) |job| {
             u.borrowed = null;
@@ -1015,7 +1040,7 @@ pub const Unit = struct {
             const terminal: *Terminal = @fieldParentPtr("node", u.failures.popFirst().?);
             defer Terminal.destroy(&terminal.node);
             return .{ .failure = .{ .binding = terminal.binding(), .result = switch (u.work) {
-                .failure => |*f| f.run.provenAnswer(u.lost()),
+                .failure => |*f| u.leftDamaged(terminal.binding(), f.run.provenAnswer(u.lost())),
                 .action => if (u.retained.members()[0].action.answer.?) |_| {} else |err| err,
                 else => unreachable,
             } } };
@@ -1042,7 +1067,7 @@ pub const Unit = struct {
             } else |err| err },
             .decline => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |reply| {
                 _ = Store.noteControl(u.lane, reply);
-            } else |err| err },
+            } else |err| u.declinedDamaged(&job.command, err) },
             .action_read => |*job| .{ .action_read = job.run.answer },
             inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |_| {} else |err| err },
             .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },
@@ -1053,9 +1078,9 @@ pub const Unit = struct {
             .mail, .proof, .preflight, .mutation, .activity_page, .read => .client,
             .model, .action => u.retained.members()[0].result(),
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
-            .prepare => |*q| .{ .preparation = q.run.answer },
-            .freeze => |*f| .{ .preparation = f.prep.frozen(f.run.provenAnswer(u.lost())) },
-            inline .uncertain, .exhausted => |*r| .{ .recovery = if (r.run.provenAnswer(u.lost())) |answer| u.restart.finish(u.lane, r.t.input.active, answer) else |err| err },
+            .prepare => |*q| .{ .preparation = u.leavingDamaged(q.task.prep, q.run.answer) },
+            .freeze => |*f| .{ .preparation = u.leavingDamaged(f.prep, f.prep.frozen(f.run.provenAnswer(u.lost()))) },
+            inline .uncertain, .exhausted => |*r| .{ .recovery = u.restart.finish(u.lane, r.t.input.active, r.run.provenAnswer(u.lost())) },
             .retry => |*r| .{ .admission = .{ .saved = r.saved[0 .. r.result catch 0], .result = r.result, .fallback = false } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,

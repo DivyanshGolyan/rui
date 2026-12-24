@@ -178,6 +178,7 @@ const retry_crossings = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
+        "JOIN session_state state ON state.session_ref=o.session_ref " ++
         "JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 AND o.retry_due_at_ms<=?2 LIMIT " ++ std.fmt.comptimePrint("{d}", .{change_ring.Touched.max + 1}),
@@ -190,6 +191,7 @@ const next_retry_crossing = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
+        "JOIN session_state state ON state.session_ref=o.session_ref " ++
         "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 " ++
         "ORDER BY o.retry_due_at_ms LIMIT 1",

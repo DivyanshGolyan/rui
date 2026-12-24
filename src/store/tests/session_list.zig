@@ -148,6 +148,34 @@ test "Session list pages accepted creation order with exact workspace and fixed 
     }.run);
 }
 
+test "retry crossings skip missing Session state and publish only the healthy deadline" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const missing = try configureTestSession(&storage, "missing");
+            const healthy = try configureTestSession(&storage, "healthy");
+            for ([_][]const u8{ missing.slice(), healthy.slice() }, 1..) |session, due| {
+                try submitTestMessage(&storage, &tmp, session, session, session, "retry");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?1 WHERE operation_id=?2", .{ due, binding.operation_id });
+            }
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
+            const baseline = try storage.publishRetryCrossings(0, 0);
+            try std.testing.expectEqual(2, baseline.next);
+            const skipped = try storage.publishRetryCrossings(0, 1);
+            try std.testing.expectEqual(baseline.generation, skipped.generation);
+            const crossing = try storage.publishRetryCrossings(1, 2);
+            try std.testing.expectEqual(baseline.generation + 1, crossing.generation);
+            try std.testing.expectEqual(null, crossing.next);
+        }
+    }.run);
+}
+
 test "SUI-58 host_retry_work_version" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -986,6 +1014,7 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            defer store_testing.restoreStatistics(&storage, "tool_record");
             const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
             const fixed = try configureTestSession(&storage, "delta-fixed");
             var ids: [513]change_ring.Id = undefined;
@@ -1000,6 +1029,7 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
                 }
                 var expected = ids;
                 if (count <= limit) std.mem.sort(change_ring.Id, expected[0..count], {}, testingIdLess);
+                try store_testing.statisticsSayEmpty(&storage, "tool_record");
                 var next: ?protocol.ListSessions = .{ .since = since };
                 var seen: usize = 0;
                 var counter: store_testing.ReadWork = .{};

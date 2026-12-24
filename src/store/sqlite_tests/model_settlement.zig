@@ -296,12 +296,12 @@ test "a full item batch followed by calls keeps every queued row's bound bytes" 
     try expectDenseSessionPositions(&storage, session.slice());
 }
 
-test "every Attempt write reads a gone Session or revision as a stale binding without a fence" {
+test "every Attempt write refuses a gone Session or revision without a fence" {
     const Operation = enum { success, failure, auth_refresh_claim, prefix_seal };
-    const Deletion = struct { sql: [:0]const u8, stale: []const Operation };
+    const Deletion = struct { sql: [:0]const u8, stale: []const Operation, damaged: []const Operation = &.{} };
     const deletions = [_]Deletion{
         .{ .sql = "DELETE FROM session_revision", .stale = &.{.success} },
-        .{ .sql = "DELETE FROM session", .stale = &.{ .success, .failure, .auth_refresh_claim, .prefix_seal } },
+        .{ .sql = "DELETE FROM session", .stale = &.{ .success, .prefix_seal }, .damaged = &.{ .failure, .auth_refresh_claim } },
     };
     const fingerprint = struct {
         fn of(storage: *Store) ![4]u64 {
@@ -314,7 +314,13 @@ test "every Attempt write reads a gone Session or revision as a stale binding wi
         }
     }.of;
     for (deletions) |deletion| {
-        for (deletion.stale) |operation| {
+        for (std.enums.values(Operation)) |operation| {
+            const expected: anyerror = if (std.mem.indexOfScalar(Operation, deletion.damaged, operation) != null)
+                error.SessionDamaged
+            else if (std.mem.indexOfScalar(Operation, deletion.stale, operation) != null)
+                error.StaleAttemptBinding
+            else
+                continue;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -329,10 +335,10 @@ test "every Attempt write reads a gone Session or revision as a stale binding wi
             try sqlite.exec(storage.sqliteDatabase(), deletion.sql);
             try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
             switch (operation) {
-                .success => try std.testing.expectError(error.StaleAttemptBinding, settleMessagesForTesting(&storage, &tmp, binding, 1, false, null)),
-                .failure => try std.testing.expectError(error.StaleAttemptBinding, storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{})),
-                .auth_refresh_claim => try std.testing.expectError(error.StaleAttemptBinding, storage.claimModelAuthRefresh(binding)),
-                .prefix_seal => try std.testing.expectError(error.StaleAttemptBinding, storage.recordPrefixSeal(binding, head, &tests.TestingAttempt.seal)),
+                .success => try std.testing.expectError(expected, settleMessagesForTesting(&storage, &tmp, binding, 1, false, null)),
+                .failure => try std.testing.expectError(expected, storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{})),
+                .auth_refresh_claim => try std.testing.expectError(expected, storage.claimModelAuthRefresh(binding)),
+                .prefix_seal => try std.testing.expectError(expected, storage.recordPrefixSeal(binding, head, &tests.TestingAttempt.seal)),
             }
             try std.testing.expect(!storage.isFenced());
             const after = try fingerprint(&storage);

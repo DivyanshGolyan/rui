@@ -78,9 +78,6 @@ test "failure facts fold the winning 401 claim and its retry exactly once" {
             try std.testing.expectEqual(1, page.count);
             try std.testing.expect(page.rows[0].claimed and !page.rows[0].settled);
             try std.testing.expectEqualDeep(claim, page.rows[0].evidence.?);
-            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
-            try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
-            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=NULL WHERE edge=1", .{});
             const legacy: model.ModelFailure = .{ .uncorrelated = "provider_http_401" };
             const failure = legacy.withEvidence(.{
                 .primary = .{ .cause = .interrupted, .effect = .possible },
@@ -99,6 +96,14 @@ test "failure facts fold the winning 401 claim and its retry exactly once" {
             try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call", .{}), row.retry_due_ms.?);
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
             try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
+            try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
+
+            const unsettled = try configureTestSession(&storage, "facts-unsettled-config");
+            try submitTestMessage(&storage, &tmp, "unsettled-input", "unsettled-message", unsettled.slice(), "retry");
+            const open = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expect(try storage.claimModelAuthRefreshObserved(open, claim));
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
+            try request.session.set(unsettled.slice());
             try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
             try std.testing.expect(!storage.isFenced());
         }
@@ -267,6 +272,42 @@ test "only the final model attempt exposes its public decoder diagnostic" {
             try std.testing.expect(page.rows[0].decoder_reason == null);
             const activity = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.turn_ended) });
             try std.testing.expect(activity.items[0].value.turn_ended.diagnostic.?.decoder_reason == null);
+        }
+    }.run);
+}
+
+test "exhausted retry recovery skips a damaged Session and ends another Session's call" {
+    const shared = @import("../tests.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            inline for (.{
+                "UPDATE session_state SET open_turn_id=0,open_call_id=0 WHERE session_ref=?1",
+                "DELETE FROM session WHERE session_ref=?1",
+                "DELETE FROM turn WHERE session_ref=?1",
+                "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
+            }) |damage| {
+                errdefer std.debug.print("damage: {s}\n", .{damage});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var sessions: [2]@import("../../change_ring.zig").Id = undefined;
+                const lanes: u8 = @intCast(storage.lanes().len);
+                inline for (.{ "damaged", "healthy" }, .{ 0, lanes - 1 }, &sessions) |name, home, *id| {
+                    const session = try store_testing.configureTestSessionHomedOn(&storage, home, lanes, name);
+                    id.* = session.slice()[0..id.len].*;
+                    try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-message", id, "lost");
+                    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try std.testing.expect(try storage.claimModelAuthRefresh(binding));
+                    for (1..retry_policy.maximum_attempts) |_| _ = (try shared.admitRetryForTesting(&storage)).?;
+                }
+                try store_testing.handDelete(&storage, damage, .{&sessions[0]});
+                try std.testing.expect(try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
+                try std.testing.expect(!try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='retry_exhausted'", .{&sessions[1]}));
+            }
         }
     }.run);
 }

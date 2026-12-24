@@ -564,9 +564,10 @@ pub const SubmitMessage = struct {
         if (command.configuration) |*configuration| {
             try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, t.input.plan != null);
         } else {
-            readTarget(r, command.session.slice(), &t.target);
+            t.target = null;
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
             if (session_id.valid(command.session.slice())) {
+                r.read(target_session, .{ .session = command.session.slice(), .headed = true }, &t.target);
                 try t.selection.lookup(r, command.session.slice());
             }
             if (t.input.parts_saving == null) content_domain.lookup(r, &message.text);
@@ -598,6 +599,7 @@ pub const SubmitMessage = struct {
             },
         }
         const session = command.session.slice();
+        if (t.target == null and t.selection.found.get()) return t.done(.session_damaged);
         const target: ?message_admission.Target = if (t.target) |*found| target: {
             t.head = found.session;
             break :target .{
@@ -882,6 +884,13 @@ fn reachTarget(target: []const u8, key: []const u8, receiver: ?*const target_ses
 }
 
 pub const SendResult = union(enum) { stopped, failed, queued: protocol.Address };
+
+pub const state_present = rsql.Read(.{
+    .sql = "SELECT 1 AS present FROM session_state WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { present: u64 },
+    .cardinality = .optional,
+});
 
 pub const session_birth = rsql.Read(.{
     .sql = "SELECT birth_id FROM session WHERE session_ref=?1",
@@ -1561,8 +1570,8 @@ pub const FrozenInstall = struct {
             .session = try .from(&frozen.birth.ref),
             .revision = request.settings.revision,
             .codec = request.settings.codec,
-            .instructions_id = if (request.supplied_instructions) @intCast(request.settings.instructions_id.?) else null,
-            .output_schema_id = if (request.settings.output_schema_id) |id| @intCast(id) else null,
+            .instructions_id = if (request.supplied_instructions) request.settings.instructions_id.? else null,
+            .output_schema_id = request.settings.output_schema_id,
             .instructions_updated = true,
             .beside = &request.settings,
         };

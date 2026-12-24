@@ -1242,7 +1242,6 @@ const written_indexes = [_]Index{
     .{ .name = "model_call_context_history", .table = "model_call", .columns = &.{ "session_ref", "admission_position" }, .where = oneOf("resolution_code", &accepted_resolutions) },
     .{ .name = "model_call_compaction_bases", .table = "model_call", .columns = &.{ "session_ref", "admission_position" }, .where = "purpose=1 AND " ++ resolutionIs("resolution_code", .compacted) },
     .{ .name = "model_call_import_ordinal", .table = "model_call", .columns = &.{ "session_ref", "import_ordinal" } },
-    .{ .name = "model_output_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" } },
     .{ .name = "model_output_kind_history", .table = "model_output_item", .columns = &.{ "session_ref", "item_kind", "session_position" } },
     .{ .name = "model_output_compaction_anchor", .table = "model_output_item", .columns = &.{ "operation_id", "item_kind", "item_ordinal" } },
     .{ .name = "turn_session_latest", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" } },

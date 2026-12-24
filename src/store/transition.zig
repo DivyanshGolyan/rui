@@ -578,7 +578,7 @@ pub fn Run(comptime T: type) type {
         pub fn leave(r: *Self, result: Error!T.Result) (Error || error{ CanonicalRollbackFailed, SessionDamaged })!T.Result {
             r.deinit();
             const client = if (@hasDecl(T, "fromClient")) r.t.fromClient() else @hasDecl(T, "client_operation");
-            const outcome = if (client) r.entry.finishRequest(T.Ordinary, r.core.faults, @typeName(T), result) else r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
+            const outcome = if (client or @hasDecl(T, "answers_damaged")) r.entry.finishRequest(T.Ordinary, r.core.faults, @typeName(T), result) else r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
             if (comptime @hasDecl(T, "deinit")) r.t.deinit();
             r.entry.release();
             return outcome;
@@ -790,7 +790,10 @@ pub fn Run(comptime T: type) type {
 
         fn resumeAbandon(r: *Self) Progress(Error!T.Result) {
             if (r.waiting == .abandon) r.waiting.on(.received);
-            if (r.cleanup.advance() catch |err| return r.complete(err)) {
+            if (r.cleanup.advance() catch |err| {
+                if (r.outcome) |_| {} else |cause| r.core.writer.lane.rollbackHides(cause);
+                return r.complete(err);
+            }) {
                 r.waiting.on(.abandon);
                 r.delay.hold();
                 return .pending;
@@ -1414,6 +1417,7 @@ pub fn Plan(comptime T: type) type {
 
             fn resumeAbandon(r: *Resumable) ?(Error!Selection) {
                 if (r.cleanup.advance() catch |abandoned| {
+                    r.writer.lane.rollbackHides(r.reason);
                     r.endAttempt();
                     return abandoned;
                 }) {

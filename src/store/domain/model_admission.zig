@@ -119,7 +119,7 @@ fn admitsSql(comptime session_ref: []const u8, comptime provider: []const u8) []
 fn runnableCandidateSql(comptime eligibility: []const u8, comptime scope: []const u8) []const u8 {
     const index = if (scope.len == 0) " @index(admission_pending)" else " @index(admission_session_order)";
     const queued = queuedInputSql(if (scope.len == 0) "m.session_ref" else "?1");
-    return " FROM admission m" ++ index ++ " WHERE " ++ scope ++ queued ++ " AND " ++
+    return " FROM admission m" ++ index ++ " CROSS JOIN session_state state ON state.session_ref=m.session_ref WHERE " ++ scope ++ queued ++ " AND " ++
         admitsSql("m.session_ref", "(SELECT provider FROM session WHERE session_ref=m.session_ref)") ++ " AND " ++ eligibility ++
         " ORDER BY m.admission_id LIMIT 1";
 }
@@ -281,7 +281,7 @@ const open_retry_sql = "o.resolved_at=0 AND " ++ rules.render(store_schema.retry
 
 pub const retry_admission_page_rows: usize = 101;
 const retry_admission_select_text = std.fmt.comptimePrint(
-    "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms," ++ rsql.session_head_columns ++ " " ++
+    "SELECT o.operation_id,o.retry_due_at_ms,@bytes(o.session_ref) AS session " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE " ++ open_retry_sql ++ " " ++
         "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
@@ -546,7 +546,7 @@ fn changedSinceBaseSql(comptime session: []const u8, comptime boundary: []const 
     return "NOT EXISTS(SELECT 1 FROM base " ++
         "WHERE NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
         "AND e.entry_kind IN (1,2,4,5) AND e.session_position>base.admission_position AND e.session_position<" ++ boundary ++ ") " ++
-        "AND NOT EXISTS(SELECT 1 FROM model_output_item item @index(model_output_history) " ++
+        "AND NOT EXISTS(SELECT 1 FROM model_output_item item @mysql_unique(session_ref) " ++
         "CROSS JOIN model_call suffix ON suffix.operation_id=item.operation_id " ++
         "WHERE item.session_ref=" ++ session ++ " AND suffix.session_ref=" ++ session ++ " AND suffix.purpose=0 " ++
         "AND item.session_position>base.admission_position AND item.session_position<" ++ boundary ++ "))";
@@ -940,6 +940,7 @@ const SelectedRow = struct {
     waiting_count: u64,
     first_retry: ?rsql.Positive,
     waiting_second: ?rsql.Positive,
+    waiting_skills: u64,
     after_prepared: ?rsql.Positive,
     history_floor: ?rsql.Positive,
     inherited_provider: ?connection.Name,
@@ -987,7 +988,8 @@ const keyed_waiting_sql = "queued.admission_id AS waiting_id," ++
     "CASE WHEN next_input.admission_id IS NULL THEN queued.admission_id ELSE (SELECT max(m.admission_id)" ++ waiting_from_sql ++ ") END AS waiting_last," ++
     "CASE WHEN queued.admission_id IS NULL THEN 0 WHEN next_input.admission_id IS NULL THEN 1 ELSE (SELECT count(m.admission_id)" ++ waiting_from_sql ++ ") END AS waiting_count," ++
     "CASE WHEN queued.retry_turn_id IS NOT NULL THEN queued.admission_id WHEN next_input.admission_id IS NOT NULL THEN (SELECT min(m.admission_id)" ++ waiting_from_sql ++ " AND m.retry_turn_id IS NOT NULL) END AS first_retry," ++
-    "next_input.admission_id AS waiting_second";
+    "next_input.admission_id AS waiting_second," ++
+    "(SELECT coalesce(sum((SELECT count(*) FROM context_capture captured WHERE captured.admission_id=m.admission_id AND captured.session_ref=m.session_ref)),0)" ++ waiting_from_sql ++ ") AS waiting_skills";
 
 const AdmissionRead = rsql.Read(.{
     .loop_debt = true,
@@ -2184,12 +2186,18 @@ pub const AdmitModel = struct {
             };
         }
 
-        pub fn gather(inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
+        pub fn gather(lane: *store_core.Lane, inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
             var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
-                .failed => |err| if (failure == null) {
-                    failure = err;
+                .failed => |err| {
+                    if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
+                        lane.dropDamaged(inputs[i].session, err, "AdmitModel");
+                        stale.damaged[stale.damaged_len] = inputs[i].session;
+                        stale.damaged_len += 1;
+                    } else if (failure == null) {
+                        failure = err;
+                    }
                 },
                 .gone, .declined => {
                     stale.sessions[stale.len] = inputs[i].session;
@@ -2267,6 +2275,7 @@ pub const AdmitModel = struct {
         const first_admission = selection.first_admission.get();
         const head = found orelse return error.CorruptStore;
         const state = head.state orelse return error.CorruptStore;
+        if (selection.skills != 0 and (state.queue orelse return error.CorruptStore).skills != facts.waiting_skills) return error.CorruptStore;
         const pending = state.pending;
         const compacts = configuration_domain.compactsWith(facts.codec, facts.host_compacts);
         const policy = model_capability.compactionPolicy(facts.model.slice(), compacts, if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
@@ -2535,6 +2544,8 @@ pub const AdmitModel = struct {
         sessions: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
         stopped: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty,
         len: usize = 0,
+        damaged: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
+        damaged_len: usize = 0,
     };
 
     pub fn admit(entry: *const store_core.Entry, inputs: []Input, slot: *AdmissionPreparation, faults: Faults, batch: *Admissions, stale: *Stale) !Pass {
@@ -2545,10 +2556,18 @@ pub const AdmitModel = struct {
             const selected = try Group.run(entry, inputs, &answers, options);
             options.cap = 1;
             if (options.stop_on_first_deferred and answers[0].verdict == .deferred) {
-                if (try slot.deferPick(oldest, &answers[0], entry)) |pass| return pass;
+                const deferred = slot.deferPick(oldest, &answers[0], entry) catch |err| {
+                    if (!store_core.sessionDamaged(store_core.Ordinary.none, err)) return err;
+                    entry.lane.dropDamaged(oldest.session, err, "AdmitModel");
+                    stale.damaged[0] = oldest.session;
+                    stale.damaged_len = 1;
+                    slot.deinit();
+                    return .{ .done = 0 };
+                };
+                if (deferred) |pass| return pass;
                 continue;
             }
-            return .{ .done = try Input.gather(inputs, &answers, selected, batch, stale) };
+            return .{ .done = try Input.gather(entry.lane, inputs, &answers, selected, batch, stale) };
         }
     }
 };
@@ -2643,14 +2662,14 @@ const due_retries = rsql.Read(.{
     .loop_debt = true,
     .sql = retry_admission_select_text,
     .Args = struct { now_ms: u64, after: u64 },
-    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: u64, session: rsql.SessionHead },
+    .Row = struct { operation_id: rsql.Positive, retry_due_at_ms: u64, session: change_ring.Id },
     .cardinality = .each,
 });
 
 const next_scheduled_retry = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
-        "WHERE " ++ open_retry_sql ++ " " ++
+        "JOIN session_state state ON state.session_ref=s.session_ref WHERE " ++ open_retry_sql ++ " " ++
         "AND o.retry_due_at_ms>?1 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.retry_due_at_ms LIMIT 1",
     .Args = struct { now_ms: u64 },
@@ -2671,7 +2690,7 @@ const RetrySurvey = struct {
     corrupt: bool = false,
 
     pub fn visit(survey: *RetrySurvey, row: *const due_retries.Row) bool {
-        if (retry_policy.isFinal(row.attempt_ordinal.get()) or row.retry_due_at_ms > survey.now_ms) {
+        if (row.retry_due_at_ms > survey.now_ms) {
             survey.corrupt = true;
             return false;
         }
@@ -2679,7 +2698,7 @@ const RetrySurvey = struct {
         survey.page_rows += 1;
         survey.after = row.operation_id.get();
         if (survey.active.contains(row.operation_id.get())) return true;
-        survey.found[survey.count] = .{ .session = row.session.ref, .operation = row.operation_id.get() };
+        survey.found[survey.count] = .{ .session = row.session, .operation = row.operation_id.get() };
         survey.count += 1;
         return survey.count < survey.found.len;
     }
@@ -2734,6 +2753,7 @@ pub const AdmitRetry = struct {
     };
     pub const Input = struct { id: u64, session: change_ring.Id, now_ms: u64 };
     pub const Identities = struct {};
+    pub const Guards = error{CorruptStore};
     pub const Failure = error{ CorruptStore, SessionPositionExhausted };
     pub const Effect = void;
     pub const Result = AttemptAdmission;
@@ -2776,7 +2796,7 @@ pub const AdmitRetry = struct {
 
 fn blockedOperationsSql(comptime filter: []const u8) []const u8 {
     return "FROM turn active JOIN model_call operation ON operation.operation_id=active.operation_id " ++
-        "WHERE " ++ filter ++ "active.outcome_at=0 AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
+        "JOIN session_state state ON state.session_ref=active.session_ref WHERE " ++ filter ++ "active.outcome_at=0 AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
 }
 
 const blocked_operations_sql = blockedOperationsSql("");

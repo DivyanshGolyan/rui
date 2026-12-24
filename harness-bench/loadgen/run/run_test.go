@@ -412,6 +412,10 @@ func (h *fakeHost) converse(text string) {
 		h.converseMessages(text)
 		return
 	}
+	if strings.HasSuffix(h.url, "/chat/completions") {
+		h.converseChat(text)
+		return
+	}
 	input := []any{map[string]any{
 		"type": "message", "role": "user",
 		"content": []any{map[string]any{"type": "input_text", "text": text}},

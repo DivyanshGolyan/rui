@@ -176,28 +176,35 @@ pub const Undo = struct {
     }
 
     pub fn advance(undo: *Undo, host: anytype) error{CanonicalRollbackFailed}!bool {
+        return undo.step(host) catch |err| {
+            host.rollbackFailed(err);
+            return error.CanonicalRollbackFailed;
+        };
+    }
+
+    fn step(undo: *Undo, host: anytype) !bool {
         const plan = undo.plan;
         errdefer host.apply(plan.failed);
-        if (plan.rejected) return error.CanonicalRollbackFailed;
+        if (plan.rejected) return error.BatchAlreadyLost;
         if (undo.phase == .first) {
             if (plan.controls[0]) |control| {
-                if (undo.fault) return error.CanonicalRollbackFailed;
-                if (host.sendRollback(control) catch return error.CanonicalRollbackFailed) {
+                if (undo.fault) return error.InjectedRollbackFailure;
+                if (try host.sendRollback(control)) {
                     undo.phase = .control;
                     return true;
                 }
             }
-        } else if (undo.phase == .control) host.receiveRollback(plan.controls[0].?) catch return error.CanonicalRollbackFailed;
+        } else if (undo.phase == .control) try host.receiveRollback(plan.controls[0].?);
         if (undo.phase != .reload) {
-            if (plan.controls[1]) |control| host.control(control) catch return error.CanonicalRollbackFailed;
-            if (plan.must_leave_transaction and host.inTransaction()) return error.CanonicalRollbackFailed;
+            if (plan.controls[1]) |control| try host.control(control);
+            if (plan.must_leave_transaction and host.inTransaction()) return error.TransactionStillOpen;
             if (plan.reset_second) host.resetSecond();
-            if (plan.reload_identities and (host.sendReload() catch return error.CanonicalRollbackFailed)) {
+            if (plan.reload_identities and try host.sendReload()) {
                 undo.phase = .reload;
                 return true;
             }
         }
-        if (plan.reload_identities) host.receiveReload() catch return error.CanonicalRollbackFailed;
+        if (plan.reload_identities) try host.receiveReload();
         host.apply(plan.ok);
         return false;
     }
@@ -382,6 +389,7 @@ const TestHost = struct {
     }
     fn receiveRollback(_: *@This(), _: Control) error{Injected}!void {}
     fn awaitAnswer(_: *@This()) void {}
+    fn rollbackFailed(_: *@This(), _: anyerror) void {}
     fn sendReload(_: *@This()) error{Injected}!bool {
         return true;
     }

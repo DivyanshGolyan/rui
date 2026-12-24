@@ -40,6 +40,8 @@ pub const Readiness = struct {
     }
 };
 
+pub const LeftOut = std.AutoHashMapUnmanaged(Id, ?Readiness);
+
 pub const Pick = struct { session: Id, key: u64 };
 pub const RetryWait = struct { operation: u64, due_at_ms: u64 };
 pub const Waiting = struct { session: Id, operation: u64, due_at_ms: u64, provider: ?Bucket };
@@ -341,6 +343,20 @@ pub const ReadySet = struct {
         const at = lowerSession(set.sessions.slice(), session);
         if (at == set.sessions.len or !std.mem.eql(u8, &set.sessions.items[at].session, &session)) return null;
         return &set.slots.items[set.sessions.items[at].slot].row;
+    }
+
+    pub fn heldRow(set: *const ReadySet, session: Id) ?Readiness {
+        const retrying_at = lowerId(set.retrying_ids.slice(), session);
+        const retrying_held = retrying_at < set.retrying_ids.len and std.mem.eql(u8, &set.retrying_ids.items[retrying_at], &session);
+        const wait: ?Waiting = for (set.retries.slice()) |waiting| {
+            if (std.mem.eql(u8, &waiting.session, &session)) break waiting;
+        } else null;
+        const stored = set.rowOf(session);
+        if (stored == null and !retrying_held and wait == null) return null;
+        var row: Readiness = if (stored) |found| found.* else .{ .provider = if (wait) |w| w.provider else null };
+        row.retrying = retrying_held;
+        row.retry_open = if (wait) |w| .{ .operation = w.operation, .due_at_ms = w.due_at_ms } else null;
+        return row;
     }
 
     fn claimSlot(set: *ReadySet, session: Id, at: usize) u32 {
