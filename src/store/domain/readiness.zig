@@ -24,33 +24,8 @@ const Ref = plain.Ref;
 const Named = plain.Named;
 const named = plain.named;
 const in_batch = plain.in_batch;
-
-const session_heads = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,state.detail," ++ model_admission.brokenTurnSql("s.session_ref") ++ " AS broken " ++
-        "FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
-    .Args = Named,
-    .Row = HeadRow,
-    .cardinality = .each,
-});
-
-const HeadRow = struct {
-    session_ref: Ref,
-    provider: connection.Name,
-    importing: bool,
-    detail: ?Bounded(session_state.detail.max_bytes),
-    broken: bool,
-
-    pub fn stored(row: *const HeadRow) ?session_state.State {
-        if (row.broken) return null;
-        const text = if (row.detail) |*text| text else return null;
-        return session_state.detail.decode(text.slice());
-    }
-
-    pub fn session(row: *const HeadRow, head: session_state.State) readiness_rule.Session {
-        return plain.readinessOf(row.importing, head);
-    }
-};
+const session_heads = plain.session_heads;
+const HeadRow = plain.HeadRow;
 
 fn columnsSql(comptime session: []const u8) []const u8 {
     return "s.session_ref,s.provider," ++
@@ -64,8 +39,7 @@ fn columnsSql(comptime session: []const u8) []const u8 {
         action_domain.readyCallSql(session, .bash) ++ " AS bash," ++
         model_admission.retryingSql(session) ++ " AS retrying," ++
         model_admission.retryWaitSql("operation_id", session) ++ " AS retry_operation," ++
-        model_admission.retryWaitSql("retry_due_at_ms", session) ++ " AS retry_due_at_ms," ++
-        model_admission.brokenTurnSql(session) ++ " AS broken";
+        model_admission.retryWaitSql("retry_due_at_ms", session) ++ " AS retry_due_at_ms";
 }
 
 const Row = struct {
@@ -82,7 +56,6 @@ const Row = struct {
     retrying: bool,
     retry_operation: ?u64,
     retry_due_at_ms: ?u64,
-    broken: bool,
 };
 
 const readiness = rsql.Read(.{
@@ -718,11 +691,6 @@ pub const Ready = struct {
             var observed: StatementRow = .{ .session = session };
             reader.readEach(readiness, .{ .from = &session, .every = true, .limit = 1 }, 1, &observed);
             try reader.run();
-            if (observed.row) |*row| if (row.broken) {
-                reportLeftOut("dispatch work read", &session, error.CorruptStore);
-                _ = homes.homeOf(&session).exclude(session, readinessOf(row, served));
-                return;
-            };
             var next = if (observed.row) |*row| readinessOf(row, served) else ready_set.Readiness{ .provider = null };
             if (stopped) {
                 next.message = null;
@@ -807,13 +775,7 @@ pub const Ready = struct {
         pub fn visit(filling: *Filling, row: *const Row) bool {
             const id = idOf(row) orelse return true;
             if (!filling.homes.owns(&id)) return true;
-            const ready = filling.homes.homeOf(&id);
-            if (row.broken) {
-                if (!ready.left.contains(id)) reportLeftOut("dispatch work read", &id, error.CorruptStore);
-                filling.failed = !ready.exclude(id, readinessOf(row, filling.served));
-                return !filling.failed;
-            }
-            ready.rebuilt(id, readinessOf(row, filling.served)) catch {
+            filling.homes.homeOf(&id).rebuilt(id, readinessOf(row, filling.served)) catch {
                 filling.failed = true;
                 return false;
             };
@@ -1307,7 +1269,6 @@ const PendingRows = struct {
             .provider = provider_route.nameOf(.codex),
             .importing = false,
             .detail = if (detail) |*text| try .from(text.slice()) else null,
-            .broken = false,
         };
         try std.testing.expect(rows.heads.visit(&row));
     }
@@ -1505,7 +1466,6 @@ fn messageRow(id: change_ring.Id) !Row {
         .retrying = false,
         .retry_operation = null,
         .retry_due_at_ms = null,
-        .broken = false,
     };
 }
 

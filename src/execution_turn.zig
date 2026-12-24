@@ -22,7 +22,7 @@ pub const Outcome = union(enum) {
     terminate,
 };
 
-const AdmissionKey = struct { generation: u64, staged: u64, pacing: u64, slot_changes: u64, left_out: u64, paused: bool, capacity: DispatchCapacity };
+const AdmissionKey = struct { generation: u64, staged: u64, pacing: u64, slot_changes: u64, ready_corrections: u64, paused: bool, capacity: DispatchCapacity };
 
 pub const Work = struct {
     core: bool = true,
@@ -34,7 +34,7 @@ pub const Work = struct {
     retry_waiting: bool = false,
 };
 
-const WorkKey = struct { generation: u64, staged: u64, pacing: u64, left_out: u64, paused: bool, capacity: DispatchCapacity };
+const WorkKey = struct { generation: u64, staged: u64, pacing: u64, ready_corrections: u64, paused: bool, capacity: DispatchCapacity };
 
 const RetryKey = struct { generation: u64, staged: u64, pacing: u64 = 0, slot_changes: u64 };
 
@@ -227,7 +227,7 @@ test "a retry outlook is none without retry work, unknown until a pass read it, 
     };
     for (cases) |case| {
         var state: State = .{};
-        if (case.work) |retry| state.work = .{ .key = .{ .generation = 1, .staged = 0, .pacing = 0, .left_out = 0, .paused = false, .capacity = undefined }, .found = .{ .retry = retry } };
+        if (case.work) |retry| state.work = .{ .key = .{ .generation = 1, .staged = 0, .pacing = 0, .ready_corrections = 0, .paused = false, .capacity = undefined }, .found = .{ .retry = retry } };
         if (case.read) state.idle_retry = key;
         state.next_retry_unix_ms = case.due;
         try std.testing.expectEqual(case.want, state.retryOutlook(case.now));
@@ -258,9 +258,9 @@ fn stagedWrites(context: anytype) u64 {
     return if (comptime @hasDecl(T, "stagedWrites")) context.stagedWrites() else 0;
 }
 
-fn chatsLeftOut(context: anytype) u64 {
+fn readyCorrections(context: anytype) u64 {
     const T = @typeInfo(@TypeOf(context)).pointer.child;
-    return if (comptime @hasDecl(T, "chatsLeftOut")) context.chatsLeftOut() else 0;
+    return if (comptime @hasDecl(T, "readyCorrections")) context.readyCorrections() else 0;
 }
 
 noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timestamp) error{Fence}!bool {
@@ -278,13 +278,13 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
         .staged = stagedWrites(context),
         .pacing = context.releasePauses(),
         .slot_changes = context.slotChanges(),
-        .left_out = chatsLeftOut(context),
+        .ready_corrections = readyCorrections(context),
         .paused = context.turnsPaused(),
         .capacity = context.dispatchCapacity(),
     };
     const retry_key: RetryKey = .{ .generation = admission_key.generation, .staged = admission_key.staged, .pacing = admission_key.pacing, .slot_changes = admission_key.slot_changes };
     const scanned = if (state.idle_admission) |previous| std.meta.eql(previous, admission_key) else false;
-    const work_key: WorkKey = .{ .generation = admission_key.generation, .staged = admission_key.staged, .pacing = admission_key.pacing, .left_out = admission_key.left_out, .paused = admission_key.paused, .capacity = admission_key.capacity.workInput() };
+    const work_key: WorkKey = .{ .generation = admission_key.generation, .staged = admission_key.staged, .pacing = admission_key.pacing, .ready_corrections = admission_key.ready_corrections, .paused = admission_key.paused, .capacity = admission_key.capacity.workInput() };
     const core_due = if (state.idle_core) |kept| !std.meta.eql(kept, work_key) else true;
     const work_stands = if (state.work) |kept| std.meta.eql(kept.key, work_key) else false;
     if (!work_stands and (core_due or !scanned)) {
@@ -395,7 +395,7 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
         }
     }
     state.idle_admission = if (found_nothing) admission_key else null;
-    return made_progress or chatsLeftOut(context) != admission_key.left_out;
+    return made_progress or readyCorrections(context) != admission_key.ready_corrections;
 }
 
 fn expireAppCalls(state: *State, context: anytype) error{Fence}!bool {
@@ -548,7 +548,7 @@ const Recording = struct {
     generation: u64 = 0,
     generation_advance: u64 = 1,
     staged: u64 = 0,
-    left_out: u64 = 0,
+    ready_corrections: u64 = 0,
     core_leaves_out: u64 = 0,
     pacing: u64 = 0,
     fenced: bool = false,
@@ -665,8 +665,8 @@ const Recording = struct {
         return self.staged;
     }
 
-    pub fn chatsLeftOut(self: *const Recording) u64 {
-        return self.left_out;
+    pub fn readyCorrections(self: *const Recording) u64 {
+        return self.ready_corrections;
     }
 
     fn commitGeneration(self: *Recording) u64 {
@@ -848,7 +848,7 @@ const Recording = struct {
             return .admitted;
         }
         self.record(.run_core);
-        self.left_out += self.core_leaves_out;
+        self.ready_corrections += self.core_leaves_out;
         if (self.core_leaves_out != 0) self.work = .{ .core = false, .mcp = false, .message = false, .tool_continuation = false, .retry = false };
         self.core_leaves_out = 0;
         return self.core_admission;
