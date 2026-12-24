@@ -4235,6 +4235,73 @@ test "a damaged Session's message decline is left out and other core work is sti
     }.run);
 }
 
+test "a connection leaves out a chat whose message decline can never be saved, and declines another chat's" {
+    try store_testing.forEachEngine(struct {
+        const Damage = enum { state, last_position, taken_key };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Damage)) |damage| try check(case, damage);
+        }
+
+        fn pick(unit: *LaneUnit) !@FieldType(action_domain.CoreWork, "auto_deny") {
+            if (!unit.lane.current()) {
+                _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } });
+                while (!unit.advance()) unit.awaitForTesting();
+                try unit.completion().survey;
+            }
+            _ = try unit.submit(.{ .pick_core = .fromFree(2, true) });
+            while (!unit.advance()) unit.awaitForTesting();
+            return (try unit.completion().core_pick).?.auto_deny;
+        }
+
+        fn decline(unit: *LaneUnit, found: @FieldType(action_domain.CoreWork, "auto_deny")) !void {
+            var decision: @import("../../command_input.zig").PermissionDecisionCommand = .{ .session = found.session, .action_id = found.action_id };
+            try decision.key.set("decline");
+            _ = try unit.submit(.{ .decline = .{ .decision = decision, .faults = .{} } });
+            while (!unit.advance()) unit.awaitForTesting();
+            try unit.completion().core_done;
+        }
+
+        fn check(case: *store_testing.Case, damage: Damage) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
+            defer storage.close() catch {};
+            inline for (.{ "first", "second", "third" }) |label| {
+                const session = try configureTestSessionAsk(&storage, label ++ "-config");
+                try submitTestMessage(&storage, &tmp, label ++ "-input", label ++ "-input", session.slice(), "run");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleTwoActionsForTesting(&storage, &tmp, binding, label ++ "-calls");
+                try submitTestMessage(&storage, &tmp, label ++ "-next", label ++ "-next", session.slice(), "new instructions");
+            }
+            storage.testing_head_oracle = false;
+            var wake = try DispatchWake.init();
+            defer wake.deinit();
+            var unit: LaneUnit = .{ .lane = &storage.lanes()[0] };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            if (damage == .taken_key) try decline(&unit, try pick(&unit));
+            const stuck = try pick(&unit);
+            switch (damage) {
+                .state => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{stuck.session.slice()}),
+                .last_position => try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{stuck.session.slice()}),
+                .taken_key => {
+                    try decline(&unit, stuck);
+                    try std.testing.expectEqual(stuck.action_id, (try pick(&unit)).action_id);
+                },
+            }
+            try decline(&unit, stuck);
+            const next = try pick(&unit);
+            try std.testing.expect(!std.mem.eql(u8, next.session.slice(), stuck.session.slice()));
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 const lost_permission: [:0]const u8 = "UPDATE action_operation SET permission_revision=permission_revision+999999 WHERE session_ref=?1";
 
 test "a core call whose permission revision is lost never starts, and another chat's does" {
