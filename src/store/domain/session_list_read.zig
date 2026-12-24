@@ -102,9 +102,9 @@ const workspace_list_page = rsql.Read(.{
 });
 
 const workspace_key = rsql.Read(.{
-    .sql = configuration_domain.workspace_key_source,
+    .sql = "SELECT workspace_key,created_seq FROM session WHERE workspace_digest=?1 AND workspace=?2 ORDER BY created_seq LIMIT 1",
     .Args = struct { digest: [32]u8, workspace: []const u8 },
-    .Row = struct { workspace_key: rsql.Positive },
+    .Row = struct { workspace_key: rsql.Positive, created_seq: rsql.Positive },
     .cardinality = .each,
 });
 
@@ -115,6 +115,7 @@ const WorkspaceKey = struct {
 
     pub fn visit(self: *WorkspaceKey, row: *const workspace_key.Row) bool {
         self.key = row.workspace_key.get();
+        self.failed = self.key != row.created_seq.get();
         return false;
     }
 
@@ -268,7 +269,7 @@ const ArchivedWindowRow = struct {
     first_prefix: ?rsql.Blob(session_list.max_first_prefix_bytes),
 };
 
-const archived_window_join = " FROM session @index(session_tab) LEFT JOIN command ostop ON ostop.command_seq=session.archive_seq AND ostop.session_ref=session.session_ref" ++ report_domain.first_admission_join ++
+const archived_window_join = " FROM session @index(session_tab) CROSS JOIN command ostop ON ostop.command_seq=session.archive_seq AND ostop.session_ref=session.session_ref AND ostop.stopped_at>0" ++ report_domain.first_admission_join ++
     report_domain.first_pick_content_join ++ " ";
 
 pub const archived_newest_source = "SELECT " ++ archived_columns ++ archived_window_join ++
@@ -296,42 +297,49 @@ const ArchivedPage = struct {
     decoded: ArchivedWindowRow = undefined,
     rows: [archived_page_capacity]ArchivedWindowRow = undefined,
     count: usize = 0,
-    kept: usize = 0,
     stepped: usize = 0,
-    bound: u64 = 0,
-    last_key: u64 = 0,
-    key: ?u64 = null,
-    failure: ?error{CorruptStore} = null,
     shown: [archived_page_capacity]session_list.ArchivedRow = undefined,
     more_above: bool = false,
     more_below: bool = false,
 
     pub fn visit(page: *ArchivedPage, row: *const ArchivedWindowRow) bool {
-        if (page.count == page.rows.len) {
-            page.failure = error.CorruptStore;
-            return false;
-        }
+        return page.take(row, .whole);
+    }
+
+    pub fn unreadable(page: *ArchivedPage) bool {
+        return page.take(&page.decoded, .partial);
+    }
+
+    fn take(page: *ArchivedPage, row: *const ArchivedWindowRow, decoded: enum { whole, partial }) bool {
         page.stepped += 1;
-        page.last_key = row.archive_seq.get();
         const held = &page.rows[page.count];
         held.* = row.*;
+        page.forgetDecoded();
+        const stopped_at = (held.stopped_at orelse return true).get();
         const shown = &page.shown[page.count];
-        shown.* = archivedValues(held) orelse return true;
+        if (decoded == .whole) {
+            if (archivedValues(held, stopped_at)) |values| {
+                shown.* = values;
+                if (session_list.validArchivedRow(shown)) {
+                    page.count += 1;
+                    return true;
+                }
+            }
+        }
+        shown.* = .{ .reference = held.session_ref.slice(), .archive_seq = held.archive_seq.get(), .stopped_at = stopped_at, .label = null, .first = null, .first_prefix = null };
         if (session_list.validArchivedRow(shown)) page.count += 1;
         return true;
     }
 
-    pub fn unreadable(page: *ArchivedPage) bool {
-        page.stepped += 1;
-        page.last_key = page.decoded.archive_seq.get();
-        return true;
+    fn forgetDecoded(page: *ArchivedPage) void {
+        page.decoded.session_ref = .{};
+        page.decoded.stopped_at = null;
     }
 
     fn reset(page: *ArchivedPage) void {
         page.count = 0;
-        page.kept = 0;
-        page.key = null;
-        page.failure = null;
+        page.stepped = 0;
+        page.forgetDecoded();
     }
 
     fn edges(page: *const ArchivedPage) struct { first: ?u64, last: ?u64 } {
@@ -340,12 +348,12 @@ const ArchivedPage = struct {
     }
 };
 
-fn archivedValues(row: *ArchivedWindowRow) ?session_list.ArchivedRow {
+fn archivedValues(row: *ArchivedWindowRow, stopped_at: u64) ?session_list.ArchivedRow {
     row.label = saved_label.labelWords(row.label);
     return .{
         .reference = row.session_ref.slice(),
         .archive_seq = row.archive_seq.get(),
-        .stopped_at = (row.stopped_at orelse return null).get(),
+        .stopped_at = stopped_at,
         .label = if (row.label) |*label| label.slice() else null,
         .first = report_domain.firstMessage(row) catch return null,
         .first_prefix = firstPrefix(if (row.first_prefix) |*prefix| prefix else null),
@@ -358,38 +366,22 @@ fn firstPrefix(blob: ?*const rsql.Blob(session_list.max_first_prefix_bytes)) ?[]
 }
 
 fn queueWindow(a: anytype, window: session_list.ArchivedWindow, page: *ArchivedPage) void {
-    const limit: u64 = @as(u64, window.rows) + 1 - page.kept;
-    page.stepped = 0;
-    page.bound = page.key orelse switch (window.cursor) {
-        .head => std.math.maxInt(i64),
-        .tail => 0,
-        .below, .above => |key| key,
-    };
-    page.decoded.archive_seq = .of(@max(page.bound, 1));
+    const limit: u64 = @as(u64, window.rows) + 1;
     switch (window.cursor) {
-        .head, .below => a.readEach(archived_newest_page, .{ .below = page.bound, .limit = limit }, limit, page),
-        .tail, .above => a.readEach(archived_oldest_page, .{ .above = page.bound, .limit = limit }, limit, page),
+        .head => a.readEach(archived_newest_page, .{ .below = std.math.maxInt(i64), .limit = limit }, limit, page),
+        .below => |key| a.readEach(archived_newest_page, .{ .below = key, .limit = limit }, limit, page),
+        .tail => a.readEach(archived_oldest_page, .{ .above = 0, .limit = limit }, limit, page),
+        .above => |key| a.readEach(archived_oldest_page, .{ .above = key, .limit = limit }, limit, page),
     }
 }
 
-fn settleWindow(a: anytype, window: session_list.ArchivedWindow, page: *ArchivedPage) !bool {
-    if (page.failure) |err| return err;
-    const size: usize = window.rows;
-    const exhausted = page.stepped < size + 1 - page.kept;
+fn settleWindow(window: session_list.ArchivedWindow, page: *ArchivedPage) void {
     const newest = window.cursor == .head or window.cursor == .below;
-    page.kept = page.count;
-    if (!exhausted and page.count <= size) {
-        if (if (newest) page.last_key >= page.bound else page.last_key <= page.bound) return error.CorruptStore;
-        page.key = page.last_key;
-        queueWindow(a, window, page);
-        return true;
-    }
-    const more = page.count > size;
-    page.count = @min(page.count, size);
+    const more = page.stepped > window.rows;
+    page.count = @min(page.count, window.rows);
     page.more_below = if (newest) more else window.cursor == .above;
     page.more_above = if (newest) window.cursor == .below else more;
     if (!newest) std.mem.reverse(session_list.ArchivedRow, page.shown[0..page.count]);
-    return false;
 }
 
 fn visitWindow(version: change_ring.Token, page: *const ArchivedPage, visitor: anytype) !void {
@@ -460,7 +452,8 @@ pub const Reading = struct {
         };
         switch (stage) {
             .window => {
-                return if (try settleWindow(a, self.mode.window, &scratch.archived)) .window else null;
+                settleWindow(self.mode.window, &scratch.archived);
+                return null;
             },
             .workspace => return if (self.workspace.failed) self.full(a) else self.changed(a, db, self.workspace.key),
             .candidates => {
@@ -557,6 +550,7 @@ pub const Reading = struct {
         subtree.now_ms = now;
         subtree.failure = null;
         subtree.cycle = false;
+        subtree.decoded.cycle = false;
         if (references.len != 0 and !self.bare) {
             const args = try subtreeArgs(request, references);
             a.readEach(descendant_work, args, std.math.maxInt(u64), subtree);
@@ -594,6 +588,9 @@ pub const Reading = struct {
         const list = &scratch.list;
         for (references, self.kept..) |*reference, index| {
             const row = &scratch.list_rows.rows[index];
+            if (self.request.workspace) |*scope| {
+                if (!std.mem.eql(u8, row.workspace.slice(), scope.slice())) return false;
+            }
             list.shown[index] = rowValues(reference, &list.works[index], &list.rollups[index], self.now, row, &list.names[index]) catch |err| {
                 if (err == error.CorruptStore) return false;
                 return err;
@@ -731,8 +728,8 @@ fn descendantWorkSource() []const u8 {
         " UNION SELECT parent.origin,parent.root_creator,session.session_ref,session.workspace_digest,session.workspace FROM descendants parent CROSS JOIN session @index(session_creator) " ++
         "ON session.creator_ref=parent.session_ref AND session.workspace_digest=parent.workspace_digest AND session.workspace=parent.workspace " ++
         "WHERE 1=1" ++ archive_membership.filterSql("session", "?11") ++ ") " ++
-        "SELECT member.origin,work_session.session_ref,work_session.created_at," ++ clockColumnsSql("work_session.session_ref") ++
-        ",(member.root_creator IS NOT NULL AND member.session_ref=member.root_creator) AS cycle," ++
+        "SELECT (member.root_creator IS NOT NULL AND member.session_ref=member.root_creator) AS cycle,member.origin,work_session.session_ref,work_session.created_at," ++ clockColumnsSql("work_session.session_ref") ++
+        "," ++
         report_domain.workColumns() ++ " " ++
         "FROM descendants member CROSS JOIN session work_session ON work_session.session_ref=member.session_ref " ++
         report_domain.work_joins ++ "WHERE member.session_ref<>member.origin";
@@ -753,13 +750,13 @@ pub const descendant_work = rsql.Read(.{
         archive: session_archive.Filter,
     },
     .Row = report_domain.WithWork(struct {
+        cycle: bool,
         origin: SessionText,
         session_ref: SessionText,
         created_at: rsql.Positive,
         clock_started_at: ?rsql.Positive,
         clock_approval_entered_at: ?rsql.Positive,
         clock_approval_left_at: ?rsql.Positive,
-        cycle: bool,
     }),
     .cardinality = .each,
     .compound = true,
@@ -806,6 +803,7 @@ const SubtreeFold = struct {
     }
 
     pub fn unreadable(self: *SubtreeFold) bool {
+        if (self.decoded.cycle) self.cycle = true;
         self.failure = error.CorruptStore;
         return true;
     }
