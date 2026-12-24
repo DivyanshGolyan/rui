@@ -12,6 +12,10 @@ pub const Key = struct {
     pub fn of(pair: Pair) Key {
         return .{ .sender = pair.from.ref, .target = pair.to.ref };
     }
+
+    pub fn results(target: Id) Key {
+        return .{ .sender = @splat(0), .target = target };
+    }
 };
 
 pub const Cohort = struct {
@@ -43,7 +47,7 @@ const Entry = struct {
     state: enum { queued, serving, changed, blocked } = .queued,
 };
 
-pub const Outcome = enum { cleaned, empty, blocked, retry };
+pub const Outcome = enum { cleaned, empty, blocked, damaged, retry };
 
 pub const Ready = struct {
     count: u8,
@@ -145,7 +149,7 @@ pub const Ready = struct {
                 entry.state = .blocked;
                 self.blocked += 1;
             },
-            .empty => std.debug.assert(self.members.remove(key)),
+            .empty, .damaged => std.debug.assert(self.members.remove(key)),
         }
     }
 };

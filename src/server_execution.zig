@@ -7567,6 +7567,38 @@ test "failed child mail captures the parent's new Workspace instructions once" {
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
 }
 
+test "mail whose text is lost or changed is left out and the next chat still gets its message" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    const text = "byte_length=?1";
+    const length = "first /demo".len;
+    inline for (.{ "DELETE FROM content WHERE " ++ text, "UPDATE content SET digest=zeroblob(32) WHERE " ++ text, "UPDATE content SET payload=zeroblob(byte_length) WHERE " ++ text }) |damage| {
+        errdefer std.debug.print("damage: {s}\n", .{damage});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: store_module.Store = undefined;
+        try testing.testingSqliteStore(&storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        const target = try configureSkillTarget(&storage, &tmp);
+        const healthy = try testing.configureTestSession(&storage, "healthy-target");
+        const caller = try store_module.testingConfigurePeerSender(&storage, "pump-sender");
+        const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
+            .{ .id = target.slice(), .text = "first /demo" },
+            .{ .id = healthy.slice(), .text = "second" },
+        });
+        _ = try storage.sendAgentMessage(first, target.slice(), .{});
+        _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, healthy.slice(), .{});
+        try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE " ++ text, .{length}));
+        try testing.handDelete(&storage, damage, .{length});
+        for (0..8) |_| {
+            if (!try storage.pollMail(bindMail, .{})) break;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expect(!storage.isFenced());
+        try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target.slice()}));
+        try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{healthy.slice()}));
+    }
+}
+
 test "message_agent live delivery drains the older pair head and the pump resumes across both boundaries" {
     const testing = store_module.testing;
     const io = std.testing.io;
@@ -7874,7 +7906,7 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
 
-test "stop delivery fences dispatch on a damaged frame and still fences after restart" {
+test "stop delivery leaves out a damaged frame and tries it again after restart" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
@@ -7888,20 +7920,22 @@ test "stop delivery fences dispatch on a damaged frame and still fences after re
     const stop = try store_module.testingCompleteSessionStop("stop-conflict", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     try testing.exec(&storage, "UPDATE session_mail SET inline_value=X'020000' WHERE kind='stop'", .{});
-    try expectDeliveryFence(&storage);
+    try expectDeliveryLeftOut(&storage);
     try storage.close();
     try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
-    try expectDeliveryFence(&storage);
+    try expectDeliveryLeftOut(&storage);
 }
 
-fn expectDeliveryFence(storage: *store_module.Store) !void {
+fn expectDeliveryLeftOut(storage: *store_module.Store) !void {
     var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    try std.testing.expectError(error.Fence, native.pollMail());
-    try std.testing.expect(!host.lifecycle.launchAllowed());
+    while (try native.pollMail()) {}
+    try std.testing.expect(host.lifecycle.launchAllowed());
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(storage, "SELECT count(*) FROM session_mail WHERE kind='stop'", .{}));
 }
 
 test "failed admission releases its reservation and fences the Store and dispatch" {

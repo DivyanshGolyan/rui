@@ -454,13 +454,13 @@ fn serverError(self: *Mysql, err: wire.mysql.ServerError) Failure {
 
 fn refusesValue(code: u16) bool {
     return switch (code) {
-        1048, 1062, 1264, 1365, 1406, 1451, 1452, 1690, 3140, 3141, 3143, 3156, 3157, 3819 => true,
+        1048, 1062, 1242, 1264, 1365, 1406, 1451, 1452, 1690, 3140, 3141, 3143, 3156, 3157, 3819 => true,
         else => false,
     };
 }
 
 test "only a refused value's error code is told apart from an engine failure" {
-    for ([_]u16{ 1048, 1062, 1264, 1365, 1406, 1451, 1452, 1690, 3140, 3141, 3143, 3156, 3157, 3819 }) |code| {
+    for ([_]u16{ 1048, 1062, 1242, 1264, 1365, 1406, 1451, 1452, 1690, 3140, 3141, 3143, 3156, 3157, 3819 }) |code| {
         try std.testing.expect(refusesValue(code));
     }
     for ([_]u16{ 1021, 1030, 1037, 1041, 1064, 1114, 1205, 1213, 1305, 2006, 2013 }) |code| {

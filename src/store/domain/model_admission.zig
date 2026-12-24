@@ -327,7 +327,7 @@ pub const AttemptAdmission = struct {
 
 const latest_turn = rsql.Read(.{
     .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWroteSql("current", null) ++ " AS host " ++
-        "FROM turn latest @index(turn_session_latest) LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
+        "FROM turn latest @index(turn_session_latest) LEFT JOIN model_call current ON current.operation_id=latest.operation_id AND current.turn_id=latest.turn_id " ++
         "LEFT JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "WHERE latest.session_ref=?1 ORDER BY latest.turn_id DESC LIMIT 1",
     .Args = struct { session: []const u8 },
@@ -627,7 +627,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         @import("tool_set.zig").modeSql("s") ++ " AS tool_mode,s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id,coalesce(catalog.host_tool_set_id,0) AS host_tool_set_id,s_state.offer_key,s_state.offer_set," ++
         (if (@import("builtin").is_test) tool_offer.stale_sql else "0") ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
-        "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
+        "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution,current.settings_revision AS latest_settings," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
         compaction_writer.hostWroteSql("current", null) ++ " AS latest_host," ++
         operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
         session_facts.instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
@@ -639,7 +639,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
 fn factsJoinsSql(comptime session: []const u8) []const u8 {
     return tool_offer.lane_join_sql ++ "LEFT JOIN turn latest ON latest.session_ref=" ++ session ++ " AND latest.turn_id=(SELECT t.turn_id FROM turn t @index(turn_session_latest) " ++
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.session_ref,t.turn_id DESC LIMIT 1) " ++
-        "LEFT JOIN model_call current ON current.session_ref=" ++ session ++ " AND current.operation_id=latest.operation_id " ++
+        "LEFT JOIN model_call current ON current.session_ref=" ++ session ++ " AND current.operation_id=latest.operation_id AND current.turn_id=latest.turn_id " ++
         "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision " ++
         catalog_join_sql ++ history_floor_domain.inherited_joins_sql;
 }
@@ -917,6 +917,7 @@ const SelectedRow = struct {
     latest_operation: ?rsql.Positive,
     latest_compaction: ?bool,
     latest_resolution: ?Bounded(outcome_code.max_bytes),
+    latest_settings: ?rsql.Positive,
     latest_provider: ?connection.Name,
     latest_codec: ?provider_name.Codec,
     latest_model: ?Bounded(model_capability.max_model_bytes),
@@ -1611,7 +1612,7 @@ const project_instructions = rsql.Write(.{
         "b.position_base+row_number() OVER (PARTITION BY b.session ORDER BY r.revision)-1,2,b.turn_id,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
         "FROM bases b CROSS JOIN session_revision r ON " ++ session_facts.instructionsAfterSql("b.session", "b.applied") ++ " AND r.revision<=b.revision ORDER BY r.revision",
     .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position_base: u64, revision: u64 }),
-    .expect = .{ .counted = .{ .otherwise = error.InstructionSelectionFailed } },
+    .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
 
 const inserted_effort = operation_effort.Derived("selected_revision", "batch.position", "batch.history_floor", "batch.reasoning_effort");
@@ -2082,7 +2083,7 @@ pub const AdmitModel = struct {
     pub const Read = AdmissionRead;
     pub const Reconcile = @import("session_obligation.zig").ReconcileSet;
     pub const writes = OpeningWrites.writes;
-    pub const Guards = error{ SelectionChanged, ProjectionFailed, InstructionSelectionFailed, CorruptStore };
+    pub const Guards = error{ SelectionChanged, ProjectionFailed, CorruptStore };
     pub const Failure = Guards || error{SessionPositionExhausted};
     pub const Result = AttemptAdmission;
     pub const Identities = struct { turn_id: ?u64, operation_id: u64 };
@@ -2281,8 +2282,9 @@ pub const AdmitModel = struct {
                 .resolution = if (facts.latest_resolution) |*code| code.slice() else "",
                 .active = facts.latest_active,
                 .producer = try replay_wire.optionalBinding(facts.latest_provider, facts.latest_codec, if (facts.latest_model) |*model| model.slice() else null),
+                .same_settings = if (facts.latest_settings) |settings| settings.get() == facts.revision.get() else false,
             };
-            compaction.previous = previous_turn.of(try stored.latest(), first_admission, request);
+            compaction.previous = previous_turn.of(try stored.latest(request), first_admission, request);
         }
         var purpose = turn_policy.nextPurpose(compaction);
         var weighed: ?pressure_oracle.Args.Row = null;

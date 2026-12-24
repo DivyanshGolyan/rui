@@ -916,9 +916,23 @@ fn PlanDeferred(comptime T: type) type {
 
 fn PlanAnswer(comptime T: type) type {
     return struct {
-        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: (T.Failure || PlanGuards(T) || error{ InvalidSession, SessionPositionExhausted, StatementFailed, ValueRefused, TooManyLookupKeys }) },
+        const Failed = T.Failure || PlanGuards(T) || error{ CorruptStore, InvalidSession, SessionPositionExhausted, StatementFailed, ValueRefused, TooManyLookupKeys };
+        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: Failed },
         effect: ?T.Effect = null,
     };
+}
+
+fn retriedFailure(comptime Failed: type, err: anyerror) Failed {
+    return if (store_core.Ordinary.contains(Failed, err)) @errorCast(err) else error.CorruptStore;
+}
+
+test "a retried failure its answer cannot name is the Session's damage" {
+    const Failed = error{ CorruptStore, StatementFailed };
+    try std.testing.expectEqual(error.StatementFailed, retriedFailure(Failed, error.StatementFailed));
+    for ([_]anyerror{ error.ColumnRuleRefused, error.IntegerOutOfRange, error.SelectionChanged, error.CorruptStore }) |err| {
+        try std.testing.expect(store_core.sessionDamaged(store_core.Ordinary.none, err));
+        try std.testing.expectEqual(error.CorruptStore, retriedFailure(Failed, err));
+    }
 }
 
 fn PlanWaiting(comptime Refusal: type) type {
@@ -1407,7 +1421,7 @@ pub fn Plan(comptime T: type) type {
             }
 
             fn failed(r: *Resumable, err: Error) ?(Error!Selection) {
-                return r.abandon(err, statementRefused(err) or err == error.CorruptStore or err == error.SessionPositionExhausted or store_core.Ordinary.contains(Guards, err));
+                return r.abandon(err, statementRefused(err) or store_core.sessionDamaged(store_core.Ordinary.none, err) or store_core.Ordinary.contains(Guards, err));
             }
 
             fn abandon(r: *Resumable, err: Error, retryable: bool) ?(Error!Selection) {
@@ -1436,7 +1450,7 @@ pub fn Plan(comptime T: type) type {
                     r.attempt = 1;
                     return null;
                 }
-                r.answers[selected.indices[0]] = .{ .verdict = .{ .failed = @errorCast(err) } };
+                r.answers[selected.indices[0]] = .{ .verdict = .{ .failed = retriedFailure(Answer.Failed, err) } };
                 return selected;
             }
 

@@ -247,6 +247,7 @@ pub const Projection = struct {
     request: *const Request,
     band: Window.Range,
     width: u64 = initial_width,
+    found: bool = false,
     pending: ?StepRange = null,
     ordinary: [Request.items]Address = undefined,
     last: ?Cursor = null,
@@ -267,6 +268,7 @@ pub const Projection = struct {
 
     pub fn visit(self: *Projection, publication: Publication) error{CorruptStore}!bool {
         const fact = publication.clip(self.window) orelse return true;
+        self.found = true;
         const page = self.page;
         if (fact.steps == 0 or self.request.view == .expanded) {
             self.flush();
@@ -295,23 +297,39 @@ pub const Projection = struct {
         return true;
     }
 
-    pub fn advance(self: *Projection) bool {
-        if (self.page.more) return false;
+    pub const Next = enum { done, read, seek };
+
+    pub fn advance(self: *Projection) Next {
+        if (self.page.more) return .done;
+        const empty = !self.found;
+        self.found = false;
         self.width = @min(self.width * 4, max_width);
         switch (self.window.direction) {
             .forward => if (self.band.upper < self.window.end) {
                 self.band.lower = self.band.upper + 1;
-                self.band.upper = @min(self.window.end, self.band.upper + self.width);
-                return true;
+                self.band.upper = if (empty) self.window.end else @min(self.window.end, self.band.upper +| self.width);
+                return if (empty) .seek else .read;
             },
             .backward => if (self.band.lower > 1) {
                 self.band.upper = self.band.lower - 1;
-                self.band.lower -|= self.width;
-                return true;
+                self.band.lower = if (empty) 0 else self.band.lower -| self.width;
+                return if (empty) .seek else .read;
             },
         }
         self.flush();
-        return false;
+        return .done;
+    }
+
+    pub fn seek(self: *Projection, occupied: ?u64) bool {
+        const position = occupied orelse {
+            self.flush();
+            return false;
+        };
+        self.band = switch (self.window.direction) {
+            .forward => .{ .lower = position, .upper = @min(self.window.end, position +| (self.width - 1)) },
+            .backward => .{ .lower = position -| (self.width - 1), .upper = position },
+        };
+        return true;
     }
 
     fn more(self: *Projection) bool {
@@ -352,10 +370,11 @@ test "grouped Activity keeps one range across read boundaries and excludes the c
         };
         const index: usize = @intFromBool(direction == .backward);
         try std.testing.expect(try view.visit(facts[index]));
-        try std.testing.expect(view.advance());
-        try std.testing.expect(view.advance());
+        try std.testing.expectEqual(.read, view.advance());
+        try std.testing.expectEqual(.seek, view.advance());
+        try std.testing.expect(view.seek(facts[1 - index].position));
         try std.testing.expect(try view.visit(facts[1 - index]));
-        try std.testing.expect(!view.advance());
+        try std.testing.expectEqual(.done, view.advance());
         try std.testing.expectEqual(1, Row.count(page));
         try std.testing.expectEqual(0, page.count);
         try std.testing.expectEqualDeep(StepRange{
@@ -381,7 +400,7 @@ test "grouped Activity loads only singletons and continues beyond the whole fina
     try std.testing.expect(try projection.visit(.{ .position = 3, .ordinal = 0, .steps = 1, .at = 20 }));
     try std.testing.expect(try projection.visit(.{ .position = 5, .ordinal = 1, .steps = 10000, .at = 30 }));
     try std.testing.expect(!try projection.visit(.{ .position = 6, .ordinal = 0, .steps = 0, .at = null }));
-    try std.testing.expect(!projection.advance());
+    try std.testing.expectEqual(.done, projection.advance());
     const selection = projection.selection();
     try std.testing.expectEqual(2, selection.items.len);
     try std.testing.expectEqual(Cursor{ .position = 1, .ordinal = 1 }, selection.items[0].key);
@@ -394,4 +413,43 @@ test "grouped Activity loads only singletons and continues beyond the whole fina
     page.* = .{ .end = window.end };
     projection = Projection.start(window, &request, page);
     try std.testing.expectError(error.CorruptStore, projection.visit(.{ .position = 3, .ordinal = 1, .steps = 2, .at = null }));
+}
+
+test "Activity crosses a gap to a dense history without any band wider than the ceiling" {
+    const page = try std.testing.allocator.create(Page);
+    defer std.testing.allocator.destroy(page);
+    const top = std.math.maxInt(i64) - 1;
+    const dense = 3 * Projection.max_width;
+    for ([_]Window.Direction{ .forward, .backward }) |direction| {
+        const lowest: u64 = if (direction == .forward) top - dense + 1 else 1;
+        const highest: u64 = lowest + dense - 1;
+        const request: activity_read.ActivityPage = .{ .view = .grouped, .direction = direction, .limit = 1, .position = if (direction == .forward) 1 else top, .ordinal = 1 };
+        const window = try Window.of(&request, top + 1);
+        page.* = .{ .end = top, .direction = direction };
+        var view = Projection.start(window, &request, page);
+        var reads: usize = 0;
+        var seen: u64 = 0;
+        var next: Projection.Next = .read;
+        while (next != .done) : (reads += 1) {
+            try std.testing.expect(reads < 32);
+            if (next == .seek) {
+                const first = @max(view.band.lower, lowest);
+                const last = @min(view.band.upper, highest);
+                if (!view.seek(if (first > last) null else if (direction == .forward) first else last)) break;
+            }
+            const first = @max(view.band.lower, lowest);
+            const last = @min(view.band.upper, highest);
+            if (first <= last) {
+                try std.testing.expect(view.band.upper - view.band.lower < Projection.max_width);
+                for (0..last - first + 1) |offset| {
+                    const position = if (direction == .forward) first + offset else last - offset;
+                    try std.testing.expect(try view.visit(.{ .position = position, .ordinal = 1, .steps = 1, .at = 1 }));
+                    seen += 1;
+                }
+            }
+            next = view.advance();
+        }
+        try std.testing.expectEqual(dense, seen);
+        try std.testing.expectEqual(dense, Row.at(page, 0).steps.count);
+    }
 }

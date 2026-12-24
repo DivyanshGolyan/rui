@@ -345,7 +345,7 @@ const Restart = struct {
             const item = pending.item;
             if ((hold_models and pending.kind == .models) or !lane.recoveryTurn(item.session)) continue;
             self.selected = index;
-            self.page = .{ .after = item.id - 1, .mode = .{ .recheck = item } };
+            self.page = .{ .after = item.id - 1, .mode = .{ .recheck = item }, .left = lane.ready.leftOut() };
             return pending.kind;
         }
         return null;

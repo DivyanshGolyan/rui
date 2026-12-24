@@ -196,11 +196,12 @@ pub const MailState = struct {
     owner: MailPumpOwner = .{},
     testing: if (@import("builtin").is_test) struct { park: bool = false, waits: usize = 0 } else void = if (@import("builtin").is_test) .{} else {},
     pairs: mail_ready.Ready,
-    cursor: ?mail_ready.Key = null,
-    held: ?change_ring.Id = null,
+    cursor: ?@import("domain/mail.zig").Cursor = null,
+    held: ?@import("../bounded.zig").Bounded(change_ring.id_bytes) = null,
     generation: ?u64 = null,
     notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
+    left: @import("mail_left_out.zig") = .{},
     parked: ?*anyopaque = null,
 };
 
@@ -6280,6 +6281,7 @@ fn createRing(count: u8) error{OutOfMemory}!*Guarded(change_ring.Ring) {
 fn destroyRing(ring: *Guarded(change_ring.Ring)) void {
     const owned: *OutOfLine = @fieldParentPtr("ring", ring);
     owned.pump.pairs.deinit(std.heap.c_allocator);
+    owned.pump.left.deinit();
     std.heap.page_allocator.rawFree(@as([*]u8, @ptrCast(owned))[0..@sizeOf(OutOfLine)], .of(OutOfLine), @returnAddress());
 }
 
@@ -6382,7 +6384,7 @@ pub fn unsavedFailure(err: anyerror) anyerror {
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
         error.CorruptStore, error.SessionDamaged, error.ValueRefused => true,
-        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts, error.IntegerOutOfRange, error.SessionPositionExhausted => !Ordinary.contains(Expected, err),
+        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts, error.IntegerOutOfRange, error.SelectionChanged, error.StopSelectionChanged, error.ProjectionFailed, error.ColumnRuleRefused, error.SessionPositionExhausted => !Ordinary.contains(Expected, err),
         else => false,
     };
 }

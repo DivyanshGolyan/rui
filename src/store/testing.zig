@@ -857,7 +857,7 @@ const base_operation_backfill = "UPDATE session_state SET context_base_operation
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().lockedForTesting() or storage.isFenced()) return;
     const active = storage.lanes();
-    var seen: [store_core.compiled_lanes]i64 = undefined;
+    var seen: [store_core.compiled_lanes]?i64 = undefined;
     for (active, seen[0..active.len]) |*lane, *saved| {
         saved.* = lane.hand_edits.seen;
         lane.hand_edits.left(engineOf(lane).totalChanges());
@@ -1047,7 +1047,18 @@ pub fn refusesDamage(storage: *Store, comptime sql: [:0]const u8) bool {
         "UPDATE session_state SET detail='",
         "UPDATE model_output_item SET field_metadata=",
         "UPDATE content SET digest=",
+        "UPDATE session SET label='",
+        "UPDATE session SET reasoning_effort='",
+        "UPDATE session_revision SET reasoning_effort='",
+        "UPDATE session_state SET effort_",
+        "UPDATE session_mail SET target_ref='é",
+        "UPDATE action_operation SET sender_handle=",
+        "UPDATE session_mail SET target_ref='000000",
+        "UPDATE session_mail SET target_ref=?2",
+        "UPDATE session_mail SET kind=",
+        "INSERT INTO pending_child_result",
         "UPDATE action_operation SET action_id=0",
+        "UPDATE action_operation SET action_id=-1",
         "UPDATE model_call SET resolved_at=",
     }) |refused| {
         if (std.mem.startsWith(u8, sql, refused)) break true;
@@ -1163,7 +1174,7 @@ const failing_read = "rui_disk_failure() IS NOT NULL";
 
 fn sqlFor(comptime view: []const u8) []const u8 {
     const at = std.mem.indexOf(u8, view, failing_read) orelse return view;
-    return view[0..at] ++ "(SELECT 1 UNION ALL SELECT 2) IS NOT NULL" ++ view[at + failing_read.len ..];
+    return view[0..at] ++ "regexp_like('a','[')" ++ view[at + failing_read.len ..];
 }
 
 pub fn allowFailingStatements(storage: *Store) !void {

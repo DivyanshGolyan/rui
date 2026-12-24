@@ -20,9 +20,11 @@ pub const Stored = struct {
     resolution: []const u8,
     active: bool,
     producer: replay_binding.Binding,
+    same_settings: bool,
 
-    pub fn latest(stored: Stored) error{CorruptStore}!Latest {
+    pub fn latest(stored: Stored, request: replay_binding.Binding) error{CorruptStore}!Latest {
         if (!stored.has_operation) return error.CorruptStore;
+        if (stored.same_settings and !stored.producer.eql(request)) return error.CorruptStore;
         return .{
             .first_admission = stored.first_admission orelse return error.CorruptStore,
             .compaction = stored.compaction orelse return error.CorruptStore,
@@ -58,12 +60,12 @@ test "only a finished compaction asks for the next input" {
     }) |row| try std.testing.expectEqual(row.want, asksNextInput(row.compaction, row.active));
 }
 
-test "a latest turn needs its operation, first admission and purpose, and counts as a compaction, an overflow or the same input prefix only when the request replays what it wrote" {
+test "a latest turn needs its operation, first admission and purpose, agrees with a request of the same settings, and counts as a compaction, an overflow or the same input prefix only when the request replays what it wrote" {
     const Name = @import("connection.zig").Name;
     const model_a: replay_binding.Binding = .{ .wire = .{ .connection = Name.parse("marlin").?, .dialect = .openai_responses }, .model = "a" };
     const model_b: replay_binding.Binding = .{ .wire = .{ .connection = Name.parse("marlin").?, .dialect = .openai_responses }, .model = "b" };
     const other_wire: replay_binding.Binding = .{ .wire = .{ .connection = Name.parse("codex").?, .dialect = .anthropic_messages }, .model = "a" };
-    const base: Stored = .{ .has_operation = true, .first_admission = 7, .compaction = false, .host = false, .resolution = "", .active = true, .producer = model_a };
+    const base: Stored = .{ .has_operation = true, .first_admission = 7, .compaction = false, .host = false, .resolution = "", .active = true, .producer = model_a, .same_settings = false };
     const Want = union(enum) { corrupt, previous: turn_policy.Previous };
     const Row = struct { latest: Stored, next_first: ?u64 = 7, request: ?replay_binding.Binding = null, want: Want };
     const answered: turn_policy.Previous = .{ .purpose = .assistant_response, .context_overflow = false, .turn_active = true, .same_input_prefix = false };
@@ -85,7 +87,12 @@ test "a latest turn needs its operation, first admission and purpose, and counts
     running_compaction.active = true;
     var host_summary = finished_compaction;
     host_summary.host = true;
+    var same_settings = finished_compaction;
+    same_settings.same_settings = true;
     for ([_]Row{
+        .{ .latest = same_settings, .want = .{ .previous = compacted } },
+        .{ .latest = same_settings, .request = model_b, .want = .corrupt },
+        .{ .latest = same_settings, .request = other_wire, .want = .corrupt },
         .{ .latest = base, .want = .{ .previous = answered } },
         .{ .latest = base, .request = model_b, .want = .{ .previous = answered } },
         .{ .latest = no_operation, .want = .corrupt },
@@ -102,7 +109,7 @@ test "a latest turn needs its operation, first admission and purpose, and counts
         .{ .latest = host_summary, .request = model_b, .want = .{ .previous = compacted } },
         .{ .latest = host_summary, .request = other_wire, .want = .{ .previous = compacted } },
     }) |row| {
-        const latest = row.latest.latest() catch |err| {
+        const latest = row.latest.latest(row.request orelse model_a) catch |err| {
             try std.testing.expectEqual(error.CorruptStore, err);
             try std.testing.expectEqual(Want.corrupt, row.want);
             continue;

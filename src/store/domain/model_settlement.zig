@@ -1549,6 +1549,7 @@ pub const ImportedItem = struct {
 };
 
 pub const SettleSuccess = struct {
+    pub const answers_damaged = true;
     pub const client_operation = .import_settle;
     const named = .{
         .{ settle_facts, error.OperationReadFailed },
