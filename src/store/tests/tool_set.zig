@@ -2299,12 +2299,20 @@ test "L1 T02b app call waits on every home expire once each through their home l
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
-            try appHomes(case);
+            try appHomes(case, false);
         }
     }.run);
 }
 
-fn appHomes(case: *store_testing.Case) !void {
+test "lane timer expires only the earliest local wait and rechecks the deadline" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (!case.rerun) try appHomes(case, true);
+        }
+    }.run);
+}
+
+fn appHomes(case: *store_testing.Case, units: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -2321,7 +2329,25 @@ fn appHomes(case: *store_testing.Case) !void {
         latest = @max(latest, (try waitUntil(&storage, call.action_id)).?);
     }
     var expired: u8 = 0;
-    while (try storage.expireAppCall(latest, .{})) expired += 1;
+    if (units) {
+        for (0..count) |i| {
+            const index = count - 1 - i;
+            var unit: @import("../lane_unit.zig").Unit = .{ .lane = &storage.lanes()[index] };
+            try std.testing.expect(try unit.submit(.app_wait));
+            while (!unit.advance()) unit.awaitForTesting();
+            const due = (try unit.completion().app_wait).?;
+            try std.testing.expectEqual(actions[index], due.action_id);
+            for ([_]u64{ due.wait_until - 1, due.wait_until, latest }, [_]bool{ false, true, false }) |now, expected| {
+                try std.testing.expect(try unit.submit(.{ .expire = .{ .now_ms = now, .action_id = due.action_id, .faults = .{} } }));
+                while (!unit.advance()) unit.awaitForTesting();
+                const changed = try unit.completion().expire;
+                try std.testing.expectEqual(expected, changed);
+                if (changed) expired += 1;
+            }
+        }
+    } else while (try storage.expireAppCall(latest, .{})) {
+        expired += 1;
+    }
     try std.testing.expectEqual(count, expired);
     for (actions[0..count]) |action_id| {
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{action_id}));
@@ -3026,7 +3052,10 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
                 }
             };
             const open: app_call_domain.OpenLine = .{ .context = &storage, .contains = OnlyLineTwo.contains };
-            try std.testing.expect(try storage.cutOffAppCall(open));
+            var unit: @import("../lane_unit.zig").Unit = .{ .lane = &storage.lanes()[0] };
+            try std.testing.expect(try unit.submit(.{ .cut_off = open }));
+            while (!unit.advance()) unit.awaitForTesting();
+            try std.testing.expect(try unit.completion().cut_off);
             try std.testing.expect(!try storage.cutOffAppCall(open));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{calls[0].action_id}));
             try resolutionText(&storage, calls[0].action_id, app_call_domain.cut_off_text);

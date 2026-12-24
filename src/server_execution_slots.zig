@@ -8,6 +8,7 @@ quiet_deadline_ns: u64 = std.math.maxInt(u64),
 const server_host = @import("server_host.zig");
 const diagnostics = @import("diagnostic.zig");
 const std = @import("std");
+const pause = @import("testing/pause.zig");
 const connection = @import("connection.zig");
 const server_mcp = @import("server_mcp.zig");
 const action_attempt = @import("action_attempt.zig");
@@ -114,8 +115,8 @@ pub fn nextMessageWatch(self: *Slots, cursor: *execution.CustodyPool.WatchCursor
     return self.pool.nextMessageWatch(cursor, generation);
 }
 
-pub fn nextBackgroundDue(self: *Slots, observed: std.Io.Clock.Timestamp) ?store_module.ActionAttemptBinding {
-    return self.pool.nextBackgroundDue(observed);
+pub fn nextBackgroundDue(self: *Slots, observed: std.Io.Clock.Timestamp, home: @import("store_slice.zig").Home) ?store_module.ActionAttemptBinding {
+    return self.pool.nextBackgroundFor(observed, home);
 }
 
 pub fn take(self: *Slots) ?execution.CustodyToken {
@@ -162,6 +163,7 @@ pub const ProviderSlot = struct {
     refusals: []const connection.RefusalRule = &.{},
     transfer: provider.Transfer = undefined,
     awaiting_sync: ?store_module.Ticket = null,
+    gate: pause.Gate = if (pause.Gate == void) {} else .unpassed,
 };
 
 const NamedScratchSlot = struct {
@@ -174,6 +176,7 @@ const BashSlot = struct {
     attempt: action_attempt.Attempt,
     execution: *bash.Execution,
     stop_accepted: bool = false,
+    gate: pause.Gate = if (pause.Gate == void) {} else .unpassed,
     delivery: union(enum) {
         open,
         closed: struct {
@@ -195,11 +198,13 @@ const BashPreparingSlot = struct {
     lane: u8 = 0,
     stage: BashStage = .queued,
     awaiting_sync: ?store_module.Ticket = null,
+    gate: pause.Gate = if (pause.Gate == void) {} else .unpassed,
 };
 
 const BashStage = bash_lanes.Stage;
 
 pub const ModelPreparingSlot = struct {
+    gate: pause.Gate = if (pause.Gate == void) {} else .unpassed,
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
     queued: bool = false,
@@ -243,6 +248,7 @@ const RefreshReport = struct {
 
 pub const ModelRefreshingSlot = struct {
     claim_ticket: ?store_module.Ticket = null,
+    claim_saving: bool = false,
     owner: struct {
         token: execution.CustodyToken,
         binding: store_module.AttemptBinding,
@@ -510,6 +516,54 @@ fn findOperation(slots: *SlotTable, operation_id: u64) ?*ExecutionSlot {
     return null;
 }
 
+pub const RunningOperations = struct {
+    ids: []const u64 = &.{},
+
+    pub fn collect(slots: *Slots, allocator: std.mem.Allocator) !RunningOperations {
+        var count: usize = 0;
+        inline for (model_shelves) |kind| count += slots.table.count(kind);
+        const ids = try allocator.alloc(u64, count);
+        var filled: usize = 0;
+        inline for (model_shelves) |kind| {
+            var walk = slots.each(kind);
+            while (walk.next()) |slot| : (filled += 1) ids[filled] = slotBinding(slot).?.model.operation_id;
+        }
+        std.debug.assert(filled == count);
+        std.mem.sortUnstable(u64, ids, {}, std.sort.asc(u64));
+        return .{ .ids = ids };
+    }
+
+    pub fn deinit(self: RunningOperations, allocator: std.mem.Allocator) void {
+        allocator.free(self.ids);
+    }
+
+    pub fn filter(self: *const RunningOperations) store_module.ActiveOperationFilter {
+        return .{ .context = self, .containsFn = contains, .maximum_exclusions = self.ids.len };
+    }
+
+    fn contains(context: *const anyopaque, operation_id: u64) bool {
+        const self: *const RunningOperations = @ptrCast(@alignCast(context));
+        return std.sort.binarySearch(u64, self.ids, operation_id, orderId) != null;
+    }
+
+    fn orderId(wanted: u64, held: u64) std.math.Order {
+        return std.math.order(wanted, held);
+    }
+};
+
+test "running operations hold exactly the model calls that own a slot" {
+    var entries: [6]Entry = @splat(.{});
+    var slots: Slots = .{ .table = .of(&entries), .pool = undefined };
+    const token: execution.CustodyToken = .{ .index = 0, .generation = 1 };
+    for ([_]u64{ 9, 2, 5 }, 0..) |operation, index| {
+        slots.table.set(slots.at(index), .{ .model_preparing = .{ .token = token, .binding = .{ .session = @splat(1), .turn_id = 1, .operation_id = operation, .attempt_ordinal = 1 } } });
+    }
+    const found: RunningOperations = try .collect(&slots, std.testing.allocator);
+    defer found.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 5, 9 }, found.ids);
+    for (0..11) |operation| try std.testing.expectEqual(operation == 2 or operation == 5 or operation == 9, found.filter().contains(operation));
+}
+
 fn findAction(slots: *SlotTable, action_id: u64) ?*ExecutionSlot {
     inline for (action_shelves) |kind| {
         var walk = slots.each(kind);
@@ -643,11 +697,11 @@ pub fn setLaunchTicket(self: *Slots, slot: *ExecutionSlot, awaited: ?store_modul
     }.apply);
 }
 
-pub const Release = enum { shutdown, redo, superseded };
+pub const Release = enum { shutdown, superseded };
 
 const SlotRelease = enum { keep, cancel_preparation, flag_cancelled, drop_auth_request, finish, drop_failure, drop_transfer, discard_bash, stop_bash };
 
-fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release, awaiting_sync: bool) SlotRelease {
+fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release) SlotRelease {
     return switch (kind) {
         .free, .bash_prepared_cleanup, .named_scratch => .keep,
         .saving_failure => if (why == .shutdown) .finish else .keep,
@@ -655,45 +709,31 @@ fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release, awaiting_sync: b
         .model_authenticating => if (why == .shutdown) .drop_auth_request else .flag_cancelled,
         .model_refreshing => if (why == .shutdown) .finish else .flag_cancelled,
         .model_failure_preparing => .drop_failure,
-        .provider => if (why != .redo or awaiting_sync) .drop_transfer else .keep,
+        .provider => .drop_transfer,
         .bash_preparing => .discard_bash,
         .bash => if (why == .shutdown) .stop_bash else .keep,
     };
 }
 
-test "a redo lets go only of work not yet launched, and a shutdown of everything" {
-    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .superseded, false));
-    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .superseded, true));
-    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_authenticating, .superseded, false));
-    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_refreshing, .superseded, false));
-    try std.testing.expectEqual(SlotRelease.keep, slotRelease(.bash, .redo, false));
-    try std.testing.expectEqual(SlotRelease.stop_bash, slotRelease(.bash, .shutdown, false));
-    try std.testing.expectEqual(SlotRelease.keep, slotRelease(.provider, .redo, false));
-    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .redo, true));
-    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .shutdown, false));
-    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_authenticating, .redo, false));
-    try std.testing.expectEqual(SlotRelease.drop_auth_request, slotRelease(.model_authenticating, .shutdown, false));
-    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_refreshing, .redo, false));
-    try std.testing.expectEqual(SlotRelease.finish, slotRelease(.model_refreshing, .shutdown, false));
-    try std.testing.expectEqual(SlotRelease.discard_bash, slotRelease(.bash_preparing, .redo, false));
-}
-
-fn releaseFor(slot: *const ExecutionSlot, why: Release) SlotRelease {
-    const awaiting_sync = switch (slot.*) {
-        .provider => |*active| active.awaiting_sync != null,
-        else => false,
-    };
-    return slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync);
+test "a superseded launch lets go only of work not yet running, and a shutdown of everything" {
+    for ([_]struct { std.meta.Tag(ExecutionSlot), SlotRelease, SlotRelease }{
+        .{ .provider, .drop_transfer, .drop_transfer },
+        .{ .bash, .keep, .stop_bash },
+        .{ .bash_preparing, .discard_bash, .discard_bash },
+        .{ .model_authenticating, .flag_cancelled, .drop_auth_request },
+        .{ .model_refreshing, .flag_cancelled, .finish },
+        .{ .saving_failure, .keep, .finish },
+    }) |case| {
+        const kind, const superseded, const shutdown = case;
+        try std.testing.expectEqual(superseded, slotRelease(kind, .superseded));
+        try std.testing.expectEqual(shutdown, slotRelease(kind, .shutdown));
+    }
 }
 
 const Cleanup = enum { done, dropped_transfer, cancel_preparation, drop_auth_request, discard_bash };
 
-pub fn cancel(self: *Slots, slot: *ExecutionSlot, why: Release, lost: ?store_module.LostLanes, shared: anytype) ?Cleanup {
-    if (lost) |lanes| {
-        const session = sessionOf(slot) orelse return null;
-        if (!lanes.isSet(shared.store.homeOf(&session))) return null;
-    }
-    switch (releaseFor(slot, why)) {
+pub fn cancel(self: *Slots, slot: *ExecutionSlot, why: Release, shared: anytype) Cleanup {
+    switch (slotRelease(slot.*, why)) {
         .keep => {},
         .cancel_preparation => return .cancel_preparation,
         .drop_auth_request => return .drop_auth_request,
@@ -738,13 +778,6 @@ fn release(self: *Slots, slot: *ExecutionSlot, shared: anytype) void {
     if (traced) |binding| switch (binding) {
         .model => |model| shared.probes.traceOperation("cleanup_completed", model),
         .action => |action| shared.probes.traceAction("cleanup_completed", action),
-    };
-}
-
-fn sessionOf(slot: *const ExecutionSlot) ?change_ring.Id {
-    return switch (slotBinding(slot) orelse return null) {
-        .model => |model| model.session,
-        .action => |action| action.session,
     };
 }
 

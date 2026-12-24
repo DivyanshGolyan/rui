@@ -54,7 +54,6 @@ pub const Hooks = struct {
     retention_removal: bool = false,
     inspection_reply: Hold = .{},
     control_gate: ?ControlGate = null,
-    suppress_first_control_hint: bool = false,
     observe_allowance: bool = false,
     phase_trace: bool = false,
     pause_fd: if (test_pause.enabled) ?c_int else void = if (test_pause.enabled) null else {},
@@ -202,7 +201,6 @@ pub const Tuning = struct {
         hooks.bash_reclaim_gate_path = parsed.get("test-bash-cleanup-gate-path");
         const control_gate_keys = parsed.get("test-control-gate-keys");
         const control_gate_path = parsed.get("test-control-gate-path");
-        if (parsed.has("test-suppress-first-control-hint")) hooks.suppress_first_control_hint = true;
         if (parsed.has("test-sqlite-diagnostics")) hooks.sqlite_diagnostics = true;
         if (parsed.has("test-sqlite-cache-spill-off")) limits.sqlite_cache_spill = false;
         if (try parsed.number(u32, "test-sqlite-cache-kib")) |kib| limits.sqlite_cache_kib = kib;
@@ -305,7 +303,6 @@ pub const Lifecycle = struct {
     io: std.Io,
     lease: *platform.StoreLease,
     phase: std.atomic.Value(Phase) = .init(.open),
-    controls_changed: std.atomic.Value(bool) = .init(false),
     turns_paused: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(Stop) = .init(.unasked),
     drain_until_ns: std.atomic.Value(u64) = .init(0),
@@ -504,15 +501,10 @@ pub const Lifecycle = struct {
     }
 
     pub fn storeFailure(self: *Lifecycle, store: *store_module.Store, phase: []const u8, err: anyerror) void {
-        switch (err) {
-            error.SessionDamaged => {
-                stderr.print("rui: {s} dropped work for a damaged Session\n", .{phase});
-                return;
-            },
-            error.StoreFenced, error.StoreConnectionLost, error.GroupRolledBack, error.CanonicalRollbackFailed, error.CanonicalStoreFailure => {
-                if (store.queue().defers() and store.lanes().len == 1 and store.redoPending()) return;
-            },
-            else => {},
+        _ = store;
+        if (err == error.SessionDamaged) {
+            stderr.print("rui: {s} dropped work for a damaged Session\n", .{phase});
+            return;
         }
         self.fenceDispatch(phase, err);
     }
@@ -549,18 +541,6 @@ pub const Lifecycle = struct {
         if (self.intake_wake) |fd| _ = std.c.write(fd, "x", 1);
     }
 
-    pub fn noteControlsChanged(self: *Lifecycle) void {
-        self.controls_changed.store(true, .release);
-    }
-
-    pub fn takeControlsChanged(self: *Lifecycle) bool {
-        return self.controls_changed.swap(false, .acq_rel);
-    }
-
-    pub fn controlsChangedPending(self: *const Lifecycle) bool {
-        return self.controls_changed.load(.acquire);
-    }
-
     pub fn setTurnsPaused(self: *Lifecycle, paused: bool) void {
         self.turns_paused.store(paused, .release);
     }
@@ -570,7 +550,6 @@ pub const Lifecycle = struct {
     }
 
     pub fn awaitHomes(self: *Lifecycle, storage: *store_module.Store) !void {
-        if (storage.lanes().len == 1) return;
         self.homes_started.waitUncancelable(self.io);
         for (storage.lanes()) |*lane| if (!lane.acceptsClients()) return error.MultiLaneDispatchUnavailable;
     }
@@ -592,7 +571,7 @@ pub const Lifecycle = struct {
     }
 
     pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32, waiting: []const *store_module.Store.WaitingLane) void {
-        if (comptime @import("builtin").is_test) if (self.testing_wait) |hook| return hook.run(hook.context);
+        if (comptime @import("builtin").is_test) if (self.testing_wait) |hook| if (waiting.len == 0) return hook.run(hook.context);
         store_module.Store.awaitDispatch(waiting, self.dispatch_wake.waitUntil(DispatchWake.afterMs(timeout_ms)));
     }
 
@@ -618,7 +597,6 @@ pub const Probes = struct {
     trace_sequence: u64 = 0,
     trace_lost: std.atomic.Value(bool) = .init(false),
     observation: ?TestObservation = null,
-    control_hint_suppressed: std.atomic.Value(bool) = .init(false),
     last_unprocessed_completions: ?u64 = null,
 
     pub fn init(io: std.Io, hooks: Hooks) Probes {
@@ -741,7 +719,7 @@ pub const Probes = struct {
         if (!self.hooks.phase_trace) return;
         if (publication.*) |*value| value.record(trace.slice());
         if (self.hooks.observation_plan == .mixed_timing and self.observation != null) return;
-        if (!stderr.tryAcquire()) {
+        if (!self.acquireTrace()) {
             self.trace_lost.store(true, .release);
             return;
         }
@@ -763,16 +741,21 @@ pub const Probes = struct {
         if (!stderr.writeHeld(trace.slice())) self.trace_lost.store(true, .release);
     }
 
+    fn acquireTrace(self: *Probes) bool {
+        const attempts = 20;
+        for (0..attempts) |attempt| {
+            if (attempt != 0) self.io.sleep(.fromMicroseconds(100), .awake) catch return false;
+            if (stderr.tryAcquire()) return true;
+        }
+        return false;
+    }
+
     pub fn noteUnprocessedCompletions(self: *Probes, count: u64) bool {
         if (self.last_unprocessed_completions) |previous| {
             if (previous == count) return false;
         }
         self.last_unprocessed_completions = count;
         return true;
-    }
-
-    pub fn suppressFirstControlHint(self: *Probes) bool {
-        return self.hooks.suppress_first_control_hint and !self.control_hint_suppressed.swap(true, .acq_rel);
     }
 
     fn holdRetryRecovery(self: *Probes) ?[]const u8 {
@@ -1551,7 +1534,7 @@ const HoldSleep = struct {
 
     fn sleep(_: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
         requested = timeout;
-        traced_before = countTraces(read_fd, phase) catch std.math.maxInt(usize);
+        traced_before +|= countTraces(read_fd, phase) catch std.math.maxInt(usize);
     }
 };
 
@@ -1652,6 +1635,49 @@ test "SH-128 each configured test hold traces once then asks for its delay, unco
     try withTraceSink(std.testing.io, .bash_cleanup, .{}, tmp.dir, unconfiguredBashCase);
     try withTraceSink(std.testing.io, .dispatch, .{ .retry_recovery_gate_path = try std.fmt.bufPrint(&retry_buffer, "{s}/retry-gate", .{root}) }, tmp.dir, retryCase);
     try withTraceSink(std.testing.io, .bash_cleanup, .{ .bash_reclaim_gate_path = try std.fmt.bufPrint(&bash_buffer, "{s}/bash-gate", .{root}) }, tmp.dir, bashCase);
+}
+
+const ReleasingSleep = struct {
+    var remaining: usize = 0;
+
+    fn sleep(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+        remaining -= 1;
+        if (remaining == 0) stderr.release();
+    }
+};
+
+fn contendedCase(probes: *Probes, _: c_int, dir: std.Io.Dir) anyerror!void {
+    const output = try dir.createFile(std.testing.io, "stderr", .{ .read = true });
+    defer output.close(std.testing.io);
+    const saved = std.c.dup(2);
+    if (saved < 0) return error.TestRedirectFailed;
+    defer _ = std.c.close(saved);
+    {
+        if (std.c.dup2(output.handle, 2) != 2) return error.TestRedirectFailed;
+        defer std.debug.assert(std.c.dup2(saved, 2) == 2);
+        probes.traceSubject("contended", "path", "kept");
+    }
+    var bytes: [1024]u8 = undefined;
+    const written = bytes[0..try output.readPositionalAll(std.testing.io, &bytes, 0)];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "\n"));
+    const line = try std.json.parseFromSlice(struct { rui_test_phase: []const u8, subject_kind: []const u8, subject: []const u8, trace_lost: bool }, std.testing.allocator, written, .{ .ignore_unknown_fields = true });
+    defer line.deinit();
+    try std.testing.expectEqualDeep(@TypeOf(line.value){ .rui_test_phase = "contended", .subject_kind = "path", .subject = "kept", .trace_lost = false }, line.value);
+    try std.testing.expect(!probes.trace_lost.load(.acquire));
+    try std.testing.expect(stderr.tryAcquire());
+}
+
+test "a trace line waits for another writer to let go of stderr" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var vtable = std.testing.io.vtable.*;
+    vtable.sleep = ReleasingSleep.sleep;
+    var io = std.testing.io;
+    io.vtable = &vtable;
+    for ([_]usize{ 1, 19 }) |held| {
+        ReleasingSleep.remaining = held;
+        try withTraceSink(io, .control, .{}, tmp.dir, contendedCase);
+    }
 }
 
 test "SH-124 Host phases only move forward and the phase readers follow them" {

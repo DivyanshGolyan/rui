@@ -32,6 +32,7 @@ const session_pin = @import("../../session_pin.zig");
 const session_archive = @import("../../session_archive.zig");
 const archive_membership = @import("archive_membership.zig");
 const session_id = @import("../../session_id.zig");
+const change_ring = @import("../../change_ring.zig");
 const content_custody = @import("../../content_custody.zig");
 const command_input = @import("../../command_input.zig");
 const store_core = @import("../Store.zig");
@@ -3624,6 +3625,13 @@ pub const Observe = struct {
         action_stop: stop.Saved,
         action_background: background.Saved,
     } = undefined,
+
+    pub fn savedTarget(self: *const Observe) ?change_ring.Id {
+        if (self.stage != .facts) return null;
+        const saved = if (self.saved) |*found| found else return null;
+        const target = saved.target.slice();
+        return if (session_id.valid(target)) target[0..session_id.bytes].* else null;
+    }
 
     pub fn step(self: *Observe, io: std.Io, a: anytype) !bool {
         const key = self.key;

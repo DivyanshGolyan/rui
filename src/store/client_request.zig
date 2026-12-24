@@ -12,6 +12,7 @@ const imports = @import("domain/history_import.zig");
 const tools = @import("domain/tool_set.zig");
 const settlement = @import("domain/model_settlement.zig");
 const Self = @This();
+const stderr = @import("../stderr.zig");
 const values = @import("domain/action_value.zig");
 const calls = @import("domain/app_call_steps.zig");
 const app = @import("domain/app_call.zig");
@@ -135,7 +136,7 @@ pub fn collect(self: *Self) !Result {
     std.debug.assert(loan.returned());
     self.waiting = null;
     loan.result catch |err| {
-        if (err != error.PermissionRedirect) return err;
+        if (err != error.PermissionRedirect) return self.failed(err);
         const old = self.job.permission_decision;
         const next = try self.arena().create(@TypeOf(old.*));
         next.* = .{ .input = old.input, .faults = old.faults };
@@ -185,6 +186,19 @@ pub fn collect(self: *Self) !Result {
         inline .configure, .message => |job, tag| @unionInit(Result, @tagName(tag), job.input.reply.*),
         inline else => |job, tag| @unionInit(Result, @tagName(tag), job.reply),
     };
+}
+
+fn failed(self: *Self, err: anyerror) !Result {
+    if (err == error.MultiLaneDispatchUnavailable) return err;
+    switch (self.job) {
+        .configure => {
+            if (err == error.SessionDamaged) return .{ .configure = .session_damaged };
+            stderr.print("rui: Store configure transition failed: {s}\n", .{@errorName(err)});
+            return if (err == error.OutOfMemory) err else .{ .configure = .infrastructure_failure };
+        },
+        .message => return .{ .message = if (err == error.SessionDamaged) .session_damaged else .infrastructure_failure },
+        else => return err,
+    }
 }
 
 fn submitAction(self: *Self, comptime tag: std.meta.Tag(Job), input: anytype, session: []const u8, faults: core.Faults) !Result {
