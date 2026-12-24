@@ -3334,20 +3334,25 @@ class StatementTableOnlyTest(unittest.TestCase):
         self.assertEqual(reasons, ["Generated statement table alone: compile rui and the unit binaries, "
                                    "run deep-modules and no suite"])
 
-    def test_runs_that_do_not_use_the_table_exception_keep_the_selection_reasons(self):
+    def test_only_a_ready_pr_uses_the_table_exception(self):
         from ci_plan import plan
         from docs_only import ChangeKind
         table = "src/store/rsql_table.zig"
         selected = select([table], "review", AVAILABLE, contents={table: ("", "pub const probe = 1;\n")},
                           reach=fixture_reach.load("none"))
+        manual = dict(event_name="workflow_dispatch", draft=False, promotion=False)
         for name, mode in (("draft", dict(event_name="pull_request", draft=True, promotion=False)),
-                           ("promotion", dict(event_name="workflow_dispatch", draft=False, promotion=True)),
-                           ("full", dict(event_name="workflow_dispatch", draft=False, promotion=False,
-                                         full_selection=True))):
+                           ("promotion", dict(manual, promotion=True)),
+                           ("focused", manual),
+                           ("full", dict(manual, full_selection=True)),
+                           ("macOS targets", dict(manual, native_targets=["test-logic"])),
+                           ("Linux targets", dict(manual, linux_targets=["test-logic"])),
+                           ("compile only", dict(manual, compile_only=True))):
             with self.subTest(name):
                 planned = plan(selected, change_kind=ChangeKind.NORMAL, **mode)
+                ordinary = plan(dict(selected, compile_instead=[]), change_kind=ChangeKind.NORMAL, **mode)
+                self.assertEqual(planned.outputs, ordinary.outputs)
                 self.assertEqual(planned.selection["reasons"], selected["reasons"])
-                self.assertNotIn("install", planned.outputs["linux_compile_targets"])
 
     def test_the_table_with_a_store_file_runs_its_suites(self):
         selected, ready, reasons = self.ready("src/store/rsql_table.zig", "src/store/domain/action.zig")
