@@ -4275,7 +4275,7 @@ test "a connection leaves out a chat whose message decline can never be saved, a
                 try settleTwoActionsForTesting(&storage, &tmp, binding, label ++ "-calls");
                 try submitTestMessage(&storage, &tmp, label ++ "-next", label ++ "-next", session.slice(), "new instructions");
             }
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             var wake = try DispatchWake.init();
             defer wake.deinit();
             var unit: LaneUnit = .{ .lane = &storage.lanes()[0] };
@@ -4367,7 +4367,7 @@ test "a chat whose core call can never be settled is left out, and another chat'
                 });
                 if (write == .unavailable) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL)", .{binding.operation_id});
             }
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             var wake = try DispatchWake.init();
             defer wake.deinit();
             var unit: LaneUnit = .{ .lane = &storage.lanes()[0] };

@@ -4325,7 +4325,7 @@ test "a connection leaves out damaged chats instead of picking them forever, and
             const healthy = try configureTestSession(&storage, "healthy");
             try ModelOracle.submit(&storage, &tmp, healthy, "healthy-input", 9);
             _ = try storage.dispatchWork(false, .fromFree(2, true));
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             for (chats, sessions[0..chats.len]) |chat, session| try damage(&storage, session, chat);
             const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
             defer mapped.unmap();
