@@ -154,7 +154,7 @@ pub const Piece = union(enum) {
     object: u8,
 };
 
-pub const max_pieces = 8;
+pub const max_pieces = 10;
 
 pub const Pieces = struct {
     len: u8,

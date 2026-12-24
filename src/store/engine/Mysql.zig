@@ -12,6 +12,7 @@ const rsql = @import("../rsql.zig");
 const wire = @import("../wire/mysql_connection.zig");
 const row_decoder = @import("../mysql_row.zig");
 const literal = @import("../mysql_literal.zig");
+const meter = @import("../work_meter.zig");
 const prepared = @import("mysql_prepared.zig");
 const content = @import("mysql_content.zig");
 const mysql_open = @import("mysql_open.zig");
@@ -485,7 +486,7 @@ pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, may_s
     const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
     const n = try literal.length(S.mysql, S.Args, args, bound);
     if (self.state.long_query) return false;
-    const room = self.state.connection.batchRoom() -| if (self.state.begin == .pending) begin_sql.len else 0;
+    const room = self.state.connection.batchRoom() -| probeBytes() -| if (self.state.begin == .pending) begin_sql.len else 0;
     if (comptime prepared.eligible(S)) {
         const s = self.state;
         const preparing = prepared.For(S).preparing(s.lane, s.generation, &s.prepares_building);
@@ -526,7 +527,11 @@ pub fn guardRows(self: *Mysql, comptime relation: []const u8, rows: u64) bool {
     var text: [64]u8 = undefined;
     const guard = std.fmt.bufPrint(&text, "DO JSON_EXTRACT(IF(ROW_COUNT()" ++ relation ++ "{d},'1',''),'$');", .{rows}) catch unreachable;
     if (guard.len + 1 > s.connection.batchRoom()) return false;
-    s.connection.batch().writeAll(guard) catch return false;
+    const w = s.connection.batch();
+    const probe = statusProbe();
+    w.end -= probe.len;
+    w.writeAll(guard) catch return false;
+    w.writeAll(probe) catch return false;
     return true;
 }
 
@@ -577,6 +582,14 @@ pub fn boundWrite(self: *Mysql, comptime S: type, rows: u64) void {
     if (comptime track_groups) self.state.group.bind(S.text, rows);
 }
 
+fn statusProbe() []const u8 {
+    return if (is_test and meter.mysql()) "SHOW SESSION STATUS LIKE 'Handler_read%';" else "";
+}
+
+fn probeBytes() usize {
+    return 2 * statusProbe().len;
+}
+
 pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!void {
     try self.check();
     if (comptime S.kind == .read) {
@@ -591,12 +604,15 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
     const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
     const s = self.state;
     const entry = s.entries_bound;
+    const probe = statusProbe();
     if (comptime prepared.eligible(S)) {
         const preparing = prepared.For(S).preparing(s.lane, s.generation, &s.prepares_building);
         if (!(preparing and cannotPrepare(s)) and
-            try prepared.length(S, args, bound, &s.connection, preparing) <= s.connection.batchRoom())
+            try prepared.length(S, args, bound, &s.connection, preparing) <= s.connection.batchRoom() -| probeBytes())
         {
+            s.connection.batch().writeAll(probe) catch return error.BindFailed;
             prepared.write(S, args, bound, &s.connection, preparing, &s.prepares_building, entry) catch return error.BindFailed;
+            s.connection.batch().writeAll(probe) catch return error.BindFailed;
             s.entries_bound +|= 1;
             return;
         }
@@ -611,9 +627,11 @@ fn cannotPrepare(s: *const State) bool {
 
 fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.Bound) Failure!void {
     const n = try literal.length(S.mysql, S.Args, args, bound);
-    const oversized = n + 1 > self.state.connection.batchRoom();
+    const probe = statusProbe();
+    const needed = n + 1 + probeBytes();
+    const oversized = needed > self.state.connection.batchRoom();
     if (oversized and self.state.independent != null) {
-        self.state.connection.reserveBatch(n + 1) catch |err| return switch (err) {
+        self.state.connection.reserveBatch(needed) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.StatementTooLarge => error.BindFailed,
         };
@@ -624,16 +642,24 @@ fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.
             try self.finishPass();
         }
         if (comptime S.kind != .read) self.state.joined = self.state.joined.after(.write_sent);
-        const w = self.state.connection.beginQuery(n) catch return self.lost();
-        self.state.countGroupBytes(n);
+        const size = n + probeBytes() + @intFromBool(probe.len != 0);
+        const w = self.state.connection.beginQuery(size) catch return self.lost();
+        self.state.countGroupBytes(size);
+        w.writeAll(probe) catch return self.lost();
         literal.write(S.mysql, S.Args, args, bound, w) catch return self.lost();
+        if (probe.len != 0) {
+            w.writeByte(';') catch return self.lost();
+            w.writeAll(probe) catch return self.lost();
+        }
         self.state.connection.endQuery() catch return self.lost();
         self.state.long_query = true;
         return;
     }
     const w = self.state.connection.batch();
+    w.writeAll(probe) catch return error.BindFailed;
     literal.write(S.mysql, S.Args, args, bound, w) catch return error.BindFailed;
     w.writeByte(';') catch return error.BindFailed;
+    w.writeAll(probe) catch return error.BindFailed;
     if (comptime S.kind != .read) self.state.joined = self.state.joined.after(.write_buffered);
 }
 
@@ -897,6 +923,40 @@ pub fn discardBatch(self: *Mysql) Failure!void {
     self.state.commit_stood = false;
 }
 pub fn discard(_: *Mysql, _: ?engine.Statement) void {}
+
+pub fn handlerReads(self: *Mysql) Failure!u64 {
+    return readHandlerStatus(&self.state.connection) catch return error.CorruptStore;
+}
+
+pub fn readHandlerStatus(source: *wire.Connection) !u64 {
+    const Row = struct { name: Bounded(64), value: Bounded(32) };
+    var columns: row_decoder.Columns(Row) = undefined;
+    var total: u64 = 0;
+    var count: usize = 0;
+    while (true) switch (try source.next()) {
+        .columns => |n| columns = try row_decoder.readColumns(Row, source, n),
+        .row => {
+            var row: Row = undefined;
+            try row_decoder.decodeRow(Row, &columns, source, &row);
+            total += try std.fmt.parseInt(u64, row.value.slice(), 10);
+            count += 1;
+        },
+        .rows_end => break,
+        else => return error.QueryFailed,
+    };
+    try std.testing.expect(count >= 7);
+    return total;
+}
+
+pub fn finishMeasurement(self: *Mysql, initial: u64) Failure!u64 {
+    try self.stepPrepare();
+    while (!self.state.statement_done) switch (try self.next()) {
+        .rows_end => self.state.statement_done = true,
+        .err => |err| return self.serverError(err),
+        else => {},
+    };
+    return try self.handlerReads() - initial;
+}
 
 pub fn nextRow(self: *Mysql) Failure!bool {
     try self.check();

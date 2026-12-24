@@ -19,15 +19,16 @@ var errFlush = errors.New("flush failed")
 const cancelled = "stream cancelled by the harness"
 
 type flakyFlusher struct {
-	deadline  time.Time
-	header    http.Header
-	body      bytes.Buffer
-	pending   []byte
-	flushes   int
-	failWrite func(p []byte) bool
-	failFlush func(pending []byte, flush int) bool
-	cancelOn  []byte
-	cancel    context.CancelFunc
+	deadline      time.Time
+	header        http.Header
+	body          bytes.Buffer
+	pending       []byte
+	flushes       int
+	failWrite     func(p []byte) bool
+	failFlush     func(pending []byte, flush int) bool
+	cancelOn      []byte
+	cancel        context.CancelFunc
+	cancelInWrite bool
 }
 
 func (w *flakyFlusher) SetWriteDeadline(deadline time.Time) error {
@@ -41,6 +42,11 @@ func (w *flakyFlusher) WriteHeader(int) {}
 
 func (w *flakyFlusher) Write(p []byte) (int, error) {
 	if w.failWrite != nil && w.failWrite(p) {
+		return 0, errFlush
+	}
+	if w.cancelInWrite && bytes.Contains(p, w.cancelOn) {
+		w.cancel()
+		w.body.Write(p)
 		return 0, errFlush
 	}
 	w.pending = append(w.pending, p...)
@@ -73,6 +79,7 @@ func TestStreamFlushError(t *testing.T) {
 		step       core.Step
 		preCancel  bool
 		cancelOn   []byte
+		inWrite    bool
 		settles    bool
 		failWrite  func(p []byte) bool
 		failFlush  func(pending []byte, flush int) bool
@@ -89,6 +96,8 @@ func TestStreamFlushError(t *testing.T) {
 		{name: "cancelled after completed batch", step: paced, cancelOn: completed, wantSent: true, outcome: "cancelled"},
 		{name: "cancelled during completed batch flush", step: paced, cancelOn: completed, failFlush: contains(completed), settles: true, wantSent: true, outcome: "cancelled"},
 		{name: "cancelled during completed batch flush, turn end not reported", step: paced, cancelOn: completed, failFlush: contains(completed), wantReason: cancelled},
+		{name: "cancelled during completed batch write", step: paced, cancelOn: completed, inWrite: true, settles: true, wantSent: true, outcome: "cancelled"},
+		{name: "cancelled during completed batch write, turn end not reported", step: paced, cancelOn: completed, inWrite: true, wantReason: cancelled},
 		{name: "flushed trailer", step: paced, wantSent: true, wantDone: true, outcome: "flushed"},
 		{name: "cutoff", wantSent: true, wantDone: true, outcome: "flushed"},
 		{name: "cancelled before completed batch", step: paced, preCancel: true, wantReason: cancelled},
@@ -104,7 +113,7 @@ func TestStreamFlushError(t *testing.T) {
 			if tc.settles {
 				d.plan.Header.Version, d.prof = 2, &core.Profile{Users: "line"}
 			}
-			w := &flakyFlusher{header: http.Header{}, failWrite: tc.failWrite, failFlush: tc.failFlush, cancelOn: tc.cancelOn, cancel: cancel}
+			w := &flakyFlusher{header: http.Header{}, failWrite: tc.failWrite, failFlush: tc.failFlush, cancelOn: tc.cancelOn, cancel: cancel, cancelInWrite: tc.inWrite}
 			sse := responses.NewStream(codec.Reply{ResponseID: "resp-1", Text: codec.Text("abc ", 200)})
 			var tm timing
 			recv := clock.Now()
