@@ -123,6 +123,7 @@ pub fn validFields(row: anytype, text: RowText) bool {
 pub fn validArchivedRow(row: *const ArchivedRow) bool {
     if (!session_id.valid(row.reference) or !validLabel(row.label)) return false;
     if (!validNumber(row.archive_seq) or !validNumber(row.stopped_at)) return false;
+    if (row.unreadable and (row.label != null or row.first != null or row.first_prefix != null)) return false;
     if (row.first_prefix) |prefix| if (prefix.len > max_first_prefix_bytes or !std.unicode.utf8ValidateSlice(prefix)) return false;
     return if (row.first) |first| validFirst(first) else true;
 }
@@ -233,14 +234,15 @@ pub const ArchivedRow = struct {
     label: ?[]const u8,
     first: ?FirstMessage,
     first_prefix: ?[]const u8,
+    unreadable: bool = false,
 
-    pub const max_json_bytes: usize = 4911;
+    pub const max_json_bytes: usize = 4930;
 };
 
 pub const Tail = union(enum) {
-    full: struct { since: []const u8, after: u64, ceiling: u64 },
+    full: struct { left_out: []const change_ring.Id, since: []const u8, after: u64, ceiling: u64 },
     changed: struct { since: []const u8, through: u64, after_reference: *const change_ring.Id },
-    last: struct { delta: ListDelta, since: []const u8 },
+    last: struct { left_out: []const change_ring.Id = &.{}, delta: ListDelta, since: []const u8 },
     window: struct { since: []const u8, first: ?ArchiveSeq, last: ?ArchiveSeq, more_above: bool, more_below: bool },
 };
 

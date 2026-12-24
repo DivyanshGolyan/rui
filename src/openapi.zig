@@ -882,6 +882,7 @@ pub const Document = struct {
         });
         if (@hasDecl(T, "openapi_inline")) return T.openapi_inline(d);
         if (@hasDecl(T, "openapi_list")) return d.object(.{ .type = Value{ .string = "array" }, .items = try d.typeRef(T.openapi_list) });
+        if (@hasDecl(T, "openapi_references")) return BoundedListOf(.{protocol.Hole{ .string = protocol.session_id_bytes }}, protocol.session_list_page_size, true).openapi_inline(d);
         if (@hasDecl(T, "openapi_tools")) return ToolNameList.openapi_inline(d);
         if (@hasDecl(T, "openapi_offered_tools")) return ToolNameListOf(true).openapi_inline(d);
         if (@hasDecl(T, "openapi_app_tool_names")) return AppToolNameList.openapi_inline(d);
@@ -2484,7 +2485,7 @@ fn publishedReplyExamples() !void {
     const row: protocol.SessionRow = .{ .tools = try .of(&.{"bash"}), .label = .{} };
     try protocol.writeShape(&out.writer, protocol.session_list_reply.head, .{});
     try row.writeJson(&out.writer);
-    try protocol.writeShape(&out.writer, protocol.session_list_reply.last_tail, .{ protocol.ListDelta.full, "x" });
+    try protocol.writeShape(&out.writer, protocol.session_list_reply.last_tail, .{ protocol.LeftOutJson{ .references = &.{"aaaaaa".*} }, protocol.ListDelta.full, "x" });
     try Case.check(schemas, "ListSessionsReply", out.written(), a);
 
     const parts_reply = protocol.public_parts_reply;

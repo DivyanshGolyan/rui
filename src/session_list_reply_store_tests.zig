@@ -82,9 +82,8 @@ fn expectArchived(storage: *Store, tmp: *std.testing.TmpDir, expected: []const p
             for (page.rows[0..page.count]) |*row| {
                 const index = if (start == .head) expected.len - 1 - shown else shown;
                 try std.testing.expectEqualStrings(expected[index].slice(), row.reference.slice());
-                if (bare) |reference| if (std.mem.eql(u8, reference, row.reference.slice())) {
-                    try std.testing.expect(row.label == null and row.first == null and row.first_prefix == null);
-                };
+                const unreadable = if (bare) |reference| std.mem.eql(u8, reference, row.reference.slice()) else false;
+                try std.testing.expectEqual(unreadable, row.unreadable);
                 shown += 1;
             }
             if (start == .head) {
@@ -127,6 +126,9 @@ fn expectDamaged(case: *store_testing.Case, comptime sql: [:0]const u8, view: Vi
         for ([_]?[]const u8{ null, path }) |scope| {
             const full = try readScopedPage(&storage, &tmp, scope, .{});
             try expectListed(&full, &ids);
+            const named = comptime std.mem.indexOf(u8, sql, "SET session_ref") == null and std.mem.indexOf(u8, sql, "SET created_seq") == null;
+            try std.testing.expectEqual(@as(usize, @intFromBool(named)), full.omitted().len);
+            if (named) try std.testing.expectEqualStrings(ids[1].slice(), full.omitted()[0].slice());
         }
         var changed = try readScopedPage(&storage, &tmp, null, .{ .since = since });
         if (changed.delta == .changed) changed = try readScopedPage(&storage, &tmp, null, changed.next.?);
@@ -582,12 +584,13 @@ test "every archived row the list's rule accepts is a row the client reads" {
     var capture: Capture = .{};
     for (0..4000) |_| {
         var row: session_list.ArchivedRow = .{ .reference = "rhvzwc", .archive_seq = 1, .stopped_at = 1, .label = null, .first = null, .first_prefix = null };
-        for (0..1 + random.uintLessThan(u8, 2)) |_| switch (random.uintLessThan(u8, 6)) {
+        for (0..1 + random.uintLessThan(u8, 2)) |_| switch (random.uintLessThan(u8, 7)) {
             0 => row.reference = pick(random, []const u8, &texts),
             1 => row.archive_seq = pick(random, u64, &numbers),
             2 => row.stopped_at = pick(random, u64, &numbers),
             3 => row.label = pick(random, []const u8, &texts),
             4 => row.first_prefix = pick(random, []const u8, &texts),
+            5 => row.unreadable = true,
             else => row.first = mutatedFirst(random),
         };
         if (!session_list.validArchivedRow(&row)) continue;

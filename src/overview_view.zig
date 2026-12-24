@@ -201,6 +201,7 @@ pub const Listed = struct {
     first: ?First = null,
 
     from_person_at: ?u64 = null,
+    unreadable: bool = false,
 
     pub fn of(row: anytype) Listed {
         return .{
@@ -264,6 +265,7 @@ pub const Listed = struct {
                 .content = readable(first.content),
                 .line = if (row.first_prefix) |*prefix| prefix.slice() else null,
             } else null,
+            .unreadable = row.unreadable,
         };
     }
 };
@@ -1557,6 +1559,7 @@ pub const Row = struct {
     actions: session_work.Actions = .{},
     first: ?First,
     from_person_at: ?u64,
+    unreadable: bool = false,
     line: FirstLineRead = .unread,
 
     fn adoptArchived(self: *Row, incoming: *const Row) void {
@@ -3625,6 +3628,7 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         row.label = incoming.label;
         row.first = incoming.first;
         row.from_person_at = incoming.from_person_at;
+        row.unreadable = incoming.unreadable;
         if (!same) row.line = .unread;
         row.listed = true;
         settleRow(state, row, .{ .read_version = incoming.read_version.?, .work = incoming.work() });
@@ -4214,6 +4218,7 @@ fn pendingRow(state: *State, input: Listed) error{OutOfMemory}!Row {
         .actions = listed.actions,
         .first = listed.first,
         .from_person_at = listed.from_person_at,
+        .unreadable = listed.unreadable,
     };
     row.setArchivedSince(listed.state.since());
     return row;
@@ -4227,6 +4232,7 @@ fn factsOf(state: *const State, row: *const Row) session_class.Facts {
         .creator = row.creator != null,
         .pinned = row.pin_order != null,
         .first_message = row.first != null,
+        .unreadable = row.unreadable,
         .from_person = row.from_person_at != null,
         .decidable = row.actions.decide != null,
         .open = if (state.conversing) |open| std.mem.eql(u8, &open, &row.reference) else false,
@@ -9852,6 +9858,21 @@ test "archived window names a row by the same line the first-line read gives: co
     }
 }
 
+test "the Archived tab lists a chat whose name and first message cannot be read" {
+    var state = try opened(&.{});
+    defer testRelease(&state);
+    state.size = .{ .width = 80, .height = 4 };
+    var effects: Effects = .{};
+    try changeArchiveView(&state, .archived, &effects);
+    var row = [_]Listed{session("w00009", .{ .stopped = .{ .since = test_now_s - 9, .cause = .stop } }, .{ .archive_state = .archived, .archive_seq = 9 })};
+    row[0].label = null;
+    row[0].first = null;
+    row[0].unreadable = true;
+    _ = try step(&state, .{ .archived = .{ .read = effects.slice()[0].read_archived, .page = .{ .since = testToken(0), .rows = &row, .first = 9, .last = 9, .more_above = false, .more_below = false } } });
+    try std.testing.expectEqual(1, state.order.items.len);
+    try std.testing.expectEqualStrings("w00009", &state.rows.items[state.order.items[0]].reference);
+}
+
 test "an empty Archived page off the head re-reads the head in a new epoch" {
     var host: [3]Listed = undefined;
     const refs = [_][6]u8{ "e00030".*, "e00029".*, "e00028".* };
@@ -13354,6 +13375,7 @@ const LinesDomainBase = struct {
         label: ?WireText,
         first: ?struct { position: u64, admission: u64, sender: ?struct { session: WireText }, content: content_value.Available },
         first_prefix: ?WireText,
+        unreadable: bool = false,
     };
 
     fn throughWindow(listed: Listed, seq: u64) Listed {
