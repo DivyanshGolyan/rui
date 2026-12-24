@@ -823,7 +823,7 @@ pub const BashOffer = struct {
 const local_fields = "action.bash_timeout_override_ms,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
     reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" });
 const local_offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
-    "JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision " ++
+    "LEFT JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision " ++
     content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id");
 
 pub const AdmitNextBash = struct {

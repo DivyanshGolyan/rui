@@ -52,6 +52,13 @@ pub const in_batch = blk: {
 const proposal_items = "WHERE item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3";
 const proposal_actions = "LEFT JOIN action_operation action ON action.parent_operation_id=item.operation_id AND action.session_ref=item.session_ref AND action.call_ordinal=item.call_ordinal " ++ proposal_items;
 
+pub fn hasUnboundCallSql(comptime session: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM turn active CROSS JOIN model_output_item item ON item.operation_id=active.operation_id " ++
+        "LEFT JOIN action_operation action ON action.parent_operation_id=item.operation_id AND action.session_ref=item.session_ref AND action.call_ordinal=item.call_ordinal " ++
+        "WHERE active.session_ref=" ++ session ++ " AND active.outcome_at=0 AND item.session_ref=active.session_ref AND item.item_kind=3 " ++
+        "AND item.rejection_code IS NULL AND item.call_ordinal IS NOT NULL AND action.action_id IS NULL)";
+}
+
 fn appliedFrontierSql(comptime session: []const u8) []const u8 {
     return "coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1)";
 }

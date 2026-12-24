@@ -4242,6 +4242,7 @@ test "dispatch work read leaves a damaged Session out and still offers another S
     try store_testing.forEachEngine(struct {
         const damages = [_][:0]const u8{
             "DELETE FROM action_operation WHERE session_ref=?1",
+            "DELETE FROM session_revision WHERE session_ref=?1",
             "UPDATE action_operation SET parent_operation_id=parent_operation_id+999999 WHERE session_ref=?1",
             "UPDATE action_operation SET session_ref='bad' WHERE session_ref=?1",
             "UPDATE action_operation SET call_ordinal=call_ordinal+999 WHERE session_ref=?1",
@@ -4459,6 +4460,39 @@ test "restart recovery leaves a Session's later Action alone after its first Act
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{healthy.slice()}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{damaged.slice()}));
+        }
+    }.run);
+}
+
+test "a rebuilt dispatch read offers no call of a chat that lost another call of the same reply" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            inline for (.{ "damaged", "healthy" }, &sessions) |name, *session| {
+                session.* = try shared_fixtures.configureTestSessionWithMode(&storage, name, "bypass");
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-input", session.slice(), "run");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleTwoActionsForTesting(&storage, &tmp, binding, name ++ "-calls");
+            }
+            session_facts.HeadOracle.damaged = sessions[0].slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
+            try store_testing.handDelete(&storage, "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=1", .{sessions[0].slice()});
+            storage.bindToRef(sessions[0].slice()).ready.distrust();
+            const capacity: action_domain.Capacity = .fromFree(1, true);
+            for (0..2) |_| {
+                _ = try storage.dispatchWork(false, capacity);
+                const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?;
+                try std.testing.expectEqualStrings(sessions[1].slice(), &next.permit.binding.session);
+            }
+            _ = try storage.dispatchWork(false, capacity);
+            try std.testing.expect(try storage.admitNextActionAttempt(capacity, 30_000, .{}) == null);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
