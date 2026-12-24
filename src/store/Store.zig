@@ -6181,6 +6181,20 @@ pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     };
 }
 
+fn engineFailed(err: anyerror) bool {
+    return switch (err) {
+        error.StoreConnectionLost,
+        error.CommitOutcomeUnknown,
+        error.OwnershipLost,
+        error.GroupRolledBack,
+        error.OutOfMemory,
+        error.CanonicalStorageFull,
+        error.CanonicalRollbackFailed,
+        => true,
+        else => false,
+    };
+}
+
 pub const Entry = struct {
     const max_result_bytes = 1024;
 
@@ -6250,7 +6264,7 @@ pub const Entry = struct {
     pub fn finishSessionRead(self: Entry, comptime Expected: type, request: []const u8, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
-            if (sessionDamaged(Expected, err) or (self.lane.engine.refusedValue() and !Ordinary.contains(Expected, err))) {
+            if (sessionDamaged(Expected, err) or (self.lane.engine.refusedValue() and !engineFailed(err) and !Ordinary.contains(Expected, err))) {
                 stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ request, @errorName(err) });
                 return error.SessionDamaged;
             }

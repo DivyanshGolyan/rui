@@ -2173,6 +2173,7 @@ test "a stored value a request's statement refuses answers SessionDamaged withou
             try store_testing.handDelete(&storage, "UPDATE conversation_entry SET item_parts='[[' WHERE session_ref=?1 AND item_parts IS NOT NULL", .{session.slice()});
             var rendered: [1024]u8 = undefined;
             try std.testing.expectError(error.SessionDamaged, shared_fixtures.renderTestingRequest(&storage, next, &rendered));
+            try std.testing.expect(storage.testingLane().engine.refusedValue());
             try std.testing.expect(!storage.isFenced());
             _ = try startAnswered(&storage, &tmp, "refused-peer");
             const peer = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
