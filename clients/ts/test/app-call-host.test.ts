@@ -32,12 +32,8 @@ function gated(name: string, replay: "safe" | "unsafe") {
 		started(index: number): Promise<void> {
 			if (runs.length > index) return Promise.resolve();
 			return new Promise((resolve, reject) => {
-				const late = setTimeout(() => reject(new Error(`${name} did not start run ${index + 1}`)), 30_000);
-				waiters.push((seen) => {
-					if (seen < index) return;
-					clearTimeout(late);
-					resolve();
-				});
+				waiters.push((seen) => { if (seen >= index) resolve(); });
+				AbortSignal.timeout(30_000).addEventListener("abort", () => reject(new Error(`${name} did not start run ${index + 1}`)), { once: true });
 			});
 		},
 	};
