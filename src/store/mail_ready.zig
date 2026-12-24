@@ -55,7 +55,9 @@ pub const LeftOut = struct {
 
     pub fn add(self: *LeftOut, key: Key) !void {
         try self.keys.put(std.heap.c_allocator, key, {});
-        stderr.print("rui: mail left out a damaged Session until Rui restarts\n", .{});
+        if (std.meta.eql(key, Key.results(key.target))) {
+            stderr.print("rui: held results for Session {s} are left out until Rui restarts\n", .{&key.target});
+        } else stderr.print("rui: mail from Session {s} to Session {s} is left out until Rui restarts\n", .{ &key.sender, &key.target });
     }
 
     pub fn deinit(self: *LeftOut) void {

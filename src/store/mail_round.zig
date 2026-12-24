@@ -95,8 +95,11 @@ pub const Work = struct {
         defer arena.deinit();
         var preview: [ready.credit]?mail.Preview = @splat(null);
         var bindings: [ready.credit]?Store.MailBinding = @splat(null);
+        var routes: [ready.credit]?Route = @splat(null);
         const scratch = try arena.allocator().create(mail.Scratch);
-        db.queue().run(mailPreflightHeld, db.bindTo(&keys[0].target), .{ keys, scratch, preview[0..keys.len], bindings[0..keys.len], arena.allocator() }) catch |err| {
+        if (db.queue().run(mailPreflightHeld, db.bindTo(&keys[0].target), .{ keys, scratch, preview[0..keys.len], bindings[0..keys.len], arena.allocator() })) |_| {
+            for (preview[0..keys.len], routes[0..keys.len]) |head, *route| route.* = if (head) |value| classify(value) else null;
+        } else |err| {
             if (err != error.SessionDamaged) return err;
             for (0..keys.len) |i| {
                 preview[i] = null;
@@ -105,21 +108,22 @@ pub const Work = struct {
                     try self.leaveOut(db, keys[0], base);
                     continue;
                 }
-                db.queue().run(mailPreflightHeld, db.bindTo(&keys[i].target), .{ keys[i..][0..1], scratch, preview[i..][0..1], bindings[i..][0..1], arena.allocator() }) catch |single| {
+                if (db.queue().run(mailPreflightHeld, db.bindTo(&keys[i].target), .{ keys[i..][0..1], scratch, preview[i..][0..1], bindings[i..][0..1], arena.allocator() })) |_| {
+                    if (preview[i]) |value| routes[i] = classify(value);
+                } else |single| {
                     if (single != error.SessionDamaged) return single;
-                    preview[i] = null;
                     try self.leaveOut(db, keys[i], base + i);
-                };
+                }
             }
-        };
+        }
         var wrote = false;
         var edges: ready.Cohort = .{};
         var slots: [ready.credit]usize = undefined;
         for (keys, 0..) |key, i| {
             const slot = base + i;
-            const head = preview[i] orelse continue;
+            const route = routes[i] orelse continue;
             const one = keys[i..][0..1];
-            switch (classify(head)) {
+            switch (route) {
                 .edge => {
                     slots[edges.len] = slot;
                     edges.keys[edges.len] = key;
@@ -130,7 +134,11 @@ pub const Work = struct {
                     wrote = true;
                 },
                 .peer => {
-                    const captured = if (bind != null and bindings[i] != null) try bind.?(arena.allocator(), db, &key.target, bindings[i].?) else null;
+                    const captured = if (bind != null and bindings[i] != null) bind.?(arena.allocator(), db, &key.target, bindings[i].?) catch |err| {
+                        if (err != error.SessionDamaged) return err;
+                        try self.leaveOut(db, key, slot);
+                        continue;
+                    } else null;
                     var hook: tree.Hook = .{ .served = db.servedSet(), .captured = if (captured) |*value| value else prepared };
                     try self.write(db, tree.Hook, one, &.{slot}, &hook, faults);
                     wrote = true;

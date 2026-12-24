@@ -4368,6 +4368,8 @@ test "uncertain Action recovery skips a damaged Session and recovers another Ses
             "UPDATE session SET provider='' WHERE session_ref=?1",
             "UPDATE session_state SET detail='?' WHERE session_ref=?1",
             "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
+            "UPDATE model_call SET turn_id=(SELECT max(turn_id) FROM turn) WHERE session_ref=?1",
+            "UPDATE action_operation SET sender_handle='an-oversized-sender-handle-that-no-row-can-decode' WHERE session_ref=?1",
             "DELETE FROM session WHERE session_ref=?1",
             "DELETE FROM turn WHERE session_ref=?1",
         };
@@ -4401,6 +4403,56 @@ test "uncertain Action recovery skips a damaged Session and recovers another Ses
             try store_testing.handDelete(&storage, damage, .{damaged.slice()});
             try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{healthy.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{damaged.slice()}));
+        }
+    }.run);
+}
+
+test "restart recovery leaves a Session's later Action alone after its first Action names another Session's model call" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const count: u8 = @intCast(storage.lanes().len);
+            const damaged = try store_testing.configureTestSessionHomedOn(&storage, count - 1, count, "damaged");
+            try submitTestMessage(&storage, &tmp, "two-message", "two-message", damaged.slice(), "run");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, model, "two-metadata", &.{ .{
+                .item_id = "first-item",
+                .name = "bash",
+                .encoded_call_id = "first-call",
+                .decoded_call_id = "first-call",
+                .encoded_arguments = test_bash_arguments,
+                .decoded_arguments = test_bash_decoded,
+            }, .{
+                .item_id = "second-item",
+                .name = "bash",
+                .encoded_call_id = "second-call",
+                .decoded_call_id = "second-call",
+                .encoded_arguments = test_bash_arguments,
+                .decoded_arguments = test_bash_decoded,
+            } });
+            for (0..2) |_| _ = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?;
+            const healthy = try store_testing.configureTestSessionHomedOn(&storage, count - 1, count, "healthy");
+            _ = try admitTestBash(&storage, &tmp, healthy.slice(), "healthy");
+
+            readiness_domain.Oracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer readiness_domain.Oracle.damaged = null;
+            try store_testing.handDelete(&storage, "UPDATE action_operation SET parent_operation_id=(SELECT max(operation_id) FROM model_call),call_ordinal=7 WHERE session_ref=?1 AND call_ordinal=0", .{damaged.slice()});
+            for (storage.lanes()) |*lane| {
+                var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
+                while (try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } })) {
+                    while (!unit.advance()) unit.awaitForTesting();
+                    _ = try unit.completion().recovery;
+                }
+                try std.testing.expect(!unit.discovering());
+            }
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{healthy.slice()}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{damaged.slice()}));

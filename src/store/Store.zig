@@ -2341,6 +2341,10 @@ pub const Store = struct {
         return self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
     }
 
+    pub fn leavesOut(self: *const Store, session: *const change_ring.Id) bool {
+        return self.bindTo(session).ready.leavesOut(session.*);
+    }
+
     fn leaveOutHeld(lane: *Lane, session: change_ring.Id) error{}!void {
         lane.leaveOut(session);
     }
@@ -3637,7 +3641,7 @@ pub const Store = struct {
     }
 
     fn recoverPaged(lane: *Lane, comptime T: type, input: T.Input) !transition.Routed(bool) {
-        var page: action_domain.RecoveryPage = .{ .left = lane.ready.leftOut() };
+        var page: action_domain.RecoveryPage = .{ .host = lane.host };
         var job = input;
         job.page = &page;
         while (true) {

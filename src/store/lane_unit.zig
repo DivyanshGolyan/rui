@@ -322,7 +322,7 @@ const Restart = struct {
             const item = pending.item;
             if (!lane.recoveryTurn(item.session)) continue;
             self.selected = index;
-            self.page = .{ .after = item.id - 1, .mode = .{ .recheck = item } };
+            self.page = .{ .after = item.id - 1, .mode = .{ .recheck = item }, .host = lane.host };
             return pending.kind;
         }
         return null;
