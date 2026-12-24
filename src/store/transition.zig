@@ -1404,7 +1404,7 @@ pub fn Plan(comptime T: type) type {
             }
 
             fn failed(r: *Resumable, err: Error) ?(Error!Selection) {
-                return r.abandon(err, statementRefused(err) or store_core.Ordinary.contains(Guards, err));
+                return r.abandon(err, statementRefused(err) or err == error.CorruptStore or store_core.Ordinary.contains(Guards, err));
             }
 
             fn abandon(r: *Resumable, err: Error, retryable: bool) ?(Error!Selection) {

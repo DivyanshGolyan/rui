@@ -278,7 +278,7 @@ test "only the final model attempt exposes its public decoder diagnostic" {
 
 test "exhausted retry recovery skips a damaged Session and ends another Session's call" {
     const shared = @import("../tests.zig");
-    const Oracle = @import("../domain/readiness.zig").Oracle;
+    const Oracle = @import("../domain/session_facts.zig").HeadOracle;
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             inline for (.{

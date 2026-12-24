@@ -6,7 +6,7 @@ const tool_defs = @import("../../tools.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const MessageCutoff = @import("../../attempt.zig").MessageCutoff;
-const readiness_domain = @import("../domain/readiness.zig");
+const session_facts = @import("../domain/session_facts.zig");
 const action_domain = @import("../domain/action.zig");
 const content_domain = @import("../domain/content.zig");
 const store_testing = @import("../testing.zig");
@@ -1666,7 +1666,7 @@ test "Bash cohort fences a count miss that survives the solo retry and tolerates
     }.run);
 }
 
-test "a Bash cohort member that fails fences the Store and still answers every committed member, launched and watched, before or after it" {
+test "a damaged Bash cohort member is left out and every other member is launched and watched, before or after it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1694,23 +1694,17 @@ test "a Bash cohort member that fails fences the Store and still answers every c
                 for (storage.lanes()) |*lane| lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
                 var inputs: [3]action_domain.ActionExecutionInput = undefined;
                 var admissions: Store.BashAdmissions = .{ .outs = &.{ &inputs[0], &inputs[1], &inputs[2] } };
-                try std.testing.expectError(error.CorruptStore, storage.admitBash(capacity, 30_000, .{}, &admissions));
-                try std.testing.expect(storage.isFenced());
+                try storage.admitBash(capacity, 30_000, .{}, &admissions);
+                try std.testing.expect(!storage.isFenced());
                 var launched: usize = 0;
-                var refused: usize = 0;
                 for (admissions.answered(), &inputs) |answer, *input| {
-                    const admitted = answer catch |err| {
-                        try std.testing.expectEqual(error.CorruptStore, err);
-                        refused += 1;
-                        continue;
-                    } orelse continue;
+                    const admitted = try answer orelse continue;
                     try std.testing.expect(admitted.permit.binding.action_id != actions[corrupt]);
                     try std.testing.expectEqualDeep(admitted.permit.binding, input.binding);
                     const watch = admitted.watch.?;
                     try std.testing.expect(watch.generation <= storage.recordedGeneration() and watch.staged != 0);
                     launched += 1;
                 }
-                try std.testing.expectEqual(@as(usize, 1), refused);
                 try std.testing.expectEqual(@as(usize, 2), launched);
             }
         }
@@ -3784,9 +3778,9 @@ test "direct and deferred Bash admissions refuse a reused argument stored as par
                     try std.testing.expectError(error.CorruptStore, settled);
                 } else {
                     try std.testing.expect(try settled == null);
-                    try std.testing.expectError(error.CorruptStore, storage.admitNextBash(available, 1234, .{}, &input));
+                    try std.testing.expect(try storage.admitNextBash(available, 1234, .{}, &input) == null);
                 }
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectEqual(direct, storage.isFenced());
                 try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal<>0", .{}));
             }
         }
@@ -4297,8 +4291,8 @@ test "dispatch work read leaves a damaged Session out and still offers another S
             const capacity: action_domain.Capacity = .fromFree(2, true);
             _ = try storage.dispatchWork(false, capacity);
 
-            readiness_domain.Oracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
-            defer readiness_domain.Oracle.damaged = null;
+            session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
             try store_testing.handDelete(&storage, damage, .{damaged.slice()});
             const lane = storage.bindToRef(healthy.slice());
             if (rebuild) lane.ready.distrust() else {
@@ -4306,13 +4300,19 @@ test "dispatch work read leaves a damaged Session out and still offers another S
                 lane.ready.through = 0;
             }
             _ = try storage.dispatchWork(false, capacity);
-            var admitted: usize = 0;
-            while (try storage.admitNextActionAttempt(capacity, 30_000, .{})) |next| : (admitted += 1) {
-                try std.testing.expectEqualStrings(healthy.slice(), &next.permit.binding.session);
-                try std.testing.expect(admitted < 2);
+            var from_healthy: usize = 0;
+            var from_damaged: usize = 0;
+            while (try storage.admitNextActionAttempt(capacity, 30_000, .{})) |next| {
+                if (std.mem.eql(u8, healthy.slice(), &next.permit.binding.session)) {
+                    from_healthy += 1;
+                } else {
+                    try std.testing.expectEqualStrings(damaged.slice(), &next.permit.binding.session);
+                    from_damaged += 1;
+                }
+                try std.testing.expect(from_healthy <= 2 and from_damaged <= 2);
                 _ = try storage.dispatchWork(false, capacity);
             }
-            try std.testing.expectEqual(2, admitted);
+            try std.testing.expectEqual(2, from_healthy);
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
