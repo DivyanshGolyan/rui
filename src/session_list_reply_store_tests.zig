@@ -185,7 +185,7 @@ test "an Archived window of damaged chats takes the Store rounds of a healthy on
     const ids = try threeChats(&storage, &tmp);
     try archiveChats(&storage, &ids);
     const healthy = try windowPasses(&storage, &tmp);
-    for (ids[1..]) |*id| try damage(&storage, "UPDATE content SET digest=x'00' WHERE " ++ first_content, .{id.slice()});
+    for (ids[1..]) |*id| try damage(&storage, "UPDATE content SET private=1 WHERE " ++ first_content, .{id.slice()});
     try std.testing.expectEqual(healthy, try windowPasses(&storage, &tmp));
 }
 
