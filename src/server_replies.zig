@@ -3087,7 +3087,7 @@ const MissingSession = struct {
             try client.prepare(replies, &reply, prepared);
             if (!client.pending()) break;
             if (!unit.receive(false)) return error.TestUnexpectedResult;
-            while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+            unit.settleForTesting();
         }
         const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
@@ -3114,7 +3114,7 @@ test "history import inbox resumes user, instructions, recorded calls and head b
                 try std.testing.expect(reply.body == .none);
                 for (units) |*unit| {
                     if (!unit.receive(false)) continue;
-                    while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+                    unit.settleForTesting();
                     break;
                 } else return error.TestUnexpectedResult;
                 try std.testing.expect(client.ready());

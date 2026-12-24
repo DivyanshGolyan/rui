@@ -658,7 +658,7 @@ pub const Birth = struct {
     }
 
     pub fn dispatch(b: *Birth, db: *Store, wake: core.LaneLoan.Wake) !*const core.LaneLoan {
-        b.loan = .{ .kind = .mail, .wake = wake };
+        b.loan = .{ .kind = .mail, .wake = wake, .leaves_process = false };
         if (!try b.enqueue(db)) return error.MultiLaneDispatchUnavailable;
         return &b.loan;
     }
@@ -671,7 +671,7 @@ pub const Birth = struct {
     }
 
     fn finish(b: *Birth, db: *Store, result: anyerror!void) void {
-        b.loan.finish(db.io, result);
+        db.bindTo(&b.request.parent).answerLoan(&b.loan, result);
     }
 };
 

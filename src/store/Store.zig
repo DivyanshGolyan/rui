@@ -1260,6 +1260,7 @@ pub const Store = struct {
 
     fn landedWoken(context: *anyopaque) void {
         const lane = Lane.fromContext(context);
+        lane.answerProven();
         lane.host.notifyDispatch(if (lane.host.isFenced()) null else lane);
     }
 
@@ -4913,7 +4914,8 @@ pub const LaneLoan = struct {
     sequence: u64 = 0,
     done: std.Io.Event = .unset,
     result: anyerror!void = error.StoreFenced,
-    unsynced: ?struct { syncer: *Syncer, serial: Serial } = null,
+    leaves_process: bool = true,
+    unproven: Serial = 0,
     command_key: ?*const fn (*const LaneLoan) []const u8 = null,
 
     const Order = union(enum) {
@@ -4970,9 +4972,7 @@ pub const LaneLoan = struct {
 
     pub fn wait(client: *LaneLoan, io: std.Io) !void {
         client.done.waitUncancelable(io);
-        try client.result;
-        const sync = client.unsynced orelse return;
-        if (!sync.syncer.wait(sync.serial)) return error.StoreFenced;
+        return client.result;
     }
 
     pub fn returned(client: *const LaneLoan) bool {
@@ -5029,6 +5029,7 @@ const Inbox = struct {
     recovery: ready_set.RecoveryOrder = .{},
     active: ?*LaneLoan = null,
     births: std.DoublyLinkedList = .{},
+    unproven: std.DoublyLinkedList = .{},
     cut: struct { generation: u64 = 0, staged: u64 = 0 } = .{},
     scan: bool = false,
     protected: std.AutoHashMapUnmanaged(Authority, ?Launch) = .empty,
@@ -5093,7 +5094,7 @@ pub const Lane = struct {
         return lane.inbox.owner == std.Thread.getCurrentId();
     }
 
-    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing, reclaiming };
+    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing, landing, reclaiming };
     pub fn acceptsClients(lane: *Lane) bool {
         const inbox = &lane.inbox;
         inbox.mutex.lockUncancelable(lane.host.io);
@@ -5184,9 +5185,44 @@ pub const Lane = struct {
         }
         lane.inbox.active = null;
         lane.inbox.mutex.unlock(lane.host.io);
-        client.unsynced = if (lane.engine.batches()) null else .{ .syncer = &lane.syncer, .serial = lane.syncer.asked() };
         if (wake) lane.host.notifyDispatch(null);
+        lane.answerLoan(client, result);
+    }
+
+    pub fn answerLoan(lane: *Lane, client: *LaneLoan, result: anyerror!void) void {
+        if (client.leaves_process and !lane.engine.batches()) if (result) |_| {
+            client.unproven = lane.syncer.asked();
+            lane.inbox.mutex.lockUncancelable(lane.host.io);
+            defer lane.inbox.mutex.unlock(lane.host.io);
+            lane.inbox.unproven.append(&client.node);
+            return lane.answerProvenHeld();
+        } else |_| {};
         client.finish(lane.host.io, result);
+    }
+
+    pub fn landing(lane: *const Lane, ticket: Ticket) TicketState {
+        return lane.host.ticketState(ticket);
+    }
+
+    pub fn awaitAnswers(lane: *Lane) void {
+        if (!lane.engine.batches()) _ = lane.syncer.wait(lane.syncer.asked());
+        lane.answerProven();
+    }
+
+    fn answerProven(lane: *Lane) void {
+        lane.inbox.mutex.lockUncancelable(lane.host.io);
+        defer lane.inbox.mutex.unlock(lane.host.io);
+        lane.answerProvenHeld();
+    }
+
+    fn answerProvenHeld(lane: *Lane) void {
+        while (lane.inbox.unproven.first) |node| {
+            const client: *LaneLoan = @fieldParentPtr("node", node);
+            const durable = lane.syncer.durable(client.unproven);
+            if (!durable and !lane.host.isFenced()) return;
+            lane.inbox.unproven.remove(node);
+            client.finish(lane.host.io, if (durable) {} else error.StoreFenced);
+        }
     }
 
     pub fn pendingMutationHeld(lane: *const Lane, session: change_ring.Id) bool {
@@ -5438,7 +5474,7 @@ pub const Lane = struct {
         };
         if (inbox.stopping or lane.host.isFenced()) return error.MultiLaneDispatchUnavailable;
         if (origin == .fixture) std.debug.assert(@import("builtin").is_test) else if (origin == .client and inbox.owner == std.Thread.getCurrentId()) return error.RecursiveLaneRequest;
-        client.unsynced = null;
+        client.leaves_process = origin != .internal;
         client.order = try LaneLoan.Order.of(client, session);
         if (client.order == .session) std.debug.assert(lane.homes(&client.order.session));
         inbox.sequence += 1;
@@ -5472,6 +5508,7 @@ pub const Lane = struct {
 
     pub fn detach(lane: *Lane) void {
         const inbox = &lane.inbox;
+        lane.awaitAnswers();
         const queue = lane.host.queue();
         queue.hold();
         defer queue.release();
@@ -5922,10 +5959,14 @@ pub const Lane = struct {
         lane.inbox.scan = true;
     }
 
-    fn changedSince(lane: *Lane, generation: u64, staged: u64) bool {
+    fn addressedSinceCut(lane: *Lane) change_ring.Named {
+        const cut = lane.inbox.cut;
         const changes = lane.host.lockChanges();
         defer lane.host.unlockChanges();
-        return lane.outbox.addressedAfter(staged) or changes.addressedSince(generation, if (lane.unit == null) &lane.shard.touched else null, staged);
+        var named: change_ring.Named = .{};
+        lane.outbox.addressed(cut.staged, &named);
+        changes.addressed(cut.generation, if (lane.unit == null) &lane.shard.touched else null, cut.staged, &named);
+        return named;
     }
 
     pub fn canPrepareBash(lane: *Lane, binding: ActionAttemptBinding) bool {
@@ -5959,14 +6000,13 @@ pub const Lane = struct {
         std.debug.assert(lane.available());
         const inbox = &lane.inbox;
         const generation = lane.host.recordedGeneration();
-        if (!inbox.scan) {
-            if (inbox.cut.generation == generation and inbox.cut.staged == lane.staged) return null;
-            inbox.scan = lane.changedSince(inbox.cut.generation, inbox.cut.staged);
-        }
-        if (inbox.scan) {
+        if (!inbox.scan and inbox.cut.generation == generation and inbox.cut.staged == lane.staged) return null;
+        const addressed = lane.addressedSinceCut();
+        if (inbox.scan or !addressed.none()) {
             var permits = inbox.protected.valueIterator();
             while (permits.next()) |entry| {
                 const launch = if (entry.*) |*saved| saved else continue;
+                if (!launch.recheck and !addressed.reaches(&launch.binding.session())) continue;
                 if (lane.standingCurrent(launch)) continue;
                 var check = launch.*;
                 check.watch.generation = generation;
@@ -7085,6 +7125,8 @@ test "standing launches are walked only for a message or a control, and each one
     for (0..3) |_| {
         arrive(&storage, lane, &unrelated, null, .recorded);
         arrive(&storage, lane, &held[0], null, .staged);
+        arrive(&storage, lane, &unrelated, .message, .recorded);
+        arrive(&storage, lane, &unrelated, .control, .staged);
         const before = storage.testing_standing_checks;
         try std.testing.expect(lane.changedLaunch() == null);
         try std.testing.expectEqual(before, storage.testing_standing_checks);

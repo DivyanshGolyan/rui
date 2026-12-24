@@ -205,7 +205,7 @@ test "a client's write that fails answers infrastructure_failure for every comma
                 var moved = false;
                 for (units) |*unit| {
                     if (!unit.receive(false)) continue;
-                    while (!unit.advance()) unit.awaitForTesting();
+                    unit.settleForTesting();
                     moved = true;
                 }
                 if (!moved) return error.TestUnexpectedResult;

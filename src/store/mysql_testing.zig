@@ -2607,7 +2607,7 @@ test "store.mysql live a refusal after writes inside a held group rolls the grou
         if (storage.queue().write(insertRefused, storage.testingLane(), .{ 9000502, 9000599 })) |_| return error.TestUnexpectedResult else |_| {}
     }
     var printed: [512]u8 = undefined;
-    try std.testing.expectEqualStrings("rui: a write failed inside a pass's group; the group was rolled back and its chats are redone from the Store one by one\n", printed[0..try output.readPositional(std.testing.io, &.{&printed}, 0)]);
+    try std.testing.expectEqualStrings("rui: a write failed inside a group; the group was rolled back and its chats are redone from the Store one by one\n", printed[0..try output.readPositional(std.testing.io, &.{&printed}, 0)]);
     try std.testing.expect(storage.redoPending());
     try std.testing.expect(!engineOf(storage.testingLane()).mysql.inTransaction());
     try std.testing.expect(!storage.isFenced());

@@ -1186,6 +1186,7 @@ pub const Unit = struct {
             .reclaiming => !u.idle() and u.phase != .reclaiming,
             .held => u.phase == .running,
             .closing => u.phase == .running or u.held(),
+            .landing => u.phase == .closing or u.phase == .reclaiming,
             .survey, .preflight, .arguments, .running => u.idle(),
         });
         u.phase = phase;
@@ -1584,6 +1585,11 @@ pub const Unit = struct {
         }
     }
 
+    pub fn settleForTesting(u: *Unit) void {
+        while (!u.idle() and !u.advance()) u.awaitForTesting();
+        u.lane.awaitAnswers();
+    }
+
     pub fn awaitForTesting(u: *Unit) void {
         comptime assert(@import("builtin").is_test);
         if (u.ready()) return;
@@ -1598,6 +1604,7 @@ pub const Unit = struct {
             .preflight => u.work.preflight.awaitAnswer(),
             .running => _ = u.poll(.wait),
             .closing => u.closing.awaitAnswer(),
+            .landing => u.lane.awaitAnswers(),
         }
     }
 
@@ -1611,6 +1618,7 @@ pub const Unit = struct {
             .arguments => u.work.arguments.reader.rawAnswered(),
             .running => !u.began or u.poll(.ready),
             .closing => !u.group.started or u.closing.answered(),
+            .landing => u.lane.landing(u.retained.ticket.?) != .pending,
         };
     }
 
@@ -1749,6 +1757,11 @@ pub const Unit = struct {
                 u.enterPhase(.closing);
             },
             .closing => {},
+            .landing => return switch (lane.landing(u.retained.ticket.?)) {
+                .pending => false,
+                .durable => u.proven(),
+                .lost, .redone => u.failRecovery(),
+            },
         }
         if (u.group.started) switch (u.closing.advance()) {
             .pending => return false,
@@ -1901,9 +1914,21 @@ pub const Unit = struct {
         const finished = executor.endGroup(u.group);
         u.settlement = classifySettlement(finished, lane.host.isFenced(), u.group.cut != null);
         if (u.settlement == .failed) return u.failRecovery();
-        if (!lane.engine.batches() and (u.group.plan.result == .commit or u.group.plan.before == .saved))
+        if (!lane.engine.batches() and (u.group.plan.result == .commit or u.group.plan.before == .saved)) {
             u.retained.ticket = lane.requestWalSync() orelse return u.failRecovery();
+            if (u.publishesToMemory()) {
+                u.enterPhase(.landing);
+                return false;
+            }
+        }
         return u.proven();
+    }
+
+    fn publishesToMemory(u: *const Unit) bool {
+        return switch (u.work) {
+            .catalog_save, .mcp_catalog => true,
+            else => false,
+        };
     }
 
     fn proven(u: *Unit) bool {
@@ -2012,59 +2037,39 @@ fn heldSync(lost: bool) !void {
         while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
         unit.detach();
     }
-    const key = "wal-proof";
-    var path: [@import("../protocol.zig").max_workspace_bytes]u8 = undefined;
-    var configure = try testing.completeConfiguration(key, "", try testing.canonicalCwd(io, &path), "model-a");
-    var reply: @import("../command_reply.zig").ConfigureReply = undefined;
-    var create: core.Mutation(commands.Configure) = .{ .input = .{
-        .io = io,
-        .served = storage.servedSet(),
-        .tools = storage.hostTools(),
-        .command = &configure,
-        .preset = null,
-        .initial_skills = null,
-        .reload_capture = null,
-        .allocator = std.testing.allocator,
-        .committed = null,
-        .reply = &reply,
-        .receipt = null,
-    }, .faults = .{} };
-    var exists: core.LaneRead = .{ .query = .{ .exists = .{ .key = key } } };
-    try std.testing.expect(try unit.lane.enqueue(&create.loan, "", .fixture));
-    try std.testing.expect(try unit.lane.enqueue(&exists.loan, "", .fixture));
-    try std.testing.expect(unit.receive(false) and unit.advance());
-    try std.testing.expect(unit.idle() and create.loan.returned() and reply == .accepted);
-    try std.testing.expect(unit.receive(false) and unit.advance());
-    try std.testing.expect(exists.loan.returned() and exists.query.exists.saved != null);
+    const Request = @import("client_request.zig");
+    var answered: std.Io.Event = .unset;
+    const Notice = struct {
+        fn notify(context: *anyopaque) void {
+            const event: *std.Io.Event = @ptrCast(@alignCast(context));
+            event.set(std.testing.io);
+        }
+    };
+    var request: Request = .{ .store = &storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &answered, .notify = Notice.notify } };
+    defer request.deinit();
+    var pin: @import("../command_input.zig").SessionPinCommand = .{ .pinned = true };
+    try pin.key.set("wal-proof");
+    try pin.session.set(warm.slice());
+    try request.write(.session_pin, &pin, .{}, .{});
+    var internal: core.LaneRead = .{ .query = .{ .exists = .{ .key = "wal-proof" } } };
+    _ = try unit.lane.lend(&internal.loan, "", Unit.dispatchWake(wake.sender()));
+    try std.testing.expect(unit.receive(false) and unit.advance() and unit.idle());
+    try std.testing.expect(unit.receive(false) and unit.advance() and unit.idle());
+    try std.testing.expect(internal.loan.returned() and internal.query.exists.saved != null);
     const ticket = try storage.durableTicketFor(warm.slice()[0..@import("../change_ring.zig").id_bytes], false);
     try std.testing.expectEqual(core.TicketState.pending, storage.ticketState(ticket));
-    var client: Waiting = .{ .loan = &create.loan, .io = io };
-    const thread = try std.Thread.spawn(.{}, Waiting.run, .{&client});
-    stall.waiting.waitUncancelable(io);
-    try std.testing.expect(!client.done.load(.acquire));
+    try std.testing.expect(request.state() == .waiting and !answered.isSet());
     storage.syncerForTesting().testing_fault.store(lost, .release);
     stall.open.set(io);
-    thread.join();
+    answered.waitUncancelable(io);
     if (lost) {
-        try std.testing.expectEqual(error.StoreFenced, client.result);
+        try std.testing.expectError(error.StoreFenced, request.collect());
         try std.testing.expect(storage.isFenced() and storage.ticketState(ticket) == .lost);
     } else {
-        try client.result;
+        _ = (try request.collect()).session_pin;
         try std.testing.expectEqual(core.TicketState.durable, storage.ticketState(ticket));
     }
 }
-
-const Waiting = struct {
-    loan: *core.LaneLoan,
-    io: std.Io,
-    result: anyerror!void = {},
-    done: std.atomic.Value(bool) = .init(false),
-
-    fn run(client: *Waiting) void {
-        client.result = client.loan.wait(client.io);
-        client.done.store(true, .release);
-    }
-};
 
 test "restart recovery finishes interrupted calls oldest first" {
     const testing = @import("testing.zig");

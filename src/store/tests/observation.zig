@@ -411,13 +411,16 @@ test "store.mysql a serving observation takes a second trip only for a Session o
     try store_testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = 2 });
     defer storage.close() catch unreachable;
     var keys: [16][16]u8 = undefined;
-    var sessions: [keys.len]protocol.Bounded(protocol.max_session_bytes) = undefined;
-    for (&keys, &sessions, 0..) |*key, *session, index| session.* = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(key, "observe-lane-{d:0>3}", .{index}));
+    const session = try store_testing.configureTestSession(&storage, "observe-lanes");
+    for (&keys, 0..) |*key, index| {
+        _ = try std.fmt.bufPrint(key, "observe-lane-{d:0>3}", .{index});
+        try store_testing.submitTestMessage(&storage, &tmp, key, key, session.slice(), "hello");
+    }
     var serving: Serving = .{};
     try serving.attach(&storage);
     defer serving.detach();
-    var seen: std.StaticBitSet(3) = .initEmpty();
-    for (&keys, &sessions) |*key, *session| {
+    var seen: std.StaticBitSet(3) = .empty;
+    for (&keys) |*key| {
         var reader: Reader = .{ .storage = &storage, .key = key };
         const trips: usize = if (storage.bindRoot(key) == storage.bindToRef(session.slice())) 1 else 2;
         try std.testing.expectEqual(trips, try reader.serve(&serving));

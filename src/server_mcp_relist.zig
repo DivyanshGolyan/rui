@@ -774,6 +774,15 @@ test "shared MCP pauses new starts while existing exchanges advance and resumes 
 }
 
 test "MCP relist publishes names only after the lane saves the complete tool set" {
+    try publishAfter(.mysql);
+}
+
+test "MCP relist publishes names only once SQLite's save is on disk" {
+    try publishAfter(.held);
+    try publishAfter(.lost);
+}
+
+fn publishAfter(save: enum { mysql, held, lost }) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var client: Transport = undefined;
@@ -790,15 +799,19 @@ test "MCP relist publishes names only after the lane saves the complete tool set
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var db: store_module.Store = undefined;
-    try store_module.testing.openLiveMysqlLanes(&db, &tmp);
+    if (save == .mysql) try store_module.testing.openLiveMysqlLanes(&db, &tmp) else try store_module.testing.testingSqliteStore(&db, &tmp, io);
     defer db.close() catch unreachable;
+    try db.settle();
     var wake = try @import("DispatchWake.zig").init();
     defer wake.deinit();
     const unit = try gpa.create(store_module.LaneUnit);
     defer gpa.destroy(unit);
     unit.* = .{ .lane = db.bind() };
     unit.attach(wake.sender());
+    var stall: store_module.testing.SyncStall = .{};
+    if (save != .mysql) db.holdSyncForTesting(&stall);
     defer {
+        stall.open.set(io);
         unit.stop();
         unit.detach();
     }
@@ -806,10 +819,21 @@ test "MCP relist publishes names only after the lane saves the complete tool set
     const Drive = struct {
         unit: *store_module.LaneUnit,
         owner: *Relist,
+        storage: *store_module.Store,
+        stall: *store_module.testing.SyncStall,
+        lose: bool,
         steps: usize = 0,
+        landings: usize = 0,
         fn step(self: *@This()) !bool {
             _ = try self.owner.serviceShared(0, true);
             if (self.unit.idle()) _ = try self.owner.saveCatalog(self.unit);
+            if (self.unit.phase == .landing and !self.stall.open.isSet()) {
+                try std.testing.expect(!self.unit.advance());
+                try std.testing.expectEqual(0, self.owner.status(0).tools);
+                self.landings += 1;
+                if (self.lose) self.storage.syncerForTesting().testing_fault.store(true, .release);
+                self.stall.open.set(std.testing.io);
+            }
             if (!self.unit.idle() and self.unit.advance()) {
                 try std.testing.expectEqual(0, self.owner.status(0).tools);
                 const done = try self.unit.completion().mcp_catalog;
@@ -820,9 +844,18 @@ test "MCP relist publishes names only after the lane saves the complete tool set
             return false;
         }
     };
-    var drive: Drive = .{ .owner = &owner, .unit = unit };
+    var drive: Drive = .{ .owner = &owner, .unit = unit, .storage = &db, .stall = &stall, .lose = save == .lost };
     const poll = @import("test_poll");
-    try poll.waitUntil(io, poll.after(io, .fromSeconds(20)), &drive, Drive.step);
+    const deadline = poll.after(io, .fromSeconds(20));
+    if (save == .lost) {
+        try std.testing.expectError(error.StoreFenced, poll.waitUntil(io, deadline, &drive, Drive.step));
+        try std.testing.expectEqual(1, drive.landings);
+        try std.testing.expectEqual(0, owner.status(0).tools);
+        try std.testing.expect(owner.status(0).state != .idle);
+        return;
+    }
+    try poll.waitUntil(io, deadline, &drive, Drive.step);
+    if (save == .held) try std.testing.expectEqual(1, drive.landings);
     try std.testing.expect(drive.steps > 1);
     try std.testing.expectEqual(1, owner.status(0).tools);
     var arena = std.heap.ArenaAllocator.init(gpa);
