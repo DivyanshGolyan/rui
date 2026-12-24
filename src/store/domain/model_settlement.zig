@@ -1747,7 +1747,7 @@ fn seenTotals(row: *const SettleFactsRow, added: history_totals.Totals) error{Co
         .result = row.history_result_bytes,
         .result_parts = row.history_result_parts,
     });
-    return stored.plus(added);
+    return stored.plus(.{ .entry = added.entry, .entry_parts = added.entry_parts, .item = added.item });
 }
 
 fn settledContext(row: *const SettleFactsRow, output_fact: turn_policy.OutputFact, usage: ?output_format.Usage, last_item: u64, totals: ?history_totals.Totals) error{CorruptStore}!StoredContext {
