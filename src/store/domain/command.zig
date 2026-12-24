@@ -1570,8 +1570,8 @@ pub const FrozenInstall = struct {
             .session = try .from(&frozen.birth.ref),
             .revision = request.settings.revision,
             .codec = request.settings.codec,
-            .instructions_id = if (request.supplied_instructions) @intCast(request.settings.instructions_id.?) else null,
-            .output_schema_id = if (request.settings.output_schema_id) |id| @intCast(id) else null,
+            .instructions_id = if (request.supplied_instructions) request.settings.instructions_id.? else null,
+            .output_schema_id = request.settings.output_schema_id,
             .instructions_updated = true,
             .beside = &request.settings,
         };

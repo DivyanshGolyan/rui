@@ -27,6 +27,25 @@ const testingContent = shared_fixtures.testingContent;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
+test "a negative content id in saved settings reads as damage" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            inline for (.{ "instructions_id", "output_schema_id", "compaction_instructions_id", "metadata_id" }) |column| {
+                errdefer std.debug.print("column: {s}\n", .{column});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "damaged");
+                try store_testing.handDelete(&storage, "UPDATE session SET " ++ column ++ "=-1 WHERE session_ref=?1", .{session.slice()});
+                try std.testing.expectError(error.CorruptStore, store_core.readSessionForTesting(&storage, session.slice()));
+            }
+        }
+    }.run);
+}
+
 test "Store admits a wire configuration with schema and app tools between other content ranges" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1166,8 +1185,8 @@ test "configuration planning preserves sparse defaults and rejection precedence"
         try std.testing.expectEqualStrings(case.expected_model, next.model.slice());
         try std.testing.expectEqual(case.expected_permission, next.permission_mode);
         try std.testing.expectEqual(case.expected_revision, next.revision);
-        try std.testing.expectEqual(@as(?i64, if (case.created) null else 11), next.instructions_id);
-        try std.testing.expectEqual(@as(?i64, if (case.created) null else 12), next.output_schema_id);
+        try std.testing.expectEqual(@as(?u64, if (case.created) null else 11), next.instructions_id);
+        try std.testing.expectEqual(@as(?u64, if (case.created) null else 12), next.output_schema_id);
     }
 }
 
