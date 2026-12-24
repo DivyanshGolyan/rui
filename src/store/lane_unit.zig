@@ -1082,8 +1082,14 @@ pub const Unit = struct {
         };
     }
 
-    fn declinedDamaged(u: *Unit, command: *const @import("../command_input.zig").PermissionDecisionCommand, err: anyerror) anyerror!void {
-        _ = try u.lane.orLeftOut(command.session.slice()[0..@import("../session_id.zig").bytes].*, "Message approval decline", @as(anyerror!void, err));
+    fn servedCore(u: *Unit, session: change_ring.Id, answer: anyerror!void) anyerror!void {
+        const operation = u.failurePhase().?;
+        answer catch |err| if (err != error.StaleActionAttemptBinding) {
+            _ = try u.lane.orLeftOut(session, operation, answer);
+            return;
+        };
+        _ = u.lane.leaveOutRepeated(&u.lane.served_core, session, operation);
+        return answer;
     }
 
     fn leavingDamaged(u: *Unit, prep: *Preparation, result: anyerror!void) anyerror!void {
@@ -1150,11 +1156,14 @@ pub const Unit = struct {
                 if (reply.model == .selected or reply.model == .pending) core.announce(u.lane, .control);
                 break :answer reply.model;
             } else |err| err },
-            .decline => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |reply| {
+            .decline => |*job| .{ .core_done = u.servedCore(job.command.session.slice()[0..@import("../session_id.zig").bytes].*, if (job.run.provenAnswer(u.lost())) |reply| {
                 _ = Store.noteControl(u.lane, reply);
-            } else |err| u.declinedDamaged(&job.command, err) },
+            } else |err| err) },
             .action_read => |*job| .{ .action_read = job.run.answer },
-            inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |_| {} else |err| err },
+            inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job, tag| .{ .core_done = u.servedCore(
+                if (tag == .unavailable) job.t.input.selected.session else job.t.input.binding.session,
+                if (job.run.provenAnswer(u.lost())) |_| {} else |err| err,
+            ) },
             .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },
             .failure, .claim => unreachable,
             .catalog_source => |*q| .{ .catalog_source = q.run.answer },
