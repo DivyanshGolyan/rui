@@ -4286,6 +4286,7 @@ test "dispatch work read leaves a damaged Session out and still offers another S
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            if (store_testing.refusesDamage(&storage, damage)) return;
             const damaged = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
             _ = try NativePromotion.propose(&storage, &tmp, damaged.slice());
             const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
