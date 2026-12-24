@@ -1870,7 +1870,17 @@ fn commitRoster(gpa: Allocator, state: *const State, delta: Delta) !void {
 
 fn visualParent(state: *const State, ref: Reference) ?Reference {
     const member = state.selectionMember(ref) orelse return null;
-    return if (member.pinned) null else member.creator;
+    return if (member.pinned or onCreatorCycle(state, ref)) null else member.creator;
+}
+
+fn onCreatorCycle(state: *const State, ref: Reference) bool {
+    var cursor = ref;
+    for (0..state.multi.roster.count()) |_| {
+        const member = state.selectionMember(cursor) orelse return false;
+        cursor = member.creator orelse return false;
+        if (std.meta.eql(cursor, ref)) return true;
+    }
+    return false;
 }
 
 fn isDisplayedDescendant(state: *const State, ref: Reference, root: Reference) bool {
@@ -6048,7 +6058,7 @@ fn blankCells(arena: Allocator, cells: usize) error{OutOfMemory}![]const u8 {
 }
 
 fn title(state: *const State, row: *const Row) session_line.Name {
-    if (row.first == null) return .{ .text = new_session_name, .hint = false };
+    if (row.first == null and !row.unreadable) return .{ .text = new_session_name, .hint = false };
     return session_line.name(if (row.label) |*text| text.slice() else null, state.lineOf(row), &row.reference);
 }
 
@@ -6911,6 +6921,24 @@ test "chats that name each other as creator are drawn as roots of their own" {
     state.sidebar = test_sidebar_days;
     try arrange(&state);
     try expectOrder(&state, &.{ "A", "B" });
+}
+
+test "a bulk stop or archive of a chat leaves alone the chat it shares a creator cycle with" {
+    const a = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "A", .creator = "b4n8wd".*, .descendant_count = 2 });
+    const b = session("b4n8wd", .{ .working = ago(20) }, .{ .label = "B", .creator = "a1b2c3".*, .descendant_count = 2 });
+    const child = session("c3d4e5", .{ .working = ago(1) }, .{ .label = "Child of A", .creator = a.reference });
+    for ([_]Listed{ a, b }, [_]usize{ 2, 1 }) |chosen, want| for ([_]Action{ .bulk_stop, .bulk_archive }) |action| {
+        var state = try opened(&.{ a, b, child });
+        defer testRelease(&state);
+        state.cursor.selected = .{ .session = chosen.reference };
+        _ = try press(&state, .collapse_tree);
+        _ = try press(&state, .toggle_row);
+        _ = try press(&state, action);
+        const targets = state.multi.current().targets.items;
+        try std.testing.expectEqual(want, targets.len);
+        try std.testing.expectEqual(chosen.reference, targets[0].ref);
+        if (want == 2) try std.testing.expectEqual(child.reference, targets[1].ref);
+    };
 }
 
 const test_sidebar_days = [4]u64{ test_now_s + 82800, test_now_s - 3600, test_now_s - 90000, test_now_s - 608400 };
@@ -9858,19 +9886,23 @@ test "archived window names a row by the same line the first-line read gives: co
     }
 }
 
-test "the Archived tab lists a chat whose name and first message cannot be read" {
+test "the Archived tab names each chat it cannot read by its reference" {
     var state = try opened(&.{});
     defer testRelease(&state);
     state.size = .{ .width = 80, .height = 4 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
-    var row = [_]Listed{session("w00009", .{ .stopped = .{ .since = test_now_s - 9, .cause = .stop } }, .{ .archive_state = .archived, .archive_seq = 9 })};
-    row[0].label = null;
-    row[0].first = null;
-    row[0].unreadable = true;
-    _ = try step(&state, .{ .archived = .{ .read = effects.slice()[0].read_archived, .page = .{ .since = testToken(0), .rows = &row, .first = 9, .last = 9, .more_above = false, .more_below = false } } });
-    try std.testing.expectEqual(1, state.order.items.len);
-    try std.testing.expectEqualStrings("w00009", &state.rows.items[state.order.items[0]].reference);
+    var rows: [2]Listed = undefined;
+    for (&rows, [_]Reference{ "w00009".*, "w00008".* }, [_]u64{ 9, 8 }) |*row, reference, key| {
+        row.* = session(&reference, .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .archive_state = .archived, .archive_seq = key });
+        row.label = null;
+        row.first = null;
+        row.unreadable = true;
+    }
+    _ = try step(&state, .{ .archived = .{ .read = effects.slice()[0].read_archived, .page = .{ .since = testToken(0), .rows = &rows, .first = 9, .last = 8, .more_above = false, .more_below = false } } });
+    try std.testing.expectEqual(2, state.order.items.len);
+    for (state.order.items, [_][]const u8{ "w00009", "w00008" }) |index, reference|
+        try std.testing.expectEqualStrings(reference, title(&state, &state.rows.items[index]).text);
 }
 
 test "an empty Archived page off the head re-reads the head in a new epoch" {

@@ -159,6 +159,21 @@ test "a damaged chat is left out of a list page and shown bare in the Archived w
     }.run);
 }
 
+test "an archived chat that never had a Message is not called unreadable when its label is damaged" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const empty = try configureTestSession(&storage, "table-empty");
+    var command: protocol.SessionArchiveCommand = .{ .archived = true };
+    try command.key.set("table-empty-archive");
+    try command.session.set(empty.slice());
+    try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
+    try damage(&storage, detail_damages[0], .{empty.slice()});
+    try expectArchived(&storage, &tmp, &.{empty}, null);
+}
+
 test "an archived list leaves out a chat whose stop command is not its own, and keeps the owner" {
     inline for (.{ .{ 1, 0 }, .{ 0, 1 } }) |pair| {
         var tmp = std.testing.tmpDir(.{});
