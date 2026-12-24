@@ -1,13 +1,15 @@
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const turn_policy = @import("../../turn_policy.zig");
+const Bounded = @import("../../bounded.zig").Bounded;
+const idempotency_key = @import("../../idempotency_key.zig");
 
 pub const replacement_sql = "latency_ms=NULL,first_event_ms=NULL";
 
 pub const dispatch_facts = rsql.Read(.{
-    .sql = "SELECT turn_id,attempt_ordinal,resolution_code IS NOT NULL AS resolved FROM model_call WHERE operation_id=?1 AND session_ref=?2",
+    .sql = "SELECT turn_id,attempt_ordinal,resolution_code IS NOT NULL AS resolved,interrupted_by_command_key FROM model_call WHERE operation_id=?1 AND session_ref=?2",
     .Args = struct { operation_id: u64, session: []const u8 },
-    .Row = struct { turn_id: u64, attempt_ordinal: u64, resolved: bool },
+    .Row = struct { turn_id: u64, attempt_ordinal: u64, resolved: bool, interrupted_by_command_key: ?Bounded(idempotency_key.max_bytes) },
     .cardinality = .optional,
 });
 

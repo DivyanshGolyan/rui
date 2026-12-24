@@ -81,7 +81,7 @@ test "K4 ancestor approvals preserve origin and require delivered authority" {
     try std.testing.expect(early.replayed and early.code == .target_mismatch);
     try allow.key.set("k4-allow");
     {
-        const deferral = storage.queue().deferOnThisThread();
+        const deferral = storage.queue().groupForTesting();
         defer deferral.end();
         var trace: ApprovalTrace = .{ .database = storage.sqliteDatabase() };
         _ = c.sqlite3_trace_v2(trace.database, c.SQLITE_TRACE_STMT, ApprovalTrace.traced, &trace);

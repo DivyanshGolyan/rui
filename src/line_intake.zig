@@ -102,6 +102,28 @@ pub const Pool = struct {
         slot.store(null, .release);
     }
 
+    pub fn drainWake(self: *Pool, fd: std.posix.fd_t) bool {
+        var bytes: [256]u8 = undefined;
+        var woke = false;
+        while (std.c.read(fd, &bytes, bytes.len) > 0) woke = true;
+        self.rearm();
+        return woke;
+    }
+
+    pub fn refresh(self: *Pool, db: *store.Store, woke: bool, stopping: bool) void {
+        if (self.count == 0) return;
+        if (woke) {
+            const changes = db.lockChanges();
+            const settled = db.settledGeneration();
+            self.capture(changes);
+            db.unlockChanges();
+            self.onWake(settled);
+        }
+        const failure: line_wire.Failure = if (db.isFenced()) .store_failed else if (stopping) .host_stopping else return;
+        const now: u64 = @intCast(std.Io.Clock.Timestamp.now(db.io, .awake).raw.nanoseconds);
+        self.failAll(failure, now / std.time.ns_per_ms);
+    }
+
     pub fn rearm(self: *Pool) void {
         self.waker.armed.store(false, .seq_cst);
     }
