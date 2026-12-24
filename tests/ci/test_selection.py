@@ -1286,6 +1286,7 @@ class SelectionTest(unittest.TestCase):
         expression = re.search(r'if: \$\{\{ (.*?) \}\}', suites)[1]
         self.assertIn('!cancelled()', expression)
         expression = re.sub(r'!(?!=)', 'not ', expression.replace('&&', 'and').replace('||', 'or'))
+        expression = expression.replace('inputs.release-version', 'version')
         self.assertIn('always()', gate)
         script = dedent(gate.split('run: |\n', 1)[1].split('\n      - ', 1)[0])
         self.assertNotIn('UNIT', script)
@@ -1298,15 +1299,24 @@ class SelectionTest(unittest.TestCase):
                                                  NATIVE_RESULT=native))
                 self.assertEqual(result.returncode == 0, build == native == 'success')
         needs = SimpleNamespace(plan=SimpleNamespace(outputs=SimpleNamespace(native='true')),
-                                macos_build=SimpleNamespace(result='success'))
-        self.assertTrue(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs}))
+                                macos_build=SimpleNamespace(result='success'),
+                                darwin_archive=SimpleNamespace(
+                                    result='skipped', outputs=SimpleNamespace(artifact='')))
+        self.assertTrue(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs, 'version': ''}))
+        for archive, artifact, runs in (('success', '17', True), ('success', '', False), ('failure', '', False),
+                                        ('cancelled', '', False), ('abandoned', '', False), ('skipped', '', False)):
+            with self.subTest(archive=archive, artifact=artifact):
+                needs.darwin_archive.result = archive
+                needs.darwin_archive.outputs.artifact = artifact
+                self.assertEqual(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs,
+                                                   'version': '1.2.3'}), runs)
         needs.macos_build.result = 'skipped'
-        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs}))
+        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs, 'version': ''}))
         needs.macos_build.result = 'success'
         needs.plan.outputs.native = 'false'
-        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs}))
+        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs, 'version': ''}))
         needs.plan.outputs.native = 'true'
-        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: True, 'needs': needs}))
+        self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: True, 'needs': needs, 'version': ''}))
         for plan in ('failure', 'cancelled', 'skipped'):
             result = subprocess.run(['bash', '-e', '-c', script], capture_output=True,
                                     env=dict(os.environ, PLAN_RESULT=plan, BUILD_RESULT='success',
@@ -3280,7 +3290,7 @@ class StoreLiveMysqlLegTest(unittest.TestCase):
 
     def test_store_sources_without_a_migration_step_or_a_mysql_leg_still_run_live_mysql(self):
         for path in ("src/store/domain/action.zig", "src/store/domain/report.zig", "src/store/rsql.zig",
-                     "src/store/rsql_table.zig", "src/store/schema.zig"):
+                     "src/store/schema.zig"):
             with self.subTest(path=path):
                 result = self.selection(path, {path: ("", "pub const probe = 1;\n")})
                 self.assertTrue(result["mysql_migration"])
@@ -3300,6 +3310,57 @@ class StoreLiveMysqlLegTest(unittest.TestCase):
                 result = self.selection(path, {path: ("", "pub const probe = 1;\n")})
                 self.assertFalse(result["mysql_migration"])
                 self.assertEqual(result["mysql_tests"], [])
+
+
+class StatementTableOnlyTest(unittest.TestCase):
+    def ready(self, *paths):
+        selected = select(list(paths), "review", AVAILABLE, contents={path: ("", "pub const probe = 1;\n") for path in paths},
+                          reach=fixture_reach.load("none"))
+        from ci_plan import plan
+        from docs_only import ChangeKind
+        planned = plan(selected, event_name="pull_request", draft=False, promotion=False,
+                       change_kind=ChangeKind.NORMAL)
+        return selected, planned.outputs, planned.selection["reasons"]
+
+    def test_the_table_alone_compiles_the_product_and_unit_binaries_and_runs_no_suite(self):
+        selected, ready, reasons = self.ready("src/store/rsql_table.zig")
+        self.assertEqual(ready["targets"], ["deep-modules"])
+        self.assertEqual(ready["linux_compile_targets"], ["deep-modules", "install", "test-native", "test-store"])
+        self.assertTrue(ready["pr_job"])
+        self.assertFalse(ready["pr_fused"])
+        self.assertFalse(ready["pr_mysql_migration"])
+        self.assertLessEqual({"test-native", "test-store"}, set(selected["fast_targets"]),
+                             "carry_results must still see that the table reaches these suites")
+        self.assertEqual(reasons, ["Generated statement table alone: compile rui and the unit binaries, "
+                                   "run deep-modules and no suite"])
+
+    def test_only_a_ready_pr_uses_the_table_exception(self):
+        from ci_plan import plan
+        from docs_only import ChangeKind
+        table = "src/store/rsql_table.zig"
+        selected = select([table], "review", AVAILABLE, contents={table: ("", "pub const probe = 1;\n")},
+                          reach=fixture_reach.load("none"))
+        manual = dict(event_name="workflow_dispatch", draft=False, promotion=False)
+        for name, mode in (("draft", dict(event_name="pull_request", draft=True, promotion=False)),
+                           ("promotion", dict(manual, promotion=True)),
+                           ("focused", manual),
+                           ("full", dict(manual, full_selection=True)),
+                           ("macOS targets", dict(manual, native_targets=["test-logic"])),
+                           ("Linux targets", dict(manual, linux_targets=["test-logic"])),
+                           ("compile only", dict(manual, compile_only=True))):
+            with self.subTest(name):
+                planned = plan(selected, change_kind=ChangeKind.NORMAL, **mode)
+                ordinary = plan(dict(selected, compile_instead=[]), change_kind=ChangeKind.NORMAL, **mode)
+                self.assertEqual(planned.outputs, ordinary.outputs)
+                self.assertEqual(planned.selection["reasons"], selected["reasons"])
+
+    def test_the_table_with_a_store_file_runs_its_suites(self):
+        selected, ready, reasons = self.ready("src/store/rsql_table.zig", "src/store/domain/action.zig")
+        self.assertEqual(ready["targets"], selected["fast_targets"])
+        self.assertEqual(ready["linux_compile_targets"], ready["targets"])
+        self.assertLessEqual({"test-native", "test-store"}, set(ready["targets"]))
+        self.assertTrue(ready["pr_mysql_migration"])
+        self.assertEqual(reasons, selected["reasons"])
 
 
 class UnitHarnessSelectionTest(unittest.TestCase):

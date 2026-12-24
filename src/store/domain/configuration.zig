@@ -271,20 +271,20 @@ pub const Applied = struct {
 const Settings = struct {
     provider: connection.Name,
     model: Bounded(model_capability.max_model_bytes),
-    instructions_id: ?i64,
+    instructions_id: ?u64,
     tool_set_id: u64,
     discover_mcp: ?bool,
     follow_defaults: ?bool,
     loaded_tool_set_id: ?u64,
     permission_mode: u8,
-    output_schema_id: ?i64,
+    output_schema_id: ?u64,
     compaction_trigger: ?u64,
     output_reservation: ?u64,
     reasoning_effort: ?model_capability.ReasoningEffort,
     label: ?Bounded(tool_presentation.max_label_bytes),
     app_tool_set_id: ?u64,
-    compaction_instructions_id: ?i64,
-    metadata_id: ?i64,
+    compaction_instructions_id: ?u64,
+    metadata_id: ?u64,
 
     fn of(current: *const CurrentConfiguration) Settings {
         return .{
@@ -343,7 +343,7 @@ pub const creation_hint = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const ParentSettings = struct { head: rsql.SessionHead, birth_id: rsql.Positive, workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool, discover_mcp: ?bool, follow_defaults: ?bool, lane_apps: bool };
+const ParentSettings = struct { head: rsql.SessionHead, birth_id: rsql.Positive, workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?u64, importing: bool, discover_mcp: ?bool, follow_defaults: ?bool, lane_apps: bool };
 
 fn parentSettings(comptime local: bool) type {
     return rsql.Read(.{
@@ -690,10 +690,10 @@ fn insertSession(a: anytype, head: rsql.SessionHead, creation: *const Creation, 
         .session = head,
         .workspace = next.workspace.slice(),
         .model = next.model.slice(),
-        .instructions_id = if (next.instructions_id) |id| @intCast(id) else null,
+        .instructions_id = next.instructions_id,
         .tool_set_id = next.tool_set_id,
         .permission_mode = next.permission_mode,
-        .output_schema_id = if (next.output_schema_id) |id| @intCast(id) else null,
+        .output_schema_id = next.output_schema_id,
         .provider = next.provider,
         .compaction_trigger = next.compaction_trigger,
         .output_reservation = next.output_reservation,
@@ -1681,9 +1681,9 @@ fn applyClaimed(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .preserve => {},
         .import_requested => {
             applied.instructions_id = try content_domain.importSealed(a, io, configuration.instructions, &reads.instructions, faults);
-            next.instructions_id = @intCast(applied.instructions_id.?);
+            next.instructions_id = applied.instructions_id.?;
         },
-        .default_empty => next.instructions_id = @intCast(try content_domain.singleChunk(a, &reads.empty, "")),
+        .default_empty => next.instructions_id = try content_domain.singleChunk(a, &reads.empty, ""),
         .clear => next.instructions_id = null,
     }
     applied.output_schema_id = null;
@@ -1691,18 +1691,18 @@ fn applyClaimed(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .preserve => {},
         .import_requested => {
             applied.output_schema_id = try content_domain.importSealed(a, io, configuration.output_schema, &reads.output_schema, faults);
-            next.output_schema_id = @intCast(applied.output_schema_id.?);
+            next.output_schema_id = applied.output_schema_id.?;
         },
         .clear => next.output_schema_id = null,
     }
     switch (content_actions.compaction_instructions) {
         .preserve => {},
-        .import_requested => next.compaction_instructions_id = @intCast(try content_domain.importSealed(a, io, configuration.compaction_instructions, &reads.compaction_instructions, faults)),
+        .import_requested => next.compaction_instructions_id = try content_domain.importSealed(a, io, configuration.compaction_instructions, &reads.compaction_instructions, faults),
         .clear => next.compaction_instructions_id = null,
     }
     switch (content_actions.metadata) {
         .preserve => {},
-        .import_requested => next.metadata_id = @intCast(try content_domain.importSealed(a, io, configuration.metadata, &reads.metadata, faults)),
+        .import_requested => next.metadata_id = try content_domain.importSealed(a, io, configuration.metadata, &reads.metadata, faults),
         .clear => next.metadata_id = null,
         .inherit_parent => next.metadata_id = reads.inherited.metadata_id,
     }
@@ -1743,11 +1743,11 @@ fn applyClaimed(a: anytype, request: *const Request, faults: Faults, reads: *Con
     a.write(update_session, .{
         .session = head,
         .model = next.model.slice(),
-        .instructions_id = if (next.instructions_id) |id| @intCast(id) else null,
+        .instructions_id = next.instructions_id,
         .tool_set_id = next.tool_set_id,
         .loaded_tool_set_id = next.loaded_tool_set_id,
         .permission_mode = next.permission_mode,
-        .output_schema_id = if (next.output_schema_id) |id| @intCast(id) else null,
+        .output_schema_id = next.output_schema_id,
         .revision = next.revision,
         .provider = next.provider,
         .compaction_trigger = next.compaction_trigger,
@@ -1843,8 +1843,8 @@ pub noinline fn queueConfiguredCommand(
         .effort_choice = applied.changes.contains(.model) or applied.changes.contains(.reasoning_effort),
         .codec = if (applied.codec) |codec| @tagName(codec) else null,
         .carries_beside = applied.beside != null,
-        .compaction_instructions_id = if (applied.beside) |next| if (next.compaction_instructions_id) |id| @as(u64, @intCast(id)) else null else null,
-        .metadata_id = if (applied.beside) |next| if (next.metadata_id) |id| @as(u64, @intCast(id)) else null else null,
+        .compaction_instructions_id = if (applied.beside) |next| next.compaction_instructions_id else null,
+        .metadata_id = if (applied.beside) |next| next.metadata_id else null,
         .changed_fields = changed_fields,
         .change_position = change_position,
     });

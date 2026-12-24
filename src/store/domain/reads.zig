@@ -555,11 +555,10 @@ pub const Inspection = struct {
         observation.model = current.model;
         try observation.permission_mode.set(if (current.permission_mode == 0) "ask" else "bypass");
         const instructions_id = current.instructions_id.?;
-        if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0) return error.CorruptStore;
         self.counts = .{ .session = session_ref };
         a.read(report_domain.archive_state, .{ .session = session_ref }, &self.archive);
-        a.read(content_metadata, .{ .content_id = @intCast(instructions_id) }, &self.instructions);
-        if (current.output_schema_id) |content_id| a.read(content_metadata, .{ .content_id = @intCast(content_id) }, &self.output_schema);
+        a.read(content_metadata, .{ .content_id = instructions_id }, &self.instructions);
+        if (current.output_schema_id) |content_id| a.read(content_metadata, .{ .content_id = content_id }, &self.output_schema);
         self.counts.queue(a);
         return true;
     }
