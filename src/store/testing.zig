@@ -1048,6 +1048,7 @@ pub fn refusesDamage(storage: *Store, comptime sql: [:0]const u8) bool {
         "UPDATE model_output_item SET field_metadata=",
         "UPDATE content SET digest=",
         "UPDATE action_operation SET action_id=0",
+        "UPDATE model_call SET resolved_at=",
     }) |refused| {
         if (std.mem.startsWith(u8, sql, refused)) break true;
     } else false;

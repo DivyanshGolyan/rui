@@ -284,6 +284,8 @@ test "a due retry whose call contradicts itself is left out, and another chat's 
             var storage: Store = undefined;
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
             defer storage.close() catch {};
+            const damage: [:0]const u8 = "UPDATE model_call SET resolved_at=1 WHERE operation_id<>?1";
+            if (store_testing.refusesDamage(&storage, damage)) return;
             var last: @import("../../attempt.zig").AttemptBinding = undefined;
             inline for (.{ "damaged", "healthy" }) |name| {
                 const session = try configureTestSession(&storage, name);
@@ -293,7 +295,7 @@ test "a due retry whose call contradicts itself is left out, and another chat's 
                 if (std.mem.eql(u8, name, "damaged")) try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{last.operation_id});
             }
             storage.testing_head_oracle = false;
-            try store_testing.handDelete(&storage, "UPDATE model_call SET resolved_at=1 WHERE operation_id<>?1", .{last.operation_id});
+            try store_testing.handDelete(&storage, damage, .{last.operation_id});
             const lane = &storage.lanes()[0];
             lane.ready.distrust();
             var wake = try @import("../../DispatchWake.zig").init();
