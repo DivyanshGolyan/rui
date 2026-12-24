@@ -437,6 +437,41 @@ fn Publications(comptime forward: bool) type {
 const publications_forward = Publications(true);
 const publications_backward = Publications(false);
 
+fn Occupied(comptime forward: bool) type {
+    const way = if (forward) "" else " DESC";
+    const Nearest = struct {
+        fn of(comptime table: []const u8, comptime key: []const u8, comptime position: []const u8, comptime filter: []const u8) []const u8 {
+            return "(SELECT " ++ position ++ " FROM " ++ table ++ " WHERE " ++ filter ++ " AND " ++ position ++ " BETWEEN ?2 AND ?3 " ++
+                "ORDER BY " ++ key ++ way ++ "," ++ position ++ way ++ " LIMIT 1)";
+        }
+    };
+    return rsql.Read(.{
+        .sql = "SELECT " ++
+            Nearest.of("conversation_entry @index(conversation_entry_activity_user)", "session_ref", "session_position", "session_ref=?1 AND entry_kind=1 AND source_kind IN (" ++ feedSources(true, false) ++ ")") ++ " AS typed," ++
+            Nearest.of("conversation_entry @index(conversation_entry_activity_assistant)", "session_ref", "session_position", "session_ref=?1 AND entry_kind=3") ++ " AS answered," ++
+            Nearest.of("conversation_entry @index(conversation_entry_activity_assistant)", "session_ref", "session_position", "session_ref=?1 AND entry_kind=7") ++ " AS called," ++
+            Nearest.of("model_output_item @index(model_output_kind_history)", "session_ref", "session_position", "session_ref=?1 AND item_kind=5") ++ " AS hosted," ++
+            Nearest.of("admission @index(admission_activity)", "session_ref", "admission_position", "session_ref=?1 AND source_kind IN (" ++ feedSources(false, false) ++ ")") ++ " AS admitted," ++
+            Nearest.of("turn @index(turn_outcome_position)", "session_ref", "outcome_position", "session_ref=?1") ++ " AS ended," ++
+            Nearest.of("command @index(command_stop_position)", "session_ref", "stop_position", "session_ref=?1") ++ " AS stopped," ++
+            Nearest.of("session_revision @index(session_revision_change)", "session_ref", "change_position", "session_ref=?1") ++ " AS changed," ++
+            Nearest.of("session_inbox @index(session_inbox_feed)", "target_ref", "position", "target_ref=?1 AND kind='ending'") ++ " AS forwarded",
+        .Args = PublicationArgs,
+        .Row = struct { typed: ?u64, answered: ?u64, called: ?u64, hosted: ?u64, admitted: ?u64, ended: ?u64, stopped: ?u64, changed: ?u64, forwarded: ?u64 },
+        .cardinality = .optional,
+    });
+}
+const occupied_forward = Occupied(true);
+const occupied_backward = Occupied(false);
+
+fn nearest(comptime forward: bool, row: anytype) ?u64 {
+    var found: ?u64 = null;
+    inline for (std.meta.fields(@TypeOf(row))) |field| {
+        if (@field(row, field.name)) |position| found = if (found) |best| (if (forward) @min(best, position) else @max(best, position)) else position;
+    }
+    return found;
+}
+
 pub const unpositioned_admission = "admission @index(admission_activity) WHERE session_ref=?1 AND source_kind IN (" ++ source_kinds ++ ") AND admission_position IS NULL";
 const source_kinds = kinds: {
     var list: []const u8 = "";
@@ -1131,6 +1166,7 @@ pub const ActivityQuery = struct {
         .rows = .{ .paged, error.CorruptStore, read_failures },
         .earlier = .{ .branch, error.CorruptStore, read_failures },
         .publications = .{ .paged, error.CorruptStore, .{ .{ publications_forward, error.ActivityReadFailed }, .{ publications_backward, error.ActivityReadFailed } } },
+        .occupied = .{ .paged, error.CorruptStore, .{ .{ occupied_forward, error.ActivityReadFailed }, .{ occupied_backward, error.ActivityReadFailed } } },
         .work = .{ .paged, error.CorruptStore, report_domain.report_failures },
         .reasoning = .{ .paged, error.CorruptStore, read_failures },
         .items = .{ .paged, error.CorruptStore, read_failures },
@@ -1153,6 +1189,8 @@ pub const ActivityQuery = struct {
         rows: Collected(ActivityPageRow, capacity) = .{},
         projection: activity_window.Projection = undefined,
         publication_failure: ?error{CorruptStore} = null,
+        ahead: occupied_forward.Result = null,
+        behind: occupied_backward.Result = null,
         decoded: PublicationRow = undefined,
         batch: published_batch.Result = null,
         results: published_results.Args.Buffer = .{},
@@ -1225,7 +1263,18 @@ pub const ActivityQuery = struct {
             },
             .publications => {
                 if (s.publication_failure) |err| return err;
-                if (s.projection.advance()) return t.queuePublications(r);
+                switch (s.projection.advance()) {
+                    .done => {},
+                    .read => return t.queuePublications(r),
+                    .seek => return t.queueOccupied(r),
+                }
+            },
+            .occupied => {
+                const found = switch (s.window.direction) {
+                    .forward => if (s.ahead) |row| nearest(true, row) else null,
+                    .backward => if (s.behind) |row| nearest(false, row) else null,
+                };
+                if (s.projection.seek(found)) return t.queuePublications(r);
             },
             .earlier, .work => {},
             .reasoning => return t.merge(r),
@@ -1284,6 +1333,17 @@ pub const ActivityQuery = struct {
             .backward => r.readEach(publications_backward, args, s.projection.width, s),
         }
         return .{ .round = .publications };
+    }
+
+    fn queueOccupied(t: *ActivityQuery, r: *Round) Next {
+        const s = t.scratch;
+        const band = s.projection.band;
+        const args: PublicationArgs = .{ .session = t.request.session.slice(), .lower = band.lower, .upper = band.upper };
+        switch (s.window.direction) {
+            .forward => r.read(occupied_forward, args, &s.ahead),
+            .backward => r.read(occupied_backward, args, &s.behind),
+        }
+        return .{ .round = .occupied };
     }
 
     fn cursor(t: *ActivityQuery, r: *Round) !bool {

@@ -89,7 +89,7 @@ pub const OpenImported = struct {
     };
     pub const Result = Answer;
     pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = error{ SelectionChanged, ProjectionFailed, InstructionSelectionFailed };
+    pub const Guards = error{ SelectionChanged, ProjectionFailed };
     pub const Declined = error{};
 
     input: Input,

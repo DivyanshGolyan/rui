@@ -1603,7 +1603,7 @@ const project_instructions = rsql.Write(.{
         "b.position_base+row_number() OVER (PARTITION BY b.session ORDER BY r.revision)-1,2,b.turn_id,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
         "FROM bases b CROSS JOIN session_revision r ON " ++ session_facts.instructionsAfterSql("b.session", "b.applied") ++ " AND r.revision<=b.revision ORDER BY r.revision",
     .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position_base: u64, revision: u64 }),
-    .expect = .{ .counted = .{ .otherwise = error.InstructionSelectionFailed } },
+    .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
 
 const inserted_effort = operation_effort.Derived("selected_revision", "batch.position", "batch.history_floor", "batch.reasoning_effort");
@@ -2074,7 +2074,7 @@ pub const AdmitModel = struct {
     pub const Read = AdmissionRead;
     pub const Reconcile = @import("session_obligation.zig").ReconcileSet;
     pub const writes = OpeningWrites.writes;
-    pub const Guards = error{ SelectionChanged, ProjectionFailed, InstructionSelectionFailed, CorruptStore };
+    pub const Guards = error{ SelectionChanged, ProjectionFailed, CorruptStore };
     pub const Failure = Guards || error{SessionPositionExhausted};
     pub const Result = AttemptAdmission;
     pub const Identities = struct { turn_id: ?u64, operation_id: u64 };
