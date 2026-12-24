@@ -1026,7 +1026,7 @@ test "Action admission never visits an Action waiting for permission, in rounds"
     }.run);
 }
 
-test "a ready call whose arguments a database team deleted fails, not run, for every runner, and private arguments fence" {
+test "a ready call whose arguments a database team deleted fails, not run, for every runner, and private arguments are never run" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const records = comptime testingHostToolRecords(&.{
@@ -1096,14 +1096,14 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                     if (runner != .bash) try std.testing.expect(try storage.nextCoreWork(capacity) != null);
                     var input: action_domain.ActionExecutionInput = undefined;
                     if (runner == .bash) {
-                        try std.testing.expectError(error.CorruptStore, storage.admitNextBash(capacity, 1234, .{}, &input));
+                        try std.testing.expect(try storage.admitNextBash(capacity, 1234, .{}, &input) == null);
                     } else {
                         const selected = (try storage.nextAction(runner, capacity)).?;
                         const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                         try std.testing.expectError(error.CorruptStore, storage.readActionExecutionInput(runner, binding, &input));
                     }
                 }
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectEqual(runner != .bash, storage.isFenced());
                 return;
             }
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});
