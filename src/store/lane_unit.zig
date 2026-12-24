@@ -349,7 +349,12 @@ const Restart = struct {
         return null;
     }
 
-    fn finish(self: *Restart, lane: *Lane, active: action.ActiveOperationFilter, answer: transition.Routed(bool)) !bool {
+    fn finish(self: *Restart, lane: *Lane, active: action.ActiveOperationFilter, proven: anyerror!transition.Routed(bool)) !bool {
+        const answer = proven catch |err| damaged: {
+            if (err != error.SessionDamaged or self.scanning != null) return err;
+            lane.dropDamaged(self.queue.items[self.selected].item.session, err, "recovery after a restart");
+            break :damaged transition.Routed(bool){ .done = false };
+        };
         if (answer == .routed) return error.WrongRecoveryHome;
         if (self.scanning) |kind| {
             for (self.page.rows[0..self.page.len]) |item| {
@@ -1068,6 +1073,19 @@ pub const Unit = struct {
         action: struct { binding: action.ActionAttemptBinding, result: anyerror!action.ActionSettlement },
     };
 
+    fn leftDamaged(u: *Unit, binding: LaunchBinding, result: anyerror!void) anyerror!void {
+        result catch |err| {
+            const cause = core.unsavedFailure(err);
+            if (cause == error.SessionDamaged) u.lane.dropDamaged(binding.session(), err, "model failure save");
+            return cause;
+        };
+    }
+
+    fn declinedDamaged(u: *Unit, command: *const @import("../command_input.zig").PermissionDecisionCommand, err: anyerror) anyerror!void {
+        if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
+        u.lane.dropDamaged(command.session.slice()[0..@import("../session_id.zig").bytes].*, err, "Message approval decline");
+    }
+
     fn leavingDamaged(u: *Unit, prep: *Preparation, result: anyerror!void) anyerror!void {
         result catch |err| {
             if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
@@ -1108,7 +1126,7 @@ pub const Unit = struct {
             const terminal: *Terminal = @fieldParentPtr("node", u.failures.popFirst().?);
             defer Terminal.destroy(&terminal.node);
             return .{ .failure = .{ .binding = terminal.binding(), .result = switch (u.work) {
-                .failure => |*f| f.run.provenAnswer(u.lost()),
+                .failure => |*f| u.leftDamaged(terminal.binding(), f.run.provenAnswer(u.lost())),
                 .action => if (u.retained.members()[0].action.answer.?) |_| {} else |err| err,
                 else => unreachable,
             } } };
@@ -1135,7 +1153,7 @@ pub const Unit = struct {
             } else |err| err },
             .decline => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |reply| {
                 _ = Store.noteControl(u.lane, reply);
-            } else |err| err },
+            } else |err| u.declinedDamaged(&job.command, err) },
             .action_read => |*job| .{ .action_read = job.run.answer },
             inline .resolve_core, .find_tools, .settle_skill, .unavailable => |*job| .{ .core_done = if (job.run.provenAnswer(u.lost())) |_| {} else |err| err },
             .publish => |*job| .{ .publish = job.run.provenAnswer(u.lost()) },
@@ -1155,8 +1173,8 @@ pub const Unit = struct {
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .prepare => |*q| .{ .preparation = u.leavingDamaged(q.task.prep, q.run.answer) },
             .freeze => |*f| .{ .preparation = u.leavingDamaged(f.prep, f.prep.frozen(f.run.provenAnswer(u.lost()))) },
-            .uncertain => |*r| .{ .recovery = if (r.run.provenAnswer(u.lost())) |answer| if (u.restart.finish(u.lane, r.t.input.active, answer)) |_| false else |err| err else |err| err },
-            .exhausted => |*r| .{ .recovery = if (r.run.provenAnswer(u.lost())) |answer| u.restart.finish(u.lane, r.t.input.active, answer) else |err| err },
+            .uncertain => |*r| .{ .recovery = if (u.restart.finish(u.lane, r.t.input.active, r.run.provenAnswer(u.lost()))) |_| false else |err| err },
+            .exhausted => |*r| .{ .recovery = u.restart.finish(u.lane, r.t.input.active, r.run.provenAnswer(u.lost())) },
             .retry => |*r| .{ .admission = .{ .saved = r.saved[0 .. r.result catch 0], .result = r.result, .fallback = false } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
@@ -1482,7 +1500,7 @@ pub const Unit = struct {
     fn claimResult(u: *Unit) Result {
         const terminal: *Terminal = @fieldParentPtr("node", u.failures.first.?);
         const claim = terminal.input.refresh;
-        const claimed = u.work.claim.run.provenAnswer(u.lost());
+        const claimed: anyerror!bool = u.work.claim.run.provenAnswer(u.lost()) catch |err| if (u.leftDamaged(terminal.binding(), err)) unreachable else |cause| cause;
         const declined = if (claimed) |saved| !saved else |_| false;
         if (declined) {
             terminal.input = .{ .model = .{ .binding = claim.binding, .failure = claim.failure, .disposition = claim.disposition, .faults = claim.faults } };

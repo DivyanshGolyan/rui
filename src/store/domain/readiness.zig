@@ -343,7 +343,7 @@ pub const Ready = struct {
     rebuilds: u64 = 0,
     covered: ?change_ring.Touched = null,
     held: bool = false,
-    left: std.AutoHashMapUnmanaged(change_ring.Id, ?ready_set.Readiness) = .empty,
+    left: ready_set.LeftOut = .empty,
 
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
@@ -520,6 +520,14 @@ pub const Ready = struct {
         return caught_up and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
+    pub fn leftOut(ready: *const Ready) *const ready_set.LeftOut {
+        return &ready.left;
+    }
+
+    pub fn leavesAnyOut(ready: *const Ready) bool {
+        return ready.left.count() != 0;
+    }
+
     pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {
         ready.left.put(allocator, session, ready.set.heldRow(session)) catch return ready.distrust();
         ready.set.apply(allocator, session, null) catch return ready.distrust();
@@ -540,7 +548,7 @@ pub const Ready = struct {
 
     pub fn matchesSurvey(ready: *const Ready) bool {
         comptime std.debug.assert(@import("builtin").is_test);
-        return ready.trusted() and ready.left.count() == 0;
+        return ready.trusted() and !ready.leavesAnyOut();
     }
 
     pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {

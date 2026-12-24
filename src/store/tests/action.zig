@@ -4209,3 +4209,36 @@ test "L1 a core call's arguments read through readCoreArguments and decodeAgentM
         }
     }.run);
 }
+
+test "a damaged Session's message decline is left out and other core work is still selected" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            inline for (.{ "damaged", "healthy" }) |label| {
+                const session = try configureTestSessionAsk(&storage, label ++ "-config");
+                try submitTestMessage(&storage, &tmp, label ++ "-input", label ++ "-input", session.slice(), "run");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleTwoActionsForTesting(&storage, &tmp, binding, label ++ "-calls");
+                try submitTestMessage(&storage, &tmp, label ++ "-next", label ++ "-next", session.slice(), "new instructions");
+            }
+            _ = try storage.dispatchWork(false, .fromFree(2, true));
+            const first = (try storage.nextCoreWork(.fromFree(2, true))).?.auto_deny;
+            var decline: protocol.PermissionDecisionCommand = .{ .session = first.session, .action_id = first.action_id };
+            try decline.key.set("damaged-decline");
+            try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{first.session.slice()});
+
+            try std.testing.expect(storage.declineForMessage(&decline, .{}) == .session_damaged);
+            try storage.leaveDamaged(first.session.slice()[0..@sizeOf(change_ring.Id)].*, "Message approval decline");
+            try std.testing.expect(!storage.isFenced());
+            for (0..3) |_| {
+                _ = try storage.dispatchWork(false, .fromFree(2, true));
+                const next = (try storage.nextCoreWork(.fromFree(2, true))).?.auto_deny;
+                try std.testing.expect(!std.mem.eql(u8, next.session.slice(), first.session.slice()));
+            }
+        }
+    }.run);
+}

@@ -1163,10 +1163,6 @@ pub const PageQuery = struct {
         content: ContentRead,
     };
 
-    pub fn storeWideDamage(t: *const PageQuery) bool {
-        return t.question == .content or t.question == .message_part;
-    }
-
     pub fn step(t: *PageQuery, r: *transition.Round(PageQuery), ran: ?rounds.At) !transition.Next(PageQuery) {
         const view = t.view;
         switch (t.question) {

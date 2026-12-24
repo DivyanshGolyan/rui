@@ -1570,8 +1570,8 @@ test "historical compound Cursor certifies complete manifests before yielding an
                 }
                 try view.page.openMessage(input);
                 if (damage != .none) {
-                    try std.testing.expectError(error.CorruptStore, view.nextMessagePart());
-                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expectError(error.SessionDamaged, view.nextMessagePart());
+                    try std.testing.expect(!storage.isFenced());
                     continue;
                 }
                 var ordinal: usize = 0;

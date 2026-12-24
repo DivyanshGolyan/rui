@@ -501,6 +501,10 @@ pub const Lifecycle = struct {
 
     pub fn storeFailure(self: *Lifecycle, store: *store_module.Store, phase: []const u8, err: anyerror) void {
         _ = store;
+        if (err == error.SessionDamaged) {
+            stderr.print("rui: {s} dropped work for a damaged Session\n", .{phase});
+            return;
+        }
         self.fenceDispatch(phase, err);
     }
 

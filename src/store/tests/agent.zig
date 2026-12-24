@@ -137,8 +137,8 @@ test "core_tools start_agent persists optional borrowed spec content" {
             const after_compaction = (try storage.modelConnectionChoice(parent.slice(), "model-a")).?;
             try std.testing.expectEqualStrings("openai", after_compaction.slice());
             const child = (try store_core.readSessionForTesting(&storage, capture.child.slice())).?;
-            const instructions = try testingContentReference(&storage, @intCast(child.instructions_id.?));
-            const schema = try testingContentReference(&storage, @intCast(child.output_schema_id.?));
+            const instructions = try testingContentReference(&storage, child.instructions_id.?);
+            const schema = try testingContentReference(&storage, child.output_schema_id.?);
             try std.testing.expectEqual(@as(u64, "Persist these instructions".len), instructions.length);
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("Persist these instructions"), &instructions.digest);
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"type\":\"object\"}"), &schema.digest);
