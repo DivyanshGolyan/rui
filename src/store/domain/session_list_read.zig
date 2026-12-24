@@ -346,15 +346,24 @@ const ArchivedPage = struct {
     }
 };
 
+const unreadable_first: session_list.FirstMessage = .{ .position = 1, .admission = 1, .admitted_at = 1, .sender = null, .content = .unavailable };
+
 fn withoutPreview(row: anytype) bool {
     if (!row.before_preview) return false;
-    row.first_admission = null;
+    row.first_admission = .of(unreadable_first.admission);
+    row.first_content_ref = null;
     return true;
+}
+
+fn listedFirst(row: anytype) ?session_list.FirstMessage {
+    const first = (report_domain.firstMessage(row) catch return unreadable_first) orelse return null;
+    if (first.sender) |*sender| if (!session_id.valid(sender.slice())) return unreadable_first;
+    return first;
 }
 
 fn firstPrefix(blob: ?*const rsql.Blob(session_list.max_first_prefix_bytes)) ?[]const u8 {
     const bytes = utf8_validation.completePrefix((blob orelse return null).slice());
-    return if (bytes.len == 0) null else bytes;
+    return if (bytes.len == 0 or !std.unicode.utf8ValidateSlice(bytes)) null else bytes;
 }
 
 fn queueWindow(a: anytype, window: session_list.ArchivedWindow, page: *ArchivedPage) void {
@@ -391,14 +400,15 @@ fn settleWindow(a: anytype, window: session_list.ArchivedWindow, page: *Archived
     page.more_above = if (newest) window.cursor == .below else more;
     if (!newest) std.mem.reverse(ArchivedRow, page.held());
     for (page.held(), page.shown[0..page.count]) |*row, *shown| {
-        const first = report_domain.firstMessage(row) catch null;
+        const first = listedFirst(row);
+        const readable = if (first) |found| found.content == .value else false;
         shown.* = .{
             .reference = row.session_ref.slice(),
             .archive_seq = row.archive_seq.get(),
             .stopped_at = row.stopped_at.?.get(),
             .label = if (row.label) |*label| label.slice() else null,
             .first = first,
-            .first_prefix = if (first == null) null else firstPrefix(if (row.first_prefix) |*prefix| prefix else null),
+            .first_prefix = if (!readable) null else firstPrefix(if (row.first_prefix) |*prefix| prefix else null),
         };
     }
     return false;
@@ -1030,9 +1040,9 @@ fn rowValues(reference: *const change_ring.Id, read: *const WorkRead, rollup: *c
     if ((if (row.first_awaiting_action) |id| id.get() else null) != work.first_action) return error.CorruptStore;
     const permission_mode = try configuration_domain.permissionMode(row.permission_mode);
     const end = row.next_position.get() - 1;
-    var first_message = report_domain.firstMessage(row) catch null;
+    var first_message = listedFirst(row);
     if (first_message) |first| {
-        if (first.position > end or (first.sender == null and row.from_person_at == null)) first_message = null;
+        if (first.position > end or (first.sender == null and row.from_person_at == null)) first_message = unreadable_first;
     }
     const clock = try stateChangeAt(.of(row), read, work);
     const values: session_list.Row = .{
