@@ -410,20 +410,23 @@ test "store.mysql a serving observation takes a second trip only for a Session o
     var storage: Store = undefined;
     try store_testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = 2 });
     defer storage.close() catch unreachable;
-    const keys = [_][]const u8{ "observe-lane-zero", "observe-lane-one" };
+    var keys: [16][16]u8 = undefined;
     var sessions: [keys.len]protocol.Bounded(protocol.max_session_bytes) = undefined;
-    for (keys, &sessions, 0..) |key, *session, home| session.* = try store_testing.configureTestSessionHomedOn(&storage, @intCast(home), 2, key);
+    for (&keys, &sessions, 0..) |*key, *session, index| session.* = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(key, "observe-lane-{d:0>3}", .{index}));
     var serving: Serving = .{};
     try serving.attach(&storage);
     defer serving.detach();
-    for (keys, &sessions) |key, *session| {
+    var seen: std.StaticBitSet(3) = .initEmpty();
+    for (&keys, &sessions) |*key, *session| {
         var reader: Reader = .{ .storage = &storage, .key = key };
         const trips: usize = if (storage.bindRoot(key) == storage.bindToRef(session.slice())) 1 else 2;
         try std.testing.expectEqual(trips, try reader.serve(&serving));
+        seen.set(trips);
         const full = &reader.observed.full;
         try std.testing.expect(full.observation.status == .accepted);
         try std.testing.expectEqualSlices(u8, session.slice(), &full.token.?.session);
     }
+    try std.testing.expectEqual(2, seen.count());
 }
 
 test "activity since sibling commit preserves end and own commit returns new items" {

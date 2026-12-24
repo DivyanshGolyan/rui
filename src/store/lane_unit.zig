@@ -1995,7 +1995,7 @@ fn heldSync(lost: bool) !void {
     var storage: Store = undefined;
     try testing.testingSqliteStore(&storage, &tmp, io);
     defer storage.close() catch unreachable;
-    _ = try testing.configureTestSession(&storage, "warm");
+    const warm = try testing.configureTestSession(&storage, "warm");
     try storage.settle();
     var wake = try Wake.init();
     defer wake.deinit();
@@ -2036,7 +2036,7 @@ fn heldSync(lost: bool) !void {
     try std.testing.expect(unit.idle() and create.loan.returned() and reply == .accepted);
     try std.testing.expect(unit.receive(false) and unit.advance());
     try std.testing.expect(exists.loan.returned() and exists.query.exists.saved != null);
-    const ticket = try storage.durableTicketFor(&testing.sessionOf(&storage, "warm"), false);
+    const ticket = try storage.durableTicketFor(warm.slice()[0..@import("../change_ring.zig").id_bytes], false);
     try std.testing.expectEqual(core.TicketState.pending, storage.ticketState(ticket));
     var client: Waiting = .{ .loan = &create.loan, .io = io };
     const thread = try std.Thread.spawn(.{}, Waiting.run, .{&client});

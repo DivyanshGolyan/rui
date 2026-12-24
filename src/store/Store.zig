@@ -4915,7 +4915,7 @@ pub const LaneLoan = struct {
     sequence: u64 = 0,
     done: std.Io.Event = .unset,
     result: anyerror!void = error.StoreFenced,
-    unsynced: ?struct { syncer: *Syncer, serial: Syncer.Serial } = null,
+    unsynced: ?struct { syncer: *Syncer, serial: Serial } = null,
     command_key: ?*const fn (*const LaneLoan) []const u8 = null,
 
     const Order = union(enum) {
