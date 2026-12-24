@@ -57,6 +57,7 @@ pub fn Reply(comptime Capture: type) type {
                 .label = values.label,
                 .first = if (values.first) |first| .fromCore(first) else null,
                 .first_prefix = values.first_prefix,
+                .unreadable = values.unreadable,
             };
             if (reply.rows != 0) try reply.capture.append(",");
             try appendShape(reply.capture, .{protocol.Hole{ .json = protocol.ArchivedRow.Fields }}, .{&fields});
@@ -67,9 +68,9 @@ pub fn Reply(comptime Capture: type) type {
             const shapes = protocol.session_list_reply;
             switch (values) {
                 .window => |window| try appendShape(reply.capture, shapes.window_tail, .{ session_list.ListDelta.window, window.since, window.first, window.last, window.more_above, window.more_below }),
-                .full => |full| try appendShape(reply.capture, shapes.full_tail, .{ session_list.ListDelta.full, full.since, full.after, full.ceiling }),
-                .changed => |changed| try appendShape(reply.capture, shapes.changed_tail, .{ session_list.ListDelta.changed, changed.since, changed.through, changed.after_reference }),
-                .last => |last| try appendShape(reply.capture, shapes.last_tail, .{ last.delta, last.since }),
+                .full => |full| try appendShape(reply.capture, shapes.full_tail, .{ protocol.LeftOutJson{ .references = full.left_out }, session_list.ListDelta.full, full.since, full.after, full.ceiling }),
+                .changed => |changed| try appendShape(reply.capture, shapes.changed_tail, .{ protocol.LeftOutJson{ .references = &.{} }, session_list.ListDelta.changed, changed.since, changed.through, changed.after_reference }),
+                .last => |last| try appendShape(reply.capture, shapes.last_tail, .{ protocol.LeftOutJson{ .references = last.left_out }, last.delta, last.since }),
             }
             std.debug.assert(reply.capture.length + reply.capture.buffered <= shapes.max_bytes);
         }
