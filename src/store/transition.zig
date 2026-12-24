@@ -916,7 +916,7 @@ fn PlanDeferred(comptime T: type) type {
 
 fn PlanAnswer(comptime T: type) type {
     return struct {
-        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: (T.Failure || PlanGuards(T) || error{ InvalidSession, StatementFailed, ValueRefused, TooManyLookupKeys }) },
+        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: (T.Failure || PlanGuards(T) || error{ InvalidSession, SessionPositionExhausted, StatementFailed, ValueRefused, TooManyLookupKeys }) },
         effect: ?T.Effect = null,
     };
 }
@@ -1407,7 +1407,7 @@ pub fn Plan(comptime T: type) type {
             }
 
             fn failed(r: *Resumable, err: Error) ?(Error!Selection) {
-                return r.abandon(err, statementRefused(err) or err == error.CorruptStore or store_core.Ordinary.contains(Guards, err));
+                return r.abandon(err, statementRefused(err) or err == error.CorruptStore or err == error.SessionPositionExhausted or store_core.Ordinary.contains(Guards, err));
             }
 
             fn abandon(r: *Resumable, err: Error, retryable: bool) ?(Error!Selection) {
