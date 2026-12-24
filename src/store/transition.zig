@@ -4,6 +4,7 @@ const round_order = @import("round_order.zig");
 const store_core = @import("Store.zig");
 const ReconcileSet = @import("domain/session_obligation.zig").ReconcileSet;
 const store_access = @import("access.zig");
+const statementRefused = @import("engine.zig").statementRefused;
 const Lane = store_core.Lane;
 const ContentCopy = @import("domain/content.zig").ContentCopy;
 const Faults = store_core.Faults;
@@ -816,7 +817,10 @@ pub fn Run(comptime T: type) type {
 }
 
 fn named(comptime T: type, at: T.rounds.At, err: anytype, access: anytype) (@TypeOf(err) || T.rounds.Error) {
-    if (err == error.StatementFailed) if (T.rounds.failed(at, access)) |failed| return failed;
+    if (statementRefused(err)) if (T.rounds.failed(at, access)) |failed| {
+        if (err == error.ValueRefused and !(@hasDecl(T, "Ordinary") and store_core.Ordinary.contains(T.Ordinary, failed))) return err;
+        return failed;
+    };
     return err;
 }
 
@@ -912,9 +916,23 @@ fn PlanDeferred(comptime T: type) type {
 
 fn PlanAnswer(comptime T: type) type {
     return struct {
-        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: (T.Failure || PlanGuards(T) || error{ InvalidSession, StatementFailed, TooManyLookupKeys }) },
+        const Failed = T.Failure || PlanGuards(T) || error{ CorruptStore, InvalidSession, SessionPositionExhausted, StatementFailed, ValueRefused, TooManyLookupKeys };
+        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: Failed },
         effect: ?T.Effect = null,
     };
+}
+
+fn retriedFailure(comptime Failed: type, err: anyerror) Failed {
+    return if (store_core.Ordinary.contains(Failed, err)) @errorCast(err) else error.CorruptStore;
+}
+
+test "a retried failure its answer cannot name is the Session's damage" {
+    const Failed = error{ CorruptStore, StatementFailed };
+    try std.testing.expectEqual(error.StatementFailed, retriedFailure(Failed, error.StatementFailed));
+    for ([_]anyerror{ error.ColumnRuleRefused, error.IntegerOutOfRange, error.SelectionChanged, error.CorruptStore }) |err| {
+        try std.testing.expect(store_core.sessionDamaged(store_core.Ordinary.none, err));
+        try std.testing.expectEqual(error.CorruptStore, retriedFailure(Failed, err));
+    }
 }
 
 fn PlanWaiting(comptime Refusal: type) type {
@@ -1365,7 +1383,7 @@ pub fn Plan(comptime T: type) type {
                         const refused = r.waiting.commit.shape == .refused;
                         const result = r.writer.receiveCommit(&r.waiting.commit, &r.survey, r.follow.unsent());
                         r.waiting.on(.received);
-                        result catch |err| return r.abandon(err, refused and err == error.StatementFailed);
+                        result catch |err| return r.abandon(err, refused and statementRefused(err));
                         if (comptime @hasDecl(T, "follow")) T.followed(r.follow.read, &r.plan.answers[0]);
                         return r.scatter();
                     },
@@ -1403,7 +1421,7 @@ pub fn Plan(comptime T: type) type {
             }
 
             fn failed(r: *Resumable, err: Error) ?(Error!Selection) {
-                return r.abandon(err, err == error.StatementFailed or store_core.Ordinary.contains(Guards, err));
+                return r.abandon(err, statementRefused(err) or store_core.sessionDamaged(store_core.Ordinary.none, err) or store_core.Ordinary.contains(Guards, err));
             }
 
             fn abandon(r: *Resumable, err: Error, retryable: bool) ?(Error!Selection) {
@@ -1432,7 +1450,7 @@ pub fn Plan(comptime T: type) type {
                     r.attempt = 1;
                     return null;
                 }
-                r.answers[selected.indices[0]] = .{ .verdict = .{ .failed = @errorCast(err) } };
+                r.answers[selected.indices[0]] = .{ .verdict = .{ .failed = retriedFailure(Answer.Failed, err) } };
                 return selected;
             }
 

@@ -245,7 +245,7 @@ test "creation mail abort wins the create watermark and retains both names" {
     }.run);
 }
 
-test "creation mail F fences a changed claim and cleans up a replaced caller without resolving it" {
+test "creation mail F refuses a changed claim and cleans up a replaced caller without resolving it" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             try mailCreation(case, .attached_agent, .wrong_claim);
@@ -355,8 +355,8 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_received WHERE through_id=?1", .{posted.id}));
     if (scenario == .wrong_claim) {
         try testing.exec(&storage, "UPDATE action_operation SET peer_outbox_id=peer_outbox_id+1", .{});
-        try std.testing.expectError(error.CorruptStore, driver.deliver(&hook, false, .{}));
-        try std.testing.expect(storage.isFenced() and hook.result == null);
+        try std.testing.expectError(error.SessionDamaged, driver.deliver(&hook, false, .{}));
+        try std.testing.expect(!storage.isFenced() and hook.result == null);
         return;
     }
     if (scenario == .gone) {
@@ -398,6 +398,37 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
         try std.testing.expect(!result.message.replayed and result.message.content == .parts);
         try std.testing.expectEqual(result.message.admission_id, try count(&storage, "SELECT admission_id FROM admission WHERE session_ref=?1", .{child}));
     }
+}
+
+test "a creation whose frame cannot be read is left out, and another chat's mail is delivered" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store.Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try Ref.from((try testing.configureTestSession(&storage, "parent")).slice());
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            const from = try fixtures.configurePeerSender(&storage, "sender");
+            var spec = try fixtures.testingAgentSpec(&.{}, "ask");
+            spec.parent.state = .value;
+            try spec.parent.value.set(parent.slice());
+            const command: wire.ConfigureCommand = .{ .configuration = spec, .key = try .from("too-large") };
+            const input: Submission = .{ .parent = parent, .source = .configure, .key = command.key.slice(), .digest = command.semanticDigest() };
+            var reply: client_reply.ConfigureReply = undefined;
+            _ = try input.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .preset = null, .initial_skills = null, .reload_capture = null, .allocator = std.testing.allocator, .committed = null, .reply = &reply, .receipt = null });
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{.{ .id = healthy.slice(), .text = "one" }});
+            try std.testing.expect(try storage.sendAgentMessage(first, healthy.slice(), .{}) == .queued);
+            const frame = try testing.queryU64(&storage, "SELECT content_id FROM session_mail WHERE kind='create'", .{});
+            try testing.handDelete(&storage, "UPDATE content SET byte_length=1048576 WHERE content_id=?1", .{frame});
+            for (0..8) |_| {
+                if (!try storage.pollCapturedForTesting(null, .{})) break;
+            } else return error.MailNeverSettled;
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+        }
+    }.run);
 }
 
 test "creation mail C rollback preserves the request and spends no publication" {

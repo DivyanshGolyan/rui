@@ -747,7 +747,7 @@ pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.
 
 pub const work_rows_source = workRowsSource();
 fn workRowsSource() []const u8 {
-    return "SELECT work_session.session_ref AS work_ref," ++ workColumns() ++ " FROM session work_session " ++ work_joins ++
+    return "SELECT work_session.session_ref AS work_ref," ++ workColumns() ++ " FROM session work_session @mysql_primary(session_ref) " ++ work_joins ++
         "WHERE work_session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
 }
 pub const work_rows = rsql.Read(.{
@@ -1707,7 +1707,7 @@ pub noinline fn readRun(a: *EdgeReadAccess, comptime Ls: anytype, session_ref: [
 }
 
 fn runFailure(a: *const EdgeReadAccess, comptime Ls: anytype, comptime Watcher: type, lists: *RunState(Ls, Watcher), current: usize, err: RunError(Ls, Watcher)) RunError(Ls, Watcher) {
-    if (err != error.StatementFailed) return err;
+    if (!store_access.statementRefused(err)) return err;
     var failed: ?usize = null;
     inline for (Ls, 0..) |L, i| if (failed == null and i >= current and lists[i].status.queued) {
         if (a.failedOn(L.S) or failedOnFirst(a, L)) failed = i;

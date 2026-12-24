@@ -276,38 +276,100 @@ test "only the final model attempt exposes its public decoder diagnostic" {
     }.run);
 }
 
+test "a due retry whose call contradicts itself is left out, and another chat's retry starts" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
+            defer storage.close() catch {};
+            const damage: [:0]const u8 = "UPDATE model_call SET resolved_at=1 WHERE operation_id<>?1";
+            if (store_testing.refusesDamage(&storage, damage)) return;
+            var last: @import("../../attempt.zig").AttemptBinding = undefined;
+            inline for (.{ "damaged", "healthy" }) |name| {
+                const session = try configureTestSession(&storage, name);
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-message", session.slice(), "retry");
+                last = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(last, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = retry_policy.default_waits_ms } }, .{});
+                if (std.mem.eql(u8, name, "damaged")) try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{last.operation_id});
+            }
+            storage.testing_head_oracle = false;
+            try store_testing.handDelete(&storage, damage, .{last.operation_id});
+            const lane = &storage.lanes()[0];
+            lane.ready.distrust();
+            var wake = try @import("../../DispatchWake.zig").init();
+            defer wake.deinit();
+            var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            var admitted: usize = 0;
+            for (0..16) |_| {
+                if (!lane.current()) {
+                    _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
+                    while (!unit.advance()) unit.awaitForTesting();
+                    try unit.completion().survey;
+                }
+                const reach = unit.retryReach(std.math.maxInt(i64), false) orelse break;
+                if (!try unit.submit(.{ .retry = .{ .now_ms = std.math.maxInt(i64), .reach = reach, .active = .empty(), .faults = .{} } })) break;
+                while (!unit.advance()) unit.awaitForTesting();
+                const completed = unit.completion().admission;
+                _ = try completed.result;
+                for (completed.saved) |answer| {
+                    try std.testing.expectEqual(last.operation_id, answer.permit.binding.operation_id);
+                    lane.finishAttempt(.of(answer.permit.binding), null);
+                    admitted += 1;
+                }
+            } else return error.DispatchNeverSettled;
+            try std.testing.expectEqual(retry_policy.maximum_attempts - 1, admitted);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "exhausted retry recovery skips a damaged Session and ends another Session's call" {
     const shared = @import("../tests.zig");
+    const Oracle = @import("../domain/session_facts.zig").HeadOracle;
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             inline for (.{
+                "UPDATE session SET provider='' WHERE session_ref=?1",
+                "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
                 "UPDATE session_state SET open_turn_id=0,open_call_id=0 WHERE session_ref=?1",
+                "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
                 "DELETE FROM session WHERE session_ref=?1",
                 "DELETE FROM turn WHERE session_ref=?1",
-                "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
-            }) |damage| {
-                errdefer std.debug.print("damage: {s}\n", .{damage});
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                var sessions: [2]@import("../../change_ring.zig").Id = undefined;
-                const lanes: u8 = @intCast(storage.lanes().len);
-                inline for (.{ "damaged", "healthy" }, .{ 0, lanes - 1 }, &sessions) |name, home, *id| {
-                    const session = try store_testing.configureTestSessionHomedOn(&storage, home, lanes, name);
-                    id.* = session.slice()[0..id.len].*;
-                    try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-message", id, "lost");
-                    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                    try std.testing.expect(try storage.claimModelAuthRefresh(binding));
-                    for (1..retry_policy.maximum_attempts) |_| _ = (try shared.admitRetryForTesting(&storage)).?;
-                }
-                try store_testing.handDelete(&storage, damage, .{&sessions[0]});
-                try std.testing.expect(try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
-                try std.testing.expect(!try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
-                try std.testing.expect(!storage.isFenced());
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='retry_exhausted'", .{&sessions[1]}));
+            }) |damage| try check(case, damage);
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8) !void {
+            errdefer std.debug.print("damage: {s}\n", .{damage});
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (store_testing.refusesDamage(&storage, damage)) return;
+            var sessions: [2]@import("../../change_ring.zig").Id = undefined;
+            const lanes: u8 = @intCast(storage.lanes().len);
+            inline for (.{ "damaged", "healthy" }, .{ 0, lanes - 1 }, &sessions) |name, home, *id| {
+                const session = try store_testing.configureTestSessionHomedOn(&storage, home, lanes, name);
+                id.* = session.slice()[0..id.len].*;
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-message", id, "lost");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try std.testing.expect(try storage.claimModelAuthRefresh(binding));
+                for (1..retry_policy.maximum_attempts) |_| _ = (try shared.admitRetryForTesting(&storage)).?;
             }
+            Oracle.damaged = sessions[0];
+            defer Oracle.damaged = null;
+            try store_testing.handDelete(&storage, damage, .{&sessions[0]});
+            try std.testing.expect(try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
+            try std.testing.expect(!try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='retry_exhausted'", .{&sessions[1]}));
         }
     }.run);
 }

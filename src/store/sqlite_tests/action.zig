@@ -296,11 +296,7 @@ test "local Action execution validates descriptors before runner binding" {
                     var input: ActionExecutionInput = undefined;
                     const admitted = storage.admitNextBash(.fromFree(1, false), 300_000, .{}, &input);
                     switch (damage) {
-                        .arguments, .call_id => {
-                            try std.testing.expectError(error.CorruptStore, admitted);
-                            try std.testing.expect(storage.isFenced());
-                        },
-                        .name => {
+                        .arguments, .name, .call_id => {
                             try std.testing.expect((try admitted) == null);
                             try std.testing.expect(!storage.isFenced());
                         },

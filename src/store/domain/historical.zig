@@ -1386,6 +1386,7 @@ const sealed_session = rsql.Write(.{
 });
 
 pub const RecordSeal = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{});
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;

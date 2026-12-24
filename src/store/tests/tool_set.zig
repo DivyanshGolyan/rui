@@ -685,7 +685,7 @@ test "tool membership settlement covers builtin provider MCP withdrawn unknown a
     }.run);
 }
 
-test "tool membership settlement fences an offered nonbuiltin with a corrupt owner" {
+test "tool membership settlement answers SessionDamaged for an offered nonbuiltin with a corrupt owner" {
     try store_testing.forEachEngine(struct {
         fn run(engine: *store_testing.Case) !void {
             var digests: [membership_records.len][32]u8 = undefined;
@@ -702,8 +702,8 @@ test "tool membership settlement fences an offered nonbuiltin with a corrupt own
                 var detail: [64]u8 = undefined;
                 try store_testing.exec(&storage, "UPDATE tool_set SET detail=?1", .{try std.fmt.bufPrint(&detail, "{{\"{s}\":[\"fetch_page\"]}}", .{owner})});
                 const calls = [_]TestingCall{membershipCall("fetch_page")};
-                try std.testing.expectError(error.CorruptStore, settleCallsForTesting(&storage, &tmp, binding, "membership-corrupt", &calls));
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectError(error.SessionDamaged, settleCallsForTesting(&storage, &tmp, binding, "membership-corrupt", &calls));
+                try std.testing.expect(!storage.isFenced());
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
             }

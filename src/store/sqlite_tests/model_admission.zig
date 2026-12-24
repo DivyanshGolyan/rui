@@ -221,7 +221,7 @@ fn markContinuation(storage: *Store, session: []const u8) !void {
     try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&buffer, "UPDATE session_state SET turn_continues=1,detail=replace(detail,'\"continues\":false','\"continues\":true') WHERE session_ref='{s}'", .{session}, 0));
 }
 
-test "a Host's first survey reads every open Turn's continuation marker" {
+test "a Host's first survey leaves out an open Turn marked to continue too early" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -229,8 +229,9 @@ test "a Host's first survey reads every open Turn's continuation marker" {
     defer storage.close() catch unreachable;
     const sessions = try twoOpenTurns(&storage, &tmp);
     try markContinuation(&storage, sessions[0].slice());
-    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
-    try std.testing.expect(storage.isFenced());
+    const work = try storage.dispatchWork(false, survey_capacity);
+    try std.testing.expect(!work.message and !work.tool_continuation);
+    try std.testing.expect(!storage.isFenced());
 }
 
 test "tool continuation selection walks only open Turns, never closed history" {
@@ -974,14 +975,13 @@ test "model admission work excludes usage-covered accepted tool and instruction 
     try std.testing.expect(bounded);
 }
 
-test "admission fails before COMMIT when a counted write changes other than its selection's rows" {
-    const Case = struct { trigger: [:0]const u8, expected: anyerror };
-    for ([_]Case{
-        .{ .trigger = "CREATE TEMP TRIGGER move_head AFTER INSERT ON main.turn BEGIN UPDATE session_state SET next_position=next_position+1 WHERE session_ref=NEW.session_ref; END", .expected = error.SetCountMiss },
-        .{ .trigger = "CREATE TEMP TRIGGER skip_bind BEFORE UPDATE OF turn_id ON main.admission BEGIN SELECT RAISE(IGNORE); END", .expected = error.SelectionChanged },
-        .{ .trigger = "CREATE TEMP TRIGGER skip_message BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=1 BEGIN SELECT RAISE(IGNORE); END", .expected = error.ProjectionFailed },
-        .{ .trigger = "CREATE TEMP TRIGGER skip_instruction BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=2 BEGIN SELECT RAISE(IGNORE); END", .expected = error.InstructionSelectionFailed },
-    }) |case| {
+test "admission writes nothing and leaves the chat out when a counted write changes other than its selection's rows" {
+    for ([_][:0]const u8{
+        "CREATE TEMP TRIGGER move_head AFTER INSERT ON main.turn BEGIN UPDATE session_state SET next_position=next_position+1 WHERE session_ref=NEW.session_ref; END",
+        "CREATE TEMP TRIGGER skip_bind BEFORE UPDATE OF turn_id ON main.admission BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TEMP TRIGGER skip_message BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=1 BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TEMP TRIGGER skip_instruction BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=2 BEGIN SELECT RAISE(IGNORE); END",
+    }) |trigger| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -996,38 +996,13 @@ test "admission fails before COMMIT when a counted write changes other than its 
         try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
         try submitTestMessage(&storage, &tmp, "counted-admission-input", "counted-admission-message", session.slice(), "work");
         try sqlite.setLimit(storage.sqliteDatabase(), c.SQLITE_LIMIT_TRIGGER_DEPTH, 2);
-        try sqlite.exec(storage.sqliteDatabase(), case.trigger);
-        try std.testing.expectError(case.expected, storage.admitModelAttempt(.message, .{}));
-        try std.testing.expect(storage.isFenced());
+        try sqlite.exec(storage.sqliteDatabase(), trigger);
+        try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
+        try std.testing.expect(!storage.isFenced());
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NOT NULL", .{}));
-    }
-}
-
-test "the dispatch work read answers main's names for its idle checks' failed steps" {
-    const statements = model_admission_domain.idle_statements;
-    inline for (.{
-        .{ statements[0].sql, error.TurnReadFailed },
-        .{ statements[1].sql, error.CallReadFailed },
-        .{ statements[2].sql, error.CallReadFailed },
-    }) |case| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: Store = undefined;
-        try testingStore(&storage, &tmp, std.testing.io);
-        defer storage.close() catch unreachable;
-        const session = try configureTestSessionAsk(&storage, "idle-names");
-        try submitTestMessage(&storage, &tmp, "idle-names-input", "idle-names-message", session.slice(), "start");
-        const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-        try settleTwoActionsForTesting(&storage, &tmp, first, "idle-names");
-        var fault: TestingStatementFault = .{ .sql = case[0] };
-        fault.arm(storage.sqliteDatabase());
-        defer fault.disarm(storage.sqliteDatabase());
-        try std.testing.expectError(case[1], storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-        try std.testing.expect(fault.failed > 0);
-        try std.testing.expect(storage.isFenced());
     }
 }
 

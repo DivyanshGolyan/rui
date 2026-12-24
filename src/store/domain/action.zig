@@ -283,7 +283,7 @@ pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane)
         "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
 }
 
-pub const ready_call_from_sql = "FROM action_operation action @index(action_operation_open) JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+pub const ready_call_from_sql = "FROM action_operation action @index(action_operation_open) JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=action.session_ref " ++
     "JOIN turn active ON active.turn_id=operation.turn_id " ++
     "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
     content_domain.Field.join("arguments", "tool_call.arguments_content_id");
@@ -318,6 +318,7 @@ const CertifiedReadyRow = struct {
     arguments_gone: bool,
     calling_connection: connection_name,
     calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
+    permitted: bool,
     arguments_content: ?rsql.Positive,
     arguments_form: ?u8,
     consistent: bool,
@@ -339,6 +340,7 @@ const BashReadyRow = struct {
     turn_id: rsql.Positive,
     head: rsql.SessionHead,
     bash_timeout_override_ms: ?rsql.Positive,
+    permitted: bool,
     workspace: *Bounded(workspace_path.max_bytes),
     message_cutoff: u64,
     arguments_content: ?rsql.Positive,
@@ -379,6 +381,8 @@ fn ReadyRead(comptime query: ReadyQuery, comptime Args: type, comptime Row: type
     });
 }
 
+const permission_join = "LEFT JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision ";
+
 const Certified = enum { plain, certified };
 
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime certified: Certified) type {
@@ -386,10 +390,10 @@ fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, compti
         .key = "action.action_id",
         .fields = "action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++
             " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++
-            if (certified == .certified) ",arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) else "",
+            if (certified == .certified) ",permission.revision IS NOT NULL AS permitted,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) else "",
         .source = "action_operation action" ++ from,
         .offer = "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++ callOfferJoinsSql("operation") ++
-            if (certified == .certified) content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") else "",
+            if (certified == .certified) permission_join ++ content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") else "",
         .scope = scope,
         .guard = offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " ORDER BY action.action_id LIMIT 1",
     }, Args, if (certified == .certified) CertifiedReadyRow else ReadyActionRow, .optional);
@@ -512,6 +516,7 @@ pub const CoreSelection = struct {
     pub fn selected(selection: *const CoreSelection, comptime runner: tool_defs.Runner) !(if (runner == .core) ?CoreWork else ?ReadyAction) {
         if (runner == .core) return coreWork(selection);
         const found = if (selection.ready) |*row| row else return null;
+        if (!found.permitted) return error.CorruptStore;
         return if (found.runner == runner and !found.arguments_gone) readyAction(found) else null;
     }
 };
@@ -531,6 +536,7 @@ fn certifiedArguments(found: anytype) error{CorruptStore}!content_domain.StoredC
 fn coreWork(selection: *const CoreSelection) !?CoreWork {
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
+    if (!found.permitted) return error.CorruptStore;
     if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };
     return switch (found.runner) {
         .bash => null,
@@ -647,10 +653,6 @@ pub const RecoveryPage = struct {
         return if (page.left) |left| left.contains(session) else false;
     }
 
-    pub fn unreadable(page: *RecoveryPage, id: u64) void {
-        _ = page.accepts(@splat(0), id);
-    }
-
     pub fn limit(page: *const RecoveryPage) u64 {
         return if (page.mode == .recheck) 1 else width;
     }
@@ -664,6 +666,10 @@ pub const RecoveryPage = struct {
             .discover => false,
             .recheck => |wanted| std.meta.eql(item, wanted),
         };
+    }
+
+    pub fn unreadable(page: *RecoveryPage, id: u64) void {
+        _ = page.accepts(@splat(0), id);
     }
 
     pub fn passChosen(page: *RecoveryPage) void {
@@ -820,10 +826,10 @@ pub const BashOffer = struct {
     }
 };
 
-const local_fields = "action.bash_timeout_override_ms,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+const local_fields = "action.bash_timeout_override_ms,permission.revision IS NOT NULL AS permitted,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
     reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" });
 const local_offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
-    "JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision " ++
+    permission_join ++
     content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id");
 
 pub const AdmitNextBash = struct {
@@ -871,6 +877,7 @@ pub const AdmitNextBash = struct {
     pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
         const work = input.capacity.workInput();
         if (!work.hasCredit() or !work.bash_open) return .declined;
+        if (!row.permitted) return .{ .failed = error.CorruptStore };
         const content = row.arguments_content orelse return .gone;
         const fields = reads_domain.certifiedFields(row) catch |err| return .{ .failed = err };
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return .{ .failed = error.CorruptStore };
@@ -1451,11 +1458,13 @@ const line_claims = rsql.Read(.{
 
 pub const held_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle,action.app_restarts_left AS restarts_left FROM action_operation action " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,held_turn.turn_id AS held_turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle,action.app_restarts_left AS restarts_left FROM action_operation action " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=action.session_ref " ++
+        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "LEFT JOIN turn held_turn ON held_turn.turn_id=operation.turn_id AND held_turn.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND (?2 IS NULL OR action.session_ref=?2) AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64, session: ?[]const u8 = null },
-    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(app_call.handle_bytes), restarts_left: ?u64 },
+    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, held_turn_id: ?rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(app_call.handle_bytes), restarts_left: ?u64 },
     .cardinality = .optional,
 });
 
@@ -1493,9 +1502,14 @@ fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.
             @setEvalBranchQuota(1_000_000);
             break :blk .ofBytes(tool_defs.Runner.app.indeterminateText(), false);
         },
-        .imported => error.CorruptStore,
-        .provider => unreachable,
+        .imported, .provider => error.CorruptStore,
     };
+}
+
+test "an interrupted call whose tool the provider runs is damage" {
+    try std.testing.expectError(error.CorruptStore, recoveryContent(.provider));
+    try std.testing.expectError(error.CorruptStore, recoveryContent(.imported));
+    _ = try recoveryContent(null);
 }
 
 fn attemptRunnerSql() []const u8 {
@@ -1524,6 +1538,12 @@ const UncertainChoice = struct {
     home: ?@import("../../store_slice.zig").Home = null,
     open: ?app_call.OpenLine = null,
     chosen: ?u64 = null,
+    decoded: HeldRow = undefined,
+
+    pub fn unreadable(choice: *UncertainChoice) bool {
+        choice.page.unreadable(choice.decoded.action_id.get());
+        return true;
+    }
 
     pub fn visit(choice: *UncertainChoice, row: *const HeldRow) bool {
         if (!choice.page.accepts(row.session.bytes, row.action_id.get())) return true;
@@ -1533,13 +1553,17 @@ const UncertainChoice = struct {
             const handle = row.sender_handle orelse return true;
             if (open.holds(handle.slice())) return true;
         }
+        if (row.session.len != change_ring.id_bytes) return true;
+        if (choice.page.skips(row.session.bytes)) return true;
         choice.chosen = row.action_id.get();
+        choice.page.chosen = .{ .session = row.session.bytes, .id = row.action_id.get() };
         return false;
     }
 };
 
 pub const RecoverUncertain = struct {
     pub const client_operation = .app_cutoff;
+    pub const answers_damaged = true;
     pub fn fromClient(t: *const RecoverUncertain) bool {
         return t.input.scope == .closed;
     }
@@ -1568,6 +1592,7 @@ pub const RecoverUncertain = struct {
         const at = ran orelse {
             const page = t.input.page;
             page.len = 0;
+            page.chosen = null;
             t.choice = .{ .active = t.input.active, .page = page };
             const limit = page.limit();
             switch (t.input.scope) {
@@ -1587,8 +1612,12 @@ pub const RecoverUncertain = struct {
                 return .{ .round = .facts };
             },
             .facts => {
-                const found = t.facts orelse return error.ActionSelectionChanged;
+                const found = t.facts orelse {
+                    if (r.discovered(&t.input.page.chosen.?.session)) |away| return .{ .done = .{ .routed = away } };
+                    return error.SessionDamaged;
+                };
                 if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
+                if (found.held_turn_id == null) return error.SessionDamaged;
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.decide(found.restarts_left);
                 if (t.cut == .offer_again) {
                     queueAction(r, found.session, action_id, facts_writer.interrupted);
@@ -1727,6 +1756,7 @@ pub const RetireOne = struct {
 };
 
 pub const ResolveSelected = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -1791,6 +1821,7 @@ pub const AdmitSelected = struct {
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
+    pub const answers_damaged = true;
 
     input: Input,
     facts: ?ReadyFacts = undefined,
@@ -1824,7 +1855,7 @@ pub const AdmitSelected = struct {
         t.sender = std.fmt.bytesToHex(random, .lower);
         const timeout = if (found.timeout_override_ms) |value| value.get() else t.input.timeout_ms;
         if (t.input.local) |local| {
-            if (!t.has_local.get()) return error.CorruptStore;
+            if (!t.has_local.get() or !t.local.permitted) return error.CorruptStore;
             local.arguments = try certifiedArguments(&t.local);
             local.execution.binding = t.binding(found);
             local.execution.session = try .from(&found.session.ref);

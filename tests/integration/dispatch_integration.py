@@ -1274,7 +1274,9 @@ def phased_message_cases(state, processes, endpoints):
                                "--session", session, timeout=remaining)["execution"], deadline)
     assert not forbidden.exists(), "denied Bash was launched"
     replay = history(json.loads(endpoint.requests[1])["input"])
-    assert replay[1:6] == first_items, replay
+    replayed_items = [first_items[0], {**calls[0], "namespace": "bash"},
+                      first_items[2], {**calls[1], "namespace": "missing-tool"}, first_items[4]]
+    assert replay[1:6] == replayed_items, replay
     assert replay[6:] == [
         {"type": "function_call_output", "call_id": "first-call", "output": "Permission denied."},
         {"type": "function_call_output", "call_id": "second-call", "output": "Unknown tool: missing-tool."},
@@ -1316,7 +1318,7 @@ def phased_message_cases(state, processes, endpoints):
     assert read_result(store, f"{label}-newer") == b"Newer answer"
     assert read_result(store, key) == "Canonical answer é".encode()
     restarted = history(json.loads(endpoint.requests[2])["input"])
-    assert restarted[1:6] == first_items, restarted
+    assert restarted[1:6] == replayed_items, restarted
     assert restarted[6:8] == replay[6:], restarted
     assert restarted[8:11] == final_items, restarted
     assert restarted[11] == {"role": "user", "content": [

@@ -1,4 +1,4 @@
-"""Run under mysql_native.py run --root ROOT -- python3 THIS --rui-1 BIN --rui-2 BIN --rui-4 BIN."""
+"""Run under mysql_native.py run --root ROOT -- python3 THIS --rui LANES BIN [--rui LANES BIN]."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import socket
 import ssl
 import subprocess
@@ -20,6 +21,7 @@ from urllib.parse import quote, urlsplit
 
 import h2_fixture
 import host_process
+import live_engines
 import model_fixture
 import os_semantics
 
@@ -32,7 +34,6 @@ FENCES = ("exhaust", "reload-error", "foreign")
 SIBLINGS = ("greeting", "backpressure")
 MULTI = SIBLINGS + ("reload-query", "reload-result")
 MOMENTS = ("before", "commit", "result", "reconnect", "acquire") + RELEASE + FENCES + MULTI
-LANES = (1, 2, 4)
 
 
 class Link:
@@ -40,6 +41,7 @@ class Link:
         self.client = client
         self.server = server
         self.lane = None
+        self.unsaved = 0
         self.connection_id = None
         self.buffers = {client: bytearray(), server: bytearray()}
 
@@ -55,6 +57,9 @@ class Link:
                 break
             yield bytes(data[:end])
             del data[:end]
+
+
+PRESSURE_BYTES = 256 * 1024
 
 
 class Cut:
@@ -104,7 +109,7 @@ class Cut:
         if self.moment != "backpressure" or self.pending is not link:
             return
         data = link.buffers[link.client]
-        if len(data) >= 4 and int.from_bytes(data[:3], "little") > 256 * 1024:
+        if len(data) >= 4 and int.from_bytes(data[:3], "little") > PRESSURE_BYTES:
             self.pending = None
             self.hold(link)
 
@@ -112,7 +117,7 @@ class Cut:
         if self.events == ["before", "acquire", "reconnect"] and sql.startswith(b"KILL "):
             session = self.predecessor.connection_id
             assert sql.startswith(f"KILL {session};".encode()), sql[:40]
-            self.exclusion = link, time.monotonic()
+            self.exclusion = link
             self.events.append(self.moment)
             if self.moment == "vanished":
                 self.mysql.sql(f"KILL {session}")
@@ -120,8 +125,7 @@ class Cut:
                 body = f"KILL {session};SELECT {session}".encode()
                 return (len(body) + 1).to_bytes(3, "little") + packet[3:5] + body
         elif self.exclusion and sql.startswith(b"SELECT IS_USED_LOCK("):
-            replacement, since = self.exclusion
-            assert link is replacement and time.monotonic() - since >= 0.9, "Expected one wait on the final session"
+            assert link is self.exclusion, "Expected the rechecks on the final session"
             self.events.append("rechecked")
             self.exclusion = None
         return packet
@@ -132,7 +136,9 @@ class Cut:
             packet = self.exclusion_query(link, sql, packet)
         if link.lane is None and (owner := re.search(rb"JOIN store_lane l ON l.lane=(\d+)", sql)):
             link.lane = int(owner[1])
-        if self.target is None and b"INSERT INTO action_operation(" in sql:
+        chosen = self.moment != "backpressure" or link.unsaved > PRESSURE_BYTES
+        link.unsaved = 0 if b"COMMIT;" in sql else link.unsaved + len(sql)
+        if self.target is None and chosen and b"INSERT INTO action_operation(" in sql:
             self.target = link
             if self.moment not in ("commit", "result"):
                 self.events.append("before")
@@ -201,7 +207,7 @@ def scripted_reply(request, large):
     marker = tag + "-call"
     if not outputs:
         args = {"cmd": f"echo {marker} >> runs && echo {marker}", "description": "Record this call"}
-        if large:
+        if large and tag == "loss-0":
             args["stdin"] = "\x01" * (80 * 1024)
         return model_fixture.sse_tool_calls(tag + "-tool", [("bash", marker, json.dumps(args))])
     assert len(outputs) == 1 and outputs[0]["call_id"] == marker and marker in str(outputs[0]["output"]), outputs
@@ -455,23 +461,19 @@ def run_case(binary, lanes, moment, certs, url, client, upstream):
         assert not problems, "\n".join(problems)
 
 
-def main():
-    native = tuple(os.environ.get(name) for name in ("RUI_MYSQL_URL", "RUI_MYSQL_CLIENT", "RUI_MYSQL_SOCKET"))
-    host_process.enter()
+def main(client):
     parser = argparse.ArgumentParser(description=__doc__)
-    for lanes in LANES:
-        parser.add_argument(f"--rui-{lanes}", type=Path)
+    parser.add_argument("--rui", nargs=2, action="append", required=True, metavar=("LANES", "BIN"))
     parser.add_argument("--moment", choices=MOMENTS)
     args = parser.parse_args()
-    binaries = [(n, getattr(args, f"rui_{n}")) for n in LANES if getattr(args, f"rui_{n}")]
-    if not binaries:
-        parser.error("supply at least one --rui-N binary")
-    if args.moment in FENCES and not args.rui_1:
-        parser.error("fence cases require --rui-1")
-    if args.moment in MULTI and not (args.rui_2 or args.rui_4):
-        parser.error("multi-lane cases require --rui-2 or --rui-4")
-    if not all(native):
-        parser.error("run this fixture under mysql_native.py run")
+    binaries = [(int(lanes), Path(binary)) for lanes, binary in args.rui]
+    if args.moment in MULTI and all(lanes == 1 for lanes, _ in binaries):
+        parser.error("this case requires a binary with more than one lane")
+    socket_path, password = (os.environ.get(name) for name in live_engines.MYSQL_START[:2])
+    if not socket_path or not password:
+        assert "mysql" not in os.environ.get(live_engines.REQUIRE, "").split(","), "CI required MySQL but did not supply it"
+        print("MySQL connection loss: skipped (no RUI_TEST_MYSQL_* server)")
+        return
     started = time.monotonic()
     failed = []
     with tempfile.TemporaryDirectory() as folder:
@@ -479,6 +481,12 @@ def main():
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", certs / "key",
                         "-out", certs / "cert", "-days", "1", "-subj", "/CN=localhost", "-addext",
                         "subjectAltName=DNS:localhost"], capture_output=True, check=True)
+        login = certs / "client.cnf"
+        login.touch(mode=0o600)
+        login.write_text(f'[client]\nuser=root\npassword="{password}"\nsocket="{socket_path}"\n')
+        client = client or shlex.join(
+            ["mysql", f"--defaults-extra-file={login}", "--batch", "--skip-column-names"])
+        native = f"mysql://root:{password}@localhost/", client, socket_path
         for lanes, binary in binaries:
             for moment in ([args.moment] if args.moment else MOMENTS):
                 if moment in MULTI and lanes == 1:
@@ -498,4 +506,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    supplied_client = os.environ.get("RUI_MYSQL_CLIENT")
+    host_process.enter()
+    with live_engines.mysql_lease(os.environ):
+        main(supplied_client)

@@ -1,10 +1,6 @@
 const std = @import("std");
 const store = @import("store.zig");
 
-pub fn validateStartup(lanes: usize, provider_sign_in: bool) error{UnsupportedMultiLaneProviderSignIn}!void {
-    if (lanes > 1 and provider_sign_in) return error.UnsupportedMultiLaneProviderSignIn;
-}
-
 pub const Rotation = struct {
     first: usize = 0,
 
@@ -165,12 +161,4 @@ test "each lane gets first pick without waiting for its sibling's pending answer
     }
     try std.testing.expectEqual(3, home.unit.polls);
     try std.testing.expectEqual(3, home.waits);
-}
-
-test "lane startup limits provider sign-in to a single connection" {
-    try validateStartup(1, true);
-    for ([_]usize{ 2, 4, 8 }) |n| {
-        try validateStartup(n, false);
-        try std.testing.expectError(error.UnsupportedMultiLaneProviderSignIn, validateStartup(n, true));
-    }
 }

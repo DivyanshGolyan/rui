@@ -6,11 +6,15 @@ const tool_defs = @import("../../tools.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const MessageCutoff = @import("../../attempt.zig").MessageCutoff;
+const session_facts = @import("../domain/session_facts.zig");
 const action_domain = @import("../domain/action.zig");
 const content_domain = @import("../domain/content.zig");
 const store_testing = @import("../testing.zig");
 const change_ring = @import("../../change_ring.zig");
 const store_slice = @import("../../store_slice.zig");
+const attempt = @import("../../attempt.zig");
+const DispatchWake = @import("../../DispatchWake.zig");
+const LaneUnit = @import("../lane_unit.zig").Unit;
 const ActionSettlement = action_domain.ActionSettlement;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const ContentReader = content_domain.ContentReader;
@@ -1025,7 +1029,7 @@ test "Action admission never visits an Action waiting for permission, in rounds"
     }.run);
 }
 
-test "a ready call whose arguments a database team deleted fails, not run, for every runner, and private arguments fence" {
+test "a ready call whose arguments a database team deleted fails, not run, for every runner, and private arguments are never run" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const records = comptime testingHostToolRecords(&.{
@@ -1095,14 +1099,14 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                     if (runner != .bash) try std.testing.expect(try storage.nextCoreWork(capacity) != null);
                     var input: action_domain.ActionExecutionInput = undefined;
                     if (runner == .bash) {
-                        try std.testing.expectError(error.CorruptStore, storage.admitNextBash(capacity, 1234, .{}, &input));
+                        try std.testing.expect(try storage.admitNextBash(capacity, 1234, .{}, &input) == null);
                     } else {
                         const selected = (try storage.nextAction(runner, capacity)).?;
                         const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                         try std.testing.expectError(error.CorruptStore, storage.readActionExecutionInput(runner, binding, &input));
                     }
                 }
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectEqual(runner != .bash, storage.isFenced());
                 return;
             }
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});
@@ -1598,27 +1602,26 @@ const NativePromotion = struct {
     }
 };
 
-test "Bash cohort fences a count miss that survives the solo retry and tolerates a vanished call" {
+test "Bash cohort leaves out a chat whose count miss survives the solo retry and tolerates a vanished call" {
     try store_testing.forEachEngine(struct {
         const Race = struct {
             storage: *Store,
             persistent: bool,
+            first: u64,
             widths: [2]usize = @splat(0),
             attempts: usize = 0,
 
             fn afterRead(context: *anyopaque, inputs: []const action_domain.AdmitNextBash.Input) !void {
                 const race: *Race = @ptrCast(@alignCast(context));
                 const storage = race.storage;
-                if (race.attempts == race.widths.len) {
-                    if (race.persistent) return error.UnexpectedRetry;
-                    return;
-                }
-                race.widths[race.attempts] = inputs.len;
-                race.attempts += 1;
-                if (race.persistent) {
+                if (race.persistent and inputs[0].id == race.first) {
                     const session: []const u8 = &inputs[0].session;
                     try store_testing.exec(storage, "UPDATE session_state SET next_position=next_position+1 WHERE session_ref=?1", .{session});
-                } else if (race.attempts == 1) {
+                }
+                if (race.attempts == race.widths.len) return;
+                race.widths[race.attempts] = inputs.len;
+                race.attempts += 1;
+                if (!race.persistent and race.attempts == 1) {
                     try store_testing.handDelete(storage, "DELETE FROM action_operation WHERE action_id=?1", .{inputs[0].id});
                 }
             }
@@ -1633,39 +1636,34 @@ test "Bash cohort fences a count miss that survives the solo retry and tolerates
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const first = try shared_fixtures.configureTestSessionWithMode(&storage, "first", "bypass");
-                _ = try NativePromotion.propose(&storage, &tmp, first.slice());
+                const missed = try NativePromotion.propose(&storage, &tmp, first.slice());
                 const second = try shared_fixtures.configureTestSessionWithMode(&storage, "second", "bypass");
                 const survivor = try NativePromotion.propose(&storage, &tmp, second.slice());
                 const capacity: action_domain.Capacity = .fromFree(2, true);
                 _ = try storage.dispatchWork(false, capacity);
-                var race: Race = .{ .storage = &storage, .persistent = persistent };
+                var race: Race = .{ .storage = &storage, .persistent = persistent, .first = missed };
                 var inputs: [2]action_domain.ActionExecutionInput = undefined;
                 var admissions: Store.BashAdmissions = .{
                     .outs = &.{ &inputs[0], &inputs[1] },
                     .testing = .{ .context = &race, .afterRead = Race.afterRead },
                 };
-                const result = storage.admitBash(capacity, 30_000, .{}, &admissions);
-                if (persistent) try std.testing.expectError(error.SetCountMiss, result) else try result;
+                try storage.admitBash(capacity, 30_000, .{}, &admissions);
                 try std.testing.expectEqual([_]usize{ 2, 1 }, race.widths);
-                try std.testing.expectEqual(persistent, storage.isFenced());
-                if (persistent) {
-                    for (admissions.answered()) |answer| try std.testing.expect(try answer == null);
-                } else {
-                    if (try admissions.answered()[0] == null) {
-                        try std.testing.expect(try admissions.answered()[1] == null);
-                        admissions.testing = null;
-                        try storage.admitBash(capacity, 30_000, .{}, &admissions);
-                    }
-                    try std.testing.expectEqual(survivor, (try admissions.answered()[0]).?.permit.binding.action_id);
+                try std.testing.expect(!storage.isFenced());
+                if (try admissions.answered()[0] == null) {
                     try std.testing.expect(try admissions.answered()[1] == null);
+                    admissions.testing = null;
+                    try storage.admitBash(capacity, 30_000, .{}, &admissions);
                 }
-                try std.testing.expectEqual(@as(u64, @intFromBool(!persistent)), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
+                try std.testing.expectEqual(survivor, (try admissions.answered()[0]).?.permit.binding.action_id);
+                try std.testing.expect(try admissions.answered()[1] == null);
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
             }
         }
     }.run);
 }
 
-test "a Bash cohort member that fails fences the Store and still answers every committed member, launched and watched, before or after it" {
+test "a damaged Bash cohort member is left out and every other member is launched and watched, before or after it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1693,23 +1691,17 @@ test "a Bash cohort member that fails fences the Store and still answers every c
                 for (storage.lanes()) |*lane| lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
                 var inputs: [3]action_domain.ActionExecutionInput = undefined;
                 var admissions: Store.BashAdmissions = .{ .outs = &.{ &inputs[0], &inputs[1], &inputs[2] } };
-                try std.testing.expectError(error.CorruptStore, storage.admitBash(capacity, 30_000, .{}, &admissions));
-                try std.testing.expect(storage.isFenced());
+                try storage.admitBash(capacity, 30_000, .{}, &admissions);
+                try std.testing.expect(!storage.isFenced());
                 var launched: usize = 0;
-                var refused: usize = 0;
                 for (admissions.answered(), &inputs) |answer, *input| {
-                    const admitted = answer catch |err| {
-                        try std.testing.expectEqual(error.CorruptStore, err);
-                        refused += 1;
-                        continue;
-                    } orelse continue;
+                    const admitted = try answer orelse continue;
                     try std.testing.expect(admitted.permit.binding.action_id != actions[corrupt]);
                     try std.testing.expectEqualDeep(admitted.permit.binding, input.binding);
                     const watch = admitted.watch.?;
                     try std.testing.expect(watch.generation <= storage.recordedGeneration() and watch.staged != 0);
                     launched += 1;
                 }
-                try std.testing.expectEqual(@as(usize, 1), refused);
                 try std.testing.expectEqual(@as(usize, 2), launched);
             }
         }
@@ -3780,12 +3772,12 @@ test "direct and deferred Bash admissions refuse a reused argument stored as par
                 const offered = if (direct) available else action_domain.Capacity.fromFree(0, false);
                 const settled = shared_fixtures.settleLaunchCall(&storage, &tmp, model, offered, .{}, &input, false);
                 if (direct) {
-                    try std.testing.expectError(error.CorruptStore, settled);
+                    try std.testing.expectError(error.SessionDamaged, settled);
                 } else {
                     try std.testing.expect(try settled == null);
-                    try std.testing.expectError(error.CorruptStore, storage.admitNextBash(available, 1234, .{}, &input));
+                    try std.testing.expect(try storage.admitNextBash(available, 1234, .{}, &input) == null);
                 }
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expect(!storage.isFenced());
                 try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal<>0", .{}));
             }
         }
@@ -4239,6 +4231,640 @@ test "a damaged Session's message decline is left out and other core work is sti
                 const next = (try storage.nextCoreWork(.fromFree(2, true))).?.auto_deny;
                 try std.testing.expect(!std.mem.eql(u8, next.session.slice(), first.session.slice()));
             }
+        }
+    }.run);
+}
+
+test "a connection leaves out a chat whose message decline can never be saved, and declines another chat's" {
+    try store_testing.forEachEngine(struct {
+        const Damage = enum { state, last_position, taken_key };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Damage)) |damage| try check(case, damage);
+        }
+
+        fn pick(unit: *LaneUnit) !?@FieldType(action_domain.CoreWork, "auto_deny") {
+            if (!unit.lane.current()) {
+                _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } });
+                while (!unit.advance()) unit.awaitForTesting();
+                try unit.completion().survey;
+            }
+            _ = try unit.submit(.{ .pick_core = .fromFree(2, true) });
+            while (!unit.advance()) unit.awaitForTesting();
+            return (try unit.completion().core_pick orelse return null).auto_deny;
+        }
+
+        fn decline(unit: *LaneUnit, found: @FieldType(action_domain.CoreWork, "auto_deny")) !void {
+            var decision: @import("../../command_input.zig").PermissionDecisionCommand = .{ .session = found.session, .action_id = found.action_id };
+            try decision.key.set("decline");
+            _ = try unit.submit(.{ .decline = .{ .decision = decision, .faults = .{} } });
+            while (!unit.advance()) unit.awaitForTesting();
+            try unit.completion().core_done;
+        }
+
+        fn check(case: *store_testing.Case, damage: Damage) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
+            defer storage.close() catch {};
+            inline for (.{ "first", "second", "third" }) |label| {
+                const session = try configureTestSessionAsk(&storage, label ++ "-config");
+                try submitTestMessage(&storage, &tmp, label ++ "-input", label ++ "-input", session.slice(), "run");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleTwoActionsForTesting(&storage, &tmp, binding, label ++ "-calls");
+                try submitTestMessage(&storage, &tmp, label ++ "-next", label ++ "-next", session.slice(), "new instructions");
+            }
+            storage.testing_head_oracle = false;
+            var wake = try DispatchWake.init();
+            defer wake.deinit();
+            var unit: LaneUnit = .{ .lane = &storage.lanes()[0] };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            const first = (try pick(&unit)).?;
+            switch (damage) {
+                .state => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{first.session.slice()}),
+                .last_position => try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{first.session.slice()}),
+                .taken_key => {},
+            }
+            try decline(&unit, first);
+            if (damage != .taken_key) {
+                const next = (try pick(&unit)).?;
+                try std.testing.expect(!std.mem.eql(u8, next.session.slice(), first.session.slice()));
+            } else for (0..16) |_| {
+                try decline(&unit, try pick(&unit) orelse break);
+            } else return error.DispatchNeverSettled;
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "a call that names another chat starts for neither, and the other chat's own call still starts" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
+            defer storage.close() catch {};
+            var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            inline for (.{ "damaged", "healthy" }, &sessions) |name, *session| {
+                session.* = try shared_fixtures.configureTestSessionWithMode(&storage, name, "bypass");
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-input", session.slice(), "run");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleCallsForTesting(&storage, &tmp, model, name ++ "-calls", &.{
+                    .{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = test_bash_arguments, .decoded_arguments = test_bash_decoded },
+                });
+            }
+            storage.testing_head_oracle = false;
+            const lane = &storage.lanes()[0];
+            _ = try storage.dispatchWork(false, .fromFree(1, true));
+            try store_testing.handDelete(&storage, "UPDATE action_operation SET session_ref=?2 WHERE session_ref=?1", .{ sessions[0].slice(), sessions[1].slice() });
+            lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            lane.ready.distrust();
+            var wake = try DispatchWake.init();
+            defer wake.deinit();
+            var unit: LaneUnit = .{ .lane = lane };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            var input: action_domain.ActionExecutionInput = undefined;
+            var started: usize = 0;
+            for (0..16) |_| {
+                if (!lane.current()) {
+                    _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
+                    while (!unit.advance()) unit.awaitForTesting();
+                    try unit.completion().survey;
+                }
+                if (!try unit.pickBash(.{ .out = &input, .capacity = .fromFree(1, true), .timeout_ms = 30_000 }, .{})) break;
+                while (!unit.advance()) unit.awaitForTesting();
+                const next = try unit.completion().bash orelse continue;
+                try std.testing.expectEqualStrings(sessions[1].slice(), &next.permit.binding.session);
+                lane.finishAttempt(.of(next.permit.binding), null);
+                started += 1;
+            } else return error.DispatchNeverSettled;
+            try std.testing.expectEqual(1, started);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "a chat whose core call can never be settled is left out, and another chat's call settles" {
+    try store_testing.forEachEngine(struct {
+        const Write = enum { resolve_core, find_tools, settle_skill, unavailable, arguments, full_history };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Write)) |write| try check(case, write);
+        }
+
+        fn pick(unit: *LaneUnit) !action_domain.CoreWork {
+            if (!unit.lane.current()) {
+                _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } });
+                while (!unit.advance()) unit.awaitForTesting();
+                try unit.completion().survey;
+            }
+            _ = try unit.submit(.{ .pick_core = .fromFree(2, true) });
+            while (!unit.advance()) unit.awaitForTesting();
+            return (try unit.completion().core_pick).?;
+        }
+
+        fn sessionOf(work: *const action_domain.CoreWork) []const u8 {
+            return switch (work.*) {
+                .action => |*call| &call.binding.session,
+                .unavailable_arguments => |*call| &call.session,
+                else => unreachable,
+            };
+        }
+
+        fn settle(unit: *LaneUnit, write: Write, work: action_domain.CoreWork) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const captured: @import("../domain/skills.zig").Capture = .{ .invocation = "skill" };
+            const words: @import("../../find_tools_words.zig").FindTools = .{};
+            if (write == .arguments) return readArguments(unit, &work.action);
+            _ = try unit.submit(.{ .core_write = .{ .faults = .{}, .input = switch (write) {
+                .resolve_core, .full_history => .{ .resolve_core = .{ .binding = work.action.binding, .code = .succeeded, .result = "done" } },
+                .find_tools => .{ .find_tools = .{ .binding = work.action.binding, .arena = arena.allocator(), .words = &words, .refusal = "refused" } },
+                .settle_skill => .{ .settle_skill = .{ .binding = work.action.binding, .allocator = arena.allocator(), .captured = &captured } },
+                .arguments => unreachable,
+                .unavailable => .{ .unavailable = .{ .selected = work.unavailable_arguments, .code = .spawn_failed, .text = action_domain.unavailable_arguments_text } },
+            } } });
+            while (!unit.advance()) unit.awaitForTesting();
+            try unit.completion().core_done;
+        }
+
+        fn readArguments(unit: *LaneUnit, call: *const action_domain.CoreActionInput) !void {
+            var reader: ContentReader = undefined;
+            reader.openReply(unit.lane.host.locate(unit.lane, call.arguments), false);
+            var bytes: [64]u8 = undefined;
+            _ = try unit.submit(.{ .arguments = .{ .reader = &reader, .start = 0, .into = bytes[0..@intCast(call.arguments.reference.length)] } });
+            while (!unit.advance()) unit.awaitForTesting();
+            if (!try unit.readable(call.binding.session, "core call arguments", unit.completion().arguments.result)) return;
+            return settle(unit, .resolve_core, .{ .action = call.* });
+        }
+
+        fn check(case: *store_testing.Case, write: Write) !void {
+            errdefer std.debug.print("write: {t}\n", .{write});
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
+            defer storage.close() catch {};
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            inline for (.{ "first", "second" }) |name| {
+                var configure = try completeConfiguration(name, "", workspace, "model-a");
+                configure.configuration.tools = try .of(&.{"read_transcript"});
+                configure.configuration.permission_mode.state = .value;
+                try configure.configuration.permission_mode.value.set("bypass");
+                const session = (try storage.configure(&configure, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-input", session.slice(), "run");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const arguments = "{\\\"chat\\\":\\\"" ++ name ++ "\\\"}";
+                try settleCallsForTesting(&storage, &tmp, binding, name ++ "-calls", &.{
+                    .{ .item_id = "item", .name = "read_transcript", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = arguments, .decoded_arguments = "{\"chat\":\"" ++ name ++ "\"}" },
+                });
+                if (write == .unavailable) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL)", .{binding.operation_id});
+            }
+            storage.testing_head_oracle = false;
+            var wake = try DispatchWake.init();
+            defer wake.deinit();
+            var unit: LaneUnit = .{ .lane = &storage.lanes()[0] };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            const damaged = try pick(&unit);
+            if (write == .arguments) {
+                const changed: [64]u8 = @splat('x');
+                const values = .{ damaged.action.arguments.content_id, store_testing.Blob{ .bytes = changed[0..@intCast(damaged.action.arguments.reference.length)] } };
+                if (storage.kind() == .mysql) try store_testing.handDelete(&storage, "UPDATE content SET head=?2 WHERE content_id=?1", values) else try store_testing.handDelete(&storage, "UPDATE content SET payload=?2 WHERE content_id=?1", values);
+            } else if (write == .full_history) {
+                try store_testing.handDelete(&storage, "UPDATE session_state SET history_result_bytes=9223372036854775807 WHERE session_ref=?1", .{sessionOf(&damaged)});
+            } else try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{sessionOf(&damaged)});
+            try settle(&unit, write, damaged);
+            const healthy = try pick(&unit);
+            try std.testing.expect(!std.mem.eql(u8, sessionOf(&healthy), sessionOf(&damaged)));
+            try settle(&unit, write, healthy);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{sessionOf(&healthy)}));
+        }
+    }.run);
+}
+
+const lost_permission: [:0]const u8 = "UPDATE action_operation SET permission_revision=permission_revision+999999 WHERE session_ref=?1";
+
+test "a core call whose permission revision is lost never starts, and another chat's does" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            inline for (.{ "damaged", "healthy" }, &sessions) |name, *session| {
+                var configure = try completeConfiguration(name, "", workspace, "model-a");
+                configure.configuration.tools = try .of(&.{"read_transcript"});
+                configure.configuration.permission_mode.state = .value;
+                try configure.configuration.permission_mode.value.set("bypass");
+                session.* = (try storage.configure(&configure, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-input", session.slice(), "run");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleCallsForTesting(&storage, &tmp, binding, name ++ "-calls", &.{
+                    .{ .item_id = "item", .name = "read_transcript", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                });
+            }
+            _ = try storage.dispatchWork(false, .fromFree(2, true));
+            try store_testing.handDelete(&storage, lost_permission, .{sessions[0].slice()});
+            for (0..3) |_| {
+                _ = try storage.dispatchWork(false, .fromFree(2, true));
+                const next = (try storage.nextCoreWork(.fromFree(2, true))).?.action;
+                try std.testing.expectEqualStrings(sessions[1].slice(), next.session.slice());
+            }
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "dispatch work read leaves a damaged Session out and still offers another Session's work" {
+    try store_testing.forEachEngine(struct {
+        const Driver = enum { store_changed, store_rebuilt, units };
+        const capacity: action_domain.Capacity = .fromFree(2, true);
+        const damages = [_][:0]const u8{
+            lost_permission,
+            "DELETE FROM action_operation WHERE session_ref=?1",
+            "DELETE FROM session_revision WHERE session_ref=?1",
+            "UPDATE action_operation SET parent_operation_id=parent_operation_id+999999 WHERE session_ref=?1",
+            "UPDATE action_operation SET session_ref='bad' WHERE session_ref=?1",
+            "UPDATE action_operation SET call_ordinal=call_ordinal+999 WHERE session_ref=?1",
+            "UPDATE model_call SET session_ref='bad' WHERE session_ref=?1",
+            "UPDATE model_call SET turn_id=turn_id+999999 WHERE session_ref=?1",
+            "UPDATE action_operation SET action_id=0 WHERE session_ref=?1",
+            "UPDATE model_call SET tool_set_id=tool_set_id+999999 WHERE session_ref=?1",
+            "UPDATE model_call SET resolution_code=99 WHERE session_ref=?1",
+            "DELETE FROM model_output_item WHERE session_ref=?1",
+            "UPDATE model_output_item SET session_ref='bad' WHERE session_ref=?1",
+            "UPDATE model_output_item SET operation_id=operation_id+999999 WHERE session_ref=?1",
+            "UPDATE model_output_item SET name_content_id=0 WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE model_output_item SET call_id_content_id=0 WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE model_output_item SET arguments_content_id=0 WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE model_output_item SET call_ordinal=call_ordinal+999 WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE model_output_item SET field_metadata=x'00' WHERE session_ref=?1 AND item_kind=3",
+            "UPDATE turn SET operation_id=operation_id+999999 WHERE session_ref=?1",
+            "UPDATE turn SET turn_id=turn_id+999999 WHERE session_ref=?1",
+            "UPDATE session SET provider='' WHERE session_ref=?1",
+            "UPDATE content SET digest=x'00' WHERE content_id IN (SELECT arguments_content_id FROM model_output_item WHERE session_ref=?1)",
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var failed = false;
+            inline for (damages) |damage| for (std.enums.values(Driver)) |driver| {
+                check(case, damage, driver) catch |err| {
+                    std.debug.print("{s} {t}: {s}\n", .{ damage, driver, @errorName(err) });
+                    failed = true;
+                };
+            };
+            try std.testing.expect(!failed);
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8, driver: Driver) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (store_testing.refusesDamage(&storage, damage)) return;
+            const damaged = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
+            _ = try NativePromotion.propose(&storage, &tmp, damaged.slice());
+            const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
+            try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-input", healthy.slice(), "run");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, binding, "healthy-calls");
+            _ = try storage.dispatchWork(false, capacity);
+
+            session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
+            try store_testing.handDelete(&storage, damage, .{damaged.slice()});
+            var started: Started = .{ .healthy = healthy.slice(), .damaged = damaged.slice() };
+            switch (driver) {
+                .units => for (storage.lanes()) |*lane| try startOnUnit(lane, &started),
+                .store_changed, .store_rebuilt => {
+                    const lane = storage.bindToRef(healthy.slice());
+                    if (driver == .store_rebuilt) lane.ready.distrust() else {
+                        lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+                        lane.ready.through = 0;
+                    }
+                    _ = try storage.dispatchWork(false, capacity);
+                    while (try storage.admitNextActionAttempt(capacity, 30_000, .{})) |next| {
+                        try started.count(next.permit.binding);
+                        _ = try storage.dispatchWork(false, capacity);
+                    }
+                },
+            }
+            try std.testing.expectEqual(2, started.from_healthy);
+            if (comptime std.mem.eql(u8, damage, lost_permission)) try std.testing.expectEqual(0, started.from_damaged);
+            try std.testing.expect(!storage.isFenced());
+        }
+
+        const Started = struct {
+            healthy: []const u8,
+            damaged: []const u8,
+            from_healthy: usize = 0,
+            from_damaged: usize = 0,
+
+            fn count(started: *Started, binding: attempt.ActionAttemptBinding) !void {
+                if (std.mem.eql(u8, started.healthy, &binding.session)) {
+                    started.from_healthy += 1;
+                } else {
+                    try std.testing.expectEqualStrings(started.damaged, &binding.session);
+                    started.from_damaged += 1;
+                }
+                try std.testing.expect(started.from_healthy <= 2 and started.from_damaged <= 2);
+            }
+        };
+
+        fn startOnUnit(lane: *store_core.Lane, started: *Started) !void {
+            lane.ready.distrust();
+            var wake = try DispatchWake.init();
+            defer wake.deinit();
+            var unit: LaneUnit = .{ .lane = lane };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            var input: action_domain.ActionExecutionInput = undefined;
+            for (0..16) |_| {
+                if (!lane.current()) {
+                    try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = capacity } }));
+                    while (!unit.advance()) unit.awaitForTesting();
+                    try unit.completion().survey;
+                }
+                if (!try unit.pickBash(.{ .out = &input, .capacity = capacity, .timeout_ms = 30_000 }, .{})) return;
+                while (!unit.advance()) unit.awaitForTesting();
+                const next = try unit.completion().bash orelse continue;
+                try started.count(next.permit.binding);
+                lane.finishAttempt(.of(next.permit.binding), null);
+            }
+            return error.DispatchNeverSettled;
+        }
+    }.run);
+}
+
+test "restart recovery on every lane skips damaged Sessions and recovers the others" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            inline for (.{
+                "UPDATE session SET provider='' WHERE session_ref=?1",
+                "UPDATE session_state SET detail='?' WHERE session_ref=?1",
+                "UPDATE session_state SET state_version=9223372036854775807 WHERE session_ref=?1",
+                "DELETE FROM session WHERE session_ref=?1",
+                "DELETE FROM turn WHERE session_ref=?1",
+            }) |damage| {
+                errdefer std.debug.print("damage: {s}\n", .{damage});
+                try check(case, damage);
+            }
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (store_testing.refusesDamage(&storage, damage)) return;
+            const count: u8 = @intCast(storage.lanes().len);
+            const last = count - 1;
+            const damaged = try store_testing.configureTestSessionHomedOn(&storage, last, count, "damaged");
+            _ = try admitTestBash(&storage, &tmp, damaged.slice(), "damaged");
+            const healthy = try store_testing.configureTestSessionHomedOn(&storage, last, count, "healthy");
+            _ = try admitTestBash(&storage, &tmp, healthy.slice(), "healthy");
+
+            session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
+            try store_testing.handDelete(&storage, damage, .{damaged.slice()});
+            for (storage.lanes()) |*lane| {
+                var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
+                while (try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } })) {
+                    while (!unit.advance()) unit.awaitForTesting();
+                    _ = try unit.completion().recovery;
+                }
+                try std.testing.expect(!unit.discovering());
+            }
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{healthy.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{damaged.slice()}));
+        }
+    }.run);
+}
+
+test "uncertain Action recovery skips a damaged Session and recovers another Session's Action" {
+    try store_testing.forEachEngine(struct {
+        const damages = [_][:0]const u8{
+            "UPDATE session SET provider='' WHERE session_ref=?1",
+            "UPDATE session_state SET detail='?' WHERE session_ref=?1",
+            "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
+            "UPDATE model_call SET turn_id=(SELECT max(turn_id) FROM turn) WHERE session_ref=?1",
+            "UPDATE session_state SET state_version=9223372036854775807 WHERE session_ref=?1",
+            "UPDATE action_operation SET sender_handle='an-oversized-sender-handle-that-no-row-can-decode' WHERE session_ref=?1",
+            "DELETE FROM session WHERE session_ref=?1",
+            "DELETE FROM turn WHERE session_ref=?1",
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var failed = false;
+            inline for (damages) |damage| {
+                check(case, damage) catch |err| {
+                    std.debug.print("{s}: {s}\n", .{ damage, @errorName(err) });
+                    failed = true;
+                };
+            }
+            try std.testing.expect(!failed);
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (store_testing.refusesDamage(&storage, damage)) return;
+            const damaged = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
+            _ = try admitTestBash(&storage, &tmp, damaged.slice(), "damaged");
+            const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
+            _ = try admitTestBash(&storage, &tmp, healthy.slice(), "healthy");
+
+            session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
+            try store_testing.handDelete(&storage, damage, .{damaged.slice()});
+            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{healthy.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{damaged.slice()}));
+        }
+    }.run);
+}
+
+test "restart recovery leaves a Session's later Action alone after its first Action names another Session's model call" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const count: u8 = @intCast(storage.lanes().len);
+            const damaged = try store_testing.configureTestSessionHomedOn(&storage, count - 1, count, "damaged");
+            try submitTestMessage(&storage, &tmp, "two-message", "two-message", damaged.slice(), "run");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, model, "two-metadata", &.{ .{
+                .item_id = "first-item",
+                .name = "bash",
+                .encoded_call_id = "first-call",
+                .decoded_call_id = "first-call",
+                .encoded_arguments = test_bash_arguments,
+                .decoded_arguments = test_bash_decoded,
+            }, .{
+                .item_id = "second-item",
+                .name = "bash",
+                .encoded_call_id = "second-call",
+                .decoded_call_id = "second-call",
+                .encoded_arguments = test_bash_arguments,
+                .decoded_arguments = test_bash_decoded,
+            } });
+            for (0..2) |_| _ = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?;
+            const healthy = try store_testing.configureTestSessionHomedOn(&storage, count - 1, count, "healthy");
+            _ = try admitTestBash(&storage, &tmp, healthy.slice(), "healthy");
+
+            session_facts.HeadOracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
+            try store_testing.handDelete(&storage, "UPDATE action_operation SET parent_operation_id=(SELECT max(operation_id) FROM model_call),call_ordinal=7 WHERE session_ref=?1 AND call_ordinal=0", .{damaged.slice()});
+            for (storage.lanes()) |*lane| {
+                lane.hand_edits.finished();
+                lane.ready.distrust();
+                var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
+                while (try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } })) {
+                    while (!unit.advance()) unit.awaitForTesting();
+                    _ = try unit.completion().recovery;
+                }
+                try std.testing.expect(!unit.discovering());
+            }
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{healthy.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{damaged.slice()}));
+        }
+    }.run);
+}
+
+test "a chat that lost one of its reply's calls, or is marked to continue too early, holds up no other chat and continues no Turn" {
+    try store_testing.forEachEngine(struct {
+        const lost_first: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=0";
+        const lost_second: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=1";
+        const continues: [:0]const u8 = "UPDATE session_state SET turn_continues=1 WHERE session_ref=?1";
+        const Reading = enum { rebuilt, changed, stale_pick };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            inline for (.{ lost_first, lost_second, continues }) |damage| {
+                for (std.enums.values(Reading)) |reading| try check(case, damage, reading);
+            }
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8, reading: Reading) !void {
+            errdefer std.debug.print("{s} {t}\n", .{ damage, reading });
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            inline for (.{ "damaged", "healthy" }, &sessions) |name, *session| {
+                session.* = try shared_fixtures.configureTestSessionWithMode(&storage, name, "bypass");
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-input", session.slice(), "run");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleTwoActionsForTesting(&storage, &tmp, binding, name ++ "-calls");
+            }
+            const capacity: action_domain.Capacity = .fromFree(1, true);
+            _ = try storage.dispatchWork(false, capacity);
+            session_facts.HeadOracle.damaged = sessions[0].slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
+            try store_testing.handDelete(&storage, damage, .{sessions[0].slice()});
+            readAgain(storage.bindToRef(sessions[0].slice()), reading);
+            const most_damaged: usize = if (damage.ptr == continues.ptr) 2 else 1;
+            var started: [2]usize = @splat(0);
+            while (true) {
+                try std.testing.expect(!(try storage.dispatchWork(false, capacity)).tool_continuation);
+                const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})) orelse break;
+                started[@intFromBool(std.mem.eql(u8, sessions[1].slice(), &next.permit.binding.session))] += 1;
+                try std.testing.expect(started[0] <= most_damaged and started[1] <= 2);
+            }
+            try std.testing.expectEqual(2, started[1]);
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+            try std.testing.expect(!storage.isFenced());
+        }
+
+        fn readAgain(lane: *store_core.Lane, reading: Reading) void {
+            if (reading == .rebuilt) return lane.ready.distrust();
+            lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            if (reading == .changed) lane.ready.through = 0;
+        }
+    }.run);
+}
+
+test "a core call that is gone or cannot be read gives way at once, and another chat's Bash call still starts" {
+    try store_testing.forEachEngine(struct {
+        const unreadable: [:0]const u8 = "DELETE FROM session_revision WHERE session_ref=?1";
+        const gone: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1";
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            for ([_]bool{ false, true }) |rebuild| try check(case, unreadable, rebuild);
+            try check(case, gone, false);
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8, rebuild: bool) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const target = try store_testing.configureTestSession(&storage, "target");
+            const damaged = try shared_fixtures.configurePeerSender(&storage, "sender");
+            _ = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, damaged.slice(), &.{.{ .id = target.slice(), .text = "one" }});
+            const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
+            _ = try NativePromotion.propose(&storage, &tmp, healthy.slice());
+            const capacity: action_domain.Capacity = .fromFree(1, true);
+            _ = try storage.dispatchWork(false, capacity);
+            const id = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            session_facts.HeadOracle.damaged = id;
+            defer session_facts.HeadOracle.damaged = null;
+            try store_testing.handDelete(&storage, damage, .{damaged.slice()});
+            const lane = storage.bindToRef(damaged.slice());
+            lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            if (rebuild) lane.ready.distrust();
+            _ = try storage.dispatchWork(false, capacity);
+            try std.testing.expect(try storage.nextCoreWork(capacity) == null);
+            try std.testing.expect(!lane.eligible(.core) and lane.eligible(.bash));
+            try std.testing.expectEqual(damage.ptr == unreadable.ptr, lane.ready.leftOut().contains(id));
+            _ = try storage.dispatchWork(false, capacity);
+            const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?;
+            try std.testing.expectEqualStrings(healthy.slice(), &next.permit.binding.session);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

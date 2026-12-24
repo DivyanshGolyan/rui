@@ -90,7 +90,6 @@ pub fn classify(store: Store, err: anyerror) ?Failure {
 
 fn mysqlRefusal(err: anyerror) ?Failure {
     return switch (err) {
-        error.UnsupportedMultiLaneProviderSignIn => .init(.settings_invalid, "provider sign-in requires a single-lane MySQL Host"),
         error.StoreLocked => .init(.store_locked, "another Host owns this Store"),
         error.StoreSchemaMissing => .init(.store_schema_missing, "apply this build's MySQL schema before starting the Host"),
         error.StoreSchemaBehind => .init(.store_schema_behind, "the MySQL Store format is older than this build; apply its forward migrations"),
@@ -105,6 +104,7 @@ fn mysqlRefusal(err: anyerror) ?Failure {
         error.MysqlFlushLogUnsafe => .init(.durability_innodb_flush_log_at_trx_commit, "MySQL requires innodb_flush_log_at_trx_commit=1"),
         error.MysqlSyncBinlogUnsafe => .init(.durability_sync_binlog, "MySQL requires sync_binlog=1 when binlogging is enabled"),
         error.MysqlStatementBinlog => .init(.binlog_statement, "MySQL STATEMENT binlogging is not supported; use ROW or MIXED"),
+        error.ConnectionLimit => .init(.mysql_unreachable, "the MySQL server allows no more connections; Rui keeps several open, so check max_connections, and the login's MAX_USER_CONNECTIONS and MAX_CONNECTIONS_PER_HOUR"),
         error.ServerRefused => .init(.mysql_unreachable, "the MySQL server refused the connection before login"),
         error.ConnectFailed => .init(.mysql_unreachable, "could not connect to the MySQL server"),
         error.HostNotFound => .init(.mysql_unreachable, "could not resolve the MySQL host"),
@@ -240,7 +240,6 @@ test "start report classifier preserves every refusal code and message byte" {
         .{ error.StoreAlreadyOwned, StartError.store_locked, "another Host owns this Store", false },
         .{ error.RuntimeDirectoryInUse, StartError.runtime_dir_unusable, "another Host owns this runtimeDir", false },
         .{ error.RuntimeDirectoryUnusable, StartError.runtime_dir_unusable, "runtimeDir must be a private (mode 0700) directory this Host can lock", false },
-        .{ error.UnsupportedMultiLaneProviderSignIn, StartError.settings_invalid, "provider sign-in requires a single-lane MySQL Host", true },
         .{ error.StoreLocked, StartError.store_locked, "another Host owns this Store", true },
         .{ error.StoreSchemaMissing, StartError.store_schema_missing, "apply this build's MySQL schema before starting the Host", true },
         .{ error.StoreSchemaBehind, StartError.store_schema_behind, "the MySQL Store format is older than this build; apply its forward migrations", true },
@@ -256,6 +255,7 @@ test "start report classifier preserves every refusal code and message byte" {
         .{ error.MysqlFlushLogUnsafe, StartError.durability_innodb_flush_log_at_trx_commit, "MySQL requires innodb_flush_log_at_trx_commit=1", true },
         .{ error.MysqlSyncBinlogUnsafe, StartError.durability_sync_binlog, "MySQL requires sync_binlog=1 when binlogging is enabled", true },
         .{ error.MysqlStatementBinlog, StartError.binlog_statement, "MySQL STATEMENT binlogging is not supported; use ROW or MIXED", true },
+        .{ error.ConnectionLimit, StartError.mysql_unreachable, "the MySQL server allows no more connections; Rui keeps several open, so check max_connections, and the login's MAX_USER_CONNECTIONS and MAX_CONNECTIONS_PER_HOUR", true },
         .{ error.ServerRefused, StartError.mysql_unreachable, "the MySQL server refused the connection before login", true },
         .{ error.ConnectFailed, StartError.mysql_unreachable, "could not connect to the MySQL server", true },
         .{ error.HostNotFound, StartError.mysql_unreachable, "could not resolve the MySQL host", true },

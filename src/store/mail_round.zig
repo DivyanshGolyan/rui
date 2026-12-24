@@ -15,6 +15,7 @@ const capture = @import("domain/mail_capture.zig");
 const Capture = @import("domain/skills.zig").MessageCapture;
 const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
+const Ref = @import("../bounded.zig").Bounded(@import("../session_id.zig").bytes);
 const alloc = std.heap.c_allocator;
 const initUnfilled = @import("../heap_unfilled.zig").initUnfilled;
 const Binder = Store.Binder;
@@ -65,42 +66,88 @@ pub const Work = struct {
         };
     }
 
+    fn leaveOut(self: *Work, db: *Store, key: ready.Key, slot: usize) !void {
+        try db.mailState().left.add(key);
+        self.served[slot] = true;
+        self.outcomes[slot] = .damaged;
+    }
+
+    fn write(self: *Work, db: *Store, comptime Hook: type, keys: []const ready.Key, slots: []const usize, hook: *Hook, faults: core.Faults) !void {
+        const initial = hook.*;
+        if (receiveWrite(db, Hook, keys, hook, faults)) |results| {
+            for (slots, results[0..slots.len]) |slot, settled| self.record(slot, settled);
+            return;
+        } else |err| if (err != error.SessionDamaged) return err;
+        if (keys.len == 1) return self.leaveOut(db, keys[0], slots[0]);
+        for (keys, slots) |*one, slot| {
+            hook.* = initial;
+            if (receiveWrite(db, Hook, one[0..1], hook, faults)) |results| {
+                self.record(slot, results[0]);
+            } else |err| {
+                if (err != error.SessionDamaged) return err;
+                try self.leaveOut(db, one.*, slot);
+            }
+        }
+    }
+
     pub fn receive(self: *Work, db: *Store, keys: []const ready.Key, base: usize, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         var preview: [ready.credit]?mail.Preview = @splat(null);
         var bindings: [ready.credit]?Store.MailBinding = @splat(null);
+        var routes: [ready.credit]?Route = @splat(null);
         const scratch = try arena.allocator().create(mail.Scratch);
-        try db.queue().run(mailPreflightHeld, db.bindTo(&keys[0].target), .{ keys, scratch, preview[0..keys.len], bindings[0..keys.len], arena.allocator() });
+        if (db.queue().run(mailPreflightHeld, db.bindTo(&keys[0].target), .{ keys, scratch, preview[0..keys.len], bindings[0..keys.len], arena.allocator() })) |_| {
+            for (preview[0..keys.len], routes[0..keys.len]) |head, *route| route.* = if (head) |value| classify(value) else null;
+        } else |err| {
+            if (err != error.SessionDamaged) return err;
+            for (0..keys.len) |i| {
+                preview[i] = null;
+                bindings[i] = null;
+                if (keys.len == 1) {
+                    try self.leaveOut(db, keys[0], base);
+                    continue;
+                }
+                if (db.queue().run(mailPreflightHeld, db.bindTo(&keys[i].target), .{ keys[i..][0..1], scratch, preview[i..][0..1], bindings[i..][0..1], arena.allocator() })) |_| {
+                    if (preview[i]) |value| routes[i] = classify(value);
+                } else |single| {
+                    if (single != error.SessionDamaged) return single;
+                    try self.leaveOut(db, keys[i], base + i);
+                }
+            }
+        }
         var wrote = false;
         var edges: ready.Cohort = .{};
         var slots: [ready.credit]usize = undefined;
         for (keys, 0..) |key, i| {
             const slot = base + i;
-            const head = preview[i] orelse continue;
+            const route = routes[i] orelse continue;
             const one = keys[i..][0..1];
-            switch (classify(head)) {
+            switch (route) {
                 .edge => {
                     slots[edges.len] = slot;
                     edges.keys[edges.len] = key;
                     edges.len += 1;
                 },
                 .child => {
-                    self.record(slot, (try receiveWrite(db, creation.Hook, one, &self.create, faults))[0]);
+                    try self.write(db, creation.Hook, one, &.{slot}, &self.create, faults);
                     wrote = true;
                 },
                 .peer => {
-                    const captured = if (bind != null and bindings[i] != null) try bind.?(arena.allocator(), db, &key.target, bindings[i].?) else null;
+                    const captured = if (bind != null and bindings[i] != null) bind.?(arena.allocator(), db, &key.target, bindings[i].?) catch |err| {
+                        if (err != error.SessionDamaged) return err;
+                        try self.leaveOut(db, key, slot);
+                        continue;
+                    } else null;
                     var hook: tree.Hook = .{ .served = db.servedSet(), .captured = if (captured) |*value| value else prepared };
-                    self.record(slot, (try receiveWrite(db, tree.Hook, one, &hook, faults))[0]);
+                    try self.write(db, tree.Hook, one, &.{slot}, &hook, faults);
                     wrote = true;
                 },
             }
         }
         if (edges.len != 0) {
             var hook: tree.Hook = .{};
-            const results = try receiveWrite(db, tree.Hook, edges.slice(), &hook, faults);
-            for (slots[0..edges.len], 0..) |slot, index| self.record(slot, results[index]);
+            try self.write(db, tree.Hook, edges.slice(), slots[0..edges.len], &hook, faults);
             wrote = true;
         }
         return wrote;
@@ -108,6 +155,7 @@ pub const Work = struct {
 
     pub fn delivered(self: *const Work) !@FieldType(Birth.Event, "delivered") {
         if (self.outcomes[0] == .blocked) return error.CorruptStore;
+        if (self.outcomes[0] == .damaged) return error.SessionDamaged;
         return .{ .token = if (self.count == 0) null else self.tokens[0], .result = self.create.result };
     }
 
@@ -166,7 +214,9 @@ fn discover(db: *Store, round: *Round) !void {
     const generation = db.settledGeneration();
     if (round.start or self.cursor != null) {
         const page = try db.queue().run(discoverMailHeld, db.bind(), .{self.cursor});
-        for (page.keys[0..page.len]) |key| try self.pairs.notice(alloc, key);
+        for (page.keys[0..page.len]) |key| {
+            if (!self.left.keys.contains(key)) try self.pairs.notice(alloc, key);
+        }
         self.cursor = page.after;
     }
     if (round.start or self.held != null) {
@@ -175,17 +225,26 @@ fn discover(db: *Store, round: *Round) !void {
         const count = @min(page.len, ready.credit / 2);
         round.budget -= count;
         for (page.targets[0..count]) |target| {
+            if (self.left.keys.contains(ready.Key.results(target.ref))) continue;
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
-            const binding = if (round.bind != null) try db.queue().run(heldBindingHeld, db.bindTo(&target.ref), .{ target, arena.allocator() }) else null;
-            const captured = if (binding) |value| try round.bind.?(arena.allocator(), db, &target.ref, value) else null;
-            const result = try db.queue().write(drainResultHeld, db.bindTo(&target.ref), .{ target, if (captured) |*value| value else round.prepared, round.faults });
-            if (noteDrain(self, result)) round.drained = true;
+            if (drainTarget(db, round, target, arena.allocator())) |result| {
+                if (noteDrain(self, result)) round.drained = true;
+            } else |err| {
+                if (err != error.SessionDamaged) return err;
+                try self.left.add(.results(target.ref));
+            }
         }
-        self.held = if (count < page.len) page.targets[count - 1].ref else page.after;
+        self.held = if (count < page.len) .{ .bytes = page.targets[count - 1].ref, .len = page.targets[count - 1].ref.len } else page.after;
     }
     if (round.start) self.generation = generation;
     try enterStage(db, round, .deliver, round.drained);
+}
+
+fn drainTarget(db: *Store, round: *Round, target: protocol.Birth, arena: std.mem.Allocator) !tree.Drain.Result {
+    const binding = if (round.bind != null) try db.queue().run(heldBindingHeld, db.bindTo(&target.ref), .{ target, arena }) else null;
+    const captured = if (binding) |value| try round.bind.?(arena, db, &target.ref, value) else null;
+    return db.queue().write(drainResultHeld, db.bindTo(&target.ref), .{ target, if (captured) |*value| value else round.prepared, round.faults });
 }
 
 fn deliver(db: *Store, round: *Round) !void {
@@ -300,23 +359,23 @@ pub fn finishParked(db: *Store) !void {
     _ = try advance(db, round, false);
 }
 
-pub fn discoverMailHeld(lane: *Lane, cursor: ?ready.Key) !mail.Discover.Result {
+pub fn discoverMailHeld(lane: *Lane, cursor: ?mail.Cursor) !mail.Discover.Result {
     const empty = if (cursor == null) lane.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.pairs)) return .{};
     const page = try transition.apply(lane, mail.Discover, cursor, .{});
-    if (empty) |indexes| if (page.len == 0) indexes.insert(.pairs);
+    if (empty) |indexes| if (page.len == 0 and page.after == null) indexes.insert(.pairs);
     return page;
 }
 
-fn discoverResultsHeld(lane: *Lane, cursor: ?Id) !tree.DiscoverHeld.Result {
+fn discoverResultsHeld(lane: *Lane, cursor: ?Ref) !tree.DiscoverHeld.Result {
     const empty = if (cursor == null) lane.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.results)) return .{ .len = 0 };
     const page = try transition.apply(lane, tree.DiscoverHeld, cursor, .{});
-    if (empty) |indexes| if (page.len == 0) indexes.insert(.results);
+    if (empty) |indexes| if (page.len == 0 and page.after == null) indexes.insert(.results);
     return page;
 }
 
-pub fn discoverResults(self: *Store, cursor: ?Id) !tree.DiscoverHeld.Result {
+pub fn discoverResults(self: *Store, cursor: ?Ref) !tree.DiscoverHeld.Result {
     return self.queue().run(discoverResultsHeld, self.bind(), .{cursor});
 }
 
@@ -329,13 +388,17 @@ pub fn heldBindingHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Alloc
     defer entry.release();
     var a: Reader = .open(&entry);
     defer a.deinit();
+    return entry.finishRequest(error{OutOfMemory}, .{}, "held mail binding", heldBinding(&a, target, arena));
+}
+
+fn heldBinding(a: *Reader, target: protocol.Birth, arena: std.mem.Allocator) !?Store.MailBinding {
     var row: tree.held_head.Result = null;
     a.read(tree.held_head, .{ .target = &target.ref, .birth = target.id }, &row);
-    try entry.finish(error{}, a.run());
+    try a.run();
     const found = row orelse return null;
     const field = (try content.Field.maybe(found, "c")) orelse return error.CorruptStore;
     if (field != .present) return error.CorruptStore;
-    return entry.finish(error{}, resultBinding(&a, field.present, arena));
+    return resultBinding(a, field.present, arena);
 }
 
 fn resultBinding(a: *Reader, handle: content.Field.Present, arena: std.mem.Allocator) !?Store.MailBinding {
@@ -355,7 +418,11 @@ pub fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Sc
     defer entry.release();
     var a: Reader = .open(&entry);
     defer a.deinit();
-    try entry.finish(error{}, mail.preview(&a, keys, scratch, out));
+    return entry.finishRequest(error{OutOfMemory}, .{}, "mail preflight", preflight(&a, keys, scratch, out, bindings, arena));
+}
+
+fn preflight(a: *Reader, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview, bindings: []?Store.MailBinding, arena: std.mem.Allocator) !void {
+    try mail.preview(a, keys, scratch, out);
     for (out, bindings) |maybe, *binding| {
         const item = maybe orelse continue;
         if (!item.fresh) continue;
@@ -366,7 +433,7 @@ pub fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Sc
             },
             .ending, .input => {
                 if (item.value != .retained) return error.CorruptStore;
-                binding.* = try entry.finish(error{}, resultBinding(&a, item.value.retained, arena));
+                binding.* = try resultBinding(a, item.value.retained, arena);
             },
             else => {},
         }
@@ -704,6 +771,7 @@ pub const MailLoop = struct {
     pair: usize = 0,
     generation: ?u64 = null,
     blocked: bool = false,
+    left: @import("mail_left_out.zig") = .{},
 
     pub fn init(loop: *MailLoop, db: *Store, home: *Lane, faults: core.Faults, files: capture.Files) void {
         initUnfilled(loop, .{ .db = db, .home = home, .faults = faults, .files = files }, &.{ "hop", "hook", "scratch", "token" });
@@ -795,6 +863,21 @@ pub const MailLoop = struct {
     }
 
     fn complete(loop: *MailLoop) !bool {
+        return loop.settleHop() catch |err| {
+            if (err != error.SessionDamaged) return err;
+            if (loop.birth != null) return loop.endBirth(err);
+            if (loop.key) |key| {
+                try loop.left.add(key);
+                loop.finishKey(.damaged);
+            } else {
+                try loop.left.add(.results(loop.results.targets[loop.next].ref));
+                loop.next += 1;
+            }
+            return true;
+        };
+    }
+
+    fn settleHop(loop: *MailLoop) !bool {
         const db = loop.db;
         const hop = &loop.hop;
         loop.waiting = false;
@@ -850,7 +933,7 @@ pub const MailLoop = struct {
         loop.prefer_mail = false;
         while (loop.next < loop.results.len) {
             const target = &loop.results.targets[loop.next];
-            if (loop.home.homes(&target.ref)) return loop.prepare(&target.ref, .{ .held = target.* });
+            if (loop.home.homes(&target.ref) and !loop.left.keys.contains(ready.Key.results(target.ref))) return loop.prepare(&target.ref, .{ .held = target.* });
             loop.next += 1;
         }
         if (loop.results.after) |after| return loop.post(loop.home, "", .held, after);
@@ -858,7 +941,7 @@ pub const MailLoop = struct {
             const i = loop.pair;
             loop.pair += 1;
             const key = loop.page.keys[i];
-            if (!loop.home.homes(if (loop.page.creating[i]) &key.sender else &key.target)) continue;
+            if (loop.left.keys.contains(key) or !loop.home.homes(if (loop.page.creating[i]) &key.sender else &key.target)) continue;
             loop.key = key;
             return loop.prove();
         }
@@ -882,6 +965,8 @@ pub const MailLoop = struct {
         loop.releaseInput();
         if (loop.birth != null) _ = loop.endBirth(error.StoreFenced);
         if (loop.key != null) loop.finishKey(.retry);
+        loop.left.deinit();
+        loop.left = .{};
         return true;
     }
 };

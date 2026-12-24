@@ -839,7 +839,7 @@ fn planRetries(case: *store_testing.Case) !void {
         try std.testing.expectEqualSlices(usize, &.{0}, selected.slice());
         const failed = @intFromBool(faults == 2);
         if (failed == 1) {
-            const expected = if (kind == .count) error.SetCountMiss else error.StatementFailed;
+            const expected = if (kind == .count) error.SetCountMiss else error.ValueRefused;
             try std.testing.expectEqual(expected, answers[0].verdict.failed);
             try std.testing.expect(answers[0].effect == null);
         }
@@ -3947,9 +3947,9 @@ test "SH-205 plan fits the Store scratch reservation" {
     const Model = @import("domain/model_admission.zig").AdmitModel;
     const Admission = transition.Plan(Model);
     try std.testing.expectEqual(104, @sizeOf(Model.Context));
-    try std.testing.expectEqual(7800, @sizeOf(Admission));
-    try std.testing.expectEqual(10464, Admission.groupBytes(2));
-    try std.testing.expectEqual(83614, Admission.groupBytes(transition.cohort_max));
+    try std.testing.expectEqual(7816, @sizeOf(Admission));
+    try std.testing.expectEqual(10496, Admission.groupBytes(2));
+    try std.testing.expectEqual(83870, Admission.groupBytes(transition.cohort_max));
     try std.testing.expectEqual(6768, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(2320, @sizeOf(transition.Plan(TestingCohortDating)));
 }

@@ -1049,7 +1049,7 @@ pub const MessagePost = struct {
     digest: [32]u8,
 
     pub fn validate(self: MessagePost) !void {
-        if (!self.binding.valid() or !validId(self.content_id)) return error.CorruptStore;
+        if (!self.binding.valid() or !validId(self.content_id) or self.length > std.math.maxInt(i64)) return error.CorruptStore;
     }
 };
 
@@ -2220,6 +2220,7 @@ pub const Configure = struct {
 };
 
 pub const ResolveCoreCall = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -2281,12 +2282,12 @@ pub const stop_target = rsql.Read(.{
 });
 
 const stop_turn = rsql.Read(.{
-    .sql = "SELECT t.turn_id,t.operation_id,o.resolution_code IS NULL AS running," ++
+    .sql = "SELECT t.turn_id,t.operation_id,(o.session_ref=t.session_ref AND o.turn_id=t.turn_id) AS own,o.resolution_code IS NULL AS running," ++
         "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_read.unstarted("a") ++ ") AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_read.inFlight("a") ++ ") AS in_flight " ++
         "FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND t.outcome_at=0 LIMIT 1",
     .Args = struct { session: []const u8 },
-    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, running: bool, cancellable: u64, in_flight: bool },
+    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, own: bool, running: bool, cancellable: u64, in_flight: bool },
     .cardinality = .optional,
 });
 
@@ -2527,6 +2528,7 @@ pub const StopSession = struct {
 
         const found = &t.target.?;
         const head = &found.session;
+        if (t.turn) |open| if (!open.own) return error.CorruptStore;
         const positions = try r.positions(head.*);
         t.answer = .{ .accepted = true };
         const selection = SessionStopSelection{ .selected_turn_id = if (t.turn) |open| open.turn_id.get() else null, .admission_cutoff = found.admission_cutoff };

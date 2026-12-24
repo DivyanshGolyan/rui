@@ -397,6 +397,7 @@ pub fn restoreStatistics(storage: *Store, comptime table: []const u8) !void {
     defer mutex.unlock(std.testing.io);
     try use(storage);
     try run("ALTER TABLE " ++ table ++ default_statistics);
+    try analyze("ANALYZE TABLE " ++ table);
 }
 
 pub const ActivityTables = struct {
@@ -4045,14 +4046,11 @@ fn proveMessageOrder(order: MessageOrder, drop: Drop) !void {
         try std.testing.expect(if (first) unit.settlement == .committed_but_fenced else unit.settlement == .durable);
     } else {
         if (drop == .after_commit) {
-            while (unit.phase != .reclaiming) {
-                try std.testing.expect(!unit.advance());
-                unit.awaitForTesting();
-            }
+            try holdLoss(&unit);
             unit.stop();
             try std.testing.expect(!submission.loan.returned());
         }
-        try finishIndependent(&unit);
+        try recoverLoss(&unit);
     }
     try submission.loan.result;
     try std.testing.expectEqual(if (drop == .before_commit) store_core.TicketState.redone else .durable, storage.ticketState(ticket));
@@ -4101,11 +4099,9 @@ test "store.mysql independent lane proves or replaces a ticket on either side of
             }
             try std.testing.expectEqual(1, unit.retained.unresolved().len);
             state.testing_drop = .before_commit;
-            while (unit.phase != .reclaiming) {
-                try std.testing.expect(!unit.advance());
-                unit.awaitForTesting();
-            }
+            try holdLoss(&unit);
             state.testing_drop = .next_pass;
+            state.testing_hold_recovery = false;
         }
         while (!unit.advance()) unit.awaitForTesting();
         if (drop == .before_commit) try std.testing.expectEqual(initial + 3, state.testing_shape.reconnects);
@@ -5668,54 +5664,6 @@ test "store.mysql independent lane leaves a damaged Session's model failure and 
     try std.testing.expect(!storage.isFenced());
 }
 
-test "store.mysql independent lane leaves out a damaged Session's approval decline and picks healthy work" {
-    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
-    const fixtures = @import("tests.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const lane = &storage.lanes()[1];
-    var waiting: usize = 0;
-    var index: usize = 0;
-    while (waiting < 2) : (index += 1) {
-        try std.testing.expect(index < 64);
-        var names: [3][32]u8 = undefined;
-        const ref = try fixtures.configureTestSessionAsk(&storage, try std.fmt.bufPrint(&names[0], "decline-{d}", .{index}));
-        if (storage.bindToRef(ref.slice()) != lane) continue;
-        waiting += 1;
-        const message = try std.fmt.bufPrint(&names[1], "run-{d}", .{index});
-        try testing.submitTestMessage(&storage, &tmp, message, message, ref.slice(), "run");
-        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        try fixtures.settleTwoActionsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&names[2], "calls-{d}", .{index}));
-        const next = try std.fmt.bufPrint(&names[1], "next-{d}", .{index});
-        try testing.submitTestMessage(&storage, &tmp, next, next, ref.slice(), "new instructions");
-    }
-    var wake = try Wake.init();
-    defer wake.deinit();
-    var unit: LaneUnit = .{ .lane = lane };
-    unit.attach(wake.sender());
-    defer detachIndependent(&unit);
-    const first = (try pickDecline(&unit)).?;
-    var decline: @import("../command_input.zig").PermissionDecisionCommand = .{ .session = first.session, .action_id = first.action_id };
-    try decline.key.set("damaged-decline");
-    try testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{first.session.slice()});
-    _ = try unit.submit(.{ .decline = .{ .decision = decline, .faults = .{} } });
-    try finishIndependent(&unit);
-    try unit.completion().core_done;
-    try std.testing.expect(!storage.isFenced());
-    const healthy = (try pickDecline(&unit)).?;
-    try std.testing.expect(!std.mem.eql(u8, healthy.session.slice(), first.session.slice()));
-}
-
-fn pickDecline(unit: *LaneUnit) !?@FieldType(@import("domain/action.zig").CoreWork, "auto_deny") {
-    try surveyIndependent(unit);
-    _ = try unit.submit(.{ .pick_core = .fromFree(2, true) });
-    try finishIndependent(unit);
-    return (try unit.completion().core_pick orelse return null).auto_deny;
-}
-
 pub const HostSchedule = struct {
     pub const admitBash = action_tests.admitTestBash;
     pub const queueBash = action_tests.queueTestBash;
@@ -6271,17 +6219,14 @@ test "store.mysql independent reclaim holds the veto across two losses and leave
         if (both) right.testing_drop = .after_commit;
         try b.settleAction(settleLaneItem(pair.actions[1], "right"), false);
         try a.settleAction(settleLaneItem(pair.actions[0], "left"), false);
-        while (a.phase != .reclaiming) {
-            try std.testing.expect(!a.advance());
-            if (a.phase == .running or a.phase == .closing) a.awaitForTesting();
-        }
+        try holdLoss(&a);
         try std.testing.expect(storage.redoPending());
         try finishIndependent(&b);
         try std.testing.expectEqual(both, right_id != right.connection_id);
         try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(b.retained.ticket.?));
         try std.testing.expect(storage.redoPending());
         if (!both) left.testing_drop = .before_commit;
-        try finishIndependent(&a);
+        try recoverLoss(&a);
         try std.testing.expectEqual(@as(u64, if (both) 1 else 2), left.testing_shape.reconnects);
         try std.testing.expect(!storage.redoPending() and !storage.isFenced());
         try action_tests.expectResolution(&storage, pair.actions[0].action_id, "succeeded", "left");
@@ -6352,11 +6297,17 @@ fn queueRecoveryTool(storage: *Store, tmp: *std.testing.TmpDir, home: u8, compti
     }});
 }
 
-fn awaitToolLoss(unit: *LaneUnit) !void {
+fn holdLoss(unit: *LaneUnit) !void {
+    engineOf(unit.lane).mysql.state.testing_hold_recovery = true;
     while (unit.phase != .reclaiming) {
         try std.testing.expect(!unit.advance());
         if (unit.phase != .reclaiming) unit.awaitForTesting();
     }
+}
+
+fn recoverLoss(unit: *LaneUnit) !void {
+    engineOf(unit.lane).mysql.state.testing_hold_recovery = false;
+    try finishIndependent(unit);
 }
 
 test "store.mysql independent core and MCP writes prove or replay while the sibling commits and shared task discovery survives loss" {
@@ -6401,12 +6352,12 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
         .binding = remote,
         .handle = .{ .server = "docs", .task_id = "page-42", .ttl_ms = 60000, .poll_interval_ms = 500 },
     } } });
-    try awaitToolLoss(lost);
+    try holdLoss(lost);
     const ticket = lost.retained.ticket.?;
     try finishIndependent(sibling);
     try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(sibling.retained.ticket.?));
     try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
-    try finishIndependent(lost);
+    try recoverLoss(lost);
     try core.completion().core_done;
     try mcp.completion().mcp_hand;
     try std.testing.expectEqual(if (drop == .before_commit) store_core.TicketState.redone else .durable, storage.ticketState(ticket));
@@ -6416,9 +6367,9 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
     var page: [2]@import("domain/action_task.zig").Open = undefined;
     engineOf(core.lane).mysql.state.testing_drop = .next_pass;
     _ = try core.submit(.{ .mcp_tasks = .{ .after = 0, .out = &page } });
-    try awaitToolLoss(&core);
+    try holdLoss(&core);
     try surveyIndependent(&mcp);
-    try finishIndependent(&core);
+    try recoverLoss(&core);
     try std.testing.expectEqual(1, try core.completion().mcp_tasks);
     try std.testing.expectEqualDeep(remote, page[0].binding);
     try std.testing.expectEqualStrings("docs", page[0].server.slice());

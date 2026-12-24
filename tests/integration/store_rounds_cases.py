@@ -258,17 +258,14 @@ def measure(rui, admin, socket, password, label):
                                                      "text": {"state": "value", "value": f"rounds-{index}"}},
                                    extra=b"X-Rui-Environment-Bytes: 0\r\n")
             assert sent["answer"]["status"] == "accepted", sent
-            since = None
+            reference = sent["answer"]["admission"]
 
             def completed():
-                nonlocal since
                 assert host.poll() is None, "the Host exited"
-                reply = post("observe-command", key=key, since=since)
-                since = reply.get("since")
-                observed = reply.get("observation")
-                result = observed.get("result") if observed is not None else None
-                assert result is None or result["status"] == "completed", observed
-                return result is not None
+                outcome = sql(f"SELECT t.outcome_code FROM {database}.admission a JOIN {database}.turn t "
+                              f"ON t.turn_id=a.turn_id WHERE a.admission_id={reference} AND t.outcome_code IS NOT NULL")
+                assert outcome in ("", "completed"), outcome
+                return outcome
 
             host_process.wait_for(completed, f"operation {index} to finish", timeout=60, interval=0.05)
             queries = relay.since(start)

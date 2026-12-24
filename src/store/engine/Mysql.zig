@@ -98,6 +98,7 @@ pub const State = struct {
     testing_elapsed_ns: if (is_test) u64 else void = if (is_test) 0 else {},
     testing_drop_armed: if (is_test) bool else void = if (is_test) false else {},
     testing_pause_reload: if (is_test) bool else void = if (is_test) false else {},
+    testing_hold_recovery: if (is_test) bool else void = if (is_test) false else {},
     testing_drop: if (is_test) enum { none, before_commit, after_commit, after_commit_answer, next_pass } else void = if (is_test) .none else {},
 
     fn endTransaction(s: *State) void {
@@ -247,6 +248,7 @@ pub fn openLane(io: std.Io, options: wire.Options, selector: []const u8, store_o
         connect.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .wait_ns = &counters.wait_ns, .io = io };
     }
     errdefer if (metrics.enabled) state.counters.destroy();
+    errdefer if (is_test and refusal.end > 0) std.debug.print("MySQL refused a test Store: {s}\n", .{refusal.buffered()});
     if (state.login != null) {
         state.target = try state.connection.openRetained(connect, state.login.?.options(), &refusal);
     } else try state.connection.open(connect, &refusal);
@@ -448,8 +450,24 @@ fn serverError(self: *Mysql, err: wire.mysql.ServerError) Failure {
     if (code == 1213 or code == 1305) self.state.endTransaction();
     return switch (code) {
         1114, 1021 => error.CanonicalStorageFull,
-        else => error.StatementFailed,
+        else => if (refusesValue(code)) error.ValueRefused else error.StatementFailed,
     };
+}
+
+fn refusesValue(code: u16) bool {
+    return switch (code) {
+        1048, 1062, 1242, 1264, 1365, 1406, 1451, 1452, 1690, 3140, 3141, 3143, 3156, 3157, 3819 => true,
+        else => false,
+    };
+}
+
+test "only a refused value's error code is told apart from an engine failure" {
+    for ([_]u16{ 1048, 1062, 1242, 1264, 1365, 1406, 1451, 1452, 1690, 3140, 3141, 3143, 3156, 3157, 3819 }) |code| {
+        try std.testing.expect(refusesValue(code));
+    }
+    for ([_]u16{ 1021, 1030, 1037, 1041, 1064, 1114, 1205, 1213, 1305, 2006, 2013 }) |code| {
+        try std.testing.expect(!refusesValue(code));
+    }
 }
 
 pub fn contentObserver(self: *Mysql) content.Observer {
@@ -555,7 +573,7 @@ pub fn trackIssued(self: *Mysql, counters: *const engine.Marks) void {
 }
 
 fn fenceResult(stepped: Failure!u64, code: u16) Failure!u64 {
-    return stepped catch |err| if (err == error.StatementFailed and code == fence_refused) error.OwnershipLost else err;
+    return stepped catch |err| if (engine.statementRefused(err) and code == fence_refused) error.OwnershipLost else err;
 }
 
 fn stepFence(self: *Mysql) Failure!void {
@@ -567,7 +585,7 @@ fn stepFence(self: *Mysql) Failure!void {
 
 fn keepFailure(self: *Mysql, err: Failure) Failure {
     if (err == error.OwnershipLost) self.state.failure = err;
-    return err;
+    return if (err == error.ValueRefused) error.StatementFailed else err;
 }
 
 pub fn boundWrite(self: *Mysql, comptime S: type, rows: u64) void {
@@ -1614,6 +1632,7 @@ test "lane shutdown keeps a proved commit and bounds an unanswered commit" {
 
 pub fn stepRecovery(self: *Mysql, lane: anytype, stopping: bool) Failure!?Proof {
     const s = self.state;
+    if (is_test and s.testing_hold_recovery) return null;
     const r = &s.recovery.?;
     const proof = (r.advance(self, lane, stopping) catch |err| {
         s.connection.disconnect();
@@ -1777,7 +1796,7 @@ test "MySQL error mapping clears only lost transactions" {
     state.connection.large_batch = null;
     state.connection.writer.end = 0;
     var mysql: Mysql = .{ .state = state };
-    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(refused(1062)));
+    try std.testing.expectEqual(error.ValueRefused, mysql.serverError(refused(1062)));
     try std.testing.expect(mysql.inTransaction());
     try std.testing.expectEqual(error.CanonicalStorageFull, mysql.serverError(refused(1114)));
     try std.testing.expectEqual(error.CanonicalStorageFull, mysql.serverError(refused(1021)));

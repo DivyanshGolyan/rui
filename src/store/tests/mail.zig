@@ -383,7 +383,7 @@ pub const Driver = struct {
     hook: Hook = .{},
 
     pub fn discover(self: *Driver) !usize {
-        var cursor: ?Key = null;
+        var cursor: ?mail.Cursor = null;
         var total: usize = 0;
         while (true) {
             const page = try transition.apply(self.storage.testingLane(), mail.Discover, cursor, .{});
@@ -1161,6 +1161,167 @@ test "opening skips missing Session state while delivering mail to other recipie
             try std.testing.expectEqual(0, try undelivered(&storage));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{missing.slice()}));
             try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "Session mail leaves out a damaged recipient and delivers to the others" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            inline for (.{
+                "UPDATE session SET provider='' WHERE session_ref=?1",
+                "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
+                "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1",
+                "UPDATE session_mail SET target_ref=?2 WHERE target_ref=?1",
+                "UPDATE session_mail SET target_ref='0000000000000000000000000' WHERE target_ref=?1",
+                "UPDATE session_mail SET kind='unknown' WHERE target_ref=?1",
+            }) |damage| try check(case, damage);
+        }
+
+        fn check(case: *testing.Case, comptime damage: [:0]const u8) !void {
+            errdefer std.debug.print("damage: {s}\n", .{damage});
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (testing.refusesDamage(&storage, damage)) return;
+            const damaged = try testing.configureTestSession(&storage, "damaged");
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            const from = try fixtures.configurePeerSender(&storage, "sender");
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{
+                .{ .id = damaged.slice(), .text = "one" },
+                .{ .id = healthy.slice(), .text = "two" },
+            });
+            try std.testing.expect(try storage.sendAgentMessage(first, damaged.slice(), .{}) == .queued);
+            _ = try sendNext(&storage);
+            try std.testing.expectEqual(2, try undelivered(&storage));
+            const arguments = if (comptime std.mem.indexOf(u8, damage, "?2") != null) .{ damaged.slice(), "\xff00000" } else .{damaged.slice()};
+            try testing.handDelete(&storage, damage, arguments);
+            try drainMail(&storage);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND (kind='message' OR kind='unknown')", .{}));
+            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+        }
+    }.run);
+}
+
+test "Session mail leaves out a lost sender or a damaged message frame and delivers another sender's message" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            for ([_]bool{ true, false }) |sender_lost| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const target = try testing.configureTestSession(&storage, "target");
+                const healthy = try testing.configureTestSession(&storage, "healthy");
+                var senders: [2]wire_protocol.Bounded(wire_protocol.max_session_bytes) = undefined;
+                inline for (.{ "damaged-sender", "healthy-sender" }, .{ target, healthy }, &senders) |name, to, *source| {
+                    source.* = try fixtures.configurePeerSender(&storage, name);
+                    const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, source.slice(), &.{.{ .id = to.slice(), .text = "one" }});
+                    try std.testing.expect(try storage.sendAgentMessage(first, to.slice(), .{}) == .queued);
+                }
+                try std.testing.expectEqual(2, try undelivered(&storage));
+                if (sender_lost) {
+                    try testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{senders[0].slice()});
+                } else {
+                    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                    defer arena.deinit();
+                    const frame: @import("../domain/command.zig").MessagePost = .{ .binding = .{ .turn_id = 1, .parent_operation_id = 1, .action_id = 1 }, .content_id = 1, .length = std.math.maxInt(u64), .digest = @splat(0) };
+                    try testing.handDelete(&storage, "UPDATE session_mail SET inline_value=?2 WHERE sender_ref=?1", .{ senders[0].slice(), testing.Blob{ .bytes = try @import("../domain/frozen_creation.zig").encode(arena.allocator(), &frame) } });
+                }
+                try drainMail(&storage);
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+            }
+        }
+    }.run);
+}
+
+test "a stop relayed to a chat whose waiting call has a damaged id is left out, and the other child still stops" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try testing.configureTestSession(&storage, "parent");
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            const damaged = try fixtures.configurePeerSender(&storage, "damaged");
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, damaged.slice(), &.{
+                .{ .id = healthy.slice(), .text = "one" },
+                .{ .id = healthy.slice(), .text = "two" },
+            });
+            for ([_][]const u8{ damaged.slice(), healthy.slice() }) |child| try testing.attach(&storage, parent.slice(), child);
+            const damage = "UPDATE action_operation SET action_id=-1 WHERE action_id=?1";
+            if (testing.refusesDamage(&storage, damage)) return;
+            try testing.handDelete(&storage, damage, .{first.action_id});
+            const stop = try fixtures.completeSessionStop("parent-stop", parent.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try drainMail(&storage);
+            try std.testing.expect(!storage.isFenced());
+            for ([_][]const u8{ damaged.slice(), healthy.slice() }, 0..) |child, stopped| {
+                try std.testing.expectEqual(stopped, try count(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{child}));
+            }
+        }
+    }.run);
+}
+
+test "Session mail leaves out a recipient whose skill binding is damaged and delivers to the others" {
+    try testing.forEachEngine(struct {
+        var damaged_ref: change_ring.Id = undefined;
+
+        fn bind(_: std.mem.Allocator, _: *Store, session: []const u8, _: Store.MailBinding) anyerror!?skills_domain.MessageCapture {
+            if (std.mem.eql(u8, session, &damaged_ref)) return error.SessionDamaged;
+            return null;
+        }
+
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const damaged = try testing.configureTestSession(&storage, "damaged");
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            const from = try fixtures.configurePeerSender(&storage, "sender");
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{
+                .{ .id = damaged.slice(), .text = "one" },
+                .{ .id = healthy.slice(), .text = "two" },
+            });
+            try std.testing.expect(try storage.sendAgentMessage(first, damaged.slice(), .{}) == .queued);
+            _ = try sendNext(&storage);
+            damaged_ref = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            for (0..8) |_| {
+                if (!try storage.pollMail(bind, .{})) break;
+            } else return error.TestUnexpectedResult;
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
+            try std.testing.expect(!try storage.pollMail(bind, .{}));
+        }
+    }.run);
+}
+
+test "held result discovery steps over a row without a birth" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const damage = "INSERT INTO pending_child_result(target_ref,target_birth,source_ref,source_birth,turn_id,order_id,kind,frame_content_id,since) VALUES(?1,0,?1,1,1,1,'ending',1,1)";
+            if (testing.refusesDamage(&storage, damage)) return;
+            const damaged = try testing.configureTestSession(&storage, "damaged");
+            try testing.handDelete(&storage, damage, .{damaged.slice()});
+            try std.testing.expectEqual(0, (try mail_round.discoverResults(&storage, null)).len);
+            try drainMail(&storage);
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
@@ -1998,7 +2159,7 @@ const Independent = struct {
             unit.attach(wake.sender());
         }
         for (&self.loops, db.lanes()) |*loop, *lane| {
-            loop.* = .init(db, lane, .{}, files);
+            loop.init(db, lane, .{}, files);
         }
     }
 
@@ -2601,6 +2762,43 @@ test "store.mysql cross home child creation retains its key through commit loss 
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     for ([_]Kind{ .configure, .message }) |kind| {
         for (commit_losses) |drop| try creationClaim(kind, drop);
+    }
+}
+
+test "independent mail lanes drop mail to a deleted recipient, leave out a damaged one and deliver to the others" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    inline for (.{
+        .{ "DELETE FROM session_state WHERE session_ref=?1", 0 },
+        .{ "DELETE FROM session WHERE session_ref=?1", 0 },
+        .{ "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1", 1 },
+    }) |expected| {
+        const damage, const undelivered_mail = expected;
+        errdefer std.debug.print("damage: {s}\n", .{damage});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db: Store = undefined;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        defer db.close() catch unreachable;
+        const from = try peerOnHome(&db, 0, 2, "sender");
+        const damaged = try testing.configureTestSessionHomedOn(&db, 1, 2, "damaged");
+        const healthy = try testing.configureTestSessionHomedOn(&db, 1, 2, "healthy");
+        const first = try fixtures.proposeMessageAgentCalls(&db, &tmp, from.slice(), &.{
+            .{ .id = damaged.slice(), .text = "one" },
+            .{ .id = healthy.slice(), .text = "two" },
+        });
+        try std.testing.expect(try db.sendAgentMessage(first, damaged.slice(), .{}) == .queued);
+        _ = try sendNext(&db);
+        try testing.handDelete(&db, damage, .{damaged.slice()});
+        var homes: Independent = .{};
+        homes.attach(&db);
+        {
+            defer homes.detach();
+            var sweeps: usize = 0;
+            while (try homes.sweep()) : (sweeps += 1) try std.testing.expect(sweeps < 1000);
+        }
+        try std.testing.expect(!db.isFenced());
+        try std.testing.expectEqual(1, try testing.queryU64(&db, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{healthy.slice()}));
+        try std.testing.expectEqual(undelivered_mail, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
     }
 }
 
