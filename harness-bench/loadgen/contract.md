@@ -22,7 +22,7 @@ include all bytes through `response.completed` and its flush must succeed.
 A cancellation, write error or flush error before that point loses the
 reply and fails the run. The failed call has no `sent_ns` and cannot be timed.
 A client may close the stream as soon as it has read the last of the reply. When it does so
-while that last write is being flushed and the harness reports the end of each turn, the reply still counts
+while that last part is being written or flushed and the harness reports the end of each turn, the reply still counts
 as sent: a client that had not read it all would not go on, and the missing tool result or turn end fails the run.
 
 Keep the original event schedule. Count the trailing `data: [DONE]` in
@@ -59,6 +59,8 @@ completion is a separate observation. A provider flush cannot prove that
 the client consumed the reply.
 
 ## 5. Messages and Chat Completions replies
+
+A client that closes the stream once it has read the last of the reply is treated as in section 4.
 
 With `wire` `anthropic-messages` the reply is the Messages API stream: `message_start`, a text block
 (`content_block_start`, `ping`, `text_delta`s, `content_block_stop`), for a tool reply a `tool_use`
