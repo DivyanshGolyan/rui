@@ -1208,6 +1208,40 @@ test "Session mail leaves out a damaged recipient and delivers to the others" {
     }.run);
 }
 
+test "Session mail leaves out a lost sender or a damaged message frame and delivers another sender's message" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            for ([_]bool{ true, false }) |sender_lost| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const target = try testing.configureTestSession(&storage, "target");
+                const healthy = try testing.configureTestSession(&storage, "healthy");
+                var senders: [2]wire_protocol.Bounded(wire_protocol.max_session_bytes) = undefined;
+                inline for (.{ "damaged-sender", "healthy-sender" }, .{ target, healthy }, &senders) |name, to, *sender| {
+                    sender.* = try fixtures.configurePeerSender(&storage, name);
+                    const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{.{ .id = to.slice(), .text = "one" }});
+                    try std.testing.expect(try storage.sendAgentMessage(first, to.slice(), .{}) == .queued);
+                }
+                try std.testing.expectEqual(2, try undelivered(&storage));
+                if (sender_lost) {
+                    try testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{senders[0].slice()});
+                } else {
+                    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                    defer arena.deinit();
+                    const frame: @import("../domain/command.zig").MessagePost = .{ .binding = .{ .turn_id = 1, .parent_operation_id = 1, .action_id = 1 }, .content_id = 1, .length = std.math.maxInt(u64), .digest = @splat(0) };
+                    try testing.handDelete(&storage, "UPDATE session_mail SET inline_value=?2 WHERE sender_ref=?1", .{ senders[0].slice(), testing.Blob{ .bytes = try @import("../domain/frozen_creation.zig").encode(arena.allocator(), &frame) } });
+                }
+                try drainMail(&storage);
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+            }
+        }
+    }.run);
+}
+
 test "Session mail leaves out a recipient whose skill binding is damaged and delivers to the others" {
     try testing.forEachEngine(struct {
         var damaged_ref: change_ring.Id = undefined;

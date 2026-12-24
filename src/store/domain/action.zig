@@ -1502,9 +1502,14 @@ fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.
             @setEvalBranchQuota(1_000_000);
             break :blk .ofBytes(tool_defs.Runner.app.indeterminateText(), false);
         },
-        .imported => error.CorruptStore,
-        .provider => unreachable,
+        .imported, .provider => error.CorruptStore,
     };
+}
+
+test "an interrupted call whose tool the provider runs is damage" {
+    try std.testing.expectError(error.CorruptStore, recoveryContent(.provider));
+    try std.testing.expectError(error.CorruptStore, recoveryContent(.imported));
+    _ = try recoveryContent(null);
 }
 
 fn attemptRunnerSql() []const u8 {
