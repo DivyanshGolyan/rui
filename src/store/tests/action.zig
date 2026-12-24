@@ -4302,9 +4302,61 @@ test "a connection leaves out a chat whose message decline can never be saved, a
     }.run);
 }
 
+test "a call that names another chat starts for neither, and the other chat's own call still starts" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
+            defer storage.close() catch {};
+            var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            inline for (.{ "damaged", "healthy" }, &sessions) |name, *session| {
+                session.* = try shared_fixtures.configureTestSessionWithMode(&storage, name, "bypass");
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-input", session.slice(), "run");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleCallsForTesting(&storage, &tmp, model, name ++ "-calls", &.{
+                    .{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = test_bash_arguments, .decoded_arguments = test_bash_decoded },
+                });
+            }
+            storage.testing_head_oracle = false;
+            const lane = &storage.lanes()[0];
+            _ = try storage.dispatchWork(false, .fromFree(1, true));
+            try store_testing.handDelete(&storage, "UPDATE action_operation SET session_ref=?2 WHERE session_ref=?1", .{ sessions[0].slice(), sessions[1].slice() });
+            lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            lane.ready.distrust();
+            var wake = try DispatchWake.init();
+            defer wake.deinit();
+            var unit: LaneUnit = .{ .lane = lane };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            var input: action_domain.ActionExecutionInput = undefined;
+            var started: usize = 0;
+            for (0..16) |_| {
+                if (!lane.current()) {
+                    _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
+                    while (!unit.advance()) unit.awaitForTesting();
+                    try unit.completion().survey;
+                }
+                if (!try unit.pickBash(.{ .out = &input, .capacity = .fromFree(1, true), .timeout_ms = 30_000 }, .{})) break;
+                while (!unit.advance()) unit.awaitForTesting();
+                const next = try unit.completion().bash orelse continue;
+                try std.testing.expectEqualStrings(sessions[1].slice(), &next.permit.binding.session);
+                lane.finishAttempt(.of(next.permit.binding), null);
+                started += 1;
+            } else return error.DispatchNeverSettled;
+            try std.testing.expectEqual(1, started);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "a chat whose core call can never be settled is left out, and another chat's call settles" {
     try store_testing.forEachEngine(struct {
-        const Write = enum { resolve_core, find_tools, settle_skill, unavailable };
+        const Write = enum { resolve_core, find_tools, settle_skill, unavailable, arguments, full_history };
 
         fn run(case: *store_testing.Case) !void {
             for (std.enums.values(Write)) |write| try check(case, write);
@@ -4334,14 +4386,26 @@ test "a chat whose core call can never be settled is left out, and another chat'
             defer arena.deinit();
             const captured: @import("../domain/skills.zig").Capture = .{ .invocation = "skill" };
             const words: @import("../../find_tools_words.zig").FindTools = .{};
+            if (write == .arguments) return readArguments(unit, &work.action);
             _ = try unit.submit(.{ .core_write = .{ .faults = .{}, .input = switch (write) {
-                .resolve_core => .{ .resolve_core = .{ .binding = work.action.binding, .code = .succeeded, .result = "done" } },
+                .resolve_core, .full_history => .{ .resolve_core = .{ .binding = work.action.binding, .code = .succeeded, .result = "done" } },
                 .find_tools => .{ .find_tools = .{ .binding = work.action.binding, .arena = arena.allocator(), .words = &words, .refusal = "refused" } },
                 .settle_skill => .{ .settle_skill = .{ .binding = work.action.binding, .allocator = arena.allocator(), .captured = &captured } },
+                .arguments => unreachable,
                 .unavailable => .{ .unavailable = .{ .selected = work.unavailable_arguments, .code = .spawn_failed, .text = action_domain.unavailable_arguments_text } },
             } } });
             while (!unit.advance()) unit.awaitForTesting();
             try unit.completion().core_done;
+        }
+
+        fn readArguments(unit: *LaneUnit, call: *const action_domain.CoreActionInput) !void {
+            var reader: ContentReader = undefined;
+            reader.openReply(unit.lane.host.locate(unit.lane, call.arguments), false);
+            var bytes: [64]u8 = undefined;
+            _ = try unit.submit(.{ .arguments = .{ .reader = &reader, .start = 0, .into = bytes[0..@intCast(call.arguments.reference.length)] } });
+            while (!unit.advance()) unit.awaitForTesting();
+            if (!try unit.readable(call.binding.session, "core call arguments", unit.completion().arguments.result)) return;
+            return settle(unit, .resolve_core, .{ .action = call.* });
         }
 
         fn check(case: *store_testing.Case, write: Write) !void {
@@ -4377,7 +4441,12 @@ test "a chat whose core call can never be settled is left out, and another chat'
                 unit.detach();
             }
             const damaged = try pick(&unit);
-            try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{sessionOf(&damaged)});
+            if (write == .arguments) {
+                const changed: [64]u8 = @splat('x');
+                try store_testing.handDelete(&storage, "UPDATE content SET payload=?2 WHERE content_id=?1", .{ damaged.action.arguments.content_id, store_testing.Blob{ .bytes = changed[0..@intCast(damaged.action.arguments.reference.length)] } });
+            } else if (write == .full_history) {
+                try store_testing.handDelete(&storage, "UPDATE session_state SET history_result_bytes=9223372036854775807 WHERE session_ref=?1", .{sessionOf(&damaged)});
+            } else try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{sessionOf(&damaged)});
             try settle(&unit, write, damaged);
             const healthy = try pick(&unit);
             try std.testing.expect(!std.mem.eql(u8, sessionOf(&healthy), sessionOf(&damaged)));
@@ -4559,6 +4628,7 @@ test "restart recovery on every lane skips damaged Sessions and recovers the oth
             inline for (.{
                 "UPDATE session SET provider='' WHERE session_ref=?1",
                 "UPDATE session_state SET detail='?' WHERE session_ref=?1",
+                "UPDATE session_state SET state_version=9223372036854775807 WHERE session_ref=?1",
                 "DELETE FROM session WHERE session_ref=?1",
                 "DELETE FROM turn WHERE session_ref=?1",
             }) |damage| {
@@ -4606,6 +4676,7 @@ test "uncertain Action recovery skips a damaged Session and recovers another Ses
             "UPDATE session_state SET detail='?' WHERE session_ref=?1",
             "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
             "UPDATE model_call SET turn_id=(SELECT max(turn_id) FROM turn) WHERE session_ref=?1",
+            "UPDATE session_state SET state_version=9223372036854775807 WHERE session_ref=?1",
             "UPDATE action_operation SET sender_handle='an-oversized-sender-handle-that-no-row-can-decode' WHERE session_ref=?1",
             "DELETE FROM session WHERE session_ref=?1",
             "DELETE FROM turn WHERE session_ref=?1",

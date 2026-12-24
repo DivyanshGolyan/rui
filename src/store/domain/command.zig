@@ -1049,7 +1049,7 @@ pub const MessagePost = struct {
     digest: [32]u8,
 
     pub fn validate(self: MessagePost) !void {
-        if (!self.binding.valid() or !validId(self.content_id)) return error.CorruptStore;
+        if (!self.binding.valid() or !validId(self.content_id) or self.length > std.math.maxInt(i64)) return error.CorruptStore;
     }
 };
 
