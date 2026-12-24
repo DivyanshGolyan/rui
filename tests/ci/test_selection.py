@@ -1300,13 +1300,16 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, build == native == 'success')
         needs = SimpleNamespace(plan=SimpleNamespace(outputs=SimpleNamespace(native='true')),
                                 macos_build=SimpleNamespace(result='success'),
-                                darwin_archive=SimpleNamespace(result='skipped'))
+                                darwin_archive=SimpleNamespace(
+                                    result='skipped', outputs=SimpleNamespace(artifact='')))
         self.assertTrue(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs, 'version': ''}))
-        for archive in ('success', 'failure', 'cancelled', 'abandoned', 'skipped'):
-            with self.subTest(archive=archive):
+        for archive, artifact, runs in (('success', '17', True), ('success', '', False), ('failure', '', False),
+                                        ('cancelled', '', False), ('abandoned', '', False), ('skipped', '', False)):
+            with self.subTest(archive=archive, artifact=artifact):
                 needs.darwin_archive.result = archive
+                needs.darwin_archive.outputs.artifact = artifact
                 self.assertEqual(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs,
-                                                   'version': '1.2.3'}), archive == 'success')
+                                                   'version': '1.2.3'}), runs)
         needs.macos_build.result = 'skipped'
         self.assertFalse(eval(expression, {'__builtins__': {}, 'cancelled': lambda: False, 'needs': needs, 'version': ''}))
         needs.macos_build.result = 'success'

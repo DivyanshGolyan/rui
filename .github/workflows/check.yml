@@ -1311,7 +1311,7 @@ jobs:
   macos_suites:
     name: macos suites (${{ matrix.name }})
     needs: [plan, mac_runner, macos_build, darwin_archive]
-    if: ${{ !cancelled() && needs.plan.outputs.native == 'true' && needs.macos_build.result == 'success' && (inputs.release-version == '' || needs.darwin_archive.result == 'success') }}
+    if: ${{ !cancelled() && needs.plan.outputs.native == 'true' && needs.macos_build.result == 'success' && (inputs.release-version == '' || (needs.darwin_archive.result == 'success' && needs.darwin_archive.outputs.artifact != '')) }}
     env:
       DARWIN_RELEASE_ARTIFACT: ${{ needs.darwin_archive.outputs.artifact }}
     runs-on: ${{ fromJSON(needs.mac_runner.outputs.runs_on || '"macos-15"') }}
