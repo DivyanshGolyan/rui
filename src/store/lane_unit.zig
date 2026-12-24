@@ -388,11 +388,9 @@ const Retry = struct {
     fn gather(retry: *Retry) !usize {
         const selected = try retry.run.outcome;
         if (selected.slice().len == 0) return 0;
-        switch (retry.answer[0].verdict) {
-            .committed => |saved| retry.saved[0] = saved,
-            .failed => |err| return if (err == error.SetCountMiss) 0 else err,
-            .gone, .declined => return 0,
-            .deferred => unreachable,
+        switch (try retry.entry.lane.retryAnswer(retry.input[0].session, retry.answer[0].verdict)) {
+            .admitted => |saved| retry.saved[0] = saved,
+            .none, .left => return 0,
         }
         return 1;
     }
@@ -985,6 +983,15 @@ pub const Unit = struct {
         action: struct { binding: action.ActionAttemptBinding, result: anyerror!action.ActionSettlement },
     };
 
+    fn leavingDamaged(u: *Unit, prep: *Preparation, result: anyerror!void) anyerror!void {
+        result catch |err| {
+            if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
+            const session = prep.owner();
+            u.lane.dropDamaged(session, err, "AdmitModel");
+            prep.deinit();
+        };
+    }
+
     pub fn completion(u: *Unit) Result {
         if (u.borrowed) |job| {
             u.borrowed = null;
@@ -1053,8 +1060,8 @@ pub const Unit = struct {
             .mail, .proof, .preflight, .mutation, .activity_page, .read => .client,
             .model, .action => u.retained.members()[0].result(),
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
-            .prepare => |*q| .{ .preparation = q.run.answer },
-            .freeze => |*f| .{ .preparation = f.prep.frozen(f.run.provenAnswer(u.lost())) },
+            .prepare => |*q| .{ .preparation = u.leavingDamaged(q.task.prep, q.run.answer) },
+            .freeze => |*f| .{ .preparation = u.leavingDamaged(f.prep, f.prep.frozen(f.run.provenAnswer(u.lost()))) },
             inline .uncertain, .exhausted => |*r| .{ .recovery = if (r.run.provenAnswer(u.lost())) |answer| u.restart.finish(u.lane, r.t.input.active, answer) else |err| err },
             .retry => |*r| .{ .admission = .{ .saved = r.saved[0 .. r.result catch 0], .result = r.result, .fallback = false } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
