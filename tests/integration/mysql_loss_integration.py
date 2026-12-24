@@ -41,6 +41,7 @@ class Link:
         self.client = client
         self.server = server
         self.lane = None
+        self.unsaved = 0
         self.connection_id = None
         self.buffers = {client: bytearray(), server: bytearray()}
 
@@ -56,6 +57,9 @@ class Link:
                 break
             yield bytes(data[:end])
             del data[:end]
+
+
+PRESSURE_BYTES = 256 * 1024
 
 
 class Cut:
@@ -105,7 +109,7 @@ class Cut:
         if self.moment != "backpressure" or self.pending is not link:
             return
         data = link.buffers[link.client]
-        if len(data) >= 4 and int.from_bytes(data[:3], "little") > 256 * 1024:
+        if len(data) >= 4 and int.from_bytes(data[:3], "little") > PRESSURE_BYTES:
             self.pending = None
             self.hold(link)
 
@@ -132,7 +136,9 @@ class Cut:
             packet = self.exclusion_query(link, sql, packet)
         if link.lane is None and (owner := re.search(rb"JOIN store_lane l ON l.lane=(\d+)", sql)):
             link.lane = int(owner[1])
-        if self.target is None and b"INSERT INTO action_operation(" in sql:
+        chosen = self.moment != "backpressure" or link.unsaved > PRESSURE_BYTES
+        link.unsaved = 0 if b"COMMIT;" in sql else link.unsaved + len(sql)
+        if self.target is None and chosen and b"INSERT INTO action_operation(" in sql:
             self.target = link
             if self.moment not in ("commit", "result"):
                 self.events.append("before")
@@ -201,7 +207,7 @@ def scripted_reply(request, large):
     marker = tag + "-call"
     if not outputs:
         args = {"cmd": f"echo {marker} >> runs && echo {marker}", "description": "Record this call"}
-        if large:
+        if large and tag == "loss-0":
             args["stdin"] = "\x01" * (80 * 1024)
         return model_fixture.sse_tool_calls(tag + "-tool", [("bash", marker, json.dumps(args))])
     assert len(outputs) == 1 and outputs[0]["call_id"] == marker and marker in str(outputs[0]["output"]), outputs
