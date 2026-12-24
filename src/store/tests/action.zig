@@ -4319,7 +4319,7 @@ test "dispatch work read leaves a damaged Session out and still offers another S
     }.run);
 }
 
-test "dispatch offers no call of a chat whose reply lost a call or whose Turn disagrees about continuing, however it reads that chat" {
+test "a chat that lost one of its reply's calls, or is marked to continue too early, holds up no other chat and continues no Turn" {
     try store_testing.forEachEngine(struct {
         const lost_first: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=0";
         const lost_second: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=1";
@@ -4329,9 +4329,8 @@ test "dispatch offers no call of a chat whose reply lost a call or whose Turn di
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
             inline for (.{ lost_first, lost_second, continues }) |damage| {
-                for ([_]Reading{ .rebuilt, .changed }) |reading| try check(case, damage, reading);
+                for (std.enums.values(Reading)) |reading| try check(case, damage, reading);
             }
-            try check(case, lost_first, .stale_pick);
         }
 
         fn check(case: *store_testing.Case, comptime damage: [:0]const u8, reading: Reading) !void {
@@ -4354,13 +4353,16 @@ test "dispatch offers no call of a chat whose reply lost a call or whose Turn di
             defer session_facts.HeadOracle.damaged = null;
             try store_testing.handDelete(&storage, damage, .{sessions[0].slice()});
             readAgain(storage.bindToRef(sessions[0].slice()), reading);
-            for (0..2) |_| {
-                _ = try storage.dispatchWork(false, capacity);
-                const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?;
-                try std.testing.expectEqualStrings(sessions[1].slice(), &next.permit.binding.session);
+            const most_damaged: usize = if (damage.ptr == continues.ptr) 2 else 1;
+            var started: [2]usize = @splat(0);
+            while (true) {
+                try std.testing.expect(!(try storage.dispatchWork(false, capacity)).tool_continuation);
+                const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})) orelse break;
+                started[@intFromBool(std.mem.eql(u8, sessions[1].slice(), &next.permit.binding.session))] += 1;
+                try std.testing.expect(started[0] <= most_damaged and started[1] <= 2);
             }
-            _ = try storage.dispatchWork(false, capacity);
-            try std.testing.expect(try storage.admitNextActionAttempt(capacity, 30_000, .{}) == null);
+            try std.testing.expectEqual(2, started[1]);
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
             try std.testing.expect(!storage.isFenced());
         }
 
@@ -4372,14 +4374,18 @@ test "dispatch offers no call of a chat whose reply lost a call or whose Turn di
     }.run);
 }
 
-test "a core call that cannot be read leaves its chat out, and another chat's Bash call still starts" {
+test "a core call that is gone or cannot be read counts as progress, and another chat's Bash call still starts" {
     try store_testing.forEachEngine(struct {
+        const unreadable: [:0]const u8 = "DELETE FROM session_revision WHERE session_ref=?1";
+        const gone: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1";
+
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
-            for ([_]bool{ false, true }) |rebuild| try check(case, rebuild);
+            for ([_]bool{ false, true }) |rebuild| try check(case, unreadable, rebuild);
+            try check(case, gone, false);
         }
 
-        fn check(case: *store_testing.Case, rebuild: bool) !void {
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8, rebuild: bool) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4395,15 +4401,15 @@ test "a core call that cannot be read leaves its chat out, and another chat's Ba
             const id = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
             session_facts.HeadOracle.damaged = id;
             defer session_facts.HeadOracle.damaged = null;
-            try store_testing.handDelete(&storage, "DELETE FROM session_revision WHERE session_ref=?1", .{damaged.slice()});
+            try store_testing.handDelete(&storage, damage, .{damaged.slice()});
             const lane = storage.bindToRef(damaged.slice());
             lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
             if (rebuild) lane.ready.distrust();
             _ = try storage.dispatchWork(false, capacity);
-            const left_out = storage.chats_left_out.load(.acquire);
+            const corrections = storage.readyCorrections();
             try std.testing.expect(try storage.nextCoreWork(capacity) == null);
-            try std.testing.expect(storage.chats_left_out.load(.acquire) != left_out);
-            try std.testing.expect(lane.ready.leftOut().contains(id));
+            try std.testing.expect(storage.readyCorrections() != corrections);
+            try std.testing.expectEqual(damage.ptr == unreadable.ptr, lane.ready.leftOut().contains(id));
             _ = try storage.dispatchWork(false, capacity);
             const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?;
             try std.testing.expectEqualStrings(healthy.slice(), &next.permit.binding.session);

@@ -52,13 +52,6 @@ pub const in_batch = blk: {
 const proposal_items = "WHERE item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3";
 const proposal_actions = "LEFT JOIN action_operation action ON action.parent_operation_id=item.operation_id AND action.session_ref=item.session_ref AND action.call_ordinal=item.call_ordinal " ++ proposal_items;
 
-pub fn hasUnboundCallSql(comptime session: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM turn active CROSS JOIN model_output_item item ON item.operation_id=active.operation_id " ++
-        "LEFT JOIN action_operation action ON action.parent_operation_id=item.operation_id AND action.session_ref=item.session_ref AND action.call_ordinal=item.call_ordinal " ++
-        "WHERE active.session_ref=" ++ session ++ " AND active.outcome_at=0 AND item.session_ref=active.session_ref AND item.item_kind=3 " ++
-        "AND item.rejection_code IS NULL AND item.call_ordinal IS NOT NULL AND action.action_id IS NULL)";
-}
-
 fn appliedFrontierSql(comptime session: []const u8) []const u8 {
     return "coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1)";
 }
@@ -227,6 +220,15 @@ test "only writes to what a Session's readiness reads move it" {
     inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesReadiness(case.sql));
 }
 
+pub const session_heads = rsql.Read(.{
+    .loop_debt = true,
+    .sql = "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,state.detail " ++
+        "FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
+    .Args = Named,
+    .Row = HeadRow,
+    .cardinality = .each,
+});
+
 pub fn readinessOf(importing: bool, head: session_state.State) readiness_rule.Session {
     return .{
         .provider = null,
@@ -235,6 +237,22 @@ pub fn readinessOf(importing: bool, head: session_state.State) readiness_rule.Se
         .turn = if (head.turn) |turn| turn.facts else null,
     };
 }
+
+pub const HeadRow = struct {
+    session_ref: Ref,
+    provider: connection.Name,
+    importing: bool,
+    detail: ?Bounded(session_state.detail.max_bytes),
+
+    pub fn stored(row: *const HeadRow) ?session_state.State {
+        const text = if (row.detail) |*text| text else return null;
+        return session_state.detail.decode(text.slice());
+    }
+
+    pub fn session(row: *const HeadRow, head: session_state.State) readiness_rule.Session {
+        return readinessOf(row.importing, head);
+    }
+};
 
 pub const SessionRow = struct {
     session_ref: Ref,
