@@ -148,7 +148,7 @@ test "Session list pages accepted creation order with exact workspace and fixed 
     }.run);
 }
 
-test "retry crossings skip missing Session state and publish only the healthy deadline" {
+test "retry crossings publish the deadline of every chat the list can show, also one that lost its Session state" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -166,11 +166,12 @@ test "retry crossings skip missing Session state and publish only the healthy de
             }
             try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
             const baseline = try storage.publishRetryCrossings(0, 0);
-            try std.testing.expectEqual(2, baseline.next);
-            const skipped = try storage.publishRetryCrossings(0, 1);
-            try std.testing.expectEqual(baseline.generation, skipped.generation);
+            try std.testing.expectEqual(1, baseline.next);
+            const first = try storage.publishRetryCrossings(0, 1);
+            try std.testing.expectEqual(baseline.generation + 1, first.generation);
+            try std.testing.expectEqual(2, first.next);
             const crossing = try storage.publishRetryCrossings(1, 2);
-            try std.testing.expectEqual(baseline.generation + 1, crossing.generation);
+            try std.testing.expectEqual(first.generation + 1, crossing.generation);
             try std.testing.expectEqual(null, crossing.next);
         }
     }.run);
@@ -252,10 +253,6 @@ test "SUI-58 host_retry_work_version" {
             var reversed_row = try testingListRow(&storage, &tmp, session.slice());
             defer reversed_row.deinit();
             try std.testing.expectEqualStrings("retrying", reversed_row.get(&.{ "work", "state", "kind" }).string);
-            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
-            const waiting = try storage.publishRetryCrossings(31_000, due - 1);
-            try std.testing.expectEqual(@as(?u64, due), waiting.next);
-            try std.testing.expectEqual(waiting.generation + 1, (try storage.publishRetryCrossings(due - 1, due)).generation);
         }
     }.run);
 }
