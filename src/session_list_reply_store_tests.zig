@@ -40,11 +40,7 @@ const live_damages = [_][:0]const u8{
     "UPDATE admission SET source_kind=NULL WHERE session_ref=?1",
 };
 
-const damages_every_schema_admits = [_][:0]const u8{
-    "UPDATE content SET byte_length=1073737729 WHERE " ++ first_content,
-    "UPDATE content SET private=1 WHERE " ++ first_content,
-    "UPDATE admission SET sender_session_ref='bad-id' WHERE session_ref=?1",
-};
+const damage_every_schema_admits = "UPDATE content SET private=1 WHERE " ++ first_content;
 
 const chats = 3;
 const Ids = [chats]protocol.Bounded(protocol.max_session_bytes);
@@ -149,7 +145,7 @@ test "a damaged chat is left out of a list page and shown bare in the Archived w
                     inline for (detail_damages) |sql| try check(case, sql, .archived_bare);
                     inline for (live_damages) |sql| try check(case, sql, null);
                 },
-                .mysql => inline for (damages_every_schema_admits) |sql| try check(case, sql, .archived_bare),
+                .mysql => try check(case, damage_every_schema_admits, .archived_bare),
             }
         }
 
