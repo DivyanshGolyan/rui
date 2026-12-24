@@ -391,7 +391,7 @@ pub const Driver = struct {
     hook: Hook = .{},
 
     pub fn discover(self: *Driver) !usize {
-        var cursor: ?Key = null;
+        var cursor: ?mail.Cursor = null;
         var total: usize = 0;
         while (true) {
             const page = try transition.apply(self.storage.testingLane(), mail.Discover, cursor, .{});
