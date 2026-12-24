@@ -301,3 +301,170 @@ test "a session list leaves out a chat whose row the client would refuse, live a
         }
     }
 }
+
+fn damage(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
+    if (storage.kind() == .mysql) return store_testing.handDelete(storage, sql, args);
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
+    defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF") catch unreachable;
+    try store_testing.handDelete(storage, sql, args);
+}
+
+fn readScopedPage(storage: *Store, tmp: *std.testing.TmpDir, scope: ?[]const u8, cursor: protocol_reply.SessionListCursor) !protocol_reply.SessionListPage {
+    var request: protocol.ListSessions = .{ .after = cursor.after, .ceiling = cursor.ceiling, .since = cursor.since };
+    if (scope) |path| {
+        request.workspace = .{};
+        try request.workspace.?.set(path);
+    }
+    var used = std.atomic.Value(u64).init(0);
+    const bytes = try testingSessionList(storage, tmp, request, &used, 1);
+    defer std.testing.allocator.free(bytes);
+    const file = try tmp.dir.createFile(std.testing.io, "scoped-page", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writePositionalAll(std.testing.io, bytes, 0);
+    return protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, scope, cursor);
+}
+
+test "a session list steps past chats with unusable references at a page boundary, in every scope" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            const width = protocol.session_list_page_size;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
+            var healthy: [2 * width]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            var total: usize = 0;
+            var key: [32]u8 = undefined;
+            for (0..4 * width) |index| {
+                const session = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "reference-{d}", .{index}));
+                if (index >= width - 1 and index < 3 * width - 1) {
+                    try damage(&storage, "UPDATE session SET session_ref=substr(session_ref,1,5) WHERE session_ref=?1", .{session.slice()});
+                    continue;
+                }
+                healthy[total] = session;
+                total += 1;
+            }
+            try std.testing.expectEqual(healthy.len, total);
+            for ([_]?[]const u8{ null, path }) |scope| {
+                var cursor: protocol_reply.SessionListCursor = .{};
+                var shown: usize = 0;
+                while (true) {
+                    const page = try readScopedPage(&storage, &tmp, scope, cursor);
+                    for (page.rows[0..page.count]) |*row| {
+                        try std.testing.expectEqualStrings(healthy[shown].slice(), row.reference.slice());
+                        shown += 1;
+                    }
+                    cursor = page.next orelse break;
+                }
+                try std.testing.expectEqual(total, shown);
+            }
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "a changed page of one workspace answers in full when a changed chat no longer belongs to it" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
+            const healthy = try configureTestSession(&storage, "scoped-healthy");
+            const moved = try configureTestSession(&storage, "scoped-moved");
+            const before = try readScopedPage(&storage, &tmp, path, .{});
+            try submitTestMessage(&storage, &tmp, "scoped-moved-input", "scoped-moved-message", moved.slice(), "q");
+            try submitTestMessage(&storage, &tmp, "scoped-healthy-input", "scoped-healthy-message", healthy.slice(), "q");
+            try damage(&storage, "UPDATE session SET workspace='/elsewhere' WHERE session_ref=?1", .{moved.slice()});
+            const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
+            try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
+            try std.testing.expectEqual(1, after.count);
+            try std.testing.expectEqualStrings(healthy.slice(), after.rows[0].reference.slice());
+            try std.testing.expect(after.rows[0].first_message != null);
+        }
+    }.run);
+}
+
+test "a chat waiting to retry without a saved cause leaves the list and its parent's counts" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            inline for (.{
+                "UPDATE model_call SET last_failure_code='' WHERE session_ref=?1",
+                "UPDATE session_state SET next_position=0 WHERE session_ref=?1",
+            }) |sql| {
+                errdefer std.debug.print("damage: {s}\n", .{sql});
+                try check(case, sql);
+            }
+        }
+
+        fn check(case: *store_testing.Case, comptime sql: [:0]const u8) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "cause-parent");
+            const child = try configureTestSession(&storage, "cause-child");
+            try submitTestMessage(&storage, &tmp, "cause-input", "cause-message", child.slice(), "q");
+            const model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(model, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+            try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            const whole = try readScopedPage(&storage, &tmp, null, .{});
+            try std.testing.expectEqual(2, whole.count);
+            try std.testing.expectEqual(1, whole.rows[0].descendant_count);
+            try damage(&storage, sql, .{child.slice()});
+            const page = try readScopedPage(&storage, &tmp, null, .{});
+            try std.testing.expectEqual(1, page.count);
+            try std.testing.expectEqualStrings(parent.slice(), page.rows[0].reference.slice());
+            try std.testing.expectEqual(0, page.rows[0].descendant_count);
+            try std.testing.expectEqual(page.rows[0].state_change_at, page.rows[0].subtree_state_change_at);
+        }
+    }.run);
+}
+
+test "a damaged first Message costs a chat its preview and nothing else, live and archived" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const ids = [_]protocol.Bounded(protocol.max_session_bytes){ try configureTestSession(&storage, "preview-first"), try configureTestSession(&storage, "preview-damaged"), try configureTestSession(&storage, "preview-last") };
+            for (ids, [_][]const u8{ "preview-input-0", "preview-input-1", "preview-input-2" }) |id, name| try submitTestMessage(&storage, &tmp, name, name, id.slice(), name);
+            try damage(&storage, "UPDATE content SET byte_length=-1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{ids[1].slice()});
+            const page = try readScopedPage(&storage, &tmp, null, .{});
+            try std.testing.expectEqual(ids.len, page.count);
+            for (ids, page.rows[0..page.count], 0..) |id, *row, index| {
+                try std.testing.expectEqualStrings(id.slice(), row.reference.slice());
+                try std.testing.expectEqual(index != 1, row.first_message != null);
+            }
+            var key: [32]u8 = undefined;
+            for (ids, 0..) |id, index| {
+                var command: protocol.SessionArchiveCommand = .{ .archived = true };
+                try command.key.set(try std.fmt.bufPrint(&key, "preview-archive-{d}", .{index}));
+                try command.session.set(id.slice());
+                try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
+            }
+            const window: session_list.ArchivedWindow = .{ .cursor = .tail, .rows = ids.len };
+            var used = std.atomic.Value(u64).init(0);
+            const bytes = try testingSessionList(&storage, &tmp, .{ .archive = .archived, .window = window }, &used, 1);
+            defer std.testing.allocator.free(bytes);
+            const file = try tmp.dir.createFile(std.testing.io, "preview-window", .{ .read = true });
+            defer file.close(std.testing.io);
+            try file.writePositionalAll(std.testing.io, bytes, 0);
+            const archived = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
+            try std.testing.expectEqual(ids.len, archived.count);
+        }
+    }.run);
+}
