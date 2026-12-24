@@ -4314,6 +4314,52 @@ test "dispatch work read leaves a damaged Session out and still offers another S
     }.run);
 }
 
+test "restart recovery on every lane skips damaged Sessions and recovers the others" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            inline for (.{
+                "UPDATE session SET provider='' WHERE session_ref=?1",
+                "UPDATE session_state SET detail='?' WHERE session_ref=?1",
+                "DELETE FROM session WHERE session_ref=?1",
+                "DELETE FROM turn WHERE session_ref=?1",
+            }) |damage| {
+                errdefer std.debug.print("damage: {s}\n", .{damage});
+                try check(case, damage);
+            }
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const count: u8 = @intCast(storage.lanes().len);
+            const last = count - 1;
+            const damaged = try store_testing.configureTestSessionHomedOn(&storage, last, count, "damaged");
+            _ = try admitTestBash(&storage, &tmp, damaged.slice(), "damaged");
+            const healthy = try store_testing.configureTestSessionHomedOn(&storage, last, count, "healthy");
+            _ = try admitTestBash(&storage, &tmp, healthy.slice(), "healthy");
+
+            readiness_domain.Oracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer readiness_domain.Oracle.damaged = null;
+            try store_testing.handDelete(&storage, damage, .{damaged.slice()});
+            for (storage.lanes()) |*lane| {
+                var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
+                while (try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } })) {
+                    while (!unit.advance()) unit.awaitForTesting();
+                    _ = try unit.completion().recovery;
+                }
+                try std.testing.expect(!unit.discovering());
+            }
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{healthy.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{damaged.slice()}));
+        }
+    }.run);
+}
+
 test "uncertain Action recovery skips a damaged Session and recovers another Session's Action" {
     try store_testing.forEachEngine(struct {
         const damages = [_][:0]const u8{
