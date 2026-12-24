@@ -484,8 +484,12 @@ def main(argv=None, *, mysql_only=None, hosted=False):
     if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
         environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
-        return run_in_workspace(args.binary, arguments, args.timeout, args.mode, environ, args.output,
-                                select_workspace(args.mode, environ, hosted))
+        scratch = select_workspace(args.mode, environ, hosted)
+        if args.mode == "run" and (engine := environ.get("RUI_QUERY_GROWTH")):
+            from query_growth import check
+            with live_engines.mysql_lease(environ, exclusive=True, timeout=args.timeout) if engine == "mysql" else nullcontext():
+                check(args.binary, engine, scratch)
+        return run_in_workspace(args.binary, arguments, args.timeout, args.mode, environ, args.output, scratch)
     except (OSError, ValueError) as error:
         print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
         return 1

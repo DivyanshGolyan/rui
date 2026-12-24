@@ -211,15 +211,17 @@ func (s *replyWriter) write(lo, hi int) string {
 	if late := begin - from; late > s.t.SelfLateNs {
 		s.t.SelfLateNs = late
 	}
-	_, err := s.w.Write(s.buf)
-	if err == nil {
-		s.t.ReplyBytes += len(s.buf)
+	n, err := s.w.Write(s.buf)
+	if err != nil {
+		n = 0
+	} else {
 		err = s.rc.Flush()
-		closedAfterReading := hi == s.sse.End()+1 && s.ctx.Err() != nil && core.ReportsSettlement(s.d.plan, s.d.prof)
-		if closedAfterReading {
-			err = nil
-		}
 	}
+	closedAfterReading := hi == s.sse.End()+1 && s.ctx.Err() != nil && core.ReportsSettlement(s.d.plan, s.d.prof)
+	if err != nil && closedAfterReading {
+		n, err = len(s.buf), nil
+	}
+	s.t.ReplyBytes += n
 	done := clock.Now()
 	s.t.BlockedNs += done - begin
 	s.prevEnd = done

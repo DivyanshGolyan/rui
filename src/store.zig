@@ -194,6 +194,7 @@ test {
     _ = @import("store/catalog.zig");
     _ = @import("store/tests.zig");
     _ = @import("store/engine_contract.zig");
+    _ = @import("store/neighbours.zig");
     _ = @import("store/tests/access_rules.zig");
     _ = @import("store/tests/action.zig");
     _ = @import("store/tests/action_parts.zig");

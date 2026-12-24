@@ -4217,9 +4217,13 @@ test "a chat whose stored reference is not a Session ID holds up no other chat's
     }.run);
 }
 
-test "a Turn never continues for a queued message whose row says another Turn took it" {
+test "a Turn never continues for a queued message whose row is gone or taken" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
+            inline for (.{ "UPDATE admission SET turn_id=999999937", "DELETE FROM admission" }) |damage| try check(case, damage);
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: []const u8) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4238,8 +4242,8 @@ test "a Turn never continues for a queued message whose row says another Turn to
             defer mapped.value.deinit();
             session_facts.HeadOracle.damaged = sessions[0].slice()[0..@sizeOf(change_ring.Id)].*;
             defer session_facts.HeadOracle.damaged = null;
-            try store_testing.handDelete(&storage, "UPDATE admission SET turn_id=999999937 WHERE session_ref=?1 AND turn_id IS NULL", .{sessions[0].slice()});
-            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id=999999937", .{}));
+            try store_testing.handDelete(&storage, damage ++ " WHERE session_ref=?1 AND turn_id IS NULL", .{sessions[0].slice()});
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NULL", .{}));
             for (storage.lanes()) |*lane| lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
             var out: [2]ModelOracle.Admission = undefined;
             var admitted: usize = 0;

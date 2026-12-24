@@ -94,7 +94,13 @@ fn use(storage: *Store) !void {
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{database(storage)}));
 }
 
+pub var neighbours: ?*Store = null;
+
 pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
+    return acquire(path, io, neighbours);
+}
+
+fn acquire(path: []const u8, io: std.Io, seed: ?*Store) ![40]u8 {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     _ = try connection();
@@ -117,6 +123,7 @@ pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
         if (try readU64(&root) == 0) continue;
         entry.dirty = true;
         try empty(database_name);
+        if (seed) |source| try copy(source, database_name, path);
         std.heap.page_allocator.free(entry.path);
         entry.path = owned_path;
         entry.dirty = false;
@@ -135,9 +142,11 @@ pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
         else => {},
     };
     if (!exists) {
-        for (comptime schema.objects(.mysql)) |object| try run(object.sql);
+        const objects = if (schema.testingNeighbours()) comptime schema.plainObjects(.mysql) else comptime schema.objects(.mysql);
+        for (objects) |object| try run(object.sql);
         try installFixture(name);
     }
+    if (seed) |source| try copy(source, name, path);
     databases.appendAssumeCapacity(.{ .name = fresh_name, .path = owned_path });
     return fresh_name;
 }
@@ -145,11 +154,18 @@ pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
 pub fn forkCurrent(source: *Store, tmp: *std.testing.TmpDir, io: std.Io) ![40]u8 {
     var path_buffer: [protocol.max_store_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(io, &path_buffer);
-    const name_buffer = try acquireDatabase(path_buffer[0..length], io);
+    const name_buffer = try acquire(path_buffer[0..length], io, null);
     const name = std.mem.sliceTo(&name_buffer, 0);
     {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
+        try copy(source, name, null);
+    }
+    return name_buffer;
+}
+
+fn copy(source: *Store, name: []const u8, selector: ?[]const u8) !void {
+    {
         var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer text.deinit();
         try text.writer.print("USE {s};SET foreign_key_checks=0;START TRANSACTION;", .{name});
@@ -168,7 +184,10 @@ pub fn forkCurrent(source: *Store, tmp: *std.testing.TmpDir, io: std.Io) ![40]u8
         errdefer run("ROLLBACK;SET foreign_key_checks=1") catch @panic("could not restore the MySQL fixture session");
         try run(text.written());
     }
-    return name_buffer;
+    if (selector) |path| {
+        try send("UPDATE store SET store_selector=?1", .{path});
+        try drain(&root, null);
+    }
 }
 
 fn installFixture(name: []const u8) !void {
@@ -2058,23 +2077,7 @@ pub fn handlerReads(storage: *Store) !u64 {
 
 pub fn connectionReads(source: *wire.Connection) !u64 {
     try source.query("SHOW SESSION STATUS LIKE 'Handler_read%'");
-    const Row = struct { name: protocol.Bounded(64), value: protocol.Bounded(32) };
-    var columns: rows.Columns(Row) = undefined;
-    var total: u64 = 0;
-    var count: usize = 0;
-    while (!source.isReady()) switch (try source.next()) {
-        .columns => |n| columns = try rows.readColumns(Row, source, n),
-        .row => {
-            var row: Row = undefined;
-            try rows.decodeRow(Row, &columns, source, &row);
-            total += try std.fmt.parseInt(u64, row.value.slice(), 10);
-            count += 1;
-        },
-        .err => return error.QueryFailed,
-        else => {},
-    };
-    try std.testing.expect(count >= 7);
-    return total;
+    return @import("engine/Mysql.zig").readHandlerStatus(source);
 }
 
 const HistoryReads = struct {
