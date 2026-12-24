@@ -46,6 +46,7 @@ const Provider = struct {
         const server = try (try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0")).listen(io, .{});
         self.listener = server.socket.handle;
         self.port = server.socket.address.getPort();
+        errdefer _ = std.c.close(self.listener);
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
     }
 
@@ -373,8 +374,8 @@ fn seed(arena: Allocator, tmp: *std.testing.TmpDir, path: []const u8, variant: V
     for (try query(arena, database, try std.fmt.allocPrint(arena, "SELECT min(f.rowid) FROM corpus_fts f JOIN corpus_publication p ON p.key=f.rowid/16777216 WHERE p.session_ref<>'{s}' GROUP BY p.key", .{healthy.slice()}))) |row|
         try chunks.append(arena, row[0]);
 
-    try storage.close();
     closed = true;
+    try storage.close();
     return .{
         .chunks = chunks.items,
         .path = path,
@@ -574,6 +575,7 @@ const World = struct {
     database: []const u8,
     storage: *Store,
     open: bool,
+    ended_fenced: bool,
     lease: platform.StoreLease,
     host: Fixture,
     parts: TestParts,
@@ -590,6 +592,7 @@ const World = struct {
         w.arena = arena;
         w.plan = plan;
         w.dir = std.testing.tmpDir(.{ .iterate = true });
+        errdefer w.dir.cleanup();
         w.served = served;
         w.next_key = 0;
         var buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -598,20 +601,31 @@ const World = struct {
         try std.Io.Dir.copyFileAbsolute(plan.path, w.database, io, .{});
         w.storage = try arena.create(Store);
         w.open = false;
+        w.ended_fenced = false;
         return w;
     }
 
     fn openStore(w: *World) !void {
         try store_module.opening.openTarget(w.storage, io, .{ .sqlite = w.database }, selector, .{ .testing_oracles = false });
-        w.open = true;
+        errdefer w.storage.close() catch {};
         w.lease = .{ .io = io, .paths = .{}, .store_dir = w.dir.dir, .lock_file = null };
         try w.lease.paths.store_identity.set(w.root);
         try w.lease.paths.scratch.set(w.root);
         w.host = .{ .io = io, .allocator = gpa, .lease = &w.lease, .store = w.storage, .providers = w.served, .model_lists = .init(io, gpa, w.served) };
+        errdefer w.host.model_lists.deinit();
         w.diagnostics = try HostDiagnostics.open(io, w.dir.dir, HostDiagnostics.default_cap_bytes);
         w.restartLifecycle();
         w.retention = output_retention.Queue.initialize(io, w.root, .{ .used = &w.host.scratch_used, .limit = 64 << 20 }, &.{});
         w.host.retention = &w.retention;
+        w.open = true;
+    }
+
+    fn close(w: *World) !void {
+        if (!w.open) return;
+        w.open = false;
+        w.host.model_lists.deinit();
+        w.diagnostics.close();
+        try w.storage.close();
     }
 
     fn restartLifecycle(w: *World) void {
@@ -622,17 +636,13 @@ const World = struct {
     }
 
     fn destroy(w: *World) void {
-        if (w.open) {
-            w.host.model_lists.deinit();
-            w.diagnostics.close();
-            w.storage.close() catch {};
-        }
+        w.close() catch {};
         w.dir.cleanup();
     }
 
     fn fenced(w: *World) bool {
         const phase = w.host.lifecycle.phase.load(.acquire);
-        return w.storage.isFenced() or phase == .fenced or phase == .stopping;
+        return w.ended_fenced or w.storage.isFenced() or phase == .fenced or phase == .stopping;
     }
 
     fn fenceCause(w: *World) ![]const u8 {
@@ -900,6 +910,7 @@ const Drive = struct {
         self.last = now;
         if (self.waits >= max_waits) self.busy = true;
         if (self.busy or self.quiet >= quiet_waits) {
+            self.w.ended_fenced = self.w.fenced();
             _ = self.w.host.lifecycle.advance(.ending);
             return;
         }
@@ -935,6 +946,7 @@ fn runHost(w: *World, provider: *Provider) !Outcome {
     w.host.lifecycle.testing_wait = null;
     if (watchdog.fired.load(.acquire)) return .{ .status = 5, .code = "host loop never went quiet or waited" };
     if (drive.busy) return .{ .status = 4, .code = "host loop still busy after its wait budget" };
+    if (w.ended_fenced) return .{ .status = 8, .code = "fence" };
     if (!w.fenced()) w.restartLifecycle();
     if (!w.fenced()) server_execution.drainCorpus(w.storage, server_host.nowNs(io) + 5 * std.time.ns_per_s) catch |err| {
         w.host.lifecycle.fenceDispatch("session search indexing", err);
@@ -1013,6 +1025,10 @@ const Report = struct {
     }
 };
 
+fn failedReply(status: u16) bool {
+    return status < 100 or status >= 500;
+}
+
 const Runner = struct {
     plan: *const Seed,
     steps: []const Step,
@@ -1034,10 +1050,7 @@ const Runner = struct {
             return null;
         }
         if (mode == .reopened) {
-            w.host.model_lists.deinit();
-            w.diagnostics.close();
-            try w.storage.close();
-            w.open = false;
+            try w.close();
             w.dir.dir.deleteFile(io, "diagnostics/host-1.jsonl") catch {};
             try w.openStore();
             w.storage.validateRetryWaits((server_host.Limits{}).retry_waits_ms) catch |err| {
@@ -1045,6 +1058,12 @@ const Runner = struct {
             };
         }
         return w;
+    }
+
+    fn runApplied(runner: *const Runner, mutation: *const Mutation, mode: Mode, report: *Report, prefix: []const u8) !void {
+        if (try runner.run(mutation, mode, report, prefix)) return;
+        std.debug.print("{s}\t{t}\tdamage was not applied\n", .{ prefix, mode });
+        return error.DamageNotApplied;
     }
 
     fn run(runner: *const Runner, mutation: ?*const Mutation, mode: Mode, record: ?*Report, prefix: []const u8) !bool {
@@ -1058,6 +1077,7 @@ const Runner = struct {
         for (runner.steps, runner.baseline) |*step, *expected| {
             if (world == null) {
                 world = runner.enter(arena, mutation, mode, &refused) catch |err| {
+                    if (mutation == null) return err;
                     if (record) |out| try out.failed("{s}\t{t}\t{s}\topen\tstore does not open: {s}", .{ prefix, mode, step.name, @errorName(err) });
                     return true;
                 };
@@ -1084,6 +1104,10 @@ const Runner = struct {
                     std.debug.print("baseline fenced at {s}: {s}\n", .{ step.name, try w.fenceCause() });
                     return error.BaselineFenced;
                 }
+                if (failedReply(outcome.status)) {
+                    std.debug.print("baseline failed at {s}: status={d} {s}\n", .{ step.name, outcome.status, outcome.code });
+                    return error.BaselineFailed;
+                }
                 expected.* = .{ .status = outcome.status, .code = try gpa.dupe(u8, outcome.code), .count = outcome.count };
                 continue;
             }
@@ -1109,8 +1133,8 @@ const Runner = struct {
                 .healthy_message => true,
                 .index => false,
             };
-            const kind: []const u8 = if (outcome.status == 3) "client-refused" else if (outcome.status == 4 or outcome.status == 5) "endless" else if (outcome.status == 7) "harness-error" else if (healthy) "healthy-differs" else "victim-differs";
-            const failure = outcome.status >= 3 and outcome.status <= 7 or step.action == .healthy_message;
+            const kind: []const u8 = if (outcome.status == 3) "client-refused" else if (outcome.status == 4 or outcome.status == 5) "endless" else if (outcome.status == 7) "harness-error" else if (failedReply(outcome.status)) "reply-failed" else if (healthy) "healthy-differs" else "victim-differs";
+            const failure = failedReply(outcome.status) or step.action == .healthy_message;
             const format = "{s}\t{t}\t{s}\t{s}\tstatus={d}/{d} code={s} count={d}/{d}";
             const args = .{ prefix, mode, step.name, kind, outcome.status, expected.status, outcome.code, outcome.count, expected.count };
             if (record) |out| try if (failure) out.failed(format, args) else out.line(format, args);
@@ -1136,11 +1160,14 @@ const Sweep = struct {
 
     fn init(sweep: *Sweep, variants: []const Variant, names: ?[]const []const u8) !void {
         sweep.memory = .init(gpa);
+        errdefer sweep.memory.deinit();
         sweep.variants = variants;
         const arena = sweep.memory.allocator();
         sweep.tmp = std.testing.tmpDir(.{});
+        errdefer sweep.tmp.cleanup();
         sweep.provider = .{};
         try sweep.provider.start();
+        errdefer sweep.provider.stop();
         sweep.served = .{};
         const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/responses", .{sweep.provider.port});
         try sweep.served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(url), .credential = .none });
@@ -1196,18 +1223,18 @@ test "damage sweep: a lost search publication or an out-of-range position never 
     defer sweep.deinit();
     try sweep.enumerate();
     var report: Report = .{ .file = null, .quiet = true };
-    var tried: usize = 0;
+    var completed: usize = 0;
     for (sweep.list, 0..) |*mutation, index| {
         if (!checkpointDamage(mutation)) continue;
-        tried += 1;
         var memory: std.heap.ArenaAllocator = .init(gpa);
         defer memory.deinit();
         const prefix = try prefixOf(memory.allocator(), index, mutation);
         for (std.enums.values(Mode)) |mode| {
-            if (!try sweep.runners.getPtr(mutation.variant).run(mutation, mode, &report, prefix)) break;
+            try sweep.runners.getPtr(mutation.variant).runApplied(mutation, mode, &report, prefix);
         }
+        completed += 1;
     }
-    try std.testing.expectEqual(12, tried);
+    try std.testing.expectEqual(12, completed);
     try std.testing.expectEqual(0, report.failures);
 }
 
@@ -1218,16 +1245,16 @@ test "damage sweep: broken indexed text never leaves a search page the client re
     defer sweep.deinit();
     try sweep.enumerate();
     var report: Report = .{ .file = null, .quiet = true };
-    var tried: usize = 0;
+    var completed: usize = 0;
     for (sweep.list, 0..) |*mutation, index| {
         if (!std.mem.eql(u8, mutation.value, "malformed-utf8-reindexed")) continue;
-        tried += 1;
         var memory: std.heap.ArenaAllocator = .init(gpa);
         defer memory.deinit();
         const prefix = try prefixOf(memory.allocator(), index, mutation);
-        _ = try sweep.runners.getPtr(.indexed).run(mutation, .live, &report, prefix);
+        try sweep.runners.getPtr(.indexed).runApplied(mutation, .live, &report, prefix);
+        completed += 1;
     }
-    try std.testing.expect(tried != 0);
+    try std.testing.expect(completed != 0);
     try std.testing.expectEqual(0, report.failures);
 }
 

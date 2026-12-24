@@ -293,6 +293,11 @@ comptime {
     std.debug.assert(scope_room % batch == 0);
 }
 
+fn selfChecks(reader: anytype) bool {
+    if (!@hasField(@TypeOf(reader.*), "lane")) return true;
+    return reader.lane.host.testing_oracles;
+}
+
 pub const Reading = struct {
     sessions: [scope_room]change_ring.Id = undefined,
     actions: [scope_room]change_ring.Actions = undefined,
@@ -514,7 +519,7 @@ pub const Ready = struct {
     fn queue(reading: *Reading, reader: anytype, scope_sessions: []const change_ring.Id, targets: ?Targets, committed: ?*const rsql.HeadsRead) Queued {
         std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &reading.sessions));
         const known = if (committed) |heads| reading.takeCommitted(scope_sessions.len, heads) else 0;
-        if (@import("builtin").is_test) reading.checkCommitted(reader, known);
+        if (@import("builtin").is_test) reading.checkCommitted(reader, if (selfChecks(reader)) known else 0);
         var start = known;
         while (start < scope_sessions.len) : (start += batch) {
             const end = @min(start + batch, scope_sessions.len);

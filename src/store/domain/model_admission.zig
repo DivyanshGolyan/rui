@@ -2128,6 +2128,7 @@ pub const AdmitModel = struct {
 
     const ChosenFloor = struct { operation: u64, choice: history_floor_domain.Choice, dropped: u64 };
     pub const Input = struct {
+        oracles: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
         id: u64,
         session: change_ring.Id,
         kind: ModelAdmissionKind,
@@ -2141,6 +2142,11 @@ pub const AdmitModel = struct {
         floor: ?ChosenFloor = null,
         offer: tool_offer.Stored = .{},
         starting: ?*Starting = null,
+
+        fn checked(member: Input) bool {
+            if (@import("builtin").is_test) return member.oracles;
+            return false;
+        }
 
         pub fn cohort(lane: *store_core.Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, preparation: ?*const AdmissionPreparation, starting: ?*Starting, picks: []ready_set.Pick, inputs: []Input, contexts: []Context) []Input {
             const run = lane.oldestAdmissionPicks(kind, skip, picks);
@@ -2238,6 +2244,7 @@ pub const AdmitModel = struct {
             .session = session,
             .kind = kind,
             .gate = lane.admissionGate(),
+            .oracles = if (@import("builtin").is_test) lane.host.testing_oracles else {},
             .heads = lane.admissionHeads(),
             .continuation = kind == .tool_continuation,
             .preparation = preparation,
@@ -2340,7 +2347,7 @@ pub const AdmitModel = struct {
                         .bytes => |bytes| bytes,
                     };
                     if (amount == null or amount.? >= limit) return .{ .deferred = .{ .pressure = Candidate.of(selection.*, facts, coverage, rule) } };
-                    if (@import("builtin").is_test and uncovered == .bytes) weighed = .{ .session = key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .uncovered = amount, .cutoff = key.cutoff, .first = key.first };
+                    if (member.checked() and uncovered == .bytes) weighed = .{ .session = key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .uncovered = amount, .cutoff = key.cutoff, .first = key.first };
                 },
             }
         }
@@ -2365,7 +2372,7 @@ pub const AdmitModel = struct {
             .host = facts.host_tool_set_id,
             .app = rsql.Positive.optional(facts.app_tool_set_id) orelse 0,
         };
-        const offer = try offered.decided(facts.offer_key, facts.offer_set, facts.offer_stale) orelse
+        const offer = try offered.decided(facts.offer_key, facts.offer_set, facts.offer_stale, member.checked()) orelse
             if (member.offer.key == offered.key()) member.offer.set else return .{ .deferred = .{ .offer = offered } };
         const compact = purpose == .compaction;
         return .{ .proceed = .{ .message_cutoff = messageCutoff(state, selection.cutoff.get()), .weighed = weighed, .opening = .{
