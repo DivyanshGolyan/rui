@@ -229,7 +229,7 @@ pub const failures = .{
 
 fn idOf(row: *const Row) ?change_ring.Id {
     const bytes = row.session_ref.slice();
-    if (bytes.len != change_ring.id_bytes) return null;
+    if (!session_id.valid(bytes)) return null;
     return bytes[0..change_ring.id_bytes].*;
 }
 

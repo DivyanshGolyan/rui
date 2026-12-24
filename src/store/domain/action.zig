@@ -318,6 +318,7 @@ const CertifiedReadyRow = struct {
     arguments_gone: bool,
     calling_connection: connection_name,
     calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
+    permitted: bool,
     arguments_content: ?rsql.Positive,
     arguments_form: ?u8,
     consistent: bool,
@@ -339,6 +340,7 @@ const BashReadyRow = struct {
     turn_id: rsql.Positive,
     head: rsql.SessionHead,
     bash_timeout_override_ms: ?rsql.Positive,
+    permitted: bool,
     workspace: *Bounded(workspace_path.max_bytes),
     message_cutoff: u64,
     arguments_content: ?rsql.Positive,
@@ -379,6 +381,8 @@ fn ReadyRead(comptime query: ReadyQuery, comptime Args: type, comptime Row: type
     });
 }
 
+const permission_join = "LEFT JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision ";
+
 const Certified = enum { plain, certified };
 
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime certified: Certified) type {
@@ -386,10 +390,10 @@ fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, compti
         .key = "action.action_id",
         .fields = "action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++
             " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++
-            if (certified == .certified) ",arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) else "",
+            if (certified == .certified) ",permission.revision IS NOT NULL AS permitted,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) else "",
         .source = "action_operation action" ++ from,
         .offer = "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++ callOfferJoinsSql("operation") ++
-            if (certified == .certified) content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") else "",
+            if (certified == .certified) permission_join ++ content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") else "",
         .scope = scope,
         .guard = offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " ORDER BY action.action_id LIMIT 1",
     }, Args, if (certified == .certified) CertifiedReadyRow else ReadyActionRow, .optional);
@@ -512,6 +516,7 @@ pub const CoreSelection = struct {
     pub fn selected(selection: *const CoreSelection, comptime runner: tool_defs.Runner) !(if (runner == .core) ?CoreWork else ?ReadyAction) {
         if (runner == .core) return coreWork(selection);
         const found = if (selection.ready) |*row| row else return null;
+        if (!found.permitted) return error.CorruptStore;
         return if (found.runner == runner and !found.arguments_gone) readyAction(found) else null;
     }
 };
@@ -531,6 +536,7 @@ fn certifiedArguments(found: anytype) error{CorruptStore}!content_domain.StoredC
 fn coreWork(selection: *const CoreSelection) !?CoreWork {
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
+    if (!found.permitted) return error.CorruptStore;
     if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };
     return switch (found.runner) {
         .bash => null,
@@ -820,10 +826,10 @@ pub const BashOffer = struct {
     }
 };
 
-const local_fields = "action.bash_timeout_override_ms,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+const local_fields = "action.bash_timeout_override_ms,permission.revision IS NOT NULL AS permitted,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
     reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" });
 const local_offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
-    "LEFT JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision " ++
+    permission_join ++
     content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id");
 
 pub const AdmitNextBash = struct {
@@ -871,6 +877,7 @@ pub const AdmitNextBash = struct {
     pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
         const work = input.capacity.workInput();
         if (!work.hasCredit() or !work.bash_open) return .declined;
+        if (!row.permitted) return .{ .failed = error.CorruptStore };
         const content = row.arguments_content orelse return .gone;
         const fields = reads_domain.certifiedFields(row) catch |err| return .{ .failed = err };
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return .{ .failed = error.CorruptStore };
@@ -1825,7 +1832,7 @@ pub const AdmitSelected = struct {
         t.sender = std.fmt.bytesToHex(random, .lower);
         const timeout = if (found.timeout_override_ms) |value| value.get() else t.input.timeout_ms;
         if (t.input.local) |local| {
-            if (!t.has_local.get()) return error.CorruptStore;
+            if (!t.has_local.get() or !t.local.permitted) return error.CorruptStore;
             local.arguments = try certifiedArguments(&t.local);
             local.execution.binding = t.binding(found);
             local.execution.session = try .from(&found.session.ref);

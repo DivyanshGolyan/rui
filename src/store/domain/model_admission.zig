@@ -210,9 +210,16 @@ const tool_continuation_selection_in = rsql.Read(.{
 
 const PickedSession = struct { session: []const u8 };
 
+fn answeredWithInputWaiting(state: *const @import("../../session_state.zig").State) bool {
+    if (state.queue == null) return false;
+    const current = (state.turn orelse return false).facts.current orelse return false;
+    return current.resolution == .resolved and current.resolution.resolved == .answer;
+}
+
 fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
     const head = heads.committed(&context.head.ref) orelse return error.CorruptStore;
+    const oldest = rsql.Positive.optional(context.waiting_id);
     const queue: admission_rule.Queue = .{
         .oldest = if (context.waiting_id) |first| .{ .admission = first.get(), .retry = context.first_retry == first } else null,
         .second = rsql.Positive.optional(context.waiting_second),
@@ -220,7 +227,8 @@ fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate:
         .newest = rsql.Positive.optional(context.waiting_last) orelse 0,
         .retry = context.first_retry != null,
     };
-    const chosen = try session_facts.chosen(.of(kind, &queue, rsql.Positive.optional(context.waiting_id)), gate, head) orelse return null;
+    const chosen = try session_facts.chosen(.of(kind, &queue, oldest), gate, head) orelse return null;
+    if (kind == .tool_continuation and oldest == null and answeredWithInputWaiting(&head.state.?)) return error.CorruptStore;
     return .{
         .session = context.head,
         .first_admission = .of(chosen.first_admission),
@@ -2165,7 +2173,7 @@ pub const AdmitModel = struct {
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
                 .failed => |err| {
-                    if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
+                    if (err == error.InvalidSession or store_core.sessionDamaged(store_core.Ordinary.none, err)) {
                         lane.dropDamaged(inputs[i].session, err, "AdmitModel");
                         stale.damaged[stale.damaged_len] = inputs[i].session;
                         stale.damaged_len += 1;
