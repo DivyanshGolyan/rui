@@ -4319,10 +4319,23 @@ test "dispatch work read leaves a damaged Session out and still offers another S
     }.run);
 }
 
-test "a rebuilt dispatch read offers no call of a chat that lost another call of the same reply" {
+test "dispatch offers no call of a chat whose reply lost a call or whose Turn disagrees about continuing, however it reads that chat" {
     try store_testing.forEachEngine(struct {
+        const lost_first: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=0";
+        const lost_second: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=1";
+        const continues: [:0]const u8 = "UPDATE session_state SET turn_continues=1 WHERE session_ref=?1";
+        const Reading = enum { rebuilt, changed, stale_pick };
+
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
+            inline for (.{ lost_first, lost_second, continues }) |damage| {
+                for ([_]Reading{ .rebuilt, .changed }) |reading| try check(case, damage, reading);
+            }
+            try check(case, lost_first, .stale_pick);
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8, reading: Reading) !void {
+            errdefer std.debug.print("{s} {t}\n", .{ damage, reading });
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4335,11 +4348,12 @@ test "a rebuilt dispatch read offers no call of a chat that lost another call of
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try settleTwoActionsForTesting(&storage, &tmp, binding, name ++ "-calls");
             }
+            const capacity: action_domain.Capacity = .fromFree(1, true);
+            _ = try storage.dispatchWork(false, capacity);
             session_facts.HeadOracle.damaged = sessions[0].slice()[0..@sizeOf(change_ring.Id)].*;
             defer session_facts.HeadOracle.damaged = null;
-            try store_testing.handDelete(&storage, "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=1", .{sessions[0].slice()});
-            storage.bindToRef(sessions[0].slice()).ready.distrust();
-            const capacity: action_domain.Capacity = .fromFree(1, true);
+            try store_testing.handDelete(&storage, damage, .{sessions[0].slice()});
+            readAgain(storage.bindToRef(sessions[0].slice()), reading);
             for (0..2) |_| {
                 _ = try storage.dispatchWork(false, capacity);
                 const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?;
@@ -4347,6 +4361,52 @@ test "a rebuilt dispatch read offers no call of a chat that lost another call of
             }
             _ = try storage.dispatchWork(false, capacity);
             try std.testing.expect(try storage.admitNextActionAttempt(capacity, 30_000, .{}) == null);
+            try std.testing.expect(!storage.isFenced());
+        }
+
+        fn readAgain(lane: *store_core.Lane, reading: Reading) void {
+            if (reading == .rebuilt) return lane.ready.distrust();
+            lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            if (reading == .changed) lane.ready.through = 0;
+        }
+    }.run);
+}
+
+test "a core call that cannot be read leaves its chat out, and another chat's Bash call still starts" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            for ([_]bool{ false, true }) |rebuild| try check(case, rebuild);
+        }
+
+        fn check(case: *store_testing.Case, rebuild: bool) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const target = try store_testing.configureTestSession(&storage, "target");
+            const damaged = try shared_fixtures.configurePeerSender(&storage, "sender");
+            _ = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, damaged.slice(), &.{.{ .id = target.slice(), .text = "one" }});
+            const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
+            _ = try NativePromotion.propose(&storage, &tmp, healthy.slice());
+            const capacity: action_domain.Capacity = .fromFree(1, true);
+            _ = try storage.dispatchWork(false, capacity);
+            const id = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            session_facts.HeadOracle.damaged = id;
+            defer session_facts.HeadOracle.damaged = null;
+            try store_testing.handDelete(&storage, "DELETE FROM session_revision WHERE session_ref=?1", .{damaged.slice()});
+            const lane = storage.bindToRef(damaged.slice());
+            lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            if (rebuild) lane.ready.distrust();
+            _ = try storage.dispatchWork(false, capacity);
+            const left_out = storage.chats_left_out.load(.acquire);
+            try std.testing.expect(try storage.nextCoreWork(capacity) == null);
+            try std.testing.expect(storage.chats_left_out.load(.acquire) != left_out);
+            try std.testing.expect(lane.ready.leftOut().contains(id));
+            _ = try storage.dispatchWork(false, capacity);
+            const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?;
+            try std.testing.expectEqualStrings(healthy.slice(), &next.permit.binding.session);
             try std.testing.expect(!storage.isFenced());
         }
     }.run);

@@ -40,7 +40,7 @@ fn columnsSql(comptime session: []const u8) []const u8 {
         model_admission.retryingSql(session) ++ " AS retrying," ++
         model_admission.retryWaitSql("operation_id", session) ++ " AS retry_operation," ++
         model_admission.retryWaitSql("retry_due_at_ms", session) ++ " AS retry_due_at_ms," ++
-        plain.hasUnboundCallSql(session) ++ " AS lost_call";
+        model_admission.brokenTurnSql(session) ++ " AS broken";
 }
 
 const Row = struct {
@@ -57,7 +57,7 @@ const Row = struct {
     retrying: bool,
     retry_operation: ?u64,
     retry_due_at_ms: ?u64,
-    lost_call: bool,
+    broken: bool,
 };
 
 const readiness = rsql.Read(.{
@@ -693,6 +693,11 @@ pub const Ready = struct {
             var observed: StatementRow = .{ .session = session };
             reader.readEach(readiness, .{ .from = &session, .every = true, .limit = 1 }, 1, &observed);
             try reader.run();
+            if (observed.row) |*row| if (row.broken) {
+                reportLeftOut("dispatch work read", &session, error.CorruptStore);
+                _ = homes.homeOf(&session).exclude(session, readinessOf(row, served));
+                return;
+            };
             var next = if (observed.row) |*row| readinessOf(row, served) else ready_set.Readiness{ .provider = null };
             if (stopped) {
                 next.message = null;
@@ -778,7 +783,7 @@ pub const Ready = struct {
             const id = idOf(row) orelse return true;
             if (!filling.homes.owns(&id)) return true;
             const ready = filling.homes.homeOf(&id);
-            if (row.lost_call) {
+            if (row.broken) {
                 if (!ready.left.contains(id)) reportLeftOut("dispatch work read", &id, error.CorruptStore);
                 filling.failed = !ready.exclude(id, readinessOf(row, filling.served));
                 return !filling.failed;
@@ -1273,6 +1278,7 @@ const PendingRows = struct {
             .provider = provider_route.nameOf(.codex),
             .importing = false,
             .detail = if (detail) |*text| try .from(text.slice()) else null,
+            .broken = false,
         };
         try std.testing.expect(rows.heads.visit(&row));
     }
@@ -1470,7 +1476,7 @@ fn messageRow(id: change_ring.Id) !Row {
         .retrying = false,
         .retry_operation = null,
         .retry_due_at_ms = null,
-        .lost_call = false,
+        .broken = false,
     };
 }
 
