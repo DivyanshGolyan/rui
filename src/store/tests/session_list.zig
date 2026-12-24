@@ -252,6 +252,10 @@ test "SUI-58 host_retry_work_version" {
             var reversed_row = try testingListRow(&storage, &tmp, session.slice());
             defer reversed_row.deinit();
             try std.testing.expectEqualStrings("retrying", reversed_row.get(&.{ "work", "state", "kind" }).string);
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
+            const waiting = try storage.publishRetryCrossings(31_000, due - 1);
+            try std.testing.expectEqual(@as(?u64, due), waiting.next);
+            try std.testing.expectEqual(waiting.generation + 1, (try storage.publishRetryCrossings(due - 1, due)).generation);
         }
     }.run);
 }

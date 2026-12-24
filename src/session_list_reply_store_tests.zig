@@ -172,6 +172,25 @@ test "an archived list leaves out a chat whose stop command is not its own, and 
     }
 }
 
+test "an Archived window steps past chats whose reference and stop command are both unusable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 2 } }) |lost| {
+        var storage: Store = undefined;
+        var root = std.testing.tmpDir(.{});
+        defer root.cleanup();
+        try store_testing.testingSqliteStore(&storage, &root, std.testing.io);
+        defer storage.close() catch unreachable;
+        const ids = try threeChats(&storage, &root);
+        try archiveChats(&storage, &ids);
+        for (lost, [_][]const u8{ "short", "k7m2qi" }) |index, unusable| {
+            try damage(&storage, "UPDATE command SET session_ref=?2 WHERE session_ref=?1 AND stopped_at>0", .{ ids[index].slice(), unusable });
+            try damage(&storage, "UPDATE session SET session_ref=?2 WHERE session_ref=?1", .{ ids[index].slice(), unusable });
+        }
+        try expectArchived(&storage, &tmp, &.{ids[if (lost[0] == 0) 2 else 0]}, null);
+    }
+}
+
 test "an Archived window of damaged chats takes the Store rounds of a healthy one" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -208,6 +227,24 @@ test "a scoped list refresh delivers the other chats when one chat's workspace m
     try damage(&storage, "UPDATE session SET workspace='/elsewhere' WHERE session_ref=?1", .{ids[1].slice()});
     const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
     try expectListed(&after, &ids);
+}
+
+test "a scoped list refresh answers in full when the folder's only chat moved out of it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
+    const id = try configureTestSession(&storage, "only-chat");
+    const before = try readScopedPage(&storage, &tmp, path, .{});
+    try std.testing.expectEqual(1, before.count);
+    try submitTestMessage(&storage, &tmp, "only-input", "only-message", id.slice(), "q");
+    try damage(&storage, "UPDATE session SET workspace='/elsewhere' WHERE session_ref=?1", .{id.slice()});
+    const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
+    try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
+    try std.testing.expectEqual(0, after.count);
 }
 
 test "a session list pages past chats with unusable references, full pages staying short or empty" {
@@ -299,6 +336,46 @@ test "a creator cycle with an unreadable member leaves the list" {
     const page = try readScopedPage(&storage, &tmp, null, .{});
     try std.testing.expectEqual(1, page.count);
     try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
+}
+
+test "a creator cycle across folders leaves the list in every scope" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const elsewhere = other_buffer[0..try other.dir.realPathFile(std.testing.io, ".", &other_buffer)];
+    const healthy = try configureTestSession(&storage, "folders-healthy");
+    const here = try configureTestSession(&storage, "folders-here");
+    var command = try store_testing.completeConfiguration("folders-there", "", elsewhere, "model-a");
+    const there = (try storage.configure(&command, .{})).accepted.session;
+    try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ there.slice(), here.slice() });
+    const child = try readScopedPage(&storage, &tmp, null, .{});
+    try std.testing.expectEqual(3, child.count);
+    try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ here.slice(), there.slice() });
+    for ([_]?[]const u8{ null, path }) |scope| {
+        const page = try readScopedPage(&storage, &tmp, scope, .{});
+        try std.testing.expectEqual(1, page.count);
+        try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
+    }
+    try std.testing.expectEqual(0, (try readScopedPage(&storage, &tmp, elsewhere, .{})).count);
+}
+
+test "a list whose only chat has a negative creation number is empty and the Host keeps running" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const only = try configureTestSession(&storage, "negative-only");
+    try damage(&storage, "UPDATE session SET created_seq=-1 WHERE session_ref=?1", .{only.slice()});
+    try std.testing.expectEqual(0, (try readScopedPage(&storage, &tmp, null, .{})).count);
+    try std.testing.expect(!storage.isFenced());
 }
 
 const Capture = struct {
@@ -416,11 +493,20 @@ fn mutatedState(random: std.Random) session_work.WorkState {
     };
 }
 
+const longest_names = names: {
+    @setEvalBranchQuota(100_000);
+    const width = protocol.max_tool_name_bytes;
+    var names: [protocol.max_tool_list_name_bytes / width][]const u8 = undefined;
+    for (&names, 0..) |*name, index| name.* = std.fmt.comptimePrint("a{d:0>2}", .{index}) ++ @as([width - 3]u8, @splat('b'));
+    break :names names;
+};
+const tool_lists = [_][]const []const u8{ &.{}, &.{ "bash", "skill" }, &longest_names, &longest_names ++ .{"z"}, &.{ "bash", "bash" }, &.{""} };
+
 fn mutate(random: std.Random, row: *session_list.Row) void {
     const n = pick(random, u64, &numbers);
     const text = pick(random, []const u8, &texts);
     const optional = optionalNumber(random);
-    switch (random.uintLessThan(u8, 27)) {
+    switch (random.uintLessThan(u8, 28)) {
         0 => row.reference = text,
         1 => row.parent = text,
         2 => row.creator = text,
@@ -446,6 +532,7 @@ fn mutate(random: std.Random, row: *session_list.Row) void {
         22 => row.work.actions.interrupt = .{ .turn = n, .operation = pick(random, u64, &numbers) },
         23 => row.archive_state = .archived,
         24 => row.provider.len = if (random.boolean()) 0 else row.provider.len,
+        25 => row.tools = pick(random, []const []const u8, &tool_lists),
         else => row.work.state = mutatedState(random),
     }
 }

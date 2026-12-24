@@ -6,14 +6,13 @@ const store_path = @import("store_path.zig");
 const workspace_path = @import("workspace_path.zig");
 const change_ring = @import("change_ring.zig");
 const cli_value = @import("cli_value.zig");
+const ToolsField = @import("command_input.zig").ToolsField;
 const connection = @import("connection.zig");
 const session_work = @import("session_work.zig");
 const content_value = @import("content_value.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const content_string = @import("content_string.zig");
 const model_capability = @import("model_capability.zig");
-const retry_policy = @import("retry_policy.zig");
-const transport_policy = @import("transport_policy.zig");
 
 pub const session_list_page_size: usize = 8;
 pub const max_window_rows: usize = 40;
@@ -104,6 +103,7 @@ pub const RowText = struct {
 
 pub fn validRow(row: *const Row) bool {
     if (connection.Name.parse(row.provider.slice()) == null) return false;
+    _ = ToolsField.of(row.tools) catch return false;
     return validFields(row, .{ .reference = row.reference, .parent = row.parent, .creator = row.creator, .workspace = row.workspace, .model = row.model, .label = row.label });
 }
 
@@ -172,15 +172,7 @@ fn validWork(work: anytype) bool {
     if (!validOptionalNumber(work.turn) or !validOptionalNumber(work.operation) or !validOptionalNumber(work.first_action)) return false;
     if (work.actions.interrupt) |target| if (!validNumber(target.turn) or !validNumber(target.operation)) return false;
     if (!validOptionalNumber(work.actions.decide) or !validOptionalNumber(work.actions.retry_offer)) return false;
-    if (!validNumber(work.state.since())) return false;
-    return switch (work.state) {
-        .retrying => |retry| validNumber(retry.due_at_ms) and validText(retry.cause.slice(), session_work.max_code_bytes) and validNumber(retry.attempt) and !retry_policy.isFinal(retry.attempt),
-        .bash => |bash| validNumber(bash.running) and bash.approvals <= max_number and (bash.call orelse 0) <= max_number and
-            (if (bash.description) |*text| tool_presentation.ToolPresentation.validDescription(text.slice()) else true),
-        .failed => |failed| validText(failed.code.slice(), session_work.max_code_bytes) and validOptionalNumber(failed.resets_at) and
-            (failed.resets_at == null or transport_policy.Quota.ofFailureCode(failed.code.slice()) != null),
-        .idle, .pending, .working, .approval, .stopping, .finished, .stopped => true,
-    };
+    return work.state.valid();
 }
 
 pub const Snapshot = struct {
