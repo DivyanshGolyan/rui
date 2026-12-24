@@ -532,7 +532,32 @@ fn mutations(arena: Allocator, plans: *const std.EnumArray(Variant, Seed), varia
             try out.append(arena, .{ .class = .text, .table = "corpus_fts", .column = "body", .value = "malformed-utf8-reindexed", .where = chunk, .sql = try std.fmt.allocPrintSentinel(arena, "UPDATE corpus_fts SET body=" ++ broken ++ " WHERE rowid={s}", .{chunk}, 0), .variant = .indexed });
         }
     }
+    for (plan.rows) |row| if (std.mem.eql(u8, row.table, "session_state")) try savedStateMutations(arena, &out, row.where);
     return out.items;
+}
+
+const saved_state_scalars = 40;
+
+fn savedStateMutations(arena: Allocator, out: *std.ArrayList(Mutation), where: []const u8) !void {
+    for (0..saved_state_scalars) |at| {
+        const scalar = try std.fmt.allocPrint(arena, "(SELECT fullkey FROM json_tree(detail) WHERE type IN ('integer','true','false') AND key IS NOT 'v' ORDER BY id LIMIT 1 OFFSET {d})", .{at});
+        for ([_]struct { name: []const u8, json: []const u8 }{
+            .{ .name = "zero", .json = "0" },
+            .{ .name = "one", .json = "1" },
+            .{ .name = "largest-count", .json = "281474976710655" },
+            .{ .name = "largest", .json = "9223372036854775807" },
+            .{ .name = "true", .json = "json('true')" },
+            .{ .name = "false", .json = "json('false')" },
+        }) |value| try out.append(arena, .{
+            .class = .text,
+            .table = "session_state",
+            .column = "detail",
+            .value = try std.fmt.allocPrint(arena, "{s}-at-{d}", .{ value.name, at }),
+            .where = where,
+            .sql = try std.fmt.allocPrintSentinel(arena, "UPDATE session_state SET detail=json_set(detail,{s},{s}) WHERE ({s}) AND {s} IS NOT NULL AND json_set(detail,{s},{s}) IS NOT detail", .{ scalar, value.json, where, scalar, scalar, value.json }, 0),
+            .ignore_checks = true,
+        });
+    }
 }
 
 const Outcome = struct {
