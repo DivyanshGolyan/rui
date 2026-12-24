@@ -728,8 +728,7 @@ fn descendantWorkSource() []const u8 {
         " UNION SELECT parent.origin,parent.root_creator,session.session_ref,session.workspace_digest,session.workspace FROM descendants parent CROSS JOIN session @index(session_creator) " ++
         "ON session.creator_ref=parent.session_ref AND session.workspace_digest=parent.workspace_digest AND session.workspace=parent.workspace " ++
         "WHERE 1=1" ++ archive_membership.filterSql("session", "?11") ++ ") " ++
-        "SELECT (member.root_creator IS NOT NULL AND member.session_ref=member.root_creator) AS cycle,member.origin,work_session.session_ref,work_session.created_at," ++ clockColumnsSql("work_session.session_ref") ++
-        "," ++
+        "SELECT (member.root_creator IS NOT NULL AND member.session_ref=member.root_creator) AS cycle,member.origin,work_session.session_ref,work_session.created_at," ++ nextPositionSql("work_session.session_ref") ++ " AS next_position," ++ clockColumnsSql("work_session.session_ref") ++ "," ++
         report_domain.workColumns() ++ " " ++
         "FROM descendants member CROSS JOIN session work_session ON work_session.session_ref=member.session_ref " ++
         report_domain.work_joins ++ "WHERE member.session_ref<>member.origin";
@@ -754,6 +753,7 @@ pub const descendant_work = rsql.Read(.{
         origin: SessionText,
         session_ref: SessionText,
         created_at: rsql.Positive,
+        next_position: rsql.Positive,
         clock_started_at: ?rsql.Positive,
         clock_approval_entered_at: ?rsql.Positive,
         clock_approval_left_at: ?rsql.Positive,
@@ -823,7 +823,12 @@ const SubtreeFold = struct {
     }
 };
 
-const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref,session.workspace,session.provider,session.model," ++ tool_set.currentNamesSql("session", false) ++ " AS tools,session.permission_mode,session.label,session.created_at,session.revision,coalesce((SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref),(SELECT max(entry.session_position) FROM conversation_entry entry WHERE entry.session_ref=session.session_ref)+1,1) AS next_position," ++
+fn nextPositionSql(comptime session: []const u8) []const u8 {
+    return "coalesce((SELECT state.next_position FROM session_state state WHERE state.session_ref=" ++ session ++ ")," ++
+        "(SELECT max(entry.session_position) FROM conversation_entry entry WHERE entry.session_ref=" ++ session ++ ")+1,1)";
+}
+
+const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref,session.workspace,session.provider,session.model," ++ tool_set.currentNamesSql("session", false) ++ " AS tools,session.permission_mode,session.label,session.created_at,session.revision," ++ nextPositionSql("session.session_ref") ++ " AS next_position," ++
     archive_membership.stateSql("session") ++ " AS archive_state," ++
     "(SELECT pin_command.command_seq FROM command pin_command WHERE pin_command.command_key=session.pin_command_key) AS pin_order," ++
     "(" ++ report_domain.personMessageSql("session.session_ref") ++ ") AS from_person_at," ++
