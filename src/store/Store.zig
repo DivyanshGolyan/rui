@@ -2704,7 +2704,7 @@ pub const Store = struct {
     }
 
     fn mustSurvey(entry: *const Entry) !bool {
-        if (!entry.lane.current() and entry.lane.ready.left.count() != 0) try refreshSelection(entry);
+        if (!entry.lane.current() and entry.lane.ready.leavesAnyOut()) try refreshSelection(entry);
         return !entry.lane.current();
     }
 
