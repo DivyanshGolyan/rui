@@ -4417,6 +4417,7 @@ pub const OpenOptions = struct {
     migration_notice: ?store_schema.MigrationNotice = null,
     host_tool_set: ?*const tool_record.HostToolSet = &tool_record.built_in_tool_set,
     testing_oracle: if (@import("builtin").is_test) ?TestingOracle else void = if (@import("builtin").is_test) null else {},
+    testing_oracles: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     fn acquired(options: OpenOptions, stage: Acquisition) !void {
         if (@import("builtin").is_test and options.testing_fail_after == stage) return error.InjectedOpenFailure;
