@@ -1599,21 +1599,15 @@ def host_diagnostic_cases(state, library):
                 held = captured[0]
                 assert held["rui_test_phase"] == "lifecycle_boundary", held
                 assert held["process"] == str(host.pid) and int(held["run"]) > 0 and int(held["sequence"]) > 0 and held["clock"] == "awake_ns", held
-                status = fixture.start_command("host", "status", "--store", store)
-                inspectors.append(status)
+                status = subprocess.run([str(fixture.RUI), "host", "status", "--store", str(store)],
+                    capture_output=True, text=True, timeout=control_remaining())
+                assert status.returncode == 0, status
                 unrelated = fixture.start_command("session", "inspect", "--store", store, "--session", other_session)
                 inspectors.append(unrelated)
-                pending = fixture.start_command("session", "inspect", "--store", store, "--session", session)
-                inspectors.append(pending)
-                concurrent = fixture.start_command("session", "inspect", "--store", store, "--session", session)
-                inspectors.append(concurrent)
-                assert time.monotonic() < contention_deadline and not release.exists() and host.poll() is None
-                assert log.read_text().count("diagnostic-held-lifecycle\n") == 1 and "diagnostic-held-inspection\n" not in log.read_text()
-                release.touch()
-                out, err = status.communicate(timeout=control_remaining())
-                assert status.returncode == 0, (out, err)
                 out, err = unrelated.communicate(timeout=control_remaining())
                 assert unrelated.returncode == 0 and json.loads(out)["session"]["reference"] == other_session, (out, err)
+                pending = fixture.start_command("session", "inspect", "--store", store, "--session", session)
+                inspectors.append(pending)
                 native = host.rui_observations
                 inspection = fixture.wait_for(lambda: next((record for record in native.snapshot()["records"]
                     if record["rui_test_phase"] == "inspection_captured" and record.get("subject_kind") == "session" and record.get("subject") == session), None),
@@ -1622,16 +1616,21 @@ def host_diagnostic_cases(state, library):
                 out, err = pending.communicate(timeout=control_remaining())
                 reply = json.loads(out)
                 assert pending.returncode == 0 and reply["type"] == "session_report" and reply["profile"] == "current" and reply["session"]["reference"] == session, (out, err)
+                concurrent = fixture.start_command("session", "inspect", "--store", store, "--session", session)
+                inspectors.append(concurrent)
                 out, err = concurrent.communicate(timeout=control_remaining())
                 assert concurrent.returncode == 0 and json.loads(out)["session"]["reference"] == session, (out, err)
+                assert time.monotonic() < contention_deadline and not release.exists() and host.poll() is None
+                assert log.read_text().count("diagnostic-held-lifecycle\n") == 1 and "diagnostic-held-inspection\n" not in log.read_text()
                 prefix = fixture.wait_for(lambda: (value if len((value := native.snapshot())["records"]) >= 4 else None),
                     "complete held inspection population", deadline=contention_deadline)["records"]
-                assert (prefix[0]["rui_test_phase"], prefix[0].get("subject")) == ("lifecycle_boundary", None), prefix
-                assert Counter((record["rui_test_phase"], record.get("subject")) for record in prefix[1:]) == Counter(
-                    ("inspection_captured", subject) for subject in contention_inspections), prefix
+                assert [(record["rui_test_phase"], record.get("subject")) for record in prefix] == [
+                    ("lifecycle_boundary", None),
+                    *[("inspection_captured", subject) for subject in contention_inspections]], prefix
                 preserve_failure_metadata(root / "contention-capture.json", lambda: {
                     "held": held, "inspection": inspection, "reply": reply,
                     "remaining_seconds": contention_deadline - time.monotonic(), "native": native.snapshot()})
+                release.touch()
                 fixture.wait_for(lambda: "diagnostic-restored\n" in log.read_text().split("diagnostic-held-lifecycle\n", 1)[1],
                     "held native write restored flags", deadline=contention_deadline)
                 arm.unlink()
@@ -1765,11 +1764,12 @@ def host_diagnostic_cases(state, library):
                         records.append(json.loads(line))
                     except json.JSONDecodeError:
                         assert credit == "diagnostic-partial" and line.startswith(b'{{'), line
-                if credit == "diagnostic-partial":
-                    assert any(record.get("trace_lost") is True for record in records), records
-                lost = next((i for i, record in enumerate(records) if record.get("trace_lost") is True), len(records))
-                assert records and all(record.get("trace_lost") is True for record in records[lost:]), records
+                assert any(record.get("trace_lost") is True for record in records), records
+                lost = next(i for i, record in enumerate(records) if record.get("trace_lost") is True)
+                assert all(record.get("trace_lost") is True for record in records[lost:]), records
                 assert "diagnostic-restored\n" in log.read_text()
+                if credit == "diagnostic-contention-host":
+                    assert not any(record.get("at_ns") == inspection["at_ns"] and record.get("subject") == session for record in records), "dropped inspection was retried"
             warnings = [line for line in errors.splitlines() if line.startswith(b"rui:")]
             print(f"Host diagnostics: {credit}/{fault}: public outcome checked, flags checked; warnings={warnings!r}", flush=True)
         finally:

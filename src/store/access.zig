@@ -397,7 +397,6 @@ const Borrowed = if (poisons) struct {
     slices: [max_borrowed][]const u8 = undefined,
     count: u8 = 0,
     sum: u64 = 0,
-    name: []const u8 = "",
 
     fn of(comptime Args: type, args: *const Args) Borrowed {
         const info = @typeInfo(Args).@"struct";
@@ -407,7 +406,7 @@ const Borrowed = if (poisons) struct {
             break :count count;
         };
         if (fields > max_borrowed) @compileError(std.fmt.comptimePrint("rsql: a statement reads at most {d} arguments in place", .{max_borrowed}));
-        var result: Borrowed = .{ .name = @typeName(Args) };
+        var result: Borrowed = .{};
         inline for (info.field_names, info.field_types) |name, Field| {
             if (comptime !sqlite.borrows(Field)) continue;
             if (sqlite.borrowed(Field, @field(args, name))) |bytes| {
@@ -420,7 +419,7 @@ const Borrowed = if (poisons) struct {
     }
 
     fn ofBytes(bytes: []const u8) Borrowed {
-        var result: Borrowed = .{ .count = 1, .name = "content payload" };
+        var result: Borrowed = .{ .count = 1 };
         result.slices[0] = bytes;
         result.sum = checksum(result.slices[0..1]);
         return result;
@@ -428,7 +427,7 @@ const Borrowed = if (poisons) struct {
 
     fn check(borrowed: *const Borrowed) void {
         if (checksum(borrowed.slices[0..borrowed.count]) != borrowed.sum)
-            std.debug.panic("bytes a queued statement reads in place changed before the pass that steps it: {s}", .{borrowed.name});
+            @panic("bytes a queued statement reads in place changed before the pass that steps it");
     }
 
     fn checksum(slices: []const []const u8) u64 {
@@ -1297,18 +1296,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     var executor: store_core.BatchExecutor = .{ .lane = a.lane };
                     executor.resetIdentities();
                 },
-                .writes => |sent| {
-                    if (a.receiveWrites(writes, survey, follow)) |_| {
-                        store_core.commit(a.lane) catch |err| {
-                            a.failure = err;
-                            return err;
-                        };
-                    } else |err| {
-                        if (!sent.commits or err != error.CommitOutcomeUnknown or !a.lane.needsRecovery()) return err;
-                        a.failure = null;
-                        a.lane.shard.batch = .saved;
-                        a.lane.engine.mysql.noteUnansweredChange();
-                    }
+                .writes => {
+                    _ = try a.receiveWrites(writes, survey, follow);
+                    store_core.commit(a.lane) catch |err| {
+                        a.failure = err;
+                        return err;
+                    };
                 },
             }
             a.phase = .ended;

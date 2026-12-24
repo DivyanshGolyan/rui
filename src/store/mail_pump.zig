@@ -7,6 +7,7 @@ const ready = @import("mail_ready.zig");
 const protocol = @import("session_mail.zig");
 const mail = @import("domain/mail.zig");
 const commands = @import("domain/command.zig");
+const mail_seat = @import("mail_seat.zig");
 const mail_round = @import("mail_round.zig");
 const claims = @import("domain/birth_claim.zig");
 const Capture = @import("domain/skills.zig").MessageCapture;
@@ -15,34 +16,35 @@ const Id = @import("../change_ring.zig").Id;
 const Binder = Store.Binder;
 
 pub const driver: @FieldType(Store, "mail") = .{
-    .configure = Producer(commands.Configure).submitDispatched,
+    .configure = Producer(commands.Configure).submit,
     .submit_message = submitMessage,
     .send = mail_round.Hop.send,
     .start_agent = Producer(commands.StartAgent).submit,
     .poll = poll,
-    .finish_parked = finishParked,
+    .finish_parked = mail_round.finishParked,
 };
 
-fn finishParked(db: *Store) !void {
-    const owner = &db.mailState().owner;
-    owner.claim(db.io);
-    defer owner.release(db.io);
-    return mail_round.finishParked(db);
+fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
+    const seat = &db.mailState().seat;
+    return mail_seat.serve(seat, db.io, null, pollBody, .{ db, bind, prepared, faults, prepared == null and mail_seat.ownedHere(seat) });
 }
 
-fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
+fn announce(context: *anyopaque) void {
+    const db: *Store = @ptrCast(@alignCast(context));
+    db.peerCommitted();
+}
+
+fn pollBody(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults, park: bool) !bool {
     const self = db.mailState();
-    self.owner.claim(db.io);
-    defer self.owner.release(db.io);
-    const park = @import("builtin").is_test and prepared == null and self.testing.park;
-    if (mail_round.parkedRound(self)) |round| return mail_round.advance(db, round, park);
+    const ran = mail_seat.runQueued(&self.seat, db.io);
+    if (mail_round.parkedRound(self)) |round| return (try mail_round.advance(db, round, park)) or ran;
     const idle = self.cursor == null and self.held == null;
     const pairs = self.pairs.pending();
     const waiting = self.results_waiting or pairs.blocked;
     const start = idle and (self.notice_pending.swap(false, .acquire) or (waiting and self.generation != db.commitGeneration()));
-    if (!start and idle and !pairs.queued) return false;
+    if (!start and idle and !pairs.queued) return ran;
     var round: mail_round.Round = .{ .start = start, .discovers = start or !idle, .bind = bind, .prepared = prepared, .faults = faults };
-    return mail_round.advance(db, &round, park);
+    return (try mail_round.advance(db, &round, park)) or ran;
 }
 
 const Submission = struct {
@@ -108,10 +110,6 @@ fn makeBirth(db: *Store, comptime T: type, pending: Submission, input: T.Input, 
     return .{ .request = .{ .io = db.io, .parent = pending.parent, .key = pending.key, .digest = pending.digest, .source = pending.source }, .faults = faults, .command = if (T == commands.StartAgent) .{ .agent = forHost(db, input) } else if (T == commands.Configure) .{ .configure = forHost(db, input) } else .{ .message = forHost(db, input) } };
 }
 
-pub fn agentBirth(db: *Store, input: commands.StartAgent.Input, buffer: []u8, faults: core.Faults) mail_round.Birth {
-    return makeBirth(db, commands.StartAgent, submissionFor(commands.StartAgent, input, buffer).?, input, faults);
-}
-
 pub fn clientBirth(db: *Store, comptime T: type, input: T.Input, faults: core.Faults) ?mail_round.Birth {
     var buffer: [128]u8 = undefined;
     return makeBirth(db, T, submissionFor(T, input, &buffer) orelse return null, input, faults);
@@ -146,26 +144,23 @@ fn Producer(comptime T: type) type {
             var buffer: [128]u8 = undefined;
             const submission = submissionFor(T, input, &buffer);
             const lane = try destination(db, input, submission);
-            if (T != commands.StartAgent and submission == null) {
+            if (T != commands.StartAgent and db.lanes().len > 1 and submission == null) {
                 var client: core.Mutation(T) = .{ .input = forHost(db, input), .faults = faults };
                 if (try lane.post(&client.loan, input.command.session.slice(), dispatch)) return;
             }
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
             var birth = makeBirth(db, T, pending, input, faults);
-            if (!try birth.submit(db)) {
-                if (dispatch == .host) return error.MultiLaneDispatchUnavailable;
-                const owner = &db.mailState().owner;
-                owner.claim(db.io);
-                defer owner.release(db.io);
-                try drive(db, lane, pending, &birth);
+            if (db.lanes().len == 1 or !try birth.submit(db)) {
+                const seat = &db.mailState().seat;
+                try mail_seat.serve(seat, db.io, .{ .context = db, .run = announce }, drive, .{ db, lane, pending, &birth, !db.queue().defers() });
             }
             if (T == commands.StartAgent) return birth.agent;
         }
 
-        fn drive(db: *Store, lane: *Lane, pending: Submission, birth: *mail_round.Birth) !void {
+        fn drive(db: *Store, lane: *Lane, pending: Submission, birth: *mail_round.Birth, observed: bool) !void {
             const reserved = try db.queue().write(reserve, lane, .{ pending, birth });
             if (birth.state == .reservation) try birth.step(.{ .reserved = reserved });
-            if (!db.queue().groupedForTesting() or birth.next() != null) try db.settle();
+            if (observed or birth.next() != null) try db.settle();
             while (birth.next()) |key| {
                 var work: mail_round.Work = .{ .create = birth.hook() };
                 try mail_round.deliverWaiting(db, &work, &.{key}, .{});

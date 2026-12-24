@@ -60,15 +60,10 @@ fn render(arena: std.mem.Allocator, page: *const search.Page) ![]const u8 {
     return text.written();
 }
 
-pub const Answer = struct { succeeded: bool, text: []const u8 };
-
-pub fn answer(arena: std.mem.Allocator, page: *const search.Page, searched: anytype) !Answer {
-    searched catch |err| return switch (err) {
-        error.InvalidQuery => .{ .succeeded = false, .text = "Give one to eight search words within 256 bytes." },
-        error.InvalidCursor => .{ .succeeded = false, .text = "The cursor is invalid for this search." },
-        else => err,
-    };
-    return .{ .succeeded = true, .text = try render(arena, page) };
+pub fn unsupported(arena: std.mem.Allocator) ![]const u8 {
+    const page = try arena.create(search.Page);
+    page.reset(.unsupported);
+    return render(arena, page);
 }
 
 pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, faults: storage.Faults) !void {
@@ -82,9 +77,12 @@ pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storag
         .rejected => |message| return fail(store, input, message, faults),
     };
     const page = try arena.create(search.Page);
-    const found = try answer(arena, page, store.searchSessions(&request, page));
-    if (!found.succeeded) return fail(store, input, found.text, faults);
-    _ = try delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = found.text }, faults);
+    store.searchSessions(&request, page) catch |err| switch (err) {
+        error.InvalidQuery => return fail(store, input, "Give one to eight search words within 256 bytes.", faults),
+        error.InvalidCursor => return fail(store, input, "The cursor is invalid for this search.", faults),
+        else => return err,
+    };
+    _ = try delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = try render(arena, page) }, faults);
 }
 
 fn fail(store: *storage.Store, input: *const storage.CoreActionInput, message: []const u8, faults: storage.Faults) !void {

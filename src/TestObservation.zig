@@ -310,7 +310,7 @@ fn selected(self: *Self, phase: []const u8, subject: ?[]const u8) bool {
     }
     if (std.mem.eql(u8, phase, "canonical_handoff_superseded"))
         self.lifecycle_due.store(true, .release);
-    inline for (.{ "prepared_before_handoff", "canonical_handoff_superseded", "sealed_before_settlement", "control_accepted", "control_timing", "inspection_captured", "test_gate_waiting", "settlement_lock_acquired", "settlement_complete", "model_settlement_committed", "model_settlement_superseded", "cleanup_started", "cleanup_completed" }) |name| {
+    inline for (.{ "prepared_before_handoff", "canonical_handoff_superseded", "sealed_before_settlement", "control_hint_suppressed", "control_hint_published", "control_timing", "inspection_captured", "test_gate_waiting", "settlement_lock_acquired", "settlement_complete", "model_settlement_committed", "model_settlement_superseded", "cleanup_started", "cleanup_completed" }) |name| {
         if (std.mem.eql(u8, phase, name)) return true;
     }
     return false;

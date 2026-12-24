@@ -237,27 +237,6 @@ pub const StartAgent = struct {
     explicit_model: bool = false,
     configuration: wire_request.Configuration,
 
-    pub fn requestedModel(self: *const StartAgent) []const u8 {
-        return self.configuration.model.value.slice();
-    }
-
-    pub fn namedProvider(self: *const StartAgent) ?connection.Name {
-        if (self.configuration.provider.state != .value) return null;
-        return connection.Name.parse(self.configuration.provider.value.slice()).?;
-    }
-
-    pub fn useProvider(self: *StartAgent, name: connection.Name) ![]const u8 {
-        self.configuration.provider.state = .value;
-        try self.configuration.provider.value.set(name.slice());
-        return self.configuration.provider.value.slice();
-    }
-
-    pub fn describe(self: *StartAgent, input: anytype) void {
-        input.task = self.task;
-        input.attached = self.attached;
-        input.configuration = &self.configuration;
-    }
-
     pub fn inheritCallingRoute(self: *StartAgent, model: []const u8, name: connection.Name) !void {
         if (self.configuration.model.state == .omitted) {
             try self.configuration.model.value.set(model);

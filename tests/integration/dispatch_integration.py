@@ -5116,6 +5116,7 @@ def main(mode="all", correlation_case="all"):
             timeout=10,
         )
         assert shutdown_trigger.returncode in (0, 1, 6), shutdown_trigger
+        preparation_shutdown_gate.release()
         assert preparation_shutdown_host.wait(timeout=10) != 0
         stop_process(preparation_shutdown_host)
         processes.remove(preparation_shutdown_host)

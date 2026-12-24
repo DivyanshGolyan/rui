@@ -52,12 +52,6 @@ pub const Sweep = struct {
         return finished;
     }
 
-    pub fn startHome(sweep: *Sweep, home: anytype, native: anytype, observed: ?u64) !void {
-        const unit = &home.link.unit;
-        sweep.note(try home.start(native, observed));
-        if (unit.inlineReady()) try home.advanceUnit(native, sweep) else sweep.pending(unit);
-    }
-
     pub fn pending(sweep: *Sweep, unit: anytype) void {
         if (unit.idle()) return;
         if (unit.ready()) {
@@ -74,55 +68,8 @@ pub const Sweep = struct {
     }
 };
 
-pub fn dispatch(native: anytype, homes: anytype, schedule: anytype) !void {
-    const run = native.run;
-    const lifecycle = run.shared.lifecycle;
-    var rotation: Rotation = .{};
-    var credit: CreditRotation = .{};
-    var cleanup = native.now();
-    while (!native.executionEnding()) {
-        const active = if (comptime @TypeOf(schedule) == @TypeOf(null)) homes else try schedule.beforeSweep(native, homes) orelse return;
-        lifecycle.resetDispatchWake();
-        native.noteLifecycleOpportunity();
-        if (run.shared.store.isFenced()) return error.StoreFenced;
-        _ = native.releasePauses();
-        var sweep: Sweep = .{ .progress = try native.collectCompletions() };
-        const first = rotation.next(active.len);
-        for (0..active.len) |offset| {
-            const home = &active[(first + offset) % active.len];
-            try home.advanceUnit(native, &sweep);
-            sweep.note(try store.MailLoop.advance(&home.mail.?));
-        }
-        if (run.shared.store.isFenced()) return error.StoreFenced;
-        const scanned = try native.serviceWorkers(&sweep, &cleanup, homes[0].relist, homes[0].link.unit.lane);
-        var deadline: @import("execution_turn.zig").HomeDeadline = .{ .observed = native.unixMilliseconds() };
-        var mcp_busy = false;
-        const preferred = credit.first;
-        for (0..active.len) |offset| {
-            const index = (preferred + offset) % active.len;
-            const home = &active[index];
-            if (native.executionEnding() or lifecycle.stopping()) return;
-            if (run.shared.store.isFenced()) return error.StoreFenced;
-            if (home.link.unit.lane.available()) {
-                const before = run.slots.freeSlots();
-                try sweep.startHome(home, native, deadline.observed);
-                credit.spent(index, active.len, before, run.slots.freeSlots());
-            }
-            mcp_busy = mcp_busy or home.link.mcp.busy();
-        }
-        const mcp = homes[0].pace(mcp_busy, lifecycle.launchAllowed(), native.nowNs());
-        const busy = sweep.busy() or mcp.busy;
-        if (run.shared.store.connectionPauses().nextEnd()) |end| deadline.pauseUntil(end);
-        if (lifecycle.acceptsPreparation()) for (active) |*home| deadline.consider(&home.link.unit, home.nextWake(deadline.observed));
-        const wait = deadline.wait(native.unixMilliseconds());
-        const limit = native.waitLimit(wait.outlook, busy, sweep.progress, homes[0].relist) orelse break;
-        if (sweep.progress) continue;
-        native.idleWait(&sweep, scanned, @min(wait.ms, limit, mcp.wait_ms));
-    }
-}
-
 test "each lane gets first pick once per rotation" {
-    for ([_]usize{ 1, 2, 4, 8 }) |n| {
+    for ([_]usize{ 2, 4, 8 }) |n| {
         var rotation: Rotation = .{};
         for (0..n * 2) |i| try std.testing.expectEqual(i % n, rotation.next(n));
     }

@@ -1,5 +1,4 @@
 const std = @import("std");
-const session_id = @import("session_id.zig");
 const catalog = @import("skills.zig");
 const skill_reference = @import("skill_reference.zig");
 const protocol = @import("protocol.zig");
@@ -127,9 +126,9 @@ pub fn prepareMessage(allocator: std.mem.Allocator, scratch_allocator: std.mem.A
     return prepareMessageInput(allocator, scratch_allocator, io, store, command, home, .{ .field = &command.text }, .direct);
 }
 
-pub fn prepareHostMessage(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, loan: ?@import("InputCapture.zig").Loan, dispatch: storage.Store.MessageDispatch) !*PreparedMessage {
+pub fn prepareHostMessage(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, loan: ?@import("InputCapture.zig").Loan) !*PreparedMessage {
     const text: Text = if (loan) |parts| .{ .parts = parts } else .{ .field = &command.text };
-    return prepareMessageInput(allocator, scratch_allocator, io, store, command, home, text, dispatch);
+    return prepareMessageInput(allocator, scratch_allocator, io, store, command, home, text, .host);
 }
 
 fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, text: Text, dispatch: storage.Store.MessageDispatch) !*PreparedMessage {
@@ -792,9 +791,7 @@ const ConfigureStep = union(enum) {
 pub fn configureStep(command: *const wire_request.ConfigureCommand, configuration: *const wire_request.Configuration, result: storage.ClientRequest.Result) ConfigureStep {
     const session = command.session.slice();
     switch (result) {
-        .start => if (namesMalformed(session, configuration)) {
-            if (command.reload_skills) return .unknown;
-        } else if (session.len == 0 or command.reload_skills) return .{ .read = initialRead(command.key.slice(), session, configuration, command.reload_skills) },
+        .start => if (session.len == 0 or command.reload_skills) return .{ .read = initialRead(command.key.slice(), session, configuration, command.reload_skills) },
         .child, .exists => {
             const workspace = initialWorkspace(result, configuration) orelse return .save;
             if (!command.reload_skills) return .{ .capture = workspace };
@@ -806,12 +803,6 @@ pub fn configureStep(command: *const wire_request.ConfigureCommand, configuratio
         else => unreachable,
     }
     return .save;
-}
-
-fn namesMalformed(session: []const u8, config: ?*const wire_request.Configuration) bool {
-    if (session.len != 0) return !session_id.valid(session);
-    const settings = config orelse return false;
-    return settings.parent.state == .value and !session_id.valid(settings.parent.value.slice());
 }
 
 fn initialRead(key: []const u8, session: []const u8, config: ?*const wire_request.Configuration, reload: bool) storage.ClientRequest.Read {
@@ -826,11 +817,6 @@ fn initialWorkspace(result: storage.ClientRequest.Result, config: *const wire_re
         .exists => if (result.exists) null else rootWorkspace(config),
         else => unreachable,
     };
-}
-
-pub fn messageText(command: *const wire_request.MessageCommand, parts: ?@import("InputCapture.zig").Loan) !Text {
-    if ((command.text.state == .value) == (parts != null)) return error.InvalidMessage;
-    return if (parts) |loan| .{ .parts = loan } else .{ .field = &command.text };
 }
 
 pub const MessagePreparation = struct {
@@ -853,11 +839,11 @@ pub const MessagePreparation = struct {
     pub fn advance(self: *MessagePreparation, request: *storage.ClientRequest, scratch: std.mem.Allocator, io: std.Io, home: ?[]const u8, command: *wire_request.MessageCommand, parts: ?@import("InputCapture.zig").Loan, result: storage.ClientRequest.Result) !?PreparedMessage {
         const alloc = request.arena();
         const session = command.session.slice();
-        const text = try messageText(command, parts);
+        const text: Text = if (parts) |loan| .{ .parts = loan } else .{ .field = &command.text };
         var input: PreparedMessage = .{};
         switch (result) {
             .start => {
-                if (namesMalformed(session, if (command.configuration) |*conf| conf else null)) return input;
+                if ((command.text.state == .value) == (parts != null)) return error.InvalidMessage;
                 return submit(request, initialRead(command.key.slice(), session, if (command.configuration) |*conf| conf else null, false));
             },
             .child, .exists => if (initialWorkspace(result, &command.configuration.?)) |workspace| {

@@ -254,14 +254,14 @@ test "a corrupt final content window fences a writer already waiting on the Stor
         }
 
         fn writerQueued(self: *const @This()) bool {
-            return self.storage.queue().testing.waiting.load(.monotonic) != 0;
+            return self.storage.queue().writeWaiting();
         }
 
         fn duringBlobOpen(context: ?*anyopaque) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             if (self.waiting) return 0;
             const clock_io = std.testing.io;
-            std.debug.assert(self.storage.queue().lockedForTesting());
+            std.debug.assert(self.storage.queue().owned());
             self.go.set(clock_io);
             test_poll.waitUntil(clock_io, test_poll.after(clock_io, .fromSeconds(5)), self, writerQueued) catch return 1;
             self.waiting = true;

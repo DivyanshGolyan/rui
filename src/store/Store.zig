@@ -12,6 +12,7 @@ pub fn hostLanes(mysql: bool) u8 {
 const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
+const mail_seat = @import("mail_seat.zig");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
 const store_schema = @import("schema.zig");
@@ -143,58 +144,8 @@ pub const Observed = command_reply.Observed;
 const mysql_metrics = @import("engine/mysql_metrics.zig");
 pub const metrics_enabled = mysql_metrics.enabled;
 
-pub const MailPumpOwner = struct {
-    mutex: std.Io.Mutex = .init,
-    released: std.Io.Condition = .init,
-    state: State = .idle,
-    waiting: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
-
-    const State = union(enum) {
-        idle,
-        claimed: std.Thread.Id,
-
-        fn apply(state: *State, event: union(enum) { claim: std.Thread.Id, release: std.Thread.Id }) void {
-            state.* = switch (event) {
-                .claim => |me| claimed: {
-                    std.debug.assert(state.* == .idle);
-                    break :claimed .{ .claimed = me };
-                },
-                .release => |me| released: {
-                    std.debug.assert(state.claimed == me);
-                    break :released .idle;
-                },
-            };
-        }
-    };
-
-    pub fn contendedForTesting(self: *const MailPumpOwner) bool {
-        return self.waiting.load(.acquire) != 0;
-    }
-
-    pub fn claim(self: *MailPumpOwner, io: std.Io) void {
-        const me = std.Thread.getCurrentId();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        while (self.state == .claimed) {
-            std.debug.assert(self.state.claimed != me);
-            if (@import("builtin").is_test) _ = self.waiting.fetchAdd(1, .release);
-            self.released.waitUncancelable(io, &self.mutex);
-            if (@import("builtin").is_test) _ = self.waiting.fetchSub(1, .release);
-        }
-        self.state.apply(.{ .claim = me });
-    }
-
-    pub fn release(self: *MailPumpOwner, io: std.Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.state.apply(.{ .release = std.Thread.getCurrentId() });
-        self.released.signal(io);
-    }
-};
-
 pub const MailState = struct {
-    owner: MailPumpOwner = .{},
-    testing: if (@import("builtin").is_test) struct { park: bool = false, waits: usize = 0 } else void = if (@import("builtin").is_test) .{} else {},
+    seat: mail_seat.Seat = .{},
     pairs: mail_ready.Ready,
     cursor: ?mail_ready.Key = null,
     held: ?change_ring.Id = null,
@@ -259,7 +210,7 @@ pub const Store = struct {
     pub const MailBinding = union(enum) { workspace_only, stored: ContentReference };
     pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, MailBinding) anyerror!?skills_domain.MessageCapture;
     mail: struct {
-        configure: *const fn (*Store, command_domain.Configure.Input, Faults, MessageDispatch) anyerror!void,
+        configure: *const fn (*Store, command_domain.Configure.Input, Faults) anyerror!void,
         submit_message: *const fn (*Store, MessageDispatch, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         send: *const fn (*Lane, command_domain.SendAgentMessage.Input, Faults) anyerror!?command_domain.SendResult,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
@@ -274,7 +225,6 @@ pub const Store = struct {
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
-    testing_standing_checks: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -368,6 +318,10 @@ pub const Store = struct {
 
     pub fn finishParkedMail(self: *Store) !void {
         return self.mail.finish_parked(self);
+    }
+
+    pub fn mailOwnership(self: *Store) mail_seat.Ownership {
+        return mail_seat.acquire(&self.mailState().seat, self.io);
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
@@ -923,7 +877,7 @@ pub const Store = struct {
     pub fn close(self: *Store) !void {
         var failure: ?error{ StoreFenced, StoreCloseFailed } = null;
         const group = if (self.isFenced()) {} else self.closeGroup();
-        self.queue().hold();
+        self.queue().closing();
         var lost_group = false;
         for (self.lanes()) |*lane| lost_group = lost_group or lane.loss.lost_group;
         stopAndClose(self.lanes()) catch |err| {
@@ -938,7 +892,7 @@ pub const Store = struct {
 
     pub fn peerCommitted(self: *Store) void {
         self.mailState().notice_pending.store(true, .release);
-        for (self.lanes()) |*lane| lane.noticeMail();
+        if (self.lanes().len > 1) for (self.lanes()) |*lane| lane.noticeMail();
         self.notifyDispatch(null);
     }
 
@@ -946,12 +900,8 @@ pub const Store = struct {
 
     pub fn awaitDispatch(waiting: []const *WaitingLane, wait: DispatchWake.Wait) void {
         var pending: [K]*Mysql = undefined;
-        var count: usize = 0;
-        for (waiting) |lane| if (lane.engine == .mysql) {
-            pending[count] = &lane.engine.mysql;
-            count += 1;
-        };
-        Mysql.awaitDispatch(pending[0..count], wait);
+        for (waiting, pending[0..waiting.len]) |lane, *slot| slot.* = &lane.engine.mysql;
+        Mysql.awaitDispatch(pending[0..waiting.len], wait);
     }
 
     pub const DispatchRegistration = struct {
@@ -1053,9 +1003,8 @@ pub const Store = struct {
     };
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        self.queue().hold();
-        const asked = requestAllHeld(self.bind(), .settle);
-        self.queue().release();
+        if (self.queue().owned()) return settleAllHeld(self.bind(), .settle);
+        const asked = self.queue().runBody(requestAllHeld, self.bind(), .{CommitCause.settle});
         return waitAsked(self, &asked);
     }
 
@@ -1093,11 +1042,23 @@ pub const Store = struct {
     }
 
     fn settleDeferred(lane: *Lane) error{StoreFenced}!void {
-        if (lane.host.queue().groupedForTesting()) try settleHeld(lane, .settle);
+        if (lane.host.queue().defers()) try settleHeld(lane, .settle);
+    }
+
+    fn settleAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
+        const self = first.host;
+        var failure: ?error{StoreFenced} = null;
+        for (self.lanes()) |*lane| {
+            settleHeld(lane, cause) catch |err| {
+                if (failure == null) failure = err;
+                if (self.isFenced()) break;
+            };
+        }
+        if (failure) |err| return err;
     }
 
     fn settleHeld(lane: *Lane, cause: CommitCause) error{StoreFenced}!void {
-        if (lane.host.queue().resolveHeld(lane, requestObservation(lane, cause, null)) != .durable) return error.StoreFenced;
+        if (settleForObservation(lane, cause, null) != .durable) return error.StoreFenced;
     }
 
     fn handoffDurable(lane: *Lane, ticket: ?Ticket, cause: CommitCause) error{StoreFenced}!void {
@@ -1116,7 +1077,7 @@ pub const Store = struct {
     fn blockedProof(lane: *Lane) ?Queue.Proof {
         const self = lane.host;
         rewindLost(lane);
-        if (lane.redoPending() and self.queue().groupedForTesting()) return .{ .settled = .failed };
+        if (lane.redoPending() and self.queue().defers()) return .{ .settled = .failed };
         if (self.isFenced()) return .{ .settled = if (lane.engine == .mysql) .committed_but_fenced else .failed };
         return null;
     }
@@ -1128,9 +1089,17 @@ pub const Store = struct {
     }
 
     fn waitObservation(lane: *Lane, serial: Serial) Queue.Settlement {
+        lane.host.queue().noteWait();
         return switch (lane.syncer.waitState(serial)) {
             .durable => .durable,
             .given_up, .pending => .failed,
+        };
+    }
+
+    fn settleForObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
+        return switch (requestObservation(lane, cause, follow)) {
+            .settled => |settlement| settlement,
+            .pending => |serial| waitObservation(lane, serial),
         };
     }
 
@@ -1167,21 +1136,53 @@ pub const Store = struct {
         return lost;
     }
 
+    pub fn notePass(self: *Store, reactor: anytype) void {
+        if (!metrics_enabled or self.kind() != .mysql) return;
+        const model_completions = if (reactor) |r| r.finishedModelCount() else 0;
+        self.queue().runSettled(notePassHeld, self.bind(), .{model_completions}) catch {};
+    }
+
+    fn notePassHeld(lane: *Lane, model_completions: usize) error{}!void {
+        const ready = &lane.ready;
+        lane.engine.mysql.notePass(.init(.{
+            .model_completion = model_completions,
+            .model_admission = ready.modelsReady(),
+            .bash_admission = ready.actionsReady(.bash),
+        }));
+    }
+
+    pub fn passAlone(self: *Store, alone: bool) void {
+        self.loss().loop_alone.store(alone, .release);
+    }
+
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
         return self.queue().runSettled(closeAllHeld, self.bind(), .{CommitCause.explicit_close});
+    }
+
+    pub fn closePass(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
+        return self.queue().runSettled(closePassHeld, self.bind(), .{reason});
+    }
+
+    fn closePassHeld(lane: *Lane, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
+        if (!closeHeld(lane, switch (reason) {
+            .idle => .pass_idle,
+            .cap => .pass_cap,
+            .ending => .pass_ending,
+            .redo => .pass_redo,
+        }, null)) return error.StoreFenced;
+        if (!lane.host.redoPending()) lane.loss.redo_alone = false;
     }
 
     fn closeAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
         var failed = false;
         for (first.host.lanes()) |*lane| {
-            if (lane.unit != null) return error.StoreFenced;
             if (!closeHeld(lane, cause, null)) failed = true;
-            if (!lane.redoPending()) lane.loss.redo_alone = false;
         }
         if (failed) return error.StoreFenced;
     }
 
     fn closeHeld(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) bool {
+        std.debug.assert(lane.host.queue().owned());
         rewindLost(lane);
         if (!write_batch.outlived(lane.shard.batch)) return true;
         var executor: BatchExecutor = .{ .lane = lane, .follow = follow };
@@ -1260,7 +1261,6 @@ pub const Store = struct {
 
     fn landedWoken(context: *anyopaque) void {
         const lane = Lane.fromContext(context);
-        lane.answerProven();
         lane.host.notifyDispatch(if (lane.host.isFenced()) null else lane);
     }
 
@@ -1276,6 +1276,7 @@ pub const Store = struct {
     fn rewindLost(lane: *Lane) void {
         const self = lane.host;
         if (!lane.loss.rewind_pending) return;
+        std.debug.assert(self.queue().owned());
         lane.loss.rewind_pending = false;
         const rolled_back = lane.engine.mysql.rolledBackGroup();
         if (!lane.engine.mysql.rewind()) {
@@ -1284,7 +1285,7 @@ pub const Store = struct {
             return;
         }
         if (rolled_back)
-            stderr.print("rui: a write failed inside a group; the group was rolled back and its chats are redone from the Store one by one\n", .{})
+            stderr.print("rui: a write failed inside a pass's group; the group was rolled back and its chats are redone from the Store one by one\n", .{})
         else
             stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
         var executor: BatchExecutor = .{ .lane = lane };
@@ -1332,7 +1333,7 @@ pub const Store = struct {
 
     pub fn commandExistsFor(self: *Store, key: []const u8, session: []const u8) !bool {
         const lane = if (session.len == 0) self.bindRoot(key) else self.bindToRef(session);
-        {
+        if (self.lanes().len > 1) {
             var job: LaneRead = .{ .query = .{ .exists = .{ .key = key } } };
             if (try lane.post(&job.loan, session, .direct)) return job.query.exists.saved != null;
         }
@@ -1366,7 +1367,7 @@ pub const Store = struct {
     }
 
     pub fn acceptsClient(self: *Store, key: []const u8, session: []const u8) bool {
-        if (session.len == 0 and key.len == 0) return false;
+        if (session.len != change_ring.id_bytes and (session.len != 0 or key.len == 0)) return false;
         const lane = if (session.len == 0) self.bindRoot(key) else self.bindToRef(session);
         return lane.acceptsClients();
     }
@@ -1382,7 +1383,7 @@ pub const Store = struct {
 
     pub fn preflightMessage(self: *Store, dispatch: MessageDispatch, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
         var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
-        {
+        if (self.lanes().len > 1) {
             if (try self.bindToRef(session).post(&settled.loan, session, dispatch)) return settled.answer();
         }
         return self.queue().runFollowed(messagePreflightHeld, self.bindToRef(session), .{&settled}, &settled);
@@ -1432,7 +1433,7 @@ pub const Store = struct {
     };
 
     pub fn creationHint(self: *Store, key: []const u8, parent: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !bool {
-        {
+        if (self.lanes().len > 1) {
             var job: LaneRead = .{ .query = .{ .hint = .{ .key = key, .parent = parent, .row = .{ .replay = false, .workspace = workspace } } } };
             if (try self.bindToRef(parent).post(&job.loan, parent, .direct)) return job.query.hint.row.replay;
         }
@@ -1451,7 +1452,7 @@ pub const Store = struct {
         const out = try allocator.create(SkillsState);
         errdefer allocator.destroy(out);
         out.* = .{ .workspace = .{ .len = 0 } };
-        {
+        if (self.lanes().len > 1) {
             var job: LaneRead = .{ .query = .{ .skills = .{ .reading = .{ .session = session, .allocator = allocator }, .out = out } } };
             defer job.deinit();
             if (try self.bindToRef(session).post(&job.loan, session, .direct)) return out;
@@ -1483,7 +1484,7 @@ pub const Store = struct {
 
     pub fn readAgentsMd(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
         std.debug.assert(query.directories.len == query.captured.len);
-        {
+        if (self.lanes().len > 1) {
             var job: LaneRead = .{ .query = .{ .agents = .{ .session = session, .query = query } } };
             if (try self.bindToRef(session).post(&job.loan, session, .direct)) return;
         }
@@ -1562,21 +1563,20 @@ pub const Store = struct {
         call: *const fn (context: *anyopaque, session: []const u8) void,
     };
 
-    pub fn configureWithCreationCommittedInto(self: *Store, dispatch: MessageDispatch, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, receipt: ?*command_reply.CreationConfiguration, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return configureCommand(self, dispatch, command, preset, initial_skills, reload_capture, allocator, committed, receipt, null, faults);
+    pub fn configureWithCreationCommittedInto(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, receipt: ?*command_reply.CreationConfiguration, faults: Faults) error{OutOfMemory}!ConfigureReply {
+        return configureCommand(self, command, preset, initial_skills, reload_capture, allocator, committed, receipt, null, faults);
     }
 
     pub fn configureWithCreationCommitted(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.configureWithCreationCommittedInto(.direct, command, preset, initial_skills, reload_capture, allocator, committed, null, faults);
+        return self.configureWithCreationCommittedInto(command, preset, initial_skills, reload_capture, allocator, committed, null, faults);
     }
 
     pub fn configureInto(self: *Store, command: *const content_custody.ConfigureCommand, receipt: *command_reply.CreationConfiguration, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.configureWithCreationCommittedInto(.direct, command, null, null, null, std.heap.c_allocator, null, receipt, faults);
+        return self.configureWithCreationCommittedInto(command, null, null, null, std.heap.c_allocator, null, receipt, faults);
     }
 
     fn configureCommand(
         self: *Store,
-        dispatch: MessageDispatch,
         command: *const content_custody.ConfigureCommand,
         preset: ?*const configuration_domain.PresetDecision,
         initial_skills: ?*const skills_domain.Initial,
@@ -1601,9 +1601,11 @@ pub const Store = struct {
             .reply = &reply,
             .receipt = receipt,
             .import_step = import_step,
-        }, faults, dispatch) catch |err| {
+        }, faults) catch |err| {
             if (err == error.SessionDamaged) return .session_damaged;
-            stderr.print("rui: Store configure transition failed: {s}\n", .{@errorName(err)});
+            if (self.lanes().len == 1) {
+                stderr.print("rui: Store configure transition failed: {s}{f}\n", .{ @errorName(err), self.bind().engine.lastError() });
+            } else stderr.print("rui: Store configure transition failed: {s}\n", .{@errorName(err)});
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => reply = .infrastructure_failure,
@@ -1691,7 +1693,6 @@ pub const Store = struct {
 
     pub fn submitHostMessage(
         self: *Store,
-        dispatch: MessageDispatch,
         command: *const content_custody.MessageCommand,
         loan: ?@import("../InputCapture.zig").Loan,
         committed: ?MessageCommitted,
@@ -1701,7 +1702,7 @@ pub const Store = struct {
         faults: Faults,
     ) MessageRefusal!MessageReply {
         var saving = if (loan) |parts| content_parts.Saving.init(.{ .captured = parts }) catch return .infrastructure_failure else null;
-        return self.submitMessageQueued(dispatch, command, committed, initial, captured, if (saving) |*value| value else null, receipt, faults);
+        return self.submitMessageQueued(.host, command, committed, initial, captured, if (saving) |*value| value else null, receipt, faults);
     }
 
     fn submitMessageQueued(
@@ -1742,7 +1743,7 @@ pub const Store = struct {
         faults: Faults,
     ) SessionStopReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        {
+        if (self.lanes().len > 1) {
             var cancel_batch: command_domain.CancellationBatch = undefined;
             var job: Mutation(command_domain.StopSession) = .{ .input = .ofStop(command, &cancel_batch), .faults = faults };
             const session = command.session.slice();
@@ -1779,7 +1780,7 @@ pub const Store = struct {
 
     pub fn archiveSession(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        {
+        if (self.lanes().len > 1) {
             var cancel_batch: command_domain.CancellationBatch = undefined;
             var job: Mutation(command_domain.ArchiveSession) = .{ .input = .{ .command = command, .scratch = &cancel_batch }, .faults = faults };
             const session = command.session.slice();
@@ -1799,7 +1800,7 @@ pub const Store = struct {
         faults: Faults,
     ) ModelInterruptionReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        {
+        if (self.lanes().len > 1) {
             var job: Mutation(command_domain.InterruptModel) = .{ .input = .{ .command = command }, .faults = faults };
             const session = command.session.slice();
             if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(ModelInterruptionReply, err)) return job.reply;
@@ -1832,7 +1833,7 @@ pub const Store = struct {
 
     fn permissionDecision(self: *Store, command: *const command_input.PermissionDecisionCommand, reason: ?[]const u8, faults: Faults) PermissionDecisionReply {
         var input: command_domain.DecidePermission.Input = .{ .command = command, .target = null, .denial_reason = reason };
-        {
+        if (self.lanes().len > 1) {
             var job: Mutation(command_domain.DecidePermission) = .{ .input = input, .faults = faults };
             const session = command.session.slice();
             if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| {
@@ -1848,7 +1849,7 @@ pub const Store = struct {
     }
 
     pub fn permissionTarget(self: *Store, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
-        {
+        if (self.lanes().len > 1) {
             const session = command.session.slice();
             var job: LaneRead = .{ .query = .{ .permission = .{ .command = command } } };
             if (try self.bindToRef(session).post(&job.loan, session, .direct)) return job.query.permission.target;
@@ -1945,30 +1946,31 @@ pub const Store = struct {
     }
 
     pub fn observeCommand(self: *Store, key: []const u8, since: ?change_ring.SessionToken, out: *Observed) !void {
+        if (self.lanes().len > 1) {
+            var lookup: LaneRead = .{ .query = .{ .exists = .{ .key = key } } };
+            if (try self.bindRoot(key).post(&lookup.loan, "", .direct)) {
+                out.* = .{ .full = .{ .token = null } };
+                const saved = lookup.query.exists.saved orelse {
+                    out.full.observation = .{ .status = .absent };
+                    return;
+                };
+                const target = saved.target.slice();
+                const session = if (session_id.valid(target)) target else "";
+                const lane = if (session.len != 0) self.bindToRef(session) else self.bindRoot(key);
+                var read: command_domain.Observe = .{ .key = key, .observation = &out.full.observation };
+                var job: LaneRead = .{ .query = .{ .observe = &read } };
+                const generation = self.settledGeneration();
+                if (!try lane.post(&job.loan, session, .direct)) return error.StoreFenced;
+                if (out.full.observation.status != .absent and session.len != 0) {
+                    if (!out.full.observation.target.eql(session)) return error.SessionDamaged;
+                    out.full.token = .{ .instance = self.instance, .generation = generation, .session = session[0..session_id.bytes].* };
+                }
+                return;
+            }
+        }
         if (self.unchangedSession(since)) |token| {
             out.* = .{ .not_modified = token };
             return;
-        }
-        if (self.bindRoot(key).acceptsClients()) if (self.unchangedSessionHeld(since, self.settledGeneration())) |token| {
-            out.* = .{ .not_modified = token };
-            return;
-        };
-        {
-            out.* = .{ .full = .{ .token = null } };
-            var read: command_domain.Observe = .{ .key = key, .observation = &out.full.observation };
-            var job: LaneRead = .{ .query = .{ .observe = .{ .read = &read } } };
-            var generation = self.settledGeneration();
-            if (try self.bindRoot(key).post(&job.loan, "", .direct)) {
-                if (job.query.observe.elsewhere) |session| {
-                    read = .{ .key = key, .observation = &out.full.observation };
-                    var homed: LaneRead = .{ .query = .{ .observe = .{ .read = &read } } };
-                    generation = self.settledGeneration();
-                    if (!try self.bindToRef(&session).post(&homed.loan, &session, .direct)) return error.StoreFenced;
-                    if (out.full.observation.status != .absent and !out.full.observation.target.eql(&session)) return error.SessionDamaged;
-                }
-                out.full.token = self.observedToken(generation, &out.full.observation);
-                return;
-            }
         }
         return self.queue().run(observeCommandHeld, self.bind(), .{ key, since, out });
     }
@@ -1986,12 +1988,10 @@ pub const Store = struct {
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         try entry.finishSessionRead(Ordinary.none, "command observation", command_domain.observeCommand(&access, key, &out.full.observation));
-        out.full.token = self.observedToken(generation, &out.full.observation);
-    }
-
-    fn observedToken(self: *const Store, generation: u64, observation: *const command_domain.CommandObservation) ?change_ring.SessionToken {
-        if (observation.status == .absent or !session_id.valid(observation.target.slice())) return null;
-        return .{ .instance = self.instance, .generation = generation, .session = observation.target.slice()[0..session_id.bytes].* };
+        const observation = &out.full.observation;
+        if (observation.status != .absent and session_id.valid(observation.target.slice())) {
+            out.full.token = .{ .instance = self.instance, .generation = generation, .session = observation.target.slice()[0..session_id.bytes].* };
+        }
     }
 
     pub fn commandResult(self: *Store, key: []const u8) !ContentReference {
@@ -2007,7 +2007,7 @@ pub const Store = struct {
     }
 
     pub fn inspectSession(self: *Store, session_ref: []const u8, out: *SessionObservation) !void {
-        {
+        if (self.lanes().len > 1) {
             var read: reads_domain.Inspection = .{ .session = session_ref, .out = out };
             var job: LaneRead = .{ .query = .{ .inspect = &read } };
             if (try self.bindToRef(session_ref).post(&job.loan, session_ref, .direct)) return;
@@ -2072,9 +2072,7 @@ pub const Store = struct {
 
     pub fn catchUpCorpus(self: *Store) !bool {
         if (self.kind() != .sqlite) return false;
-        const lane = self.bind();
-        if (lane.unit != null) return catchUpCorpusHeld(lane);
-        return self.queue().run(catchUpCorpusHeld, lane, .{});
+        return self.queue().run(catchUpCorpusHeld, self.bind(), .{});
     }
 
     fn catchUpCorpusHeld(lane: *Lane) !bool {
@@ -2174,7 +2172,7 @@ pub const Store = struct {
 
     pub fn readSessionReportStep(self: *Store, session_ref: []const u8, profile: cli_value.ReportProfile, visitor: anytype, pressure: *session_report_read.Pressure, token: *?change_ring.SessionToken) !bool {
         var watched: session_report_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
-        if (profile == .current) {
+        if (profile == .current and self.lanes().len > 1) {
             const mapped = try @import("../os/pages.zig").Mapped(session_report_read.CurrentPage).map();
             defer mapped.unmap();
             const page = mapped.value;
@@ -2209,25 +2207,27 @@ pub const Store = struct {
         };
     }
 
-    pub fn publishRetryCrossings(self: *Store, from: u64, now: u64) !u64 {
+    pub const RetryDeadlineRead = struct { generation: u64, next: ?u64 };
+
+    pub fn publishRetryCrossings(self: *Store, from: u64, now: u64) !RetryDeadlineRead {
         return self.queue().runSettled(publishRetryCrossingsHeld, self.bind(), .{ from, now });
     }
 
-    fn publishRetryCrossingsHeld(lane: *Lane, from: u64, now: u64) !u64 {
+    fn publishRetryCrossingsHeld(lane: *Lane, from: u64, now: u64) !RetryDeadlineRead {
         const self = lane.host;
         const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         var crossings: session_list_read.RetryCrossings = .{};
-        try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
+        const next = try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
         try lane.publishCrossings(&crossings);
-        return self.commitGeneration();
+        return .{ .generation = self.commitGeneration(), .next = next };
     }
 
     pub fn readSessionList(self: *Store, request: *const session_list.ListSessions, visitor: anytype, pages: *session_list_read.Scratch) !void {
         try request.validate();
-        {
+        if (self.lanes().len > 1) {
             var job: LaneRead = .{ .query = .{ .list = .{ .request = request, .scratch = pages } } };
             defer job.deinit();
             if (try self.readSnapshot(&job)) return job.query.list.visit(visitor);
@@ -2238,6 +2238,7 @@ pub const Store = struct {
 
     fn readSnapshot(self: *Store, job: *LaneRead) !bool {
         const homes = self.lanes();
+        if (homes.len == 1) return false;
         job.loan.kind = .snapshot;
         var held: usize = 0;
         defer for (homes[0..held]) |*lane| lane.releaseMarker();
@@ -2523,14 +2524,14 @@ pub const Store = struct {
         var work = first_work;
         while (true) {
             const lane = try self.modelLane(work);
-            switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
+            switch (try self.queue().writeOwned(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
                 .done => |n| {
                     if (n != 0) try self.markTurnServed(lane);
                     if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
                     work = .{ .select = .{ .skip = preparation.owner() } };
                 },
                 .next => |next| {
-                    if (work == .freeze and self.queue().groupedForTesting()) try self.settle();
+                    if (work == .freeze and self.queue().defers()) try self.settle();
                     work = next;
                 },
             }
@@ -3219,7 +3220,7 @@ pub const Store = struct {
     }
 
     pub fn configureImported(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return configureCommand(self, .direct, command, null, null, null, std.heap.c_allocator, null, null, &step, faults);
+        return configureCommand(self, command, null, null, null, std.heap.c_allocator, null, null, &step, faults);
     }
 
     pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, loan: ?@import("../InputCapture.zig").Loan, step: history_import_domain.Step, faults: Faults) !MessageReply {
@@ -3250,6 +3251,7 @@ pub const Store = struct {
     }
 
     pub fn readServerTasks(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
+        if (self.lanes().len == 1) return self.queue().run(readServerTasksHeld, self.bind(), .{ after, out });
         return self.queue().run(readServerTasksAcross, self.bind(), .{ after, out });
     }
 
@@ -3295,6 +3297,7 @@ pub const Store = struct {
     }
 
     pub fn nextAppCallDue(self: *Store) !?u64 {
+        if (self.lanes().len == 1) return self.queue().run(nextAppCallDueHeld, self.bind(), .{});
         return self.queue().run(nextAppCallDueAcross, self.bind(), .{});
     }
 
@@ -3315,6 +3318,7 @@ pub const Store = struct {
     }
 
     pub fn heldAppCall(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
+        if (self.lanes().len == 1) return self.queue().run(heldAppCallHeld, self.bind(), .{handle});
         return self.queue().run(heldAppCallAcross, self.bind(), .{handle});
     }
 
@@ -3429,6 +3433,7 @@ pub const Store = struct {
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
+        if (self.lanes().len == 1) return self.queue().run(nextCoreWorkHeld, self.bind(), .{capacity});
         const order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.core});
         for (order.lanes[0..order.len]) |index| {
             const lane = &self.lanes()[index];
@@ -3466,13 +3471,13 @@ pub const Store = struct {
     pub fn postAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !command_domain.SendResult {
         const birth = try self.targetBirth(target);
         const lane = self.bindTo(&binding.session);
-        if (try self.mail.send(lane, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults)) |result| return result;
+        if (self.lanes().len > 1) if (try self.mail.send(lane, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults)) |result| return result;
         return self.queue().write(sendAgentMessageHeld, lane, .{ binding, target, birth, text, faults });
     }
 
     pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
         if (!session_id.valid(target)) return null;
-        {
+        if (self.lanes().len > 1) {
             var job: LaneRead = .{ .query = .{ .birth = .{ .target = target } } };
             if (try self.bindToRef(target).post(&job.loan, target, .direct)) return if (job.query.birth.answer) |found| found.birth_id else null;
         }
@@ -3502,7 +3507,7 @@ pub const Store = struct {
     pub const ModelConnectionChoice = command_domain.ModelConnectionChoice;
 
     pub fn modelConnectionChoice(self: *Store, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
-        {
+        if (self.lanes().len > 1) {
             var job: LaneRead = .{ .query = .{ .choice = .{ .session = parent, .model = model } } };
             if (try self.bindToRef(parent).post(&job.loan, parent, .direct)) return if (job.query.choice.answer) |found| found.provider else null;
         }
@@ -3591,6 +3596,7 @@ pub const Store = struct {
 
     pub fn nextAction(self: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         if (runner != .bash and runner != .mcp and runner != .read_image and runner != .github_pr_watch and runner != .timer) @compileError("only Action runners can select Actions");
+        if (self.lanes().len == 1) return self.queue().run(nextActionHeld, self.bind(), .{ runner, capacity });
         const request: TurnRequest = if (runner == .bash) .bash else .action;
         const order = try self.queue().run(turnOrderHeld, self.bind(), .{request});
         for (order.lanes[0..order.len]) |index| {
@@ -3772,7 +3778,7 @@ pub const Store = struct {
             const sessions = if (chosen_len != 0) route.chosen[0..chosen_len] else if (!cold) ready: {
                 const admitted = readiness_domain.admitted(entry.lane.admissionGate());
                 if (next_scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-                break :ready ready.set.pickDueRetries(now_ms, admitted, .scheduled_and_running, active, picked[0..width]);
+                break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
             } else surveyed: {
                 var access: ReadAccess = .open(entry);
                 defer access.deinit();
@@ -4046,12 +4052,12 @@ pub const Store = struct {
 
     fn durableTicketHeld(lane: *Lane, timed: bool) error{StoreFenced}!Ticket {
         const self = lane.host;
-        if (self.isFenced() or (lane.redoPending() and self.queue().groupedForTesting())) return error.StoreFenced;
-        if (write_batch.outlived(lane.shard.batch) and self.queue().groupedForTesting()) {
+        if (self.isFenced() or (lane.redoPending() and self.queue().defers())) return error.StoreFenced;
+        if (write_batch.outlived(lane.shard.batch) and self.queue().defers()) {
             if (timed and lane.engine == .mysql) lane.engine.mysql.noteTicketAsk();
             return ticketOf(lane, lane.syncer.askHeld());
         }
-        return requestDurable(lane, .observation, null) orelse error.StoreFenced;
+        return requestDurable(lane, .queue_observation, null) orelse error.StoreFenced;
     }
 
     pub fn durable(self: *Store, ticket: Ticket) bool {
@@ -4244,7 +4250,8 @@ pub const Store = struct {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
         const lane = self.bindTo(&binding.session);
         const args = .{ binding, output, imported, faults, reservation };
-        return self.queue().write(settleModelSuccessWatched, lane, args);
+        if (imported != null) return self.queue().write(settleModelSuccessWatched, lane, args);
+        return self.queue().writeOwned(settleModelSuccessWatched, lane, args, null);
     }
 
     fn settleModelSuccessWatched(
@@ -4298,27 +4305,20 @@ pub const Store = struct {
         return self.readArguments(input.session.slice(), input.arguments, bytes);
     }
 
-    pub const AgentMessage = struct {
-        id: Bounded(session_id.bytes),
-        text: []const u8,
-
-        pub fn parse(arena: std.mem.Allocator, bytes: []const u8) !AgentMessage {
-            const tools = @import("../core_tools.zig");
-            var source: tools.SliceSource = .{ .bytes = bytes };
-            var text: std.Io.Writer.Allocating = .init(arena);
-            const check = tools.checkMessageAgent(&source, &text.writer) catch |err| switch (err) {
-                error.WriteFailed => return error.OutOfMemory,
-                else => return err,
-            };
-            if (check != .accepted) return error.CorruptStore;
-            return .{ .id = check.accepted.id, .text = text.written() };
-        }
-    };
+    pub const AgentMessage = struct { id: Bounded(session_id.bytes), text: []const u8 };
 
     pub fn decodeAgentMessage(self: *Store, arena: std.mem.Allocator, session: []const u8, arguments: content_domain.StoredContent) !AgentMessage {
+        const tools = @import("../core_tools.zig");
         const bytes = try arena.alloc(u8, std.math.cast(usize, arguments.reference.length) orelse return error.CorruptStore);
         try self.readArguments(session, arguments, bytes);
-        return .parse(arena, bytes);
+        var source: tools.SliceSource = .{ .bytes = bytes };
+        var text: std.Io.Writer.Allocating = .init(arena);
+        const check = tools.checkMessageAgent(&source, &text.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => return err,
+        };
+        if (check != .accepted) return error.CorruptStore;
+        return .{ .id = check.accepted.id, .text = text.written() };
     }
 
     fn readArguments(self: *Store, session: []const u8, arguments: content_domain.StoredContent, bytes: []u8) !void {
@@ -4558,7 +4558,7 @@ pub const LaneRead = struct {
         permission: struct { command: *const command_input.PermissionDecisionCommand, target: command_domain.PermissionTarget = null },
         inspect: *reads_domain.Inspection,
         list: session_list_read.Reading,
-        observe: struct { read: *command_domain.Observe, elsewhere: ?change_ring.Id = null },
+        observe: *command_domain.Observe,
         diagnostics: *DiagnosticReading,
         catalog: *model_facts_domain.Reading,
         catalog_source: ?model_facts_domain.Source,
@@ -4589,10 +4589,7 @@ pub const LaneRead = struct {
             .action_page => |*action_page| action_page.restart(),
             .parts => |read| read.restart(),
             .activity => |read| read.restart(),
-            .observe => |*observe| {
-                observe.read.* = .{ .key = observe.read.key, .observation = observe.read.observation };
-                observe.elsewhere = null;
-            },
+            .observe => |read| read.* = .{ .key = read.key, .observation = read.observation },
             .list => |*read| {
                 read.deinit();
                 read.* = .{ .request = read.request, .scratch = read.scratch };
@@ -4690,10 +4687,15 @@ pub const LaneRead = struct {
                     try r.readRaw(job.id, job.start, job.into);
                     return .{ .round = .window };
                 },
-                .tool_head, .records, .prefixes, .publication, .held_call, .catalog_source, .fact, .choice, .birth, .exists, .import_home => if (ran == null) {
+                .tool_head => |*job| if (ran == null) {
+                    r.read(tool_set_domain.tool_set_by_digest, .{ .digest = job.digest }, &job.head);
+                    return .{ .round = .facts };
+                } else {
+                    _ = try tool_set_domain.checkedHead(job.head);
+                },
+                .records, .prefixes, .publication, .held_call, .catalog_source, .fact, .choice, .birth, .exists, .import_home => if (ran == null) {
                     switch (t.job.query) {
                         inline .publication, .held_call, .import_home => |*lookup| lookup.queue(r),
-                        .tool_head => |*job| r.read(tool_set_domain.tool_set_by_digest, .{ .digest = job.digest }, &job.head),
                         .records => |*job| job.batch.queue(r, job.set, job.ordinal),
                         .prefixes => |job| job.prefixes.queue(r, job.rows),
                         .catalog_source => |*result| r.read(model_facts_domain.source, .{}, result),
@@ -4705,19 +4707,12 @@ pub const LaneRead = struct {
                     }
                     return .{ .round = .facts };
                 } else switch (t.job.query) {
-                    .tool_head => |*job| _ = try tool_set_domain.checkedHead(job.head),
                     .held_call => |*lookup| _ = try lookup.result(),
                     .publication => |*lookup| _ = try lookup.forHome(),
                     else => {},
                 },
                 .catalog => |read| if (try read.next(r)) return .{ .round = .catalog },
-                .observe => |*observe| {
-                    if (t.job.loan.order == .root) if (observe.read.savedTarget()) |target| if (!t.lane.readsSession(target)) {
-                        observe.elsewhere = target;
-                        return .{ .done = {} };
-                    };
-                    if (try observe.read.step(t.db.io, r)) return .{ .round = .observe };
-                },
+                .observe => |read| if (try read.step(t.db.io, r)) return .{ .round = .observe },
                 .list => |*read| {
                     t.listing = try read.step(r, t.db, t.listing);
                     if (t.listing != null) return .{ .round = .listing };
@@ -4947,8 +4942,6 @@ pub const LaneLoan = struct {
     sequence: u64 = 0,
     done: std.Io.Event = .unset,
     result: anyerror!void = error.StoreFenced,
-    leaves_process: bool = true,
-    unproven: Serial = 0,
     command_key: ?*const fn (*const LaneLoan) []const u8 = null,
 
     const Order = union(enum) {
@@ -4959,8 +4952,8 @@ pub const LaneLoan = struct {
 
         fn of(client: *const LaneLoan, session: []const u8) !Order {
             if (session.len == change_ring.id_bytes) return .{ .session = session[0..change_ring.id_bytes].* };
-            if (client.command_key) |key| return .{ .root = key(client) };
             if (session.len != 0) return error.MultiLaneRequiresExistingSession;
+            if (client.command_key) |key| return .{ .root = key(client) };
             if (client.kind == .marker or client.kind == .snapshot) return .snapshot;
             if (client.kind == .mail or client.kind == .app_claim or client.kind == .app_cutoff or client.kind == .import_tools) return .discovery;
             if (client.kind == .catalog) return .{ .root = catalog_key };
@@ -4968,7 +4961,7 @@ pub const LaneLoan = struct {
             const read: *const LaneRead = @fieldParentPtr("loan", client);
             return switch (read.query) {
                 .exists => |lookup| .{ .root = lookup.key },
-                .observe => |observation| .{ .root = observation.read.key },
+                .observe => |observation| .{ .root = observation.key },
                 .catalog, .catalog_source, .fact => .{ .root = catalog_key },
                 .raw, .records, .prefixes, .tool_head, .parts, .corpus, .saved_content, .publication, .held_call, .import_home => .discovery,
                 else => error.SessionNotFound,
@@ -4996,11 +4989,6 @@ pub const LaneLoan = struct {
             if (client.order == .snapshot or other.order == .snapshot or client.order.same(other.order)) return true;
         }
         return false;
-    }
-
-    pub fn waking(client: *LaneLoan, wake: Wake) *LaneLoan {
-        client.wake = wake;
-        return client;
     }
 
     pub fn wait(client: *LaneLoan, io: std.Io) !void {
@@ -5062,9 +5050,7 @@ const Inbox = struct {
     recovery: ready_set.RecoveryOrder = .{},
     active: ?*LaneLoan = null,
     births: std.DoublyLinkedList = .{},
-    unproven: std.DoublyLinkedList = .{},
-    cut: struct { generation: u64 = 0, staged: u64 = 0 } = .{},
-    scan: bool = false,
+    checked: ?struct { generation: u64, staged: u64 } = null,
     protected: std.AutoHashMapUnmanaged(Authority, ?Launch) = .empty,
     marked: std.atomic.Value(bool) = .init(false),
 
@@ -5072,7 +5058,7 @@ const Inbox = struct {
         if (client.followsEarlier()) return false;
         if (client.order != .session) return true;
         const cut = inbox.recovery.through(client.order.session) orelse return true;
-        return !client.kind.mutates() or client.sequence <= cut;
+        return client.sequence <= cut;
     }
 
     fn pendingHeld(inbox: *const Inbox, session: change_ring.Id, through: ?u64) bool {
@@ -5127,7 +5113,7 @@ pub const Lane = struct {
         return lane.inbox.owner == std.Thread.getCurrentId();
     }
 
-    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing, landing, reclaiming };
+    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing, reclaiming };
     pub fn acceptsClients(lane: *Lane) bool {
         const inbox = &lane.inbox;
         inbox.mutex.lockUncancelable(lane.host.io);
@@ -5219,54 +5205,11 @@ pub const Lane = struct {
         lane.inbox.active = null;
         lane.inbox.mutex.unlock(lane.host.io);
         if (wake) lane.host.notifyDispatch(null);
-        lane.answerLoan(client, result);
-    }
-
-    pub fn answerLoan(lane: *Lane, client: *LaneLoan, result: anyerror!void) void {
-        if (client.leaves_process and !lane.engine.batches()) if (result) |_| {
-            client.unproven = lane.syncer.asked();
-            lane.inbox.mutex.lockUncancelable(lane.host.io);
-            defer lane.inbox.mutex.unlock(lane.host.io);
-            lane.inbox.unproven.append(&client.node);
-            return lane.answerProvenHeld();
-        } else |_| {};
         client.finish(lane.host.io, result);
-    }
-
-    pub fn landing(lane: *const Lane, ticket: Ticket) TicketState {
-        return lane.host.ticketState(ticket);
-    }
-
-    pub fn awaitAnswers(lane: *Lane) void {
-        if (!lane.engine.batches()) _ = lane.syncer.wait(lane.syncer.asked());
-        lane.answerProven();
-    }
-
-    fn answerProven(lane: *Lane) void {
-        lane.inbox.mutex.lockUncancelable(lane.host.io);
-        defer lane.inbox.mutex.unlock(lane.host.io);
-        lane.answerProvenHeld();
-    }
-
-    fn answerProvenHeld(lane: *Lane) void {
-        while (lane.inbox.unproven.first) |node| {
-            const client: *LaneLoan = @fieldParentPtr("node", node);
-            const durable = lane.syncer.durable(client.unproven);
-            if (!durable and !lane.host.isFenced()) return;
-            lane.inbox.unproven.remove(node);
-            client.finish(lane.host.io, if (durable) {} else error.StoreFenced);
-        }
     }
 
     pub fn pendingMutationHeld(lane: *const Lane, session: change_ring.Id) bool {
         return lane.inbox.pendingHeld(session, null);
-    }
-
-    fn readsSession(lane: *Lane, session: change_ring.Id) bool {
-        if (!lane.homes(&session)) return false;
-        lane.inbox.mutex.lockUncancelable(lane.host.io);
-        defer lane.inbox.mutex.unlock(lane.host.io);
-        return !lane.pendingMutationHeld(session);
     }
 
     pub fn rollbackHides(lane: *const Lane, cause: anyerror) void {
@@ -5319,18 +5262,6 @@ pub const Lane = struct {
         return lane.ready.set.nextRetryDue(now_ms, readiness_domain.admitted(lane.admissionGate()));
     }
 
-    pub fn retryDue(lane: *Lane, now_ms: u64) bool {
-        return lane.ready.set.retryDue(now_ms, readiness_domain.admitted(lane.admissionGate()));
-    }
-
-    pub fn attemptsRunning(lane: *Lane) bool {
-        return lane.ready.set.attemptsRunning(readiness_domain.admitted(lane.admissionGate()));
-    }
-
-    pub fn retryPaused(lane: *Lane) bool {
-        return lane.ready.set.retryHeld(readiness_domain.heldProviders(lane.admissionGate()));
-    }
-
     const RetrySelection = struct {
         inbox: *Inbox,
         active: ActiveOperationFilter,
@@ -5342,19 +5273,20 @@ pub const Lane = struct {
         }
     };
 
-    pub fn reserveRetry(lane: *Lane, now_ms: u64, reach: ready_set.RetryReach, active: ActiveOperationFilter) !?ready_set.DueRetry {
+    pub fn reserveRetry(lane: *Lane, now_ms: u64, active: ActiveOperationFilter) !?ready_set.DueRetry {
         if (!try lane.beginAdmission(1)) return null;
         defer lane.endAdmission();
         const selection = RetrySelection{ .inbox = &lane.inbox, .active = active };
         var picks: [1]ready_set.DueRetry = undefined;
         const providers = readiness_domain.admitted(lane.admissionGate());
-        if (lane.ready.set.pickDueRetries(now_ms, providers, reach, selection, &picks).len == 0) return null;
+        if (lane.ready.set.pickDueRetries(now_ms, providers, selection, &picks).len == 0) return null;
         lane.selectSession(picks[0].session);
         return picks[0];
     }
 
-    pub fn searchCorpus(lane: *Lane, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
-        return Store.searchSessionsHeld(lane, request, out);
+    pub fn corpus(lane: *Lane, job: *LaneRead) !void {
+        const input = job.query.corpus;
+        return Store.searchSessionsHeld(lane, input.request, input.out);
     }
 
     pub fn activityQuery(lane: *Lane, job: *LaneRead, scratch_space: *reads_domain.ActivityQuery.Scratch) ?reads_domain.ActivityQuery {
@@ -5417,13 +5349,13 @@ pub const Lane = struct {
             _ = @errorName(fence(lane.host, error.StoreFenced));
             return;
         };
-        var launch = Lane.provenLaunch(saved, ticket);
+        const launch = Lane.provenLaunch(saved, ticket);
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         const entry = lane.inbox.protected.getPtr(.{ .session = launch.binding.session() }).?;
         std.debug.assert(entry.* == null);
-        lane.recheckStanding(&launch);
         entry.* = launch;
+        lane.inbox.checked = null;
     }
 
     fn handedOff(lane: *Lane, launch: *Launch, event: Launch.Event) void {
@@ -5474,9 +5406,8 @@ pub const Lane = struct {
         std.debug.assert(removed);
         if (successor) |launch| {
             std.debug.assert(std.meta.eql(binding.session(), launch.binding.session()));
-            var next = launch;
-            lane.recheckStanding(&next);
-            lane.inbox.protected.putAssumeCapacityNoClobber(.{ .session = binding.session() }, next);
+            lane.inbox.protected.putAssumeCapacityNoClobber(.{ .session = binding.session() }, launch);
+            lane.inbox.checked = null;
         }
     }
 
@@ -5506,7 +5437,6 @@ pub const Lane = struct {
         };
         if (inbox.stopping or lane.host.isFenced()) return error.MultiLaneDispatchUnavailable;
         if (origin == .fixture) std.debug.assert(@import("builtin").is_test) else if (origin == .client and inbox.owner == std.Thread.getCurrentId()) return error.RecursiveLaneRequest;
-        client.leaves_process = origin != .internal;
         client.order = try LaneLoan.Order.of(client, session);
         if (client.order == .session) std.debug.assert(lane.homes(&client.order.session));
         inbox.sequence += 1;
@@ -5514,11 +5444,6 @@ pub const Lane = struct {
         inbox.jobs.append(&client.node);
         wake.signal();
         return true;
-    }
-
-    pub fn lend(lane: *Lane, client: *LaneLoan, session: []const u8, wake: LaneLoan.Wake) !*const LaneLoan {
-        if (!try lane.enqueue(client.waking(wake), session, .internal)) return error.MultiLaneDispatchUnavailable;
-        return client;
     }
 
     pub fn attach(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender) void {
@@ -5529,7 +5454,7 @@ pub const Lane = struct {
         inbox.mutex.lockUncancelable(lane.host.io);
         defer inbox.mutex.unlock(lane.host.io);
         std.debug.assert(lane.unit == null and phase.* == .idle);
-        if (lane.engine == .mysql) lane.engine.mysql.state.independent = lane.host.launchGate();
+        lane.engine.mysql.state.independent = lane.host.launchGate();
         lane.unit = phase;
         lane.ready.orderAdmissions(&inbox.recovery);
         lane.noticeMail();
@@ -5540,7 +5465,6 @@ pub const Lane = struct {
 
     pub fn detach(lane: *Lane) void {
         const inbox = &lane.inbox;
-        lane.awaitAnswers();
         const queue = lane.host.queue();
         queue.hold();
         defer queue.release();
@@ -5549,14 +5473,12 @@ pub const Lane = struct {
         std.debug.assert(inbox.stopping and lane.available() and inbox.active == null and inbox.jobs.first == null);
         inbox.owner = null;
         inbox.wake = null;
-        inbox.stopping = false;
         inbox.protected.deinit(std.heap.page_allocator);
         inbox.protected = .empty;
-        inbox.cut = .{};
-        inbox.scan = false;
+        inbox.checked = null;
         lane.ready.orderAdmissions(null);
         inbox.recovery.deinit(std.heap.page_allocator);
-        if (lane.engine == .mysql) lane.engine.mysql.state.independent = null;
+        lane.engine.mysql.state.independent = null;
         lane.unit = null;
     }
 
@@ -5576,19 +5498,8 @@ pub const Lane = struct {
     survey: Survey = .{},
     staged: u64 = 0,
     unit: ?*const Phase = null,
-    last_member: bool = false,
     inbox: Inbox = .{},
     mail_notice: std.atomic.Value(bool) = .init(true),
-
-    pub fn openWrite(lane: *Lane, last: bool) void {
-        armRerun(lane, true);
-        lane.last_member = last;
-    }
-
-    pub fn endWrite(lane: *Lane) void {
-        armRerun(lane, false);
-        lane.last_member = false;
-    }
 
     fn offline(context: *anyopaque) bool {
         return fromContext(context).unit == null;
@@ -5604,7 +5515,7 @@ pub const Lane = struct {
         return if (lane.unit) |phase| phase.* == .idle and !lane.snapshotHeld() else true;
     }
 
-    const batch: Queue.Batch = .{ .offline = offline, .start = startBatch, .finish = finishBatch, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
+    const batch: Queue.Batch = .{ .offline = offline, .allowed = allowed, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
 
     pub fn beginSurvey(lane: *Lane, reader: anytype, paused: bool, capacity: action_domain.Capacity) readiness_domain.Ready.Queued {
         lane.survey = .{ .asked = if (paused) .paused else .running, .capacity = capacity };
@@ -5672,7 +5583,7 @@ pub const Lane = struct {
     }
 
     pub fn needsRecovery(lane: *const Lane) bool {
-        return lane.unit != null and lane.engine == .mysql and lane.engine.mysql.needsRecovery();
+        return lane.unit != null and lane.engine.mysql.needsRecovery();
     }
 
     pub fn reclaim(lane: *Lane) !?Mysql.Proof {
@@ -5769,10 +5680,6 @@ pub const Lane = struct {
         return store_slice.home(ref, lane.count) == lane.index;
     }
 
-    pub fn sliceHome(lane: *const Lane) store_slice.Home {
-        return .{ .index = lane.index, .count = lane.count };
-    }
-
     pub fn home(lane: *const Lane) readiness_domain.Ready.Home {
         return .{ .index = lane.index, .count = lane.count };
     }
@@ -5818,7 +5725,12 @@ pub const Lane = struct {
         return executor.finishGroup(if (may_hold) lane.groupFacts() else null, .retry);
     }
 
-    pub fn armRerun(context: *anyopaque, on: bool) void {
+    fn batchClosed(context: *anyopaque) bool {
+        const lane = fromContext(context);
+        return write_batch.closed(lane.shard.batch);
+    }
+
+    fn armRerun(context: *anyopaque, on: bool) void {
         const lane = fromContext(context);
         if (lane.engine == .mysql) lane.engine.mysql.state.armed = on and !write_batch.outlived(lane.shard.batch);
     }
@@ -5845,7 +5757,7 @@ pub const Lane = struct {
 
     fn requestBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Proof {
         const lane = fromContext(context);
-        return Store.requestObservation(lane, .observation, @ptrCast(@alignCast(follow)));
+        return Store.requestObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
     }
 
     fn waitBatch(context: *anyopaque, serial: u64) Queue.Settlement {
@@ -5859,6 +5771,7 @@ pub const Lane = struct {
 
     pub fn emptyMail(lane: *Lane) ?*std.EnumSet(Shard.MailIndex) {
         const self = lane.host;
+        std.debug.assert(self.queue().owned());
         const shard = &lane.shard;
         if (lane.count != 1 or shard.batch != .none or self.isFenced() or self.redoPending()) return null;
         return &shard.empty_mail;
@@ -5900,21 +5813,18 @@ pub const Lane = struct {
     }
 
     pub fn groupTicket(lane: *Lane) ?Ticket {
-        if (lane.unit == null or !lane.engine.batches()) return null;
+        if (lane.unit == null) return null;
         return switch (lane.shard.batch) {
             .open, .saved => Store.ticketOf(lane, lane.syncer.askHeld()),
             else => null,
         };
     }
 
-    pub fn requestWalSync(lane: *Lane) ?Ticket {
-        return Store.requestTicket(lane, true);
-    }
-
     pub fn groupFacts(lane: *Lane) write_batch.Group {
         return .{
             .batches = lane.engine.batches(),
-            .observed = if (lane.unit == null) lane.host.queue().observed else lane.last_member,
+            .observed = lane.unit == null and lane.host.queue().drainObserved(),
+            .foreign_waiting = lane.unit == null and lane.host.queue().writeWaiting(),
             .fenced = lane.host.isFenced(),
             .bytes = lane.engine.groupBytes(),
             .announcements = lane.shard.transaction.admitted_len + @as(u8, @intFromBool(lane.shard.transaction.announce_peer)) + @as(u8, @intFromBool(lane.shard.transaction.announce_control)),
@@ -5923,7 +5833,7 @@ pub const Lane = struct {
     }
 
     fn runsAlone(lane: *const Lane) bool {
-        return lane.loss.redo_alone;
+        return lane.host.loss().loop_alone.load(.acquire) or lane.loss.redo_alone;
     }
 
     pub fn metricSample(lane: *const Lane) mysql_metrics.Sample {
@@ -5959,6 +5869,7 @@ pub const Lane = struct {
     }
 
     fn scratch(lane: *Lane, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
+        std.debug.assert(lane.unit != null or lane.host.queue().owned());
         if (@import("builtin").is_test and use == .report) lane.host.testing_report_uses +%= 1;
         lane.shard.useScratch(use);
         return &lane.shard.scratch;
@@ -5970,35 +5881,7 @@ pub const Lane = struct {
     }
 
     fn standingCurrent(lane: *Lane, launch: *const Launch) bool {
-        if (@import("builtin").is_test) lane.host.testing_standing_checks += 1;
-        if (launch.recheck) return false;
-        var watch = launch.watch;
-        watch.generation = @max(watch.generation, lane.inbox.cut.generation);
-        watch.staged = @max(watch.staged, lane.inbox.cut.staged);
-        return lane.watchHolds(watch, &.{ .control, .message });
-    }
-
-    fn recheckStanding(lane: *Lane, admitted: ?*Launch) void {
-        if (admitted) |launch| {
-            if (lane.watchHolds(launch.watch, &.{ .control, .message })) return;
-            launch.recheck = true;
-        } else {
-            var permits = lane.inbox.protected.valueIterator();
-            while (permits.next()) |entry| if (entry.*) |*launch| {
-                launch.recheck = true;
-            };
-        }
-        lane.inbox.scan = true;
-    }
-
-    fn addressedSinceCut(lane: *Lane) change_ring.Named {
-        const cut = lane.inbox.cut;
-        const changes = lane.host.lockChanges();
-        defer lane.host.unlockChanges();
-        var named: change_ring.Named = .{};
-        lane.outbox.addressed(cut.staged, &named);
-        changes.addressed(cut.generation, if (lane.unit == null) &lane.shard.touched else null, cut.staged, &named);
-        return named;
+        return !launch.recheck and lane.watchHolds(launch.watch, &.{ .control, .message });
     }
 
     pub fn canPrepareBash(lane: *Lane, binding: ActionAttemptBinding) bool {
@@ -6017,37 +5900,38 @@ pub const Lane = struct {
         const launch = &lane.inbox.protected.getPtr(key).?.*.?;
         if (!launch.accepts(event)) return error.MissingLaunchAuthority;
         const ticket = proof orelse launch.ticket;
-        if (ticket.lane != lane.index or ticket.serial < launch.ticket.serial) return error.StoreFenced;
-        for ([_]Ticket{ launch.ticket, ticket }) |needed| switch (db.ticketState(needed)) {
-            .durable => {},
-            .pending => return error.LaunchDeferred,
-            .lost, .redone => return error.StoreFenced,
-        };
+        if (ticket.lane != lane.index or ticket.serial < launch.ticket.serial or db.ticketState(ticket) != .durable or db.ticketState(launch.ticket) != .durable) return error.StoreFenced;
         if (lane.pendingMutationHeld(binding.session)) return error.LaunchDeferred;
         if (!lane.standingCurrent(launch)) return error.LaunchDeferred;
         return launch;
     }
 
+    fn invalidateStanding(lane: *Lane) void {
+        if (lane.unit == null) return;
+        lane.inbox.checked = null;
+        var permits = lane.inbox.protected.valueIterator();
+        while (permits.next()) |entry| if (entry.*) |*launch| {
+            launch.recheck = true;
+        };
+    }
+
     pub fn changedLaunch(lane: *Lane) ?Launch {
         std.debug.assert(lane.available());
-        const inbox = &lane.inbox;
         const generation = lane.host.recordedGeneration();
-        if (!inbox.scan and inbox.cut.generation == generation and inbox.cut.staged == lane.staged) return null;
-        const addressed = lane.addressedSinceCut();
-        if (inbox.scan or !addressed.none()) {
-            var permits = inbox.protected.valueIterator();
-            while (permits.next()) |entry| {
-                const launch = if (entry.*) |*saved| saved else continue;
-                if (!launch.recheck and !addressed.reaches(&launch.binding.session())) continue;
-                if (lane.standingCurrent(launch)) continue;
+        if (lane.inbox.checked) |cut| if (cut.generation == generation and cut.staged == lane.staged) return null;
+        var permits = lane.inbox.protected.valueIterator();
+        while (permits.next()) |entry| {
+            const launch = if (entry.*) |*saved| saved else continue;
+            if (!lane.standingCurrent(launch)) {
                 var check = launch.*;
                 check.watch.generation = generation;
                 check.watch.staged = lane.staged;
                 return check;
             }
+            launch.watch.generation = generation;
+            launch.watch.staged = lane.staged;
         }
-        inbox.cut = .{ .generation = generation, .staged = lane.staged };
-        inbox.scan = false;
+        lane.inbox.checked = .{ .generation = generation, .staged = lane.staged };
         return null;
     }
 
@@ -6070,7 +5954,7 @@ pub const Lane = struct {
 
     fn classify(lane: *Lane, err: anytype) @TypeOf(err) {
         if (lane.unit != null) {
-            if (lane.needsRecovery()) return err;
+            if (lane.engine.mysql.needsRecovery()) return err;
             return fence(lane.host, err);
         }
         if (lane.engine == .mysql and lane.engine.mysql.defersFence()) return err;
@@ -6124,6 +6008,7 @@ const OutOfLine = struct {
 };
 
 const HostLoss = struct {
+    loop_alone: std.atomic.Value(bool) = .init(false),
     redo: RecoveryGate = .{},
 };
 
@@ -6150,7 +6035,7 @@ pub const Shard = struct {
     const Transaction = struct {
         taken: std.EnumSet(Identity) = .empty,
         second: u32 = 0,
-        admitted: [65]Admitted = undefined,
+        admitted: [Queue.drain_limit + 1]Admitted = undefined,
         admitted_len: u8 = 0,
         announce_peer: bool = false,
         announce_control: bool = false,
@@ -6326,6 +6211,7 @@ pub const Entry = struct {
     lane: *Lane,
     trace: EntryTrace,
     changes: i64,
+    borrowed: if (@import("builtin").is_test) bool else void,
 
     pub fn runsAlone(entry: *const Entry) bool {
         return entry.lane.runsAlone();
@@ -6426,7 +6312,7 @@ pub const Entry = struct {
         const store = self.lane.host;
         self.lane.engine.releaseEntry();
         self.lane.releaseScratch();
-        const reruns = self.lane.unit == null and self.lane.engine == .mysql and self.lane.engine.mysql.defersFence();
+        const reruns = self.lane.engine == .mysql and self.lane.engine.mysql.defersFence();
         const rolled_back = self.lane.unit != null and self.lane.shard.batch == .ready;
         if (rolled_back) Store.invalidateReadiness(self.lane);
         if (self.lane.engine.totalChanges() != self.changes and !reruns and !rolled_back) {
@@ -6442,6 +6328,7 @@ pub const Entry = struct {
         }
         self.trace.mark(.complete);
         if (@import("builtin").is_test) self.lane.hand_edits.left(self.lane.engine.totalChanges());
+        if (@import("builtin").is_test) if (self.borrowed) store.queue().giveBack();
     }
 
     fn assertSmallResult(comptime Result: type) void {
@@ -6464,15 +6351,20 @@ pub const Entry = struct {
 
 pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
     const self = lane.host;
-    if (self.isFenced() or !write_batch.admits(lane.shard.batch) or lane.loss.rewind_pending or (self.queue().groupedForTesting() and lane.redoPending())) return error.StoreFenced;
+    if (self.isFenced() or !write_batch.admits(lane.shard.batch) or lane.loss.rewind_pending or (self.queue().defers() and lane.redoPending())) return error.StoreFenced;
     if (!lane.available()) return error.StoreFenced;
+    const borrowed = if (lane.unit != null) (if (@import("builtin").is_test) false else {}) else if (@import("builtin").is_test) borrowed: {
+        const off = !self.queue().owned();
+        if (off) self.queue().borrow();
+        break :borrowed off;
+    } else std.debug.assert(self.queue().owned());
     lane.shard.touched = .{};
     lane.ready.entering();
     if (@import("builtin").is_test) {
         lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);
         clearTouchOracleForTesting(lane);
     }
-    const entry: Entry = .{ .lane = lane, .trace = trace, .changes = lane.engine.totalChanges() };
+    const entry: Entry = .{ .lane = lane, .trace = trace, .changes = lane.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
         entry.release();
@@ -6676,7 +6568,7 @@ pub const BatchExecutor = struct {
     }
 
     pub fn startRollback(executor: *BatchExecutor, faults: Faults) write_batch.Undo {
-        if (executor.lane.unit != null) executor.lane.recheckStanding(null);
+        executor.lane.invalidateStanding();
         executor.lane.shard.touched.rolledBack();
         return .start(executor, executor.lane.shard.batch, faults.rollback_failure);
     }
@@ -6729,7 +6621,6 @@ pub const BatchExecutor = struct {
     pub fn endGroup(executor: *BatchExecutor, begun: Begun) bool {
         const lane = executor.lane;
         const finished = write_batch.endFinish(executor, begun.plan, begun.outcome);
-        if (lane.unit != null and finished and (begun.plan.result == .commit or begun.plan.before == .saved)) lane.loss.redo_alone = false;
         if (finished) if (begun.cut) |cut| lane.landGroupTickets(cut);
         if (begun.plan.result != .hold) executor.endTransaction();
         lane.releaseBulkMemory(.batch_finished);
@@ -7105,94 +6996,6 @@ test "damaged content distinguishes missing stored bytes from engine failures" {
     }
 }
 
-test "standing launches are walked only for a message or a control, and each one a held Session receives is found" {
-    const fixtures = @import("testing.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try fixtures.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const lane = storage.bind();
-    lane.shard.touched = .{};
-    defer {
-        lane.inbox.protected.deinit(std.heap.page_allocator);
-        lane.inbox.protected = .empty;
-    }
-    const held = [_]change_ring.Id{ "held00".*, "held01".*, "held02".*, "held03".* };
-    const unrelated: change_ring.Id = "other0".*;
-    const Arrival = enum { staged, recorded, forgotten, before_authorize, before_successor };
-    const Sent = enum { message, control };
-    const arrive = struct {
-        fn run(store: *Store, on: *Lane, session: *const change_ring.Id, kind: ?Sent, where: Arrival) void {
-            var touched: change_ring.Touched = .{};
-            touched.touch(session, 1);
-            if (kind) |marked| touched.mark(session, .{ .messaged = marked == .message, .controlled = marked == .control });
-            if (where == .staged) {
-                on.staged += 1;
-                on.outbox.stage(&touched, on.staged);
-                return;
-            }
-            const changes = store.lockChanges();
-            defer store.unlockChanges();
-            changes.record(changes.newest + 1, &touched, null);
-            if (where == .forgotten) changes.forget(changes.newest);
-        }
-    }.run;
-    const bindingOf = struct {
-        fn run(session: change_ring.Id) attempt.ActionAttemptBinding {
-            return .{ .session = session, .turn_id = 1, .parent_operation_id = 1, .action_id = 1 };
-        }
-    }.run;
-    const authorizeHeld = struct {
-        fn run(on: *Lane, session: change_ring.Id, watch_generation: u64) !void {
-            try on.inbox.protected.put(std.heap.page_allocator, .{ .session = session }, null);
-            on.authorize(.{
-                .permit = .{ .binding = bindingOf(session) },
-                .watch = @as(?attempt.Watch, .{ .session = session, .generation = watch_generation, .staged = on.staged }),
-            });
-        }
-    }.run;
-    for (held) |session| try authorizeHeld(lane, session, lane.host.recordedGeneration());
-    try std.testing.expect(lane.changedLaunch() == null);
-    for (0..3) |_| {
-        arrive(&storage, lane, &unrelated, null, .recorded);
-        arrive(&storage, lane, &held[0], null, .staged);
-        arrive(&storage, lane, &unrelated, .message, .recorded);
-        arrive(&storage, lane, &unrelated, .control, .staged);
-        const before = storage.testing_standing_checks;
-        try std.testing.expect(lane.changedLaunch() == null);
-        try std.testing.expectEqual(before, storage.testing_standing_checks);
-        try std.testing.expectEqual(storage.recordedGeneration(), lane.inbox.cut.generation);
-        try std.testing.expectEqual(lane.staged, lane.inbox.cut.staged);
-        lane.outbox.discard();
-    }
-    for ([_]Arrival{ .staged, .recorded, .forgotten, .before_authorize, .before_successor }) |where| for ([_]Sent{ .message, .control }) |kind| {
-        errdefer std.debug.print("{t} {t}\n", .{ kind, where });
-        const session = held[2];
-        const watched = storage.recordedGeneration();
-        const late = where == .before_authorize or where == .before_successor;
-        if (where == .before_authorize) lane.finishAttempt(.of(bindingOf(session)), null);
-        arrive(&storage, lane, &session, kind, if (late) .recorded else where);
-        if (where == .before_authorize) {
-            try std.testing.expect(lane.changedLaunch() == null);
-            try authorizeHeld(lane, session, watched);
-        }
-        if (where == .before_successor) {
-            while (lane.changedLaunch()) |check| lane.checkedLaunch(check);
-            lane.finishAttempt(.of(bindingOf(session)), .{ .binding = .of(bindingOf(session)), .watch = .{ .session = session, .generation = watched, .staged = lane.staged }, .ticket = Store.requestTicket(lane, true).? });
-        }
-        var found: usize = 0;
-        while (lane.changedLaunch()) |check| : (found += 1) {
-            try std.testing.expect(found < held.len);
-            if (where != .forgotten) try std.testing.expectEqual(session, check.binding.session());
-            if (where == .staged) lane.outbox.discard();
-            lane.checkedLaunch(check);
-        }
-        try std.testing.expectEqual(@as(usize, if (where == .forgotten) held.len else 1), found);
-        try std.testing.expect(!lane.inbox.scan);
-    };
-}
-
 test "only the last recovered lane releases the launch veto" {
     var gate: RecoveryGate = .{};
     gate.block(std.testing.io, 0);
@@ -7243,14 +7046,14 @@ test "only the failed lane's connection can defer fencing or request a rewind" {
     const other = try std.testing.allocator.create(Lane);
     defer std.testing.allocator.destroy(other);
     other.* = .{ .host = &storage, .index = 0, .engine = .{ .mysql = .{ .state = state } }, .syncer = Store.laneSyncer(other, std.testing.io) };
-    const entry: Entry = .{ .lane = other, .trace = .none, .changes = 0 };
+    const entry: Entry = .{ .lane = other, .trace = .none, .changes = 0, .borrowed = false };
     const lost: EngineFailure!void = error.StoreConnectionLost;
     try std.testing.expectError(error.StoreConnectionLost, entry.finish(Ordinary.none, lost));
     try std.testing.expect(!storage.isFenced() and !storage.redoPending());
     state.armed = false;
     try std.testing.expectError(error.StoreConnectionLost, entry.finish(Ordinary.none, lost));
     try std.testing.expect(!storage.isFenced() and storage.redoPending());
-    const local: Entry = .{ .lane = storage.testingLane(), .trace = .none, .changes = 0 };
+    const local: Entry = .{ .lane = storage.testingLane(), .trace = .none, .changes = 0, .borrowed = false };
     try std.testing.expectError(error.StoreConnectionLost, local.finish(Ordinary.none, lost));
     try std.testing.expect(storage.isFenced() and !storage.redoPending());
 }

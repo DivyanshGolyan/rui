@@ -1759,7 +1759,7 @@ test "caller owned creation receipt survives later Store operations and failed c
     }.run);
 }
 
-test "offline creation receipt survives a later successful or failed write" {
+test "queued creation receipt survives later job and lost batch" {
     const Reply = union(enum) {
         configure: @import("../../command_reply.zig").ConfigureReply,
         message: @import("../../command_reply.zig").MessageReply,
@@ -1825,13 +1825,21 @@ test "offline creation receipt survives a later successful or failed write" {
                 var first_job: Job = .{ .storage = &storage, .configure = &first, .message = &first_message, .as_message = as_message, .faults = .{} };
                 var second_job: Job = .{ .storage = &storage, .configure = &second, .message = &second_message, .as_message = as_message, .faults = if (lost) .{ .before_commit = true, .rollback_failure = true } else .{} };
                 const reconnects = if (storage.kind() == .mysql) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
-                first_job.run();
-                second_job.run();
-                try first_job.expectSuccess("model-a");
+                const queue = storage.queue();
+                queue.borrow();
+                const first_thread = try std.Thread.spawn(.{}, Job.run, .{&first_job});
+                @import("../queue.zig").waitQueued(queue, 1);
+                const second_thread = try std.Thread.spawn(.{}, Job.run, .{&second_job});
+                @import("../queue.zig").waitQueued(queue, 2);
+                queue.giveBack();
+                first_thread.join();
+                second_thread.join();
                 if (lost) {
+                    try first_job.expectLost();
                     try second_job.expectLost();
                     try std.testing.expect(storage.isFenced());
                 } else {
+                    try first_job.expectSuccess("model-a");
                     try second_job.expectSuccess("model-b");
                     if (storage.kind() == .mysql and case.rerun)
                         try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);

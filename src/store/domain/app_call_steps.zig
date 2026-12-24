@@ -40,7 +40,6 @@ pub const Deadline = struct { action_id: u64, wait_until: u64 };
 
 pub const HomeWait = struct {
     const waiting = rsql.Read(.{
-        .loop_debt = true,
         .sql = "SELECT action.action_id,action.session_ref AS session,action.app_wait_until AS wait_until FROM action_operation action JOIN session_state s_state ON s_state.session_ref=action.session_ref WHERE action.app_wait_until IS NOT NULL ORDER BY action.app_wait_until,action.action_id",
         .Args = struct {},
         .Row = struct { action_id: rsql.Positive, session: Bounded(@import("../../change_ring.zig").id_bytes), wait_until: u64 },

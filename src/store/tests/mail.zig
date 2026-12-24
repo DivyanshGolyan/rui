@@ -14,6 +14,8 @@ const skills_domain = @import("../domain/skills.zig");
 const content_domain = @import("../domain/content.zig");
 const content_string = @import("../../content_string.zig");
 const command_reply = @import("../../command_reply.zig");
+const core_tools = @import("../../core_tools.zig");
+const mail_seat = @import("../mail_seat.zig");
 const syncer = @import("../syncer.zig");
 const poll = @import("test_poll");
 const wire_request = @import("../../wire_request.zig");
@@ -156,9 +158,14 @@ fn releaseWhenWaiting(io: std.Io, stall: *Stall) void {
     stall.open.set(io);
 }
 
+fn durableParked(storage: *Store) bool {
+    const round = mail_round.parkedRound(storage.mailState()) orelse return false;
+    return storage.ticketSetState(&round.set) == .durable;
+}
+
 fn releaseProof(storage: *Store, stall: *Stall) !void {
     stall.open.set(std.testing.io);
-    try storage.settle();
+    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, wait_limit), storage, durableParked);
 }
 
 fn expectParked(storage: *Store, stage: RoundStage) !*mail_round.Round {
@@ -166,8 +173,8 @@ fn expectParked(storage: *Store, stage: RoundStage) !*mail_round.Round {
     const round = mail_round.parkedRound(self) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(stage, round.stage);
     try std.testing.expect(round.proving);
-    try std.testing.expectEqual(@as(usize, 0), self.testing.waits);
-    try std.testing.expectEqual(@as(usize, 0), storage.queue().testing.locked_waits);
+    try std.testing.expectEqual(@as(usize, 0), mail_seat.waitsForTesting(&self.seat));
+    try std.testing.expectEqual(@as(usize, 0), storage.queue().owned_waits);
     return round;
 }
 
@@ -232,9 +239,10 @@ fn faultAt(case: *testing.Case, index: usize, stage: RoundStage, fault: ParkFaul
     var stalls = [_]Stall{ .{}, .{}, .{} };
     defer openAll(&stalls);
     const live = try installed(&storage);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
+    const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     _ = try reachPark(&storage, &stalls, index, stage);
     switch (fault) {
@@ -443,7 +451,7 @@ test "Session mail rests after empty scans until new mail commits" {
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const deferral = storage.queue().groupForTesting();
+            const deferral = storage.queue().deferOnThisThread();
             defer deferral.end();
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
             _ = try testing.configureTestSession(&storage, "unrelated");
@@ -468,7 +476,7 @@ test "Session mail idle poll ignores an unrelated commit without settling or swe
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const deferral = storage.queue().groupForTesting();
+            const deferral = storage.queue().deferOnThisThread();
             defer deferral.end();
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
             _ = try testing.configureTestSession(&storage, "unrelated");
@@ -508,7 +516,7 @@ test "Session mail retries a blocked pair after an unrelated commit with no new 
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const live = try installed(&storage);
-            const deferral = storage.queue().groupForTesting();
+            const deferral = storage.queue().deferOnThisThread();
             defer deferral.end();
             _ = try post(storage.testingLane(), &.{.{ .pair = .{ .from = sender, .to = live }, .kind = .reply, .value = .{ .small = .clear } }});
             try storage.settle();
@@ -1338,8 +1346,6 @@ fn parentSession(storage: *Store) !Ref {
 }
 
 const Creator = struct {
-    const task = "read";
-    const attached = true;
     const Outcome = struct { replayed: bool = false, session: Ref = .{} };
     const Reply = struct { tag: []const u8 = "", code: []const u8 = "", replayed: bool = false };
 
@@ -1351,8 +1357,9 @@ const Creator = struct {
     configure_cmd: wire_request.ConfigureCommand = undefined,
     message_cmd: wire_request.MessageCommand = undefined,
     binding: Binding = undefined,
-    start_spec: *wire_request.Configuration = undefined,
+    start: *core_tools.StartAgent = undefined,
     outcome: Outcome = .{},
+    id: std.atomic.Value(std.Thread.Id) = .init(0),
     done: std.atomic.Value(bool) = .init(false),
     err: ?anyerror = null,
     reply: Reply = .{},
@@ -1382,13 +1389,13 @@ const Creator = struct {
         }});
         const action = (try self.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
         self.binding = action.binding;
-        self.start_spec = try self.arena.allocator().create(wire_request.Configuration);
-        self.start_spec.* = .{};
-        self.start_spec.model.state = .value;
-        try self.start_spec.model.value.set("model-a");
+        self.start = try self.arena.allocator().create(core_tools.StartAgent);
+        const checked = try core_tools.checkStartAgent(self.arena.allocator(), "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"model-a\"}}", self.start);
+        if (checked != .accepted) return error.NotAccepted;
     }
 
     fn run(self: *Creator) void {
+        self.id.store(std.Thread.getCurrentId(), .release);
         self.create() catch |err| {
             self.err = err;
         };
@@ -1426,7 +1433,8 @@ const Creator = struct {
     }
 
     fn startChild(self: *Creator) !void {
-        const started = try self.storage.startAgent(self.binding, self.parent.slice(), task, attached, self.start_spec, .{ .context = self, .call = onChild }, .{});
+        const start = self.start;
+        const started = try self.storage.startAgent(self.binding, self.parent.slice(), start.task, start.attached, &start.configuration, .{ .context = self, .call = onChild }, .{});
         if (started != .started) return error.NotStarted;
     }
 
@@ -1479,8 +1487,27 @@ fn allSet(flags: []const *std.atomic.Value(bool)) bool {
     return true;
 }
 
-fn awaitDone(flags: []const *std.atomic.Value(bool)) !void {
-    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, wait_limit), flags, allSet);
+fn seatQueued(storage: *Store) bool {
+    return mail_seat.queuedForTesting(&storage.mailState().seat, storage.io);
+}
+
+fn awaitQueued(storage: *Store) !void {
+    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, wait_limit), storage, seatQueued);
+}
+
+const DoneWait = struct {
+    storage: ?*Store,
+    flags: []const *std.atomic.Value(bool),
+
+    fn ready(self: DoneWait) !bool {
+        if (allSet(self.flags)) return true;
+        if (self.storage) |db| _ = try db.pollCapturedForTesting(null, .{});
+        return false;
+    }
+};
+
+fn awaitDone(storage: ?*Store, flags: []const *std.atomic.Value(bool)) !void {
+    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, wait_limit), DoneWait{ .storage = storage, .flags = flags }, DoneWait.ready);
 }
 
 fn expectCreated(storage: *Store, creator: *Creator, sessions: u64) !void {
@@ -1501,29 +1528,67 @@ fn creatingCase(case: *testing.Case, kind: Kind, from_other_thread: bool) !void 
     var storage: Store = undefined;
     try testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
     var creator: Creator = .{ .storage = &storage, .kind = kind, .key = "table-child", .arena = .init(std.testing.allocator) };
     defer creator.deinit();
     creator.parent = try parentSession(&storage);
     try creator.prepare(&tmp);
     const before = try settledSessionCount(&storage);
+    const ownership = storage.mailOwnership();
     if (from_other_thread) {
         const thread = try std.Thread.spawn(.{}, Creator.run, .{&creator});
-        try awaitDone(&.{&creator.done});
+        try awaitDone(&storage, &.{&creator.done});
         thread.join();
     } else {
         creator.run();
     }
     try storage.settle();
+    ownership.end();
     try expectCreated(&storage, &creator, before + 1);
 }
 
-test "offline mail: a creating command on either caller creates one Session" {
+test "mail seat: a creating command from the owner thread or from another thread creates one Session" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             inline for ([_]Kind{ .configure, .message, .start_agent }) |kind| {
                 try creatingCase(case, kind, false);
                 try creatingCase(case, kind, true);
             }
+        }
+    }.run);
+}
+
+test "mail seat: a parked owner leaves a creating command queued until its next poll" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            var creator: Creator = .{ .storage = &storage, .kind = .configure, .key = "parked-child", .arena = .init(std.testing.allocator) };
+            defer creator.deinit();
+            creator.parent = try parentSession(&storage);
+            try creator.prepare(&tmp);
+            const before = try settledSessionCount(&storage);
+            const ownership = storage.mailOwnership();
+            const thread = try std.Thread.spawn(.{}, Creator.run, .{&creator});
+            try awaitQueued(&storage);
+            try std.testing.expect(!creator.done.load(.acquire));
+            try std.testing.expect(storage.queue().owner.load(.monotonic) != creator.id.load(.monotonic));
+            _ = try testing.configureTestSession(&storage, "parked-unrelated");
+            try storage.settle();
+            try std.testing.expect(!creator.done.load(.acquire));
+            try std.testing.expect(seatQueued(&storage));
+            _ = try storage.pollCapturedForTesting(null, .{});
+            try awaitDone(null, &.{&creator.done});
+            thread.join();
+            try storage.settle();
+            ownership.end();
+            try expectCreated(&storage, &creator, before + 2);
         }
     }.run);
 }
@@ -1538,9 +1603,10 @@ test "Session mail parks each stage on its proof and resumes when the proof land
     var stalls = [_]Stall{ .{}, .{}, .{} };
     defer openAll(&stalls);
     const live = try installed(&storage);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
+    const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     try expectStages(&storage, &stalls, 1);
 }
@@ -1556,9 +1622,10 @@ test "Session mail parks on each stage for every taken key" {
     defer openAll(&stalls);
     const live = try installed(&storage);
     const second = try installedNamed(&storage, "target-two");
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
+    const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
     _ = try post(storage.testingLane(), &.{ owed(.{ .from = sender, .to = live }), owed(.{ .from = vacant, .to = second }) });
     try expectStages(&storage, &stalls, 2);
 }
@@ -1573,9 +1640,10 @@ test "Session mail marks delivery only after the receive proof is durable and fi
     var stalls = [_]Stall{ .{}, .{}, .{} };
     defer openAll(&stalls);
     const live = try installed(&storage);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
+    const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     const received = try reachPark(&storage, &stalls, 1, .forget);
     try expectUndelivered(&storage, 1);
@@ -1621,7 +1689,7 @@ test "Session mail poll without an owner returns only after its round is durable
     defer unblock(&stall);
     holdSync(&storage, &stall);
     {
-        const deferral = storage.queue().groupForTesting();
+        const deferral = storage.queue().deferOnThisThread();
         defer deferral.end();
         _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     }
@@ -1643,20 +1711,21 @@ test "Session mail waits in place when its parked round cannot be allocated" {
     const releaser = try std.Thread.spawn(.{}, releaseWhenWaiting, .{ std.testing.io, &stall });
     defer releaser.join();
     defer unblock(&stall);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
+    const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
+    const ownership = storage.mailOwnership();
     mail_round.testing_fail_alloc = true;
     defer mail_round.testing_fail_alloc = false;
     holdSync(&storage, &stall);
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     _ = try storage.pollCapturedForTesting(null, .{});
+    ownership.end();
     try std.testing.expect(storage.mailState().parked == null);
-    try std.testing.expect(storage.mailState().testing.waits > 0);
+    try std.testing.expect(mail_seat.waitsForTesting(&storage.mailState().seat) > 0);
     try expectDelivered(&storage, 1);
 }
 
-test "Session mail finishes a parked round on explicit drain" {
+test "Session mail owner exit finishes a parked round before the seat is released" {
     var case: testing.Case = .{ .engine = .sqlite };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1669,19 +1738,20 @@ test "Session mail finishes a parked round on explicit drain" {
     const releaser = try std.Thread.spawn(.{}, releaseWhenWaiting, .{ std.testing.io, &stall });
     defer releaser.join();
     defer unblock(&stall);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
+    const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
+    const ownership = storage.mailOwnership();
     holdSync(&storage, &stall);
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
     _ = try expectParked(&storage, .discover);
     try storage.finishParkedMail();
+    ownership.end();
     try std.testing.expect(storage.mailState().parked == null);
     try expectDelivered(&storage, 1);
 }
 
-test "Session mail drains a parked round on every engine" {
+test "Session mail drains a parked owner on every engine" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1690,20 +1760,21 @@ test "Session mail drains a parked round on every engine" {
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const live = try installed(&storage);
-            storage.mailState().testing.park = true;
-            const deferral = storage.queue().groupForTesting();
+            const deferral = storage.queue().deferOnThisThread();
             defer deferral.end();
+            const ownership = storage.mailOwnership();
             _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
             try drainParked(&storage);
             try storage.settle();
             try std.testing.expect(storage.mailState().parked == null);
-            try std.testing.expectEqual(@as(usize, 0), storage.mailState().testing.waits);
+            try std.testing.expectEqual(@as(usize, 0), mail_seat.waitsForTesting(&storage.mailState().seat));
             try expectDelivered(&storage, 1);
+            ownership.end();
         }
     }.run);
 }
 
-test "offline mail: a replayed create answers its first Session and joiners share one" {
+test "mail seat: owner exit answers a queued creating command before the deferral ends" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1711,6 +1782,36 @@ test "offline mail: a replayed create answers its first Session and joiners shar
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            var creator: Creator = .{ .storage = &storage, .kind = .configure, .key = "exit-child", .arena = .init(std.testing.allocator) };
+            defer creator.deinit();
+            creator.parent = try parentSession(&storage);
+            try creator.prepare(&tmp);
+            const before = try settledSessionCount(&storage);
+            const ownership = storage.mailOwnership();
+            const thread = try std.Thread.spawn(.{}, Creator.run, .{&creator});
+            try awaitQueued(&storage);
+            ownership.end();
+            try awaitDone(null, &.{&creator.done});
+            thread.join();
+            try std.testing.expectEqual(@as(std.Thread.Id, 0), storage.mailState().seat.driver.load(.monotonic));
+            try storage.settle();
+            try expectCreated(&storage, &creator, before + 1);
+        }
+    }.run);
+}
+
+test "mail seat: a replayed create answers its first Session and joiners share one" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
             const parent = try parentSession(&storage);
             const before = try settledSessionCount(&storage);
             var first: Creator = .{ .storage = &storage, .kind = .configure, .key = "replay-child", .parent = parent, .arena = .init(std.testing.allocator) };
@@ -1726,6 +1827,7 @@ test "offline mail: a replayed create answers its first Session and joiners shar
             defer right.deinit();
             try right.prepare(&tmp);
 
+            const ownership = storage.mailOwnership();
             first.run();
             try storage.settle();
             try expectCreated(&storage, &first, before + 1);
@@ -1733,11 +1835,12 @@ test "offline mail: a replayed create answers its first Session and joiners shar
             const replay_thread = try std.Thread.spawn(.{}, Creator.run, .{&again});
             const left_thread = try std.Thread.spawn(.{}, Creator.run, .{&left});
             const right_thread = try std.Thread.spawn(.{}, Creator.run, .{&right});
-            try awaitDone(&.{ &again.done, &left.done, &right.done });
+            try awaitDone(&storage, &.{ &again.done, &left.done, &right.done });
             replay_thread.join();
             left_thread.join();
             right_thread.join();
             try storage.settle();
+            ownership.end();
 
             if (again.err) |err| return err;
             try std.testing.expect(again.outcome.replayed);
@@ -1750,7 +1853,7 @@ test "offline mail: a replayed create answers its first Session and joiners shar
     }.run);
 }
 
-test "offline mail: two threads without an owner each finish 200 creates" {
+test "mail seat: two threads without an owner each finish 200 creates" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1763,7 +1866,7 @@ test "offline mail: two threads without an owner each finish 200 creates" {
             var right: Rounds = .{ .storage = &storage, .tag = "right" };
             const left_thread = try std.Thread.spawn(.{}, Rounds.run, .{&left});
             const right_thread = try std.Thread.spawn(.{}, Rounds.run, .{&right});
-            try awaitDone(&.{ &left.done, &right.done });
+            try awaitDone(null, &.{ &left.done, &right.done });
             left_thread.join();
             right_thread.join();
             if (left.err) |err| return err;
@@ -1773,64 +1876,65 @@ test "offline mail: two threads without an owner each finish 200 creates" {
     }.run);
 }
 
-const Waiting = struct {
-    storage: *Store,
+const Serving = struct {
+    seat: *mail_seat.Seat,
+    io: std.Io,
+    ran: *std.atomic.Value(bool),
 
-    fn ready(self: Waiting) bool {
-        return self.storage.mailState().owner.contendedForTesting();
+    fn run(self: *Serving) void {
+        mail_seat.serve(self.seat, self.io, null, mark, .{self.ran});
+    }
+
+    fn mark(ran: *std.atomic.Value(bool)) void {
+        ran.store(true, .release);
     }
 };
 
-const Drainer = struct {
-    storage: *Store,
-    done: std.atomic.Value(bool) = .init(false),
-    err: ?anyerror = null,
+const Marker = struct {
+    request: mail_seat.Request = .{ .run = run },
+    ran: std.atomic.Value(bool) = .init(false),
 
-    fn run(self: *Drainer) void {
-        drainMail(self.storage) catch |err| {
-            self.err = err;
-        };
-        self.done.store(true, .release);
+    fn run(request: *mail_seat.Request) void {
+        const self: *Marker = @fieldParentPtr("request", request);
+        self.ran.store(true, .release);
     }
 };
 
-test "offline mail: mail posted while another caller owns the pump is delivered after it" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.testingStore(&case, &storage, &tmp, io);
-    defer storage.close() catch unreachable;
-    const live = try installed(&storage);
-    var creator: Creator = .{ .storage = &storage, .kind = .configure, .key = "owned-child", .parent = try parentSession(&storage), .arena = .init(std.testing.allocator) };
-    defer creator.deinit();
-    try creator.prepare(&tmp);
-    try drainMail(&storage);
-    try storage.settle();
-    var stall: Stall = .{};
-    holdSync(&storage, &stall);
-    const owner = try std.Thread.spawn(.{}, Creator.run, .{&creator});
-    defer owner.join();
-    defer stall.open.set(io);
-    try poll.waitUntil(io, poll.after(io, wait_limit), Held{ .stall = &stall, .creator = &creator }, Held.ready);
-    try std.testing.expect(!creator.done.load(.acquire));
-    const mutex = &storage.mailState().owner.mutex;
-    try std.testing.expect(mutex.tryLock());
-    mutex.unlock(io);
-    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    var drainer: Drainer = .{ .storage = &storage };
-    const second = try std.Thread.spawn(.{}, Drainer.run, .{&drainer});
-    defer second.join();
-    defer stall.open.set(io);
-    try poll.waitUntil(io, poll.after(io, wait_limit), Waiting{ .storage = &storage }, Waiting.ready);
-    try std.testing.expect(!drainer.done.load(.acquire));
-    stall.open.set(io);
-    try awaitDone(&.{ &creator.done, &drainer.done });
-    if (creator.err) |err| return err;
-    if (drainer.err) |err| return err;
-    try storage.settle();
-    try std.testing.expectEqual(@as(u64, 0), try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
+fn seatFree(seat: *mail_seat.Seat) bool {
+    return seat.driver.load(.acquire) == 0;
+}
+
+test "mail seat: a request queued during the driver's re-check window is run by that driver" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const io = std.testing.io;
+            const seat = &storage.mailState().seat;
+            var pause: mail_seat.Pause = .{};
+            seat.pause = &pause;
+            defer seat.pause = null;
+            var first_ran = std.atomic.Value(bool).init(false);
+            var serving: Serving = .{ .seat = seat, .io = io, .ran = &first_ran };
+            const thread = try std.Thread.spawn(.{}, Serving.run, .{&serving});
+            defer thread.join();
+            defer pause.release.set(io);
+            try poll.waitUntil(io, poll.after(io, wait_limit), &pause.reached, poll.isSet);
+            var late: Marker = .{};
+            mail_seat.enqueueForTesting(seat, io, &late.request);
+            pause.release.set(io);
+            try poll.waitUntil(io, poll.after(io, wait_limit), &late.ran, poll.isSet);
+            try poll.waitUntil(io, poll.after(io, wait_limit), seat, seatFree);
+            try std.testing.expect(first_ran.load(.acquire));
+        }
+    }.run);
+}
+
+fn seatOwned(seat: *mail_seat.Seat) bool {
+    return seat.driver.load(.acquire) != 0;
 }
 
 const Held = struct {
@@ -1842,28 +1946,68 @@ const Held = struct {
     }
 };
 
-fn serveRefusal(creator: *Creator, stall: ?*syncer.Syncer.Stall) !void {
+const Poller = struct {
+    storage: *Store,
+    creator: *Creator,
+    err: ?anyerror = null,
+
+    fn run(self: *Poller) void {
+        self.serve() catch |err| {
+            self.err = err;
+        };
+    }
+
+    fn serve(self: *Poller) !void {
+        const deferral = self.storage.queue().deferOnThisThread();
+        defer deferral.end();
+        const ownership = self.storage.mailOwnership();
+        defer ownership.end();
+        try poll.waitUntil(std.testing.io, poll.after(std.testing.io, wait_limit), PollUntilDone{ .storage = self.storage, .creator = self.creator }, PollUntilDone.ready);
+    }
+};
+
+const PollUntilDone = struct {
+    storage: *Store,
+    creator: *Creator,
+
+    fn ready(self: PollUntilDone) !bool {
+        if (self.creator.done.load(.acquire)) return true;
+        _ = self.storage.pollCapturedForTesting(null, .{}) catch |err| {
+            if (err == error.StoreFenced) return self.creator.done.load(.acquire);
+            return err;
+        };
+        return false;
+    }
+};
+
+fn serveRefusal(poller: *Poller, stall: ?*syncer.Syncer.Stall) !void {
     const io = std.testing.io;
-    const thread = try std.Thread.spawn(.{}, Creator.run, .{creator});
+    const poll_thread = try std.Thread.spawn(.{}, Poller.run, .{poller});
+    defer poll_thread.join();
+    try poll.waitUntil(io, poll.after(io, wait_limit), &poller.storage.mailState().seat, seatOwned);
+    const thread = try std.Thread.spawn(.{}, Creator.run, .{poller.creator});
     defer thread.join();
     if (stall) |held| {
         defer held.open.set(io);
-        try poll.waitUntil(io, poll.after(io, wait_limit), Held{ .stall = held, .creator = creator }, Held.ready);
-        try std.testing.expect(!creator.done.load(.acquire));
+        try poll.waitUntil(io, poll.after(io, wait_limit), Held{ .stall = held, .creator = poller.creator }, Held.ready);
+        try std.testing.expect(!poller.creator.done.load(.acquire));
         try std.testing.expect(held.waiting.isSet());
     }
 }
 
 fn firstRefusal(storage: *Store, creator: *Creator) !void {
-    const deferral = storage.queue().groupForTesting();
+    const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
     creator.run();
     if (creator.err) |err| return err;
     try std.testing.expectEqualStrings("rejected", creator.reply.tag);
     try std.testing.expect(!creator.reply.replayed);
 }
 
-fn expectReply(creator: *const Creator, tag: []const u8, code: []const u8, replayed: bool) !void {
+fn expectReply(creator: *const Creator, poller: *const Poller, tag: []const u8, code: []const u8, replayed: bool) !void {
+    if (poller.err) |err| return err;
     if (creator.err) |err| return err;
     try std.testing.expectEqualStrings(tag, creator.reply.tag);
     try std.testing.expectEqualStrings(code, creator.reply.code);
@@ -1886,29 +2030,30 @@ fn refusalCase(case: *testing.Case, kind: Kind, replay: bool, mode: Refusal) !vo
         try firstRefusal(&storage, &creator);
         creator.reset();
     }
+    var poller: Poller = .{ .storage = &storage, .creator = &creator };
     switch (mode) {
         .plain => {
-            try serveRefusal(&creator, null);
-            try expectReply(&creator, "rejected", "unknown_session", replay);
+            try serveRefusal(&poller, null);
+            try expectReply(&creator, &poller, "rejected", "unknown_session", replay);
         },
         .held => {
             var stall: syncer.Syncer.Stall = .{};
             storage.syncerForTesting().testing_stall = &stall;
             defer storage.syncerForTesting().testing_stall = null;
-            try serveRefusal(&creator, &stall);
-            try expectReply(&creator, "rejected", "unknown_session", replay);
+            try serveRefusal(&poller, &stall);
+            try expectReply(&creator, &poller, "rejected", "unknown_session", replay);
         },
         .failed => {
             var wal_fault: testing.TestingWalSyncFault = undefined;
             try wal_fault.arm(&storage);
             defer wal_fault.disarm();
-            try serveRefusal(&creator, null);
-            try expectReply(&creator, "infrastructure_failure", "", false);
+            try serveRefusal(&poller, null);
+            try expectReply(&creator, &poller, "infrastructure_failure", "", false);
         },
     }
 }
 
-test "offline mail: an observed refusal waits for its covering sync" {
+test "mail seat: an observed refusal waits for its covering sync" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             if (case.engine != .sqlite) return;
@@ -1919,7 +2064,7 @@ test "offline mail: an observed refusal waits for its covering sync" {
     }.run);
 }
 
-test "offline mail: an observed refusal is durable on every engine" {
+test "mail seat: an observed refusal is answered by its owner's poll on every engine" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             inline for ([_]Kind{ .configure, .message }) |kind| {
@@ -1929,7 +2074,7 @@ test "offline mail: an observed refusal is durable on every engine" {
     }.run);
 }
 
-test "offline mail: an observed refusal reports a failed covering sync as an infrastructure failure" {
+test "mail seat: an observed refusal reports a failed covering sync as an infrastructure failure" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             if (case.engine != .sqlite) return;
@@ -1950,21 +2095,23 @@ fn ownerAnswers(case: *testing.Case, kind: Kind) !void {
     defer creator.deinit();
     creator.parent = try parentSession(&storage);
     try creator.prepare(&tmp);
-    const deferral = storage.queue().groupForTesting();
+    const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
-    const waits = storage.queue().testing.locked_waits;
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    const waits = storage.queue().owned_waits;
     creator.run();
     if (creator.err) |err| return err;
-    try std.testing.expectEqual(waits, storage.queue().testing.locked_waits);
+    try std.testing.expectEqual(waits, storage.queue().owned_waits);
     if (kind == .start_agent) return;
     creator.reset();
     creator.run();
     if (creator.err) |err| return err;
     try std.testing.expect(creator.outcome.replayed);
-    try std.testing.expectEqual(waits, storage.queue().testing.locked_waits);
+    try std.testing.expectEqual(waits, storage.queue().owned_waits);
 }
 
-test "offline mail: a grouped command never waits under the Store lock" {
+test "mail seat: an owner-thread command answers without a blocking sync" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             inline for ([_]Kind{ .configure, .message, .start_agent }) |kind| try ownerAnswers(case, kind);
@@ -2009,12 +2156,9 @@ const Independent = struct {
     }
 
     fn drive(self: *Independent, index: usize) !bool {
-        return driveHome(&self.loops[index], &self.units[index]);
-    }
-
-    fn driveHome(loop: *mail_round.MailLoop, unit: *Unit) !bool {
-        const moved = try mail_round.MailLoop.advance(loop);
-        if (!unit.receive(false)) return moved;
+        const moved = try mail_round.MailLoop.advance(&self.loops[index]);
+        const unit = &self.units[index];
+        if (!unit.receive()) return moved;
         while (!unit.idle()) {
             if (unit.work == .mail) {
                 const hop_job = unit.work.mail;
@@ -2038,7 +2182,7 @@ const Independent = struct {
         const sibling = &self.units[1 - unit.lane.index];
         var probe: store_core.LaneLoan = .{ .kind = .proof };
         try std.testing.expect(try sibling.lane.enqueue(&probe, sibling_session, .fixture));
-        try std.testing.expect(sibling.receive(false));
+        try std.testing.expect(sibling.receive());
         try std.testing.expect(probe.returned() and !loan.returned());
         try probe.result;
     }
@@ -2151,7 +2295,7 @@ test "store.mysql cross home list of a damaged row leaves that chat out and keep
             const thread = try std.Thread.spawn(.{}, Listing.run, .{&listing});
             defer thread.join();
             while (!listing.done.load(.acquire)) for (&homes.units) |*unit| {
-                if (!unit.receive(false)) {
+                if (!unit.receive()) {
                     std.Thread.yield() catch {};
                     continue;
                 }
@@ -2162,24 +2306,6 @@ test "store.mysql cross home list of a damaged row leaves that chat out and keep
         try std.testing.expectEqual(1, listing.heads);
         try std.testing.expectEqual(0, listing.rows);
         try std.testing.expect(!db.isFenced());
-    }
-}
-
-pub fn drainPeerWithReceiver(receiver: *Independent.Unit, wake: @import("../../DispatchWake.zig").Sender) !void {
-    const db = receiver.lane.host;
-    var other: Independent.Unit = .{ .lane = &db.lanes()[1 - receiver.lane.index] };
-    other.attach(wake);
-    var sender_loop = mail_round.MailLoop.init(db, other.lane, .{}, Independent.files);
-    var receiver_loop = mail_round.MailLoop.init(db, receiver.lane, .{}, Independent.files);
-    defer {
-        other.stop();
-        std.debug.assert(sender_loop.drain());
-        std.debug.assert(receiver_loop.drain());
-        other.detach();
-    }
-    while (true) {
-        const moved = try Independent.driveHome(&sender_loop, &other);
-        if (!try Independent.driveHome(&receiver_loop, receiver) and !moved) break;
     }
 }
 
@@ -2258,10 +2384,12 @@ fn peerReceipt(drop: MailDrop) !void {
         try std.testing.expect(posting.recoveryTurn(binding.session));
         while (try homes.drive(1)) {}
         try std.testing.expect(homes.loops[1].waiting and homes.loops[1].hop.loan.kind == .proof);
+        while (try homes.sweep()) {}
+        try std.testing.expect(!homes.loops[1].hop.loan.returned());
         try receiving.orderRecovery(target);
+        posting.recovered(binding.session);
         while (try homes.sweep()) {}
         try std.testing.expect(receiving.recoveryTurn(target));
-        posting.recovered(binding.session);
         try std.testing.expect(homes.loops[1].hop.work == .prepare and !homes.loops[1].hop.loan.returned());
 
         var probe: store_core.LaneLoan = .{ .kind = .proof };
@@ -2271,7 +2399,7 @@ fn peerReceipt(drop: MailDrop) !void {
         receiving.recovered(target);
         if (drop != .none) {
             const unit = &homes.units[1];
-            try std.testing.expect(unit.receive(false));
+            try std.testing.expect(unit.receive());
             try homes.loseCommit(unit, drop, one.slice());
             while (!unit.idle()) if (!unit.advance()) {
                 unit.awaitForTesting();
@@ -2392,12 +2520,13 @@ test "store.mysql cross home start_agent releases the parent only after the reve
     defer creator.deinit();
     creator.parent = try parentSession(&db);
     try creator.prepare(&tmp);
+    const start = creator.start;
     var key: [128]u8 = undefined;
     var buffer: [@import("../../tool_record.zig").HostToolSet.max_refusal_message_bytes]u8 = undefined;
     var birth: mail_round.Birth = .{
-        .request = .{ .io = db.io, .parent = creator.binding.session, .key = commands.startAgentKey(&key, creator.binding.action_id), .source = .attached_agent, .digest = commands.startAgentDigest(&content_string.digest(Creator.task)) },
+        .request = .{ .io = db.io, .parent = creator.binding.session, .key = commands.startAgentKey(&key, creator.binding.action_id), .source = .attached_agent, .digest = commands.startAgentDigest(&content_string.digest(start.task)) },
         .faults = .{},
-        .command = .{ .agent = .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .binding = creator.binding, .caller = creator.parent.slice(), .task = Creator.task, .attached = Creator.attached, .configuration = creator.start_spec, .committed = .{ .context = &creator, .call = Creator.onChild }, .initial_skills = null, .captured = null, .choice = null, .result_buffer = &buffer } },
+        .command = .{ .agent = .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .binding = creator.binding, .caller = creator.parent.slice(), .task = start.task, .attached = start.attached, .configuration = &start.configuration, .committed = .{ .context = &creator, .call = Creator.onChild }, .initial_skills = null, .captured = null, .choice = null, .result_buffer = &buffer } },
     };
     var homes: Independent = .{};
     homes.attach(&db);
@@ -2628,7 +2757,7 @@ fn creationClaim(kind: Kind, drop: MailDrop) !void {
         const loop = &homes.loops[owner.index];
         const unit = &homes.units[owner.index];
         try std.testing.expect(try mail_round.MailLoop.advance(loop));
-        try std.testing.expect(unit.receive(false));
+        try std.testing.expect(unit.receive());
         while (loop.hop.work == .select) {
             try std.testing.expect(!unit.advance());
             if (loop.hop.work == .select) unit.awaitForTesting();
@@ -2636,7 +2765,7 @@ fn creationClaim(kind: Kind, drop: MailDrop) !void {
         if (drop != .none) try homes.loseCommit(unit, drop, other.slice());
         const competing = db.bindToRef(other.slice());
         try std.testing.expect(try competing.enqueue(&contender.loan, other.slice(), .fixture));
-        const started = homes.units[competing.index].receive(false);
+        const started = homes.units[competing.index].receive();
         while (!unit.idle()) if (!unit.advance()) {
             unit.awaitForTesting();
         };

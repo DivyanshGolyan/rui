@@ -39,7 +39,7 @@ Run `python3 tests/formal/check.py --trace` with Java 11 or later. `Pr1550.cfg` 
 | `ReadReply`, `AnswerPush`, `Ack` | The receipt is `session_received.through_id`, written with the message's effect. `src/store/session_mail.zig` `decide` tells a repeat from a new message. `src/store/mail_round.zig` proves the receiving write durable, and only then `mail.Forget` marks the message delivered on the sender's side |
 | `HandToServer`, `SettleHeld` | `src/store/domain/action_task.zig` `HandToServer` (handle + background in one transaction, custody ends); `src/server_mcp_tasks.zig` polls and settles without custody; `RecoverUncertain` skips Actions whose `task_handed_at` is set |
 | `AppClaim`, `AppAnswer` | `src/store/domain/app_call_steps.zig` `ClaimNext` (first claim wins, `action.ready_sql`); `src/server_replies.zig` answer route, `SettleAttempt` with the claimant handle |
-| `AppExpire`, `CutOff`, `LineCloses` | `app_call_steps.zig` `ExpireOne`; `src/server_execution.zig` `ActionTimers.cutOff` running `RecoverUncertain` `.closed` through its connection's unit, which may offer a safe call again; `src/line_intake.zig` `OpenLines` |
+| `AppExpire`, `CutOff`, `LineCloses` | `app_call_steps.zig` `ExpireOne`; `src/execution_turn.zig` `cutOffClosedLines` running `RecoverUncertain` `.closed`, which may offer a safe call again; `src/line_intake.zig` `OpenLines` |
 | `StartTurn`, `InputBoundary` | `src/store/domain/model_admission.zig` `queued_input_sql` |
 
 The small cases have fixed links and disposable reply slots. They omit content, engine behavior, creation, approvals and dynamic membership.

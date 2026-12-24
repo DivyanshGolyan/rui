@@ -10,6 +10,7 @@ const mail = @import("domain/mail.zig");
 const tree = @import("domain/tree_mail.zig");
 const creation = @import("domain/creation_mail.zig");
 const commands = @import("domain/command.zig");
+const mail_seat = @import("mail_seat.zig");
 const content = @import("domain/content.zig");
 const capture = @import("domain/mail_capture.zig");
 const Capture = @import("domain/skills.zig").MessageCapture;
@@ -118,7 +119,7 @@ pub const Work = struct {
 
 pub fn advance(db: *Store, round: *Round, park: bool) !bool {
     return step(db, round, park) catch |err| {
-        if (err == error.StoreFenced and db.redoPending() and db.queue().groupedForTesting()) return false;
+        if (err == error.StoreFenced and db.redoPending() and db.queue().defers()) return false;
         return err;
     };
 }
@@ -254,7 +255,7 @@ fn restart(db: *Store, round: *Round) bool {
 }
 
 fn wait(db: *Store) !void {
-    if (@import("builtin").is_test) db.mailState().testing.waits += 1;
+    mail_seat.noteWait(&db.mailState().seat);
     try db.settle();
 }
 
@@ -471,23 +472,10 @@ pub const Hop = struct {
     }
 
     pub fn send(lane: *Lane, input: commands.SendAgentMessage.Input, faults: core.Faults) !?commands.SendResult {
-        var hop = sending(input, faults);
-        const sender = hop.sendingSession();
+        var hop: Hop = .{ .faults = faults, .work = .{ .send = .{ .t = .{ .input = input } } } };
+        const sender = hop.work.send.t.owner().session;
         if (!try lane.post(&hop.loan, &sender, .direct)) return null;
         return try hop.work.send.run.answer;
-    }
-
-    pub fn sending(input: commands.SendAgentMessage.Input, faults: core.Faults) Hop {
-        return .{ .faults = faults, .work = .{ .send = .{ .t = .{ .input = input } } } };
-    }
-
-    fn sendingSession(hop: *const Hop) @TypeOf(hop.work.send.t.owner().session) {
-        return hop.work.send.t.owner().session;
-    }
-
-    pub fn dispatch(hop: *Hop, db: *Store, wake: core.LaneLoan.Wake) !*const core.LaneLoan {
-        const session = hop.sendingSession();
-        return db.bindTo(&session).lend(&hop.loan, &session, wake);
     }
 
     pub fn continueLoan(hop: *Hop) bool {
@@ -657,12 +645,6 @@ pub const Birth = struct {
         return db.bindTo(&b.request.parent).queueBirth(&b.node);
     }
 
-    pub fn dispatch(b: *Birth, db: *Store, wake: core.LaneLoan.Wake) !*const core.LaneLoan {
-        b.loan = .{ .kind = .mail, .wake = wake, .leaves_process = false };
-        if (!try b.enqueue(db)) return error.MultiLaneDispatchUnavailable;
-        return &b.loan;
-    }
-
     pub fn submit(b: *Birth, db: *Store) !bool {
         for (db.lanes()) |*lane| if (lane.ownsCurrentThread()) return error.RecursiveLaneRequest;
         if (!try b.enqueue(db)) return false;
@@ -671,7 +653,7 @@ pub const Birth = struct {
     }
 
     fn finish(b: *Birth, db: *Store, result: anyerror!void) void {
-        db.bindTo(&b.request.parent).answerLoan(&b.loan, result);
+        b.loan.finish(db.io, result);
     }
 };
 

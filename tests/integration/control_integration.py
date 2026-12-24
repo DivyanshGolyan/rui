@@ -508,6 +508,7 @@ def prove_pre_handoff_stop(state):
             store,
             url,
             "--test-phase-trace",
+            "--test-suppress-first-control-hint",
             observations="control_peers",
             pause=handoff,
         )
@@ -526,12 +527,15 @@ def prove_pre_handoff_stop(state):
             state, store, "pre-handoff-stop", session
         ))
         assert stopped["answer"]["status"] == "accepted", stopped
-        milestones.wait("control_accepted", subject="pre-handoff-stop")
+        milestones.wait(
+            "control_hint_suppressed", subject="pre-handoff-stop"
+        )
         semantic = peers.call("observe", lambda: observe(store, "pre-handoff-message"))
         assert semantic["result"]["status"] == "cancelled", semantic
         replayed = peers.call("session_stop", lambda: retry(state, store, "pre-handoff-stop", "session-stop"))
         assert replayed["answer"]["status"] == "accepted", replayed
         assert replayed["answer"]["replayed"] is True, replayed
+        milestones.wait("control_hint_published", subject="pre-handoff-stop")
         handoff.release()
         release_deadline = time.monotonic() + 8
         superseded = milestones.wait(
@@ -599,6 +603,7 @@ def prove_sealed_interruption_and_cleanup(state):
             store,
             url,
             "--test-phase-trace",
+            "--test-suppress-first-control-hint",
             pause=settlement_gate,
         )
         milestones = HostDiagnostics(process)
@@ -620,7 +625,7 @@ def prove_sealed_interruption_and_cleanup(state):
             processing,
         )
         assert interrupted["answer"]["status"] == "accepted", interrupted
-        milestones.wait("control_accepted", subject="sealed-interrupt")
+        milestones.wait("control_hint_suppressed", subject="sealed-interrupt")
         semantic = observe(store, "sealed-message")
         assert semantic["result"]["status"] == "cancelled", semantic
         milestones.claim_inspection()
@@ -632,6 +637,7 @@ def prove_sealed_interruption_and_cleanup(state):
         replayed = retry(state, store, "sealed-interrupt", "model-interruption")
         assert replayed["answer"]["status"] == "accepted", replayed
         assert replayed["answer"]["replayed"] is True, replayed
+        milestones.wait("control_hint_published", subject="sealed-interrupt")
         settlement_gate.release()
         release_deadline = time.monotonic() + 8
         milestones.wait(
@@ -686,7 +692,7 @@ def prove_delivery_and_settlement_contention(state, *, sample_host=None):
     milestones = None
     inspections = []
     inspection_gate = ReleaseGate(state / "contention-inspection-gate")
-    settlement_gate = PauseGate("model.result_ready")
+    settlement_gate = PauseGate("model.result_ready", occurrence=1)
     try:
         url = f"http://127.0.0.1:{endpoint.server_address[1]}/responses"
         extra = [
@@ -745,10 +751,8 @@ def prove_delivery_and_settlement_contention(state, *, sample_host=None):
             )
 
         endpoint.release.set()
-        arrivals = [
-            settlement_gate.wait(operation=processing["operation"])
-            for processing in processings
-        ]
+        arrival = settlement_gate.wait()
+        assert arrival["context"]["operation"] in {int(p["operation"]) for p in processings}, arrival
         control_requests = [peers.expect("session_stop") for _ in range(CONTROL_HEADROOM)]
         control_deadline = time.monotonic() + 10
         barrier = threading.Barrier(CONTROL_HEADROOM + 1, timeout=10)
@@ -778,9 +782,7 @@ def prove_delivery_and_settlement_contention(state, *, sample_host=None):
             results = [future.result(timeout=10) for future in futures]
         for reply, _ in results:
             assert reply["answer"]["status"] == "accepted", reply
-        for arrival in arrivals:
-            settlement_gate.client.release(arrival["id"])
-        settlement_gate.arrival = None
+        settlement_gate.release()
         for request in control_requests:
             peers.release(request, control_deadline)
         timings = milestones.wait(
@@ -788,7 +790,7 @@ def prove_delivery_and_settlement_contention(state, *, sample_host=None):
         )
         assert len({record["command_key"] for record in timings}) == CONTROL_HEADROOM
         publications = milestones.wait(
-            "control_accepted", count=CONTROL_HEADROOM, timeout=8
+            "control_hint_published", count=CONTROL_HEADROOM, timeout=8
         )
         publication_by_key = {
             record["subject"]: record for record in publications
@@ -1269,6 +1271,7 @@ def prove_retry_wait_control(state, kind):
             url,
             "--test-retry-waits-ms",
             retry_waits,
+            "--test-suppress-first-control-hint",
             "--test-phase-trace",
             call_ceiling=1,
         )
@@ -1321,7 +1324,7 @@ def prove_retry_wait_control(state, kind):
         args += ["--test-drop-reply", "after-commit"]
         dropped = subprocess.run(args, text=True, capture_output=True, timeout=15)
         assert dropped.returncode != 0, dropped
-        milestones.wait("control_accepted", subject=control_key)
+        milestones.wait("control_hint_suppressed", subject=control_key)
         stop_process(process)
         process = None
         milestones.close()

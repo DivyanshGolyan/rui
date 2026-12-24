@@ -41,7 +41,6 @@ pub const Active = struct {
     worker: ?*Worker = null,
 
     fn open(self: *Active, io: std.Io) !bool {
-        if (self.ticket) |ticket| if (self.store.ticketState(ticket) == .pending) return false;
         const now = std.Io.Clock.Timestamp.now(io, .awake);
         const launch = if (self.worker) |worker|
             self.attempt.launchDurable(.effect, now, self.ticket, worker, startWorker)
@@ -521,7 +520,7 @@ pub const Home = struct {
         return try h.serviceTasks(u, parts, results, null) or moved;
     }
 
-    pub fn revoke(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, stopped: bool) !action_attempt.Revoked {
+    pub fn revoke(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, stopped: bool) !enum { absent, retired, settling } {
         for (h.calls.entries.items, 0..) |active, i| {
             if (!std.meta.eql(active.attempt.binding, binding)) continue;
             if (active.attempt.stage == .began) {

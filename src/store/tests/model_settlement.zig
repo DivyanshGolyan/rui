@@ -1073,7 +1073,7 @@ fn settleModelUnit(storage: *Store, item: Store.SettleItem) !?action_domain.Acti
         unit.stop();
         unit.detach();
     };
-    try unit.settleModel(item, false);
+    try unit.settleModel(item);
     while (!unit.advance()) unit.awaitForTesting();
     return unit.completion().model.result;
 }
@@ -1272,7 +1272,7 @@ test "store.mysql lane settlement answers StoreFenced for a lane that refuses en
     defer out_b.close();
 
     const lane_b = storage.bindTo(&admitted.b.session);
-    const deferral = storage.queue().groupForTesting();
+    const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
     storage.launchGate().block(storage.io, lane_b.index);
     const result = settleModelUnit(&storage, .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} });
@@ -1319,16 +1319,29 @@ test "store.mysql lane settlement refuses a stale binding on one lane and leaves
     try std.testing.expect(!storage.isFenced());
 }
 
-test "an offline model write stays committed when the next client succeeds or fails" {
+test "a one-lane model write finishes before a waiting client succeeds or fails" {
     const Jobs = struct {
         storage: *Store,
         settlement: ?AttemptBinding,
         output: *shared_fixtures.TestOutput,
         command: *const wire_request.ConfigureCommand,
         fail_client: bool,
+        host_result: anyerror!void = undefined,
+        client_result: anyerror!void = undefined,
+
+        fn host(jobs: *@This()) void {
+            const deferred = jobs.storage.queue().deferOnThisThread();
+            defer deferred.end();
+            jobs.host_result = jobs.writeModel();
+        }
+
         fn writeModel(jobs: *@This()) !void {
             if (jobs.settlement) |binding| return jobs.storage.settleModelSuccess(binding, &jobs.output.output, .{});
             try std.testing.expect(try jobs.storage.admitModelAttempt(.message, .{}) != null);
+        }
+
+        fn client(jobs: *@This()) void {
+            jobs.client_result = jobs.configure();
         }
 
         fn configure(jobs: *@This()) !void {
@@ -1353,8 +1366,17 @@ test "an offline model write stays committed when the next client succeeds or fa
                 const command = try completeConfiguration("waiting-client", "", try canonicalCwd(std.testing.io, &cwd), "model-a");
                 var jobs: @This() = .{ .storage = &storage, .settlement = binding, .output = &output, .command = &command, .fail_client = fail_client };
                 const generation = storage.commitGeneration();
-                try jobs.writeModel();
-                try jobs.configure();
+                const queue = storage.queue();
+                queue.borrow();
+                const first = try std.Thread.spawn(.{}, host, .{&jobs});
+                @import("../queue.zig").waitQueued(queue, 1);
+                const second = try std.Thread.spawn(.{}, client, .{&jobs});
+                @import("../queue.zig").waitQueued(queue, 2);
+                queue.giveBack();
+                first.join();
+                second.join();
+                try jobs.host_result;
+                try jobs.client_result;
                 try std.testing.expectEqual(fail_client, storage.isFenced());
                 try std.testing.expectEqual(generation + 1 + @as(u64, @intFromBool(!fail_client)), storage.commitGeneration());
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));

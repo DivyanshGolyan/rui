@@ -75,7 +75,7 @@ pub fn homeSpread(touched: *const change_ring.Touched) Homes {
 }
 
 pub const Counters = extern struct {
-    version: u64 = 10,
+    version: u64 = 7,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -433,7 +433,7 @@ test "MySQL metrics add the wait a transition spends on the wire to its slot and
     try std.testing.expectEqual(7, sampled.wait_ns);
 }
 
-test "MySQL metrics lay out version 10 as the counted words of its fields" {
+test "MySQL metrics lay out version 7 as the counted words of its fields" {
     const transition_words = name_bytes / 8 + 3 + 2 * width_buckets + 1;
     const words = 7 + 66 + std.enums.values(Cause).len + 3 + std.enums.values(Width).len * width_buckets + transition_slots * transition_words + 7 + 3 + hold_buckets;
     try std.testing.expectEqual(transition_words * 8, @sizeOf(Transition));

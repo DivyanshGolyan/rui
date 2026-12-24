@@ -7,13 +7,9 @@ _V2_CAUSES = (
 )
 _PASS_CAUSES = ('pass_idle', 'pass_cap', 'pass_ending', 'pass_redo')
 _V3_CAUSES = tuple('pass_idle' if name == 'pass_end' else name for name in _V2_CAUSES) + _PASS_CAUSES[1:]
-_V10_CAUSES = (
-    'standalone', 'unbatched', 'fenced', 'observed_write', 'alone', 'announcement', 'byte_cap',
-    'observation', 'settle', 'action_handoff', 'model_handoff', 'group_idle', 'explicit_close', 'retry',
-)
-_LANE_VERSIONS = (7, 8, 9, 10)
+_LANE_VERSIONS = (7, 8, 9)
 _CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES, 4: _V3_CAUSES, 5: _V3_CAUSES, 6: _V3_CAUSES,
-                      7: _V3_CAUSES, 8: _V3_CAUSES, 9: _V3_CAUSES, 10: _V10_CAUSES}
+                      7: _V3_CAUSES, 8: _V3_CAUSES, 9: _V3_CAUSES}
 WIDTHS = ('model_completion', 'model_admission', 'bash_admission')
 _BUCKETS = 18
 _HOLD_BUCKETS = 32
@@ -23,11 +19,10 @@ _NAME_WORDS = 7
 _SLOT_WORDS_BY_VERSION = {4: _NAME_WORDS + 3 + _BUCKETS, 5: _NAME_WORDS + 3 + 2 * _BUCKETS,
                           6: _NAME_WORDS + 3 + 2 * _BUCKETS, 7: _NAME_WORDS + 3 + 2 * _BUCKETS + 1,
                           8: _NAME_WORDS + 3 + 2 * _BUCKETS + 1, 9: _NAME_WORDS + 3 + 2 * _BUCKETS + 1}
-_SLOT_WORDS_BY_VERSION[10] = _SLOT_WORDS_BY_VERSION[7]
-_WAIT_WORDS_BY_VERSION = dict.fromkeys(_LANE_VERSIONS, 1)
+_WAIT_WORDS_BY_VERSION = {7: 1, 8: 1, 9: 1}
 _PASS_WORDS_BY_VERSION = {version: 3 + len(WIDTHS) * _BUCKETS + _SLOTS * words for version, words in _SLOT_WORDS_BY_VERSION.items()}
 _HOMES = ('changed', 'everything', 'no_session', 'one_session', 'many_one_home2', 'span_home2', 'span_home4')
-_HOMES_WORDS_BY_VERSION = {6: len(_HOMES), 7: len(_HOMES), 8: len(_HOMES), 9: len(_HOMES), 10: len(_HOMES)}
+_HOMES_WORDS_BY_VERSION = {6: len(_HOMES), 7: len(_HOMES), 8: len(_HOMES), 9: len(_HOMES)}
 _SET_COUNTS = ('shared_waits', 'shared_wait_ns', 'shared_lane_ns', 'page_joined', 'page_fallbacks')
 _SET_COUNTS_BY_VERSION = {8: _SET_COUNTS, 9: _SET_COUNTS + ('admit_joined', 'admit_fallbacks')}
 _SETS_WORDS_BY_VERSION = {version: 2 * _SET_BUCKETS + len(names) for version, names in _SET_COUNTS_BY_VERSION.items()}

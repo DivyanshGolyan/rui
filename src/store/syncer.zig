@@ -91,12 +91,6 @@ pub const Syncer = struct {
         return ticket;
     }
 
-    pub fn asked(self: *Syncer) Serial {
-        const shared = self.shared.lock(self.io);
-        defer self.shared.unlock(self.io);
-        return shared.requested;
-    }
-
     pub fn askHeld(self: *Syncer) Serial {
         std.debug.assert(self.thread == null);
         const shared = self.shared.lock(self.io);

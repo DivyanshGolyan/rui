@@ -1,6 +1,5 @@
 const std = @import("std");
 pub const enabled = @import("build_options").test_pauses;
-pub const Gate = if (enabled) enum { unpassed, holding_handoff, holding_leased_handoff, superseded_handoff, superseded_leased_handoff, handoff_passed, holding_result, result_passed, holding_exit } else void;
 
 pub const Point = enum {
     action_attempt_committed,

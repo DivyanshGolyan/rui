@@ -11,8 +11,6 @@ const TurnAdmission = @import("execution_turn.zig").Admission;
 
 pub const launchDeferred = server_host.Lifecycle.launchDeferred;
 
-pub const Revoked = enum { absent, retired, settling };
-
 pub const Parts = struct {
     store: *store.Store,
     lifecycle: *server_host.Lifecycle,
@@ -85,7 +83,7 @@ pub const Resolution = union(enum) {
             .text => |t| .{ .binding = binding, .code = t.code, .result = .{ .value = .{ .text = t.text }, .evidence = t.evidence }, .faults = faults },
             .result => |r| .{ .binding = binding, .code = r.code, .result = .{ .value = r.value, .evidence = r.evidence, .agents_md = r.agents_md }, .faults = faults },
             .fence => unreachable,
-        }, false);
+        });
     }
 
     pub fn storageFull(effect: @import("diagnostic.zig").Effect) Resolution {

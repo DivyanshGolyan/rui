@@ -245,7 +245,7 @@ pub const Local = struct {
         return false;
     }
 
-    pub fn revoke(local: *Local, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, stopped: bool) !action_attempt.Revoked {
+    pub fn revoke(local: *Local, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, stopped: bool) !bool {
         var next = local.calls.first;
         while (next) |node| : (next = node.next) {
             const call: *Call = @fieldParentPtr("node", node);
@@ -254,13 +254,13 @@ pub const Local = struct {
             if (!std.meta.eql(attempt.binding, binding)) continue;
             if (stopped) {
                 call.stop(results);
-                return .settling;
+            } else {
+                if (!parts.custody.claimTerminalDelivery(attempt.token)) return error.DuplicateTerminalDelivery;
+                local.remove(call, results);
             }
-            if (!parts.custody.claimTerminalDelivery(attempt.token)) return error.DuplicateTerminalDelivery;
-            local.remove(call, results);
-            return .retired;
+            return true;
         }
-        return .absent;
+        return false;
     }
 
     pub fn admit(local: *Local, comptime kind: std.meta.Tag(store.CoreWork), parts: action_attempt.Parts, results: tool_result.Results, selected: store.ReadyAction, unit: *store.LaneUnit, hosted: *HostedActions) !void {
@@ -545,7 +545,7 @@ test "hosted home proves timer publications and image and watch results before r
                 try local.finish(&unit, &completed, parts, results, &hosted, false);
                 if (case.stop and completed == .arguments) {
                     const call: *Call = @fieldParentPtr("node", local.calls.first.?);
-                    try std.testing.expectEqual(action_attempt.Revoked.settling, try local.revoke(parts, results, call.runner.attempt().binding, true));
+                    try std.testing.expect(try local.revoke(parts, results, call.runner.attempt().binding, true));
                 }
                 try std.testing.expectEqual(completed != .action, local.contains(id));
             }

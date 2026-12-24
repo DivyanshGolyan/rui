@@ -4,6 +4,7 @@ const host = @import("host_start.zig");
 const protocol = @import("protocol.zig");
 const Lifecycle = @import("server_host.zig").Lifecycle;
 const Failure = @import("start_report.zig").Failure;
+const Store = @import("store.zig").Store;
 const Auth = @import("McpAuth.zig");
 const auth_file = @import("mcp/auth_file.zig");
 const commands = @import("mcp_commands.zig");
@@ -36,10 +37,11 @@ pub const Manager = struct {
     settings: *hs.Settings,
     relist: *Relist,
     lifecycle: *Lifecycle,
+    store: *Store,
     auth: Auth,
     mutex: std.Io.Mutex = .init,
 
-    pub fn start(source: ?std.process.Init, directory: []const u8, persistent: bool, original: *const hs.Settings, relist: *Relist, lifecycle: *Lifecycle, sign_ins: ?[]const u8) !?*Manager {
+    pub fn start(source: ?std.process.Init, directory: []const u8, persistent: bool, original: *const hs.Settings, relist: *Relist, lifecycle: *Lifecycle, store: *Store, sign_ins: ?[]const u8) !?*Manager {
         const process = source orelse return null;
         const manager = try process.gpa.create(Manager);
         errdefer process.gpa.destroy(manager);
@@ -50,7 +52,7 @@ pub const Manager = struct {
         copy.network = original.network;
         copy.execution.background_after_ms = original.execution.background_after_ms;
         try hs.copyMcp(copy, original, process.gpa);
-        manager.* = .{ .process = process, .saved_directory = if (persistent) directory else null, .settings = copy, .relist = relist, .lifecycle = lifecycle, .auth = .{ .init = process, .directory = sign_ins orelse "", .capacity = relist.capacity, .on_signed_in = .{ .context = manager, .notify = onSignedIn } } };
+        manager.* = .{ .process = process, .saved_directory = if (persistent) directory else null, .settings = copy, .relist = relist, .lifecycle = lifecycle, .store = store, .auth = .{ .init = process, .directory = sign_ins orelse "", .capacity = relist.capacity, .on_signed_in = .{ .context = manager, .notify = onSignedIn } } };
         return manager;
     }
 
@@ -99,10 +101,12 @@ pub const Manager = struct {
             first = false;
             try self.writeServer(arena, writer, key.slice(), server);
             if (request.operation == .get) {
-                const names: []const []const u8 = if (server.enabled.value) try self.relist.publishedNames(arena, key.slice()) else &.{};
-                try writer.writeAll(",\"tool_names\":");
-                try std.json.Stringify.value(names, .{}, writer);
-                try writer.writeAll(",\"config\":");
+                try writer.writeAll(",\"tool_names\":[");
+                var names: ServerNames = .{ .server = key.slice(), .enabled = server.enabled.value, .writer = writer };
+                if (self.store.lanes().len > 1) {
+                    if (names.enabled) for (try self.relist.publishedNames(arena, names.server)) |tool| try names.append(tool);
+                } else try self.store.visitSavedHostTools(arena, &names, ServerNames.emit);
+                try writer.writeAll("],\"config\":");
                 try hs.writeMcp(server, writer);
             }
             try writer.writeByte('}');
@@ -234,6 +238,27 @@ pub const Manager = struct {
     }
 };
 
+const ServerNames = struct {
+    server: []const u8,
+    enabled: bool,
+    writer: *Writer,
+    first: bool = true,
+
+    fn emit(self: *ServerNames, event: Store.SavedToolEvent) !void {
+        const header = switch (event) {
+            .header => |header| header,
+            .text, .digest => return,
+        };
+        if (!self.enabled or !std.mem.eql(u8, self.server, header.server)) return;
+        try self.append(header.name);
+    }
+    fn append(self: *ServerNames, name: []const u8) !void {
+        if (!self.first) try self.writer.writeByte(',');
+        try std.json.Stringify.value(name, .{}, self.writer);
+        self.first = false;
+    }
+};
+
 const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"" ++ protocol.mcp_manage.reply_type ++ "\",\"servers\":[";
 
 fn field(writer: *Writer, comptime key: []const u8, value: []const u8) !void {
@@ -248,6 +273,22 @@ fn refusal(allocator: Allocator, reason: []const u8) ![]const u8 {
     try field(&out.writer, "error", reason);
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
+}
+
+test "MCP management emits only enabled server names in catalog order" {
+    var bytes: [128]u8 = undefined;
+    var writer: Writer = .fixed(&bytes);
+    var names: ServerNames = .{ .writer = &writer, .server = "docs", .enabled = true };
+    var header: Store.SavedToolHeader = .{ .name = "docs__bash", .remote_name = "bash", .server = "docs", .owner = .mcp, .app = .{}, .description_len = 0, .input_schema_len = 2, .description_unavailable = false, .input_schema_unavailable = false };
+    try names.emit(.{ .header = header });
+    header.server = "other";
+    try names.emit(.{ .header = header });
+    header.server = "docs";
+    header.name = "lookup";
+    try names.emit(.{ .header = header });
+    names.enabled = false;
+    try names.emit(.{ .header = header });
+    try std.testing.expectEqualStrings("\"docs__bash\",\"lookup\"", writer.buffered());
 }
 
 test "MCP management rejects malformed edits before touching settings" {
