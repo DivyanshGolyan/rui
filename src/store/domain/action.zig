@@ -662,6 +662,10 @@ pub const RecoveryPage = struct {
         };
     }
 
+    pub fn unreadable(page: *RecoveryPage, id: u64) void {
+        _ = page.accepts(@splat(0), id);
+    }
+
     pub fn advance(page: *RecoveryPage) bool {
         if (page.len < width) return false;
         page.after = page.rows[page.len - 1].id;
