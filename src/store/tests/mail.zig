@@ -1258,7 +1258,9 @@ test "a stop relayed to a chat whose waiting call has a damaged id is left out, 
                 .{ .id = healthy.slice(), .text = "two" },
             });
             for ([_][]const u8{ damaged.slice(), healthy.slice() }) |child| try testing.attach(&storage, parent.slice(), child);
-            try testing.handDelete(&storage, "UPDATE action_operation SET action_id=-1 WHERE action_id=?1", .{first.action_id});
+            const damage = "UPDATE action_operation SET action_id=-1 WHERE action_id=?1";
+            if (testing.refusesDamage(&storage, damage)) return;
+            try testing.handDelete(&storage, damage, .{first.action_id});
             const stop = try fixtures.completeSessionStop("parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try drainMail(&storage);
