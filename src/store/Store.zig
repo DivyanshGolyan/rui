@@ -2208,22 +2208,20 @@ pub const Store = struct {
         };
     }
 
-    pub const RetryDeadlineRead = struct { generation: u64, next: ?u64 };
-
-    pub fn publishRetryCrossings(self: *Store, from: u64, now: u64) !RetryDeadlineRead {
+    pub fn publishRetryCrossings(self: *Store, from: u64, now: u64) !u64 {
         return self.queue().runSettled(publishRetryCrossingsHeld, self.bind(), .{ from, now });
     }
 
-    fn publishRetryCrossingsHeld(lane: *Lane, from: u64, now: u64) !RetryDeadlineRead {
+    fn publishRetryCrossingsHeld(lane: *Lane, from: u64, now: u64) !u64 {
         const self = lane.host;
         const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         var crossings: session_list_read.RetryCrossings = .{};
-        const next = try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
+        try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
         try lane.publishCrossings(&crossings);
-        return .{ .generation = self.commitGeneration(), .next = next };
+        return self.commitGeneration();
     }
 
     pub fn readSessionList(self: *Store, request: *const session_list.ListSessions, visitor: anytype, pages: *session_list_read.Scratch) !void {

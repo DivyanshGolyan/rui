@@ -41,6 +41,7 @@ pub const Active = struct {
     worker: ?*Worker = null,
 
     fn open(self: *Active, io: std.Io) !bool {
+        if (self.ticket) |ticket| if (self.store.ticketState(ticket) == .pending) return false;
         const now = std.Io.Clock.Timestamp.now(io, .awake);
         const launch = if (self.worker) |worker|
             self.attempt.launchDurable(.effect, now, self.ticket, worker, startWorker)

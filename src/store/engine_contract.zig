@@ -2468,7 +2468,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
     defer replies.deinit();
     meter.start();
-    _ = try replies.keep(storage.publishRetryCrossings(0, 1));
+    _ = try storage.publishRetryCrossings(0, 1);
     try meter.stop(.publishRetryCrossings);
     meter.start();
     try storage.saveModelFacts(&.{.{ .id = "catalog-budget", .context_window = null, .efforts = .{}, .provider = "openai" }}, null, null);

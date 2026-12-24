@@ -165,12 +165,10 @@ test "retry crossings skip missing Session state and publish only the healthy de
             }
             try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
             const baseline = try storage.publishRetryCrossings(0, 0);
-            try std.testing.expectEqual(2, baseline.next);
             const skipped = try storage.publishRetryCrossings(0, 1);
-            try std.testing.expectEqual(baseline.generation, skipped.generation);
+            try std.testing.expectEqual(baseline, skipped);
             const crossing = try storage.publishRetryCrossings(1, 2);
-            try std.testing.expectEqual(baseline.generation + 1, crossing.generation);
-            try std.testing.expectEqual(null, crossing.next);
+            try std.testing.expectEqual(baseline + 1, crossing);
         }
     }.run);
 }
@@ -220,13 +218,12 @@ test "SUI-58 host_retry_work_version" {
             storage.commitSubscriber().store(&counted, .release);
             defer storage.commitSubscriber().store(null, .release);
             const baseline = try storage.publishRetryCrossings(31_000, due - 1);
-            try std.testing.expectEqual(full.since.generation, baseline.generation);
-            try std.testing.expectEqual(@as(?u64, due), baseline.next);
+            try std.testing.expectEqual(full.since.generation, baseline);
             storage.io.vtable = &after;
             try std.testing.expectEqual(@as(usize, 0), commits.count);
             const crossing = try storage.publishRetryCrossings(due - 1, due);
             try std.testing.expectEqual(@as(usize, 0), commits.count);
-            try std.testing.expectEqual(baseline.generation + 1, crossing.generation);
+            try std.testing.expectEqual(baseline + 1, crossing);
             const delta = try TestingListing.read(&storage, &tmp, .{ .since = full.since });
             try std.testing.expectEqual(@as(usize, 1), commits.count);
             try std.testing.expectEqual(protocol.ListDelta.changed, delta.delta);
@@ -237,15 +234,14 @@ test "SUI-58 host_retry_work_version" {
             var request: protocol.ActivityPage = .{};
             try request.session.set(session.slice());
             const activity = try store_core.activityPageForTesting(&storage, request);
-            try std.testing.expectEqual(crossing.generation, activity.work.read_version.generation);
+            try std.testing.expectEqual(crossing, activity.work.read_version.generation);
             try std.testing.expect(activity.work.work.state == .pending);
             try std.testing.expectEqual(@import("../../session_work.zig").Standing.queued, @import("../../session_work.zig").standing(activity.work.work.state, activity.work.work.actions.decide != null));
             const unchanged = try storage.publishRetryCrossings(due, due + 1);
-            try std.testing.expectEqual(crossing.generation, unchanged.generation);
+            try std.testing.expectEqual(crossing, unchanged);
             storage.io.vtable = &before;
             const reversed = try storage.publishRetryCrossings(due + 1, due - 1);
-            try std.testing.expectEqual(unchanged.generation + 1, reversed.generation);
-            try std.testing.expectEqual(@as(?u64, due), reversed.next);
+            try std.testing.expectEqual(unchanged + 1, reversed);
             const reverse_delta = try TestingListing.read(&storage, &tmp, .{ .since = delta.since });
             try reverse_delta.expectReferences(&.{session.slice()[0..change_ring.id_bytes].*});
             var reversed_row = try testingListRow(&storage, &tmp, session.slice());
