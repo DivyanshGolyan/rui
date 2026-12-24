@@ -466,8 +466,9 @@ const occupied_backward = Occupied(false);
 
 fn nearest(comptime forward: bool, row: anytype) ?u64 {
     var found: ?u64 = null;
-    inline for (std.meta.fields(@TypeOf(row))) |field| {
-        if (@field(row, field.name)) |position| found = if (found) |best| (if (forward) @min(best, position) else @max(best, position)) else position;
+    for ([_]?u64{ row.typed, row.answered, row.called, row.hosted, row.admitted, row.ended, row.stopped, row.changed, row.forwarded }) |occupied| {
+        const position = occupied orelse continue;
+        found = if (found) |best| (if (forward) @min(best, position) else @max(best, position)) else position;
     }
     return found;
 }
