@@ -2340,7 +2340,7 @@ pub const AdmitModel = struct {
                         .bytes => |bytes| bytes,
                     };
                     if (amount == null or amount.? >= limit) return .{ .deferred = .{ .pressure = Candidate.of(selection.*, facts, coverage, rule) } };
-                    if (@import("../self_checks.zig").enabled() and uncovered == .bytes) weighed = .{ .session = key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .uncovered = amount, .cutoff = key.cutoff, .first = key.first };
+                    if (@import("builtin").is_test and @import("../self_checks.zig").testing_on and uncovered == .bytes) weighed = .{ .session = key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .uncovered = amount, .cutoff = key.cutoff, .first = key.first };
                 },
             }
         }
