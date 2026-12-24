@@ -58,7 +58,7 @@ class DocumentationTest(unittest.TestCase):
                      'THIRD_PARTY.md', 'docs/script.py',
                      'docs/data.json', 'docs/assets/script.js', 'docs/assets/image.png',
                      'docs/.hidden.md', 'clients/ts/README.md', '.github/notes.md',
-                     '.claude/hooks/block_full_runs.py', '.claude/settings.json',
+                     '.claude/hooks/review_before_merge.py', '.claude/settings.json',
                      '.claude/skills/example/scripts/run', '.agents/setup', '.agents/notes.md',
                      '.claude/skills/example/.hidden.md',
                      '.claude/skills/verify-rui/features/README.md',

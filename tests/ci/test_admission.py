@@ -1333,7 +1333,7 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertIn('release-artifact: ${{ needs.darwin_archive.outputs.artifact }}', macos_upgrade)
         self.assertIn("needs.darwin_archive.outputs.artifact != '' && contains(fromJSON(needs.plan.outputs.native_targets", macos_upgrade)
         suites = job(workflow, 'macos_suites')
-        self.assertIn("needs.darwin_archive.result == 'success' && needs.darwin_archive.outputs.artifact", suites)
+        self.assertIn('DARWIN_RELEASE_ARTIFACT: ${{ needs.darwin_archive.outputs.artifact }}', suites)
         script = step_script(suites, 'Run required native targets')
         selection = re.search(r'(?ms)^if \[ -n "\$DARWIN_RELEASE_ARTIFACT" \]; then\n.*?^fi$', script)[0]
         targets = ['check-full', 'upgrade-integration', 'test-logic']

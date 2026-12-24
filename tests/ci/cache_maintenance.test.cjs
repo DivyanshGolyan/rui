@@ -234,6 +234,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   for (const input of ['cold', 'compiled']) {
     assert.equal(prSetup.match(new RegExp(`^ +${input}: (.*)$`, 'm'))[1], policyOnly);
   }
+  assert.match(prSetup, /^ +packages-from-artifact: 'false'$/m, 'a PR that compiles nothing restores the stored packages');
   assert.match(setupOf(job('linux_build_unit')), /^ +check-part: compiled-unit$/m);
   const unitWorker = setupOf(job('linux_early_units'));
   assert.match(unitWorker, /^ +compiled: 'true'$/m);
