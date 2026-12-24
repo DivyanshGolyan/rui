@@ -1335,7 +1335,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn end(a: *Self, faults: store_core.Faults, result: anytype) @TypeOf(result) {
             comptime std.debug.assert(transacts or mode == .single);
             _ = result catch |err| {
-                a.abandon(faults) catch |failed| return failed;
+                a.abandon(faults) catch |failed| {
+                    a.lane.rollbackHides(err);
+                    return failed;
+                };
                 return err;
             };
             return result;

@@ -1153,29 +1153,46 @@ test "corpus damage that skips a word before any text was read leaves the next m
     };
 }
 
-test "corpus damage in the index's own bookkeeping stops indexing and search" {
-    const sqlite_c = @import("../sqlite.zig").c;
+test "a damaged index row leaves out its own message, and later messages stay searchable" {
     const api = @import("../../session_search.zig");
-    for ([_][:0]const u8{ "kind=0", "kind=99", "position=0" }) |field| {
-        for ([_]bool{ false, true }) |indexed| {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testingStore(&storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const session = try configureTestSession(&storage, "publication");
-            try submitTestMessage(&storage, &tmp, "text", "text", session.slice(), "amber");
-            if (indexed) try std.testing.expect(!try storage.catchUpCorpus());
-            var buffer: [64]u8 = undefined;
-            const statement = try std.fmt.bufPrintSentinel(&buffer, "UPDATE corpus_publication SET {s}", .{field}, 0);
-            try std.testing.expectEqual(sqlite_c.SQLITE_OK, sqlite_c.sqlite3_exec(storage.sqliteDatabase(), statement, null, null, null));
-            if (indexed) {
-                const page = try std.testing.allocator.create(api.Page);
-                defer std.testing.allocator.destroy(page);
-                try std.testing.expectError(error.CorruptStore, storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page));
-            } else try std.testing.expectError(error.CorruptStore, storage.catchUpCorpus());
-        }
-    }
+    for ([_][:0]const u8{
+        "UPDATE corpus_publication SET kind=0 WHERE key=1",
+        "UPDATE corpus_publication SET kind=99 WHERE key=1",
+        "UPDATE corpus_publication SET kind=-9223372036854775808 WHERE key=1",
+        "UPDATE corpus_publication SET position=0 WHERE key=1",
+        "UPDATE corpus_publication SET position=2 WHERE key=1",
+        "UPDATE corpus_publication SET position=3 WHERE key=1",
+        "UPDATE corpus_publication SET key=549755813886 WHERE key=1",
+        "UPDATE corpus_publication SET key=549755813885 WHERE key=1",
+        "UPDATE corpus_publication SET key=-1 WHERE key=1",
+        "UPDATE corpus_publication SET key=9223372036854775807 WHERE key=1",
+        "UPDATE corpus_fts SET field=99 WHERE rowid IN (SELECT rowid FROM corpus_fts ORDER BY rowid LIMIT 1)",
+        "UPDATE corpus_fts SET byte_offset=-1 WHERE rowid IN (SELECT rowid FROM corpus_fts ORDER BY rowid LIMIT 1)",
+    }) |damage| for ([_]bool{ false, true }) |indexed| {
+        if (!indexed and std.mem.indexOf(u8, damage, "corpus_fts") != null) continue;
+        errdefer std.debug.print("indexed={} {s}\n", .{ indexed, damage });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try configureTestSession(&storage, "publication");
+        try submitTestMessage(&storage, &tmp, "text", "text", session.slice(), "amber");
+        if (indexed) try std.testing.expect(!try storage.catchUpCorpus());
+        try store_testing.sqlite_only.exec(&storage, damage, .{});
+        try submitTestMessage(&storage, &tmp, "later", "later", session.slice(), "amber later");
+        try submitTestMessage(&storage, &tmp, "last", "last", session.slice(), "amber last");
+        while (try storage.catchUpCorpus()) {}
+        const page = try std.testing.allocator.create(api.Page);
+        defer std.testing.allocator.destroy(page);
+        try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
+        try std.testing.expectEqual(.ready, page.status);
+        try std.testing.expectEqual(2, page.count);
+        try std.testing.expectEqualStrings("amber last", page.hits[0].witnesses[0].snippet.slice());
+        try std.testing.expectEqualStrings("amber later", page.hits[1].witnesses[0].snippet.slice());
+        try std.testing.expect(page.next == null and !page.catching_up);
+        try std.testing.expect(!storage.isFenced());
+    };
 }
 
 test "corpus damage in a Session label omits its metadata and label hits" {
