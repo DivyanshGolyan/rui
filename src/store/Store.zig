@@ -4658,15 +4658,10 @@ pub const LaneRead = struct {
                     try r.readRaw(job.id, job.start, job.into);
                     return .{ .round = .window };
                 },
-                .tool_head => |*job| if (ran == null) {
-                    r.read(tool_set_domain.tool_set_by_digest, .{ .digest = job.digest }, &job.head);
-                    return .{ .round = .facts };
-                } else {
-                    _ = try tool_set_domain.checkedHead(job.head);
-                },
-                .records, .prefixes, .publication, .held_call, .catalog_source, .fact, .choice, .birth, .exists, .import_home => if (ran == null) {
+                .tool_head, .records, .prefixes, .publication, .held_call, .catalog_source, .fact, .choice, .birth, .exists, .import_home => if (ran == null) {
                     switch (t.job.query) {
                         inline .publication, .held_call, .import_home => |*lookup| lookup.queue(r),
+                        .tool_head => |*job| r.read(tool_set_domain.tool_set_by_digest, .{ .digest = job.digest }, &job.head),
                         .records => |*job| job.batch.queue(r, job.set, job.ordinal),
                         .prefixes => |job| job.prefixes.queue(r, job.rows),
                         .catalog_source => |*result| r.read(model_facts_domain.source, .{}, result),
@@ -4678,18 +4673,16 @@ pub const LaneRead = struct {
                     }
                     return .{ .round = .facts };
                 } else switch (t.job.query) {
+                    .tool_head => |*job| _ = try tool_set_domain.checkedHead(job.head),
                     .held_call => |*lookup| _ = try lookup.result(),
                     .publication => |*lookup| _ = try lookup.forHome(),
                     else => {},
                 },
                 .catalog => |read| if (try read.next(r)) return .{ .round = .catalog },
                 .observe => |*observe| {
-                    if (observe.read.stage == .facts and t.job.loan.order == .root) if (observe.read.saved) |*saved| {
-                        const target = saved.target.slice();
-                        if (session_id.valid(target) and !t.lane.readsSession(target[0..session_id.bytes].*)) {
-                            observe.elsewhere = target[0..session_id.bytes].*;
-                            return .{ .done = {} };
-                        }
+                    if (t.job.loan.order == .root) if (observe.read.savedTarget()) |target| if (!t.lane.readsSession(target)) {
+                        observe.elsewhere = target;
+                        return .{ .done = {} };
                     };
                     if (try observe.read.step(t.db.io, r)) return .{ .round = .observe };
                 },
@@ -5357,7 +5350,7 @@ pub const Lane = struct {
         defer lane.inbox.mutex.unlock(lane.host.io);
         const entry = lane.inbox.protected.getPtr(.{ .session = launch.binding.session() }).?;
         std.debug.assert(entry.* == null);
-        lane.admitStanding(&launch);
+        lane.recheckStanding(&launch);
         entry.* = launch;
     }
 
@@ -5410,7 +5403,7 @@ pub const Lane = struct {
         if (successor) |launch| {
             std.debug.assert(std.meta.eql(binding.session(), launch.binding.session()));
             var next = launch;
-            lane.admitStanding(&next);
+            lane.recheckStanding(&next);
             lane.inbox.protected.putAssumeCapacityNoClobber(.{ .session = binding.session() }, next);
         }
     }
@@ -5912,9 +5905,16 @@ pub const Lane = struct {
         return lane.watchHolds(watch, &.{ .control, .message });
     }
 
-    fn admitStanding(lane: *Lane, launch: *Launch) void {
-        if (lane.watchHolds(launch.watch, &.{ .control, .message })) return;
-        launch.recheck = true;
+    fn recheckStanding(lane: *Lane, admitted: ?*Launch) void {
+        if (admitted) |launch| {
+            if (lane.watchHolds(launch.watch, &.{ .control, .message })) return;
+            launch.recheck = true;
+        } else {
+            var permits = lane.inbox.protected.valueIterator();
+            while (permits.next()) |entry| if (entry.*) |*launch| {
+                launch.recheck = true;
+            };
+        }
         lane.inbox.scan = true;
     }
 
@@ -5940,19 +5940,15 @@ pub const Lane = struct {
         const launch = &lane.inbox.protected.getPtr(key).?.*.?;
         if (!launch.accepts(event)) return error.MissingLaunchAuthority;
         const ticket = proof orelse launch.ticket;
-        if (ticket.lane != lane.index or ticket.serial < launch.ticket.serial or db.ticketState(ticket) != .durable or db.ticketState(launch.ticket) != .durable) return error.StoreFenced;
+        if (ticket.lane != lane.index or ticket.serial < launch.ticket.serial) return error.StoreFenced;
+        for ([_]Ticket{ launch.ticket, ticket }) |needed| switch (db.ticketState(needed)) {
+            .durable => {},
+            .pending => return error.LaunchDeferred,
+            .lost, .redone => return error.StoreFenced,
+        };
         if (lane.pendingMutationHeld(binding.session)) return error.LaunchDeferred;
         if (!lane.standingCurrent(launch)) return error.LaunchDeferred;
         return launch;
-    }
-
-    fn invalidateStanding(lane: *Lane) void {
-        if (lane.unit == null) return;
-        lane.inbox.scan = true;
-        var permits = lane.inbox.protected.valueIterator();
-        while (permits.next()) |entry| if (entry.*) |*launch| {
-            launch.recheck = true;
-        };
     }
 
     pub fn changedLaunch(lane: *Lane) ?Launch {
@@ -6588,7 +6584,7 @@ pub const BatchExecutor = struct {
     }
 
     pub fn startRollback(executor: *BatchExecutor, faults: Faults) write_batch.Undo {
-        executor.lane.invalidateStanding();
+        if (executor.lane.unit != null) executor.lane.recheckStanding(null);
         executor.lane.shard.touched.rolledBack();
         return .start(executor, executor.lane.shard.batch, faults.rollback_failure);
     }
