@@ -1,4 +1,4 @@
-"""Run under mysql_native.py run --root ROOT -- python3 THIS --rui-1 BIN --rui-2 BIN --rui-4 BIN."""
+"""Run under mysql_native.py run --root ROOT -- python3 THIS --rui LANES BIN [--rui LANES BIN]."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -34,7 +34,6 @@ FENCES = ("exhaust", "reload-error", "foreign")
 SIBLINGS = ("greeting", "backpressure")
 MULTI = SIBLINGS + ("reload-query", "reload-result")
 MOMENTS = ("before", "commit", "result", "reconnect", "acquire") + RELEASE + FENCES + MULTI
-LANES = (1, 2, 4)
 
 
 class Link:
@@ -456,19 +455,14 @@ def run_case(binary, lanes, moment, certs, url, client, upstream):
         assert not problems, "\n".join(problems)
 
 
-def main():
+def main(client):
     parser = argparse.ArgumentParser(description=__doc__)
-    for lanes in LANES:
-        parser.add_argument(f"--rui-{lanes}", type=Path)
+    parser.add_argument("--rui", nargs=2, action="append", required=True, metavar=("LANES", "BIN"))
     parser.add_argument("--moment", choices=MOMENTS)
     args = parser.parse_args()
-    binaries = [(n, getattr(args, f"rui_{n}")) for n in LANES if getattr(args, f"rui_{n}")]
-    if not binaries:
-        parser.error("supply at least one --rui-N binary")
-    if args.moment in FENCES and not args.rui_1:
-        parser.error("fence cases require --rui-1")
-    if args.moment in MULTI and not (args.rui_2 or args.rui_4):
-        parser.error("multi-lane cases require --rui-2 or --rui-4")
+    binaries = [(int(lanes), Path(binary)) for lanes, binary in args.rui]
+    if args.moment in MULTI and all(lanes == 1 for lanes, _ in binaries):
+        parser.error("this case requires a binary with more than one lane")
     socket_path, password = (os.environ.get(name) for name in live_engines.MYSQL_START[:2])
     if not socket_path or not password:
         assert "mysql" not in os.environ.get(live_engines.REQUIRE, "").split(","), "CI required MySQL but did not supply it"
@@ -484,7 +478,7 @@ def main():
         login = certs / "client.cnf"
         login.touch(mode=0o600)
         login.write_text(f'[client]\nuser=root\npassword="{password}"\nsocket="{socket_path}"\n')
-        client = os.environ.get("RUI_MYSQL_CLIENT") or shlex.join(
+        client = client or shlex.join(
             ["mysql", f"--defaults-extra-file={login}", "--batch", "--skip-column-names"])
         native = f"mysql://root:{password}@localhost/", client, socket_path
         for lanes, binary in binaries:
@@ -506,6 +500,7 @@ def main():
 
 
 if __name__ == "__main__":
+    supplied_client = os.environ.get("RUI_MYSQL_CLIENT")
     host_process.enter()
     with live_engines.mysql_lease(os.environ):
-        main()
+        main(supplied_client)

@@ -463,7 +463,7 @@ pub fn build(b: *std.Build) void {
     settings_step.dependOn(&mysql_settings_integration.step);
     const mysql_loss_integration = screen_module.screenCommand(b, screen, &.{"python3"});
     mysql_loss_integration.addFileArg(b.path("tests/integration/mysql_loss_integration.py"));
-    mysql_loss_integration.addArg(b.fmt("--rui-{d}", .{product.store_lanes.?}));
+    mysql_loss_integration.addArgs(&.{ "--rui", b.fmt("{d}", .{product.store_lanes.?}) });
     mysql_loss_integration.addFileArg(release_safe);
     settings_step.dependOn(&mysql_loss_integration.step);
 
