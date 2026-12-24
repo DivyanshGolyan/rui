@@ -4101,8 +4101,9 @@ test "store.mysql independent lane proves or replaces a ticket on either side of
             state.testing_drop = .before_commit;
             try holdLoss(&unit);
             state.testing_drop = .next_pass;
+            state.testing_hold_recovery = false;
         }
-        try recoverLoss(&unit);
+        while (!unit.advance()) unit.awaitForTesting();
         if (drop == .before_commit) try std.testing.expectEqual(initial + 3, state.testing_shape.reconnects);
         try std.testing.expectEqual(poison, storage.isFenced());
         try std.testing.expect(!storage.redoPending());
