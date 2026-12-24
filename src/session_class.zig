@@ -20,6 +20,7 @@ pub const Facts = struct {
     creator: bool,
     pinned: bool,
     first_message: bool,
+    unreadable: bool = false,
     from_person: bool,
     decidable: bool,
     open: bool,
@@ -54,7 +55,7 @@ pub fn classify(facts: Facts, viewer: Viewer) Class {
         withStop(std.meta.activeTag(state), facts.stop_pending);
     const own: Standing = if (archived) .done else session_work.standing(facts.state.*, facts.decidable);
     const yours = !facts.first_message or facts.from_person;
-    const visible = facts.in_list and viewer.filter.includes(facts.archive) and (facts.creator or facts.pinned or facts.first_message or facts.open);
+    const visible = facts.in_list and viewer.filter.includes(facts.archive) and (facts.creator or facts.pinned or facts.first_message or facts.unreadable or facts.open);
     return .{
         .kind = kind,
         .standing = own,
@@ -170,7 +171,7 @@ const probes = [_]Probe{
 test "SUI-169 a Session's class follows its work, archive state, listing and the viewer's inputs" {
     var cases: usize = 0;
     for (probes) |probe| for (std.enums.values(session_archive.State)) |archive| for (std.enums.values(session_archive.Filter)) |filter| {
-        for (0..1 << 7) |bits| {
+        for (0..1 << 8) |bits| {
             const in_list = bits & 1 != 0;
             const creator = bits & 2 != 0;
             const pinned = bits & 4 != 0;
@@ -178,9 +179,10 @@ test "SUI-169 a Session's class follows its work, archive state, listing and the
             const from_person = bits & 16 != 0;
             const decidable = bits & 32 != 0;
             const open = bits & 64 != 0;
+            const unreadable = bits & 128 != 0;
             for ([_]bool{ false, true }) |stop_pending| {
                 for ([_]u64{ 1_000, 5_000 }) |now_ms| {
-                    const facts: Facts = .{ .state = &probe.work, .archive = archive, .in_list = in_list, .creator = creator, .pinned = pinned, .first_message = first_message, .from_person = from_person, .decidable = decidable, .open = open, .stop_pending = stop_pending, .provider = null, .model = "" };
+                    const facts: Facts = .{ .state = &probe.work, .archive = archive, .in_list = in_list, .creator = creator, .pinned = pinned, .first_message = first_message, .unreadable = unreadable, .from_person = from_person, .decidable = decidable, .open = open, .stop_pending = stop_pending, .provider = null, .model = "" };
                     const got = classify(facts, .{ .filter = filter, .now_ms = now_ms });
                     const archived = archive == .archived;
                     const due = probe.work == .retrying and now_ms >= probe.work.retrying.due_at_ms;
@@ -194,7 +196,7 @@ test "SUI-169 a Session's class follows its work, archive state, listing and the
                     const expected_yours = !first_message or from_person;
                     try std.testing.expectEqual(expected_kind, got.kind);
                     try std.testing.expectEqual(expected_standing, got.standing);
-                    try std.testing.expectEqual(listed and (creator or pinned or first_message or open), got.visible);
+                    try std.testing.expectEqual(listed and (creator or pinned or first_message or unreadable or open), got.visible);
                     try std.testing.expectEqual(expected_yours, got.yours);
                     try std.testing.expectEqual(!expected_yours and expected_standing != .needs_you and expected_standing != .failed, got.quiet);
 
@@ -211,7 +213,7 @@ test "SUI-169 a Session's class follows its work, archive state, listing and the
             }
         }
     };
-    try std.testing.expectEqual(probes.len * 3 * 3 * 128 * 2 * 2, cases);
+    try std.testing.expectEqual(probes.len * 3 * 3 * 256 * 2 * 2, cases);
 }
 
 fn testRows(facts: *const []const Facts) Rows {

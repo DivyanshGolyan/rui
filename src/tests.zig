@@ -187,6 +187,7 @@ test {
     _ = @import("creation_receipt_wire.zig");
     _ = @import("protocol_reply.zig");
     _ = @import("protocol_reply_store_tests.zig");
+    _ = @import("session_list_reply_store_tests.zig");
     _ = @import("caller_rejection.zig");
     _ = @import("platform.zig");
     _ = @import("runtime_directory.zig");

@@ -4,9 +4,10 @@ const turn_policy = @import("turn_policy.zig");
 const transport_policy = @import("transport_policy.zig");
 const retry_policy = @import("retry_policy.zig");
 const marks = @import("marks.zig");
+const tool_presentation = @import("tool_presentation.zig");
 
 pub const max_code_bytes = 96;
-pub const max_description_bytes = @import("tool_presentation.zig").max_description_bytes;
+pub const max_description_bytes = tool_presentation.max_description_bytes;
 
 pub const max_retried_attempt = retry_policy.maximum_attempts - 1;
 
@@ -85,6 +86,28 @@ pub const WorkState = union(Kind) {
         return switch (self) {
             inline else => |value| value.since,
         };
+    }
+
+    pub fn valid(self: WorkState) bool {
+        if (!validNumber(self.since())) return false;
+        return switch (self) {
+            .retrying => |held| validNumber(held.due_at_ms) and validCode(held.cause.slice()) and validNumber(held.attempt) and !retry_policy.isFinal(held.attempt),
+            .bash => |bash| validNumber(bash.running) and bash.approvals <= max_number and (bash.call orelse 0) <= max_number and
+                (if (bash.description) |*text| tool_presentation.ToolPresentation.validDescription(text.slice()) else true),
+            .failed => |failed| validCode(failed.code.slice()) and
+                (if (failed.resets_at) |at| validNumber(at) and transport_policy.Quota.ofFailureCode(failed.code.slice()) != null else true),
+            .idle, .pending, .working, .approval, .stopping, .finished, .stopped => true,
+        };
+    }
+
+    const max_number: u64 = std.math.maxInt(i64);
+
+    fn validNumber(value: u64) bool {
+        return value != 0 and value <= max_number;
+    }
+
+    fn validCode(code: []const u8) bool {
+        return code.len != 0 and code.len <= max_code_bytes and std.unicode.utf8ValidateSlice(code);
     }
 
     pub fn asOf(self: WorkState, now_ms: u64) WorkState {

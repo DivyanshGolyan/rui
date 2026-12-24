@@ -2266,7 +2266,7 @@ test "store.mysql cross home overlapping lists release markers before a visitor 
     try std.testing.expect(!db.isFenced());
 }
 
-test "store.mysql cross home list of a damaged row fences the Store before the visitor starts" {
+test "store.mysql cross home list of a damaged row leaves that chat out and keeps the Store open" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     for ([_]bool{ false, true }) |archived| {
         var tmp = std.testing.tmpDir(.{});
@@ -2282,7 +2282,10 @@ test "store.mysql cross home list of a damaged row fences the Store before the v
             try archive.session.set(session.slice());
             try std.testing.expect(db.archiveSession(&archive, .{}) == .accepted);
         }
-        try testing.exec(&db, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM admission WHERE command_key='list-damaged-message')", .{});
+        if (archived)
+            try testing.handDelete(&db, "DELETE FROM command WHERE command_seq=(SELECT archive_seq FROM session WHERE session_ref=?1)", .{session.slice()})
+        else
+            try testing.handDelete(&db, "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1", .{session.slice()});
         var homes: Independent = .{};
         homes.attach(&db);
         defer homes.detach();
@@ -2299,9 +2302,10 @@ test "store.mysql cross home list of a damaged row fences the Store before the v
                 while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
             };
         }
-        try std.testing.expectError(error.CorruptStore, listing.result);
-        try std.testing.expectEqual(0, listing.heads);
-        try std.testing.expect(db.isFenced());
+        try listing.result;
+        try std.testing.expectEqual(1, listing.heads);
+        try std.testing.expectEqual(0, listing.rows);
+        try std.testing.expect(!db.isFenced());
     }
 }
 

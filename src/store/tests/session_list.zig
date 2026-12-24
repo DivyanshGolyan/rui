@@ -2,6 +2,7 @@ const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
 const change_ring = @import("../../change_ring.zig");
+const session_list = @import("../../session_list.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const reads_domain = @import("../domain/reads.zig");
@@ -67,7 +68,7 @@ test "Session list pages accepted creation order with exact workspace and fixed 
             var token: [protocol.SinceToken.max_bytes]u8 = undefined;
             const since = (protocol.SinceToken{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) }).format(&token);
             var expected_empty: [256]u8 = undefined;
-            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected_empty, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[],\"delta\":\"full\",\"since\":\"{s}\",\"next\":null}}", .{since}), empty);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected_empty, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[],\"left_out\":[],\"delta\":\"full\",\"since\":\"{s}\",\"next\":null}}", .{since}), empty);
             try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 
             var ids: [10]protocol.Bounded(protocol.max_session_bytes) = undefined;
@@ -147,7 +148,7 @@ test "Session list pages accepted creation order with exact workspace and fixed 
     }.run);
 }
 
-test "retry crossings skip missing Session state and publish only the healthy deadline" {
+test "retry crossings publish the deadline of every chat the list can show, also one that lost its Session state" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -165,11 +166,12 @@ test "retry crossings skip missing Session state and publish only the healthy de
             }
             try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
             const baseline = try storage.publishRetryCrossings(0, 0);
-            try std.testing.expectEqual(2, baseline.next);
-            const skipped = try storage.publishRetryCrossings(0, 1);
-            try std.testing.expectEqual(baseline.generation, skipped.generation);
+            try std.testing.expectEqual(1, baseline.next);
+            const first = try storage.publishRetryCrossings(0, 1);
+            try std.testing.expectEqual(baseline.generation + 1, first.generation);
+            try std.testing.expectEqual(2, first.next);
             const crossing = try storage.publishRetryCrossings(1, 2);
-            try std.testing.expectEqual(baseline.generation + 1, crossing.generation);
+            try std.testing.expectEqual(first.generation + 1, crossing.generation);
             try std.testing.expectEqual(null, crossing.next);
         }
     }.run);
@@ -1182,7 +1184,7 @@ test "Session list changed page round budget holds for a changed root with sixte
     }.run);
 }
 
-test "Session list refuses a creator cycle under a page root" {
+test "Session list shows every chat of a creator cycle" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1198,13 +1200,13 @@ test "Session list refuses a creator cycle under a page root" {
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ healthy.slice(), child.slice() });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ right.slice(), left.slice() });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ left.slice(), right.slice() });
-            var used = std.atomic.Value(u64).init(0);
-            try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 6));
+            const listing = try TestingListing.read(&storage, &tmp, .{});
+            try std.testing.expectEqual(@as(usize, 4), listing.count);
         }
     }.run);
 }
 
-test "Session list changed page refuses a creator cycle among batched seeds beside a healthy chain" {
+test "Session list refresh answers in full when a changed chat is in a creator cycle" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1223,8 +1225,9 @@ test "Session list changed page refuses a creator cycle among batched seeds besi
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &root, &child });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &right, &left });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &left, &right });
-            var used = std.atomic.Value(u64).init(0);
-            try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{ .since = since }, &used, 6));
+            const listing = try TestingListing.read(&storage, &tmp, .{ .since = since });
+            try std.testing.expectEqual(protocol.ListDelta.full, listing.delta);
+            try std.testing.expectEqual(@as(usize, 4), listing.count);
         }
 
         fn configure(store: *Store, key: []const u8, place: []const u8) !change_ring.Id {
@@ -1453,8 +1456,8 @@ test "SL-3: Session list dates meaningful work transitions" {
             try answerTestTurn(&store, &tmp, session.slice(), "sl3-missing-first", &answer);
             try answerTestTurn(&store, &tmp, session.slice(), "sl3-missing-latest", &answer);
             try store_testing.exec(&store, "DELETE FROM conversation_entry WHERE source_admission_id=(SELECT first_admission_id FROM turn WHERE session_ref=?1 ORDER BY turn_id DESC LIMIT 1)", .{session.slice()});
-            var used = std.atomic.Value(u64).init(0);
-            try std.testing.expectError(error.CorruptStore, testingSessionList(&store, &tmp, .{}, &used, 5));
+            const listing = try TestingListing.read(&store, &tmp, .{});
+            try std.testing.expectEqual(@as(usize, 0), listing.count);
         }
     }.run);
 }
@@ -2079,6 +2082,30 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             var stop = try completeSessionStop("sl8-parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             return parent;
+        }
+    }.run);
+}
+
+test "a session list keeps a healthy parent of a damaged child" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "damaged-parent");
+            var key: [32]u8 = undefined;
+            for (1..protocol.session_list_page_size) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "damaged-filler-{d}", .{index}));
+            const child = try configureTestSession(&storage, "damaged-child");
+            try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try submitTestMessage(&storage, &tmp, "damaged-child-input", "damaged-child-message", child.slice(), "q");
+            _ = (try storage.admitModelAttempt(.message, .{})).?;
+            try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{child.slice()});
+            const listing = try TestingListing.read(&storage, &tmp, .{});
+            try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
+            try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
         }
     }.run);
 }

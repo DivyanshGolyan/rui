@@ -8,6 +8,7 @@ const Store = store_core.Store;
 const reads_domain = @import("../domain/reads.zig");
 const report_domain = @import("../domain/report.zig");
 const session_list_read_domain = @import("../domain/session_list_read.zig");
+const session_list = @import("../../session_list.zig");
 const session_list_reply = @import("../../session_list_reply.zig");
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
@@ -334,6 +335,13 @@ test "a list row whose settings read fails answers SessionReadFailed" {
     try expectListStepFailure(listStatementForTesting(error.SessionReadFailed, "SELECT session.session_ref,session.archive_seq,session.parent_ref"), error.SessionReadFailed, .queued);
 }
 
+fn expectOnlyLeftOut(listed: []const u8, reference: []const u8) !void {
+    var buffer: [64]u8 = undefined;
+    const named = try std.fmt.bufPrint(&buffer, "\"left_out\":[\"{s}\"]", .{reference});
+    try std.testing.expect(std.mem.indexOf(u8, listed, named) != null);
+    try std.testing.expectEqual(1, std.mem.count(u8, listed, reference));
+}
+
 test "a list page whose settings read fails reports SessionReadFailed before any row renders" {
     for ([_]bool{ false, true }) |armed| {
         var tmp = std.testing.tmpDir(.{});
@@ -348,7 +356,9 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{second.slice()});
         var used = std.atomic.Value(u64).init(0);
         if (!armed) {
-            try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 4));
+            const listed = try testingSessionList(&storage, &tmp, .{}, &used, 4);
+            defer std.testing.allocator.free(listed);
+            try expectOnlyLeftOut(listed, second.slice());
             continue;
         }
         var fault: TestingStatementFault = .{ .sql = listStatementForTesting(error.SessionReadFailed, "SELECT session.session_ref,session.archive_seq,session.parent_ref") };
@@ -359,7 +369,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
     }
 }
 
-test "a list row whose first Message's content is private is CorruptStore" {
+test "a list leaves out a chat whose first Message's content is private" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -370,7 +380,9 @@ test "a list row whose first Message's content is private is CorruptStore" {
     _ = (try storage.admitNextModelAttempt(.{})).?;
     try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{session.slice()});
     var used = std.atomic.Value(u64).init(0);
-    try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 5));
+    const listed = try testingSessionList(&storage, &tmp, .{}, &used, 5);
+    defer std.testing.allocator.free(listed);
+    try expectOnlyLeftOut(listed, session.slice());
 }
 
 test "a list page of mixed work takes its deepest row's rounds, and one pass per round" {
@@ -860,4 +872,23 @@ test "the creator subtree plans its descendants' work as keyed searches" {
         if (std.mem.indexOf(u8, detail, "TEMP B-TREE") != null) temp_sorts += 1;
     }
     try std.testing.expectEqual(@as(usize, 3), temp_sorts);
+}
+
+test "a session list leaves out a child with a malformed timestamp, not its healthy parent on an earlier page" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const parent = try configureTestSession(&storage, "malformed-parent");
+    var key: [32]u8 = undefined;
+    for (1..protocol.session_list_page_size) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "malformed-filler-{d}", .{index}));
+    const child = try configureTestSession(&storage, "malformed-child");
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET created_at=0 WHERE session_ref=?1", .{child.slice()});
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
+    const listing = try TestingListing.read(&storage, &tmp, .{});
+    try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
+    try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
 }
