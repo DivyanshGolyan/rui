@@ -82,6 +82,27 @@ def fork(api, repo, head, base):
     return sha
 
 
+def same_diff(before, after):
+    def changes(files):
+        result = {}
+        for file in files:
+            patch = file.get("patch")
+            if patch is None:
+                change = file["sha"]
+            else:
+                change = ["@@" if line.startswith("@@") else line for line in patch.split("\n")]
+                if sum(line.startswith(("+", "-")) for line in change) != file["additions"] + file["deletions"]:
+                    return None
+            result[file["filename"]] = (file.get("previous_filename"), file["status"], change)
+        return result
+
+    # GitHub: a comparison lists at most 300 files, so a full list may be cut off.
+    if not before or max(len(before), len(after)) >= 300:
+        return False
+    reviewed = changes(before)
+    return reviewed is not None and reviewed == changes(after)
+
+
 def same_change(api, repo, reviewed, head, base):
     if reviewed == head:
         return True
@@ -96,7 +117,10 @@ def same_change(api, repo, reviewed, head, base):
             raise ValueError("incomplete review comparison")
         return tree, fork
 
-    return endpoints(reviewed) == endpoints(head)
+    def diff(commit):
+        return api("GET", f"repos/{repo}/compare/{base}...{commit}?per_page=1")["files"]
+
+    return endpoints(reviewed) == endpoints(head) or same_diff(diff(reviewed), diff(head))
 
 
 def rerolled(prior, verdict, head):

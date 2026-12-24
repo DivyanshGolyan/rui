@@ -74,6 +74,11 @@ def summary(sha, findings=False):
             "body": f'<!-- codex-review-state:v1 {json.dumps(state)} -->\n**Code Review** <relative-time datetime="{WHEN}">'}
 
 
+def changed(filename="src/server.zig", patch="@@ -1,2 +1,2 @@ fn a() void {\n keep\n-old\n+new", sha="1" * 40, **fields):
+    file = {"filename": filename, "status": "modified", "sha": sha, "additions": 1, "deletions": 1, **fields}
+    return file if patch is None else dict(file, patch=patch)
+
+
 def posted(head, when, findings=False, **fields):
     state = {"commit_sha": head, "has_unresolved_findings": findings, **fields}
     reasons = "\n### Reasons\nThe caller handles it.\n\n---\nfooter" if fields.get("answered") else ""
@@ -91,6 +96,7 @@ class CoverageTest(unittest.TestCase):
         self.forks = {}
         self.compared = []
         self.files = [{"filename": "src/server.zig"}]
+        self.diffs = {}
 
     def api(self, method, path, fields=()):
         if path == "graphql":
@@ -108,7 +114,10 @@ class CoverageTest(unittest.TestCase):
             self.compared.append((left, right))
             fork = {OLD_BASE: BASE, GONE_BASE: GONE_BASE, BASE: self.forks.get(left, BASE)}.get(right, left)
             tree = self.tree if left == HEAD else TREE
-            return {"status": "identical" if left == right else self.status, "merge_base_commit": {"sha": fork},
+            commit_tree = self.tree if right == HEAD else TREE
+            diff = [changed(patch=f"@@ -1 +1 @@\n-{self.forks.get(right, BASE)}\n+{commit_tree}")]
+            return {"files": self.diffs.get(right, diff),
+                    "status": "identical" if left == right else self.status, "merge_base_commit": {"sha": fork},
                     "base_commit": {"sha": left, "commit": {"tree": {"sha": tree}}}}
         self.fail(path)
 
@@ -143,6 +152,46 @@ class CoverageTest(unittest.TestCase):
                 setattr(self, field, value)
                 self.assertIn("review", self.reason())
                 setattr(self, field, old)
+
+    def test_merging_main_keeps_a_review_only_while_the_prs_own_change_is_the_same(self):
+        one = changed()
+        shifted = changed(patch="@@ -9,2 +9,2 @@ fn b() void {\n keep\n-old\n+new", sha="2" * 40)
+        binary = changed("logo.png", None, additions=0, deletions=0)
+        other = changed("src/other.zig")
+        renamed = changed(status="renamed", previous_filename="src/a.zig")
+        many = [changed(f"src/{index}.zig") for index in range(300)]
+        self.tree = "e" * 40
+        self.forks = {HEAD: "9" * 40}
+        for name, before, after, accepted in (
+            ("shifted hunks", [one], [shifted], True),
+            ("another order", [one, other], [other, shifted], True),
+            ("edited line", [one], [changed(patch=one["patch"] + "er", sha="2" * 40)], False),
+            ("edited context", [one], [changed(patch=one["patch"].replace("keep", "kept"), sha="2" * 40)], False),
+            ("same blob, another diff", [one], [changed(patch=one["patch"].replace("-old", "-from main"))], False),
+            ("added file", [one], [one, other], False),
+            ("removed file", [one, other], [one], False),
+            ("another filename", [one], [other], False),
+            ("another rename source", [renamed], [dict(renamed, previous_filename="src/b.zig")], False),
+            ("another status", [one], [dict(one, status="added")], False),
+            ("same binary", [binary], [binary], True),
+            ("another binary", [binary], [dict(binary, sha="2" * 40)], False),
+            ("patch gone", [one], [changed(patch=None)], False),
+            ("truncated patch", [dict(one, additions=2)], [dict(one, additions=2)], False),
+            ("299 files", many[1:], many[1:], True),
+            ("300 files", many, many, False),
+            ("empty", [], [], False),
+        ):
+            with self.subTest(name):
+                self.diffs = {REVIEWED: before, HEAD: after}
+                self.assertEqual(self.reason() is None, accepted, self.reason())
+        self.diffs = {REVIEWED: [one], HEAD: [shifted]}
+        self.status = "diverged"
+        self.assertIn("does not cover", self.reason())
+        self.status = "ahead"
+        for key in ("filename", "status", "additions", "deletions"):
+            with self.subTest(missing=key):
+                self.diffs = {REVIEWED: [one], HEAD: [{k: v for k, v in one.items() if k != key}]}
+                self.assertIn("could not verify", self.reason())
 
     def test_the_latest_base_change_query_covers_manual_and_automatic_retargets_and_forced_updates(self):
         query = " ".join(merge_review.CONTEXT.split())
