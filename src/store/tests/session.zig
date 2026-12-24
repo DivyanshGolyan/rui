@@ -79,7 +79,7 @@ test "Store allocates six character IDs atomically retries collisions and replay
             const current = (try store_core.readSessionForTesting(&storage, a.session.slice())).?;
             try insertSessionForTesting(&storage, &current, "k7m2qz");
             for ([_]*const [protocol.session_id_bytes]u8{ "K7m2qx", "k7m2qi", "k7m\x00qx" }) |invalid| {
-                try std.testing.expectError(error.StatementFailed, insertSessionForTesting(&storage, &current, invalid));
+                try std.testing.expectError(error.ValueRefused, insertSessionForTesting(&storage, &current, invalid));
             }
             var unknown = try completeConfiguration("unknown-update", "k7m2qx", workspace, "model-c");
             try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_session, (try storage.configure(&unknown, .{})).rejected.code);

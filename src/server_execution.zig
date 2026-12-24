@@ -1272,7 +1272,7 @@ const CoreCall = struct {
         if (offset == call.bytes.len) return home.executeCore(native);
         if (offset == 0) {
             call.reader = @as(store_module.ContentReader, undefined);
-            call.reader.?.open(native.run.shared.store.locate(unit.lane, call.input.arguments));
+            call.reader.?.openReply(native.run.shared.store.locate(unit.lane, call.input.arguments), false);
         }
         try call.window(unit, offset);
     }
@@ -2112,7 +2112,10 @@ const Home = struct {
                         try call.resumeTranscript(run, unit, completed);
                         return home.park();
                     }
-                    try a.result;
+                    a.result catch |err| {
+                        if (!lane.leaveOutDamaged(call.input.binding.session, err, "core call arguments")) return err;
+                        return home.clearCore();
+                    };
                     const offset: usize = @intCast(a.start + a.length);
                     return call.advanceArguments(native, home, offset);
                 }

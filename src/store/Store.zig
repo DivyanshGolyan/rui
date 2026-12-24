@@ -6369,7 +6369,7 @@ pub const CorpusVisit = enum {
             return switch (err) {
                 error.CorpusWitnessRead => .visited,
                 error.CorpusQuantum => .unfinished,
-                error.CorruptStore, error.ContentNotFound, error.RangeOutOfBounds => .damaged,
+                error.CorruptStore, error.ContentNotFound, error.RangeOutOfBounds, error.ValueRefused => .damaged,
                 error.InvalidCorpusProgress => .foreign_progress,
                 else => if (Ordinary.contains(EngineFailure, err)) err else .damaged,
             };
@@ -6383,8 +6383,8 @@ pub fn unsavedFailure(err: anyerror) anyerror {
 
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
-        error.CorruptStore, error.SessionDamaged => true,
-        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts, error.SessionPositionExhausted => !Ordinary.contains(Expected, err),
+        error.CorruptStore, error.SessionDamaged, error.ValueRefused => true,
+        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts, error.IntegerOutOfRange, error.SessionPositionExhausted => !Ordinary.contains(Expected, err),
         else => false,
     };
 }
