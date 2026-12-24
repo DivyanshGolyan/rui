@@ -28,10 +28,11 @@ def evaluate(engine, output, statements, allowed):
             size, fixture, name = line.partition('CASE ')[2].split(maxsplit=2)
         elif line.startswith('W '):
             _, key, steps, rows = line.split()
-            if key in statements:
-                pair = calls.setdefault((key, fixture, name), {})
-                rate = int(steps) / max(1, int(rows))
-                pair[size] = max(pair.get(size, ()), (rate, f'{steps}/{rows}'))
+            if key not in statements:
+                raise ValueError(f'{name} ran statement {key}, which the test-store binary does not list')
+            pair = calls.setdefault((key, fixture, name), {})
+            rate = int(steps) / max(1, int(rows))
+            pair[size] = max(pair.get(size, ()), (rate, f'{steps}/{rows}'))
     covered, found = {}, {}
     for (key, fixture, name), pair in calls.items():
         if len(pair) != 2:

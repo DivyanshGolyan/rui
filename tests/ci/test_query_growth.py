@@ -28,6 +28,11 @@ class QueryGrowthTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate('sqlite', 'CASE 32 waiting A\nW abc 1 1', {'abc': 'SELECT x'}, {})
 
+    def test_a_measured_statement_missing_from_the_binary_fails(self):
+        with self.assertRaisesRegex(ValueError, 'A ran statement def'):
+            evaluate('sqlite', 'CASE 32 waiting A\nW abc 1 1\nW def 20 1\nCASE 512 waiting A\nW abc 1 1\nW def 5000 1',
+                     {'abc': 'UPDATE x'}, {})
+
     def test_the_list_only_shrinks_and_follows_edited_sql(self):
         old = 'sqlite abc mixed 200 #555'
         self.assertEqual({'sqlite def mixed': 200}, limits(['sqlite def mixed 200 #555'], old))

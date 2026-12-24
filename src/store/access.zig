@@ -1564,7 +1564,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn queueStatement(a: *Self, comptime S: type, args: anytype, runner: Runner, target: @FieldType(Queued, "target")) bool {
-            if (comptime @import("builtin").is_test and (path == .loop or S.kind == .read)) _ = @import("work_meter.zig").Inventory(S.text);
+            if (@import("builtin").is_test) _ = @import("work_meter.zig").Inventory(S.text);
             if (comptime path == .loop and !@import("builtin").is_test) if (comptime rsql.loopError(S)) |message| @compileError(message);
             if (comptime S.kind == .write) a.checkOwners(S, args);
             a.ensureOpen();
