@@ -132,11 +132,11 @@ fn queueBatch(reader: anytype, into: *Batch, heads: bool, actions: bool) void {
     const args = named(into.sessions);
     if (heads) {
         for (into.found) |*found| found.* = .{};
-        reader.readEach(session_heads, args, batch, into.heads.open(into));
+        reader.readEach(session_heads, args, batch, into);
     }
     if (!actions) return;
-    reader.readEach(unstarted_calls, args, std.math.maxInt(u64), into.calls.open(into));
-    reader.readEach(undecided_approvals, args, std.math.maxInt(u64), into.approvals.open(into));
+    reader.readEach(unstarted_calls, args, std.math.maxInt(u64), into);
+    reader.readEach(undecided_approvals, args, std.math.maxInt(u64), into);
 }
 
 fn mayHaveActions(known: []const change_ring.Actions) bool {
@@ -167,51 +167,24 @@ pub fn reportLeftOut(operation: []const u8, session: *const change_ring.Id, caus
     stderr.print("rui: {s} left out damaged Session {s}: {s}\n", .{ operation, session, @errorName(cause) });
 }
 
-fn BatchRows(comptime Read: type) type {
-    return struct {
-        into: *Batch,
-        decoded: Read,
-
-        fn open(rows: *@This(), into: *Batch) *@This() {
-            rows.into = into;
-            rows.decoded.session_ref.len = 0;
-            return rows;
-        }
-
-        pub fn unreadable(rows: *@This()) bool {
-            if (rows.into.foundOf(rows.decoded.session_ref.slice())) |found| found.damaged = true;
-            rows.decoded.session_ref.len = 0;
-            return true;
-        }
-
-        pub fn visit(rows: *@This(), row: *const Read) bool {
-            rows.into.take(row);
-            rows.decoded.session_ref.len = 0;
-            return true;
-        }
-    };
-}
-
 const Batch = struct {
     sessions: []const change_ring.Id,
     found: []Found,
-    heads: BatchRows(HeadRow) = undefined,
-    calls: BatchRows(CallRow) = undefined,
-    approvals: BatchRows(ApprovalRow) = undefined,
 
-    fn foundOf(into: *Batch, ref: []const u8) ?*Found {
-        for (into.sessions, into.found) |*session, *place| if (std.mem.eql(u8, session, ref)) return place;
-        return null;
+    pub fn unreadable(_: *Batch) bool {
+        return true;
     }
 
-    fn take(into: *Batch, row: anytype) void {
-        const found = into.foundOf(row.session_ref.slice()) orelse return;
+    pub fn visit(into: *Batch, row: anytype) bool {
+        const found = for (into.sessions, into.found) |*session, *place| {
+            if (std.mem.eql(u8, session, row.session_ref.slice())) break place;
+        } else return true;
         switch (@TypeOf(row.*)) {
             HeadRow => {
                 found.provider = row.provider;
                 const head = row.stored() orelse {
                     found.damaged = true;
-                    return;
+                    return true;
                 };
                 found.session = row.session(head);
             },
@@ -235,6 +208,7 @@ const Batch = struct {
             }),
             else => @compileError("a batch reads no " ++ @typeName(@TypeOf(row.*))),
         }
+        return true;
     }
 };
 
