@@ -2773,6 +2773,42 @@ test "store.mysql cross home child creation retains its key through commit loss 
     }
 }
 
+test "independent mail lanes leave out a damaged recipient and deliver to the others" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    inline for (.{
+        "UPDATE session SET provider='' WHERE session_ref=?1",
+        "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
+        "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1",
+    }) |damage| {
+        errdefer std.debug.print("damage: {s}\n", .{damage});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db: Store = undefined;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        defer db.close() catch unreachable;
+        const from = try peerOnHome(&db, 0, 2, "sender");
+        const damaged = try testing.configureTestSessionHomedOn(&db, 1, 2, "damaged");
+        const healthy = try testing.configureTestSessionHomedOn(&db, 1, 2, "healthy");
+        const first = try fixtures.proposeMessageAgentCalls(&db, &tmp, from.slice(), &.{
+            .{ .id = damaged.slice(), .text = "one" },
+            .{ .id = healthy.slice(), .text = "two" },
+        });
+        try std.testing.expect(try db.sendAgentMessage(first, damaged.slice(), .{}) == .queued);
+        _ = try sendNext(&db);
+        try testing.handDelete(&db, damage, .{damaged.slice()});
+        var homes: Independent = .{};
+        homes.attach(&db);
+        {
+            defer homes.detach();
+            var sweeps: usize = 0;
+            while (try homes.sweep()) : (sweeps += 1) try std.testing.expect(sweeps < 1000);
+        }
+        try std.testing.expect(!db.isFenced());
+        try std.testing.expectEqual(1, (try db.inspectSessionForTesting(healthy.slice())).pending_messages);
+        try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
+    }
+}
+
 fn creationClaim(kind: Kind, drop: MailDrop) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
