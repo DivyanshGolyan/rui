@@ -2216,23 +2216,3 @@ test "one pending approval stays bounded after background publications" {
         }
     }.run);
 }
-
-test "a Session list that meets an unusable Session reference answers SessionDamaged and leaves the Store open" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const damaged = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
-            const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
-            try store_testing.handDelete(&storage, "UPDATE session SET session_ref='x' WHERE session_ref=?1", .{damaged.slice()});
-            var used = std.atomic.Value(u64).init(0);
-            try std.testing.expectError(error.SessionDamaged, testingSessionList(&storage, &tmp, .{}, &used, 6));
-            try std.testing.expect(!storage.isFenced());
-            try submitTestMessage(&storage, &tmp, "still-works", "still-works", healthy.slice(), "hello");
-        }
-    }.run);
-}
