@@ -34,10 +34,10 @@ const Handles = struct {
     fn next(self: *Handles, r: anytype, req: *const codec.FrozenCreation) !bool {
         if (self.keys.count == 0) {
             const s = &req.settings;
-            for ([_]?i64{ s.instructions_id, s.output_schema_id, s.compaction_instructions_id, s.metadata_id }) |maybe| {
+            for ([_]?u64{ s.instructions_id, s.output_schema_id, s.compaction_instructions_id, s.metadata_id }) |maybe| {
                 const id = maybe orelse continue;
-                if (id <= 0) return error.CorruptStore;
-                self.add(@intCast(id), true, null);
+                if (id == 0) return error.CorruptStore;
+                self.add(id, true, null);
             }
             if (req.catalog) |entry| {
                 self.add(entry.catalog_content_id, false, null);

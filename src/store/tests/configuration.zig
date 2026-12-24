@@ -27,6 +27,30 @@ const testingContent = shared_fixtures.testingContent;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
+test "a negative content id in saved settings reads as damage" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            inline for (.{
+                "UPDATE session SET instructions_content_id=-1 WHERE session_ref=?1",
+                "UPDATE session SET output_schema_content_id=-1 WHERE session_ref=?1",
+                "UPDATE session_revision SET compaction_instructions_content_id=-1 WHERE session_ref=?1",
+                "UPDATE session_revision SET metadata_content_id=-1 WHERE session_ref=?1",
+            }) |damage| {
+                errdefer std.debug.print("damage: {s}\n", .{damage});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "damaged");
+                try store_testing.handDelete(&storage, damage, .{session.slice()});
+                try std.testing.expectError(error.CorruptStore, store_core.readSessionForTesting(&storage, session.slice()));
+            }
+        }
+    }.run);
+}
+
 test "Store admits a wire configuration with schema and app tools between other content ranges" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1166,8 +1190,8 @@ test "configuration planning preserves sparse defaults and rejection precedence"
         try std.testing.expectEqualStrings(case.expected_model, next.model.slice());
         try std.testing.expectEqual(case.expected_permission, next.permission_mode);
         try std.testing.expectEqual(case.expected_revision, next.revision);
-        try std.testing.expectEqual(@as(?i64, if (case.created) null else 11), next.instructions_id);
-        try std.testing.expectEqual(@as(?i64, if (case.created) null else 12), next.output_schema_id);
+        try std.testing.expectEqual(@as(?u64, if (case.created) null else 11), next.instructions_id);
+        try std.testing.expectEqual(@as(?u64, if (case.created) null else 12), next.output_schema_id);
     }
 }
 
@@ -1964,7 +1988,7 @@ test "Store failure diagnostics retain stage and error without changing replies 
         }
     };
     for ([_]bool{ false, true }) |suppressed| {
-        for ([_]enum { configure, batch }{ .configure, .batch }) |stage| {
+        for ([_]enum { configure, rollback, batch }{ .configure, .rollback, .batch }) |stage| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1986,6 +2010,7 @@ test "Store failure diagnostics retain stage and error without changing replies 
 
             const reply = switch (stage) {
                 .configure => try storage.configure(&command, .{ .before_commit = true }),
+                .rollback => try storage.configure(&command, .{ .before_commit = true, .rollback_failure = true }),
                 .batch => storage.queue().write(FailedBatch.run, storage.testingLane(), .{accepted.?}),
             };
             try std.testing.expect(reply == .infrastructure_failure);
@@ -1993,11 +2018,12 @@ test "Store failure diagnostics retain stage and error without changing replies 
             try std.testing.expect(storage.testingLane().shard.batch == .none);
             try std.testing.expectEqual(@as(usize, 0), storage.testingLane().shard.transaction.admitted_len);
             try std.testing.expectEqual(@as(u64, 0), storage.testingLane().shard.transaction.second);
-            try std.testing.expect(!store_testing.engineOf(storage.testingLane()).inTransaction());
-            var bytes: [256]u8 = undefined;
+            try std.testing.expectEqual(stage == .rollback, store_testing.engineOf(storage.testingLane()).inTransaction());
+            var bytes: [512]u8 = undefined;
             const count = try output.readPositional(std.testing.io, &.{&bytes}, 0);
             const expected = if (suppressed) "" else switch (stage) {
                 .configure => "rui: Store configure transition failed: InjectedCommitFailure\n",
+                .rollback => "rui: Store rollback failed: InjectedRollbackFailure\nrui: Store work before the failed rollback ended with: InjectedCommitFailure\nrui: Store rollback failed: BatchAlreadyLost\nrui: Store batch commit failed: CanonicalRollbackFailed\nrui: Store configure transition failed: CanonicalRollbackFailed\n",
                 .batch => "rui: Store batch commit failed: CanonicalRollbackFailed\n",
             };
             try std.testing.expectEqualStrings(expected, bytes[0..count]);

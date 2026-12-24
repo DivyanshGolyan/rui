@@ -2408,7 +2408,18 @@ test "store.mysql live a refusal after writes inside a held group rolls the grou
     try storage.queue().write(insertHeld, storage.testingLane(), .{9000500});
     try std.testing.expect(engineOf(storage.testingLane()).mysql.inTransaction());
     try storage.queue().write(insertHeld, storage.testingLane(), .{9000501});
-    if (storage.queue().write(insertRefused, storage.testingLane(), .{ 9000502, 9000599 })) |_| return error.TestUnexpectedResult else |_| {}
+    const output = try tmp.dir.createFile(std.testing.io, "diagnostic", .{ .read = true });
+    defer output.close(std.testing.io);
+    {
+        const saved = std.c.dup(2);
+        if (saved < 0) return error.SystemResources;
+        defer _ = std.c.close(saved);
+        if (std.c.dup2(output.handle, 2) < 0) return error.SystemResources;
+        defer std.debug.assert(std.c.dup2(saved, 2) >= 0);
+        if (storage.queue().write(insertRefused, storage.testingLane(), .{ 9000502, 9000599 })) |_| return error.TestUnexpectedResult else |_| {}
+    }
+    var printed: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("rui: a write failed inside a pass's group; the group was rolled back and its chats are redone from the Store one by one\n", printed[0..try output.readPositional(std.testing.io, &.{&printed}, 0)]);
     try std.testing.expect(storage.redoPending());
     try std.testing.expect(!engineOf(storage.testingLane()).mysql.inTransaction());
     try std.testing.expect(!storage.isFenced());

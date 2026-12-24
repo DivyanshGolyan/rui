@@ -795,7 +795,7 @@ const SubtreeFold = struct {
     cycle: bool = false,
 
     pub fn visit(self: *SubtreeFold, row: *const descendant_work.Row) bool {
-        if (row.cycle) self.cycle = true;
+        self.noteCycle(row.cycle);
         self.fold(row) catch |err| {
             self.failure = err;
         };
@@ -803,9 +803,13 @@ const SubtreeFold = struct {
     }
 
     pub fn unreadable(self: *SubtreeFold) bool {
-        if (self.decoded.cycle) self.cycle = true;
+        self.noteCycle(self.decoded.cycle);
         self.failure = error.CorruptStore;
         return true;
+    }
+
+    fn noteCycle(self: *SubtreeFold, found: bool) void {
+        self.cycle = self.cycle or found;
     }
 
     fn fold(self: *SubtreeFold, row: *const descendant_work.Row) error{ CorruptStore, ActionReadFailed }!void {
