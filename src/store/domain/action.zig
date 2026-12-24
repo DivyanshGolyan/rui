@@ -641,7 +641,7 @@ pub const RecoveryPage = struct {
     rows: [width]Item = undefined,
     len: usize = 0,
     chosen: ?change_ring.Id = null,
-    left: ?*const @FieldType(@import("readiness.zig").Ready, "left") = null,
+    left: ?*const ready_set.LeftOut = null,
 
     pub fn skips(page: *const RecoveryPage, session: change_ring.Id) bool {
         return if (page.left) |left| left.contains(session) else false;

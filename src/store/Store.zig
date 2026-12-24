@@ -3628,7 +3628,7 @@ pub const Store = struct {
     }
 
     fn recoverPaged(lane: *Lane, comptime T: type, input: T.Input) !transition.Routed(bool) {
-        var page: action_domain.RecoveryPage = .{ .left = &lane.ready.left };
+        var page: action_domain.RecoveryPage = .{ .left = lane.ready.leftOut() };
         var job = input;
         job.page = &page;
         while (true) {
