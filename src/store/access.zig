@@ -18,6 +18,11 @@ const session_facts = @import("domain/session_facts.zig");
 const readiness_rule = @import("../readiness_rule.zig");
 const tool_record = @import("../tool_record.zig");
 const unit_rule = @import("unit.zig");
+pub fn sessionRefSql(comptime column: []const u8) []const u8 {
+    const session_id = @import("../session_id.zig");
+    return std.fmt.comptimePrint("(@octets({s})={d} AND @charset({s},'{s}'))", .{ column, session_id.bytes, column, session_id.alphabet });
+}
+
 pub const statementRefused = engine.statementRefused;
 pub const Unit = unit_rule.Unit;
 pub const Id = change_ring.Id;

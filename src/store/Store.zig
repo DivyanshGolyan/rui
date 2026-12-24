@@ -201,7 +201,7 @@ pub const MailState = struct {
     generation: ?u64 = null,
     notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
-    left: mail_ready.LeftOut = .{},
+    left: @import("mail_round.zig").LeftOut = .{},
     parked: ?*anyopaque = null,
 };
 
@@ -5075,7 +5075,7 @@ pub const Launch = struct {
 
 const Authority = union(enum) {
     session: change_ring.Id,
-    live_action: ActionAttemptBinding,
+    live_action: u64,
 };
 
 const Inbox = struct {
@@ -5091,7 +5091,7 @@ const Inbox = struct {
     unproven: std.DoublyLinkedList = .{},
     cut: struct { generation: u64 = 0, staged: u64 = 0 } = .{},
     scan: bool = false,
-    protected: std.AutoHashMapUnmanaged(Authority, ?Launch) = .empty,
+    protected: std.AutoArrayHashMapUnmanaged(Authority, ?Launch) = .empty,
     marked: std.atomic.Value(bool) = .init(false),
 
     fn eligible(inbox: *const Inbox, client: *const LaneLoan) bool {
@@ -5463,9 +5463,9 @@ pub const Lane = struct {
         if (move) {
             const saved = launch.*;
             const protected = &lane.inbox.protected;
-            const removed = protected.remove(.{ .session = saved.binding.session() });
+            const removed = protected.swapRemove(.{ .session = saved.binding.session() });
             std.debug.assert(removed);
-            protected.putAssumeCapacityNoClobber(.{ .live_action = saved.binding.action }, saved);
+            protected.putAssumeCapacityNoClobber(.{ .live_action = saved.binding.action.action_id }, saved);
         }
     }
 
@@ -5475,8 +5475,8 @@ pub const Lane = struct {
 
     fn authority(lane: *Lane, binding: attempt.LaunchBinding) ?Authority {
         if (binding == .action) {
-            const live = Authority{ .live_action = binding.action };
-            if (lane.inbox.protected.contains(live)) return live;
+            const live = Authority{ .live_action = binding.action.action_id };
+            if (lane.inbox.protected.get(live)) |saved| if (std.meta.eql(saved.?.binding, binding)) return live;
         }
         const saved = lane.sessionLaunch(binding.session()) orelse return null;
         return if (std.meta.eql(saved.binding, binding)) .{ .session = binding.session() } else null;
@@ -5496,7 +5496,7 @@ pub const Lane = struct {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         const key = lane.authority(binding) orelse return;
-        const removed = lane.inbox.protected.remove(key);
+        const removed = lane.inbox.protected.swapRemove(key);
         std.debug.assert(removed);
         if (successor) |launch| {
             std.debug.assert(std.meta.eql(binding.session(), launch.binding.session()));
@@ -5511,7 +5511,7 @@ pub const Lane = struct {
         defer lane.inbox.mutex.unlock(lane.host.io);
         const key = Authority{ .session = session };
         std.debug.assert(lane.inbox.protected.get(key).? == null);
-        _ = lane.inbox.protected.remove(key);
+        _ = lane.inbox.protected.swapRemove(key);
     }
 
     pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
@@ -6055,8 +6055,7 @@ pub const Lane = struct {
             if (lane.watchHolds(launch.watch, &.{ .control, .message })) return;
             launch.recheck = true;
         } else {
-            var permits = lane.inbox.protected.valueIterator();
-            while (permits.next()) |entry| if (entry.*) |*launch| {
+            for (lane.inbox.protected.values()) |*entry| if (entry.*) |*launch| {
                 launch.recheck = true;
             };
         }
@@ -6107,8 +6106,7 @@ pub const Lane = struct {
         if (!inbox.scan and inbox.cut.generation == generation and inbox.cut.staged == lane.staged) return null;
         const addressed = lane.addressedSinceCut();
         if (inbox.scan or !addressed.none()) {
-            var permits = inbox.protected.valueIterator();
-            while (permits.next()) |entry| {
+            for (inbox.protected.values()) |*entry| {
                 const launch = if (entry.*) |*saved| saved else continue;
                 if (!launch.recheck and !addressed.reaches(&launch.binding.session())) continue;
                 if (lane.standingCurrent(launch)) continue;

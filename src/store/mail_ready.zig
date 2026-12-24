@@ -1,7 +1,6 @@
 const std = @import("std");
 const Id = @import("../change_ring.zig").Id;
 const lanes = @import("../store_slice.zig");
-const stderr = @import("../stderr.zig");
 const Pair = @import("session_mail.zig").Pair;
 
 pub const credit = 16;
@@ -49,21 +48,6 @@ const Entry = struct {
 };
 
 pub const Outcome = enum { cleaned, empty, blocked, damaged, retry };
-
-pub const LeftOut = struct {
-    keys: std.AutoHashMapUnmanaged(Key, void) = .empty,
-
-    pub fn add(self: *LeftOut, key: Key) !void {
-        try self.keys.put(std.heap.c_allocator, key, {});
-        if (std.meta.eql(key, Key.results(key.target))) {
-            stderr.print("rui: held results for Session {s} are left out until Rui restarts\n", .{&key.target});
-        } else stderr.print("rui: mail from Session {s} to Session {s} is left out until Rui restarts\n", .{ &key.sender, &key.target });
-    }
-
-    pub fn deinit(self: *LeftOut) void {
-        self.keys.deinit(std.heap.c_allocator);
-    }
-};
 
 pub const Ready = struct {
     count: u8,

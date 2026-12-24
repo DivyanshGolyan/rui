@@ -5132,6 +5132,7 @@ test "a Session stop over damaged operation rows leaves the Store open" {
                 "DELETE FROM model_call WHERE session_ref=?1",
                 "UPDATE model_call SET operation_id=operation_id+100 WHERE session_ref=?1",
                 "UPDATE action_operation SET parent_operation_id=parent_operation_id+100 WHERE session_ref=?1",
+                "UPDATE turn SET operation_id=(SELECT max(operation_id) FROM model_call) WHERE session_ref=?1",
             }) |damage| {
                 errdefer std.debug.print("damage: {s}\n", .{damage});
                 try check(case, damage);
@@ -5152,6 +5153,8 @@ test "a Session stop over damaged operation rows leaves the Store open" {
             try settleCallsForTesting(&storage, &tmp, first, "damaged-output", &calls);
             const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
             try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-input", healthy.slice(), "second");
+            const running = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expectEqualStrings(healthy.slice(), &running.session);
             try store_testing.handDelete(&storage, damage, .{damaged.slice()});
             storage.testing_oracles = false;
             var stop = try shared_fixtures.completeSessionStop("damaged-stop", damaged.slice());
@@ -5159,7 +5162,7 @@ test "a Session stop over damaged operation rows leaves the Store open" {
             try std.testing.expect(!storage.isFenced());
             try std.testing.expect(reply == .accepted or reply == .session_damaged);
             var other = try shared_fixtures.completeSessionStop("healthy-stop", healthy.slice());
-            try std.testing.expect(storage.stopSession(&other, .{}) == .accepted);
+            try std.testing.expectEqual(running.operation_id, storage.stopSession(&other, .{}).accepted.interrupted_operation_id);
         }
     }.run);
 }

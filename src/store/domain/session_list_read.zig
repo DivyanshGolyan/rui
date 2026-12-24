@@ -271,10 +271,10 @@ const archived_window_join = " FROM session @index(session_tab) CROSS JOIN comma
     report_domain.first_pick_content_join ++ " ";
 
 pub const archived_newest_source = "SELECT " ++ archived_columns ++ archived_window_join ++
-    "WHERE session.archive_seq<?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' AND " ++ rsql.sessionRefSql("session.session_ref") ++
+    "WHERE session.archive_seq<?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' AND " ++ store_access.sessionRefSql("session.session_ref") ++
     " ORDER BY session.archive_seq DESC LIMIT ?2";
 pub const archived_oldest_source = "SELECT " ++ archived_columns ++ archived_window_join ++
-    "WHERE session.archive_seq>?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' AND " ++ rsql.sessionRefSql("session.session_ref") ++
+    "WHERE session.archive_seq>?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' AND " ++ store_access.sessionRefSql("session.session_ref") ++
     " ORDER BY session.archive_seq LIMIT ?2";
 
 pub const archived_newest_page = rsql.Read(.{

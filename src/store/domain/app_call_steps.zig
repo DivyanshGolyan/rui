@@ -299,6 +299,7 @@ pub const ClaimNext = struct {
         served: []const [32]u8,
         handle: *const [app_call.handle_bytes]u8,
         clock: Clock,
+        open: ?app_call.OpenLine = null,
         ordering: Ordering = .direct,
     };
     pub const Clock = union(enum) {
@@ -357,6 +358,7 @@ pub const ClaimNext = struct {
         }
         const found = t.facts orelse return error.ActionSelectionChanged;
         if (t.redirect(r, &found.session.ref)) |away| return .{ .done = .{ .routed = away } };
+        if (t.input.open) |open| if (!open.holds(t.input.handle)) return .{ .done = .{ .done = null } };
         try action.queueAttempt(r, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
         t.claimed = .{
             .binding = .{ .session = found.session.ref, .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },

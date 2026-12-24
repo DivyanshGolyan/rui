@@ -1,6 +1,7 @@
 const std = @import("std");
 const ready_set = @import("../ready_set.zig");
 const assert = std.debug.assert;
+const initUnfilled = @import("../heap_unfilled.zig").initUnfilled;
 const core = @import("Store.zig");
 const Store = core.Store;
 const Lane = core.Lane;
@@ -559,6 +560,10 @@ pub const Unit = struct {
         ticket: ?core.Ticket = null,
         entries: [capacity]Member = undefined,
         len: usize = 0,
+
+        fn reset(g: *Group, inherited: bool) void {
+            initUnfilled(g, .{ .inherited = inherited }, &.{"entries"});
+        }
 
         pub fn members(g: *const Group) []const Member {
             return g.entries[0..g.len];
@@ -1219,9 +1224,14 @@ pub const Unit = struct {
         u.phase = phase;
     }
 
+    pub fn init(u: *Unit, lane: *Lane) void {
+        initUnfilled(u, .{ .lane = lane }, &.{ "began", "closing", "group", "work", "retained" });
+        u.retained.reset(false);
+    }
+
     fn select(u: *Unit, comptime tag: std.meta.Tag(Work)) void {
         assert(u.idle() or u.held());
-        if (u.idle() and u.retained.state != .replaying) u.retained = .{ .inherited = u.lane.inheritedGroup() };
+        if (u.idle() and u.retained.state != .replaying) u.retained.reset(u.lane.inheritedGroup());
         u.settlement = null;
         u.work = @unionInit(Work, @tagName(tag), undefined);
     }
