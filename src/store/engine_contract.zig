@@ -2015,7 +2015,7 @@ fn sh107_a_content_sink_opens_only_on_a(case: *store_testing.Case) !void {
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "sink-config");
-    const existing: u64 = @intCast((try store_core.readSessionForTesting(&storage, session.slice())).?.instructions_id.?);
+    const existing: u64 = (try store_core.readSessionForTesting(&storage, session.slice())).?.instructions_id.?;
 
     const Sinks = struct {
         pub const Guards = error{};
