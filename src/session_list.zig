@@ -6,14 +6,13 @@ const store_path = @import("store_path.zig");
 const workspace_path = @import("workspace_path.zig");
 const change_ring = @import("change_ring.zig");
 const cli_value = @import("cli_value.zig");
+const ToolsField = @import("command_input.zig").ToolsField;
 const connection = @import("connection.zig");
 const session_work = @import("session_work.zig");
 const content_value = @import("content_value.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const content_string = @import("content_string.zig");
 const model_capability = @import("model_capability.zig");
-const retry_policy = @import("retry_policy.zig");
-const transport_policy = @import("transport_policy.zig");
 
 pub const session_list_page_size: usize = 8;
 pub const max_window_rows: usize = 40;
@@ -104,6 +103,7 @@ pub const RowText = struct {
 
 pub fn validRow(row: *const Row) bool {
     if (connection.Name.parse(row.provider.slice()) == null) return false;
+    _ = ToolsField.of(row.tools) catch return false;
     return validFields(row, .{ .reference = row.reference, .parent = row.parent, .creator = row.creator, .workspace = row.workspace, .model = row.model, .label = row.label });
 }
 
@@ -123,6 +123,7 @@ pub fn validFields(row: anytype, text: RowText) bool {
 pub fn validArchivedRow(row: *const ArchivedRow) bool {
     if (!session_id.valid(row.reference) or !validLabel(row.label)) return false;
     if (!validNumber(row.archive_seq) or !validNumber(row.stopped_at)) return false;
+    if (row.unreadable and (row.label != null or row.first != null or row.first_prefix != null)) return false;
     if (row.first_prefix) |prefix| if (prefix.len > max_first_prefix_bytes or !std.unicode.utf8ValidateSlice(prefix)) return false;
     return if (row.first) |first| validFirst(first) else true;
 }
@@ -172,15 +173,7 @@ fn validWork(work: anytype) bool {
     if (!validOptionalNumber(work.turn) or !validOptionalNumber(work.operation) or !validOptionalNumber(work.first_action)) return false;
     if (work.actions.interrupt) |target| if (!validNumber(target.turn) or !validNumber(target.operation)) return false;
     if (!validOptionalNumber(work.actions.decide) or !validOptionalNumber(work.actions.retry_offer)) return false;
-    if (!validNumber(work.state.since())) return false;
-    return switch (work.state) {
-        .retrying => |retry| validNumber(retry.due_at_ms) and validText(retry.cause.slice(), session_work.max_code_bytes) and validNumber(retry.attempt) and !retry_policy.isFinal(retry.attempt),
-        .bash => |bash| validNumber(bash.running) and bash.approvals <= max_number and (bash.call orelse 0) <= max_number and
-            (if (bash.description) |*text| tool_presentation.ToolPresentation.validDescription(text.slice()) else true),
-        .failed => |failed| validText(failed.code.slice(), session_work.max_code_bytes) and validOptionalNumber(failed.resets_at) and
-            (failed.resets_at == null or transport_policy.Quota.ofFailureCode(failed.code.slice()) != null),
-        .idle, .pending, .working, .approval, .stopping, .finished, .stopped => true,
-    };
+    return work.state.valid();
 }
 
 pub const Snapshot = struct {
@@ -241,14 +234,15 @@ pub const ArchivedRow = struct {
     label: ?[]const u8,
     first: ?FirstMessage,
     first_prefix: ?[]const u8,
+    unreadable: bool = false,
 
-    pub const max_json_bytes: usize = 4911;
+    pub const max_json_bytes: usize = 4930;
 };
 
 pub const Tail = union(enum) {
-    full: struct { since: []const u8, after: u64, ceiling: u64 },
+    full: struct { left_out: []const change_ring.Id, since: []const u8, after: u64, ceiling: u64 },
     changed: struct { since: []const u8, through: u64, after_reference: *const change_ring.Id },
-    last: struct { delta: ListDelta, since: []const u8 },
+    last: struct { left_out: []const change_ring.Id = &.{}, delta: ListDelta, since: []const u8 },
     window: struct { since: []const u8, first: ?ArchiveSeq, last: ?ArchiveSeq, more_above: bool, more_below: bool },
 };
 

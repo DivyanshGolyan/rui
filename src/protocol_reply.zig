@@ -5,7 +5,6 @@ const activity_facts = @import("activity_facts.zig");
 const ActivityRow = @import("activity_window.zig").Row;
 const model_catalog = @import("model_catalog.zig");
 const protocol = @import("protocol.zig");
-const retry_policy = @import("retry_policy.zig");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
 const command_spec = @import("command_spec.zig");
@@ -15,7 +14,6 @@ const failure_report = @import("failure_report.zig");
 pub const SessionToken = @import("change_ring.zig").SessionToken;
 const model_list = @import("model_list.zig");
 const model_picker = @import("model_picker.zig");
-const transport_policy = @import("transport_policy.zig");
 const wire_field = @import("wire_field.zig");
 const mutation_answer = @import("mutation_answer.zig");
 const content_value = @import("content_value.zig");
@@ -1582,15 +1580,18 @@ pub const SessionListPage = struct {
 
     rows: [protocol.session_list_page_size]Row = undefined,
     count: usize = 0,
+    left_out: LeftOut = .{},
     delta: protocol.ListDelta = .full,
     since: protocol.SinceToken = .{ .instance = @splat(0), .generation = 0 },
     next: ?SessionListCursor = null,
 
+    pub const LeftOut = JsonArray(JsonString(protocol.session_id_bytes), protocol.session_list_page_size);
     const Rows = JsonArray(JsonRow, protocol.session_list_page_size);
     const Wire = struct {
         version: JsonString(8),
         type: JsonString(32),
         sessions: Rows,
+        left_out: LeftOut = .{},
         delta: JsonEnum(protocol.ListDelta),
         since: JsonString(protocol.SinceToken.max_bytes),
         next: ?struct {
@@ -1618,6 +1619,7 @@ pub const SessionListPage = struct {
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_list")) return error.InvalidSessionPage;
         var result: SessionListPage = .{
             .count = wire.sessions.count,
+            .left_out = wire.left_out,
             .delta = wire.delta.value,
             .since = protocol.SinceToken.parse(wire.since.slice()) catch return error.InvalidSessionPage,
         };
@@ -1625,6 +1627,12 @@ pub const SessionListPage = struct {
         for (result.rows[0..result.count], 0..) |*row, index| {
             if (workspace) |scope| if (!row.workspace.eql(scope)) return error.InvalidSessionPage;
             for (result.rows[0..index]) |*previous| if (previous.reference.eql(row.reference.slice())) return error.InvalidSessionPage;
+        }
+        if (result.count + result.left_out.count > protocol.session_list_page_size) return error.InvalidSessionPage;
+        if (result.delta != .full and result.left_out.count != 0) return error.InvalidSessionPage;
+        for (result.left_out.slice()) |*reference| {
+            if (!@import("session_id.zig").valid(reference.slice())) return error.InvalidSessionPage;
+            for (result.rows[0..result.count]) |*row| if (row.reference.eql(reference.slice())) return error.InvalidSessionPage;
         }
         switch (result.delta) {
             .window => return error.InvalidSessionPage,
@@ -1668,6 +1676,8 @@ pub const SessionListPage = struct {
     pub fn writeJson(self: *const SessionListPage, writer: *std.Io.Writer) !void {
         try writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[");
         try self.writeRowsJson(writer);
+        try writer.writeAll("],\"left_out\":[");
+        for (self.omitted(), 0..) |*reference, index| try writer.print("{s}\"{s}\"", .{ if (index == 0) "" else ",", reference.slice() });
         var token: [protocol.SinceToken.max_bytes]u8 = undefined;
         try writer.print("],\"delta\":\"{t}\",\"since\":\"{s}\",\"next\":", .{ self.delta, self.since.format(&token) });
         if (self.next) |next| {
@@ -1678,6 +1688,24 @@ pub const SessionListPage = struct {
         } else try writer.writeAll("null}");
     }
 
+    pub fn omitted(self: *const SessionListPage) []const JsonString(protocol.session_id_bytes) {
+        return self.left_out.slice();
+    }
+
+    pub fn stopTargets(page: *const SessionListPage, targets: *[protocol.session_list_page_size][]const u8) []const []const u8 {
+        var count: usize = 0;
+        for (page.rows[0..page.count]) |*row| {
+            if (!row.work.actions.stop) continue;
+            targets[count] = row.reference.slice();
+            count += 1;
+        }
+        for (page.omitted()) |*reference| {
+            targets[count] = reference.slice();
+            count += 1;
+        }
+        return targets[0..count];
+    }
+
     pub fn writeRowsJson(self: *const SessionListPage, writer: *std.Io.Writer) !void {
         for (self.rows[0..self.count], 0..) |*row, index| {
             if (index != 0) try writer.writeAll(",");
@@ -1685,6 +1713,21 @@ pub const SessionListPage = struct {
         }
     }
 };
+
+test "stopping every Session stops the listed ones with work and every one the list left out" {
+    var page: SessionListPage = .{ .count = 2, .left_out = .{ .count = 1 } };
+    for (page.rows[0..2], [_][]const u8{ "aaaaaa", "bbbbbb" }, [_]bool{ false, true }) |*row, reference, stop| {
+        row.* = .{};
+        try row.reference.set(reference);
+        row.work.actions.stop = stop;
+    }
+    try page.left_out.values[0].value.set("cccccc");
+    var targets: [protocol.session_list_page_size][]const u8 = undefined;
+    const stopped = page.stopTargets(&targets);
+    try std.testing.expectEqual(2, stopped.len);
+    try std.testing.expectEqualStrings("bbbbbb", stopped[0]);
+    try std.testing.expectEqualStrings("cccccc", stopped[1]);
+}
 
 pub const ArchivedWindowPage = struct {
     pub const Row = ArchivedRowRead;
@@ -2248,6 +2291,7 @@ pub const ArchivedRowRead = struct {
     label: ?JsonString(protocol.max_label_bytes),
     first: ?protocol.FirstMessage,
     first_prefix: ?JsonString(session_list.max_first_prefix_bytes),
+    unreadable: bool,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const Wire = struct {
@@ -2257,6 +2301,7 @@ pub const ArchivedRowRead = struct {
             label: ?JsonString(protocol.max_label_bytes),
             first: ?JsonFirstMessage,
             first_prefix: ?JsonString(session_list.max_first_prefix_bytes),
+            unreadable: bool,
         };
         const wire = try std.json.innerParse(Wire, allocator, source, options);
         const row: @This() = .{
@@ -2266,6 +2311,7 @@ pub const ArchivedRowRead = struct {
             .label = wire.label,
             .first = if (wire.first) |first| first.value else null,
             .first_prefix = wire.first_prefix,
+            .unreadable = wire.unreadable,
         };
         if (!session_list.validArchivedRow(&.{
             .reference = row.reference.slice(),
@@ -2280,6 +2326,7 @@ pub const ArchivedRowRead = struct {
                 .content = first.value.content,
             } else null,
             .first_prefix = if (row.first_prefix) |*prefix| prefix.slice() else null,
+            .unreadable = row.unreadable,
         })) return error.InvalidCharacter;
         return row;
     }
@@ -2364,35 +2411,28 @@ pub const JsonWorkState = struct {
             .retrying => .{ .retrying = .{
                 .since = since,
                 .due_at_ms = number(wire.due_at_ms.value.?, false) catch return error.InvalidCharacter,
-                .cause = try code(wire.cause.value.?),
-                .attempt = attempt: {
-                    const attempt = number(wire.attempt.value.?, false) catch return error.InvalidCharacter;
-                    if (retry_policy.isFinal(attempt)) return error.InvalidCharacter;
-                    break :attempt attempt;
-                },
+                .cause = wire.cause.value.?.value,
+                .attempt = number(wire.attempt.value.?, false) catch return error.InvalidCharacter,
             } },
             .bash => .{ .bash = .{
                 .since = since,
                 .call = if (wire.call.value) |text| number(text, true) catch return error.InvalidCharacter else null,
-                .description = if (wire.description.value.?) |text| description: {
-                    if (!protocol.ToolPresentation.validDescription(text.slice())) return error.InvalidCharacter;
-                    break :description text.value;
-                } else null,
+                .description = if (wire.description.value.?) |text| text.value else null,
                 .running = number(wire.running.value.?, false) catch return error.InvalidCharacter,
                 .approvals = number(wire.approvals.value.?, true) catch return error.InvalidCharacter,
             } },
-            .failed => failed: {
-                const saved = try code(wire.code.value.?);
-                const resets_at = if (wire.resets_at.value.?) |text| number(text, false) catch return error.InvalidCharacter else null;
-                if (resets_at != null and transport_policy.Quota.ofFailureCode(saved.slice()) == null) return error.InvalidCharacter;
-                break :failed .{ .failed = .{ .since = since, .code = saved, .resets_at = resets_at } };
-            },
+            .failed => .{ .failed = .{
+                .since = since,
+                .code = wire.code.value.?.value,
+                .resets_at = if (wire.resets_at.value.?) |text| number(text, false) catch return error.InvalidCharacter else null,
+            } },
             .stopped => .{ .stopped = .{
                 .since = since,
                 .cause = std.meta.stringToEnum(protocol.session_work.StopCause, wire.cause.value.?.slice()) orelse return error.InvalidCharacter,
             } },
             inline .idle, .pending, .approval, .stopping, .finished => |tag| @unionInit(protocol.WorkState, @tagName(tag), .{ .since = since }),
         };
+        if (!value.valid()) return error.InvalidCharacter;
         return .{ .value = value };
     }
 
@@ -2406,11 +2446,6 @@ pub const JsonWorkState = struct {
         const value = try decimalId(text, zero);
         if (value > std.math.maxInt(i64)) return error.InvalidResponse;
         return value;
-    }
-
-    fn code(text: JsonString(protocol.max_code_bytes)) !protocol.Bounded(protocol.max_code_bytes) {
-        if (text.slice().len == 0) return error.InvalidCharacter;
-        return text.value;
     }
 };
 
@@ -3516,7 +3551,7 @@ test "canonical failure classifier bounds deep wide and escaped maximum replies"
     try std.testing.expectError(error.CanonicalStoreFailure, checkCanonicalFailure(.{ .status = 500, .body = body[0..protocol.max_response_bytes] }));
 }
 
-const testing_list_facts = "],\"delta\":\"full\",\"since\":\"abababababababababababababababab.42\",\"next\":";
+const testing_list_facts = "],\"left_out\":[],\"delta\":\"full\",\"since\":\"abababababababababababababababab.42\",\"next\":";
 const testing_row_facts = ",\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null" ++ testing_row_details;
 const testing_row_details = ",\"parent\":null,\"creator\":null,\"label\":null,\"created_at\":\"1\",\"state_change_at\":\"1\",\"subtree_state_change_at\":\"1\",\"descendant_count\":\"0\",\"descendant_needs_you_count\":\"0\",\"revision\":\"1\",\"end\":\"0\",\"first_message\":null," ++
     "\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}},\"peers\":{\"from_person_at\":null}";
@@ -3799,31 +3834,31 @@ test "a since reply answers its request's token: unchanged, changed rows in ID o
     const eight = [_][]const u8{ "d00000", "d00001", "d00002", "d00003", "d00004", "d00005", "d00006", "d00007" };
     const Case = struct { cursor: SessionListCursor, references: []const []const u8, facts: []const u8, valid: bool };
     const cases = [_]Case{
-        .{ .cursor = asked, .references = &.{}, .facts = "],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = true },
-        .{ .cursor = .{}, .references = &.{}, .facts = "],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
-        .{ .cursor = continued, .references = &.{}, .facts = "],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
-        .{ .cursor = asked, .references = &.{}, .facts = "],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.43\",\"next\":null}", .valid = false },
-        .{ .cursor = asked, .references = &.{"k7m2qx"}, .facts = "],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
-        .{ .cursor = asked, .references = &.{ "a00000", "k7m2qx" }, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = true },
-        .{ .cursor = asked, .references = &.{}, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = true },
-        .{ .cursor = .{}, .references = &.{}, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = false },
-        .{ .cursor = asked, .references = &.{ "k7m2qx", "a00000" }, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = false },
-        .{ .cursor = asked, .references = &.{}, .facts = "],\"delta\":\"changed\",\"since\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.48\",\"next\":null}", .valid = false },
-        .{ .cursor = asked, .references = &.{}, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.41\",\"next\":null}", .valid = false },
-        .{ .cursor = continued, .references = &.{"d00000"}, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = true },
-        .{ .cursor = continued, .references = &.{"c00000"}, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = false },
-        .{ .cursor = continued, .references = &.{"d00000"}, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.49\",\"next\":null}", .valid = false },
-        .{ .cursor = asked, .references = &eight, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00007\"}}", .valid = true },
-        .{ .cursor = asked, .references = eight[0..7], .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00006\"}}", .valid = false },
-        .{ .cursor = asked, .references = &eight, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"47\",\"after_reference\":\"d00007\"}}", .valid = false },
-        .{ .cursor = asked, .references = &eight, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00006\"}}", .valid = false },
-        .{ .cursor = asked, .references = &eight, .facts = "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"after\":\"8\",\"ceiling\":\"20\"}}", .valid = false },
-        .{ .cursor = continued, .references = &eight, .facts = "],\"delta\":\"full\",\"since\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.3\",\"next\":{\"after\":\"8\",\"ceiling\":\"20\"}}", .valid = true },
-        .{ .cursor = asked, .references = &eight, .facts = "],\"delta\":\"full\",\"since\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.3\",\"next\":{\"through\":\"3\",\"after_reference\":\"d00007\"}}", .valid = false },
+        .{ .cursor = asked, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = true },
+        .{ .cursor = .{}, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
+        .{ .cursor = continued, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
+        .{ .cursor = asked, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.43\",\"next\":null}", .valid = false },
+        .{ .cursor = asked, .references = &.{"k7m2qx"}, .facts = "],\"left_out\":[],\"delta\":\"not_modified\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
+        .{ .cursor = asked, .references = &.{ "a00000", "k7m2qx" }, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = true },
+        .{ .cursor = asked, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = true },
+        .{ .cursor = .{}, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = false },
+        .{ .cursor = asked, .references = &.{ "k7m2qx", "a00000" }, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = false },
+        .{ .cursor = asked, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.48\",\"next\":null}", .valid = false },
+        .{ .cursor = asked, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.41\",\"next\":null}", .valid = false },
+        .{ .cursor = continued, .references = &.{"d00000"}, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = true },
+        .{ .cursor = continued, .references = &.{"c00000"}, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":null}", .valid = false },
+        .{ .cursor = continued, .references = &.{"d00000"}, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.49\",\"next\":null}", .valid = false },
+        .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00007\"}}", .valid = true },
+        .{ .cursor = asked, .references = eight[0..7], .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00006\"}}", .valid = false },
+        .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"47\",\"after_reference\":\"d00007\"}}", .valid = false },
+        .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00006\"}}", .valid = false },
+        .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"after\":\"8\",\"ceiling\":\"20\"}}", .valid = false },
+        .{ .cursor = continued, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"full\",\"since\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.3\",\"next\":{\"after\":\"8\",\"ceiling\":\"20\"}}", .valid = true },
+        .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"full\",\"since\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.3\",\"next\":{\"through\":\"3\",\"after_reference\":\"d00007\"}}", .valid = false },
         .{ .cursor = .{}, .references = &.{}, .facts = "],\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
-        .{ .cursor = .{}, .references = &.{}, .facts = "],\"delta\":\"full\",\"next\":null}", .valid = false },
-        .{ .cursor = .{}, .references = &.{}, .facts = "],\"delta\":\"partial\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
-        .{ .cursor = .{}, .references = &.{}, .facts = "],\"delta\":\"full\",\"since\":\"abababababababababababababababab\",\"next\":null}", .valid = false },
+        .{ .cursor = .{}, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"full\",\"next\":null}", .valid = false },
+        .{ .cursor = .{}, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"partial\",\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
+        .{ .cursor = .{}, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"full\",\"since\":\"abababababababababababababababab\",\"next\":null}", .valid = false },
     };
     var buffer: [8192]u8 = undefined;
     for (cases) |case| {
@@ -3840,7 +3875,7 @@ test "a since reply answers its request's token: unchanged, changed rows in ID o
         try page.writeJson(&writer);
         try std.testing.expectEqualStrings(wire, writer.buffered());
     }
-    const wire = try testingListPage(&buffer, &eight, "],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00007\"}}");
+    const wire = try testingListPage(&buffer, &eight, "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00007\"}}");
     try file.writePositionalAll(io, wire, 0);
     const changed = try SessionListPage.read(io, file, wire.len, null, asked);
     try std.testing.expectEqualDeep(SessionListCursor{ .since = since, .changed = .{ .through = 48, .after_reference = "d00007".* } }, changed.next.?);
@@ -5599,14 +5634,15 @@ test "Archived window reply: a page is accepted only within the rows asked for a
 test "Archived window wire: a slim row reads back with its first Message and raw prefix" {
     const digest: [32]u8 = @splat(0x5a);
     const identity: content_value.Reference = .{ .length = 7, .digest = digest };
-    const cases = [_]struct { label: ?[]const u8, first: ?protocol.FirstMessage, prefix: ?[]const u8 }{
+    const cases = [_]struct { label: ?[]const u8, first: ?protocol.FirstMessage, prefix: ?[]const u8, unreadable: bool = false }{
         .{ .label = "Review", .first = .{ .position = 1, .admission = 2, .admitted_at = 30, .sender = null, .content = .{ .value = .{ .text = identity } } }, .prefix = "hello\n  and more" },
         .{ .label = null, .first = .{ .position = 9, .admission = 8, .admitted_at = 31, .sender = .{ .session = protocol.Bounded(protocol.max_session_bytes).from("p3q4r5") catch unreachable }, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 8 } } } } }, .prefix = null },
         .{ .label = null, .first = .{ .position = 4, .admission = 3, .admitted_at = 32, .sender = null, .content = .unavailable }, .prefix = null },
         .{ .label = null, .first = null, .prefix = null },
+        .{ .label = null, .first = null, .prefix = null, .unreadable = true },
     };
     for (cases) |case| {
-        const row: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = 1700, .label = case.label, .first = case.first, .first_prefix = case.prefix };
+        const row: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = 1700, .label = case.label, .first = case.first, .first_prefix = case.prefix, .unreadable = case.unreadable };
         var buffer: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
         try row.writeJson(&out);
@@ -5626,6 +5662,7 @@ test "Archived window wire: a slim row reads back with its first Message and raw
             if (first.sender) |sender| try std.testing.expectEqualStrings(sender.session.slice(), read.sender.?.session.slice()) else try std.testing.expect(read.sender == null);
         } else try std.testing.expect(decoded.first == null);
         if (case.prefix) |prefix| try std.testing.expectEqualStrings(prefix, decoded.first_prefix.?.slice()) else try std.testing.expect(decoded.first_prefix == null);
+        try std.testing.expectEqual(case.unreadable, decoded.unreadable);
     }
 }
 
