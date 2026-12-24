@@ -58,7 +58,7 @@ waits for trailer outcomes before reporting a successful drain. Client
 completion is a separate observation. A provider flush cannot prove that
 the client consumed the reply.
 
-## 5. Messages replies
+## 5. Messages and Chat Completions replies
 
 With `wire` `anthropic-messages` the reply is the Messages API stream: `message_start`, a text block
 (`content_block_start`, `ping`, `text_delta`s, `content_block_stop`), for a tool reply a `tool_use`
@@ -69,14 +69,23 @@ There is no trailer. Text deltas have the Responses byte pacing. In a version 2 
 block, `message_delta` and `message_stop` are due at `finish_ns`.
 The ids are `msg_` and `toolu_` followed by the row's `response_id`.
 
+With `wire` `openai-chat` the reply is `chat.completion.chunk` events: a role delta, content deltas,
+for a tool reply a `tool_calls` delta naming the call with empty arguments and one with the whole
+arguments, a chunk with `finish_reason` `tool_calls` or `stop`, a chunk with empty `choices` and the
+usage if the request sets `stream_options.include_usage`, and `data: [DONE]`.
+A chat client reads up to `[DONE]`, so the reply ends at its successful flush, which `due_ns` and
+`sent_ns` time. There is no trailer. Text deltas have the Responses byte pacing. In a version 2 plan
+the `tool_calls` deltas and everything after them are due at `finish_ns`.
+The call id is the row's `response_id` followed by `-call`.
+
 ## 6. Finding the prompt
 
 A request belongs to an owed turn when one of its user text blocks holds that turn's prompt
 starting at the beginning of a line. Text a harness puts in other blocks, or on other lines of the same block,
 is ignored, and so are trailing spaces and newlines of the prompt. Prompts have distinct first lines.
 The tool results of a request are those after the first such block, so a result must be
-`function_call_output` (Responses) or a `tool_result` block with string or text-block content (Messages),
-carrying the id the reply gave.
+`function_call_output` (Responses), a `tool_result` block with string or text-block content (Messages)
+or a `tool` message with string or text-part content (Chat Completions), carrying the id the reply gave.
 
 ## 7. Call ledger and reduction
 

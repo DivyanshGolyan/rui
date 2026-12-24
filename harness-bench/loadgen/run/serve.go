@@ -46,11 +46,12 @@ func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 	gotNs := clock.Now()
 
 	sse := d.codec.Stream(codec.Reply{
-		ResponseID: rep.ResponseID,
-		Model:      scanned.Model,
-		Text:       codec.Text(d.plan.Header.ReplyLine, rep.Step.ReplyBytes),
-		ToolName:   rep.ToolName,
-		Arguments:  rep.Arguments,
+		ResponseID:  rep.ResponseID,
+		Model:       scanned.Model,
+		Text:        codec.Text(d.plan.Header.ReplyLine, rep.Step.ReplyBytes),
+		ToolName:    rep.ToolName,
+		Arguments:   rep.Arguments,
+		StreamUsage: scanned.StreamUsage,
 	})
 	t := timing{
 		RequestBytes: scanned.Bytes,
