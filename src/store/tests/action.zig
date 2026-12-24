@@ -4450,6 +4450,8 @@ test "restart recovery leaves a Session's later Action alone after its first Act
             defer session_facts.HeadOracle.damaged = null;
             try store_testing.handDelete(&storage, "UPDATE action_operation SET parent_operation_id=(SELECT max(operation_id) FROM model_call),call_ordinal=7 WHERE session_ref=?1 AND call_ordinal=0", .{damaged.slice()});
             for (storage.lanes()) |*lane| {
+                lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+                lane.ready.distrust();
                 var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
                 while (try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } })) {
                     while (!unit.advance()) unit.awaitForTesting();
