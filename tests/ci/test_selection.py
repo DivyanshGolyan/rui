@@ -3308,11 +3308,12 @@ class StatementTableOnlyTest(unittest.TestCase):
                           reach=fixture_reach.load("none"))
         from ci_plan import plan
         from docs_only import ChangeKind
-        return selected, plan(selected, event_name="pull_request", draft=False, promotion=False,
-                              change_kind=ChangeKind.NORMAL).outputs
+        planned = plan(selected, event_name="pull_request", draft=False, promotion=False,
+                       change_kind=ChangeKind.NORMAL)
+        return selected, planned.outputs, planned.selection["reasons"]
 
     def test_the_table_alone_compiles_the_product_and_unit_binaries_and_runs_no_suite(self):
-        selected, ready = self.ready("src/store/rsql_table.zig")
+        selected, ready, reasons = self.ready("src/store/rsql_table.zig")
         self.assertEqual(ready["targets"], ["deep-modules"])
         self.assertEqual(ready["linux_compile_targets"], ["deep-modules", "install", "test-native", "test-store"])
         self.assertTrue(ready["pr_job"])
@@ -3320,13 +3321,16 @@ class StatementTableOnlyTest(unittest.TestCase):
         self.assertFalse(ready["pr_mysql_migration"])
         self.assertLessEqual({"test-native", "test-store"}, set(selected["fast_targets"]),
                              "carry_results must still see that the table reaches these suites")
+        self.assertEqual(reasons, ["Generated statement table alone: compile rui and the unit binaries, "
+                                   "run deep-modules and no suite"])
 
     def test_the_table_with_a_store_file_runs_its_suites(self):
-        selected, ready = self.ready("src/store/rsql_table.zig", "src/store/domain/action.zig")
+        selected, ready, reasons = self.ready("src/store/rsql_table.zig", "src/store/domain/action.zig")
         self.assertEqual(ready["targets"], selected["fast_targets"])
         self.assertEqual(ready["linux_compile_targets"], ready["targets"])
         self.assertLessEqual({"test-native", "test-store"}, set(ready["targets"]))
         self.assertTrue(ready["pr_mysql_migration"])
+        self.assertEqual(reasons, selected["reasons"])
 
 
 class UnitHarnessSelectionTest(unittest.TestCase):

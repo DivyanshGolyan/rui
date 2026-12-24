@@ -33,6 +33,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
     compile_instead = p.get('compile_instead', [])
     if compile_instead:
         p['fast_targets'] = [target for target in p['fast_targets'] if target == 'deep-modules']
+        p['reasons'] = ['Generated statement table alone: compile rui and the unit binaries, run deep-modules and no suite']
     draft_run = event_name == 'pull_request' and draft
     p['draft_run'] = draft_run
     if event_name != 'pull_request' or promotion:
