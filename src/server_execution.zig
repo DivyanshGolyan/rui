@@ -100,6 +100,13 @@ const Run = struct {
         self.shared.lifecycle.storeFailure(self.shared.store, phase, err);
     }
 
+    fn callUnsaved(self: *Run, session: *const change_ring.Id, phase: []const u8, err: anyerror) void {
+        const cause = store_module.unsavedFailure(err);
+        if (cause == error.SupersededByControl) return;
+        if (cause == error.SessionDamaged) self.shared.store.leaveOut(session.*) catch |left| self.storeFailure(phase, left);
+        self.storeFailure(phase, cause);
+    }
+
     fn homeOf(self: *Run, session: *const change_ring.Id) *LaneLink {
         const lane = self.shared.store.bindTo(session);
         for (self.homes) |home| if (home.unit.lane == lane) return home;
@@ -1890,14 +1897,14 @@ const Home = struct {
 
     fn finishFailure(run: *Run, answer: @FieldType(store_module.LaneUnit.Result, "failure")) !void {
         defer releaseFailure(run, answer.binding);
-        answer.result catch |err| if (err != error.SupersededByControl) return err;
+        answer.result catch |err| if (err != error.SupersededByControl and err != error.SessionDamaged) return err;
     }
 
     fn finishClaim(run: *Run, answer: @FieldType(store_module.LaneUnit.Result, "claim")) !void {
         const binding: execution.CustodyBinding = .{ .model = answer.binding };
         const claimed = answer.result catch |err| {
             if (run.slots.find(.{ .saving_failure = binding }) orelse run.slots.find(.{ .binding = binding })) |slot| run.release(slot);
-            return if (err != error.SupersededByControl) err;
+            return if (err != error.SupersededByControl and err != error.SessionDamaged) err;
         };
         if (run.slots.find(.{ .saving_failure = binding })) |slot| {
             if (claimed) run.release(slot);
@@ -3264,7 +3271,8 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
     switch (run.shared.store.declineForMessage(&command, run.shared.probes.storeFaults(.action_result))) {
         .accepted, .rejected, .conflict => return .admitted,
         .session_damaged => {
-            run.shared.lifecycle.fenceDispatch("Message approval decline", error.CanonicalStoreFailure);
+            run.shared.store.leaveDamaged(session[0..@sizeOf(change_ring.Id)].*, "Message approval decline") catch |err|
+                run.storeFailure("Message approval decline", err);
             return .retry_later;
         },
         .infrastructure_failure => {
@@ -4449,8 +4457,7 @@ fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, requests: Requests,
             owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
-            const served = run.settings.providers.get(request.provider).?;
-            _ = served.requestUrl(request.codec) catch |err| {
+            const served = run.settings.providers.serving(request.provider, request.codec) catch |err| {
                 request.deinit(run.shared.io, run.scratch_budget.?);
                 return finishModelPreparationFailure(run, slot, owner, err, model_adapter.preparationEvidence(err, null), null);
             };
@@ -4630,7 +4637,7 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
         };
     } else {
         const claimed = run.shared.store.claimModelAuthRefreshObserved(owner.binding, claim) catch |err| {
-            if (err != error.SupersededByControl) run.storeFailure("credential refresh claim", err);
+            run.callUnsaved(&owner.binding.session, "credential refresh claim", err);
             slot.provider.transfer.deinit();
             retireAnsweredResponse(response);
             run.release(slot);
@@ -4857,7 +4864,7 @@ fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, t
             },
             .fence => {
                 stderr.print("rui: provider launch failed for operation {d}: {s}\n", .{ binding.operation_id, @errorName(err) });
-                run.storeFailure("dispatch handoff", err);
+                run.callUnsaved(&binding.session, "dispatch handoff", err);
             },
             else => unreachable,
         }
@@ -5363,6 +5370,7 @@ fn settlementFailed(run: *Run, entry: *SettleEntry, err: anyerror) ModelOutcome 
         .superseded => run.shared.probes.traceOperation("model_settlement_superseded", entry.owner.binding),
         .contradictory => rejectContradictoryOutput(run, rejected, answered, err, settling.http_status),
         .ask_again => saveImmediateFailure(run, entry.owner.binding, answered.rejection("summary_called_tool", "the summary called a tool", .empty).withEvidence(answered.outputEvidence(.{ .provider = .unsupported_output }, settling.http_status, .inapplicable)), .{ .retryable = .{ .waits_ms = run.settings.limits.retry_waits_ms } }),
+        .damaged => saveImmediateFailure(run, entry.owner.binding, answered.rejection(model_adapter.preparationFailureCode(error.SessionDamaged), "the Session's saved data is damaged", .empty).withEvidence(answered.outputEvidence(.{ .storage = .unavailable }, settling.http_status, .inapplicable)), .ordinary),
         .fence => run.storeFailure("model output import", err),
     }
     return if (failure.provesModel()) .served else .none;
@@ -5650,7 +5658,7 @@ fn saveFailure(
         run.shared.probes.storeFaults(.model_failure),
         if (floor) |f| f.completedFloor() else null,
     ) catch |err| {
-        if (err != error.SupersededByControl) run.storeFailure("model failure save", err);
+        run.callUnsaved(&binding.session, "model failure save", err);
         return .finished;
     };
     if (!settled) return .prepare_floor;
@@ -5698,7 +5706,7 @@ fn advancePendingFailure(run: *Run) bool {
     }
     if (!pending.floor.ready) {
         _ = run.shared.store.advanceHistoryFloorFor(&owner.binding.session, &pending.floor) catch |err| {
-            if (err != error.SupersededByControl) run.storeFailure("overflow floor preparation", err);
+            run.callUnsaved(&owner.binding.session, "overflow floor preparation", err);
             active.deinit();
             run.release(slot);
         };
@@ -6531,7 +6539,7 @@ test "HTTP error capture retires before execution custody" {
 }
 
 test "forced refresh captures retire before custody publication across Store claims" {
-    const Case = enum { superseded, unreadable_store, declined, changed, unchanged, accepted, issuer_unavailable };
+    const Case = enum { superseded, replaced, unreadable_store, declined, changed, unchanged, accepted, issuer_unavailable };
     const Scene = struct {
         tmp: std.testing.TmpDir,
         storage: store_module.Store,
@@ -6699,6 +6707,7 @@ test "forced refresh captures retire before custody publication across Store cla
                 try stop.session.set(session.slice());
                 try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
             },
+            .replaced => try store_module.testing.handDelete(&fixture.storage, "UPDATE model_call SET attempt_ordinal=2 WHERE session_ref=?1", .{session.slice()}),
             .unreadable_store => try store_module.testingFailReadsOf(&fixture.storage, "model_call"),
             .declined => try std.testing.expect(try fixture.storage.claimModelAuthRefresh(binding)),
             .changed, .unchanged, .accepted, .issuer_unavailable => {},
@@ -6750,6 +6759,9 @@ test "forced refresh captures retire before custody publication across Store cla
             for (links[0..lane_count]) |link| link.unit.attach(wake.sender());
             attached = true;
             fixture.run.homes = links[0..lane_count];
+            const lane = homed.lane;
+            try lane.inbox.protected.put(std.heap.page_allocator, .{ .session = binding.session }, null);
+            lane.authorize(store_module.Store.watchedFrom(lane, admitted).?);
         }
         defer if (attached) Attached.detach(&fixture.storage, links[0..lane_count], &registration);
         var pending: ?SettleEntry = null;
@@ -6764,16 +6776,19 @@ test "forced refresh captures retire before custody publication across Store cla
             for (links[0..lane_count], 0..) |link, index| try std.testing.expectEqual(index == home, link.unit.failures.first != null);
             try Attached.save(homed);
             try Home.finishClaim(&fixture.run, homed.completion().claim);
+            try std.testing.expectEqual(claimed or kind == .declined, homed.lane.authorized(binding));
             if (kind == .declined) {
                 try Attached.save(homed);
                 try Home.finishFailure(&fixture.run, homed.completion().failure);
             }
+            try std.testing.expectEqual(claimed, homed.lane.authorized(binding));
             if (claimed) try std.testing.expect(!slot.model_refreshing.claim_saving);
             Attached.detach(&fixture.storage, links[0..lane_count], &registration);
             attached = false;
             fixture.run.homes = &.{};
         }
         try std.testing.expectEqual(kind != .unreadable_store, fixture.host.lifecycle.launchAllowed());
+        try std.testing.expectEqual(kind == .replaced, fixture.storage.leavesOut(&binding.session));
         if (claimed) {
             try std.testing.expect(slot.* == .model_refreshing);
             try std.testing.expectEqualDeep(provider_facts.answered(401), slot.model_refreshing.evidence.primary);
@@ -6805,6 +6820,7 @@ test "forced refresh captures retire before custody publication across Store cla
         } else {
             try std.testing.expect(slot.* == .free);
             if (kind == .declined) try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{ .primary = provider_facts.answered(401), .capture = .disabled, .renewal = proactive });
+            if (kind == .replaced) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=0 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
             if (kind == .superseded) try expectSavedEvidence(&fixture.storage, session.slice(), binding, null);
             if (kind == .declined) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code='provider_http_401'", .{binding.operation_id}));
             if (kind == .superseded) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=0 AND last_failure_code IS NULL AND interrupted_by_command_key='refresh-custody-stop'", .{binding.operation_id}));
@@ -8861,9 +8877,10 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             try std.testing.expect(retained == null);
         }
     };
-    for ([_]enum { codec_declined, ordered_limit, damaged }{ .codec_declined, .ordered_limit, .damaged }) |case| {
+    const Case = enum { codec_declined, ordered_limit, damaged, damaged_content, replaced, unreadable };
+    for (std.enums.values(Case)) |case| {
         const ordered_limit = case == .ordered_limit;
-        const damaged = case == .damaged;
+        const damaged = case == .damaged or case == .damaged_content or case == .replaced;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -8939,11 +8956,25 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             }
         } else try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
         var admitted = (try storage.admitNextModelAttempt(.{})).?;
-        if (damaged) try store_module.testing.exec(
+        if (case == .damaged) try store_module.testing.exec(
             &storage,
             "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)",
             .{configured.accepted.session.slice()},
         );
+        if (case == .damaged_content) {
+            try store_module.testing.exec(
+                &storage,
+                "UPDATE content SET private=0 WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)",
+                .{configured.accepted.session.slice()},
+            );
+            try store_module.testing.zeroContent(&storage, "SELECT content_id FROM conversation_entry");
+        }
+        if (case == .replaced) try store_module.testing.exec(
+            &storage,
+            "UPDATE model_call SET attempt_ordinal=2 WHERE session_ref=?1",
+            .{configured.accepted.session.slice()},
+        );
+        if (case == .unreadable) try store_module.testing.failReadsOf(&storage, "conversation_entry");
 
         var paths: platform.Paths = .{};
         try paths.scratch.set(root);
@@ -9008,12 +9039,38 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             try std.testing.expect(advanceOfflineModelPreparation(&run, if (ordered_limit) &counted.reactor else null, 0, &preparation, .{ .fixed = &preparation.request }, &listings, 64, 4));
             scratch_written = scratch_written or host.scratch_used.load(.acquire) != 0;
         }
-        if (!damaged) try std.testing.expect(advances > 1 and scratch_written);
+        if (!damaged and case != .unreadable) try std.testing.expect(advances > 1 and scratch_written);
         try std.testing.expect(retained == null);
         try std.testing.expect(!preparation.state.active and !preparation.page.active);
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+        if (case == .unreadable) {
+            try std.testing.expect(storage.isFenced() and !host.lifecycle.launchAllowed());
+            continue;
+        }
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+        if (case == .damaged_content or case == .replaced) {
+            try std.testing.expectEqual(@as(u64, 1), if (case == .replaced) try store_module.testing.queryU64(
+                &storage,
+                "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=2 AND last_failure_code IS NULL",
+                .{configured.accepted.session.slice()},
+            ) else try store_module.testing.queryU64(
+                &storage,
+                "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='session_damaged' AND retry_due_at_ms IS NULL",
+                .{configured.accepted.session.slice()},
+            ));
+            var retried: [1]store_module.AttemptAdmission = undefined;
+            try std.testing.expectEqual(0, try storage.admitRetries(store_module.ActiveOperationFilter.empty(), .{}, null, &retried));
+            const healthy = try store_module.testing.configureTestSession(&storage, "healthy-config");
+            try store_module.testingSubmitMessage(&storage, &tmp, "healthy-message", "healthy-key", healthy.slice(), "world");
+            var next = (try storage.admitNextModelAttempt(.{})).?;
+            const other = try next.permit.consume();
+            try std.testing.expectEqualStrings(healthy.slice(), &other.session);
+            try storage.settleModelAttemptFailure(other, .{ .uncorrelated = "provider_codec_failed" }, .ordinary, .{});
+            try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+            if (case == .replaced) try std.testing.expectEqual(2, try store_module.testing.queryU64(&storage, "SELECT attempt_ordinal FROM model_call WHERE session_ref=?1", .{configured.accepted.session.slice()}));
+            continue;
+        }
         var page: @import("activity_facts.zig").Page = undefined;
         try storage.activityPage(&.{ .session = configured.accepted.session, .kinds = .initOne(.turn_ended) }, &page);
         const expected_offer: ?u64 = if (ordered_limit) null else binding.turn_id;
@@ -10728,7 +10785,7 @@ test "pending compound overflow advances round robin while another completion se
 }
 
 test "pending compound overflow cancellation fence and shutdown release partial floor owners" {
-    for ([_]enum { stop_cursor, stop_ready, fence, shutdown }{ .stop_cursor, .stop_ready, .fence, .shutdown }) |mode| {
+    for ([_]enum { damaged, stop_cursor, stop_ready, fence, shutdown }{ .damaged, .stop_cursor, .stop_ready, .fence, .shutdown }) |mode| {
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
@@ -10739,12 +10796,18 @@ test "pending compound overflow cancellation fence and shutdown release partial 
         try fixture.stage(0, owner);
         const pending = fixture.run.slots.at(0).model_failure_preparing.response.state(PendingFailure);
         var steps: usize = 0;
-        while (if (mode == .stop_ready) !pending.floor.ready else pending.floor.cursor == null) : (steps += 1) {
+        while (if (mode == .stop_ready) !pending.floor.ready else mode != .damaged and pending.floor.cursor == null) : (steps += 1) {
             try std.testing.expect(steps < 256);
             try std.testing.expect(advancePendingFailure(&fixture.run));
         }
         try std.testing.expect(fixture.host.scratch_used.load(.acquire) >= @sizeOf(PendingFailure));
         switch (mode) {
+            .damaged => {
+                try store_module.testing.handDelete(&fixture.storage, "DELETE FROM session_revision WHERE session_ref=?1", .{fixture.sessions[0].slice()});
+                try std.testing.expect(advancePendingFailure(&fixture.run));
+                try std.testing.expect(fixture.host.lifecycle.launchAllowed());
+                try std.testing.expect(fixture.storage.leavesOut(&owner.binding.session));
+            },
             .stop_cursor, .stop_ready => {
                 var stop: protocol.SessionStopCommand = .{};
                 try stop.key.set("pending-stop");
@@ -11570,7 +11633,7 @@ const HostSchedule = struct {
     const mysql = store_module.testing.hostSchedule;
     const replies = @import("server_replies.zig");
     const reply_wire = @import("server_reply.zig");
-    const Scenario = enum { cohort, limited, damage, saved, rejected, failed, direct, declined, shutdown, queued_failure };
+    const Scenario = enum { cohort, limited, damage, saved, rejected, damaged_answer, failed, direct, declined, shutdown, queued_failure };
     const Stall = enum { admission, arguments, commit, page };
     const PageStage = @FieldType(@FieldType(model_adapter.Preparation, "state"), "stage");
     const markers = [_][]const u8{ "lane-question-one", "lane-question-two", "lane-question-three", "lane-question-four" };
@@ -11587,6 +11650,7 @@ const HostSchedule = struct {
     scenario: Scenario = .cohort,
     stall: Stall,
     slow: u8,
+    storage: *store_module.Store = undefined,
     slow_id: change_ring.Id = undefined,
     fast: u8,
     held: bool = false,
@@ -11660,7 +11724,8 @@ const HostSchedule = struct {
                 }
                 const item = "{\"type\":\"message\",\"id\":\"" ++ text ++ "-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ text ++ "\"}]}";
                 const body = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"" ++ text ++ "-response\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}\n\n";
-                peer.respondHeaders(stream, 200, body, &.{.{ .name = "content-type", .value = "text/event-stream" }});
+                if (self.scenario == .damaged_answer) mysql.deleteRevisions(self.storage, &self.sessions[i].id) catch |err| std.debug.panic("deleting revisions: {s}", .{@errorName(err)});
+                peer.respondHeaders(stream, 200, body, &.{ .{ .name = "content-type", .value = "text/event-stream" }, .{ .name = "x-request-id", .value = text ++ "-request" } });
                 return;
             }
         }
@@ -11761,7 +11826,7 @@ const HostSchedule = struct {
     fn offers(self: *HostSchedule, native: *NativeTurn, queued: *Home, direct: *Home) !bool {
         const run = native.run;
         const unit = &direct.link.unit;
-        if (self.scenario == .saved or self.scenario == .rejected) return self.stop(native);
+        if (self.scenario == .saved or self.scenario == .rejected or self.scenario == .damaged_answer) return self.stop(native);
         const a = queued.link.bash.?.buffer;
         const b = direct.loans[0].model.?.bash_lane;
         try std.testing.expect(a != b);
@@ -11863,6 +11928,10 @@ const HostSchedule = struct {
         if (self.scenario != .cohort) {
             if (self.scenario == .damage) try mysql.expectResolution(storage, &self.slow_id, "session_damaged");
             if (self.scenario == .rejected) try mysql.expectResolution(storage, &self.sessions[0].id, "contradictory_provider_output");
+            if (self.scenario == .damaged_answer) {
+                try mysql.expectResolution(storage, &self.sessions[0].id, "session_damaged");
+                try mysql.expectRequest(storage, &self.sessions[0].id, markers[0] ++ "-request");
+            }
             if (self.scenario == .saved) try mysql.expectAnswer(storage, self.sessions[0].binding.?.operation_id, markers[0]);
             return;
         }
@@ -11909,6 +11978,7 @@ const HostSchedule = struct {
         try mysql.open(&storage, &tmp);
         defer mysql.close(&storage);
         try std.testing.expectEqual(store_module.compiled_lanes, storage.lanes().len);
+        self.storage = &storage;
         self.slow_id = try configure(&storage, root, self.slow, "blocked");
         if (self.stall == .arguments) {
             try mysql.queueBash(&storage, &tmp, &self.slow_id, "blocked-bash");
@@ -12027,6 +12097,7 @@ test "independent lane Host settles damaged history while its sibling launches a
 test "independent lane Host drains saved, rejected and failed model settlements" {
     try exerciseHostScenario(.saved, .arguments);
     try exerciseHostScenario(.rejected, .arguments);
+    try exerciseHostScenario(.damaged_answer, .arguments);
     try exerciseHostScenario(.failed, .arguments);
 }
 

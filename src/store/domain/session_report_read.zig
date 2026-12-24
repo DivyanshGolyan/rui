@@ -390,7 +390,7 @@ noinline fn readCurrent(a: *EdgeReadAccess, session_ref: []const u8, profile: cl
     const scratch = a.lane.reportScratch(CurrentScratch);
     initFacts(scratch, session_ref, current);
     const facts = &scratch.facts;
-    try queueMetadata(a, session_ref, current, facts);
+    queueMetadata(a, session_ref, current, facts);
     queueHead(a, facts);
     try queueSources(a, session_ref, current, facts);
     try runCurrentReads(a, session_ref, facts, pressure);
@@ -423,18 +423,12 @@ fn valuesNow(io: std.Io, session_ref: []const u8, current: *const CurrentConfigu
     return currentValues(session_ref, current, policy, facts, counted, now_ms);
 }
 
-fn contentIdsValid(current: *const CurrentConfiguration) bool {
-    return current.instructions_id.? >= 0 and (current.output_schema_id orelse 1) >= 0 and (current.compaction_instructions_id orelse 1) >= 0 and (current.metadata_id orelse 1) >= 0;
-}
-
-fn queueMetadata(a: anytype, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
-    const instructions_id = current.instructions_id.?;
-    if (!contentIdsValid(current)) return error.CorruptStore;
+fn queueMetadata(a: anytype, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) void {
     const metadata = content_domain.content_field;
-    a.read(metadata, .{ .content_id = @intCast(instructions_id) }, &facts.instructions);
-    if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.output_schema);
-    if (current.compaction_instructions_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.compaction_instructions);
-    if (current.metadata_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.metadata);
+    a.read(metadata, .{ .content_id = current.instructions_id.? }, &facts.instructions);
+    if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.output_schema);
+    if (current.compaction_instructions_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.compaction_instructions);
+    if (current.metadata_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.metadata);
     a.read(archive_state, .{ .session = session_ref }, &facts.archive);
 }
 
@@ -517,11 +511,11 @@ fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, 
         .loaded_tools = loaded_tools,
         .app_tools = declared,
         .permission_mode = permission_mode,
-        .instructions = try publicAvailable(@intCast(current.instructions_id.?), facts.instructions),
-        .output_schema = if (current.output_schema_id) |content_id| try publicAvailable(@intCast(content_id), facts.output_schema) else null,
+        .instructions = try publicAvailable(current.instructions_id.?, facts.instructions),
+        .output_schema = if (current.output_schema_id) |content_id| try publicAvailable(content_id, facts.output_schema) else null,
         .label = if (current.label) |*label| label.slice() else null,
-        .compaction_instructions = if (current.compaction_instructions_id) |content_id| try publicAvailable(@intCast(content_id), facts.compaction_instructions) else null,
-        .metadata = if (current.metadata_id) |content_id| try publicAvailable(@intCast(content_id), facts.metadata) else null,
+        .compaction_instructions = if (current.compaction_instructions_id) |content_id| try publicAvailable(content_id, facts.compaction_instructions) else null,
+        .metadata = if (current.metadata_id) |content_id| try publicAvailable(content_id, facts.metadata) else null,
         .created_at = current.created_at,
         .archive_state = if (facts.archive) |row| row.archive_state else .active,
         .pending_messages = counted.pending,
@@ -670,7 +664,7 @@ pub const CurrentPage = struct {
                 }
                 try current.checkForReport();
                 initFacts(&self.scratch, self.session, current);
-                try queueMetadata(a, self.session, current, facts);
+                queueMetadata(a, self.session, current, facts);
                 self.stage = .metadata;
             },
             .metadata => {

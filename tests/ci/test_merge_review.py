@@ -1,10 +1,13 @@
 import argparse
 import copy
 import json
+import os
+import subprocess
 import tempfile
 from pathlib import Path
 import unittest
 
+from conflict_alert import merge_pair
 import merge_review
 import open_pr
 from pr_timeline import CODEX, review_outcomes
@@ -91,6 +94,8 @@ class CoverageTest(unittest.TestCase):
         self.forks = {}
         self.compared = []
         self.files = [{"filename": "src/server.zig"}]
+        self.merge_result = "0" * 40
+        self.merges = []
 
     def api(self, method, path, fields=()):
         if path == "graphql":
@@ -112,8 +117,14 @@ class CoverageTest(unittest.TestCase):
                     "base_commit": {"sha": left, "commit": {"tree": {"sha": tree}}}}
         self.fail(path)
 
+    def merged(self, main, reviewed):
+        self.merges.append((main, reviewed))
+        if isinstance(self.merge_result, Exception):
+            raise self.merge_result
+        return self.merge_result
+
     def reason(self):
-        return merge_review.pr_refusal(7, api=self.api, expected_head=HEAD)
+        return merge_review.pr_refusal(7, api=self.api, expected_head=HEAD, merged=self.merged)
 
     def test_codex_requires_a_full_commit_and_later_findings_block(self):
         self.comments = [summary(HEAD)]
@@ -132,7 +143,7 @@ class CoverageTest(unittest.TestCase):
 
     def test_a_changed_tree_revokes_review_even_with_an_empty_or_truncated_patch(self):
         self.tree = "e" * 40
-        self.assertIsNotNone(merge_review.pr_refusal(7, api=self.api))
+        self.assertIsNotNone(merge_review.pr_refusal(7, api=self.api, merged=self.merged))
 
     def test_history_only_followups_need_both_ancestry_and_the_complete_reviewed_change(self):
         self.assertIsNone(self.reason())
@@ -143,6 +154,32 @@ class CoverageTest(unittest.TestCase):
                 setattr(self, field, value)
                 self.assertIn("review", self.reason())
                 setattr(self, field, old)
+
+    def test_a_head_that_only_merges_main_keeps_a_review(self):
+        self.tree = "e" * 40
+        self.forks = {HEAD: "9" * 40}
+        for name, result, expected in (
+            ("same tree", self.tree, None),
+            ("another tree", "8" * 40, "does not cover"),
+            ("conflict", None, "does not cover"),
+            ("git failure", subprocess.CalledProcessError(128, "git"), "could not verify"),
+            ("timeout", subprocess.TimeoutExpired("git", 120), "could not verify"),
+        ):
+            with self.subTest(name):
+                self.merge_result = result
+                reason = self.reason()
+                if expected:
+                    self.assertIn(expected, reason)
+                else:
+                    self.assertIsNone(reason)
+                self.assertEqual(self.merges[-1], ("9" * 40, REVIEWED))
+        self.merge_result = self.tree
+        self.status = "diverged"
+        self.assertIn("does not cover", self.reason())
+
+    def test_equal_endpoints_need_no_merge(self):
+        self.assertIsNone(self.reason())
+        self.assertEqual(self.merges, [])
 
     def test_the_latest_base_change_query_covers_manual_and_automatic_retargets_and_forced_updates(self):
         query = " ".join(merge_review.CONTEXT.split())
@@ -355,6 +392,84 @@ class CoverageTest(unittest.TestCase):
                 answer["errors"] = ["partial"]
             return answer
         self.assertIn("could not verify", merge_review.pr_refusal(7, api=partial))
+
+
+class MergedTreeTest(unittest.TestCase):
+    PAIR = "".join(f"fn {name}() void {{\n    one();\n    two();\n    three();\n}}\n" for name in ("a", "b"))
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.origin = self.folder / "origin"
+        self.origin.mkdir()
+        self.environment = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                       "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example.com",
+                       "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.com"}
+        self.git("init", "--quiet", "--initial-branch=main")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.commit(code=self.PAIR, logo=b"\0base")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.origin, check=True, capture_output=True,
+                              text=True, timeout=30, env=self.environment).stdout.strip()
+
+    def commit(self, code=None, logo=None, amend=False):
+        if code is not None:
+            (self.origin / "code.zig").write_text(code)
+        if logo is not None:
+            (self.origin / "logo.bin").write_bytes(logo)
+        self.git("add", "--all")
+        self.git("commit", "--quiet", *(["--amend", "--no-edit"] if amend else ["--message=change"]))
+        return self.git("rev-parse", "HEAD")
+
+    def branches(self, pr, main):
+        self.git("checkout", "--quiet", "-b", "pr")
+        reviewed = self.commit(**pr)
+        self.git("checkout", "--quiet", "main")
+        return reviewed, self.commit(**main)
+
+    def merge(self, reviewed, main):
+        self.git("checkout", "--quiet", "--detach", reviewed)
+        self.git("merge", "--quiet", "--no-edit", main)
+
+    def tree(self):
+        return self.git("rev-parse", "HEAD^{tree}")
+
+    def merged(self, main, reviewed):
+        clone = Path(tempfile.mkdtemp(dir=self.folder))
+        self.git("clone", "--quiet", "--depth=1", "--branch=main", self.origin.as_uri(), str(clone))
+        return merge_review.merged_tree(main, reviewed, cwd=clone)
+
+    def test_only_the_tree_git_merges_matches(self):
+        edited = self.PAIR.replace("two();", "changed();", 1)
+        reviewed, main = self.branches({"code": edited}, {"code": "// above\n" * 9 + self.PAIR})
+        expected = self.merged(main, reviewed)
+        self.merge(reviewed, main)
+        self.assertEqual(expected, self.tree())
+
+        moved = "changed();".join(self.PAIR.rsplit("two();", 1))
+        self.commit(code="// above\n" * 9 + moved, amend=True)
+        self.assertNotEqual(expected, self.tree())
+
+    def test_an_amended_mode_change_differs(self):
+        reviewed, main = self.branches({"code": self.PAIR + "// pr\n"}, {"logo": b"\0main"})
+        expected = self.merged(main, reviewed)
+        self.merge(reviewed, main)
+        self.assertEqual(expected, self.tree())
+        self.git("update-index", "--chmod=+x", "code.zig")
+        self.git("commit", "--quiet", "--amend", "--no-edit")
+        self.assertNotEqual(expected, self.tree())
+
+    def test_a_failed_merge_is_neither_clean_nor_a_conflict(self):
+        reviewed, main = self.branches({"logo": b"\0pr"}, {"code": "// main\n" + self.PAIR})
+        self.assertEqual(merge_pair(main, reviewed, self.origin).state, "clean")
+        self.assertEqual(merge_pair(main, reviewed, self.folder).state, "unavailable")
+
+    def test_a_conflicting_binary_has_no_merged_tree(self):
+        reviewed, main = self.branches({"logo": b"\0pr"}, {"logo": b"\0main"})
+        self.assertIsNone(self.merged(main, reviewed))
 
 
 if __name__ == "__main__":

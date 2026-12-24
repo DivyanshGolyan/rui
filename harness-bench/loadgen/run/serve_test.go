@@ -73,6 +73,7 @@ func TestStreamFlushError(t *testing.T) {
 		step       core.Step
 		preCancel  bool
 		cancelOn   []byte
+		settles    bool
 		failWrite  func(p []byte) bool
 		failFlush  func(pending []byte, flush int) bool
 		outcome    string
@@ -86,6 +87,8 @@ func TestStreamFlushError(t *testing.T) {
 		{name: "first batch flush", step: paced, failFlush: firstFlush, wantReason: errFlush.Error()},
 		{name: "whole small reply due at once", failFlush: firstFlush, wantReason: errFlush.Error()},
 		{name: "cancelled after completed batch", step: paced, cancelOn: completed, wantSent: true, outcome: "cancelled"},
+		{name: "cancelled during completed batch flush", step: paced, cancelOn: completed, failFlush: contains(completed), settles: true, wantSent: true, outcome: "cancelled"},
+		{name: "cancelled during completed batch flush, turn end not reported", step: paced, cancelOn: completed, failFlush: contains(completed), wantReason: cancelled},
 		{name: "flushed trailer", step: paced, wantSent: true, wantDone: true, outcome: "flushed"},
 		{name: "cutoff", wantSent: true, wantDone: true, outcome: "flushed"},
 		{name: "cancelled before completed batch", step: paced, preCancel: true, wantReason: cancelled},
@@ -98,6 +101,9 @@ func TestStreamFlushError(t *testing.T) {
 				cancel()
 			}
 			d := &driver{plan: &core.Plan{Header: core.Header{TurnTimeoutNs: int64(5 * time.Second)}}, stop: make(chan struct{}), events: make(chan any, 3)}
+			if tc.settles {
+				d.plan.Header.Version, d.prof = 2, &core.Profile{Users: "line"}
+			}
 			w := &flakyFlusher{header: http.Header{}, failWrite: tc.failWrite, failFlush: tc.failFlush, cancelOn: tc.cancelOn, cancel: cancel}
 			sse := responses.NewStream(codec.Reply{ResponseID: "resp-1", Text: codec.Text("abc ", 200)})
 			var tm timing

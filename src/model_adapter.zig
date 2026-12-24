@@ -3337,7 +3337,7 @@ test "a bound trip releases ownership whether or not the sealing advance fired" 
     }
 }
 
-test "request preparation fences a saved provider bag whose bytes changed" {
+test "request preparation answers SessionDamaged for a saved provider bag whose bytes changed" {
     {
         var setup: PreparationTestSetup = undefined;
         try setup.init();
@@ -3359,11 +3359,11 @@ test "request preparation fences a saved provider bag whose bytes changed" {
         defer if (preparation.state.active) preparation.cancel();
         if (drainLivePreparation(&preparation, &setup.storage, 1, 1, 16384)) |request| {
             request.deinit(std.testing.io, preparation.writer.budget);
-            return error.ExpectedCorruptStore;
+            return error.ExpectedSessionDamaged;
         } else |err| {
-            try std.testing.expectEqual(error.CorruptStore, err);
+            try std.testing.expectEqual(error.SessionDamaged, err);
         }
-        try std.testing.expect(setup.storage.isFenced());
+        try std.testing.expect(!setup.storage.isFenced());
         try preparation.checkIntegrity(binding);
         preparation.cancel();
         try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
@@ -6620,7 +6620,7 @@ test "skills native conversation is append-only across invoke reload replay and 
     try std.testing.expect(std.mem.indexOf(u8, report, "\"turn\":null") != null);
 }
 
-test "historical accepted assistant output a database team deleted or moved reads without it, and damage to what it serves answers SessionDamaged or CorruptStore" {
+test "historical accepted assistant output a database team deleted or moved reads without it, and damage to what it serves answers SessionDamaged" {
     const Store = store.Store;
     const testingStore = store.testing.testingSqliteStore;
     const configureTestSession = store.testing.configureTestSession;
@@ -6654,8 +6654,8 @@ test "historical accepted assistant output a database team deleted or moved read
             "UPDATE conversation_entry SET session_position=session_position-99-2*source_item_ordinal WHERE source_item_ordinal IN (0,1)", .failure = null },
         .{ .fault = "UPDATE model_output_item SET attempt_ordinal=attempt_ordinal+1" },
         .{ .fault = "UPDATE model_output_item SET session_ref='f0re1g'", .failure = null },
-        .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1", .failure = error.CorruptStore },
-        .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)", .failure = error.CorruptStore },
+        .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1" },
+        .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)" },
         .{ .incompatible = .model, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=0)", .failure = null },
         .{ .fault = "UPDATE model_call SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
         .{ .fault = "UPDATE model_call SET resolution_code='future' WHERE output_item_count IS NOT NULL" },
@@ -6754,7 +6754,7 @@ test "historical accepted assistant output a database team deleted or moved read
                 },
             }
         }
-        try std.testing.expectEqual(if (case.failure) |failure| failure == error.CorruptStore else false, database.isFenced());
+        try std.testing.expect(!database.isFenced());
         if (preparation.state.active) preparation.cancel();
         try std.testing.expectEqual(@as(usize, 0), preparation.page.outstandingReaders());
     }
@@ -6768,15 +6768,15 @@ test "historical preparation rejects a served call that does not match its certi
     const TestingCall = store.TestingCall;
     const settleCallsForTesting = store.settleCallsForTesting;
     const sqlite = store.testingSqlite;
-    for ([_]struct { fault: [:0]const u8, failure: anyerror = error.SessionDamaged }{
-        .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1" },
-        .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)" },
-        .{ .fault = "UPDATE conversation_entry SET call_arguments_content_id=call_name_content_id" },
-        .{ .fault = "UPDATE model_call SET resolution_code='answer' WHERE output_item_count IS NOT NULL" },
-        .{ .fault = "UPDATE model_call SET resolution_code='compacted' WHERE output_item_count IS NOT NULL" },
-        .{ .fault = "UPDATE model_call SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
-    }) |case| {
-        errdefer std.debug.print("fault: {s}\n", .{case.fault});
+    for ([_][:0]const u8{
+        "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1",
+        "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)",
+        "UPDATE conversation_entry SET call_arguments_content_id=call_name_content_id",
+        "UPDATE model_call SET resolution_code='answer' WHERE output_item_count IS NOT NULL",
+        "UPDATE model_call SET resolution_code='compacted' WHERE output_item_count IS NOT NULL",
+        "UPDATE model_call SET resolution_code='failed' WHERE output_item_count IS NOT NULL",
+    }) |fault| {
+        errdefer std.debug.print("fault: {s}\n", .{fault});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var database: Store = undefined;
@@ -6791,8 +6791,8 @@ test "historical preparation rejects a served call that does not match its certi
         };
         try settleCallsForTesting(&database, &tmp, source, "incompatible-output", &calls);
         const binding = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-        try sqlite.exec(database.sqliteDatabase(), case.fault);
-        if (std.mem.indexOf(u8, case.fault, "conversation_entry") == null) try store.testing.syncItemEntries(&database);
+        try sqlite.exec(database.sqliteDatabase(), fault);
+        if (std.mem.indexOf(u8, fault, "conversation_entry") == null) try store.testing.syncItemEntries(&database);
         var root: [protocol.max_store_bytes]u8 = undefined;
         const length = try tmp.dir.realPath(std.testing.io, &root);
         var used: std.atomic.Value(u64) = .init(0);
@@ -6807,7 +6807,7 @@ test "historical preparation rejects a served call that does not match its certi
                 .read => unreachable,
                 .pending => {},
                 .failed => |err| {
-                    try std.testing.expectEqual(case.failure, err);
+                    try std.testing.expectEqual(error.SessionDamaged, err);
                     break;
                 },
                 .prepared => |request| {
@@ -6816,7 +6816,7 @@ test "historical preparation rejects a served call that does not match its certi
                 },
             }
         }
-        try std.testing.expectEqual(case.failure == error.CorruptStore, database.isFenced());
+        try std.testing.expect(!database.isFenced());
         preparation.cancel();
         try std.testing.expectEqual(@as(usize, 0), preparation.page.outstandingReaders());
         try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
@@ -7141,7 +7141,8 @@ test "raw image preparation rejects a wrong canonical digest before sealing" {
     preparation.encoder = codecs.resumeFrom(preparation.carry);
     try loadRawImageItem(&preparation, .{ .input_image = .png }, &.{.{ .content = content }});
     preparation.state.stage = .end;
-    try std.testing.expectError(error.CorruptStore, drainLivePreparation(&preparation, &setup.storage, 1, 1, 4096));
+    try std.testing.expectError(error.SessionDamaged, drainLivePreparation(&preparation, &setup.storage, 1, 1, 4096));
+    try std.testing.expect(!setup.storage.isFenced());
     preparation.cancel();
     try std.testing.expectEqual(@as(usize, 0), preparation.page.outstandingReaders());
     try std.testing.expectEqual(@as(u64, 0), used.load(.monotonic));
@@ -7712,7 +7713,7 @@ test "canonical ordered Message enforces the complete encoded request cap throug
     }
 }
 
-test "canonical ordered Message payload corruption fences after cancellation and Store reopen" {
+test "canonical ordered Message payload corruption damages its Session after cancellation and Store reopen" {
     for ([_][]const u8{
         @embedFile("codecs/fixtures/image-input/pixel.png"),
         @embedFile("testing/fixtures/input-baseline.jpg"),
@@ -7754,8 +7755,8 @@ test "canonical ordered Message payload corruption fences after cancellation and
             "(SELECT primary_content_id FROM command WHERE command_key='ordered-payload') AND ordinal=1");
         prep.page.open(binding);
         try prep.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
-        try std.testing.expectError(error.CorruptStore, drainLivePreparation(&prep, &setup.storage, 7, 3, 1 << 16));
-        try std.testing.expect(setup.storage.isFenced());
+        try std.testing.expectError(error.SessionDamaged, drainLivePreparation(&prep, &setup.storage, 7, 3, 1 << 16));
+        try std.testing.expect(!setup.storage.isFenced());
         prep.cancel();
         try std.testing.expect(prep.page.message_cursor == null);
         try std.testing.expectEqual(@as(usize, 0), prep.page.outstandingReaders());
@@ -7942,7 +7943,7 @@ test "canonical ordered Action Resolution counts images with Message parts at th
     }
 }
 
-test "canonical ordered Action Resolution cancellation releases readers and reopened corruption fences" {
+test "canonical ordered Action Resolution cancellation releases readers and reopened corruption answers SessionDamaged" {
     for ([_][]const u8{ image_test_png, @embedFile("testing/fixtures/input-baseline.jpg") }) |image| {
         inline for ([_]u32{ 0, 1 }) |ordinal| {
             var setup: PreparationTestSetup = undefined;
@@ -7983,8 +7984,8 @@ test "canonical ordered Action Resolution cancellation releases readers and reop
                 "(SELECT resolution_content_id FROM action_operation) AND ordinal=" ++ std.fmt.comptimePrint("{d}", .{ordinal}));
             prep.page.open(binding);
             try prep.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
-            try std.testing.expectError(error.CorruptStore, drainLivePreparation(&prep, &setup.storage, 7, 3, 1 << 16));
-            try std.testing.expect(setup.storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, drainLivePreparation(&prep, &setup.storage, 7, 3, 1 << 16));
+            try std.testing.expect(!setup.storage.isFenced());
             prep.cancel();
             try std.testing.expect(prep.page.message_cursor == null);
             try std.testing.expectEqual(@as(usize, 0), prep.page.outstandingReaders());

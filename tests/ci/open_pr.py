@@ -160,9 +160,9 @@ def reviewed_with_findings(outcomes):
 
 
 def limit_guidance(count):
-    return (f"This PR has {count} reviews with findings. Work out what a person would lose if the failing part "
-            "were deleted; delete it if that is small, ask them if the loss is theirs to weigh, "
-            "then pass `--without FILE`.")
+    return (f"This PR has {count} reviews with findings. Stop and work out whether its design is wrong, and what a "
+            "person would lose if the failing part were deleted. Redesign, delete or continue; that is your decision. "
+            "Then say why in a file and pass `--without FILE`.")
 
 
 def limit_refusal(count, answered, without):

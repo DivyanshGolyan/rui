@@ -1196,6 +1196,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             "native_targets": sorted(native_targets), "native_required": bool(native_targets),
             "mac_required": mac_required, "upgrade_required": upgrade_required,
             "unit_compile_required": any(source in paths for source in SCHEMA_SOURCES),
+            "compile_instead": ["install", *STATEMENT_TABLE_TARGETS] if changed == [STATEMENT_TABLE] else [],
             "mysql_migration": mysql_migration,
             "mysql_tests": mysql_tests,
             "retry": not strict(paths),
@@ -1301,6 +1302,7 @@ EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                                    I + "h2_fixture.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
                                    "tests/ci/bash_timing.py", "tests/ci/mysql_cost.py", LOADGEN_ROOT + "*", *MIXED_WORKLOAD_IMPORTS),
                    "host-process-test": (I + "host_process.py",)}
+STATEMENT_TABLE = "src/store/rsql_table.zig"
 # Zig 0.17.1: the compiler crashes (SEGV) on some collect builds.
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store")
 

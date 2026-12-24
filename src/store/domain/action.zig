@@ -640,6 +640,16 @@ pub const RecoveryPage = struct {
     mode: union(enum) { first, discover, recheck: Item } = .first,
     rows: [width]Item = undefined,
     len: usize = 0,
+    chosen: ?Item = null,
+    left: ?*const ready_set.LeftOut = null,
+
+    pub fn skips(page: *const RecoveryPage, session: change_ring.Id) bool {
+        return if (page.left) |left| left.contains(session) else false;
+    }
+
+    pub fn unreadable(page: *RecoveryPage, id: u64) void {
+        _ = page.accepts(@splat(0), id);
+    }
 
     pub fn limit(page: *const RecoveryPage) u64 {
         return if (page.mode == .recheck) 1 else width;
@@ -654,6 +664,10 @@ pub const RecoveryPage = struct {
             .discover => false,
             .recheck => |wanted| std.meta.eql(item, wanted),
         };
+    }
+
+    pub fn passChosen(page: *RecoveryPage) void {
+        page.after = page.chosen.?.id;
     }
 
     pub fn advance(page: *RecoveryPage) bool {
