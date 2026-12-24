@@ -641,7 +641,7 @@ pub const RecoveryPage = struct {
     rows: [width]Item = undefined,
     len: usize = 0,
     chosen: ?change_ring.Id = null,
-    host: ?*const store_core = null,
+    host: ?*const store_core.Store = null,
 
     pub fn skips(page: *const RecoveryPage, session: change_ring.Id) bool {
         return if (page.host) |host| host.leavesOut(&session) else false;
