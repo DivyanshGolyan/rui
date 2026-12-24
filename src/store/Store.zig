@@ -6386,7 +6386,7 @@ pub fn unsavedFailure(err: anyerror) anyerror {
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
         error.CorruptStore, error.SessionDamaged, error.ValueRefused => true,
-        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts, error.SelectionChanged, error.StopSelectionChanged, error.ProjectionFailed, error.ColumnRuleRefused, error.SessionPositionExhausted => !Ordinary.contains(Expected, err),
+        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts, error.IntegerOutOfRange, error.SelectionChanged, error.StopSelectionChanged, error.ProjectionFailed, error.ColumnRuleRefused, error.SessionPositionExhausted => !Ordinary.contains(Expected, err),
         else => false,
     };
 }

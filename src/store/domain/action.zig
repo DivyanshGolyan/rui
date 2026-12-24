@@ -283,7 +283,7 @@ pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane)
         "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
 }
 
-pub const ready_call_from_sql = "FROM action_operation action @index(action_operation_open) JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+pub const ready_call_from_sql = "FROM action_operation action @index(action_operation_open) JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=action.session_ref " ++
     "JOIN turn active ON active.turn_id=operation.turn_id " ++
     "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
     content_domain.Field.join("arguments", "tool_call.arguments_content_id");
@@ -1502,9 +1502,14 @@ fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.
             @setEvalBranchQuota(1_000_000);
             break :blk .ofBytes(tool_defs.Runner.app.indeterminateText(), false);
         },
-        .imported => error.CorruptStore,
-        .provider => unreachable,
+        .imported, .provider => error.CorruptStore,
     };
+}
+
+test "an interrupted call whose tool the provider runs is damage" {
+    try std.testing.expectError(error.CorruptStore, recoveryContent(.provider));
+    try std.testing.expectError(error.CorruptStore, recoveryContent(.imported));
+    _ = try recoveryContent(null);
 }
 
 fn attemptRunnerSql() []const u8 {
