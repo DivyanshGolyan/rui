@@ -411,6 +411,6 @@ test "Activity crosses a gap of any length in a few reads" {
         var reads: usize = 1;
         while (view.advance()) reads += 1;
         try std.testing.expect(reads <= 32);
-        try std.testing.expectEqual(if (direction == .forward) end else 0, if (direction == .forward) view.band.upper else view.band.lower);
+        if (direction == .forward) try std.testing.expectEqual(end, view.band.upper) else try std.testing.expectEqual(0, view.band.lower);
     }
 }
