@@ -589,6 +589,7 @@ jobs:
           targets: ${{ needs.plan.outputs.pr_setup_targets }}
           cold: ${{ needs.plan.outputs.linux_compile_targets == '[]' }}
           compiled: ${{ needs.plan.outputs.linux_compile_targets == '[]' }}
+          packages-from-artifact: 'false'
           cache-part: ${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'baseline' }}
           reuse-screen-observer: 'true'
           publish-caches: 'false'
