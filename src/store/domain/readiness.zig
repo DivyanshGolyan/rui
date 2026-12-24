@@ -24,8 +24,33 @@ const Ref = plain.Ref;
 const Named = plain.Named;
 const named = plain.named;
 const in_batch = plain.in_batch;
-const session_heads = plain.session_heads;
-const HeadRow = plain.HeadRow;
+
+const session_heads = rsql.Read(.{
+    .loop_debt = true,
+    .sql = "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,state.detail," ++ model_admission.brokenTurnSql("s.session_ref") ++ " AS broken " ++
+        "FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
+    .Args = Named,
+    .Row = HeadRow,
+    .cardinality = .each,
+});
+
+const HeadRow = struct {
+    session_ref: Ref,
+    provider: connection.Name,
+    importing: bool,
+    detail: ?Bounded(session_state.detail.max_bytes),
+    broken: bool,
+
+    pub fn stored(row: *const HeadRow) ?session_state.State {
+        if (row.broken) return null;
+        const text = if (row.detail) |*text| text else return null;
+        return session_state.detail.decode(text.slice());
+    }
+
+    pub fn session(row: *const HeadRow, head: session_state.State) readiness_rule.Session {
+        return plain.readinessOf(row.importing, head);
+    }
+};
 
 fn columnsSql(comptime session: []const u8) []const u8 {
     return "s.session_ref,s.provider," ++
