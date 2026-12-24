@@ -278,6 +278,7 @@ test "only the final model attempt exposes its public decoder diagnostic" {
 
 test "exhausted retry recovery skips a damaged Session and ends another Session's call" {
     const shared = @import("../tests.zig");
+    const Oracle = @import("../domain/readiness.zig").Oracle;
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             inline for (.{
@@ -303,6 +304,8 @@ test "exhausted retry recovery skips a damaged Session and ends another Session'
                     try std.testing.expect(try storage.claimModelAuthRefresh(binding));
                     for (1..retry_policy.maximum_attempts) |_| _ = (try shared.admitRetryForTesting(&storage)).?;
                 }
+                Oracle.damaged = sessions[0];
+                defer Oracle.damaged = null;
                 try store_testing.handDelete(&storage, damage, .{&sessions[0]});
                 try std.testing.expect(try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
                 try std.testing.expect(!try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
