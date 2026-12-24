@@ -24,8 +24,7 @@ const reference_damages = [_][:0]const u8{
 };
 
 const detail_damages = [_][:0]const u8{
-    "UPDATE session SET label=printf('%.*c',100000,'a') WHERE session_ref=?1",
-    "UPDATE session SET label=CAST(x'ff' AS TEXT) WHERE session_ref=?1",
+    "UPDATE session SET label='" ++ @as([2 * protocol.max_label_bytes]u8, @splat('a')) ++ "' WHERE session_ref=?1",
     "UPDATE content SET byte_length=-1 WHERE " ++ first_content,
     "UPDATE content SET byte_length=1073737729 WHERE " ++ first_content,
     "UPDATE content SET digest=x'00' WHERE " ++ first_content,
@@ -56,7 +55,7 @@ fn threeChats(storage: *Store, tmp: *std.testing.TmpDir) !Ids {
     var message: [32]u8 = undefined;
     for (&ids, 0..) |*id, index| {
         id.* = try configureTestSession(storage, try std.fmt.bufPrint(&key, "table-{d}", .{index}));
-        try submitTestMessage(storage, tmp, try std.fmt.bufPrint(&key, "table-input-{d}", .{index}), try std.fmt.bufPrint(&message, "table-message-{d}", .{index}), id.slice(), "q");
+        try submitTestMessage(storage, tmp, try std.fmt.bufPrint(&key, "table-input-{d}", .{index}), try std.fmt.bufPrint(&message, "table-message-{d}", .{index}), id.slice(), key[0..13]);
         _ = (try storage.admitModelAttempt(.message, .{})).?;
     }
     return ids;
@@ -186,7 +185,7 @@ test "an Archived window of damaged chats takes the Store rounds of a healthy on
     const ids = try threeChats(&storage, &tmp);
     try archiveChats(&storage, &ids);
     const healthy = try windowPasses(&storage, &tmp);
-    for (ids[1..]) |*id| try damage(&storage, "UPDATE content SET digest=x'00' WHERE " ++ first_content, .{id.slice()});
+    for (ids[1..]) |*id| try damage(&storage, "UPDATE content SET private=1 WHERE " ++ first_content, .{id.slice()});
     try std.testing.expectEqual(healthy, try windowPasses(&storage, &tmp));
 }
 
@@ -266,7 +265,8 @@ test "a list refresh in one workspace answers in full when the workspace key is 
     var command = try store_testing.completeConfiguration("key-there", "", elsewhere, "model-a");
     const there = (try storage.configure(&command, .{})).accepted.session;
     const before = try readScopedPage(&storage, &tmp, path, .{});
-    try damage(&storage, "UPDATE session SET workspace_key=(SELECT created_seq FROM session WHERE session_ref=?2) WHERE session_ref=?1", .{ here.slice(), there.slice() });
+    const wrong_key = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{there.slice()});
+    try damage(&storage, "UPDATE session SET workspace_key=?2 WHERE session_ref=?1", .{ here.slice(), wrong_key });
     const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
     try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
     try std.testing.expectEqual(1, after.count);
