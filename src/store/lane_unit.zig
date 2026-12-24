@@ -1604,7 +1604,7 @@ pub const Unit = struct {
             .preflight => u.work.preflight.awaitAnswer(),
             .running => _ = u.poll(.wait),
             .closing => u.closing.awaitAnswer(),
-            .landing => _ = u.lane.syncer.wait(u.lane.syncer.asked()),
+            .landing => u.lane.awaitAnswers(),
         }
     }
 
@@ -1618,7 +1618,7 @@ pub const Unit = struct {
             .arguments => u.work.arguments.reader.rawAnswered(),
             .running => !u.began or u.poll(.ready),
             .closing => !u.group.started or u.closing.answered(),
-            .landing => u.lane.host.ticketState(u.retained.ticket.?) != .pending,
+            .landing => u.lane.landing(u.retained.ticket.?) != .pending,
         };
     }
 
@@ -1757,7 +1757,7 @@ pub const Unit = struct {
                 u.enterPhase(.closing);
             },
             .closing => {},
-            .landing => return switch (lane.host.ticketState(u.retained.ticket.?)) {
+            .landing => return switch (lane.landing(u.retained.ticket.?)) {
                 .pending => false,
                 .durable => u.proven(),
                 .lost, .redone => u.failRecovery(),

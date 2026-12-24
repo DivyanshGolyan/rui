@@ -808,7 +808,7 @@ fn publishAfter(save: enum { mysql, held, lost }) !void {
     defer gpa.destroy(unit);
     unit.* = .{ .lane = db.bind() };
     unit.attach(wake.sender());
-    var stall: @import("store/syncer.zig").Syncer.Stall = .{};
+    var stall: store_module.testing.SyncStall = .{};
     if (save != .mysql) db.holdSyncForTesting(&stall);
     defer {
         stall.open.set(io);
@@ -819,7 +819,8 @@ fn publishAfter(save: enum { mysql, held, lost }) !void {
     const Drive = struct {
         unit: *store_module.LaneUnit,
         owner: *Relist,
-        stall: *@TypeOf(stall),
+        storage: *store_module.Store,
+        stall: *store_module.testing.SyncStall,
         lose: bool,
         steps: usize = 0,
         landings: usize = 0,
@@ -830,7 +831,7 @@ fn publishAfter(save: enum { mysql, held, lost }) !void {
                 try std.testing.expect(!self.unit.advance());
                 try std.testing.expectEqual(0, self.owner.status(0).tools);
                 self.landings += 1;
-                if (self.lose) self.unit.lane.host.syncerForTesting().testing_fault.store(true, .release);
+                if (self.lose) self.storage.syncerForTesting().testing_fault.store(true, .release);
                 self.stall.open.set(std.testing.io);
             }
             if (!self.unit.idle() and self.unit.advance()) {
@@ -843,7 +844,7 @@ fn publishAfter(save: enum { mysql, held, lost }) !void {
             return false;
         }
     };
-    var drive: Drive = .{ .owner = &owner, .unit = unit, .stall = &stall, .lose = save == .lost };
+    var drive: Drive = .{ .owner = &owner, .unit = unit, .storage = &db, .stall = &stall, .lose = save == .lost };
     const poll = @import("test_poll");
     const deadline = poll.after(io, .fromSeconds(20));
     if (save == .lost) {

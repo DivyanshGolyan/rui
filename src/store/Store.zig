@@ -5200,6 +5200,10 @@ pub const Lane = struct {
         client.finish(lane.host.io, result);
     }
 
+    pub fn landing(lane: *const Lane, ticket: Ticket) TicketState {
+        return lane.host.ticketState(ticket);
+    }
+
     pub fn awaitAnswers(lane: *Lane) void {
         if (!lane.engine.batches()) _ = lane.syncer.wait(lane.syncer.asked());
         lane.answerProven();
