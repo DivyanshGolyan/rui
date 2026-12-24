@@ -4284,7 +4284,7 @@ test "a connection leaves out damaged chats instead of picking them forever, and
         fn damage(storage: *Store, session: Session, chat: Chat) !void {
             switch (chat) {
                 .lost_open_turn, .lost_answered_turn => try store_testing.handDelete(storage, "DELETE FROM turn WHERE session_ref=?1", .{session.slice()}),
-                .last_position => try store_testing.exec(storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
+                .last_position => try store_testing.handDelete(storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
                 .lost_continuation => {
                     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
                     defer arena.deinit();
