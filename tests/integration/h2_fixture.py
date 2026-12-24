@@ -314,7 +314,10 @@ class StreamHandler(socketserver.BaseRequestHandler):
                             continue
                         for stream in pending:
                             if self.server.sse:
-                                text = next(text for _, stream_id, text, _ in self.server.streams if stream_id == stream)
+                                text = next(
+                                    text for address, stream_id, text, _ in self.server.streams
+                                    if (address, stream_id) == (self.client_address, stream)
+                                )
                                 if self.server.observed_shape:
                                     payload, answer = observed_shape_sse(stream, text)
                                     assert answer.encode() == self.server.answers[text]
@@ -392,7 +395,7 @@ class StreamHandler(socketserver.BaseRequestHandler):
                 sock.sendall(outgoing)
             if self.server.isolation and not pending and len(self.server.stream_ids) == 2:
                 self.server.ready.set()
-            if held_bodies and not outgoing_bodies and not self.server.held.is_set():
+            if held_bodies and not outgoing_bodies:
                 self.server.held.set()
                 sock.settimeout(0.05)
 
