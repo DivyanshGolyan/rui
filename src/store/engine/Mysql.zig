@@ -927,7 +927,11 @@ pub fn decodeRow(self: *Mysql, comptime Row: type, row: *Row, heads: ?*rsql.Head
     row_decoder.decodeRowSeeing(Row, &columns, self, row, heads) catch |err| switch (err) {
         error.StoreConnectionLost => return error.StoreConnectionLost,
         error.FailedAfterCommit => return error.FailedAfterCommit,
-        else => return error.CorruptStore,
+        error.ProtocolViolation => return self.lost(),
+        else => {
+            while (self.state.connection.inRow()) _ = try self.next();
+            return error.CorruptStore;
+        },
     };
 }
 pub fn stepWrite(self: *Mysql) Failure!u64 {

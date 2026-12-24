@@ -2330,10 +2330,18 @@ pub const Store = struct {
         const session = preparation.owner();
         self.readModelAdmission(preparation) catch |err| {
             if (err != error.SessionDamaged) return err;
-            try self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
+            try self.leaveOut(session);
             preparation.deinit();
         };
         return true;
+    }
+
+    pub fn leaveOut(self: *Store, session: change_ring.Id) !void {
+        return self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
+    }
+
+    pub fn leavesOut(self: *const Store, session: *const change_ring.Id) bool {
+        return self.bindTo(session).ready.leftOut().contains(session.*);
     }
 
     fn leaveOutHeld(lane: *Lane, session: change_ring.Id) error{}!void {
@@ -2660,7 +2668,7 @@ pub const Store = struct {
         var picks: [inputs.len]ready_set.Pick = undefined;
         var refreshed = false;
         while (true) {
-            const cold = !entry.lane.current();
+            const cold = try mustSurvey(entry);
             const width = if (select.target != null or cold) width: {
                 const session = select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
                 if (select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
@@ -2696,6 +2704,11 @@ pub const Store = struct {
             if (refreshed) ready.distrust();
             refreshed = true;
         }
+    }
+
+    fn mustSurvey(entry: *const Entry) !bool {
+        if (!entry.lane.current() and entry.lane.ready.leavesAnyOut()) try refreshSelection(entry);
+        return !entry.lane.current();
     }
 
     fn refreshSelection(entry: *const Entry) !void {
@@ -2844,7 +2857,7 @@ pub const Store = struct {
         var refreshed = false;
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-            const cold = !entry.lane.current();
+            const cold = try mustSurvey(entry);
             const surveyed = cold or admissions.chosen != null;
             const run = if (admissions.chosen) |pick| chosen_run: {
                 picks[0] = pick;
@@ -3629,12 +3642,24 @@ pub const Store = struct {
     }
 
     fn recoverPaged(lane: *Lane, comptime T: type, input: T.Input) !transition.Routed(bool) {
-        var page: action_domain.RecoveryPage = .{};
+        var page: action_domain.RecoveryPage = .{ .left = lane.ready.leftOut() };
         var job = input;
         job.page = &page;
         while (true) {
-            const result = try transition.apply(lane, T, job, .{});
-            if (result == .routed or result.done or !page.advance()) return result;
+            const result = transition.apply(lane, T, job, .{}) catch |err| {
+                const chosen = page.chosen orelse return err;
+                if (err != error.SessionDamaged) return err;
+                lane.dropDamaged(chosen.session, err, @typeName(T));
+                if (!page.skips(chosen.session)) return err;
+                continue;
+            };
+            switch (result) {
+                .routed => |away| {
+                    if (page.chosen == null or !lane.host.leavesOut(&away)) return result;
+                    page.passChosen();
+                },
+                .done => |recovered| if (recovered or !page.advance()) return result,
+            }
         }
     }
 
@@ -3749,7 +3774,7 @@ pub const Store = struct {
         var chosen_len = route.chosen_len;
         var next_scheduled = scheduled;
         while (true) {
-            const cold = !entry.lane.current();
+            const cold = try mustSurvey(entry);
             const sessions = if (chosen_len != 0) route.chosen[0..chosen_len] else if (!cold) ready: {
                 const admitted = readiness_domain.admitted(entry.lane.admissionGate());
                 if (next_scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
@@ -3867,6 +3892,14 @@ pub const Store = struct {
             },
             else => unreachable,
         }
+    }
+
+    pub fn leaveDamaged(self: *Store, session: change_ring.Id, operation: []const u8) !void {
+        return self.queue().run(leaveDamagedHeld, self.bindTo(&session), .{ session, operation });
+    }
+
+    fn leaveDamagedHeld(lane: *Lane, session: change_ring.Id, operation: []const u8) !void {
+        lane.dropDamaged(session, error.SessionDamaged, operation);
     }
 
     pub fn modelOperationKind(self: *Store, binding: AttemptBinding) !ModelOperationKind {
@@ -4124,7 +4157,7 @@ pub const Store = struct {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
         var settlement: model_settlement_domain.SettleFailure = .{ .input = .{ .entry = &entry, .floor = lane.reportScratch(@import("domain/history_floor.zig").FloorSearch), .prepared = prepared, .io = self.io, .binding = binding, .failure = &failure, .disposition = &disposition } };
-        entry.finishTransaction(model_settlement_domain.SettleFailure.Ordinary, faults, transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults)) catch |err| {
+        entry.finishRequest(model_settlement_domain.SettleFailure.Ordinary, faults, "model failure save", transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults)) catch |err| {
             if (err == error.FloorPreparationRequired) return false;
             return err;
         };
@@ -6160,6 +6193,10 @@ pub const CorpusVisit = enum {
         }
     }
 };
+
+pub fn unsavedFailure(err: anyerror) anyerror {
+    return if (err == error.StaleAttemptBinding) error.SessionDamaged else err;
+}
 
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {

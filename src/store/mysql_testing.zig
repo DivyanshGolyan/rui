@@ -5473,12 +5473,96 @@ fn proveTerminal(kind: TerminalCase, drop: Drop) !void {
     try std.testing.expect(reply == .accepted and !storage.isFenced());
 }
 
+test "store.mysql independent lane leaves a damaged Session's model failure and keeps running" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const ref = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "damaged");
+    try testing.submitTestMessage(&storage, &tmp, "before", "before", ref.slice(), "question");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    try surveyIndependent(&unit);
+    var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+    defer prep.deinit();
+    try std.testing.expect(try unit.admit(.message, &prep, 1, null, .{}));
+    try finishIndependent(&unit);
+    const binding = unit.completion().admission.saved[0].permit.binding;
+    try testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{ref.slice()});
+    try unit.queueFailure(std.testing.allocator, .{ .model = .{ .binding = binding, .failure = .{ .uncorrelated = "provider_prepare" }, .disposition = .ordinary, .faults = .{} } });
+    try std.testing.expect(try unit.startFailure());
+    try finishIndependent(&unit);
+    try std.testing.expectError(error.SessionDamaged, unit.completion().failure.result);
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql independent lane leaves out a damaged Session's approval decline and picks healthy work" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const fixtures = @import("tests.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const lane = &storage.lanes()[1];
+    var waiting: usize = 0;
+    var index: usize = 0;
+    while (waiting < 2) : (index += 1) {
+        try std.testing.expect(index < 64);
+        var names: [3][32]u8 = undefined;
+        const ref = try fixtures.configureTestSessionAsk(&storage, try std.fmt.bufPrint(&names[0], "decline-{d}", .{index}));
+        if (storage.bindToRef(ref.slice()) != lane) continue;
+        waiting += 1;
+        const message = try std.fmt.bufPrint(&names[1], "run-{d}", .{index});
+        try testing.submitTestMessage(&storage, &tmp, message, message, ref.slice(), "run");
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try fixtures.settleTwoActionsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&names[2], "calls-{d}", .{index}));
+        const next = try std.fmt.bufPrint(&names[1], "next-{d}", .{index});
+        try testing.submitTestMessage(&storage, &tmp, next, next, ref.slice(), "new instructions");
+    }
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = lane };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    const first = (try pickDecline(&unit)).?;
+    var decline: @import("../command_input.zig").PermissionDecisionCommand = .{ .session = first.session, .action_id = first.action_id };
+    try decline.key.set("damaged-decline");
+    try testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{first.session.slice()});
+    _ = try unit.submit(.{ .decline = .{ .decision = decline, .faults = .{} } });
+    try finishIndependent(&unit);
+    try unit.completion().core_done;
+    try std.testing.expect(!storage.isFenced());
+    const healthy = (try pickDecline(&unit)).?;
+    try std.testing.expect(!std.mem.eql(u8, healthy.session.slice(), first.session.slice()));
+}
+
+fn pickDecline(unit: *LaneUnit) !?@FieldType(@import("domain/action.zig").CoreWork, "auto_deny") {
+    try surveyIndependent(unit);
+    _ = try unit.submit(.{ .pick_core = .fromFree(2, true) });
+    try finishIndependent(unit);
+    return (try unit.completion().core_pick orelse return null).auto_deny;
+}
+
 pub const HostSchedule = struct {
     pub const admitBash = action_tests.admitTestBash;
     pub const queueBash = action_tests.queueTestBash;
 
     pub fn damageMessage(storage: *Store, text: []const u8) !void {
         try exec(storage, "UPDATE content SET private=1 WHERE digest=?1", .{testing.Blob{ .bytes = &protocol.contentDigest(text) }});
+    }
+
+    pub fn deleteRevisions(storage: *Store, session: []const u8) !void {
+        try execWithoutForeignKeys(storage, "DELETE FROM session_revision WHERE session_ref=?1", .{session});
+    }
+
+    pub fn expectRequest(storage: *Store, session: []const u8, request: []const u8) !void {
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(storage, "SELECT count(*) FROM model_call WHERE session_ref=?1 AND request_id=?2", .{ session, request }));
     }
 
     pub fn expectResolution(storage: *Store, session: []const u8, code: []const u8) !void {
