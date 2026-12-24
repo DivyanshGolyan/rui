@@ -5610,6 +5610,12 @@ pub const Lane = struct {
         return if (lane.engine.batches()) .{ .start = chosen, .selector = lane.host.storedSelector() } else null;
     }
 
+    pub fn damagedBy(lane: *const Lane, comptime Expected: type, err: anyerror) bool {
+        if (sessionDamaged(Expected, err)) return true;
+        if (engineFailed(err) or Ordinary.contains(Expected, err)) return false;
+        return lane.engine.refusedValue() or err == error.SelectionChanged or err == error.ProjectionFailed;
+    }
+
     pub fn dropDamaged(lane: *Lane, session: change_ring.Id, cause: anyerror, operation: []const u8) void {
         stderr.print("rui: {s} left out a damaged Session: {s}\n", .{ operation, @errorName(cause) });
         lane.leaveOut(session);
@@ -5633,7 +5639,7 @@ pub const Lane = struct {
             .deferred => unreachable,
             .failed => |err| {
                 if (err == error.SetCountMiss) return .none;
-                if (!sessionDamaged(Ordinary.none, err)) return err;
+                if (!lane.damagedBy(Ordinary.none, err)) return err;
                 lane.dropDamaged(session, err, "AdmitRetry");
                 return .left;
             },
@@ -6264,7 +6270,7 @@ pub const Entry = struct {
     pub fn finishSessionRead(self: Entry, comptime Expected: type, request: []const u8, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
-            if (sessionDamaged(Expected, err) or (self.lane.engine.refusedValue() and !engineFailed(err) and !Ordinary.contains(Expected, err))) {
+            if (self.lane.damagedBy(Expected, err)) {
                 stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ request, @errorName(err) });
                 return error.SessionDamaged;
             }

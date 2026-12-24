@@ -2165,7 +2165,7 @@ pub const AdmitModel = struct {
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
                 .failed => |err| {
-                    if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
+                    if (lane.damagedBy(store_core.Ordinary.none, err)) {
                         lane.dropDamaged(inputs[i].session, err, "AdmitModel");
                         stale.damaged[stale.damaged_len] = inputs[i].session;
                         stale.damaged_len += 1;
@@ -2531,7 +2531,7 @@ pub const AdmitModel = struct {
             options.cap = 1;
             if (options.stop_on_first_deferred and answers[0].verdict == .deferred) {
                 const deferred = slot.deferPick(oldest, &answers[0], entry) catch |err| {
-                    if (!store_core.sessionDamaged(store_core.Ordinary.none, err)) return err;
+                    if (!entry.lane.damagedBy(store_core.Ordinary.none, err)) return err;
                     entry.lane.dropDamaged(oldest.session, err, "AdmitModel");
                     stale.damaged[0] = oldest.session;
                     stale.damaged_len = 1;
