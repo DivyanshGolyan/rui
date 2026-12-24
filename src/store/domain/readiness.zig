@@ -39,7 +39,8 @@ fn columnsSql(comptime session: []const u8) []const u8 {
         action_domain.readyCallSql(session, .bash) ++ " AS bash," ++
         model_admission.retryingSql(session) ++ " AS retrying," ++
         model_admission.retryWaitSql("operation_id", session) ++ " AS retry_operation," ++
-        model_admission.retryWaitSql("retry_due_at_ms", session) ++ " AS retry_due_at_ms";
+        model_admission.retryWaitSql("retry_due_at_ms", session) ++ " AS retry_due_at_ms," ++
+        plain.hasUnboundCallSql(session) ++ " AS lost_call";
 }
 
 const Row = struct {
@@ -56,6 +57,7 @@ const Row = struct {
     retrying: bool,
     retry_operation: ?u64,
     retry_due_at_ms: ?u64,
+    lost_call: bool,
 };
 
 const readiness = rsql.Read(.{
@@ -775,7 +777,13 @@ pub const Ready = struct {
         pub fn visit(filling: *Filling, row: *const Row) bool {
             const id = idOf(row) orelse return true;
             if (!filling.homes.owns(&id)) return true;
-            filling.homes.homeOf(&id).rebuilt(id, readinessOf(row, filling.served)) catch {
+            const ready = filling.homes.homeOf(&id);
+            if (row.lost_call) {
+                if (!ready.left.contains(id)) reportLeftOut("dispatch work read", &id, error.CorruptStore);
+                filling.failed = !ready.exclude(id, readinessOf(row, filling.served));
+                return !filling.failed;
+            }
+            ready.rebuilt(id, readinessOf(row, filling.served)) catch {
                 filling.failed = true;
                 return false;
             };
@@ -1462,6 +1470,7 @@ fn messageRow(id: change_ring.Id) !Row {
         .retrying = false,
         .retry_operation = null,
         .retry_due_at_ms = null,
+        .lost_call = false,
     };
 }
 

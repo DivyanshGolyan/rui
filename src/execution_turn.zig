@@ -22,7 +22,7 @@ pub const Outcome = union(enum) {
     terminate,
 };
 
-const AdmissionKey = struct { generation: u64, staged: u64, pacing: u64, slot_changes: u64, paused: bool, capacity: DispatchCapacity };
+const AdmissionKey = struct { generation: u64, staged: u64, pacing: u64, slot_changes: u64, left_out: u64, paused: bool, capacity: DispatchCapacity };
 
 pub const Work = struct {
     core: bool = true,
@@ -34,7 +34,7 @@ pub const Work = struct {
     retry_waiting: bool = false,
 };
 
-const WorkKey = struct { generation: u64, staged: u64, pacing: u64, paused: bool, capacity: DispatchCapacity };
+const WorkKey = struct { generation: u64, staged: u64, pacing: u64, left_out: u64, paused: bool, capacity: DispatchCapacity };
 
 const RetryKey = struct { generation: u64, staged: u64, pacing: u64 = 0, slot_changes: u64 };
 
@@ -227,7 +227,7 @@ test "a retry outlook is none without retry work, unknown until a pass read it, 
     };
     for (cases) |case| {
         var state: State = .{};
-        if (case.work) |retry| state.work = .{ .key = .{ .generation = 1, .staged = 0, .pacing = 0, .paused = false, .capacity = undefined }, .found = .{ .retry = retry } };
+        if (case.work) |retry| state.work = .{ .key = .{ .generation = 1, .staged = 0, .pacing = 0, .left_out = 0, .paused = false, .capacity = undefined }, .found = .{ .retry = retry } };
         if (case.read) state.idle_retry = key;
         state.next_retry_unix_ms = case.due;
         try std.testing.expectEqual(case.want, state.retryOutlook(case.now));
@@ -258,6 +258,11 @@ fn stagedWrites(context: anytype) u64 {
     return if (comptime @hasDecl(T, "stagedWrites")) context.stagedWrites() else 0;
 }
 
+fn chatsLeftOut(context: anytype) u64 {
+    const T = @typeInfo(@TypeOf(context)).pointer.child;
+    return if (comptime @hasDecl(T, "chatsLeftOut")) context.chatsLeftOut() else 0;
+}
+
 noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timestamp) error{Fence}!bool {
     var made_progress = try context.pollMail();
     const capacity_released = state.capacity_was_full and context.freeSlots() != 0;
@@ -273,12 +278,13 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
         .staged = stagedWrites(context),
         .pacing = context.releasePauses(),
         .slot_changes = context.slotChanges(),
+        .left_out = chatsLeftOut(context),
         .paused = context.turnsPaused(),
         .capacity = context.dispatchCapacity(),
     };
     const retry_key: RetryKey = .{ .generation = admission_key.generation, .staged = admission_key.staged, .pacing = admission_key.pacing, .slot_changes = admission_key.slot_changes };
     const scanned = if (state.idle_admission) |previous| std.meta.eql(previous, admission_key) else false;
-    const work_key: WorkKey = .{ .generation = admission_key.generation, .staged = admission_key.staged, .pacing = admission_key.pacing, .paused = admission_key.paused, .capacity = admission_key.capacity.workInput() };
+    const work_key: WorkKey = .{ .generation = admission_key.generation, .staged = admission_key.staged, .pacing = admission_key.pacing, .left_out = admission_key.left_out, .paused = admission_key.paused, .capacity = admission_key.capacity.workInput() };
     const core_due = if (state.idle_core) |kept| !std.meta.eql(kept, work_key) else true;
     const work_stands = if (state.work) |kept| std.meta.eql(kept.key, work_key) else false;
     if (!work_stands and (core_due or !scanned)) {
@@ -389,7 +395,7 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
         }
     }
     state.idle_admission = if (found_nothing) admission_key else null;
-    return made_progress;
+    return made_progress or chatsLeftOut(context) != admission_key.left_out;
 }
 
 fn expireAppCalls(state: *State, context: anytype) error{Fence}!bool {
@@ -542,6 +548,8 @@ const Recording = struct {
     generation: u64 = 0,
     generation_advance: u64 = 1,
     staged: u64 = 0,
+    left_out: u64 = 0,
+    core_leaves_out: u64 = 0,
     pacing: u64 = 0,
     fenced: bool = false,
     provider: bool = true,
@@ -655,6 +663,10 @@ const Recording = struct {
 
     pub fn stagedWrites(self: *const Recording) u64 {
         return self.staged;
+    }
+
+    pub fn chatsLeftOut(self: *const Recording) u64 {
+        return self.left_out;
     }
 
     fn commitGeneration(self: *Recording) u64 {
@@ -836,6 +848,9 @@ const Recording = struct {
             return .admitted;
         }
         self.record(.run_core);
+        self.left_out += self.core_leaves_out;
+        if (self.core_leaves_out != 0) self.work = .{ .core = false, .mcp = false, .message = false, .tool_continuation = false, .retry = false };
+        self.core_leaves_out = 0;
         return self.core_admission;
     }
 
@@ -1410,6 +1425,22 @@ test "L1 S4b a staged write reruns the work read with no commit" {
     _ = run(&state, &context);
     _ = run(&state, &context);
     try std.testing.expect(context.work_scans > scans);
+}
+
+test "a chat left out during a core call pick reruns the work read, and the next call starts with no commit" {
+    for ([_][2]Kind{ .{ .bash, .message }, .{ .message, .bash } }) |order| {
+        var context: Recording = .{ .provider = true, .free = 1, .generation_advance = 0, .core_leaves_out = 1, .work = .{ .bash = false, .mcp = false, .message = false, .tool_continuation = false, .retry = false } };
+        var state: State = .{};
+        for (order, 0..) |kind, at| {
+            const held = std.mem.indexOfScalar(Kind, &state.preference, kind).?;
+            std.mem.swap(Kind, &state.preference[at], &state.preference[held]);
+        }
+        try std.testing.expectEqual(Outcome.continue_immediately, run(&state, &context));
+        context.bash_admission = .admitted;
+        _ = run(&state, &context);
+        try std.testing.expectEqual(@as(usize, 2), context.work_scans);
+        try std.testing.expectEqual(1, context.count(.admit_bash));
+    }
 }
 
 test "a pause or resume reruns the message scan with no commit" {
