@@ -36,6 +36,7 @@ class WorkloadTest(unittest.TestCase):
         self.assertEqual(self.header, {
             'version': 2, 'profile': 'round-1', 'seed': SEED, 'agents': 6, 'mode': 'levels', 'levels': [4, 6],
             'settle_ns': 20 * NS, 'window_ns': 40 * NS, 'min_calls': 500, 'max_window_ns': 300 * NS,
+            'delay_limit_ns': NS,
             'turn_timeout_ns': 600 * NS, 'drain_ns': 120 * NS, 'cutoff_reply_bytes': 128,
             'reply_line': workload.REPLY_LINE, 'trailer': 'immediate', 'history_turns_parallel': 32})
 

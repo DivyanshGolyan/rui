@@ -3,6 +3,7 @@ import random
 from typing import NamedTuple
 
 from bench.ledger import NS
+from bench.verdict import DELAY_S
 
 PROFILE = 'round-1'
 SETTLE_S = 20
@@ -121,7 +122,7 @@ def plan(levels, seed, settle=SETTLE_S, window=WINDOW_S, min_calls=MIN_CALLS, ma
         raise ValueError(f'levels must be increasing agent counts, not {levels}')
     header = {'version': 2, 'profile': PROFILE, 'seed': seed, 'agents': levels[-1], 'mode': 'levels',
               'levels': list(levels), 'settle_ns': settle * NS, 'window_ns': window * NS, 'min_calls': min_calls,
-              'max_window_ns': max_window * NS, 'turn_timeout_ns': TURN_TIMEOUT_S * NS,
+              'max_window_ns': max_window * NS, 'delay_limit_ns': round(DELAY_S * NS), 'turn_timeout_ns': TURN_TIMEOUT_S * NS,
               'drain_ns': DRAIN_S * NS, 'cutoff_reply_bytes': REPLY_BYTES_CUT, 'reply_line': REPLY_LINE,
               'trailer': 'immediate', 'history_turns_parallel': HISTORY_PARALLEL}
     horizons = horizons_s(levels, settle, window, min_calls, max_window)

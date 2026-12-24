@@ -90,6 +90,14 @@ class JudgeTest(unittest.TestCase):
                 self.assertAlmostEqual(verdict['delay_s']['p99'], p99)
                 self.assertEqual(verdict['outcome'] == 'pass', passes)
 
+    def test_a_window_closed_on_more_late_steps_than_a_hundredth_of_its_bound_fails_on_delay(self):
+        bound, late = 1000, 11
+        for steps in (late, 500, bound):
+            with self.subTest(steps=steps):
+                rows = [call(101)] * late + calls([0.1] * (steps - late))
+                verdict = judge(measured(end_ns=ns(112)), rows, memory())
+                self.assertEqual((verdict['outcome'], verdict['failed']), ('fail', ['delay']))
+
     def test_a_call_still_waiting_counts_with_the_delay_it_has_so_far(self):
         cases = (
             ('waiting since the window', call(137), [3]),
@@ -146,6 +154,15 @@ class JudgeTest(unittest.TestCase):
     def test_sensitivity_moves_the_delay_threshold(self):
         verdict = judge(measured(), calls([.7] * 48), memory())
         self.assertEqual(verdict['sensitivity'], {'delay_s': {.5: False, 1.0: True, 2.0: True}})
+
+    def test_only_a_window_stopped_early_says_nothing_about_a_longer_limit(self):
+        for name, changes, limits in (
+                ('stopped before the minimum window', {'end_ns': ns(112), 'stopped_early': True}, [.5, 1.0]),
+                ('stopped after the minimum window', {'end_ns': ns(149), 'stopped_early': True}, [.5, 1.0]),
+                ('completed', {}, [.5, 1.0, 2.0])):
+            with self.subTest(name):
+                verdict = judge(measured(**changes), calls([1.5] * 48), memory())
+                self.assertEqual(verdict['sensitivity'], {'delay_s': {limit: limit == 2.0 for limit in limits}})
 
     def test_calls_per_agent_counts_the_agents_that_made_none(self):
         rows = [call(110), call(111), call(112, agent=1), call(99, agent=1), call(113, kind='message', agent=2)]
