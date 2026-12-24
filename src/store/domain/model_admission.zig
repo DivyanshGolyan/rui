@@ -2174,8 +2174,7 @@ pub const AdmitModel = struct {
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
                 .failed => |err| {
-                    if (err == error.InvalidSession or store_core.sessionDamaged(store_core.Ordinary.none, err)) {
-                        lane.dropDamaged(inputs[i].session, err, "AdmitModel");
+                    if (lane.leaveOutFailed(inputs[i].session, err, "AdmitModel")) {
                         stale.damaged[stale.damaged_len] = inputs[i].session;
                         stale.damaged_len += 1;
                     } else if (failure == null) {

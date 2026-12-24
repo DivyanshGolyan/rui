@@ -916,7 +916,7 @@ fn PlanDeferred(comptime T: type) type {
 
 fn PlanAnswer(comptime T: type) type {
     return struct {
-        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: (T.Failure || PlanGuards(T) || error{ InvalidSession, StatementFailed, ValueRefused, TooManyLookupKeys }) },
+        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: (T.Failure || PlanGuards(T) || error{ InvalidSession, SessionPositionExhausted, StatementFailed, ValueRefused, TooManyLookupKeys }) },
         effect: ?T.Effect = null,
     };
 }
