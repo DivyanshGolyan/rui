@@ -2331,10 +2331,14 @@ pub const Store = struct {
         const session = preparation.owner();
         self.readModelAdmission(preparation) catch |err| {
             if (err != error.SessionDamaged) return err;
-            try self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
+            try self.leaveOut(session);
             preparation.deinit();
         };
         return true;
+    }
+
+    pub fn leaveOut(self: *Store, session: change_ring.Id) !void {
+        return self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
     }
 
     fn leaveOutHeld(lane: *Lane, session: change_ring.Id) error{}!void {

@@ -5646,7 +5646,9 @@ fn saveFailure(
         run.shared.probes.storeFaults(.model_failure),
         if (floor) |f| f.completedFloor() else null,
     ) catch |err| {
-        if (err != error.SupersededByControl) run.storeFailure("model failure save", store_module.unsavedFailure(err));
+        const cause = store_module.unsavedFailure(err);
+        if (cause == error.SessionDamaged) run.shared.store.leaveOut(binding.session) catch |left| run.storeFailure("model failure save", left);
+        if (cause != error.SupersededByControl) run.storeFailure("model failure save", cause);
         return .finished;
     };
     if (!settled) return .prepare_floor;
@@ -8968,6 +8970,8 @@ test "an encode failure or a damaged Session history settles unanswered and rele
                 "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='session_damaged' AND retry_due_at_ms IS NULL",
                 .{configured.accepted.session.slice()},
             ));
+            var retried: [1]store_module.AttemptAdmission = undefined;
+            try std.testing.expectEqual(0, try storage.admitRetries(store_module.ActiveOperationFilter.empty(), .{}, null, &retried));
             const healthy = try store_module.testing.configureTestSession(&storage, "healthy-config");
             try store_module.testingSubmitMessage(&storage, &tmp, "healthy-message", "healthy-key", healthy.slice(), "world");
             var next = (try storage.admitNextModelAttempt(.{})).?;
@@ -8975,6 +8979,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             try std.testing.expectEqualStrings(healthy.slice(), &other.session);
             try storage.settleModelAttemptFailure(other, .{ .uncorrelated = "provider_codec_failed" }, .ordinary, .{});
             try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+            if (case == .replaced) try std.testing.expectEqual(2, try store_module.testing.queryU64(&storage, "SELECT attempt_ordinal FROM model_call WHERE session_ref=?1", .{configured.accepted.session.slice()}));
             continue;
         }
         var page: @import("activity_facts.zig").Page = undefined;
