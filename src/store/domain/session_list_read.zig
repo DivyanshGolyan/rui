@@ -187,9 +187,7 @@ const retry_crossings = rsql.Read(.{
 });
 
 const next_retry_crossing = rsql.Read(.{
-    .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) " ++
-        "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
         "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 " ++
         "ORDER BY o.retry_due_at_ms LIMIT 1",

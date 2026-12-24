@@ -703,7 +703,7 @@ pub const Unit = struct {
     pub const Crossings = struct { through: u64 = 0, next: u64 = 0, reading: bool = false };
 
     pub fn publishDue(u: *Unit, clock: *Crossings, now: u64) !bool {
-        if (clock.reading or !u.lane.current() or (now < clock.next and !u.lane.ready.crossed(clock.through, now))) return false;
+        if (clock.reading or !u.lane.current() or (now >= clock.through and now < clock.next and !u.lane.ready.crossed(clock.through, now))) return false;
         return u.submit(.{ .crossings = .{ .clock = clock, .now = now } });
     }
 

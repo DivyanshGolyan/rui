@@ -282,15 +282,17 @@ test "a lane publishing a retry crossing proves it for line subscribers with no 
                     while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
                     unit.detach();
                 }
-                try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } }));
-                while (!unit.advance()) unit.awaitForTesting();
-                try unit.completion().survey;
                 var commits: CommitCounter = .{};
                 var counted: store_core.CommitSubscriber = .{ .context = &commits, .notify = CommitCounter.notify };
                 storage.commitSubscriber().store(&counted, .release);
                 defer storage.commitSubscriber().store(null, .release);
                 const Due = struct {
                     fn publish(lane_unit: *Unit, times: *Unit.Crossings, now: u64) !void {
+                        if (!lane_unit.lane.current()) {
+                            try std.testing.expect(try lane_unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } }));
+                            while (!lane_unit.advance()) lane_unit.awaitForTesting();
+                            try lane_unit.completion().survey;
+                        }
                         try std.testing.expect(try lane_unit.publishDue(times, now));
                         while (!lane_unit.advance()) lane_unit.awaitForTesting();
                         try lane_unit.completion().survey;
@@ -306,6 +308,10 @@ test "a lane publishing a retry crossing proves it for line subscribers with no 
                 while (@atomicLoad(usize, &commits.count, .acquire) == 0) try std.Thread.yield();
                 try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
                 try std.testing.expectEqual(@as(usize, 1), commits.count);
+                for ([_]u64{ due - 1, due }, 2..) |now, published| {
+                    try Due.publish(&unit, &clock, now);
+                    try std.testing.expectEqual(before + published, storage.commitGeneration());
+                }
             }
         }
     }.run);
