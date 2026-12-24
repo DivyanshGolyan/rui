@@ -18,7 +18,6 @@ const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
 const Ref = @import("../bounded.zig").Bounded(@import("../session_id.zig").bytes);
 const alloc = std.heap.c_allocator;
-const stderr = @import("../stderr.zig");
 const Binder = Store.Binder;
 
 pub var testing_fail_alloc: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
@@ -67,9 +66,10 @@ pub const Work = struct {
         };
     }
 
-    fn leaveOut(self: *Work, slot: usize) void {
-        reportDamaged();
-        self.record(slot, .blocked);
+    fn leaveOut(self: *Work, db: *Store, key: ready.Key, slot: usize) !void {
+        try db.mailState().left.add(key);
+        self.served[slot] = true;
+        self.outcomes[slot] = .damaged;
     }
 
     fn write(self: *Work, db: *Store, comptime Hook: type, keys: []const ready.Key, slots: []const usize, hook: *Hook, faults: core.Faults) !void {
@@ -78,14 +78,14 @@ pub const Work = struct {
             for (slots, results[0..slots.len]) |slot, settled| self.record(slot, settled);
             return;
         } else |err| if (err != error.SessionDamaged) return err;
-        if (keys.len == 1) return self.leaveOut(slots[0]);
+        if (keys.len == 1) return self.leaveOut(db, keys[0], slots[0]);
         for (keys, slots) |*one, slot| {
             hook.* = initial;
             if (receiveWrite(db, Hook, one[0..1], hook, faults)) |results| {
                 self.record(slot, results[0]);
             } else |err| {
                 if (err != error.SessionDamaged) return err;
-                self.leaveOut(slot);
+                try self.leaveOut(db, one.*, slot);
             }
         }
     }
@@ -102,13 +102,13 @@ pub const Work = struct {
                 preview[i] = null;
                 bindings[i] = null;
                 if (keys.len == 1) {
-                    self.leaveOut(base);
+                    try self.leaveOut(db, keys[0], base);
                     continue;
                 }
                 db.queue().run(mailPreflightHeld, db.bindTo(&keys[i].target), .{ keys[i..][0..1], scratch, preview[i..][0..1], bindings[i..][0..1], arena.allocator() }) catch |single| {
                     if (single != error.SessionDamaged) return single;
                     preview[i] = null;
-                    self.leaveOut(base + i);
+                    try self.leaveOut(db, keys[i], base + i);
                 };
             }
         };
@@ -147,6 +147,7 @@ pub const Work = struct {
 
     pub fn delivered(self: *const Work) !@FieldType(Birth.Event, "delivered") {
         if (self.outcomes[0] == .blocked) return error.CorruptStore;
+        if (self.outcomes[0] == .damaged) return error.SessionDamaged;
         return .{ .token = if (self.count == 0) null else self.tokens[0], .result = self.create.result };
     }
 
@@ -195,10 +196,6 @@ fn enterStage(db: *Store, round: *Round, next: Stage, prove: bool) !void {
     round.stage = next;
 }
 
-fn reportDamaged() void {
-    stderr.print("rui: mail left out a damaged Session: {s}\n", .{@errorName(error.SessionDamaged)});
-}
-
 fn noteDrain(state: *core.MailState, result: tree.Drain.Result) bool {
     if (result == .blocked) state.results_waiting = true;
     return result == .admitted;
@@ -209,7 +206,9 @@ fn discover(db: *Store, round: *Round) !void {
     const generation = db.settledGeneration();
     if (round.start or self.cursor != null) {
         const page = try db.queue().run(discoverMailHeld, db.bind(), .{self.cursor});
-        for (page.keys[0..page.len]) |key| try self.pairs.notice(alloc, key);
+        for (page.keys[0..page.len]) |key| {
+            if (!self.left.keys.contains(key)) try self.pairs.notice(alloc, key);
+        }
         self.cursor = page.after;
     }
     if (round.start or self.held != null) {
@@ -218,13 +217,14 @@ fn discover(db: *Store, round: *Round) !void {
         const count = @min(page.len, ready.credit / 2);
         round.budget -= count;
         for (page.targets[0..count]) |target| {
+            if (self.left.keys.contains(ready.LeftOut.results(target.ref))) continue;
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             if (drainTarget(db, round, target, arena.allocator())) |result| {
                 if (noteDrain(self, result)) round.drained = true;
             } else |err| {
                 if (err != error.SessionDamaged) return err;
-                reportDamaged();
+                try self.left.add(.results(target.ref));
             }
         }
         self.held = if (count < page.len) .{ .bytes = page.targets[count - 1].ref, .len = page.targets[count - 1].ref.len } else page.after;
@@ -738,6 +738,7 @@ pub const MailLoop = struct {
     pair: usize = 0,
     generation: ?u64 = null,
     blocked: bool = false,
+    left: ready.LeftOut = .{},
 
     pub fn init(db: *Store, home: *Lane, faults: core.Faults, files: capture.Files) MailLoop {
         return .{ .db = db, .home = home, .faults = faults, .files = files };
@@ -824,16 +825,28 @@ pub const MailLoop = struct {
     }
 
     fn complete(loop: *MailLoop) !bool {
+        return loop.settleHop() catch |err| {
+            if (err != error.SessionDamaged) return err;
+            if (loop.birth != null) return loop.endBirth(err);
+            if (loop.key) |key| {
+                try loop.left.add(key);
+                loop.finishKey(.damaged);
+            } else {
+                try loop.left.add(.results(loop.results.targets[loop.next].ref));
+                loop.next += 1;
+            }
+            return true;
+        };
+    }
+
+    fn settleHop(loop: *MailLoop) !bool {
         const db = loop.db;
         const hop = &loop.hop;
         loop.waiting = false;
         loop.releaseInput();
         hop.loan.result catch |err| {
             if (loop.birth != null) return loop.endBirth(err);
-            if (err != error.SessionDamaged) return err;
-            reportDamaged();
-            if (loop.key != null) loop.finishKey(.blocked) else loop.next += 1;
-            return true;
+            return err;
         };
         if (hop.loan.kind == .proof) return loop.receive();
         switch (hop.work) {
@@ -882,7 +895,7 @@ pub const MailLoop = struct {
         loop.prefer_mail = false;
         while (loop.next < loop.results.len) {
             const target = &loop.results.targets[loop.next];
-            if (loop.home.homes(&target.ref)) return loop.prepare(&target.ref, .{ .held = target.* });
+            if (loop.home.homes(&target.ref) and !loop.left.keys.contains(ready.LeftOut.results(target.ref))) return loop.prepare(&target.ref, .{ .held = target.* });
             loop.next += 1;
         }
         if (loop.results.after) |after| return loop.post(loop.home, "", .{ .held = .{ .t = .{ .input = after } } });
@@ -890,7 +903,7 @@ pub const MailLoop = struct {
             const i = loop.pair;
             loop.pair += 1;
             const key = loop.page.keys[i];
-            if (!loop.home.homes(if (loop.page.creating[i]) &key.sender else &key.target)) continue;
+            if (loop.left.keys.contains(key) or !loop.home.homes(if (loop.page.creating[i]) &key.sender else &key.target)) continue;
             loop.key = key;
             return loop.prove();
         }
@@ -914,6 +927,8 @@ pub const MailLoop = struct {
         loop.releaseInput();
         if (loop.birth != null) _ = loop.endBirth(error.StoreFenced);
         if (loop.key != null) loop.finishKey(.retry);
+        loop.left.deinit();
+        loop.left = .{};
         return true;
     }
 };

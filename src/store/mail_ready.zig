@@ -1,6 +1,7 @@
 const std = @import("std");
 const Id = @import("../change_ring.zig").Id;
 const lanes = @import("../store_slice.zig");
+const stderr = @import("../stderr.zig");
 const Pair = @import("session_mail.zig").Pair;
 
 pub const credit = 16;
@@ -43,7 +44,24 @@ const Entry = struct {
     state: enum { queued, serving, changed, blocked } = .queued,
 };
 
-pub const Outcome = enum { cleaned, empty, blocked, retry };
+pub const Outcome = enum { cleaned, empty, blocked, damaged, retry };
+
+pub const LeftOut = struct {
+    keys: std.AutoHashMapUnmanaged(Key, void) = .empty,
+
+    pub fn results(target: Id) Key {
+        return .{ .sender = @splat(0), .target = target };
+    }
+
+    pub fn add(self: *LeftOut, key: Key) !void {
+        try self.keys.put(std.heap.c_allocator, key, {});
+        stderr.print("rui: mail left out a damaged Session until Rui restarts\n", .{});
+    }
+
+    pub fn deinit(self: *LeftOut) void {
+        self.keys.deinit(std.heap.c_allocator);
+    }
+};
 
 pub const Ready = struct {
     count: u8,
@@ -145,7 +163,7 @@ pub const Ready = struct {
                 entry.state = .blocked;
                 self.blocked += 1;
             },
-            .empty => std.debug.assert(self.members.remove(key)),
+            .empty, .damaged => std.debug.assert(self.members.remove(key)),
         }
     }
 };
