@@ -111,6 +111,7 @@ pub fn validRow(row: anytype, reference: []const u8, parent: ?[]const u8, creato
     if ((row.archive_state == .active) != (row.archive_seq == null)) return false;
     if ((row.work.turn == null) != (row.work.operation == null)) return false;
     const first = row.first_message orelse return true;
+    if (first.content == .unavailable) return true;
     return first.position <= row.end and (first.sender != null or row.peers.from_person_at != null);
 }
 

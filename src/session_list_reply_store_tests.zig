@@ -208,7 +208,7 @@ test "a parent counts a child with a private first Message and not a child whose
             try std.testing.expectEqual(1, second.count);
             const child = &second.rows[0];
             try std.testing.expectEqualStrings(private.slice(), child.reference.slice());
-            try std.testing.expect(child.first_message == null and child.work.turn != null);
+            try std.testing.expect(child.first_message.?.content == .unavailable and child.work.turn != null);
             const root = &first.rows[0];
             try std.testing.expectEqual(1, root.descendant_count);
             const waiting = session_work.standing(child.work.state, child.work.actions.decide != null) == .needs_you;
@@ -420,35 +420,52 @@ fn expectUncounted(comptime sql: [:0]const u8) !void {
     try std.testing.expectEqual(page.rows[0].state_change_at, page.rows[0].subtree_state_change_at);
 }
 
-test "a damaged first Message costs a chat its preview and nothing else, live and archived" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const ids = [_]protocol.Bounded(protocol.max_session_bytes){ try configureTestSession(&storage, "preview-first"), try configureTestSession(&storage, "preview-damaged"), try configureTestSession(&storage, "preview-last") };
-    for (ids, [_][]const u8{ "preview-input-0", "preview-input-1", "preview-input-2" }) |id, name| try submitTestMessage(&storage, &tmp, name, name, id.slice(), name);
-    try damage(&storage, "UPDATE content SET byte_length=-1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{ids[1].slice()});
-    const page = try readScopedPage(&storage, &tmp, null, .{});
-    try std.testing.expectEqual(ids.len, page.count);
-    for (ids, page.rows[0..page.count], 0..) |id, *row, index| {
-        try std.testing.expectEqualStrings(id.slice(), row.reference.slice());
-        try std.testing.expectEqual(index != 1, row.first_message != null);
+test "a damaged first Message costs a chat its preview and never makes it look empty, live and archived" {
+    const first_content = "content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)";
+    const Case = struct { damage: [:0]const u8, value: bool = false };
+    inline for ([_]Case{
+        .{ .damage = "UPDATE content SET byte_length=-1 WHERE " ++ first_content },
+        .{ .damage = "UPDATE content SET digest=x'00' WHERE " ++ first_content },
+        .{ .damage = "UPDATE content SET private=1 WHERE " ++ first_content },
+        .{ .damage = "UPDATE admission SET sender_session_ref='bad-id' WHERE session_ref=?1" },
+        .{ .damage = "UPDATE content SET payload=x'ff41',byte_length=2 WHERE " ++ first_content, .value = true },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const ids = [_]protocol.Bounded(protocol.max_session_bytes){ try configureTestSession(&storage, "preview-first"), try configureTestSession(&storage, "preview-damaged"), try configureTestSession(&storage, "preview-last") };
+        for (ids, [_][]const u8{ "preview-input-0", "preview-input-1", "preview-input-2" }) |id, name| try submitTestMessage(&storage, &tmp, name, name, id.slice(), name);
+        if (case.value) try store_testing.sqlite_only.exec(&storage, case.damage, .{ids[1].slice()}) else try damage(&storage, case.damage, .{ids[1].slice()});
+        const page = try readScopedPage(&storage, &tmp, null, .{});
+        try std.testing.expectEqual(ids.len, page.count);
+        for (ids, page.rows[0..page.count], 0..) |id, *row, index| {
+            try std.testing.expectEqualStrings(id.slice(), row.reference.slice());
+            try std.testing.expectEqual(index != 1 or case.value, row.first_message.?.content == .value);
+        }
+        var key: [32]u8 = undefined;
+        for (ids, 0..) |id, index| {
+            var command: protocol.SessionArchiveCommand = .{ .archived = true };
+            try command.key.set(try std.fmt.bufPrint(&key, "preview-archive-{d}", .{index}));
+            try command.session.set(id.slice());
+            try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
+        }
+        for ([_]session_list.ArchivedCursor{ .head, .tail }) |cursor| {
+            const window: session_list.ArchivedWindow = .{ .cursor = cursor, .rows = ids.len };
+            var used = std.atomic.Value(u64).init(0);
+            const bytes = try testingSessionList(&storage, &tmp, .{ .archive = .archived, .window = window }, &used, 1);
+            defer std.testing.allocator.free(bytes);
+            const file = try tmp.dir.createFile(std.testing.io, "preview-window", .{ .read = true });
+            defer file.close(std.testing.io);
+            try file.writePositionalAll(std.testing.io, bytes, 0);
+            const archived = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
+            try std.testing.expectEqual(ids.len, archived.count);
+            for (archived.rows[0..archived.count]) |*row| {
+                const damaged = row.reference.eql(ids[1].slice());
+                try std.testing.expectEqual(!damaged or case.value, row.first.?.content == .value);
+                try std.testing.expectEqual(!damaged, row.first_prefix != null);
+            }
+        }
     }
-    var key: [32]u8 = undefined;
-    for (ids, 0..) |id, index| {
-        var command: protocol.SessionArchiveCommand = .{ .archived = true };
-        try command.key.set(try std.fmt.bufPrint(&key, "preview-archive-{d}", .{index}));
-        try command.session.set(id.slice());
-        try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
-    }
-    const window: session_list.ArchivedWindow = .{ .cursor = .tail, .rows = ids.len };
-    var used = std.atomic.Value(u64).init(0);
-    const bytes = try testingSessionList(&storage, &tmp, .{ .archive = .archived, .window = window }, &used, 1);
-    defer std.testing.allocator.free(bytes);
-    const file = try tmp.dir.createFile(std.testing.io, "preview-window", .{ .read = true });
-    defer file.close(std.testing.io);
-    try file.writePositionalAll(std.testing.io, bytes, 0);
-    const archived = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
-    try std.testing.expectEqual(ids.len, archived.count);
 }
