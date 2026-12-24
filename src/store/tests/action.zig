@@ -4313,3 +4313,48 @@ test "dispatch work read leaves a damaged Session out and still offers another S
         }
     }.run);
 }
+
+test "uncertain Action recovery skips a damaged Session and recovers another Session's Action" {
+    try store_testing.forEachEngine(struct {
+        const damages = [_][:0]const u8{
+            "UPDATE session SET provider='' WHERE session_ref=?1",
+            "UPDATE session_state SET detail='?' WHERE session_ref=?1",
+            "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
+            "DELETE FROM session WHERE session_ref=?1",
+            "DELETE FROM turn WHERE session_ref=?1",
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var failed = false;
+            inline for (damages) |damage| {
+                check(case, damage) catch |err| {
+                    std.debug.print("{s}: {s}\n", .{ damage, @errorName(err) });
+                    failed = true;
+                };
+            }
+            try std.testing.expect(!failed);
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: [:0]const u8) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const damaged = try shared_fixtures.configureTestSessionWithMode(&storage, "damaged", "bypass");
+            _ = try admitTestBash(&storage, &tmp, damaged.slice(), "damaged");
+            const healthy = try shared_fixtures.configureTestSessionWithMode(&storage, "healthy", "bypass");
+            _ = try admitTestBash(&storage, &tmp, healthy.slice(), "healthy");
+
+            readiness_domain.Oracle.damaged = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
+            defer readiness_domain.Oracle.damaged = null;
+            try store_testing.handDelete(&storage, damage, .{damaged.slice()});
+            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{healthy.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NOT NULL", .{damaged.slice()}));
+        }
+    }.run);
+}

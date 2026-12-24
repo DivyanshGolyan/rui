@@ -621,12 +621,15 @@ const ExhaustedChoice = struct {
     pub fn visit(choice: *ExhaustedChoice, row: *const exhausted_attempts.Row) bool {
         if (!choice.page.accepts(row.session.ref, row.operation_id.get())) return true;
         if (choice.active.excludes(&row.session.ref, row.operation_id.get())) return true;
+        if (choice.page.skips(row.session.ref)) return true;
         choice.chosen = row.*;
+        choice.page.chosen = row.session.ref;
         return false;
     }
 };
 
 pub const RecoverExhausted = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .scan = .{ .always, error.RetryRecoveryFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -645,13 +648,14 @@ pub const RecoverExhausted = struct {
         if (ran == null) {
             const page = t.input.page;
             page.len = 0;
+            page.chosen = null;
             t.choice = .{ .active = t.input.active, .page = page };
             r.readEach(exhausted_attempts, .{ .after = page.after, .limit = page.limit() }, page.limit(), &t.choice);
             return .{ .round = .scan };
         }
         const chosen = t.choice.chosen orelse return .{ .done = .{ .done = false } };
         if (r.discovered(&chosen.session.ref)) |away| return .{ .done = .{ .routed = away } };
-        if (!chosen.turn_open) return error.SelectionChanged;
+        if (!chosen.turn_open) return error.SessionDamaged;
         try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
         facts_writer.queueModel(r, chosen.session, chosen.created_seq.get(), .{
             .session = chosen.session.ref,

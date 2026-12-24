@@ -640,6 +640,12 @@ pub const RecoveryPage = struct {
     mode: union(enum) { first, discover, recheck: Item } = .first,
     rows: [width]Item = undefined,
     len: usize = 0,
+    chosen: ?change_ring.Id = null,
+    left: ?*const @FieldType(@import("readiness.zig").Ready, "left") = null,
+
+    pub fn skips(page: *const RecoveryPage, session: change_ring.Id) bool {
+        return if (page.left) |left| left.contains(session) else false;
+    }
 
     pub fn limit(page: *const RecoveryPage) u64 {
         return if (page.mode == .recheck) 1 else width;
@@ -1437,11 +1443,12 @@ const line_claims = rsql.Read(.{
 
 pub const held_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle,action.app_restarts_left AS restarts_left FROM action_operation action " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,held_turn.turn_id AS held_turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle,action.app_restarts_left AS restarts_left FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "LEFT JOIN turn held_turn ON held_turn.turn_id=operation.turn_id " ++
         "WHERE action.action_id=?1 AND (?2 IS NULL OR action.session_ref=?2) AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64, session: ?[]const u8 = null },
-    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(app_call.handle_bytes), restarts_left: ?u64 },
+    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, held_turn_id: ?rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(app_call.handle_bytes), restarts_left: ?u64 },
     .cardinality = .optional,
 });
 
@@ -1519,13 +1526,17 @@ const UncertainChoice = struct {
             const handle = row.sender_handle orelse return true;
             if (open.holds(handle.slice())) return true;
         }
+        if (row.session.len != change_ring.id_bytes) return true;
+        if (choice.page.skips(row.session.bytes)) return true;
         choice.chosen = row.action_id.get();
+        choice.page.chosen = row.session.bytes;
         return false;
     }
 };
 
 pub const RecoverUncertain = struct {
     pub const client_operation = .app_cutoff;
+    pub const answers_damaged = true;
     pub fn fromClient(t: *const RecoverUncertain) bool {
         return t.input.scope == .closed;
     }
@@ -1554,6 +1565,7 @@ pub const RecoverUncertain = struct {
         const at = ran orelse {
             const page = t.input.page;
             page.len = 0;
+            page.chosen = null;
             t.choice = .{ .active = t.input.active, .page = page };
             const limit = page.limit();
             switch (t.input.scope) {
@@ -1573,8 +1585,12 @@ pub const RecoverUncertain = struct {
                 return .{ .round = .facts };
             },
             .facts => {
-                const found = t.facts orelse return error.ActionSelectionChanged;
+                const found = t.facts orelse {
+                    if (r.discovered(&t.input.page.chosen.?)) |away| return .{ .done = .{ .routed = away } };
+                    return error.SessionDamaged;
+                };
                 if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
+                if (found.held_turn_id == null) return error.SessionDamaged;
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.decide(found.restarts_left);
                 if (t.cut == .offer_again) {
                     queueAction(r, found.session, action_id, facts_writer.interrupted);
