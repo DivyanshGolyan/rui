@@ -4259,10 +4259,10 @@ test "a Turn never continues for a queued message whose row is gone or taken" {
 
 test "a connection leaves out damaged chats instead of picking them forever, and still starts a healthy one" {
     try store_testing.forEachEngine(struct {
-        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, last_position, endless_pending, zero_context, huge_history, last_version };
+        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, last_position, endless_pending, zero_context, huge_history, last_version, reused_position };
 
         fn run(case: *store_testing.Case) !void {
-            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{.numberless_turn}, &.{.endless_pending}, &.{.zero_context}, &.{.huge_history}, &.{.last_version}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
+            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{.numberless_turn}, &.{.endless_pending}, &.{.zero_context}, &.{.huge_history}, &.{.last_version}, &.{.reused_position}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
         }
 
         fn prepare(storage: *Store, tmp: *std.testing.TmpDir, chat: Chat) !Session {
@@ -4271,7 +4271,7 @@ test "a connection leaves out damaged chats instead of picking them forever, and
             try ModelOracle.submit(storage, tmp, session, "first", @backingInt(chat));
             if (chat == .last_position or chat == .last_version or chat == .zero_context or chat == .endless_pending) return session;
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            if (chat == .lost_answered_turn or chat == .huge_history) {
+            if (chat == .lost_answered_turn or chat == .huge_history or chat == .reused_position) {
                 try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
                 try shared_fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
                 return session;
@@ -4293,6 +4293,7 @@ test "a connection leaves out damaged chats instead of picking them forever, and
             switch (chat) {
                 .lost_open_turn, .lost_answered_turn => try store_testing.handDelete(storage, "DELETE FROM turn WHERE session_ref=?1", .{session.slice()}),
                 .last_version => try store_testing.handDelete(storage, "UPDATE session_state SET state_version=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
+                .reused_position => try store_testing.handDelete(storage, "UPDATE session_state SET next_position=(SELECT min(session_position) FROM conversation_entry WHERE session_ref=?1) WHERE session_ref=?1", .{session.slice()}),
                 .zero_context => try store_testing.handDelete(storage, "UPDATE session_state SET context=?2 WHERE session_ref=?1", .{ session.slice(), "{\"base\":{\"position\":0,\"floor\":0,\"provider\":\"openai\",\"codec\":\"openai-responses/2\",\"model\":\"model-a\",\"host\":0}}" }),
                 .huge_history => try store_testing.handDelete(storage, "UPDATE session_state SET history_entry_bytes=9223372036854775807,history_item_bytes=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
                 .last_position => try store_testing.handDelete(storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
