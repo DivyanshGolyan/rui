@@ -222,7 +222,7 @@ pub const Store = struct {
     io: std.Io,
     selector: Bounded(store_path.max_bytes),
     commit_generation: std.atomic.Value(u64) = .init(0),
-    chats_left_out: std.atomic.Value(u64) = .init(0),
+    ready_corrections: std.atomic.Value(u64) = .init(0),
     changes: *Guarded(change_ring.Ring),
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
@@ -2745,6 +2745,7 @@ pub const Store = struct {
             return err;
         };
         entry.lane.destination().settle(&queued, store.servedSet());
+        entry.lane.readyCorrected();
     }
 
     pub fn admitNextActionAttempt(
@@ -3941,8 +3942,8 @@ pub const Store = struct {
         return self.commit_generation.load(.acquire);
     }
 
-    pub fn chatsLeftOut(self: *const Store) u64 {
-        return self.chats_left_out.load(.acquire);
+    pub fn readyCorrections(self: *const Store) u64 {
+        return self.ready_corrections.load(.acquire);
     }
 
     pub fn controlGeneration(self: *const Store) u64 {
@@ -5681,7 +5682,11 @@ pub const Lane = struct {
     pub fn leaveOut(lane: *Lane, session: change_ring.Id) void {
         lane.survey.kept = .none;
         lane.ready.leaveOut(session);
-        _ = lane.host.chats_left_out.fetchAdd(1, .release);
+        lane.readyCorrected();
+    }
+
+    fn readyCorrected(lane: *Lane) void {
+        _ = lane.host.ready_corrections.fetchAdd(1, .release);
     }
 
     pub const RetryAnswer = union(enum) { admitted: AttemptAdmission, none, left };
@@ -6474,7 +6479,10 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
             const scratch = t.scratch;
             const selection = &scratch.selection;
             switch (ran orelse return t.pick(r, .pick)) {
-                .refresh => t.lane.destination().settle(&scratch.refresh, t.lane.host.servedSet()),
+                .refresh => {
+                    t.lane.destination().settle(&scratch.refresh, t.lane.host.servedSet());
+                    t.lane.readyCorrected();
+                },
                 .pick, .retry, .fallback => {
                     if (t.picks) |chosen| t.missed = chosen.missed(selection.ready, selection.declined);
                     if (!t.missed.any()) return .{ .done = try selection.selected(runner) };

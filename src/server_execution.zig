@@ -2097,8 +2097,8 @@ const NativeTurn = struct {
         return self.run.shared.store.stagedWrites();
     }
 
-    pub fn chatsLeftOut(self: *const NativeTurn) u64 {
-        return self.run.shared.store.chatsLeftOut();
+    pub fn readyCorrections(self: *const NativeTurn) u64 {
+        return self.run.shared.store.readyCorrections();
     }
 
     pub fn publishRetryCrossings(self: *NativeTurn, from: u64, now_ms: u64) error{Fence}!execution_turn.DeadlineRead {
