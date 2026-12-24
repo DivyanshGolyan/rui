@@ -63,8 +63,12 @@ def limits(lines, base):
         if entry[1] in allowed:
             raise ValueError(f'{LIST}: duplicate entry {entry[1]}')
         allowed[entry[1]] = int(entry[2])
-    if base is not None and len(lines) > len(base.splitlines()):
-        raise ValueError(f'{LIST} may only shrink. Fix the lookup instead of adding an entry')
+    if base is not None:
+        if len(lines) > len(base.splitlines()):
+            raise ValueError(f'{LIST} may only shrink. Fix the lookup instead of adding an entry')
+        for pin, ceiling in limits(base.splitlines(), None).items():
+            if allowed.get(pin, 0) > ceiling:
+                raise ValueError(f'{LIST}: {pin} may not rise above {ceiling}. Fix the lookup instead')
     return allowed
 
 

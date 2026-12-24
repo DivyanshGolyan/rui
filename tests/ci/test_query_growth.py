@@ -32,6 +32,7 @@ class QueryGrowthTest(unittest.TestCase):
         old = 'sqlite abc mixed 200 #555'
         self.assertEqual({'sqlite def mixed': 200}, limits(['sqlite def mixed 200 #555'], old))
         self.assertEqual({}, limits([], old))
-        for entries in ([old, 'sqlite def mixed 200 #555'], [old, old], ['sqlite abc mixed 99'], [old.replace('#555', '#0')]):
+        self.assertEqual({'sqlite abc mixed': 199}, limits(['sqlite abc mixed 199 #555'], old))
+        for entries in ([old, 'sqlite def mixed 200 #555'], [old, old], ['sqlite abc mixed 201 #555'], ['sqlite abc mixed 99'], [old.replace('#555', '#0')]):
             with self.assertRaises(ValueError):
                 limits(entries, old)

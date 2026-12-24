@@ -579,6 +579,7 @@ pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.Tm
     switch (case.engine) {
         .mysql => {
             try openMysql(storage, tmp, io, options);
+            errdefer storage.close() catch unreachable;
             if (mysql_testing.neighbours != null) try mysql_testing.analyzeTables(storage);
             for (storage.lanes()) |*lane| engineOf(lane).mysql.state.testing_drop_armed = case.rerun;
         },
