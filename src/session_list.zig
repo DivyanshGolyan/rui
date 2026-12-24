@@ -174,10 +174,10 @@ fn validWork(work: anytype) bool {
     if (!validOptionalNumber(work.actions.decide) or !validOptionalNumber(work.actions.retry_offer)) return false;
     if (!validNumber(work.state.since())) return false;
     return switch (work.state) {
-        .retrying => |retry| validNumber(retry.due_at_ms) and retry.cause.slice().len != 0 and validNumber(retry.attempt) and !retry_policy.isFinal(retry.attempt),
+        .retrying => |retry| validNumber(retry.due_at_ms) and validText(retry.cause.slice(), session_work.max_code_bytes) and validNumber(retry.attempt) and !retry_policy.isFinal(retry.attempt),
         .bash => |bash| validNumber(bash.running) and bash.approvals <= max_number and (bash.call orelse 0) <= max_number and
             (if (bash.description) |*text| tool_presentation.ToolPresentation.validDescription(text.slice()) else true),
-        .failed => |failed| failed.code.slice().len != 0 and validOptionalNumber(failed.resets_at) and
+        .failed => |failed| validText(failed.code.slice(), session_work.max_code_bytes) and validOptionalNumber(failed.resets_at) and
             (failed.resets_at == null or transport_policy.Quota.ofFailureCode(failed.code.slice()) != null),
         .idle, .pending, .working, .approval, .stopping, .finished, .stopped => true,
     };
