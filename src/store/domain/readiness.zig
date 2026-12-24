@@ -132,11 +132,11 @@ fn queueBatch(reader: anytype, into: *Batch, heads: bool, actions: bool) void {
     const args = named(into.sessions);
     if (heads) {
         for (into.found) |*found| found.* = .{};
-        reader.readEach(session_heads, args, batch, into);
+        reader.readEach(session_heads, args, batch, into.heads.open(into));
     }
     if (!actions) return;
-    reader.readEach(unstarted_calls, args, std.math.maxInt(u64), into);
-    reader.readEach(undecided_approvals, args, std.math.maxInt(u64), into);
+    reader.readEach(unstarted_calls, args, std.math.maxInt(u64), into.calls.open(into));
+    reader.readEach(undecided_approvals, args, std.math.maxInt(u64), into.approvals.open(into));
 }
 
 fn mayHaveActions(known: []const change_ring.Actions) bool {
@@ -163,24 +163,55 @@ const Found = struct {
     }
 };
 
+pub fn reportLeftOut(operation: []const u8, session: *const change_ring.Id, cause: anyerror) void {
+    stderr.print("rui: {s} left out damaged Session {s}: {s}\n", .{ operation, session, @errorName(cause) });
+}
+
+fn BatchRows(comptime Read: type) type {
+    return struct {
+        into: *Batch,
+        decoded: Read,
+
+        fn open(rows: *@This(), into: *Batch) *@This() {
+            rows.into = into;
+            rows.decoded.session_ref.len = 0;
+            return rows;
+        }
+
+        pub fn unreadable(rows: *@This()) bool {
+            if (rows.into.foundOf(rows.decoded.session_ref.slice())) |found| found.damaged = true;
+            rows.decoded.session_ref.len = 0;
+            return true;
+        }
+
+        pub fn visit(rows: *@This(), row: *const Read) bool {
+            rows.into.take(row);
+            rows.decoded.session_ref.len = 0;
+            return true;
+        }
+    };
+}
+
 const Batch = struct {
     sessions: []const change_ring.Id,
     found: []Found,
+    heads: BatchRows(HeadRow) = undefined,
+    calls: BatchRows(CallRow) = undefined,
+    approvals: BatchRows(ApprovalRow) = undefined,
 
-    pub fn unreadable(_: *Batch) bool {
-        return true;
+    fn foundOf(into: *Batch, ref: []const u8) ?*Found {
+        for (into.sessions, into.found) |*session, *place| if (std.mem.eql(u8, session, ref)) return place;
+        return null;
     }
 
-    pub fn visit(into: *Batch, row: anytype) bool {
-        const found = for (into.sessions, into.found) |*session, *place| {
-            if (std.mem.eql(u8, session, row.session_ref.slice())) break place;
-        } else return true;
+    fn take(into: *Batch, row: anytype) void {
+        const found = into.foundOf(row.session_ref.slice()) orelse return;
         switch (@TypeOf(row.*)) {
             HeadRow => {
                 found.provider = row.provider;
                 const head = row.stored() orelse {
                     found.damaged = true;
-                    return true;
+                    return;
                 };
                 found.session = row.session(head);
             },
@@ -204,7 +235,6 @@ const Batch = struct {
             }),
             else => @compileError("a batch reads no " ++ @typeName(@TypeOf(row.*))),
         }
-        return true;
     }
 };
 
@@ -527,8 +557,19 @@ pub const Ready = struct {
     }
 
     pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {
-        ready.left.put(allocator, session, ready.set.heldRow(session)) catch return ready.distrust();
-        ready.set.apply(allocator, session, null) catch return ready.distrust();
+        _ = ready.exclude(session, ready.set.heldRow(session));
+    }
+
+    fn exclude(ready: *Ready, session: change_ring.Id, row: ?ready_set.Readiness) bool {
+        ready.left.put(allocator, session, row) catch {
+            ready.distrust();
+            return false;
+        };
+        ready.set.apply(allocator, session, null) catch {
+            ready.distrust();
+            return false;
+        };
+        return true;
     }
 
     fn changed(ready: *Ready, session: change_ring.Id, row: ?ready_set.Readiness) !void {
@@ -715,11 +756,12 @@ pub const Ready = struct {
                     for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
                         const i = homes.homeIndex(&id);
                         if (stale[i]) continue;
-                        homes.readies[i].changed(id, found.readiness(served)) catch return homes.distrust();
                         if (!found.consistent()) {
-                            stderr.print("rui: dispatch work read left out a damaged Session: {s}\n", .{@errorName(error.CorruptStore)});
-                            homes.readies[i].leaveOut(id);
+                            reportLeftOut("dispatch work read", &id, error.CorruptStore);
+                            if (!homes.readies[i].exclude(id, found.readiness(served))) return homes.distrust();
+                            continue;
                         }
+                        homes.readies[i].changed(id, found.readiness(served)) catch return homes.distrust();
                     }
                     for (homes.readies[0..homes.len], 0..) |ready, i| {
                         if (stale[i]) {

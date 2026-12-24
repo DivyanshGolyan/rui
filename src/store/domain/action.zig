@@ -1787,6 +1787,7 @@ pub const AdmitSelected = struct {
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
+    pub const answers_damaged = true;
 
     input: Input,
     facts: ?ReadyFacts = undefined,
