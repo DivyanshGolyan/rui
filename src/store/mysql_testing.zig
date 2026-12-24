@@ -341,11 +341,14 @@ pub fn rawExec(storage: *Store, sql: []const u8) !void {
 
 const history_tables = .{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command", "session_mail", "context_capture", "session_revision", "action_operation" };
 
+const frozen_statistics = " STATS_PERSISTENT=1, STATS_AUTO_RECALC=0";
+const default_statistics = " STATS_PERSISTENT=DEFAULT, STATS_AUTO_RECALC=DEFAULT";
+
 pub fn historyStatistics(storage: *Store, comptime freeze: bool) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
-    const options = if (freeze) " STATS_PERSISTENT=1, STATS_AUTO_RECALC=0" else " STATS_PERSISTENT=DEFAULT, STATS_AUTO_RECALC=DEFAULT";
+    const options = if (freeze) frozen_statistics else default_statistics;
     inline for (history_tables) |table| try run("ALTER TABLE " ++ table ++ options);
 }
 
@@ -353,6 +356,28 @@ fn historyTableList() []const u8 {
     var text: []const u8 = "";
     inline for (history_tables) |table| text = text ++ (if (text.len == 0) "" else ",") ++ table;
     return text;
+}
+
+pub fn statisticsSayEmpty(storage: *Store, comptime table: []const u8) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    try run("ALTER TABLE " ++ table ++ frozen_statistics);
+    try analyze("ANALYZE TABLE " ++ table);
+    var buffer: [256]u8 = undefined;
+    var changed: i64 = 0;
+    try root.query(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_table_stats SET n_rows=1,clustered_index_size=1,sum_of_other_index_sizes=0 WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try drain(&root, &changed);
+    if (changed == 0) return error.StatisticsNotForged;
+    try run(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_index_stats SET stat_value=LEAST(stat_value,1) WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try run("FLUSH TABLE " ++ table);
+}
+
+pub fn restoreStatistics(storage: *Store, comptime table: []const u8) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    try run("ALTER TABLE " ++ table ++ default_statistics);
 }
 
 pub const ActivityTables = struct {
@@ -410,6 +435,10 @@ pub fn analyzeTables(storage: *Store) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
+    try analyze(statement);
+}
+
+fn analyze(statement: []const u8) !void {
     try root.query(statement);
     errdefer drainAfterFailure();
     const Row = struct { table: Bounded(256), op: Bounded(32), msg_type: Bounded(32), msg_text: Bounded(1024) };
@@ -1719,6 +1748,9 @@ test "store.mysql live admission checks the index plan domain without pinning un
             if (comptime !change.forceable_only or schema.mysqlCanForceIndex(index.name))
                 try Alter.refuses(name, &tmp, index.table, change.alter, change.restore, &epoch);
         }
+    }
+    inline for (schema.mysql_forced_uniques) |key| {
+        try Alter.refuses(name, &tmp, key.table, "RENAME INDEX " ++ key.column ++ " TO renamed_probe", "RENAME INDEX renamed_probe TO " ++ key.column, &epoch);
     }
     try Alter.refuses(name, &tmp, "model_call", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(9),admission_position)", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(16),admission_position)", &epoch);
     try Alter.refuses(name, &tmp, "session", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest(1),created_seq)", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest,created_seq)", &epoch);
