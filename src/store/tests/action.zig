@@ -3781,12 +3781,12 @@ test "direct and deferred Bash admissions refuse a reused argument stored as par
                 const offered = if (direct) available else action_domain.Capacity.fromFree(0, false);
                 const settled = shared_fixtures.settleLaunchCall(&storage, &tmp, model, offered, .{}, &input, false);
                 if (direct) {
-                    try std.testing.expectError(error.CorruptStore, settled);
+                    try std.testing.expectError(error.SessionDamaged, settled);
                 } else {
                     try std.testing.expect(try settled == null);
                     try std.testing.expectError(error.CorruptStore, storage.admitNextBash(available, 1234, .{}, &input));
                 }
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectEqual(!direct, storage.isFenced());
                 try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal<>0", .{}));
             }
         }

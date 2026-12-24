@@ -226,7 +226,6 @@ pub const Store = struct {
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
-    testing_oracles: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
