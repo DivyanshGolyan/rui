@@ -4259,10 +4259,10 @@ test "a Turn never continues for a queued message whose row is gone or taken" {
 
 test "a connection leaves out damaged chats instead of picking them forever, and still starts a healthy one" {
     try store_testing.forEachEngine(struct {
-        const Chat = enum { lost_open_turn, lost_answered_turn, last_position, lost_continuation };
+        const Chat = enum { lost_continuation, lost_open_turn, lost_answered_turn, last_position };
 
         fn run(case: *store_testing.Case) !void {
-            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{ .lost_open_turn, .lost_continuation }, std.enums.values(Chat) }) |chats| try check(case, chats);
+            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
         }
 
         fn prepare(storage: *Store, tmp: *std.testing.TmpDir, chat: Chat) !Session {
