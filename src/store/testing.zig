@@ -1039,6 +1039,21 @@ pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !v
     return sqlite_only.withoutForeignKeys(storage, sql, args);
 }
 
+pub fn refusesDamage(storage: *Store, comptime sql: [:0]const u8) bool {
+    if (storage.kind() == .sqlite) return false;
+    return comptime for ([_][]const u8{
+        "UPDATE session SET provider='",
+        "UPDATE session SET session_ref='",
+        "UPDATE session_state SET detail='",
+        "UPDATE model_output_item SET field_metadata=",
+        "UPDATE content SET digest=",
+        "UPDATE action_operation SET action_id=0",
+        "UPDATE model_call SET resolved_at=",
+    }) |refused| {
+        if (std.mem.startsWith(u8, sql, refused)) break true;
+    } else false;
+}
+
 pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NULL,call_id_content_id=NULL," ++
     "arguments_content_id=NULL,call_label=NULL,call_subject=NULL,field_metadata=NULL,rejection_code=NULL," ++
     "rejection_content_id=NULL,acceptance_position=NULL,action_kind=NULL";
@@ -1144,6 +1159,22 @@ pub const TestingStatementFault = struct {
     }
 };
 
+const failing_read = "rui_disk_failure() IS NOT NULL";
+
+fn sqlFor(comptime view: []const u8) []const u8 {
+    const at = std.mem.indexOf(u8, view, failing_read) orelse return view;
+    return view[0..at] ++ "(SELECT 1 UNION ALL SELECT 2) IS NOT NULL" ++ view[at + failing_read.len ..];
+}
+
+pub fn allowFailingStatements(storage: *Store) !void {
+    const failure = struct {
+        fn run(context: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+            sqlite.c.sqlite3_result_error_code(context, sqlite.c.SQLITE_IOERR);
+        }
+    }.run;
+    try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(storage.sqliteDatabase(), "rui_disk_failure", 0, sqlite.c.SQLITE_UTF8 | sqlite.c.SQLITE_DETERMINISTIC | sqlite.c.SQLITE_INNOCUOUS, null, failure, null, null, null));
+}
+
 pub fn failReadsOf(storage: *Store, comptime table: []const u8) !void {
     return failReadsExcept(storage, table, null);
 }
@@ -1151,8 +1182,9 @@ pub fn failReadsOf(storage: *Store, comptime table: []const u8) !void {
 pub fn failReadsExcept(storage: *Store, comptime table: []const u8, comptime column: ?[]const u8) !void {
     const hidden = table ++ "_unreadable";
     const view = "CREATE VIEW " ++ table ++ " AS SELECT " ++ (column orelse "*") ++ " FROM " ++ hidden ++
-        (if (column == null) " WHERE abs(-9223372036854775808) IS NOT NULL" else "");
-    if (storage.kind() == .mysql) return mysql_testing.rawExec(storage, "RENAME TABLE " ++ table ++ " TO " ++ hidden ++ ";" ++ view);
+        (if (column == null) " WHERE " ++ failing_read else "");
+    if (storage.kind() == .mysql) return mysql_testing.rawExec(storage, "RENAME TABLE " ++ table ++ " TO " ++ hidden ++ ";" ++ comptime sqlFor(view));
+    try allowFailingStatements(storage);
     try sqlite.exec(storage.sqliteDatabase(), "ALTER TABLE " ++ table ++ " RENAME TO " ++ hidden);
     try sqlite.exec(storage.sqliteDatabase(), view);
 }

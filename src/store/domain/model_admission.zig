@@ -169,7 +169,8 @@ pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
         " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
-const continuation_ready_sql = "active.outcome_at=0 AND " ++ continues_sql ++
+const settled_to_continue_sql = "NOT EXISTS(SELECT 1 FROM model_call current WHERE current.operation_id=active.operation_id AND (CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END)=0)";
+const continuation_ready_sql = "active.outcome_at=0 AND " ++ continues_sql ++ " AND " ++ settled_to_continue_sql ++
     " AND NOT " ++ session_facts.active_turn_selected_sql ++
     " AND NOT EXISTS(SELECT 1" ++ waitingFromSql("active.session_ref") ++ " AND " ++ takes_later_input_sql ++ ")";
 
@@ -209,9 +210,16 @@ const tool_continuation_selection_in = rsql.Read(.{
 
 const PickedSession = struct { session: []const u8 };
 
+fn answeredWithInputWaiting(state: *const @import("../../session_state.zig").State) bool {
+    if (state.queue == null) return false;
+    const current = (state.turn orelse return false).facts.current orelse return false;
+    return current.resolution == .resolved and current.resolution.resolved == .answer;
+}
+
 fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
     const head = heads.committed(&context.head.ref) orelse return error.CorruptStore;
+    const oldest = rsql.Positive.optional(context.waiting_id);
     const queue: admission_rule.Queue = .{
         .oldest = if (context.waiting_id) |first| .{ .admission = first.get(), .retry = context.first_retry == first } else null,
         .second = rsql.Positive.optional(context.waiting_second),
@@ -219,7 +227,8 @@ fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate:
         .newest = rsql.Positive.optional(context.waiting_last) orelse 0,
         .retry = context.first_retry != null,
     };
-    const chosen = try session_facts.chosen(.of(kind, &queue, rsql.Positive.optional(context.waiting_id)), gate, head) orelse return null;
+    const chosen = try session_facts.chosen(.of(kind, &queue, oldest), gate, head) orelse return null;
+    if (kind == .tool_continuation and oldest == null and answeredWithInputWaiting(&head.state.?)) return error.CorruptStore;
     return .{
         .session = context.head,
         .first_admission = .of(chosen.first_admission),
@@ -594,14 +603,6 @@ fn disagreeingContinuationSql(comptime scope: []const u8) []const u8 {
 
 const Disagrees = struct { disagrees: u64 };
 
-const disagreeing_continuation = rsql.Read(.{
-    .loop_debt = true,
-    .sql = disagreeingContinuationSql(""),
-    .Args = struct {},
-    .Row = Disagrees,
-    .cardinality = .optional,
-});
-
 const disagreeing_continuation_in = rsql.Read(.{
     .sql = disagreeingContinuationSql("active.session_ref=?1 AND "),
     .Args = struct { session: []const u8 },
@@ -717,23 +718,23 @@ pub const StoredContext = struct {
 
     const Stored = struct {
         usage: ?struct {
-            uncached: ?u64 = null,
-            cache_read: ?u64 = null,
-            cache_write: ?u64 = null,
-            output: ?u64 = null,
-            position: u64,
-            result: u64,
-            floor: u64,
+            uncached: ?u63 = null,
+            cache_read: ?u63 = null,
+            cache_write: ?u63 = null,
+            output: ?u63 = null,
+            position: u63,
+            result: u63,
+            floor: u63,
             provider: []const u8,
             codec: []const u8,
             model: []const u8,
             base: ?StoredBase = null,
-            totals: ?[5]u64 = null,
+            totals: ?[5]u63 = null,
         } = null,
         base: ?StoredBase = null,
     };
 
-    const StoredBase = struct { position: u64, floor: u64, provider: []const u8, codec: []const u8, model: []const u8, host: u1 };
+    const StoredBase = struct { position: u63, floor: u63, provider: []const u8, codec: []const u8, model: []const u8, host: u1 };
 
     pub fn encode(self: *const StoredContext) Text {
         var out: Text = .{};
@@ -784,7 +785,7 @@ pub const StoredContext = struct {
         const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), value, .{}) catch return error.CorruptStore;
         var context: StoredContext = .{};
         if (stored.base) |*base| context.base = try baseOf(base);
-        if (stored.usage) |*usage| context.usage = .{
+        if (stored.usage) |*usage| context.usage = if (usage.position == 0 or usage.result == 0) return error.CorruptStore else .{
             .counts = if (usage.uncached) |uncached| .{
                 .uncached = uncached,
                 .cache_read = usage.cache_read orelse return error.CorruptStore,
@@ -802,6 +803,7 @@ pub const StoredContext = struct {
     }
 
     fn baseOf(base: *const StoredBase) error{CorruptStore}!Base {
+        if (base.position == 0) return error.CorruptStore;
         return .{ .position = base.position, .floor = base.floor, .binding = try bindingOf(base.provider, base.codec, base.model), .host = base.host == 1 };
     }
 
@@ -1530,14 +1532,14 @@ test "pressure checks seek the compaction base by Session and admission position
     }
 }
 
-fn historyTotals(facts: *const SelectedRow) history_totals.Totals {
-    return .{
+fn historyTotals(facts: *const SelectedRow) error{CorruptStore}!history_totals.Totals {
+    return .ofStored(.{
         .entry = facts.history_entry_bytes,
         .entry_parts = facts.history_entry_parts,
         .item = facts.history_item_bytes,
         .result = facts.history_result_bytes,
         .result_parts = facts.history_result_parts,
-    };
+    });
 }
 
 pub const candidate_bytes_sql = candidate_bytes.sql;
@@ -2074,25 +2076,6 @@ const message_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCand
 const open_turn_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCandidateSql(open_turn_takes_input_sql, ""));
 pub const continuation_key = SurveyRead("SELECT active.session_ref AS session" ++ continuation_candidates);
 
-const WholeCheck = struct {
-    disagrees: ?Disagrees = null,
-    blocked: reads_domain.First(blocked_operation.Row) = .{},
-
-    fn queue(check: *WholeCheck, reader: anytype) void {
-        reader.read(disagreeing_continuation, .{}, &check.disagrees);
-        reader.readEach(blocked_operation, .{}, 1, &check.blocked);
-    }
-
-    fn settle(check: *const WholeCheck, reader: anytype) !void {
-        if (check.disagrees != null) return error.CorruptStore;
-        if (check.blocked.row == null) return;
-        var outcomes: reads_domain.ToolOutcomeCheck = .{};
-        reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), &outcomes);
-        try store_access.runAs(reader, error.CallReadFailed);
-        try outcomes.finish();
-    }
-};
-
 pub const AdmitModel = struct {
     const Self = @This();
     pub const Group = transition.Plan(Self);
@@ -2191,8 +2174,7 @@ pub const AdmitModel = struct {
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
                 .failed => |err| {
-                    if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
-                        lane.dropDamaged(inputs[i].session, err, "AdmitModel");
+                    if (lane.leaveOutFailed(inputs[i].session, err, "AdmitModel")) {
                         stale.damaged[stale.damaged_len] = inputs[i].session;
                         stale.damaged_len += 1;
                     } else if (failure == null) {
@@ -2277,6 +2259,7 @@ pub const AdmitModel = struct {
         const state = head.state orelse return error.CorruptStore;
         if (selection.skills != 0 and (state.queue orelse return error.CorruptStore).skills != facts.waiting_skills) return error.CorruptStore;
         const pending = state.pending;
+        const totals = try historyTotals(facts);
         const compacts = configuration_domain.compactsWith(facts.codec, facts.host_compacts);
         const policy = model_capability.compactionPolicy(facts.model.slice(), compacts, if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
         var compaction: turn_policy.CompactionFacts = .{
@@ -2340,12 +2323,12 @@ pub const AdmitModel = struct {
                     }
                 },
                 .candidate => |limit| {
-                    const uncovered = history_totals.uncovered(historyTotals(facts), .{
+                    const uncovered = history_totals.uncovered(totals, .{
                         .covered = coverage.covered,
                         .frontier = coverage.frontier,
                         .snapshot = stored.snapshot,
                     }, .{
-                        .bytes = selection.message_bytes + selection.skill_bytes + pending.agents_md_bytes + pending.instructions_bytes +
+                        .bytes = selection.message_bytes +| selection.skill_bytes +| pending.agents_md_bytes +| pending.instructions_bytes +|
                             (if (coverage.covered == 0) facts.baseline_instructions_bytes else 0),
                         .parts = selection.message_parts,
                     });
@@ -2625,38 +2608,17 @@ pub const Kept = struct {
     pub const unknown: Kept = .{ .message = true, .continuation = true, .retry = true, .retry_waiting = true, .core_call = true, .mcp = true, .bash = true };
 };
 
-pub const DispatchSurvey = struct {
-    whole: ?WholeCheck = null,
-
-    pub const named = .{.{ blocked_operation, error.CallReadFailed }};
-
-    pub fn queue(survey: *DispatchSurvey, reader: anytype, whole: bool) void {
-        if (!whole) return;
-        survey.whole = .{};
-        survey.whole.?.queue(reader);
-    }
-
-    pub fn run(reader: anytype) !void {
-        try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
-    }
-
-    pub fn conclude(survey: *const DispatchSurvey, reader: anytype, kept: Kept) !DispatchWork {
-        if (survey.whole) |*check| try check.settle(reader);
-        return work(kept);
-    }
-
-    pub fn work(kept: Kept) DispatchWork {
-        return .{
-            .core = kept.core_call,
-            .mcp = kept.mcp,
-            .bash = kept.bash,
-            .message = kept.message,
-            .tool_continuation = kept.continuation,
-            .retry = kept.retry,
-            .retry_waiting = kept.retry and kept.retry_waiting,
-        };
-    }
-};
+pub fn dispatchWork(kept: Kept) DispatchWork {
+    return .{
+        .core = kept.core_call,
+        .mcp = kept.mcp,
+        .bash = kept.bash,
+        .message = kept.message,
+        .tool_continuation = kept.continuation,
+        .retry = kept.retry,
+        .retry_waiting = kept.retry and kept.retry_waiting,
+    };
+}
 
 const due_retries = rsql.Read(.{
     .loop_debt = true,
@@ -2799,23 +2761,8 @@ fn blockedOperationsSql(comptime filter: []const u8) []const u8 {
         "JOIN session_state state ON state.session_ref=active.session_ref WHERE " ++ filter ++ "active.outcome_at=0 AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
 }
 
-const blocked_operations_sql = blockedOperationsSql("");
-
-const blocked_operation = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT operation.operation_id " ++ blocked_operations_sql,
-    .Args = struct {},
-    .Row = struct { operation_id: rsql.Positive },
-    .cardinality = .each,
-});
-
-const blocked_tool_calls = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
-    reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blocked_operations_sql, struct {}, false);
-
 const blocked_tool_calls_in = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
     reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blockedOperationsSql("active.session_ref=?1 AND "), struct { session: []const u8 }, false);
-
-pub const idle_statements = .{ disagreeing_continuation, blocked_operation, blocked_tool_calls };
 
 pub const ScopedIdleCheck = if (@import("builtin").is_test) struct {
     disagrees: reads_domain.First(Disagrees) = .{},
@@ -2921,6 +2868,32 @@ test "a stored context decodes what it encodes and treats no text as no usage an
     const decoded = try StoredContext.decode(stored.encode().slice());
     try std.testing.expectEqualStrings("m\"odel", decoded.usage.?.binding.model.slice());
     try std.testing.expect(decoded.usage.?.counts == null and decoded.base == null);
+}
+
+test "every number damaged in a stored context is refused or still makes a row" {
+    const binding: StoredContext.Binding = .{ .provider = connection.Name.parse("codex").?, .codec = .@"openai-responses/2", .model = try .from("m") };
+    const base: StoredContext.Base = .{ .position = 71, .floor = 72, .binding = binding, .host = true };
+    const stored: StoredContext = .{
+        .usage = .{ .counts = .{ .uncached = 73, .cache_read = 74, .cache_write = 75, .output = 76 }, .position = 77, .result = 78, .floor = 79, .binding = binding, .base = base, .totals = .{ .entry = 81, .entry_parts = 82, .item = 83, .result = 84, .result_parts = 85 } },
+        .base = base,
+    };
+    const text = stored.encode();
+    var refused: usize = 0;
+    for (71..86) |number| for ([_][]const u8{ "0", "1", "9223372036854775807", "9223372036854775808", "18446744073709551615" }) |value| {
+        if (number == 80) continue;
+        var name: [2]u8 = undefined;
+        _ = try std.fmt.bufPrint(&name, "{d}", .{number});
+        const damaged = try std.mem.replaceOwned(u8, std.testing.allocator, text.slice(), &name, value);
+        defer std.testing.allocator.free(damaged);
+        try std.testing.expect(!std.mem.eql(u8, damaged, text.slice()));
+        const context = StoredContext.decode(damaged) catch |err| {
+            try std.testing.expectEqual(error.CorruptStore, err);
+            refused += 1;
+            continue;
+        };
+        _ = context.row(true, binding.of());
+    };
+    try std.testing.expectEqual(14 * 2 + 3, refused);
 }
 
 test "queued-input rules render the text the admission statements were built from" {

@@ -450,8 +450,24 @@ fn serverError(self: *Mysql, err: wire.mysql.ServerError) Failure {
     if (code == 1213 or code == 1305) self.state.endTransaction();
     return switch (code) {
         1114, 1021 => error.CanonicalStorageFull,
-        else => error.StatementFailed,
+        else => if (refusesValue(code)) error.ValueRefused else error.StatementFailed,
     };
+}
+
+fn refusesValue(code: u16) bool {
+    return switch (code) {
+        1048, 1062, 1264, 1365, 1406, 1451, 1452, 1690, 3140, 3141, 3143, 3156, 3157, 3819 => true,
+        else => false,
+    };
+}
+
+test "only a refused value's error code is told apart from an engine failure" {
+    for ([_]u16{ 1048, 1062, 1264, 1365, 1406, 1451, 1452, 1690, 3140, 3141, 3143, 3156, 3157, 3819 }) |code| {
+        try std.testing.expect(refusesValue(code));
+    }
+    for ([_]u16{ 1021, 1030, 1037, 1041, 1064, 1114, 1205, 1213, 1305, 2006, 2013 }) |code| {
+        try std.testing.expect(!refusesValue(code));
+    }
 }
 
 pub fn contentObserver(self: *Mysql) content.Observer {
@@ -557,7 +573,7 @@ pub fn trackIssued(self: *Mysql, counters: *const engine.Marks) void {
 }
 
 fn fenceResult(stepped: Failure!u64, code: u16) Failure!u64 {
-    return stepped catch |err| if (err == error.StatementFailed and code == fence_refused) error.OwnershipLost else err;
+    return stepped catch |err| if (engine.statementRefused(err) and code == fence_refused) error.OwnershipLost else err;
 }
 
 fn stepFence(self: *Mysql) Failure!void {
@@ -569,7 +585,7 @@ fn stepFence(self: *Mysql) Failure!void {
 
 fn keepFailure(self: *Mysql, err: Failure) Failure {
     if (err == error.OwnershipLost) self.state.failure = err;
-    return err;
+    return if (err == error.ValueRefused) error.StatementFailed else err;
 }
 
 pub fn boundWrite(self: *Mysql, comptime S: type, rows: u64) void {
@@ -1780,7 +1796,7 @@ test "MySQL error mapping clears only lost transactions" {
     state.connection.large_batch = null;
     state.connection.writer.end = 0;
     var mysql: Mysql = .{ .state = state };
-    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(refused(1062)));
+    try std.testing.expectEqual(error.ValueRefused, mysql.serverError(refused(1062)));
     try std.testing.expect(mysql.inTransaction());
     try std.testing.expectEqual(error.CanonicalStorageFull, mysql.serverError(refused(1114)));
     try std.testing.expectEqual(error.CanonicalStorageFull, mysql.serverError(refused(1021)));

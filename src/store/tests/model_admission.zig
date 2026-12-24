@@ -10,6 +10,7 @@ const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
 const change_ring = @import("../../change_ring.zig");
+const session_facts = @import("../domain/session_facts.zig");
 const ready_set = @import("../../ready_set.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const tool_defs = @import("../../tools.zig");
@@ -240,7 +241,13 @@ test "each transition that lets a Turn continue without input makes it selectabl
     }.run);
 }
 
-test "the dispatch work read fences a Store holding a continuation for a Turn waiting on its tool results" {
+fn expectNoModelWork(storage: *Store) !void {
+    const work = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+    try std.testing.expect(!work.message and !work.tool_continuation);
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "the dispatch work read leaves out a Session holding a continuation for a Turn waiting on its tool results" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -255,13 +262,12 @@ test "the dispatch work read fences a Store holding a continuation for a Turn wa
             try submitTestMessage(&storage, &tmp, "premature-input", "premature-input", session.slice(), "more");
             try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id<>0", .{});
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-            try std.testing.expect(storage.isFenced());
+            try expectNoModelWork(&storage);
         }
     }.run);
 }
 
-test "a survey fences the Store when a commit writes a Session whose open Turn's facts disagree" {
+test "a survey leaves out a Session a commit wrote when its open Turn's facts disagree" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             inline for (.{
@@ -280,10 +286,10 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
                 _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
                 try store_testing.withoutForeignKeys(&storage, edit, .{session.slice()});
                 storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+                session_facts.HeadOracle.damaged = session.slice()[0..@sizeOf(change_ring.Id)].*;
+                defer session_facts.HeadOracle.damaged = null;
                 try submitTestMessage(&storage, &tmp, "written-more", "written-more", session.slice(), "more");
-                if (case.engine == .sqlite or case.rerun)
-                    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-                try std.testing.expect(storage.isFenced());
+                try expectNoModelWork(&storage);
             }
         }
     }.run);
@@ -418,7 +424,7 @@ test "production turn preserves skipped continuation preference through actual S
     }.run);
 }
 
-test "the dispatch work read fences structurally incomplete current tool calls" {
+test "the dispatch work read leaves out structurally incomplete current tool calls" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { action, call }{ .action, .call };
@@ -447,8 +453,7 @@ test "the dispatch work read fences structurally incomplete current tool calls" 
                 try settleCallsForTesting(&storage, &tmp, source, metadata[index], &calls);
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{});
                 if (corruption == .call) try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal IS NOT NULL", .{});
-                try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-                try std.testing.expect(storage.isFenced());
+                try expectNoModelWork(&storage);
             }
         }
     }.run);
@@ -1368,7 +1373,7 @@ test "the plain reads and the admission rule select what the scoped selection st
     }.run);
 }
 
-test "the dispatch work read fences a Store whose blocked Operations are malformed" {
+test "the dispatch work read leaves out a Session whose blocked Operations are malformed" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Malformed = enum { unrecorded, premature };
@@ -1393,14 +1398,14 @@ test "the dispatch work read fences a Store whose blocked Operations are malform
                     },
                 }
                 try std.testing.expect(!storage.isFenced());
-                try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-                try std.testing.expect(storage.isFenced());
+                try expectNoModelWork(&storage);
+                try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
             }
         }
     }.run);
 }
 
-test "the dispatch work read fences a Store whose blocked Operation's calls fail the tool outcome rule" {
+test "the dispatch work read leaves out a Session whose blocked Operation's calls fail the tool outcome rule" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1414,8 +1419,7 @@ test "the dispatch work read fences a Store whose blocked Operation's calls fail
             try settleTwoActionsForTesting(&storage, &tmp, first, "outcome-admission");
             try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE item_kind=3", .{});
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-            try std.testing.expect(storage.isFenced());
+            try expectNoModelWork(&storage);
         }
     }.run);
 }
@@ -4158,6 +4162,231 @@ test "damaged rows drop only their chat from admission on every path" {
             try std.testing.expectEqual(0, try storage.admitModels(.message, .{}, null, mapped.value, &out));
             try std.testing.expect(!storage.isFenced());
             if (peers.len > 1) try ModelOracle.submit(&storage, &tmp, peers[2], "after", 0);
+        }
+    }.run);
+}
+
+test "a chat whose stored reference is not a Session ID holds up no other chat's message" {
+    try store_testing.forEachEngine(struct {
+        const unspellable = "a chat"[0..@sizeOf(change_ring.Id)];
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |through_unit| try check(case, through_unit);
+        }
+
+        fn check(case: *store_testing.Case, through_unit: bool) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch {};
+            if (store_testing.refusesDamage(&storage, "UPDATE session SET session_ref='" ++ unspellable)) return;
+            const damaged = try configureTestSession(&storage, "damaged");
+            try ModelOracle.submit(&storage, &tmp, damaged, "damaged-input", 0);
+            const healthy = try configureTestSession(&storage, "healthy");
+            try ModelOracle.submit(&storage, &tmp, healthy, "healthy-input", 0);
+            inline for (.{ "session", "session_state", "session_revision", "admission", "conversation_entry" }) |table| {
+                try store_testing.handDelete(&storage, "UPDATE " ++ table ++ " SET session_ref='" ++ unspellable ++ "' WHERE session_ref=?1", .{damaged.slice()});
+            }
+            session_facts.HeadOracle.damaged = unspellable.*;
+            defer session_facts.HeadOracle.damaged = null;
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var out: [1]ModelOracle.Admission = undefined;
+            var admitted: usize = 0;
+            for (storage.lanes()) |*lane| {
+                lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+                lane.ready.distrust();
+            }
+            for (0..4) |_| {
+                if (!through_unit) {
+                    admitted += try storage.admitModels(.message, .{}, null, mapped.value, &out);
+                    continue;
+                }
+                for (storage.lanes()) |*lane| {
+                    var batch: Store.ModelAdmissions = .{ .out = &out };
+                    admitted += try admitUnit(lane, .message, .{}, mapped.value, &batch);
+                }
+            }
+            try std.testing.expectEqual(1, admitted);
+            try std.testing.expectEqualStrings(healthy.slice(), &out[0].session);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "a Turn never continues for a queued message whose row is gone or taken" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            inline for (.{ "UPDATE admission SET turn_id=999999937", "DELETE FROM admission" }) |damage| try check(case, damage);
+        }
+
+        fn check(case: *store_testing.Case, comptime damage: []const u8) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch {};
+            var sessions: [2]Session = undefined;
+            var bindings: [2]AttemptBinding = undefined;
+            try ModelOracle.seed(&storage, &tmp, &sessions, &bindings);
+            for (sessions, bindings, 0..) |session, binding, i| {
+                try ModelOracle.submit(&storage, &tmp, session, "queued", i);
+                try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
+            }
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            session_facts.HeadOracle.damaged = sessions[0].slice()[0..@sizeOf(change_ring.Id)].*;
+            defer session_facts.HeadOracle.damaged = null;
+            try store_testing.handDelete(&storage, damage ++ " WHERE session_ref=?1 AND turn_id IS NULL", .{sessions[0].slice()});
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NULL", .{}));
+            for (storage.lanes()) |*lane| lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            var out: [2]ModelOracle.Admission = undefined;
+            var admitted: usize = 0;
+            for (0..4) |_| for ([_]model_admission_domain.ModelAdmissionKind{ .message, .open_turn_message, .tool_continuation }) |kind| for (out[0..try storage.admitModels(kind, .{}, null, mapped.value, &out)]) |answer| {
+                try std.testing.expectEqualStrings(sessions[1].slice(), &answer.session);
+                admitted += 1;
+            };
+            try std.testing.expectEqual(1, admitted);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "a connection leaves out damaged chats instead of picking them forever, and still starts a healthy one" {
+    try store_testing.forEachEngine(struct {
+        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, huge_history, reused_position, last_position, endless_pending, zero_context, last_version };
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{.numberless_turn}, &.{.endless_pending}, &.{.zero_context}, &.{.huge_history}, &.{.last_version}, &.{.reused_position}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
+        }
+
+        const Opened = struct { session: Session, binding: ?AttemptBinding };
+
+        fn open(storage: *Store, tmp: *std.testing.TmpDir, chat: Chat) !Opened {
+            const name = @tagName(chat);
+            const session = if (chat == .huge_history) try configureCompacting(storage, name) else try configureTestSessionAsk(storage, name);
+            if (chat == .last_position or chat == .last_version or chat == .zero_context or chat == .endless_pending) return .{ .session = session, .binding = null };
+            try ModelOracle.submit(storage, tmp, session, "first", @backingInt(chat));
+            const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expectEqualStrings(session.slice(), &binding.session);
+            return .{ .session = session, .binding = binding };
+        }
+
+        fn prepare(storage: *Store, tmp: *std.testing.TmpDir, chat: Chat, opened: Opened) !void {
+            const name = @tagName(chat);
+            const session = opened.session;
+            const binding = opened.binding orelse return ModelOracle.submit(storage, tmp, session, "first", @backingInt(chat));
+            if (chat == .reused_position) {
+                try shared_fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
+                return ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
+            }
+            if (chat == .lost_answered_turn or chat == .huge_history) {
+                try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
+                return shared_fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
+            }
+            try settleCallsForTesting(storage, tmp, binding, name, &.{.{ .item_id = "item", .name = if (chat == .lost_open_turn) "bash" else "absent", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" }});
+            if (chat == .lost_open_turn) try ModelOracle.submit(storage, tmp, session, "queued", @backingInt(chat));
+        }
+
+        fn configureCompacting(storage: *Store, name: []const u8) !Session {
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var configure = try completeConfiguration(name, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            configure.configuration.compaction_trigger.state = .value;
+            try configure.configuration.compaction_trigger.value.set("100000");
+            return (try storage.configure(&configure, .{})).accepted.session;
+        }
+
+        fn damage(storage: *Store, session: Session, chat: Chat) !void {
+            switch (chat) {
+                .lost_open_turn, .lost_answered_turn => try store_testing.handDelete(storage, "DELETE FROM turn WHERE session_ref=?1", .{session.slice()}),
+                .last_version => try store_testing.handDelete(storage, "UPDATE session_state SET state_version=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
+                .reused_position => try store_testing.handDelete(storage, "UPDATE session_state SET next_position=?2 WHERE session_ref=?1", .{ session.slice(), try store_testing.queryU64(storage, "SELECT min(session_position) FROM conversation_entry WHERE session_ref=?1", .{session.slice()}) }),
+                .zero_context => try store_testing.handDelete(storage, "UPDATE session_state SET context=?2 WHERE session_ref=?1", .{ session.slice(), "{\"base\":{\"position\":0,\"floor\":0,\"provider\":\"openai\",\"codec\":\"openai-responses/2\",\"model\":\"model-a\",\"host\":0}}" }),
+                .huge_history => try store_testing.handDelete(storage, "UPDATE session_state SET history_entry_bytes=9223372036854775807,history_item_bytes=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
+                .last_position => try store_testing.handDelete(storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
+                .lost_continuation, .numberless_turn, .endless_pending => {
+                    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                    defer arena.deinit();
+                    const detail = @import("../../session_state.zig").detail;
+                    var state = detail.decode((try store_testing.headForTesting(storage, arena.allocator(), session.slice())).?).?;
+                    switch (chat) {
+                        .numberless_turn => state.turn.?.first_admission = 0,
+                        .endless_pending => state.pending = .{ .instructions = 1, .instructions_bytes = std.math.maxInt(i64), .agents_md = 1, .agents_md_bytes = std.math.maxInt(i64) },
+                        .lost_continuation => {
+                            state.turn.?.facts.continues = false;
+                            state.turn.?.facts.current.?.unanswered = 1;
+                        },
+                        else => unreachable,
+                    }
+                    try store_testing.writeHeadForTesting(storage, session.slice(), detail.encode(state).slice());
+                },
+            }
+        }
+
+        fn check(case: *store_testing.Case, chats: []const Chat) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch {};
+            var sessions: [std.enums.values(Chat).len]Session = undefined;
+            var opened: [sessions.len]Opened = undefined;
+            for (chats, opened[0..chats.len], sessions[0..chats.len]) |chat, *turn, *session| {
+                turn.* = try open(&storage, &tmp, chat);
+                session.* = turn.session;
+            }
+            for (chats, opened[0..chats.len]) |chat, turn| try prepare(&storage, &tmp, chat, turn);
+            const healthy = try configureTestSession(&storage, "healthy");
+            try ModelOracle.submit(&storage, &tmp, healthy, "healthy-input", 9);
+            _ = try storage.dispatchWork(false, .fromFree(2, true));
+            storage.testing_head_oracle = false;
+            for (chats, sessions[0..chats.len]) |chat, session| try damage(&storage, session, chat);
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var admitted: usize = 0;
+            for (storage.lanes()) |*lane| {
+                lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+                lane.ready.distrust();
+                var wake = try @import("../../DispatchWake.zig").init();
+                defer wake.deinit();
+                var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
+                unit.attach(wake.sender());
+                defer {
+                    unit.stop();
+                    unit.detach();
+                }
+                var kind: model_admission_domain.ModelAdmissionKind = .message;
+                for (0..32) |_| {
+                    if (!lane.current()) {
+                        _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
+                        while (!unit.advance()) unit.awaitForTesting();
+                        try unit.completion().survey;
+                    }
+                    const found = lane.ready.answers(lane.admissionGate(), false, .fromFree(1, true));
+                    if (found.message == null and found.continuation == null) break;
+                    if (found.message != null and found.continuation != null) {
+                        kind = if (kind == .message) .tool_continuation else .message;
+                    } else kind = if (found.message == null) .tool_continuation else .message;
+                    try std.testing.expect(try unit.admit(kind, mapped.value, 1, null, .{}));
+                    while (!unit.advance()) unit.awaitForTesting();
+                    const completed = unit.completion().admission;
+                    _ = try completed.result;
+                    for (completed.saved) |answer| {
+                        try std.testing.expectEqualStrings(healthy.slice(), &answer.session);
+                        lane.finishAttempt(.of(answer.permit.binding), null);
+                        admitted += 1;
+                    }
+                } else return error.DispatchNeverSettled;
+            }
+            try std.testing.expectEqual(1, admitted);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

@@ -1265,15 +1265,16 @@ const CoreCall = struct {
 
     fn read(call: *CoreCall, native: *NativeTurn, home: *Home) !void {
         if (try call.argumentLength()) |len| call.bytes = try call.memory.allocator().alloc(u8, len);
-        return call.advanceArguments(native, home, 0);
+        return call.advanceArguments(native, home, 0, {});
     }
 
-    fn advanceArguments(call: *CoreCall, native: *NativeTurn, home: *Home, offset: usize) !void {
+    fn advanceArguments(call: *CoreCall, native: *NativeTurn, home: *Home, offset: usize, received: anyerror!void) !void {
         const unit = &home.link.unit;
+        if (!try unit.readable(call.input.binding.session, "core call arguments", received)) return home.clearCore();
         if (offset == call.bytes.len) return home.executeCore(native);
         if (offset == 0) {
             call.reader = @as(store_module.ContentReader, undefined);
-            call.reader.?.open(native.run.shared.store.locate(unit.lane, call.input.arguments));
+            call.reader.?.openReply(native.run.shared.store.locate(unit.lane, call.input.arguments), false);
         }
         try call.window(unit, offset);
     }
@@ -2125,9 +2126,7 @@ const Home = struct {
                         try call.resumeTranscript(run, unit, completed);
                         return home.park();
                     }
-                    try a.result;
-                    const offset: usize = @intCast(a.start + a.length);
-                    return call.advanceArguments(native, home, offset);
+                    return call.advanceArguments(native, home, @intCast(a.start + a.length), a.result);
                 }
                 try a.result;
                 bash.Preparation.acceptWindow(a.reader, a.start, a.length);
@@ -2148,7 +2147,7 @@ const Home = struct {
                 const round = &home.round.?;
                 std.debug.assert(std.meta.eql(round.slot.model_preparing.binding, round.owner.binding));
                 round.pageRead(run.shared.probes, unit.finishPage(&round.preparation.page), draining);
-                if (round.progress == .failed) home.finishPreparation(native);
+                if (round.progress != .read) home.finishPreparation(native);
             },
             .model, .publish, .core_pick, .core_done, .stopped, .action_read, .transcript, .parts, .skill_context, .catalog => unreachable,
             .app_wait, .expire, .cut_off => try home.timers.finish(&completed),
@@ -10473,6 +10472,60 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
         try std.testing.expect(unit.lane.authorized(next.binding));
         try std.testing.expect(!fixture.storage.isFenced());
     }
+}
+
+test "stopping after any request read releases the request once" {
+    const io = std.testing.io;
+    var reads: usize = 0;
+    while (true) : (reads += 1) {
+        try std.testing.expect(reads < 64);
+        errdefer std.debug.print("stopped after {d} reads\n", .{reads});
+        const mapped = try pages.Mapped(PendingOverflowFixture).map();
+        defer mapped.unmap();
+        const fixture = mapped.value;
+        fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+        try fixture.init();
+        defer fixture.deinit();
+        const owner = try fixture.admit(0, "stopped-read", false);
+        const run = &fixture.run;
+        const slot = run.slots.at(0);
+        const peer = try http.testing.Peer.start(std.testing.allocator, .{});
+        defer peer.stop();
+        var served: providers.Providers = .{};
+        try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(peer.url()), .credential = .none });
+        run.settings.providers = &served;
+        run.scratch_budget = fixture.budget();
+        run.credentials = .{ .allocator = std.testing.allocator, .io = io };
+        defer run.credentials.deinit();
+        var reactor: provider.Reactor = undefined;
+        try reactor.initForTesting(std.testing.allocator, io, .{ .credentials = &run.credentials, .endpoints = provider.builtInEndpoints(.{ .codex = peer.url(), .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+        defer reactor.deinit();
+        const workspace = fixture.work.value;
+        var home: Home = .{ .link = .{ .unit = .{ .lane = fixture.storage.bind() } }, .scratch = &workspace.lane0 };
+        const unit = &home.link.unit;
+        unit.attach(run.shared.lifecycle.dispatchSender());
+        defer {
+            unit.stop();
+            unit.detach();
+        }
+        const preparation = &workspace.lane0.model_preparation;
+        preparation.page.open(owner.binding);
+        initModelPreparation(run, slot, owner.binding, preparation);
+        var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = &reactor, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+        var finished: usize = 0;
+        while (finished < reads and slot.* == .model_preparing) {
+            try std.testing.expect(try home.prepare(&native));
+            if (unit.idle()) continue;
+            try LaunchHost.finish(unit);
+            try home.finish(&native, false);
+            finished += 1;
+        }
+        const handed_over = slot.* != .model_preparing;
+        shutdownExecution(run, workspace);
+        try fixture.expectReleased();
+        if (handed_over) break;
+    }
+    try std.testing.expect(reads > 1);
 }
 
 test "prepared requests require the saved family before authentication or dispatch" {

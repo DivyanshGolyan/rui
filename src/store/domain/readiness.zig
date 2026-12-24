@@ -1,5 +1,6 @@
 const std = @import("std");
 const rsql = @import("../rsql.zig");
+const stderr = @import("../../stderr.zig");
 const action_read = @import("action_read.zig");
 const change_ring = @import("../../change_ring.zig");
 const connection = @import("../../connection.zig");
@@ -162,9 +163,17 @@ const Found = struct {
     }
 };
 
+pub fn reportLeftOut(operation: []const u8, session: *const change_ring.Id, cause: anyerror) void {
+    stderr.print("rui: {s} left out damaged Session {s}: {s}\n", .{ operation, session, @errorName(cause) });
+}
+
 const Batch = struct {
     sessions: []const change_ring.Id,
     found: []Found,
+
+    pub fn unreadable(_: *Batch) bool {
+        return true;
+    }
 
     pub fn visit(into: *Batch, row: anytype) bool {
         const found = for (into.sessions, into.found) |*session, *place| {
@@ -220,7 +229,7 @@ pub const failures = .{
 
 fn idOf(row: *const Row) ?change_ring.Id {
     const bytes = row.session_ref.slice();
-    if (bytes.len != change_ring.id_bytes) return null;
+    if (!session_id.valid(bytes)) return null;
     return bytes[0..change_ring.id_bytes].*;
 }
 
@@ -316,6 +325,7 @@ pub const Reading = struct {
     fn expectCommitted(reading: *const Reading) void {
         const check = &reading.committed_check;
         for (check.into.sessions, check.into.found, reading.found[0..check.into.found.len]) |*id, *read, *given| {
+            if (Oracle.isDamaged(id)) continue;
             if (read.session != null and std.meta.eql(read.session, given.session) and std.mem.eql(u8, read.provider.slice(), given.provider.slice()) and std.meta.eql(read.work, given.work)) continue;
             std.debug.print("Session {s}: read {any} {any}, committed {any} {any} from {s}\n", .{ id, read.session, read.work, given.session, given.work, given.provider.slice() });
             @panic("the State or Work a commit handed the ready set differs from what the Store holds");
@@ -536,8 +546,19 @@ pub const Ready = struct {
     }
 
     pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {
-        ready.left.put(allocator, session, ready.set.heldRow(session)) catch return ready.distrust();
-        ready.set.apply(allocator, session, null) catch return ready.distrust();
+        _ = ready.exclude(session, ready.set.heldRow(session));
+    }
+
+    fn exclude(ready: *Ready, session: change_ring.Id, row: ?ready_set.Readiness) bool {
+        ready.left.put(allocator, session, row) catch {
+            ready.distrust();
+            return false;
+        };
+        ready.set.apply(allocator, session, null) catch {
+            ready.distrust();
+            return false;
+        };
+        return true;
     }
 
     fn changed(ready: *Ready, session: change_ring.Id, row: ?ready_set.Readiness) !void {
@@ -713,21 +734,22 @@ pub const Ready = struct {
             return stale;
         }
 
-        pub fn settle(homes: Homes, queued: *Queued, served: *const provider_route.Served) error{CorruptStore}!void {
+        pub fn settle(homes: Homes, queued: *Queued, served: *const provider_route.Served) void {
             defer queued.discard();
             switch (queued.*) {
                 .none => return,
                 .sessions => |*read| {
                     const reading = read.reading;
                     if (@import("builtin").is_test) reading.expectCommitted();
-                    for (reading.found[0..read.len]) |*found| if (!found.consistent()) {
-                        homes.distrust();
-                        return error.CorruptStore;
-                    };
                     const stale = homes.staleAt(read.targets);
                     for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
                         const i = homes.homeIndex(&id);
                         if (stale[i]) continue;
+                        if (!found.consistent()) {
+                            reportLeftOut("dispatch work read", &id, error.CorruptStore);
+                            if (!homes.readies[i].exclude(id, found.readiness(served))) return homes.distrust();
+                            continue;
+                        }
                         homes.readies[i].changed(id, found.readiness(served)) catch return homes.distrust();
                     }
                     for (homes.readies[0..homes.len], 0..) |ready, i| {
@@ -761,6 +783,10 @@ pub const Ready = struct {
         served: *const provider_route.Served,
         failed: bool = false,
 
+        pub fn unreadable(_: *Filling) bool {
+            return true;
+        }
+
         pub fn visit(filling: *Filling, row: *const Row) bool {
             const id = idOf(row) orelse return true;
             if (!filling.homes.owns(&id)) return true;
@@ -776,6 +802,10 @@ pub const Ready = struct {
 const StatementRow = struct {
     session: change_ring.Id,
     row: ?Row = null,
+
+    pub fn unreadable(_: *StatementRow) bool {
+        return true;
+    }
 
     pub fn visit(found: *StatementRow, row: *const Row) bool {
         if (idOf(row)) |id| if (std.mem.eql(u8, &id, &found.session)) {
@@ -845,7 +875,12 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     checks: [scope_room]model_admission.ScopedIdleCheck = undefined,
     home: Ready.Home = .{ .index = 0, .count = 1 },
 
+    fn isDamaged(id: *const change_ring.Id) bool {
+        return if (plain.HeadOracle.damaged) |*found| std.mem.eql(u8, found, id) else false;
+    }
+
     pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served, paused: bool, capacity: action_domain.Capacity, home: Ready.Home) void {
+        if (plain.HeadOracle.damaged != null) return;
         oracle.paused = paused;
         oracle.home = home;
         oracle.calls.queue(reader, capacity, null);
@@ -857,13 +892,13 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 
     pub fn queueChecks(oracle: *Oracle, reader: anytype, queued: *const Ready.Queued) void {
-        if (queued.* != .sessions) return;
+        if (plain.HeadOracle.damaged != null or queued.* != .sessions) return;
         const read = &queued.sessions;
         for (read.reading.sessions[0..read.len], oracle.checks[0..read.len]) |*id, *check| check.queue(reader, id);
     }
 
     pub fn expectConsistent(oracle: *const Oracle, queued: *const Ready.Queued) !void {
-        if (queued.* != .sessions) return;
+        if (plain.HeadOracle.damaged != null or queued.* != .sessions) return;
         const read = &queued.sessions;
         for (read.reading.sessions[0..read.len], read.reading.found[0..read.len], oracle.checks[0..read.len]) |*id, *found, *check| {
             std.testing.expectEqual(check.consistent(), found.consistent()) catch |err| {
@@ -933,6 +968,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 
     pub fn expect(oracle: *const Oracle, ready: *const Ready, answered: model_admission.Kept, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
+        if (plain.HeadOracle.damaged != null) return;
         try std.testing.expect(!oracle.filling.failed);
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, answered.message);
@@ -943,6 +979,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 
     pub fn expectWork(oracle: *const Oracle, ready: *const Ready, work: model_admission.DispatchWork, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
+        if (plain.HeadOracle.damaged != null) return;
         try std.testing.expect(!oracle.filling.failed);
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, work.message);
@@ -1300,9 +1337,9 @@ test "interleaved readiness reads keep their own heads and Actions when settled 
     try right.head(two, 22);
     try left.action(one, 33);
     try right.action(two, 44);
-    try onlyHome(&second).settle(&stale, &served);
+    onlyHome(&second).settle(&stale, &served);
     try std.testing.expect(first.current(0));
-    try onlyHome(&first).settle(&catch_up, &served);
+    onlyHome(&first).settle(&catch_up, &served);
     try std.testing.expect(first.current(1) and second.current(7));
     try PendingRows.expectPicks(&first, one, 11, 33);
     try PendingRows.expectPicks(&second, two, 22, 44);
@@ -1342,7 +1379,7 @@ test "a catch-up over two homes walks from the oldest home and moves each home t
     try rows.head(two, 22);
     try rows.action(one, 33);
     try rows.action(two, 44);
-    try homes.settle(&catch_up, &served);
+    homes.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 4), first.through);
     try std.testing.expectEqual(@as(?u64, 6), second.through);
 }
@@ -1376,7 +1413,7 @@ test "a catch-up reply leaves a home whose coverage moved while it was read unto
     try rows.action(one, 33);
     try rows.action(two, 44);
     second.through = 3;
-    try homes.settle(&catch_up, &served);
+    homes.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 4), first.through);
     try PendingRows.expectPicks(&first, one, 11, 33);
     try std.testing.expect(!second.trusted());
@@ -1400,25 +1437,17 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
         try rows.head("s00001".*, if (shape == .damaged) null else 1);
         try rows.action("s00001".*, 2);
         switch (shape) {
-            .settled => try onlyHome(&ready).settle(&queued, &served),
-            .damaged => try std.testing.expectError(error.CorruptStore, onlyHome(&ready).settle(&queued, &served)),
+            .settled, .damaged => onlyHome(&ready).settle(&queued, &served),
             .unsettled => queued.discard(),
         }
         if (!ready.acceptLocal(&touched)) ready.hold();
         ready.published(7, 8);
-        try std.testing.expectEqual(@as(?u64, switch (shape) {
-            .settled => 8,
-            .damaged => null,
-            .unsettled => 7,
-        }), ready.through);
-        if (shape == .damaged) {
-            var rebuild = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
-            try onlyHome(&ready).settle(&rebuild, &served);
-        }
+        try std.testing.expectEqual(@as(?u64, if (shape == .unsettled) 7 else 8), ready.through);
+        if (shape == .damaged) try std.testing.expect(ready.set.pickModel(.message, .full) == null and ready.set.pickAction(.initOne(.bash)) == null);
         var next = onlyHome(&ready).queueStale(&reading, &rows, "s00001".*);
         try rows.head("s00001".*, 3);
         try rows.action("s00001".*, 4);
-        try onlyHome(&ready).settle(&next, &served);
+        onlyHome(&ready).settle(&next, &served);
         try PendingRows.expectPicks(&ready, "s00001".*, 3, 4);
     }
 }
@@ -1484,7 +1513,7 @@ test "L1 S2a a local catch-up reads only the ring visits its home owns" {
     try std.testing.expectEqualSlices(u8, &owned, &reading.sessions[0]);
     try rows.head(owned, 11);
     try rows.action(owned, 33);
-    try local.settle(&catch_up, &served);
+    local.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 5), ready.through);
     try PendingRows.expectPicks(&ready, owned, 11, 33);
 }
@@ -1502,7 +1531,7 @@ test "L1 S2a a local catch-up over only foreign changes reads nothing and moves 
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
     var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
     try std.testing.expectEqual(@as(usize, 0), catch_up.sessions.len);
-    try local.settle(&catch_up, &served);
+    local.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 3), ready.through);
     try std.testing.expectEqual(@as(usize, 0), ready.modelsReady());
 }
@@ -1527,7 +1556,7 @@ test "L1 S2a a commit's pending touches admit only the sessions its home owns" {
     try std.testing.expectEqualSlices(u8, &owned, &reading.sessions[0]);
     try rows.head(owned, 3);
     try rows.action(owned, 4);
-    try local.settle(&queued, &served);
+    local.settle(&queued, &served);
     try PendingRows.expectPicks(&ready, owned, 3, 4);
 }
 
@@ -1558,8 +1587,8 @@ test "L1 S2a singleton catch-ups over different homes keep their own heads and A
     try right.head(two, 22);
     try left.action(one, 33);
     try right.action(two, 44);
-    try home_one.settle(&other, &served);
-    try home_zero.settle(&catch_up, &served);
+    home_one.settle(&other, &served);
+    home_zero.settle(&catch_up, &served);
     try PendingRows.expectPicks(&first, one, 11, 33);
     try PendingRows.expectPicks(&second, two, 22, 44);
 }

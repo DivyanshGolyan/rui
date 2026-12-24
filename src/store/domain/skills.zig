@@ -490,6 +490,7 @@ pub const MessageFailure = struct {
 pub const Result = struct { bytes: []const u8, succeeded: bool, reload_status: ?mutation_answer.SkillsReloadStatus = null };
 
 pub const SettleTool = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .skills = .{.branch},

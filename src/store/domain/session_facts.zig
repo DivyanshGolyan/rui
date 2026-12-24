@@ -461,6 +461,8 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     effort_broken: ?effort_oracle.Row = null,
     opened_calls: []const u64 = &.{},
 
+    pub var damaged: ?change_ring.Id = null;
+
     pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
         const touched = &a.lane.shard.touched;
@@ -490,6 +492,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     }
 
     pub fn visit(oracle: *HeadOracle, row: anytype) bool {
+        if (damaged) |*id| if (std.mem.eql(u8, id, row.session_ref.slice())) return true;
         const at = for (oracle.ids, 0..) |*id, index| {
             if (std.mem.eql(u8, id, row.session_ref.slice())) break index;
         } else return true;

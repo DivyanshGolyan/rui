@@ -18,6 +18,7 @@ const session_facts = @import("domain/session_facts.zig");
 const readiness_rule = @import("../readiness_rule.zig");
 const tool_record = @import("../tool_record.zig");
 const unit_rule = @import("unit.zig");
+pub const statementRefused = engine.statementRefused;
 pub const Unit = unit_rule.Unit;
 pub const Id = change_ring.Id;
 pub const Owner = unit_rule.Owner;
@@ -1798,9 +1799,9 @@ pub fn runAs(a: anytype, comptime failed: anytype) (RunError(@TypeOf(a.*)) || @T
 
 pub fn runNamed(a: anytype, comptime named: anytype, comptime otherwise: anytype) (RunError(@TypeOf(a.*)) || NamedErrors(named) || @TypeOf(otherwise))!void {
     a.run() catch |err| {
-        if (err != error.StatementFailed) return err;
+        if (!statementRefused(err)) return err;
         const name = failedName(a, named) orelse otherwise;
-        return if (name == error.CorruptStore) err else name;
+        return if (name == error.CorruptStore or name == error.StatementFailed) err else name;
     };
 }
 

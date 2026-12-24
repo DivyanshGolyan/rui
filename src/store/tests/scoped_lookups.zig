@@ -2,6 +2,7 @@ const std = @import("std");
 const core = @import("../Store.zig");
 const Store = core.Store;
 const testing = @import("../testing.zig");
+const shared = @import("../tests.zig");
 const facts = @import("../domain/session_facts.zig");
 const readiness = @import("../domain/readiness.zig").Probe.statement_query;
 const ReadAccess = @import("../domain/reads.zig").ReadAccess;
@@ -62,7 +63,9 @@ test "scoped lookups for continuation and head selection stay bounded with and w
                     defer db.close() catch unreachable;
                     const ref = try testing.configureTestSession(&db, "config");
                     try testing.submitTestMessage(&db, &tmp, "start", "start", ref.slice(), "start");
-                    const operation = (try db.admitModelAttempt(.message, .{})).?.permit.binding.operation_id;
+                    const binding = (try db.admitModelAttempt(.message, .{})).?.permit.binding;
+                    const operation = binding.operation_id;
+                    try shared.settleCallsForTesting(&db, &tmp, binding, "refused-call", &.{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
                     if (heavy) {
                         try testing.withoutForeignKeys(&db, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++ sequence ++
                             "SELECT value+100000,3,value+100000,zeroblob(32),1,'accepted',0,0,value+100000,value+100000,value+100000,0,0,1,1,0 FROM sequence", .{size});
@@ -70,7 +73,6 @@ test "scoped lookups for continuation and head selection stay bounded with and w
                         try testing.exec(&db, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) " ++ sequence ++
                             "SELECT value+100000,2,value+100000,zeroblob(32),1,'accepted',0,0,value+100000 FROM sequence", .{size});
                     }
-                    try testing.exec(&db, "UPDATE session_state SET turn_continues=1 WHERE session_ref=?1", .{ref.slice()});
                     try testing.HistoryStats.analyzed.apply(&db);
                     var ready: One(readiness) = .{};
                     try read(case, &db, &continuation, readiness, .{ .from = ref.slice(), .every = true, .limit = 1 }, &ready);

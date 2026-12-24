@@ -648,9 +648,11 @@ pub const CurrentPage = struct {
             return false;
         }
         loan.receiveAnswer() catch |err| {
-            if (err == error.StatementFailed and self.stage == .full) return loan.full.?.failure();
-            if (err == error.StatementFailed and self.failed != null) return error.OperationReadFailed;
-            if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse err;
+            if (store_access.statementRefused(err) and self.stage == .full) return loan.full.?.failure();
+            if (store_access.statementRefused(err) and self.failed != null) return error.OperationReadFailed;
+            if (store_access.statementRefused(err) and self.stage != .settings) if (store_access.failedName(a, current_failures)) |name| {
+                if (name != error.StatementFailed) return name;
+            };
             return err;
         };
         if (self.failed != null) return true;
