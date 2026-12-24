@@ -36,7 +36,7 @@ const CommitCounter = struct {
     count: usize = 0,
     fn notify(context: *anyopaque) void {
         const self: *CommitCounter = @ptrCast(@alignCast(context));
-        self.count += 1;
+        _ = @atomicRmw(usize, &self.count, .Add, 1, .release);
     }
 };
 
@@ -296,6 +296,7 @@ test "a lane publishing a retry crossing proves it for line subscribers with no 
             while (!unit.advance()) unit.awaitForTesting();
             try unit.completion().survey;
             try std.testing.expectEqual(before + 1, storage.commitGeneration());
+            while (@atomicLoad(usize, &commits.count, .acquire) == 0) try std.Thread.yield();
             try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
             try std.testing.expectEqual(@as(usize, 1), commits.count);
         }
