@@ -2508,8 +2508,8 @@ fn establishComposedHistory(setup: *PreparationTestSetup) !struct { binding: sto
 
 const composed_replayed = "{\"type\":\"reasoning\",\"id\":\"r1\",\"encrypted_content\":\"opaque\"}";
 
-const composed_replayed_call_a = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"order-call-a\",\"arguments\":\"{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"timeout_ms\\\":null}\",\"id\":\"order-item-a\",\"status\":\"completed\"}";
-const composed_replayed_call_b = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"order-call-b\",\"arguments\":\"{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"timeout_ms\\\":null}\",\"id\":\"order-item-b\",\"status\":\"completed\"}";
+const composed_replayed_call_a = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"order-call-a\",\"arguments\":\"{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"timeout_ms\\\":null}\",\"namespace\":\"bash\",\"id\":\"order-item-a\",\"status\":\"completed\"}";
+const composed_replayed_call_b = "{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"order-call-b\",\"arguments\":\"{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"timeout_ms\\\":null}\",\"namespace\":\"bash\",\"id\":\"order-item-b\",\"status\":\"completed\"}";
 
 const composed_expected =
     "{\"model\":\"model-a\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"low\"},\"instructions\":\"\",\"input\":[" ++
@@ -4176,7 +4176,7 @@ test "every replayed output item parses equal to the item the provider sent" {
         },
         .{ .sent = "{\"type\":\"message\",\"id\":\"m_2\",\"role\":\"assistant\",\"phase\":null,\"content\":[{\"type\":\"output_text\",\"text\":\"a\\u0000b\\ud83d\\ude42\",\"annotations\":[],\"future\":\"kept\"}]}" },
         .{ .sent = "{\"st\\u0061tus\":\"completed\",\"type\":\"message\",\"id\":\"m_3\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"text\":\"first\",\"type\":\"output_text\"},{\"type\":\"output_text\",\"text\":\"\"}]}" },
-        .{ .sent = "{\"type\":\"function_call\",\"id\":\"fc_1\",\"status\":\"completed\",\"name\":\"unknown\",\"call_id\":\"call\\nA\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\",\"future\":[]}" },
+        .{ .sent = "{\"type\":\"function_call\",\"id\":\"fc_1\",\"status\":\"completed\",\"name\":\"unknown\",\"call_id\":\"call\\nA\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\",\"future\":[]}", .replayed = "{\"type\":\"function_call\",\"id\":\"fc_1\",\"status\":\"completed\",\"name\":\"unknown\",\"call_id\":\"call\\nA\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\",\"future\":[],\"namespace\":\"unknown\"}" },
         .{ .sent = "{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"zig 0.17 release\",\"sources\":[{\"type\":\"url\",\"url\":\"https://ziglang.org\"}]},\"created_by\":\"z\"}", .replayed = "{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"zig 0.17 release\",\"sources\":[{\"type\":\"url\",\"url\":\"https://ziglang.org\"}]}}" },
         .{ .sent = "{\"type\":\"web_search_call\",\"id\":\"ws_2\",\"status\":\"failed\",\"action\":{\"type\":\"open_page\",\"url\":\"https://example.com/a?b=\\u00e9\"},\"encrypted_content\":\"e\"}" },
         .{ .sent = "{\"type\":\"message\",\"id\":\"m_4\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\",\"annotations\":[]}]}" },
@@ -4232,7 +4232,9 @@ fn expectReplayedForTesting(request: []const u8, history: []const std.json.Value
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     for (sent, history[first..][0..sent.len]) |item, actual| {
-        const expected = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), item, .{});
+        var expected = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), item, .{});
+        if (std.mem.eql(u8, expected.object.get("type").?.string, "function_call"))
+            try expected.object.put(arena_state.allocator(), "namespace", expected.object.get("name").?);
         if (!jsonEqualForTesting(expected, actual)) {
             std.debug.print("sent: {s}\nrequest: {s}\n", .{ item, request });
             return error.TestExpectedEqual;
@@ -6075,7 +6077,7 @@ test "CM-46 a full rebuild replaces a prefix seal its span no longer begins with
     try std.testing.expectEqual(length, sealed.span_length);
     var replaced: usize = 0;
     var round: u64 = 1;
-    while (round <= 6) : (round += 1) {
+    while (round <= 6 or sealed.span_length == length) : (round += 1) {
         binding = try advanceMemoHistoryForTesting(&setup, session, binding, round);
         length = try Rebuild.span(&setup, binding, session.slice());
         const current = (try setup.storage.prefixSealForTesting(binding)).?;
@@ -7253,7 +7255,7 @@ test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, 
         const digests = std.EnumArray(Scenario, *const [64]u8).init(.{
             .projection = "7f4d9ac7a49016e0f958728b9781c9f8d8738c8460e312a56284b53ff5368519",
             .pages = "d07e93ae812460c262febd8a44a785b6040076c91351316579dcd5aa24529686",
-            .tool_results = "3a6296d20b8e1a447ded5f738e8d6abac15e5e9897e2eabe0188ac51d3f09ccf",
+            .tool_results = "6bca47637d8c4599c0f24c66a3ddc96d32fb7645baa1c5c2fd2237f59815ff6b",
             .bounds = "f800ce997512be52c490aac950bfe7a5eddbb11d3200068dbc5097037592f341",
             .peer = "e57802023cd32fed238484bc7b9f299432631fc54dbc90695c6ea8f883c73161",
         });
