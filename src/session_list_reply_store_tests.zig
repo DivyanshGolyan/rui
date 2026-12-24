@@ -279,7 +279,6 @@ fn mutatedFirst(random: std.Random) session_list.FirstMessage {
 
 fn mutatedState(random: std.Random) session_work.WorkState {
     const n = pick(random, u64, &numbers);
-    const other = pick(random, u64, &numbers);
     return switch (random.enumValue(session_work.Kind)) {
         .retrying => .{ .retrying = switch (random.uintLessThan(u8, 4)) {
             0 => .{ .since = n, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
@@ -287,7 +286,17 @@ fn mutatedState(random: std.Random) session_work.WorkState {
             2 => .{ .since = 1, .due_at_ms = 1, .cause = Cause.from("e") catch unreachable, .attempt = n },
             else => .{ .since = 1, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
         } },
-        .bash => .{ .bash = .{ .since = n, .call = optionalNumber(random), .description = if (random.boolean()) bounded(random, session_work.max_description_bytes) else null, .running = if (random.boolean()) other else 1, .approvals = if (random.boolean()) pick(random, u64, &numbers) else 0 } },
+        .bash => bash: {
+            var bash: session_work.WorkState.Bash = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 };
+            switch (random.uintLessThan(u8, 5)) {
+                0 => bash.since = n,
+                1 => bash.call = n,
+                2 => bash.description = bounded(random, session_work.max_description_bytes),
+                3 => bash.running = n,
+                else => bash.approvals = n,
+            }
+            break :bash .{ .bash = bash };
+        },
         .failed => .{ .failed = .{ .since = n, .code = if (random.boolean()) bounded(random, session_work.max_code_bytes) else Cause.from("provider_temporary_http_429") catch unreachable, .resets_at = optionalNumber(random) } },
         .stopped => .{ .stopped = .{ .since = n, .cause = random.enumValue(session_work.StopCause) } },
         inline .idle, .pending, .working, .approval, .stopping, .finished => |tag| @unionInit(session_work.WorkState, @tagName(tag), .{ .since = n }),
@@ -342,7 +351,7 @@ test "every row the list's rule accepts is a row the client reads" {
     const random = random_source.random();
     var accepted: std.EnumArray(session_work.Kind, usize) = .initFill(0);
     var capture: Capture = .{};
-    for (0..6000) |_| {
+    for (0..8000) |_| {
         var row: session_list.Row = .{
             .archive_state = .active,
             .reference = "rhvzwc",
