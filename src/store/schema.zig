@@ -1081,7 +1081,12 @@ fn eqlList(comptime a: []const []const u8, comptime b: []const []const u8) bool 
 
 pub const created_form: Form = if (@import("builtin").is_test) .strict else .plain;
 
+pub fn testingNeighbours() bool {
+    return @import("builtin").is_test and std.c.getenv("RUI_NEIGHBOURS") != null;
+}
+
 pub fn bootstrap(database: *c.sqlite3, selector: []const u8) !void {
+    if (testingNeighbours()) return bootstrapIn(database, selector, .plain);
     try bootstrapIn(database, selector, created_form);
 }
 
