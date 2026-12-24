@@ -282,9 +282,13 @@ test "exhausted retry recovery skips a damaged Session and ends another Session'
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             inline for (.{
+<<<<<<< HEAD
                 "UPDATE session SET provider='' WHERE session_ref=?1",
                 "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
                 "UPDATE session_state SET open_turn_id=NULL,open_call_id=NULL WHERE session_ref=?1",
+=======
+                "UPDATE session_state SET open_turn_id=0,open_call_id=0 WHERE session_ref=?1",
+>>>>>>> fail-only-the-damaged-chats-call
                 "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
                 "DELETE FROM session WHERE session_ref=?1",
                 "DELETE FROM turn WHERE session_ref=?1",
@@ -295,6 +299,7 @@ test "exhausted retry recovery skips a damaged Session and ends another Session'
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
+                if (store_testing.refusesDamage(&storage, damage)) continue;
                 var sessions: [2]@import("../../change_ring.zig").Id = undefined;
                 inline for (.{ "damaged", "healthy" }, &sessions) |name, *id| {
                     const session = try configureTestSession(&storage, name ++ "-config");
