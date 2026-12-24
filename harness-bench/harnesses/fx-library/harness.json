@@ -1,9 +1,0 @@
-{"version": 1, "name": "fx-library", "wire": "openai-chat",
- "transport": {"tls": true, "http2": true, "max_streams": 100},
- "route": "/chat/completions",
- "tools": {
-  "shell": {"name": "shell", "arguments": "{\"command\":${command}}", "result_contains": "\"exit_code\":0"},
-  "read": {"name": "read_file", "arguments": "{\"path\":${path}}"},
-  "edit": {"name": "edit_file", "arguments": "{\"path\":${path},\"old_string\":${old},\"new_string\":${new}}", "result_contains": "edited "}},
- "aux": [],
- "users": "line"}

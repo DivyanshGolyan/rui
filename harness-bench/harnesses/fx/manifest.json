@@ -1,16 +1,68 @@
-{"name": "fx",
- "embedded": false,
- "version_command": ["{fx}", "--version"],
- "adapter": ["{adapter}", "--fx", "{fx}"],
- "build": [["go", "build", "-o", "{adapter}", "."], "."],
- "defaults": {"fx": "fx"},
- "harness_programs": ["{fx}"],
- "persistence": "Each fx acp session is kept under HOME/.fx/sessions/v2 on local disk: an append-only <session>/log.jsonl, content-addressed files in <session>/blobs, and a shared index.jsonl. fx calls fsync while a turn runs, on log.jsonl, on each new blob and its directory, and on new session directories (observed with strace on 0.0.21).",
+{
+ "name": "fx",
+ "embedded": true,
+ "version_command": [
+  "{adapter}",
+  "--version"
+ ],
+ "adapter": [
+  "{adapter}",
+  "--agents-per-process",
+  "{agents_per_process}"
+ ],
+ "build": [
+  [
+   "sh",
+   "build.sh",
+   "{adapter}",
+   "{node}"
+  ],
+  "."
+ ],
+ "defaults": {
+  "node": "node",
+  "agents_per_process": "64"
+ },
+ "harness_programs": [
+  "node"
+ ],
+ "persistence": "libfx's local() durability, its default on Node: Workflow local World JSON and chunk files under state_dir, one file per stored event, step and stream line. A prompt is stored before it is accepted and each step as it finishes. It never calls fsync (strace of 0.0.21), so commits survive a process crash and the newest may be lost on power failure.",
  "settings": [
-  {"setting": "one fx acp process per agent", "why": "fx's ACP server runs one session and one prompt at a time on a connection."},
-  {"setting": "permission_mode full-access", "why": "Commands run without approval or sandbox, as the rules require."},
-  {"setting": "a custom openai-responses provider with no auth, and SSL_CERT_FILE set to ca_file", "why": "The fake model is the only model server and has its own certificate."},
-  {"setting": "session_titles false", "why": "A title is an extra model call outside the plan."},
-  {"setting": "auto_upgrade false, FX_AUTO_UPGRADE=0", "why": "No request leaves the machine."},
-  {"setting": "own HOME and TMPDIR, one HOME for all agents", "why": "No settings or skills from the machine; agents share a HOME as one user's would on a server."},
-  {"setting": "model retries left on: fx has no setting for them", "why": "A retried call is unplanned, so the adapter fails the run as soon as fx reports a retry."}]}
+  {
+   "setting": "durability local({dir: state_dir/sessions})",
+   "why": "The library's own default for Node, with the directory moved from the system temporary directory to local disk. Its docs suggest a database World for very long sessions."
+  },
+  {
+   "setting": "a router process and worker processes forked from it, each with one createFxAgent, backend native and its own sessions directory; one session per agent",
+   "why": "The documented form in each process: create an agent once and open a session per conversation. native fails rather than fall back to WebAssembly. The router owns the socket and passes each line to the worker for that agent; a worker starts when its first agent opens."
+  },
+  {
+   "setting": "tools shell, read_file and edit_file written in the adapter",
+   "why": "libfx ships no shell or file tools. They are plain Node built-ins, run in the session's context.cwd, and keep the last 30 KB of command output because libfx refuses results over 64 KiB."
+  },
+  {
+   "setting": "shell and edit_file idempotent false and writes true; read_file idempotent true",
+   "why": "A command or edit cut off by a crash must not run twice, and libfx runs writing calls one at a time."
+  },
+  {
+   "setting": "custom provider without credentials, baseUrl from model_url",
+   "why": "The fake model speaks Chat Completions and is the only server contacted. No titleModel, so no title calls."
+  },
+  {
+   "setting": "model contextWindow 1000000, supportsToolUse true",
+   "why": "libfx cannot ask a custom server for them. The window is far above the plan's history, so no compaction call is made."
+  },
+  {
+   "setting": "the run fails on a transport retry or error, a non-200 response or a session error",
+   "why": "libfx has no retry setting and retries an HTTP 500 itself without a transport.retry event (observed on 0.0.21); an unplanned call must be visible."
+  },
+  {
+   "setting": "tls.setDefaultCACertificates with ca_file",
+   "why": "The fake model has its own certificate."
+  },
+  {
+   "setting": "agents_per_process 64: agents 0 to 63 in the first worker, 64 to 127 in the next",
+   "why": "libfx's native addon has 64 runtime slots per process and each running turn holds one; a 65th is refused with LIBFX_NATIVE_LIMIT. A turn frees its slot before it reports its result (observed on 0.0.21: 64 sessions, each submitting again as soon as its turn settled, 1600 turns twice, no refusal), so 64 agents never need a 65th. --set agents_per_process=N changes it."
+  }
+ ]
+}
