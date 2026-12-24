@@ -1082,7 +1082,7 @@ pub const Unit = struct {
         };
     }
 
-    fn servedCore(u: *Unit, session: change_ring.Id, answer: anyerror!void) anyerror!void {
+    fn servedCore(u: *Unit, session: @import("../change_ring.zig").Id, answer: anyerror!void) anyerror!void {
         const operation = u.failurePhase().?;
         answer catch |err| if (err != error.StaleActionAttemptBinding) {
             _ = try u.lane.orLeftOut(session, operation, answer);
