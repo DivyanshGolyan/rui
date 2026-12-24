@@ -7206,6 +7206,8 @@ test "named scratch retry releases custody through the shutdown owner path" {
     };
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };

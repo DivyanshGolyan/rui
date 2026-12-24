@@ -59,7 +59,7 @@ const Row = struct {
 
 const readiness = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
+    .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
         "SELECT session_ref FROM turn WHERE outcome_at=0 UNION " ++
         "SELECT session_ref FROM admission WHERE turn_id IS NULL UNION " ++
         "SELECT session_ref FROM action_operation WHERE resolved_at=0)) ORDER BY s.session_ref LIMIT ?3",
@@ -206,9 +206,9 @@ const Batch = struct {
 const retrying_attempt = rsql.Read(.{
     .sql = "SELECT 1 AS retrying,EXISTS(SELECT 1 FROM model_call waiting @index(model_call_retry) " ++
         "JOIN turn waiting_turn ON waiting_turn.operation_id=waiting.operation_id AND waiting_turn.outcome_at=0 " ++
-        "WHERE waiting.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0) AS waiting " ++
+        "JOIN session_state state ON state.session_ref=waiting.session_ref WHERE waiting.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0) AS waiting " ++
         "FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
-        "WHERE active.outcome_at=0 AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL LIMIT 1",
+        "JOIN session_state state ON state.session_ref=active.session_ref WHERE active.outcome_at=0 AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL LIMIT 1",
     .Args = struct {},
     .Row = struct { retrying: u64, waiting: bool },
     .cardinality = .optional,
@@ -343,6 +343,7 @@ pub const Ready = struct {
     rebuilds: u64 = 0,
     covered: ?change_ring.Touched = null,
     held: bool = false,
+    left: std.AutoHashMapUnmanaged(change_ring.Id, ?ready_set.Readiness) = .empty,
 
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
@@ -374,6 +375,7 @@ pub const Ready = struct {
 
     pub fn deinit(ready: *Ready) void {
         ready.set.deinit(allocator);
+        ready.left.deinit(allocator);
         ready.* = .{};
     }
 
@@ -518,6 +520,29 @@ pub const Ready = struct {
         return caught_up and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
+    pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {
+        ready.left.put(allocator, session, ready.set.heldRow(session)) catch return ready.distrust();
+        ready.set.apply(allocator, session, null) catch return ready.distrust();
+    }
+
+    fn changed(ready: *Ready, session: change_ring.Id, row: ?ready_set.Readiness) !void {
+        _ = ready.left.remove(session);
+        try ready.set.apply(allocator, session, row);
+    }
+
+    fn rebuilt(ready: *Ready, session: change_ring.Id, row: ready_set.Readiness) !void {
+        if (ready.left.getPtr(session)) |known| {
+            if (known.* == null) known.* = row;
+            if (std.meta.eql(known.*.?, row)) return;
+        }
+        try ready.changed(session, row);
+    }
+
+    pub fn matchesSurvey(ready: *const Ready) bool {
+        comptime std.debug.assert(@import("builtin").is_test);
+        return ready.trusted() and ready.left.count() == 0;
+    }
+
     pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
         return ready.set.oldestModels(switch (kind) {
             .message => .message,
@@ -651,7 +676,7 @@ pub const Ready = struct {
                 next.open_turn_message = null;
                 next.continuation = null;
             }
-            homes.homeOf(&session).set.apply(allocator, session, next) catch homes.distrust();
+            homes.homeOf(&session).changed(session, next) catch homes.distrust();
         }
 
         fn queueRebuild(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, targets: Targets) Queued {
@@ -688,7 +713,7 @@ pub const Ready = struct {
                     for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
                         const i = homes.homeIndex(&id);
                         if (stale[i]) continue;
-                        homes.readies[i].set.apply(allocator, id, found.readiness(served)) catch return homes.distrust();
+                        homes.readies[i].changed(id, found.readiness(served)) catch return homes.distrust();
                     }
                     for (homes.readies[0..homes.len], 0..) |ready, i| {
                         if (stale[i]) {
@@ -724,7 +749,7 @@ pub const Ready = struct {
         pub fn visit(filling: *Filling, row: *const Row) bool {
             const id = idOf(row) orelse return true;
             if (!filling.homes.owns(&id)) return true;
-            filling.homes.homeOf(&id).set.apply(allocator, id, readinessOf(row, filling.served)) catch {
+            filling.homes.homeOf(&id).rebuilt(id, readinessOf(row, filling.served)) catch {
                 filling.failed = true;
                 return false;
             };
@@ -788,7 +813,9 @@ pub const HandEdits = if (@import("builtin").is_test) struct {
     }
 
     pub fn entering(edits: *const HandEdits, total: i64, ready: *Ready) void {
-        if (total != edits.seen) ready.distrust();
+        if (total == edits.seen) return;
+        ready.left.clearRetainingCapacity();
+        ready.distrust();
     }
 } else struct {};
 
@@ -1604,5 +1631,30 @@ test "L1 S3d a catch-up takes the current write's Action knowledge over an earli
         const sessions = Ready.scope(ring.newest, &reading, &ring, null, &touched, &held).?;
         try std.testing.expectEqual(@as(usize, 1), sessions.len);
         try std.testing.expectEqual(pair[1], reading.actions[0]);
+    }
+}
+
+test "a Session left out stays out of a rebuilt set until its facts change" {
+    const id = "s00001".*;
+    const waiting: ready_set.Readiness = .{ .provider = null, .message = 5 };
+    const answered: ready_set.Readiness = .{ .provider = null, .message = 6 };
+    for ([_]enum { first_rebuild, rebuild, change }{ .first_rebuild, .rebuild, .change }) |back| {
+        var ready: Ready = .{ .through = 7 };
+        defer ready.deinit();
+        try ready.rebuilt(id, waiting);
+        try std.testing.expectEqual(1, ready.set.len());
+        ready.leaveOut(id);
+        for (0..if (back == .first_rebuild) 0 else 2) |_| {
+            ready.distrust();
+            ready.set.clear();
+            try ready.rebuilt(id, waiting);
+            try std.testing.expectEqual(0, ready.set.len());
+        }
+        switch (back) {
+            .first_rebuild, .rebuild => try ready.rebuilt(id, answered),
+            .change => try ready.changed(id, waiting),
+        }
+        try std.testing.expectEqual(1, ready.set.len());
+        try std.testing.expectEqual(0, ready.left.count());
     }
 }

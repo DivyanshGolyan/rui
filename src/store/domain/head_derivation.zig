@@ -11,7 +11,7 @@ const session_facts = @import("session_facts.zig");
 const per_access = @import("../access.zig").max_claims;
 
 const unchecked = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE s.session_ref>?1 AND (s_state.detail IS NULL OR s_state.detail<>?2 OR s_state.context_base_position<>0 OR " ++
         "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_at=0) OR " ++
         "EXISTS(SELECT 1 FROM session_revision r WHERE " ++ session_facts.unappliedInstructionsSql("s.session_ref") ++ ") OR " ++
@@ -166,7 +166,7 @@ pub fn queueDerived(r: anytype, heads: []const rsql.SessionHead, derived: *Scrat
 
 pub fn applyDerived(r: anytype, heads: []const rsql.SessionHead, derived: *Scratch) !void {
     for (heads, 0..) |head, index| {
-        const state = derived.head(index) orelse return error.CorruptStore;
+        const state = derived.head(index) orelse continue;
         (try r.positions(head)).derived(state);
         r.obligationsChanged(head);
     }

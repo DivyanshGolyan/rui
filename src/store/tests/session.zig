@@ -8,6 +8,7 @@ const configuration_domain = @import("../domain/configuration.zig");
 const model_facts_domain = @import("../domain/model_facts.zig");
 const model_catalog = @import("../../model_catalog.zig");
 const transition = @import("../transition.zig");
+const action = @import("../domain/action.zig");
 const store_testing = @import("../testing.zig");
 const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
@@ -256,13 +257,105 @@ test "opening derives every damaged head once, across empty, full and partial pa
                     session.* = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(&name, "open-head-{d}", .{i}));
                     try store_testing.writeHeadForTesting(&storage, session.slice(), "{\"v\":3}");
                 }
+                const missing = try store_testing.configureTestSession(&storage, "open-missing");
+                try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
                 for (0..2) |_| {
                     try @import("../opening.zig").deriveHeads(&storage);
+                    try std.testing.expectEqual(damaged_count, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state", .{}));
                     try std.testing.expect(!storage.isFenced());
                     for (sessions[0..damaged_count]) |*session|
                         try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena_state.allocator(), session.slice())).?);
                 }
             }
+        }
+    }.run);
+}
+
+test "opening skips missing Session state and admits only healthy work" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            const missing = try store_testing.configureTestSession(&storage, "missing-state");
+            const healthy = try store_testing.configureTestSession(&storage, "healthy-state");
+            const text = try testingBytesContent(&tmp, "old", "first");
+            defer text.file.?.close(std.testing.io);
+            var message: wire_request.MessageCommand = .{ .session = missing, .text = text };
+            try message.key.set("older");
+            const first = storage.submitMessageWithModel(&message, null, .{}).accepted;
+            try store_testing.exec(&storage, "INSERT INTO birth_reservation(sender_ref,sender_birth,target_ref,birth_id,command_key,input_digest,source,request_id) VALUES(?1,1,'v948er',500,'reserved-child',?2,'attached_agent',700)", .{ healthy.slice(), store_testing.Blob{ .bytes = &@as([32]u8, @splat(0)) } });
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
+            try storage.close();
+            for (0..2) |pass| {
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(missing.slice()));
+                try std.testing.expectError(error.SessionDamaged, shared_fixtures.testingSessionReport(&storage, &tmp, missing.slice(), 1024 * 1024));
+                try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, .{ .session = missing }));
+                if (pass == 0) {
+                    const replay = storage.submitMessageWithModel(&message, null, .{}).accepted;
+                    try std.testing.expect(replay.replayed and replay.admission_id == first.admission_id);
+                    try message.key.set("fresh");
+                }
+                var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
+                try std.testing.expectEqual(.session_gone, try storage.messagePreflight(message.key.slice(), missing.slice(), &workspace));
+                try std.testing.expectEqual(.replay, try storage.messagePreflight("older", missing.slice(), &workspace));
+                var reserved = message;
+                try reserved.key.set("reserved-child");
+                try std.testing.expectEqual(.session_gone, try storage.messagePreflight("reserved-child", missing.slice(), &workspace));
+                try std.testing.expect(storage.submitMessageWithModel(&reserved, null, .{}) == .conflict);
+                const reply = storage.submitMessageWithModel(&message, null, .{});
+                try std.testing.expect(reply == .session_damaged);
+                _ = try storage.inspectSessionForTesting(healthy.slice());
+                const capacity = action.Capacity.fromFree(1, true);
+                try std.testing.expect(!(try storage.dispatchWork(false, capacity)).message);
+                if (pass == 1) {
+                    try store_testing.submitTestMessage(&storage, &tmp, "new", "newer", healthy.slice(), "second");
+                    try std.testing.expect((try storage.dispatchWork(false, capacity)).message);
+                    const admitted = (try storage.admitNextModelAttempt(.{})).?;
+                    try std.testing.expectEqualStrings(healthy.slice(), &admitted.permit.binding.session);
+                    try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+                }
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state", .{}));
+                try std.testing.expect(!storage.isFenced());
+            }
+        }
+    }.run);
+}
+
+test "opening skips missing Session state for held Actions and retry deadlines" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            const retry = try store_testing.configureTestSession(&storage, "retry-state");
+            try store_testing.submitTestMessage(&storage, &tmp, "retry", "retry-input", retry.slice(), "retry");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(model, .{ .uncorrelated = "retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+            const held = try store_testing.configureTestSession(&storage, "held-state");
+            try store_testing.submitTestMessage(&storage, &tmp, "held", "held-input", held.slice(), "run");
+            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const capacity = action.Capacity.fromFree(1, true);
+            var input: action.ActionExecutionInput = undefined;
+            _ = try shared_fixtures.settleLaunchCall(&storage, &tmp, next, capacity, .{}, &input, true);
+            const call = (try storage.admitNextBash(capacity, 1234, .{}, &input)).?;
+            for ([_][]const u8{ retry.slice(), held.slice() }) |session|
+                try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session});
+            try storage.close();
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{call.permit.binding.action_id}));
+            var scheduled: ?u64 = 0;
+            try std.testing.expect(try storage.tryAdmitNextModelRetry(.empty(), .{}, &scheduled) == null);
+            try std.testing.expectEqual(null, scheduled);
+            const work = try storage.dispatchWork(false, capacity);
+            try std.testing.expect(!work.retry and !work.bash);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -278,19 +371,27 @@ fn repairHomes(case: *store_testing.Case) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var damaged: [store_core.compiled_lanes]protocol.Bounded(protocol.max_session_bytes) = undefined;
-    var intact: [store_core.compiled_lanes]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    var intact: @TypeOf(damaged) = undefined;
+    var missing: @TypeOf(damaged) = undefined;
     for (0..count) |home| {
         var damaged_prefix: [24]u8 = undefined;
         var intact_prefix: [24]u8 = undefined;
+        var missing_prefix: [24]u8 = undefined;
+        missing[home] = try store_testing.configureTestSessionHomedOn(&storage, @intCast(home), count, try std.fmt.bufPrint(&missing_prefix, "repair-c-{d}", .{home}));
         damaged[home] = try store_testing.configureTestSessionHomedOn(&storage, @intCast(home), count, try std.fmt.bufPrint(&damaged_prefix, "repair-a-{d}", .{home}));
         intact[home] = try store_testing.configureTestSessionHomedOn(&storage, @intCast(home), count, try std.fmt.bufPrint(&intact_prefix, "repair-b-{d}", .{home}));
         try store_testing.writeHeadForTesting(&storage, damaged[home].slice(), "{\"v\":3}");
     }
+    for (missing[0..count]) |session| try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
     try storage.close();
     for (0..2) |_| {
         try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
         try std.testing.expect(!storage.isFenced());
         for (0..count) |home| {
+            try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(missing[home].slice()));
+            var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
+            try std.testing.expectEqual(.session_gone, try storage.messagePreflight("fresh-key", missing[home].slice(), &workspace));
+            try std.testing.expect(try storage.messagePreflight("fresh-key", intact[home].slice(), &workspace) == .fresh);
             try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, damaged[home].slice())).?);
             try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, intact[home].slice())).?);
         }

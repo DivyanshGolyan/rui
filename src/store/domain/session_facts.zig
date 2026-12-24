@@ -75,7 +75,7 @@ pub fn instructionsBytesSql(comptime where: []const u8) []const u8 {
 pub fn changedSinceStoredBaseSql(comptime session: []const u8, comptime base: []const u8) []const u8 {
     return "(" ++ base ++ "=0 OR EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
         "AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ base ++ ") " ++
-        "OR EXISTS(SELECT 1 FROM model_output_item item @index(model_output_history) " ++
+        "OR EXISTS(SELECT 1 FROM model_output_item item @mysql_unique(session_ref) " ++
         "CROSS JOIN model_call suffix ON suffix.operation_id=item.operation_id " ++
         "WHERE item.session_ref=" ++ session ++ " AND suffix.session_ref=" ++ session ++ " AND suffix.purpose=0 " ++
         "AND item.session_position>" ++ base ++ "))";
@@ -122,7 +122,7 @@ fn SessionFacts() type {
             "(SELECT coalesce(sum(CASE WHEN item.call_ordinal IS NULL OR (item.rejection_code IS NULL AND action.action_id IS NULL) THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unbound," ++
             "coalesce(opened.actions,0) AS open_actions,coalesce(opened.unattempted,0) AS unattempted " ++
             "FROM session s " ++
-            "LEFT JOIN session_state state ON state.session_ref=s.session_ref " ++
+            "JOIN session_state state ON state.session_ref=s.session_ref " ++
             "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
             "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
             "LEFT JOIN model_call current ON current.operation_id=active.operation_id " ++
@@ -223,7 +223,7 @@ test "only writes to what a Session's readiness reads move it" {
 pub const session_heads = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,state.detail " ++
-        "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
+        "FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
     .Args = Named,
     .Row = HeadRow,
     .cardinality = .each,

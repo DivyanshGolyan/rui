@@ -1771,7 +1771,8 @@ test "an admission decides the tool offer from the Session's stored offer key, a
 
             try store_testing.exec(&storage, "UPDATE session_state SET offer_set=offer_set+1000 WHERE session_ref=?1", .{session.slice()});
             try submitTestMessage(&storage, &tmp, "offer-1", "offer-1", session.slice(), "second");
-            try std.testing.expectError(error.CorruptStore, storage.admitNextModelAttempt(.{}));
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -3962,13 +3963,17 @@ test "L1 T01 retry routes take each home's due call once" {
 
 test "model admission returns exactly the healthy sibling saved by the final run in either order" {
     try store_testing.forEachEngine(struct {
+        const Damage = enum { detail, retry_detail, retry_ordinal, retry_negative, retry_position, retry_state };
+
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ false, true }) |retry| for (0..2) |bad| {
+            for (std.enums.values(Damage)) |damage| for (0..2) |bad| for ([_]usize{ 1, 2 }) |capacity| for ([_]bool{ false, true }) |cold| {
+                const retry = damage != .detail;
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
+                if (damage != .detail and damage != .retry_detail and damage != .retry_state and storage.kind() == .mysql) continue;
                 var peers: [2]Session = undefined;
                 var first: [2]AttemptBinding = undefined;
                 try ModelOracle.seed(&storage, &tmp, &peers, &first);
@@ -3983,28 +3988,35 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 if (retry) try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
                 storage.testingLane().ready.distrust();
                 _ = try storage.dispatchWork(false, .fromFree(2, true));
-                try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{peers[bad].slice()});
+                switch (damage) {
+                    .detail, .retry_detail => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{peers[bad].slice()}),
+                    .retry_ordinal => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL", .{peers[bad].slice()}),
+                    .retry_negative => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=-1 WHERE session_ref=?1 AND resolution_code IS NULL", .{peers[bad].slice()}),
+                    .retry_position => try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=0 WHERE session_ref=?1", .{peers[bad].slice()}),
+                    .retry_state => try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{peers[bad].slice()}),
+                }
                 storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+                if (cold) storage.testingLane().ready.distrust();
                 const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
                 defer mapped.unmap();
                 mapped.value.init();
                 defer mapped.value.deinit();
                 var out: [2]ModelOracle.Admission = undefined;
-                var batch: Store.ModelAdmissions = .{ .out = &out };
+                var batch: Store.ModelAdmissions = .{ .out = out[0..capacity] };
                 var view: TestingPage = undefined;
                 view.page = .{ .binding = undefined, .active = false };
                 var settings: HistoricalSettings = undefined;
                 const start: historical_domain.RequestStart = .{ .view = view.pageFor(&storage), .settings = &settings };
                 const result = if (retry) storage.admitRetryBatch(.empty(), .{}, null, &batch) else storage.admitModelBatch(.message, .{}, start, mapped.value, &batch);
                 defer if (view.page.isActive()) view.close();
+                var count = try result;
+                if (count == 0) count = if (retry) try storage.admitRetryBatch(.empty(), .{}, null, &batch) else try storage.admitModelBatch(.message, .{}, start, mapped.value, &batch);
                 const healthy = peers[1 - bad].slice();
                 const ordinal = try store_testing.queryU64(&storage, "SELECT coalesce(max(attempt_ordinal),0) FROM model_call WHERE session_ref=?1 AND resolution_code IS NULL", .{healthy});
-                if (!case.rerun or retry) try std.testing.expectEqual(if (retry) @as(u64, 2) else 1, ordinal);
-                if (result) |count| {
-                    try std.testing.expect(case.rerun and !retry);
-                    try std.testing.expectEqual(1, count);
-                } else |err| try std.testing.expectEqual(error.CorruptStore, err);
-                try std.testing.expectEqual(@intFromBool(ordinal != 0), batch.items().len);
+                try std.testing.expectEqual(if (retry) @as(u64, 2) else 1, ordinal);
+                try std.testing.expectEqual(1, count);
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expectEqual(1, batch.items().len);
                 try std.testing.expectEqual(batch.len == 1 and out[0].request_started, view.page.isActive());
                 for (batch.items()) |answer| {
                     const binding = answer.permit.binding;
@@ -4023,9 +4035,191 @@ test "model admission returns exactly the healthy sibling saved by the final run
     }.run);
 }
 
+test "a queued message whose captured skill is gone leaves only its chat out" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch {};
+            const broken = try store_testing.configureTestSessionHomedOn(&storage, 0, 1, "lost-capture");
+            const healthy = try store_testing.configureTestSessionHomedOn(&storage, 0, 1, "kept-capture");
+            try store_testing.submitTestMessageBound(&storage, &tmp, "lost", "lost", broken.slice(), "next", .{ .skills = &.{.{ .name = "skill-a", .bytes = "a skill" }} });
+            try submitTestMessage(&storage, &tmp, "kept", "kept", healthy.slice(), "next");
+            try store_testing.handDelete(&storage, "DELETE FROM context_capture WHERE session_ref=?1", .{broken.slice()});
+            const admitted = (try storage.admitNextModelAttempt(.{})).?;
+            try std.testing.expectEqualStrings(healthy.slice(), &admitted.permit.binding.session);
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "store.mysql a damaged retry leaves the healthy one on either connection" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for (0..2) |bad| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch {};
+        var peers: [2]change_ring.Id = undefined;
+        var operations: [2]u64 = undefined;
+        const chats = [2]Session{ try configurePendingSession(&storage, &tmp, 0, "retry-lane-a"), try configurePendingSession(&storage, &tmp, 1, "retry-lane-b") };
+        for (0..2) |_| {
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const side: usize = if (std.mem.eql(u8, &binding.session, chats[0].slice())) 0 else 1;
+            peers[side] = binding.session[0..change_ring.id_bytes].*;
+            operations[side] = binding.operation_id;
+            try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+        }
+        try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+        try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{chats[bad].slice()});
+        for (storage.lanes()) |*lane| {
+            lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            lane.ready.distrust();
+        }
+        var out: [2]model_admission_domain.AttemptAdmission = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(ActiveOperationFilter.empty(), .{}, null, &out));
+        try std.testing.expectEqual(operations[1 - bad], out[0].permit.binding.operation_id);
+        try std.testing.expect(!storage.isFenced());
+    }
+}
+
+test "damaged rows drop only their chat from admission on every path" {
+    try store_testing.forEachEngine(struct {
+        const Missing = enum { session_revision, session_state, model_call, admission, conversation_entry, content, context_capture };
+        const Path = enum { warm, one, cold, unit };
+        const Bad = enum { first, middle, only };
+
+        fn run(case: *store_testing.Case) !void {
+            var wrong: usize = 0;
+            for (std.enums.values(Missing)) |missing| for (std.enums.values(Bad)) |bad| for (std.enums.values(Path)) |path| {
+                check(case, missing, bad, path) catch |err| {
+                    std.debug.print("missing {t} from the {t} member on {t}: {t}\n", .{ missing, bad, path, err });
+                    wrong += 1;
+                };
+            };
+            try std.testing.expectEqual(0, wrong);
+        }
+
+        fn check(case: *store_testing.Case, missing: Missing, bad: Bad, path: Path) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch {};
+            var all: [3]Session = undefined;
+            var first: [3]AttemptBinding = undefined;
+            const peers = all[0..if (bad == .only) 1 else 3];
+            try ModelOracle.seed(&storage, &tmp, peers, first[0..peers.len]);
+            const broken: usize = if (bad == .middle) 1 else 0;
+            for (first[0..peers.len], 0..) |binding, i| {
+                try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
+                if (missing == .context_capture and i == broken) {
+                    try store_testing.submitTestMessageBound(&storage, &tmp, "skilled", "skilled", peers[i].slice(), "next", .{ .skills = &.{.{ .name = "skill-a", .bytes = "a skill" }} });
+                } else try ModelOracle.submit(&storage, &tmp, peers[i], "next", i);
+            }
+            _ = try storage.dispatchWork(false, .fromFree(peers.len, true));
+            const session = peers[broken].slice();
+            switch (missing) {
+                .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1 AND turn_id IS NULL)", .{session}),
+                inline else => |table| try store_testing.handDelete(&storage, "DELETE FROM " ++ @tagName(table) ++ " WHERE session_ref=?1", .{session}),
+            }
+            for (storage.lanes()) |*lane| lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var out: [3]ModelOracle.Admission = undefined;
+            var admitted: usize = 0;
+            var bad_admitted: usize = 0;
+            for (0..2 * all.len) |_| {
+                for (storage.lanes()) |*lane| {
+                    if (path == .cold) lane.ready.distrust();
+                    var batch: Store.ModelAdmissions = .{ .out = out[0..1] };
+                    const count = switch (path) {
+                        .warm => try storage.admitModels(.message, .{}, null, mapped.value, &out),
+                        .one, .cold => try storage.admitModels(.message, .{}, null, mapped.value, out[0..1]),
+                        .unit => try admitUnit(lane, .message, .{}, mapped.value, &batch),
+                    };
+                    lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+                    for (out[0..count]) |answer| {
+                        if (std.mem.eql(u8, &answer.session, session)) bad_admitted += 1 else admitted += 1;
+                    }
+                }
+            }
+            try std.testing.expect(!storage.isFenced());
+            if (missing == .session_state or missing == .admission) for (storage.lanes()) |*lane| lane.ready.distrust();
+            try std.testing.expect(!(try storage.dispatchWork(false, .fromFree(peers.len, true))).message);
+            try std.testing.expectEqual(0, bad_admitted);
+            try std.testing.expectEqual(peers.len - 1, admitted);
+            try std.testing.expectEqual(0, try storage.admitModels(.message, .{}, null, mapped.value, &out));
+            try std.testing.expect(!storage.isFenced());
+            if (peers.len > 1) try ModelOracle.submit(&storage, &tmp, peers[2], "after", 0);
+        }
+    }.run);
+}
+
+test "model admission sets aside the Session whose history floor cannot be chosen and admits its peer" {
+    try store_testing.forEachEngine(struct {
+        const Missing = enum { conversation_entry, content, model_call };
+        const When = enum { before_the_pick, under_a_deferred_read };
+
+        fn run(case: *store_testing.Case) !void {
+            var wrong: usize = 0;
+            for (std.enums.values(Missing)) |missing| for (std.enums.values(When)) |when| {
+                check(case, missing, when) catch |err| {
+                    std.debug.print("missing {t} {t} of a history floor: {t}\n", .{ missing, when, err });
+                    wrong += 1;
+                };
+            };
+            try std.testing.expectEqual(0, wrong);
+        }
+
+        fn check(case: *store_testing.Case, missing: Missing, when: When) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch {};
+            const session = try configureTestSession(&storage, "floor");
+            const other = try configureTestSessionAsk(&storage, "peer");
+            _ = try DeferredAdmission.failedCompaction(&storage, &tmp, session);
+            try ModelOracle.submit(&storage, &tmp, other, "peer-input", 0);
+            const peer = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, peer, "peer-output", &.{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var out: [2]ModelOracle.Admission = undefined;
+            var admitted: usize = 0;
+            if (when == .under_a_deferred_read) {
+                var batch: Store.ModelAdmissions = .{ .out = &out };
+                try std.testing.expectEqual(0, try admitUnit(storage.testingLane(), .tool_continuation, .{}, mapped.value, &batch));
+                try std.testing.expect(mapped.value.pending());
+            }
+            switch (missing) {
+                .conversation_entry => try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{session.slice()}),
+                .content => try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)", .{session.slice()}),
+                .model_call => try store_testing.handDelete(&storage, "DELETE FROM model_call WHERE session_ref=?1", .{session.slice()}),
+            }
+            storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+            for (0..8) |_| for (out[0..try storage.admitModels(.tool_continuation, .{}, null, mapped.value, &out)]) |answer| {
+                try std.testing.expect(!std.mem.eql(u8, &answer.session, session.slice()));
+                admitted += 1;
+            };
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(1, admitted);
+        }
+    }.run);
+}
+
 const LaneState = enum { cold, warm, distrusted, stale };
 
-pub fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
+pub fn admitUnit(lane: *store_core.Lane, kind: @import("../domain/model_admission.zig").ModelAdmissionKind, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
     var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
     var wake = try @import("../../DispatchWake.zig").init();
     defer wake.deinit();
@@ -4044,7 +4238,7 @@ pub fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_adm
         while (!unit.advance()) unit.awaitForTesting();
         try unit.completion().survey;
     }
-    try std.testing.expect(try unit.admit(.message, preparation, if (current) batch.out.len else 1, null, faults));
+    try std.testing.expect(try unit.admit(kind, preparation, if (current) batch.out.len else 1, null, faults));
     while (!unit.advance()) unit.awaitForTesting();
     const completed = unit.completion().admission;
     if (unit.lost()) try std.testing.expect(lane.host.isFenced() and completed.saved.len == 0);
@@ -4053,7 +4247,7 @@ pub fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_adm
 }
 
 fn admitOnce(storage: *Store, use_unit: bool, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
-    if (use_unit) return admitUnit(storage.testingLane(), faults, preparation, batch);
+    if (use_unit) return admitUnit(storage.testingLane(), .message, faults, preparation, batch);
     return storage.admitModelBatch(.message, faults, null, preparation, batch);
 }
 
@@ -4270,7 +4464,7 @@ fn admitTwoLanes(storage: *Store, batch: *Store.ModelAdmissions) !usize {
     defer mapped.value.deinit();
     for (storage.lanes()[0..2]) |*lane| {
         var one: Store.ModelAdmissions = .{ .out = batch.out[batch.len..][0..1] };
-        batch.len += try admitUnit(lane, .{}, mapped.value, &one);
+        batch.len += try admitUnit(lane, .message, .{}, mapped.value, &one);
     }
     return batch.len;
 }
@@ -4317,7 +4511,7 @@ test "store.mysql unit admission reselects only the failed lane on loss before C
     var preparation: model_admission_domain.AdmissionPreparation = .{};
     defer preparation.deinit();
     var retry: Store.ModelAdmissions = .{ .out = out[1..] };
-    try std.testing.expectEqual(1, try admitUnit(storage.bindTo(&two.ids[1]), .{}, &preparation, &retry));
+    try std.testing.expectEqual(1, try admitUnit(storage.bindTo(&two.ids[1]), .message, .{}, &preparation, &retry));
     try std.testing.expectEqualDeep(two.ids[1], retry.items()[0].session);
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
 }
