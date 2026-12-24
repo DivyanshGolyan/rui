@@ -256,14 +256,15 @@ def main():
             assert admission_snapshot() == before, f"limited login {privileges} changed durable state"
         lanes = int(sql(f"SELECT COUNT(*) FROM {database}.store_lane"))
         if lanes > 1:
-            crowded, crowded_password = "rui_full_" + secrets.token_hex(6), secrets.token_hex(24)
-            limited_logins.append((crowded, "SELECT, INSERT, UPDATE"))
-            sql(f"CREATE USER '{crowded}'@'localhost' IDENTIFIED BY '{crowded_password}' WITH MAX_USER_CONNECTIONS {lanes - 1};"
-                f"GRANT SELECT, INSERT, UPDATE ON {database}.* TO '{crowded}'@'localhost'")
-            crowded_url = f"mysql://{crowded}:{crowded_password}@{quote(socket, safe='')}/{database}"
-            full = frame_host.refusal(launch(dict(good, store={"mysql": {"url": {"value": crowded_url}}})), [crowded_password])
-            assert full["code"] == "mysql_unreachable" and "MAX_USER_CONNECTIONS" in full["message"], full
-            released()
+            for limit in ("MAX_USER_CONNECTIONS", "MAX_CONNECTIONS_PER_HOUR"):
+                crowded, crowded_password = "rui_full_" + secrets.token_hex(6), secrets.token_hex(24)
+                limited_logins.append((crowded, "SELECT, INSERT, UPDATE"))
+                sql(f"CREATE USER '{crowded}'@'localhost' IDENTIFIED BY '{crowded_password}' WITH {limit} {lanes - 1};"
+                    f"GRANT SELECT, INSERT, UPDATE ON {database}.* TO '{crowded}'@'localhost'")
+                crowded_url = f"mysql://{crowded}:{crowded_password}@{quote(socket, safe='')}/{database}"
+                full = frame_host.refusal(launch(dict(good, store={"mysql": {"url": {"value": crowded_url}}})), [crowded_password])
+                assert full["code"] == "mysql_unreachable" and limit in full["message"], full
+                released()
         host = launch(good)
         assert ready(host) == store_id, "a Host restart changed the durable Store id"
         close(host)

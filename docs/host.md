@@ -211,7 +211,7 @@ rui host set --store /absolute/host-dir store.mysql.url env:DATABASE_URL
 rui --store /absolute/host-dir
 ```
 
-A Host keeps four connections open. After losing one, it can open the replacement while the server still counts the old one. Allow eight for each Host in the server's `max_connections`, and in the login's `MAX_USER_CONNECTIONS` if you set it.
+A Host keeps four connections open. After losing one, it can open the replacement while the server still counts the old one. Allow eight for each Host in the server's `max_connections`, and in the login's `MAX_USER_CONNECTIONS` if you set it. `MAX_CONNECTIONS_PER_HOUR` on the login counts every start and reconnect.
 If the server can't spare them, a source build with `zig build -Dstore-lanes=1` uses one connection on the same database.
 
 MySQL TCP connections require TLS and verify the certificate chain and host by default. Append `?ssl-ca=/absolute/path/to/ca.pem` to trust only that PEM bundle. The path may be percent-encoded.
