@@ -1166,8 +1166,7 @@ pub const ActivityQuery = struct {
         .session = .{ .always, error.CorruptStore, .{ .{ page_session, error.SessionReadFailed }, .{ published_batch, error.ActivityReadFailed } } ++ report_domain.work_failures },
         .rows = .{ .paged, error.CorruptStore, read_failures },
         .earlier = .{ .branch, error.CorruptStore, read_failures },
-        .publications = .{ .paged, error.CorruptStore, .{ .{ publications_forward, error.ActivityReadFailed }, .{ publications_backward, error.ActivityReadFailed } } },
-        .occupied = .{ .paged, error.CorruptStore, .{ .{ occupied_forward, error.ActivityReadFailed }, .{ occupied_backward, error.ActivityReadFailed } } },
+        .publications = .{ .paged, error.CorruptStore, .{ .{ publications_forward, error.ActivityReadFailed }, .{ publications_backward, error.ActivityReadFailed }, .{ occupied_forward, error.ActivityReadFailed }, .{ occupied_backward, error.ActivityReadFailed } } },
         .work = .{ .paged, error.CorruptStore, report_domain.report_failures },
         .reasoning = .{ .paged, error.CorruptStore, read_failures },
         .items = .{ .paged, error.CorruptStore, read_failures },
@@ -1190,6 +1189,7 @@ pub const ActivityQuery = struct {
         rows: Collected(ActivityPageRow, capacity) = .{},
         projection: activity_window.Projection = undefined,
         publication_failure: ?error{CorruptStore} = null,
+        seeking: bool = false,
         ahead: occupied_forward.Result = null,
         behind: occupied_backward.Result = null,
         decoded: PublicationRow = undefined,
@@ -1262,20 +1262,19 @@ pub const ActivityQuery = struct {
                     return .{ .round = .earlier };
                 }
             },
-            .publications => {
+            .publications => if (s.seeking) {
+                const found = switch (s.window.direction) {
+                    .forward => if (s.ahead) |row| nearest(true, row) else null,
+                    .backward => if (s.behind) |row| nearest(false, row) else null,
+                };
+                if (s.projection.seek(found)) return t.queuePublications(r);
+            } else {
                 if (s.publication_failure) |err| return err;
                 switch (s.projection.advance()) {
                     .done => {},
                     .read => return t.queuePublications(r),
                     .seek => return t.queueOccupied(r),
                 }
-            },
-            .occupied => {
-                const found = switch (s.window.direction) {
-                    .forward => if (s.ahead) |row| nearest(true, row) else null,
-                    .backward => if (s.behind) |row| nearest(false, row) else null,
-                };
-                if (s.projection.seek(found)) return t.queuePublications(r);
             },
             .earlier, .work => {},
             .reasoning => return t.merge(r),
@@ -1327,6 +1326,7 @@ pub const ActivityQuery = struct {
 
     fn queuePublications(t: *ActivityQuery, r: *Round) Next {
         const s = t.scratch;
+        s.seeking = false;
         const band = s.projection.band;
         const args: PublicationArgs = .{ .session = t.request.session.slice(), .lower = band.lower, .upper = band.upper };
         switch (s.window.direction) {
@@ -1338,13 +1338,14 @@ pub const ActivityQuery = struct {
 
     fn queueOccupied(t: *ActivityQuery, r: *Round) Next {
         const s = t.scratch;
+        s.seeking = true;
         const band = s.projection.band;
         const args: PublicationArgs = .{ .session = t.request.session.slice(), .lower = band.lower, .upper = band.upper };
         switch (s.window.direction) {
             .forward => r.read(occupied_forward, args, &s.ahead),
             .backward => r.read(occupied_backward, args, &s.behind),
         }
-        return .{ .round = .occupied };
+        return .{ .round = .publications };
     }
 
     fn cursor(t: *ActivityQuery, r: *Round) !bool {

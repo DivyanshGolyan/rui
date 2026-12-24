@@ -164,6 +164,34 @@ test "the newest queued Message whose content a database team deleted reads as u
     }.run);
 }
 
+test "Activity reads the same items when a Session's next position is far past its history" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "gap");
+            try submitTestMessage(&storage, &tmp, "gap-message", "gap-message", session.slice(), "question");
+            var requests: [4]protocol.ActivityPage = undefined;
+            var before: [requests.len]@TypeOf(try store_core.activityPageForTesting(&storage, requests[0])) = undefined;
+            for (&requests, &before, 0..) |*request, *page, i| {
+                request.* = .{ .view = if (i < 2) .grouped else .expanded, .direction = if (i % 2 == 0) .forward else .backward };
+                try request.session.set(session.slice());
+                page.* = try store_core.activityPageForTesting(&storage, request.*);
+                try std.testing.expect(page.count > 0);
+            }
+            try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=4294967296 WHERE session_ref=?1", .{session.slice()});
+            for (requests, before) |request, page| {
+                const after = try store_core.activityPageForTesting(&storage, request);
+                try std.testing.expectEqualDeep(page.items[0..page.count], after.items[0..after.count]);
+            }
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "a Turn answer a database team deleted reads as unavailable on its assistant and turn_ended rows, and a private one reads as a damaged Session" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { deleted, private };
