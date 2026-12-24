@@ -60,6 +60,8 @@ the client consumed the reply.
 
 ## 5. Messages and Chat Completions replies
 
+A client that closes the stream once it has read the last of the reply is treated as in section 4.
+
 With `wire` `anthropic-messages` the reply is the Messages API stream: `message_start`, a text block
 (`content_block_start`, `ping`, `text_delta`s, `content_block_stop`), for a tool reply a `tool_use`
 block (`content_block_start`, an empty and a whole `input_json_delta`, `content_block_stop`),
