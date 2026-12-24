@@ -5,7 +5,6 @@ const activity_facts = @import("activity_facts.zig");
 const ActivityRow = @import("activity_window.zig").Row;
 const model_catalog = @import("model_catalog.zig");
 const protocol = @import("protocol.zig");
-const retry_policy = @import("retry_policy.zig");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
 const command_spec = @import("command_spec.zig");
@@ -15,7 +14,6 @@ const failure_report = @import("failure_report.zig");
 pub const SessionToken = @import("change_ring.zig").SessionToken;
 const model_list = @import("model_list.zig");
 const model_picker = @import("model_picker.zig");
-const transport_policy = @import("transport_policy.zig");
 const wire_field = @import("wire_field.zig");
 const mutation_answer = @import("mutation_answer.zig");
 const content_value = @import("content_value.zig");
@@ -2364,35 +2362,28 @@ pub const JsonWorkState = struct {
             .retrying => .{ .retrying = .{
                 .since = since,
                 .due_at_ms = number(wire.due_at_ms.value.?, false) catch return error.InvalidCharacter,
-                .cause = try code(wire.cause.value.?),
-                .attempt = attempt: {
-                    const attempt = number(wire.attempt.value.?, false) catch return error.InvalidCharacter;
-                    if (retry_policy.isFinal(attempt)) return error.InvalidCharacter;
-                    break :attempt attempt;
-                },
+                .cause = wire.cause.value.?.value,
+                .attempt = number(wire.attempt.value.?, false) catch return error.InvalidCharacter,
             } },
             .bash => .{ .bash = .{
                 .since = since,
                 .call = if (wire.call.value) |text| number(text, true) catch return error.InvalidCharacter else null,
-                .description = if (wire.description.value.?) |text| description: {
-                    if (!protocol.ToolPresentation.validDescription(text.slice())) return error.InvalidCharacter;
-                    break :description text.value;
-                } else null,
+                .description = if (wire.description.value.?) |text| text.value else null,
                 .running = number(wire.running.value.?, false) catch return error.InvalidCharacter,
                 .approvals = number(wire.approvals.value.?, true) catch return error.InvalidCharacter,
             } },
-            .failed => failed: {
-                const saved = try code(wire.code.value.?);
-                const resets_at = if (wire.resets_at.value.?) |text| number(text, false) catch return error.InvalidCharacter else null;
-                if (resets_at != null and transport_policy.Quota.ofFailureCode(saved.slice()) == null) return error.InvalidCharacter;
-                break :failed .{ .failed = .{ .since = since, .code = saved, .resets_at = resets_at } };
-            },
+            .failed => .{ .failed = .{
+                .since = since,
+                .code = wire.code.value.?.value,
+                .resets_at = if (wire.resets_at.value.?) |text| number(text, false) catch return error.InvalidCharacter else null,
+            } },
             .stopped => .{ .stopped = .{
                 .since = since,
                 .cause = std.meta.stringToEnum(protocol.session_work.StopCause, wire.cause.value.?.slice()) orelse return error.InvalidCharacter,
             } },
             inline .idle, .pending, .approval, .stopping, .finished => |tag| @unionInit(protocol.WorkState, @tagName(tag), .{ .since = since }),
         };
+        if (!value.valid()) return error.InvalidCharacter;
         return .{ .value = value };
     }
 
@@ -2406,11 +2397,6 @@ pub const JsonWorkState = struct {
         const value = try decimalId(text, zero);
         if (value > std.math.maxInt(i64)) return error.InvalidResponse;
         return value;
-    }
-
-    fn code(text: JsonString(protocol.max_code_bytes)) !protocol.Bounded(protocol.max_code_bytes) {
-        if (text.slice().len == 0) return error.InvalidCharacter;
-        return text.value;
     }
 };
 

@@ -338,6 +338,46 @@ test "a creator cycle with an unreadable member leaves the list" {
     try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
 }
 
+test "a creator cycle across folders leaves the list in every scope" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const elsewhere = other_buffer[0..try other.dir.realPathFile(std.testing.io, ".", &other_buffer)];
+    const healthy = try configureTestSession(&storage, "folders-healthy");
+    const here = try configureTestSession(&storage, "folders-here");
+    var command = try store_testing.completeConfiguration("folders-there", "", elsewhere, "model-a");
+    const there = (try storage.configure(&command, .{})).accepted.session;
+    try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ there.slice(), here.slice() });
+    const child = try readScopedPage(&storage, &tmp, null, .{});
+    try std.testing.expectEqual(3, child.count);
+    try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ here.slice(), there.slice() });
+    for ([_]?[]const u8{ null, path }) |scope| {
+        const page = try readScopedPage(&storage, &tmp, scope, .{});
+        try std.testing.expectEqual(1, page.count);
+        try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
+    }
+    try std.testing.expectEqual(0, (try readScopedPage(&storage, &tmp, elsewhere, .{})).count);
+}
+
+test "a list whose only chat has a negative creation number is empty and the Host keeps running" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const only = try configureTestSession(&storage, "negative-only");
+    try damage(&storage, "UPDATE session SET created_seq=-1 WHERE session_ref=?1", .{only.slice()});
+    try std.testing.expectEqual(0, (try readScopedPage(&storage, &tmp, null, .{})).count);
+    try std.testing.expect(!storage.isFenced());
+}
+
 const Capture = struct {
     bytes: [96 * 1024]u8 = undefined,
     length: usize = 0,
