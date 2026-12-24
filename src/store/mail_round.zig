@@ -16,6 +16,7 @@ const Capture = @import("domain/skills.zig").MessageCapture;
 const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
 const alloc = std.heap.c_allocator;
+const initUnfilled = @import("../heap_unfilled.zig").initUnfilled;
 const Binder = Store.Binder;
 
 pub var testing_fail_alloc: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
@@ -698,8 +699,8 @@ pub const MailLoop = struct {
     generation: ?u64 = null,
     blocked: bool = false,
 
-    pub fn init(db: *Store, home: *Lane, faults: core.Faults, files: capture.Files) MailLoop {
-        return .{ .db = db, .home = home, .faults = faults, .files = files };
+    pub fn init(loop: *MailLoop, db: *Store, home: *Lane, faults: core.Faults, files: capture.Files) void {
+        initUnfilled(loop, .{ .db = db, .home = home, .faults = faults, .files = files }, &.{ "hop", "hook", "scratch", "token" });
     }
 
     fn startBirth(loop: *MailLoop) !bool {

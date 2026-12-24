@@ -91,7 +91,7 @@ pub fn dispatch(native: anytype, homes: anytype, schedule: anytype) !void {
         for (0..active.len) |offset| {
             const home = &active[(first + offset) % active.len];
             try home.advanceUnit(native, &sweep);
-            sweep.note(try store.MailLoop.advance(&home.mail.?));
+            sweep.note(try store.MailLoop.advance(home.mail.?));
         }
         if (run.shared.store.isFenced()) return error.StoreFenced;
         const scanned = try native.serviceWorkers(&sweep, &cleanup, homes[0].relist, homes[0].link.unit.lane);

@@ -2169,8 +2169,10 @@ pub fn drainPeerWithReceiver(receiver: *Independent.Unit, wake: @import("../../D
     const db = receiver.lane.host;
     var other: Independent.Unit = .{ .lane = &db.lanes()[1 - receiver.lane.index] };
     other.attach(wake);
-    var sender_loop = mail_round.MailLoop.init(db, other.lane, .{}, Independent.files);
-    var receiver_loop = mail_round.MailLoop.init(db, receiver.lane, .{}, Independent.files);
+    var sender_loop: mail_round.MailLoop = undefined;
+    sender_loop.init(db, other.lane, .{}, Independent.files);
+    var receiver_loop: mail_round.MailLoop = undefined;
+    receiver_loop.init(db, receiver.lane, .{}, Independent.files);
     defer {
         other.stop();
         std.debug.assert(sender_loop.drain());
