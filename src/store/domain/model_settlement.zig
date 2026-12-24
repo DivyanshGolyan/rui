@@ -241,19 +241,20 @@ const open_call_sql = "(s_state.open_turn_id=o.turn_id AND s_state.open_call_id=
 
 const attempt_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
+    .sql = "SELECT " ++ standing_columns ++ ",o.session_ref=?5 AS same_session,o.purpose AS compaction,o.admission_position," ++
         "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN " ++ open_call_sql ++ " ELSE 0 END AS turn_open," ++
         "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ child_domain.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
         "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
-        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1 AND o.session_ref=?5",
+        "FROM model_call o LEFT JOIN session s ON s.session_ref=o.session_ref LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false, session: []const u8 },
     .Row = struct {
         turn_id: i64,
         attempt_ordinal: i64,
         resolved: bool,
         interrupted: bool,
+        same_session: bool,
         compaction: bool,
         admission_position: rsql.Positive,
         retry_waiting: bool,
@@ -268,8 +269,9 @@ const attempt_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-fn currentAttempt(facts: *const attempt_facts.Result, binding: AttemptBinding) error{ StaleAttemptBinding, SupersededByControl }!*const attempt_facts.Row {
-    const row = &(facts.* orelse return error.StaleAttemptBinding);
+fn currentAttempt(facts: *const attempt_facts.Result, binding: AttemptBinding) error{ CorruptStore, StaleAttemptBinding, SupersededByControl }!*const attempt_facts.Row {
+    const row = &(facts.* orelse return error.CorruptStore);
+    if (!row.same_session) return error.StaleAttemptBinding;
     try attemptStanding(row, binding);
     return row;
 }
@@ -332,6 +334,7 @@ fn runOperationRead(a: anytype) !void {
 }
 
 pub const ClaimAuthRefresh = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .facts = .{ .always, error.OperationReadFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -442,6 +445,7 @@ const FailureContent = struct {
 };
 
 pub const SettleFailure = struct {
+    pub const answers_damaged = true;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .refusal = .{ .branch, error.OperationReadFailed },
@@ -567,7 +571,7 @@ pub const SettleFailure = struct {
                     .closes => |close| {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
-                        try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
+                        try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.CorruptStore);
                         if (close.fillsContext()) try child_domain.propagate(r, &row.session.ref, row.birth_id.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
                     },
                 }
@@ -594,12 +598,12 @@ fn optionalText(text: []const u8) ?[]const u8 {
 
 const exhausted_attempts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT o.turn_id,o.operation_id,s.created_seq," ++ rsql.session_head_columns ++ "," ++
+    .sql = "SELECT o.operation_id,o.turn_id,s.created_seq," ++ rsql.session_head_columns ++ "," ++
         open_call_sql ++ " AS turn_open " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " AND o.operation_id>?1 ORDER BY o.operation_id LIMIT ?2",
     .Args = struct { after: u64, limit: u64 },
-    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, created_seq: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
+    .Row = struct { operation_id: rsql.Positive, turn_id: rsql.Positive, created_seq: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
     .cardinality = .each,
 });
 
@@ -616,16 +620,25 @@ const ExhaustedChoice = struct {
     page: *action_domain.RecoveryPage,
     active: ActiveOperationFilter,
     chosen: ?exhausted_attempts.Row = null,
+    decoded: exhausted_attempts.Row = undefined,
+
+    pub fn unreadable(choice: *ExhaustedChoice) bool {
+        choice.page.unreadable(choice.decoded.operation_id.get());
+        return true;
+    }
 
     pub fn visit(choice: *ExhaustedChoice, row: *const exhausted_attempts.Row) bool {
         if (!choice.page.accepts(row.session.ref, row.operation_id.get())) return true;
         if (choice.active.excludes(&row.session.ref, row.operation_id.get())) return true;
+        if (choice.page.skips(row.session.ref)) return true;
         choice.chosen = row.*;
+        choice.page.chosen = .{ .session = row.session.ref, .id = row.operation_id.get() };
         return false;
     }
 };
 
 pub const RecoverExhausted = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .scan = .{ .always, error.RetryRecoveryFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -644,13 +657,14 @@ pub const RecoverExhausted = struct {
         if (ran == null) {
             const page = t.input.page;
             page.len = 0;
+            page.chosen = null;
             t.choice = .{ .active = t.input.active, .page = page };
             r.readEach(exhausted_attempts, .{ .after = page.after, .limit = page.limit() }, page.limit(), &t.choice);
             return .{ .round = .scan };
         }
         const chosen = t.choice.chosen orelse return .{ .done = .{ .done = false } };
         if (r.discovered(&chosen.session.ref)) |away| return .{ .done = .{ .routed = away } };
-        if (!chosen.turn_open) return error.SelectionChanged;
+        if (!chosen.turn_open) return error.CorruptStore;
         try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
         facts_writer.queueModel(r, chosen.session, chosen.created_seq.get(), .{
             .session = chosen.session.ref,
@@ -658,7 +672,7 @@ pub const RecoverExhausted = struct {
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = retry_policy.maximum_attempts,
         }, .settle, facts_writer.interrupted, null);
-        try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.SelectionChanged);
+        try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.CorruptStore);
         return .commit;
     }
 

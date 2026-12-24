@@ -24,11 +24,11 @@ pub const CurrentConfiguration = struct {
     provider: connection.Name = undefined,
     codec: provider_name.Codec = undefined,
     model: Bounded(model_capability.max_model_bytes) = .{},
-    instructions_id: ?i64 = null,
+    instructions_id: ?u64 = null,
     tool_set_id: u64 = 0,
     loaded_tool_set_id: ?u64 = null,
     permission_mode: u8 = 0,
-    output_schema_id: ?i64 = null,
+    output_schema_id: ?u64 = null,
     revision: u64 = 0,
     next_position: u64 = 1,
     compaction_trigger: ?u64 = null,
@@ -40,8 +40,8 @@ pub const CurrentConfiguration = struct {
     parent_ref: ?Bounded(session_id.bytes) = null,
     app_tool_set_id: ?u64 = null,
     app_lane: ?Bounded(session_id.bytes) = null,
-    compaction_instructions_id: ?i64 = null,
-    metadata_id: ?i64 = null,
+    compaction_instructions_id: ?u64 = null,
+    metadata_id: ?u64 = null,
     previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
     discover_mcp: ?bool = null,
     follow_defaults: ?bool = null,
@@ -58,7 +58,7 @@ pub const CurrentConfiguration = struct {
 
 pub fn checkSaved(current: *const CurrentConfiguration) error{CorruptStore}!void {
     const instructions = current.instructions_id orelse return error.CorruptStore;
-    if (instructions == 0 or current.output_schema_id == @as(?i64, 0) or current.revision == 0 or current.next_position == 0 or
+    if (instructions == 0 or current.output_schema_id == @as(?u64, 0) or current.revision == 0 or current.next_position == 0 or
         current.compaction_trigger == @as(?u64, 0) or current.created_at == 0 or current.workspace_key == 0 or current.tool_set_id == 0 or current.loaded_tool_set_id == @as(?u64, 0)) return error.CorruptStore;
     _ = try permissionMode(current.permission_mode);
 }

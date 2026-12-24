@@ -16,6 +16,7 @@ import (
 
 	"harnessbench/loadgen/codec"
 	"harnessbench/loadgen/codec/anthropic"
+	"harnessbench/loadgen/codec/chat"
 	"harnessbench/loadgen/codec/responses"
 	"harnessbench/loadgen/core"
 )
@@ -23,6 +24,7 @@ import (
 var codecs = map[string]codec.Codec{
 	"openai-responses":   responses.Codec{},
 	"anthropic-messages": anthropic.Codec{},
+	"openai-chat":        chat.Codec{},
 }
 
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

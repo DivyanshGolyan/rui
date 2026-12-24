@@ -484,6 +484,12 @@ pub const Providers = struct {
         return self.table.find(name);
     }
 
+    pub fn serving(self: *const Providers, name: connection.Name, codec: connection.Codec) error{ SessionDamaged, IncompatibleConnection }!*const Served {
+        const found = self.get(name) orelse return error.SessionDamaged;
+        _ = try found.requestUrl(codec);
+        return found;
+    }
+
     pub fn any(self: *const Providers) bool {
         return self.table.len != 0;
     }
@@ -730,6 +736,8 @@ test "a Host's served set names each provider it serves and its credential" {
     providers.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .none }) catch unreachable;
     try std.testing.expect(providers.any() and providers.serves(provider_route.nameOf(.codex)));
     try std.testing.expectEqual(protocol.Route.endpoint, providers.served().route("codex"));
+    try std.testing.expectEqual(providers.get(provider_route.nameOf(.codex)).?, try providers.serving(provider_route.nameOf(.codex), .@"openai-responses/1"));
+    try std.testing.expectError(error.SessionDamaged, providers.serving(provider_route.nameOf(.openai), .@"openai-responses/1"));
     try std.testing.expect(!providers.anySignIn());
     providers.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(endpoint(.codex)), .credential = .{ .chatgpt_device = .{ .path = "/c" } } }) catch unreachable;
     try std.testing.expectEqual(protocol.Route.chatgpt_device, providers.served().route("codex"));

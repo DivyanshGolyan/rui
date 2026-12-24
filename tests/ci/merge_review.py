@@ -2,8 +2,9 @@
 import re
 import subprocess
 import sys
+from pathlib import Path
 
-from conflict_alert import COMMIT, github, pages
+from conflict_alert import COMMIT, github, merge_pair, pages
 from pr_overlap import pr_files
 from pr_timeline import MAINTAINERS, REPO, instant, review_outcomes
 from strict_paths import STORE_AND_MIGRATIONS, strict
@@ -25,7 +26,7 @@ query($owner:String!, $name:String!) {
   }
 }
 """
-READ_ERRORS = (subprocess.CalledProcessError, OSError, KeyError, TypeError, ValueError, AttributeError)
+READ_ERRORS = (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError, AttributeError)
 NEXT_STEP = ("Get one GPT-6.3 Astra review in a fresh Rui Session that did not write the code. "
              "Use Claude pr-reviewer only if Rui is unreachable. Post with `python3 tests/ci/open_pr.py review` "
              "(docs/agents/landing.md#review-evidence).")
@@ -82,7 +83,21 @@ def fork(api, repo, head, base):
     return sha
 
 
-def same_change(api, repo, reviewed, head, base):
+def merged_tree(main, reviewed, cwd=Path(__file__).parent):
+    def git(*args, timeout=10):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                              timeout=timeout).stdout.strip()
+
+    shallow = git("rev-parse", "--is-shallow-repository") == "true"
+    git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+        *(["--unshallow", "--filter=blob:none"] if shallow else []), "origin", main, reviewed, timeout=120)
+    merge = merge_pair(main, reviewed, cwd, timeout=120)
+    if merge.state == "unavailable":
+        raise OSError("Git could not calculate the merge tree")
+    return merge.tree
+
+
+def same_change(api, repo, reviewed, head, base, merged):
     if reviewed == head:
         return True
     if not ancestor(api, repo, reviewed, head):
@@ -96,7 +111,8 @@ def same_change(api, repo, reviewed, head, base):
             raise ValueError("incomplete review comparison")
         return tree, fork
 
-    return endpoints(reviewed) == endpoints(head)
+    before, after = endpoints(reviewed), endpoints(head)
+    return before == after or merged(after[1], reviewed) == after[0]
 
 
 def rerolled(prior, verdict, head):
@@ -152,7 +168,7 @@ def pull_context(number, repo, api):
     return result["data"]["repository"]["pullRequest"]
 
 
-def checked(number, repo, api, expected_head):
+def checked(number, repo, api, expected_head, merged):
     comments, outcomes, ignored = record(number, repo, api)
     if reason := refusal(number, outcomes, ignored):
         return reason
@@ -177,14 +193,14 @@ def checked(number, repo, api, expected_head):
             return reason
     elif any(not requested_on_base(comments, instant(e["createdAt"]), instant(last["when"])) for e in pr["timelineItems"]["nodes"]):
         return f"PR #{number}'s base changed. Request a fresh review on the current base."
-    if not same_change(api, repo, last["head"], head, base):
+    if not same_change(api, repo, last["head"], head, base, merged):
         return f"PR #{number}'s review does not cover {head[:10]}. Request a fresh review."
     return None
 
 
-def pr_refusal(number, repo=REPO, api=github, *, expected_head=None):
+def pr_refusal(number, repo=REPO, api=github, *, expected_head=None, merged=merged_tree):
     try:
-        return checked(number, repo, api, expected_head)
+        return checked(number, repo, api, expected_head, merged)
     except READ_ERRORS as error:
         return f"PR #{number}: could not verify review evidence ({type(error).__name__})."
 

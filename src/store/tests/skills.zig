@@ -107,7 +107,7 @@ test "skills start_agent posts a frozen request and imports six distinct content
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN content text_content ON text_content.content_id=e.content_id JOIN content metadata ON metadata.content_id=e.catalog_content_id WHERE e.session_ref=?1 AND e.entry_kind=2 AND e.turn_id IS NULL AND e.source_revision IS NULL AND e.source_admission_id IS NULL AND e.source_operation_id IS NULL AND text_content.private=0 AND metadata.private=0", .{capture.child.slice()}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND catalog_content_id IS NOT NULL", .{parent.slice()}));
                 const child = (try store_core.readSessionForTesting(&storage, capture.child.slice())).?;
-                try std.testing.expectEqualSlices(u8, &protocol.contentDigest(authored), &(try testingContentReference(&storage, @intCast(child.instructions_id.?))).digest);
+                try std.testing.expectEqualSlices(u8, &protocol.contentDigest(authored), &(try testingContentReference(&storage, child.instructions_id.?)).digest);
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena.deinit();
                 const state = try storage.readSkills(arena.allocator(), capture.child.slice());

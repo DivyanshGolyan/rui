@@ -137,7 +137,7 @@ func TestParseProfileRejects(t *testing.T) {
 		{"version", `"version":1`, `"version":2`, "version 2 is not 1"},
 		{"name missing", `"name":"rui",`, ``, `missing key "name"`},
 		{"name empty", `"name":"rui"`, `"name":""`, "name is empty"},
-		{"wire", `"wire":"openai-responses"`, `"wire":"chat"`, `wire "chat" is not openai-responses or anthropic-messages`},
+		{"wire", `"wire":"openai-responses"`, `"wire":"chat"`, `wire "chat" is not openai-responses, anthropic-messages or openai-chat`},
 		{"route empty", `"route":"/responses"`, `"route":""`, "route is empty"},
 		{"aux missing", `"aux":[],`, ``, `missing key "aux"`},
 		{"aux without a name", `"aux":[]`, `"aux":[{}]`, `aux 0: missing key "name"`},
