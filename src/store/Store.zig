@@ -5260,7 +5260,6 @@ pub const Lane = struct {
     }
 
     pub fn publishCrossings(lane: *Lane, crossings: *const session_list_read.RetryCrossings) !void {
-        if (crossings.corrupt) return error.CorruptStore;
         if (crossings.touchedSessions()) |touched| _ = Store.recordCommit(lane, &touched, null);
     }
 
