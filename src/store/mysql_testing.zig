@@ -397,6 +397,7 @@ pub fn restoreStatistics(storage: *Store, comptime table: []const u8) !void {
     defer mutex.unlock(std.testing.io);
     try use(storage);
     try run("ALTER TABLE " ++ table ++ default_statistics);
+    try analyze("ANALYZE TABLE " ++ table);
 }
 
 pub const ActivityTables = struct {

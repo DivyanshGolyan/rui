@@ -1053,7 +1053,6 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            defer store_testing.restoreStatistics(&storage, "tool_record");
             const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
             const fixed = try configureTestSession(&storage, "delta-fixed");
             var ids: [513]change_ring.Id = undefined;
@@ -1068,29 +1067,32 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
                 }
                 var expected = ids;
                 if (count <= limit) std.mem.sort(change_ring.Id, expected[0..count], {}, testingIdLess);
-                try store_testing.statisticsSayEmpty(&storage, "tool_record");
-                var next: ?protocol.ListSessions = .{ .since = since };
-                var seen: usize = 0;
-                var counter: store_testing.ReadWork = .{};
-                try counter.begin(case, &storage);
-                defer counter.cancel();
-                while (next) |request| {
-                    const page = try TestingListing.read(&storage, &tmp, request);
-                    try std.testing.expectEqual(if (count <= limit) protocol.ListDelta.changed else protocol.ListDelta.full, page.delta);
-                    const end = @min(count, seen + protocol.session_list_page_size);
-                    try page.expectReferences(expected[seen..end]);
-                    seen = end;
-                    next = page.next;
+                inline for (.{ "tool_record", "session" }) |table| {
+                    try store_testing.statisticsSayEmpty(&storage, table);
+                    defer store_testing.restoreStatistics(&storage, table);
+                    var next: ?protocol.ListSessions = .{ .since = since };
+                    var seen: usize = 0;
+                    var counter: store_testing.ReadWork = .{};
+                    try counter.begin(case, &storage);
+                    defer counter.cancel();
+                    while (next) |request| {
+                        const page = try TestingListing.read(&storage, &tmp, request);
+                        try std.testing.expectEqual(if (count <= limit) protocol.ListDelta.changed else protocol.ListDelta.full, page.delta);
+                        const end = @min(count, seen + protocol.session_list_page_size);
+                        try page.expectReferences(expected[seen..end]);
+                        seen = end;
+                        next = page.next;
+                    }
+                    const cost = try counter.finish();
+                    try std.testing.expectEqual(count, seen);
+                    const pages = try std.math.divCeil(usize, count, protocol.session_list_page_size);
+                    const per_page: u64 = switch (case.engine) {
+                        .mysql => if (count <= limit) 900 else 450,
+                        .sqlite => if (count <= limit) 13000 else 8000,
+                    };
+                    std.debug.print("delta {s} {s} {d} pages {d} work {d}\n", .{ @tagName(case.engine), table, count, pages, cost });
+                    try std.testing.expect(cost > 0 and cost <= pages * per_page);
                 }
-                const cost = try counter.finish();
-                try std.testing.expectEqual(count, seen);
-                const pages = try std.math.divCeil(usize, count, protocol.session_list_page_size);
-                const per_page: u64 = switch (case.engine) {
-                    .mysql => if (count <= limit) 900 else 450,
-                    .sqlite => if (count <= limit) 13000 else 8000,
-                };
-                std.debug.print("delta {s} {d} pages {d} work {d}\n", .{ @tagName(case.engine), count, pages, cost });
-                try std.testing.expect(cost > 0 and cost <= pages * per_page);
             }
             const recent: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
             const leaf = try configureTestSession(&storage, "delta-leaf");

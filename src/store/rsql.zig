@@ -1510,7 +1510,7 @@ fn keyOf(comptime texts: []const []const u8, comptime rendered: []const []const 
         for (tokens, 0..) |token, at| {
             if (token.is("WITH")) with = true;
             if (token.kind != .marker) continue;
-            if (std.mem.eql(u8, token.text, "@mysql_unique")) continue;
+            if (isMysqlKeyHint(token.text[1..])) continue;
             const hint = isIndexHint(token.text[1..]);
             if (!hint and !std.mem.eql(u8, token.text, "@in_index")) continue;
             const end = closingToken(tokens, at + 1, tokens.len).?;
@@ -2317,7 +2317,16 @@ fn isTable(name: []const u8) bool {
 }
 
 fn isIndexHint(name: []const u8) bool {
-    return std.mem.eql(u8, name, "index") or std.mem.eql(u8, name, "sqlite_index") or std.mem.eql(u8, name, "mysql_unique");
+    return std.mem.eql(u8, name, "index") or std.mem.eql(u8, name, "sqlite_index") or isMysqlKeyHint(name);
+}
+
+fn isMysqlKeyHint(name: []const u8) bool {
+    return std.mem.eql(u8, name, "mysql_unique") or std.mem.eql(u8, name, "mysql_primary");
+}
+
+fn isPrimaryKey(table: []const u8, column: []const u8) bool {
+    for (schema.tables) |each| if (std.mem.eql(u8, each.name, table)) return each.primary_key.len == 1 and std.mem.eql(u8, each.primary_key[0], column);
+    return false;
 }
 
 fn indexHintRefusal(comptime hint: []const u8, comptime name: []const u8) ?[]const u8 {
@@ -2630,12 +2639,16 @@ const Parser = struct {
     fn tableIndex(p: *Parser, written: []const u8, defined: bool) Refused!?[]const u8 {
         if (p.peek().kind != .marker) return null;
         const hint = p.next().text;
-        if (!isIndexHint(hint[1..])) return p.refuseWith("rsql: only @index(name), @sqlite_index(name) or @mysql_unique(column) follows a table");
+        if (!isIndexHint(hint[1..])) return p.refuseWith("rsql: only @index(name), @sqlite_index(name), @mysql_unique(column) or @mysql_primary(column) follows a table");
         try p.expectSymbol("(");
         const named = try p.name();
         try p.expectSymbol(")");
         if (std.mem.eql(u8, hint, "@mysql_unique")) {
             if (defined or !statement_inputs.mysqlCanForceUnique(written, named)) return p.refuseWith("rsql: @mysql_unique names a key in schema.mysql_forced_uniques, and " ++ written ++ "." ++ named ++ " is not one");
+            return named;
+        }
+        if (std.mem.eql(u8, hint, "@mysql_primary")) {
+            if (defined or !isPrimaryKey(written, named)) return p.refuseWith("rsql: @mysql_primary names the one column of its table's primary key, and " ++ written ++ "." ++ named ++ " is not it");
             return named;
         }
         if (defined or !isIndexOf(written, named)) return p.refuseWith("rsql: " ++ hint ++ " names an index of its own table, and " ++ written ++ " has no index " ++ named);
@@ -3359,7 +3372,7 @@ fn renderStatement(comptime sql: []const u8, comptime Args: type) [:0]const u8 {
             if (name_end >= sql.len or sql[name_end] != '(') @compileError("rsql: @" ++ name ++ " needs its argument in parentheses: " ++ sql);
             const close = closingParenthesis(sql, name_end);
             const argument = std.mem.trim(u8, sql[name_end + 1 .. close], " \n");
-            if (std.mem.eql(u8, name, "mysql_unique")) {
+            if (isMysqlKeyHint(name)) {
                 pieces[count] = sql[start..index];
                 count += 1;
             } else if (isIndexHint(name)) {
@@ -3858,10 +3871,11 @@ const MysqlRenderer = struct {
             if (isIndexHint(name)) {
                 if (arguments[0][1] != arguments[0][0] + 1 or r.tokens[arguments[0][0]].kind != .word) return r.refuse("rsql: @" ++ name ++ " takes one index name");
                 const index_name = r.tokens[arguments[0][0]].text;
-                if (!std.mem.eql(u8, name, "mysql_unique")) {
+                if (!isMysqlKeyHint(name)) {
                     if (indexHintRefusal(name, index_name)) |message| return r.refuse(message);
                 }
-                if (!std.mem.eql(u8, name, "sqlite_index")) r.emit("FORCE INDEX (" ++ index_name ++ ")");
+                const forced = if (std.mem.eql(u8, name, "mysql_primary")) "PRIMARY" else index_name;
+                if (!std.mem.eql(u8, name, "sqlite_index")) r.emit("FORCE INDEX (" ++ forced ++ ")");
             }
             return end + 1;
         }
@@ -5665,6 +5679,15 @@ test "MySQL unique hints use the owning table's inline key and leave SQLite to c
     });
     try std.testing.expectEqualStrings("SELECT created_seq FROM session FORCE INDEX (created_seq) WHERE created_seq>? ORDER BY created_seq LIMIT 9", comptime Range.mysql.prepared());
     try std.testing.expectEqualStrings("SELECT created_seq FROM session  WHERE created_seq>?1 ORDER BY created_seq LIMIT 9", Range.sql);
+    const Keyed = Read(.{
+        .sql = "SELECT created_seq FROM session s @mysql_primary(session_ref) WHERE s.session_ref=?1",
+        .Args = struct { session: []const u8 },
+        .Row = Range.Row,
+        .cardinality = .optional,
+    });
+    try std.testing.expectEqualStrings("SELECT created_seq FROM session s FORCE INDEX (PRIMARY) WHERE s.session_ref=?", comptime Keyed.mysql.prepared());
+    try std.testing.expectEqualStrings("SELECT created_seq FROM session s  WHERE s.session_ref=?1", Keyed.sql);
+    try std.testing.expectEqualStrings("rsql: @mysql_primary names the one column of its table's primary key, and session.workspace is not it", comptime statementError(.read, "SELECT created_seq FROM session @mysql_primary(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
     try std.testing.expectEqualStrings("rsql: @mysql_unique names a key in schema.mysql_forced_uniques, and session.workspace is not one", comptime statementError(.read, "SELECT created_seq FROM session @mysql_unique(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
 }
 
