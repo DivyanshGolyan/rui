@@ -1311,9 +1311,9 @@ jobs:
   macos_suites:
     name: macos suites (${{ matrix.name }})
     needs: [plan, mac_runner, macos_build, darwin_archive]
-    if: ${{ !cancelled() && needs.plan.outputs.native == 'true' && needs.macos_build.result == 'success' }}
+    if: ${{ !cancelled() && needs.plan.outputs.native == 'true' && needs.macos_build.result == 'success' && (inputs.release-version == '' || (needs.darwin_archive.result == 'success' && needs.darwin_archive.outputs.artifact != '')) }}
     env:
-      DARWIN_RELEASE_ARTIFACT: ${{ needs.darwin_archive.result == 'success' && needs.darwin_archive.outputs.artifact || '' }}
+      DARWIN_RELEASE_ARTIFACT: ${{ needs.darwin_archive.outputs.artifact }}
     runs-on: ${{ fromJSON(needs.mac_runner.outputs.runs_on || '"macos-15"') }}
     timeout-minutes: ${{ inputs.promotion && 300 || 60 }}
     strategy:
@@ -1341,8 +1341,6 @@ jobs:
           options=()
           if [ -n "$DARWIN_RELEASE_ARTIFACT" ]; then
             options+=(--release-artifact "$DARWIN_RELEASE_ARTIFACT" --release-version "$RELEASE_VERSION")
-          elif [ -n "$RELEASE_VERSION" ]; then
-            echo '::warning::Darwin archive unavailable. Compile the candidate for failure diagnosis.'
           fi
           python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" ${options[@]+"${options[@]}"}
       - name: Configure the build runner before acceptance
