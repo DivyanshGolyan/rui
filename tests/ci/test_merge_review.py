@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 import unittest
 
+from conflict_alert import merge_pair
 import merge_review
 import open_pr
 from pr_timeline import CODEX, review_outcomes
@@ -460,6 +461,11 @@ class MergedTreeTest(unittest.TestCase):
         self.git("update-index", "--chmod=+x", "code.zig")
         self.git("commit", "--quiet", "--amend", "--no-edit")
         self.assertNotEqual(expected, self.tree())
+
+    def test_a_failed_merge_is_neither_clean_nor_a_conflict(self):
+        reviewed, main = self.branches({"logo": b"\0pr"}, {"code": "// main\n" + self.PAIR})
+        self.assertEqual(merge_pair(main, reviewed, self.origin).state, "clean")
+        self.assertEqual(merge_pair(main, reviewed, self.folder).state, "unavailable")
 
     def test_a_conflicting_binary_has_no_merged_tree(self):
         reviewed, main = self.branches({"logo": b"\0pr"}, {"logo": b"\0main"})

@@ -4,7 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from conflict_alert import COMMIT, github, pages
+from conflict_alert import COMMIT, github, merge_pair, pages
 from pr_overlap import pr_files
 from pr_timeline import MAINTAINERS, REPO, instant, review_outcomes
 from strict_paths import STORE_AND_MIGRATIONS, strict
@@ -91,12 +91,10 @@ def merged_tree(main, reviewed, cwd=Path(__file__).parent):
     shallow = git("rev-parse", "--is-shallow-repository") == "true"
     git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
         *(["--unshallow", "--filter=blob:none"] if shallow else []), "origin", main, reviewed, timeout=120)
-    try:
-        return git("merge-tree", "--write-tree", "--no-messages", main, reviewed, timeout=120)
-    except subprocess.CalledProcessError as failure:
-        if failure.returncode == 1:
-            return None
-        raise
+    merge = merge_pair(main, reviewed, cwd, timeout=120)
+    if merge.state == "unavailable":
+        raise OSError("Git could not calculate the merge tree")
+    return merge.tree
 
 
 def same_change(api, repo, reviewed, head, base, merged):
