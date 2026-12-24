@@ -30,6 +30,9 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
                               'manual_checks')) or p.get('unit_compile_required', False):
         kind = ChangeKind.NORMAL
     p['change_kind'] = kind.value
+    compile_instead = p.get('compile_instead', [])
+    if compile_instead:
+        p['fast_targets'] = [target for target in p['fast_targets'] if target == 'deep-modules']
     draft_run = event_name == 'pull_request' and draft
     p['draft_run'] = draft_run
     if event_name != 'pull_request' or promotion:
@@ -101,6 +104,8 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
     if pr_job and p.get('unit_compile_required', False):
         if not {'test', 'check', 'check-full'} & set(compile_targets):
             compile_targets = sorted(set(compile_targets) | {'test'})
+    if pr_job and compile_instead:
+        compile_targets = sorted(set(compile_targets) | set(compile_instead))
     p['linux_compile_targets'] = compile_targets
     live_mysql = pr_job and bool(p.get('mysql_migration', False)) and 'test-store' in p['targets']
     pr_fused = (ready_pr and pr_job and bool(p['targets']) and compile_targets == p['targets']

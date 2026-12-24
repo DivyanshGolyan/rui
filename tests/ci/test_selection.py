@@ -3280,7 +3280,7 @@ class StoreLiveMysqlLegTest(unittest.TestCase):
 
     def test_store_sources_without_a_migration_step_or_a_mysql_leg_still_run_live_mysql(self):
         for path in ("src/store/domain/action.zig", "src/store/domain/report.zig", "src/store/rsql.zig",
-                     "src/store/rsql_table.zig", "src/store/schema.zig"):
+                     "src/store/schema.zig"):
             with self.subTest(path=path):
                 result = self.selection(path, {path: ("", "pub const probe = 1;\n")})
                 self.assertTrue(result["mysql_migration"])
@@ -3300,6 +3300,33 @@ class StoreLiveMysqlLegTest(unittest.TestCase):
                 result = self.selection(path, {path: ("", "pub const probe = 1;\n")})
                 self.assertFalse(result["mysql_migration"])
                 self.assertEqual(result["mysql_tests"], [])
+
+
+class StatementTableOnlyTest(unittest.TestCase):
+    def ready(self, *paths):
+        selected = select(list(paths), "review", AVAILABLE, contents={path: ("", "pub const probe = 1;\n") for path in paths},
+                          reach=fixture_reach.load("none"))
+        from ci_plan import plan
+        from docs_only import ChangeKind
+        return selected, plan(selected, event_name="pull_request", draft=False, promotion=False,
+                              change_kind=ChangeKind.NORMAL).outputs
+
+    def test_the_table_alone_compiles_the_product_and_unit_binaries_and_runs_no_suite(self):
+        selected, ready = self.ready("src/store/rsql_table.zig")
+        self.assertEqual(ready["targets"], ["deep-modules"])
+        self.assertEqual(ready["linux_compile_targets"], ["deep-modules", "install", "test-native", "test-store"])
+        self.assertTrue(ready["pr_job"])
+        self.assertFalse(ready["pr_fused"])
+        self.assertFalse(ready["pr_mysql_migration"])
+        self.assertLessEqual({"test-native", "test-store"}, set(selected["fast_targets"]),
+                             "carry_results must still see that the table reaches these suites")
+
+    def test_the_table_with_a_store_file_runs_its_suites(self):
+        selected, ready = self.ready("src/store/rsql_table.zig", "src/store/domain/action.zig")
+        self.assertEqual(ready["targets"], selected["fast_targets"])
+        self.assertEqual(ready["linux_compile_targets"], ready["targets"])
+        self.assertLessEqual({"test-native", "test-store"}, set(ready["targets"]))
+        self.assertTrue(ready["pr_mysql_migration"])
 
 
 class UnitHarnessSelectionTest(unittest.TestCase):
