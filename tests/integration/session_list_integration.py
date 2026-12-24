@@ -130,7 +130,7 @@ def main():
                 return json.loads(result.stdout)
             token = all_list["since"]
             assert since_listing(token) == {"version": host_process.WIRE_VERSION, "type": "session_list", "sessions": [],
-                "left_out": [], "delta": "not_modified", "since": token, "next": None}
+                "delta": "not_modified", "since": token, "next": None}
             assert configure("since-label", later, str(root), label="Watched")[1]["answer"]["status"] == "accepted"
             changed = since_listing(token)
             assert changed["delta"] == "changed" and changed["since"] != token, changed
