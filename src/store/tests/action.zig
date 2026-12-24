@@ -4443,7 +4443,8 @@ test "a chat whose core call can never be settled is left out, and another chat'
             const damaged = try pick(&unit);
             if (write == .arguments) {
                 const changed: [64]u8 = @splat('x');
-                try store_testing.handDelete(&storage, "UPDATE content SET payload=?2 WHERE content_id=?1", .{ damaged.action.arguments.content_id, store_testing.Blob{ .bytes = changed[0..@intCast(damaged.action.arguments.reference.length)] } });
+                const values = .{ damaged.action.arguments.content_id, store_testing.Blob{ .bytes = changed[0..@intCast(damaged.action.arguments.reference.length)] } };
+                if (storage.kind() == .mysql) try store_testing.handDelete(&storage, "UPDATE content SET head=?2 WHERE content_id=?1", values) else try store_testing.handDelete(&storage, "UPDATE content SET payload=?2 WHERE content_id=?1", values);
             } else if (write == .full_history) {
                 try store_testing.handDelete(&storage, "UPDATE session_state SET history_result_bytes=9223372036854775807 WHERE session_ref=?1", .{sessionOf(&damaged)});
             } else try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", .{sessionOf(&damaged)});
