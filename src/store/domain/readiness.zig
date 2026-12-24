@@ -522,6 +522,10 @@ pub const Ready = struct {
         return caught_up and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
+    pub fn leftOut(ready: *const Ready) *const ready_set.LeftOut {
+        return &ready.left;
+    }
+
     pub fn leavesAnyOut(ready: *const Ready) bool {
         return ready.left.count() != 0;
     }
