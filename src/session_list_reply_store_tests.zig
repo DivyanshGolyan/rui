@@ -4,6 +4,10 @@ const change_ring = @import("change_ring.zig");
 const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const session_list = @import("session_list.zig");
+const session_id = @import("session_id.zig");
+const session_work = @import("session_work.zig");
+const content_string = @import("content_string.zig");
+const Bounded = @import("bounded.zig").Bounded;
 const store = @import("store.zig");
 const store_testing = store.testing;
 const sqlite = store.testingSqlite;
@@ -241,14 +245,59 @@ fn pick(random: std.Random, comptime T: type, values: []const T) T {
 }
 
 const long_text: [5000]u8 = @splat('x');
-const numbers = [_]u64{ 0, 1, 2, std.math.maxInt(i64), std.math.maxInt(u64) };
-const texts = [_][]const u8{ "", "a", "d8mv7p", "bad-id", "\xff", " ", &long_text };
+const max_i64: u64 = std.math.maxInt(i64);
+const numbers = [_]u64{ 0, 1, 2, max_i64, max_i64 + 1, std.math.maxInt(u64) };
+const texts = [_][]const u8{ "", "a", "d8mv7p", "bad-id", "\xff", "a\xffb", " ", "two\nlines", &long_text };
+
+fn bounded(random: std.Random, comptime capacity: usize) Bounded(capacity) {
+    const text = pick(random, []const u8, &texts);
+    var value: Bounded(capacity) = .{ .bytes = @splat(0), .len = @min(text.len, capacity) };
+    @memcpy(value.bytes[0..value.len], text[0..value.len]);
+    return value;
+}
+
+fn optionalNumber(random: std.Random) ?u64 {
+    return if (random.boolean()) pick(random, u64, &numbers) else null;
+}
+
+fn mutatedFirst(random: std.Random) session_list.FirstMessage {
+    var first: session_list.FirstMessage = .{ .position = 1, .admission = 1, .admitted_at = 1, .sender = null, .content = .unavailable };
+    const n = pick(random, u64, &numbers);
+    const length = pick(random, u64, &.{ 0, 1, content_string.max_bytes, content_string.max_bytes + 1, max_i64 + 1 });
+    switch (random.uintLessThan(u8, 7)) {
+        0 => first.position = n,
+        1 => first.admission = n,
+        2 => first.admitted_at = n,
+        3 => first.sender = bounded(random, session_id.max_reference_bytes),
+        4 => first.content = .{ .value = .{ .text = .{ .length = length, .digest = @splat(0) } } },
+        5 => first.content = .{ .value = .{ .parts = .{ .identity = .{ .length = length, .digest = @splat(0) }, .owner = .{ .message = n } } } },
+        else => first.content = .{ .value = .{ .parts = .{ .identity = .{ .length = 1, .digest = @splat(0) }, .owner = .{ .action = n } } } },
+    }
+    return first;
+}
+
+fn mutatedState(random: std.Random) session_work.WorkState {
+    const n = pick(random, u64, &numbers);
+    const other = pick(random, u64, &numbers);
+    return switch (random.enumValue(session_work.Kind)) {
+        .retrying => .{ .retrying = switch (random.uintLessThan(u8, 4)) {
+            0 => .{ .since = n, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
+            1 => .{ .since = 1, .due_at_ms = n, .cause = .from("e") catch unreachable, .attempt = 1 },
+            2 => .{ .since = 1, .due_at_ms = 1, .cause = .from("e") catch unreachable, .attempt = n },
+            else => .{ .since = 1, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
+        } },
+        .bash => .{ .bash = .{ .since = n, .call = optionalNumber(random), .description = if (random.boolean()) bounded(random, session_work.max_description_bytes) else null, .running = if (random.boolean()) other else 1, .approvals = if (random.boolean()) pick(random, u64, &numbers) else 0 } },
+        .failed => .{ .failed = .{ .since = n, .code = if (random.boolean()) bounded(random, session_work.max_code_bytes) else .from("provider_temporary_http_429") catch unreachable, .resets_at = optionalNumber(random) } },
+        .stopped => .{ .stopped = .{ .since = n, .cause = random.enumValue(session_work.StopCause) } },
+        inline .idle, .pending, .working, .approval, .stopping, .finished => |tag| @unionInit(session_work.WorkState, @tagName(tag), .{ .since = n }),
+    };
+}
 
 fn mutate(random: std.Random, row: *session_list.Row) void {
     const n = pick(random, u64, &numbers);
     const text = pick(random, []const u8, &texts);
-    const optional: ?u64 = if (random.boolean()) n else null;
-    switch (random.uintLessThan(u8, 22)) {
+    const optional = optionalNumber(random);
+    switch (random.uintLessThan(u8, 27)) {
         0 => row.reference = text,
         1 => row.parent = text,
         2 => row.creator = text,
@@ -268,15 +317,21 @@ fn mutate(random: std.Random, row: *session_list.Row) void {
         16 => row.work.turn = optional,
         17 => row.work.operation = optional,
         18 => row.work.first_action = optional,
-        19 => row.first_message = if (random.boolean()) null else .{ .position = n, .admission = pick(random, u64, &numbers), .admitted_at = 1, .sender = null, .content = .unavailable },
+        19 => row.first_message = if (random.boolean()) null else mutatedFirst(random),
         20 => row.work.actions.decide = optional,
-        else => row.work.state = switch (random.uintLessThan(u8, 4)) {
-            0 => .{ .working = .{ .since = n } },
-            1 => .{ .retrying = .{ .since = 1, .due_at_ms = n, .cause = .{}, .attempt = pick(random, u64, &numbers) } },
-            2 => .{ .bash = .{ .since = 1, .call = optional, .description = null, .running = n, .approvals = pick(random, u64, &numbers) } },
-            else => .{ .failed = .{ .since = n, .code = .{}, .resets_at = optional } },
-        },
+        21 => row.work.actions.retry_offer = optional,
+        22 => row.work.actions.interrupt = .{ .turn = n, .operation = pick(random, u64, &numbers) },
+        23 => row.archive_state = .archived,
+        24 => row.provider.len = if (random.boolean()) 0 else row.provider.len,
+        else => row.work.state = mutatedState(random),
     }
+}
+
+fn expectReads(tmp: *std.testing.TmpDir, capture: *const Capture, comptime Page: type, arguments: anytype) !void {
+    const file = try tmp.dir.createFile(std.testing.io, "property", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writePositionalAll(std.testing.io, capture.bytes[0..capture.length], 0);
+    _ = try @call(.auto, Page.read, .{ std.testing.io, file, capture.length } ++ arguments);
 }
 
 test "every row the list's rule accepts is a row the client reads" {
@@ -284,9 +339,9 @@ test "every row the list's rule accepts is a row the client reads" {
     defer tmp.cleanup();
     var random_source = std.Random.DefaultPrng.init(0x5151);
     const random = random_source.random();
-    var accepted: usize = 0;
+    var accepted: std.EnumArray(session_work.Kind, usize) = .initFill(0);
     var capture: Capture = .{};
-    for (0..3000) |_| {
+    for (0..6000) |_| {
         var row: session_list.Row = .{
             .archive_state = .active,
             .reference = "rhvzwc",
@@ -308,21 +363,53 @@ test "every row the list's rule accepts is a row the client reads" {
             .work = .{ .state = .{ .idle = .{ .since = 1 } } },
             .peers = .{ .from_person_at = null },
         };
+        if (random.boolean()) {
+            row.first_message = .{ .position = 1, .admission = 1, .admitted_at = 1, .sender = null, .content = .unavailable };
+            row.peers.from_person_at = 1;
+        }
         for (0..1 + random.uintLessThan(u8, 2)) |_| mutate(random, &row);
         if (!session_list.validRow(&row)) continue;
-        accepted += 1;
+        accepted.getPtr(row.work.state).* += 1;
         capture.length = 0;
         var reply: session_list_reply.Reply(Capture) = .{ .capture = &capture };
         try reply.head();
         try reply.row(&row);
         var token: [change_ring.Token.max_bytes]u8 = undefined;
         try reply.tail(.{ .last = .{ .delta = .full, .since = row.read_version.format(&token) } });
-        const file = try tmp.dir.createFile(std.testing.io, "property", .{ .read = true });
-        defer file.close(std.testing.io);
-        try file.writePositionalAll(std.testing.io, capture.bytes[0..capture.length], 0);
-        _ = try protocol_reply.SessionListPage.read(std.testing.io, file, capture.length, null, .{});
+        errdefer std.debug.print("{s}\n", .{capture.bytes[0..capture.length]});
+        try expectReads(&tmp, &capture, protocol_reply.SessionListPage, .{ null, protocol_reply.SessionListCursor{} });
     }
-    try std.testing.expect(accepted > 100);
+    for (accepted.values) |count| try std.testing.expect(count > 10);
+}
+
+test "every archived row the list's rule accepts is a row the client reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var random_source = std.Random.DefaultPrng.init(0xa5c1);
+    const random = random_source.random();
+    var accepted: usize = 0;
+    var capture: Capture = .{};
+    for (0..4000) |_| {
+        var row: session_list.ArchivedRow = .{ .reference = "rhvzwc", .archive_seq = 1, .stopped_at = 1, .label = null, .first = null, .first_prefix = null };
+        for (0..1 + random.uintLessThan(u8, 2)) |_| switch (random.uintLessThan(u8, 6)) {
+            0 => row.reference = pick(random, []const u8, &texts),
+            1 => row.archive_seq = pick(random, u64, &numbers),
+            2 => row.stopped_at = pick(random, u64, &numbers),
+            3 => row.label = pick(random, []const u8, &texts),
+            4 => row.first_prefix = pick(random, []const u8, &texts),
+            else => row.first = mutatedFirst(random),
+        };
+        if (!session_list.validArchivedRow(&row)) continue;
+        accepted += 1;
+        capture.length = 0;
+        var reply: session_list_reply.Reply(Capture) = .{ .capture = &capture };
+        try reply.head();
+        try reply.archivedRow(&row);
+        try reply.tail(.{ .window = .{ .since = "00000000000000000000000000000000.0", .first = row.archive_seq, .last = row.archive_seq, .more_above = false, .more_below = false } });
+        errdefer std.debug.print("{s}\n", .{capture.bytes[0..capture.length]});
+        try expectReads(&tmp, &capture, protocol_reply.ArchivedWindowPage, .{session_list.ArchivedWindow{ .cursor = .head, .rows = 1 }});
+    }
+    try std.testing.expect(accepted > 500);
 }
 
 fn damage(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
