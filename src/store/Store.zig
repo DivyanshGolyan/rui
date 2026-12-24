@@ -2340,6 +2340,10 @@ pub const Store = struct {
         return self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
     }
 
+    pub fn leavesOut(self: *const Store, session: *const change_ring.Id) bool {
+        return self.bindTo(session).ready.leftOut().contains(session.*);
+    }
+
     fn leaveOutHeld(lane: *Lane, session: change_ring.Id) error{}!void {
         lane.leaveOut(session);
     }
@@ -3654,13 +3658,19 @@ pub const Store = struct {
         job.page = &page;
         while (true) {
             const result = transition.apply(lane, T, job, .{}) catch |err| {
-                const session = page.chosen orelse return err;
+                const chosen = page.chosen orelse return err;
                 if (err != error.SessionDamaged) return err;
-                lane.dropDamaged(session, err, @typeName(T));
-                if (!page.skips(session)) return err;
+                lane.dropDamaged(chosen.session, err, @typeName(T));
+                if (!page.skips(chosen.session)) return err;
                 continue;
             };
-            if (result == .routed or result.done or !page.advance()) return result;
+            switch (result) {
+                .routed => |away| {
+                    if (page.chosen == null or !lane.host.leavesOut(&away)) return result;
+                    page.passChosen();
+                },
+                .done => |recovered| if (recovered or !page.advance()) return result,
+            }
         }
     }
 
