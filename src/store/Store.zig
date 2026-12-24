@@ -5200,6 +5200,11 @@ pub const Lane = struct {
         client.finish(lane.host.io, result);
     }
 
+    pub fn awaitAnswers(lane: *Lane) void {
+        if (!lane.engine.batches()) _ = lane.syncer.wait(lane.syncer.asked());
+        lane.answerProven();
+    }
+
     fn answerProven(lane: *Lane) void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
@@ -5499,8 +5504,7 @@ pub const Lane = struct {
 
     pub fn detach(lane: *Lane) void {
         const inbox = &lane.inbox;
-        if (!lane.engine.batches()) _ = lane.syncer.wait(lane.syncer.asked());
-        lane.answerProven();
+        lane.awaitAnswers();
         const queue = lane.host.queue();
         queue.hold();
         defer queue.release();

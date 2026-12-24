@@ -206,6 +206,7 @@ test "client app loans claim across homes, replay publication and settle only on
                         try std.testing.expect(request.state() == .waiting);
                         unit.awaitForTesting();
                     }
+                    unit.settleForTesting();
                     break;
                 } else return error.TestUnexpectedResult;
                 try std.testing.expect(request.state() == .returned);
@@ -297,7 +298,7 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
 
         fn step(unit: *Unit) bool {
             if (!unit.receive(false)) return false;
-            while (!unit.advance()) unit.awaitForTesting();
+            unit.settleForTesting();
             return true;
         }
 
@@ -372,7 +373,7 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
             try std.testing.expect(step(&units[0]));
             try std.testing.expect(try claiming.collect() == .redirected);
             try std.testing.expect(!step(&units[0]));
-            while (!units[last].advance()) units[last].awaitForTesting();
+            units[last].settleForTesting();
             _ = try finish(&queued[0], units);
             _ = try finish(&queued[1], units);
             try std.testing.expect((try finish(&queued[2], units)).session_stop == .accepted);
@@ -416,7 +417,7 @@ test "a client app cut-off reuses its page and mutation across scans" {
             for (0..32) |scan| {
                 try request.submit(.{ .cut_off = .{ .context = &wake, .contains = closed } });
                 while (request.state() == .waiting) for (units) |*unit| {
-                    if (unit.receive(false)) while (!unit.advance()) unit.awaitForTesting();
+                    if (unit.receive(false)) unit.settleForTesting();
                 };
                 try std.testing.expect(!(try request.collect()).app_cutoff);
                 if (scan == 0) held = request.memory.queryCapacity();
@@ -440,7 +441,7 @@ test "concurrent client imports take separate ids, one per source, and share one
                     var moved = false;
                     for (units) |*unit| {
                         if (!unit.receive(false)) continue;
-                        while (!unit.advance()) unit.awaitForTesting();
+                        unit.settleForTesting();
                         moved = true;
                     }
                     if (!moved) return error.TestUnexpectedResult;
@@ -485,7 +486,7 @@ test "concurrent client imports take separate ids, one per source, and share one
                 for (&requests, sessions, sources) |*request, *session, source| try request.importWrite(.import_begin, session.slice(), .{ .source = source, .transcript_version = @as(u32, 1) }, .{});
                 try std.testing.expect(units[0].receive(false));
                 if (units.len > 1) try std.testing.expect(!units[last].receive(false));
-                while (!units[0].advance()) units[0].awaitForTesting();
+                units[0].settleForTesting();
                 const first = (try finish(&requests[0], units)).import_begin.begun;
                 const second = (try finish(&requests[1], units)).import_begin;
                 if (shared_source) {
@@ -505,7 +506,7 @@ test "concurrent client imports take separate ids, one per source, and share one
                     if (id.* != null) continue;
                     if (request.state() == .waiting) {
                         try std.testing.expect(units[0].receive(false));
-                        while (!units[0].advance()) units[0].awaitForTesting();
+                        units[0].settleForTesting();
                     } else {
                         const result = try request.collect();
                         if (result != .redirected) id.* = result.import_tools;
