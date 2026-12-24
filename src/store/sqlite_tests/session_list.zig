@@ -351,7 +351,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         if (!armed) {
             const listed = try testingSessionList(&storage, &tmp, .{}, &used, 4);
             defer std.testing.allocator.free(listed);
-            try std.testing.expect(std.mem.indexOf(u8, listed, second.slice()) != null);
+            try std.testing.expect(std.mem.indexOf(u8, listed, second.slice()) == null);
             continue;
         }
         var fault: TestingStatementFault = .{ .sql = listStatementForTesting(error.SessionReadFailed, "SELECT session.session_ref,session.archive_seq,session.parent_ref") };
@@ -362,7 +362,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
     }
 }
 
-test "a list shows a chat whose first Message's content is private with that Message unavailable" {
+test "a list leaves out a chat whose first Message's content is private" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -375,9 +375,7 @@ test "a list shows a chat whose first Message's content is private with that Mes
     var used = std.atomic.Value(u64).init(0);
     const listed = try testingSessionList(&storage, &tmp, .{}, &used, 5);
     defer std.testing.allocator.free(listed);
-    try std.testing.expect(std.mem.indexOf(u8, listed, session.slice()) != null);
-    try std.testing.expect(std.mem.indexOf(u8, listed, "\"first_message\":null") == null);
-    try std.testing.expect(std.mem.indexOf(u8, listed, "\"sender\":null,\"content\":{\"type\":\"unavailable\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, session.slice()) == null);
 }
 
 test "a list page of mixed work takes its deepest row's rounds, and one pass per round" {

@@ -10,6 +10,10 @@ const connection = @import("connection.zig");
 const session_work = @import("session_work.zig");
 const content_value = @import("content_value.zig");
 const tool_presentation = @import("tool_presentation.zig");
+const content_string = @import("content_string.zig");
+const model_capability = @import("model_capability.zig");
+const retry_policy = @import("retry_policy.zig");
+const transport_policy = @import("transport_policy.zig");
 
 pub const session_list_page_size: usize = 8;
 pub const max_window_rows: usize = 40;
@@ -89,30 +93,94 @@ pub const Row = struct {
     peers: Peers,
 };
 
-pub fn validLink(link: ?[]const u8, reference: []const u8) bool {
+pub const RowText = struct {
+    reference: []const u8,
+    parent: ?[]const u8,
+    creator: ?[]const u8,
+    workspace: []const u8,
+    model: []const u8,
+    label: ?[]const u8,
+};
+
+pub fn validRow(row: *const Row) bool {
+    if (connection.Name.parse(row.provider.slice()) == null) return false;
+    return validFields(row, .{ .reference = row.reference, .parent = row.parent, .creator = row.creator, .workspace = row.workspace, .model = row.model, .label = row.label });
+}
+
+pub fn validFields(row: anytype, text: RowText) bool {
+    if (!session_id.valid(text.reference) or !validLink(text.parent, text.reference) or !validLink(text.creator, text.reference)) return false;
+    if (!validText(text.workspace, workspace_path.max_bytes) or !validText(text.model, model_capability.max_model_bytes) or !validLabel(text.label)) return false;
+    if (!validOptionalNumber(row.pin_order) or !validOptionalNumber(row.archive_seq) or !validOptionalNumber(row.peers.from_person_at)) return false;
+    if (!validNumber(row.created_at) or !validNumber(row.state_change_at) or !validNumber(row.subtree_state_change_at) or !validNumber(row.revision)) return false;
+    if (row.descendant_count > max_number or row.end > max_number) return false;
+    if (row.state_change_at < row.created_at or row.subtree_state_change_at < row.state_change_at or row.descendant_needs_you_count > row.descendant_count) return false;
+    if ((row.archive_state == .active) != (row.archive_seq == null)) return false;
+    if (!validWork(row.work)) return false;
+    const first = row.first_message orelse return row.peers.from_person_at == null and row.work.turn == null;
+    return validFirst(first) and first.position <= row.end and (first.sender != null or row.peers.from_person_at != null);
+}
+
+pub fn validArchivedRow(row: *const ArchivedRow) bool {
+    if (!session_id.valid(row.reference) or !validLabel(row.label)) return false;
+    if (!validNumber(row.archive_seq) or !validNumber(row.stopped_at)) return false;
+    if (row.first_prefix) |prefix| if (prefix.len > max_first_prefix_bytes or !std.unicode.utf8ValidateSlice(prefix)) return false;
+    return if (row.first) |first| validFirst(first) else true;
+}
+
+const max_number: u64 = std.math.maxInt(i64);
+
+fn validNumber(value: u64) bool {
+    return value != 0 and value <= max_number;
+}
+
+fn validOptionalNumber(value: ?u64) bool {
+    return if (value) |number| validNumber(number) else true;
+}
+
+fn validLink(link: ?[]const u8, reference: []const u8) bool {
     const other = link orelse return true;
     return session_id.valid(other) and !std.mem.eql(u8, other, reference);
 }
 
-pub fn validSettings(workspace: []const u8, model: []const u8, label: ?[]const u8) bool {
-    if (workspace.len == 0 or model.len == 0) return false;
+fn validText(text: []const u8, max: usize) bool {
+    return text.len != 0 and text.len <= max and std.unicode.utf8ValidateSlice(text);
+}
+
+fn validLabel(label: ?[]const u8) bool {
     return if (label) |words| tool_presentation.validLabel(words) else true;
 }
 
-pub fn validArchivedRow(reference: []const u8, label: ?[]const u8) bool {
-    if (!session_id.valid(reference)) return false;
-    return if (label) |words| tool_presentation.validLabel(words) else true;
+fn validFirst(first: anytype) bool {
+    if (!validNumber(first.position) or !validNumber(first.admission) or !validNumber(first.admitted_at)) return false;
+    if (first.sender) |*sender| {
+        const reference = if (@hasField(@TypeOf(sender.*), "session")) sender.session.slice() else sender.slice();
+        if (!session_id.valid(reference)) return false;
+    }
+    return switch (first.content) {
+        .unavailable => true,
+        .value => |value| value.identity().length <= content_string.max_bytes and switch (value) {
+            .text => true,
+            .parts => |parts| switch (parts.owner) {
+                inline else => |owner| validNumber(owner),
+            },
+        },
+    };
 }
 
-pub fn validRow(row: anytype, reference: []const u8, parent: ?[]const u8, creator: ?[]const u8, label: ?[]const u8, model: []const u8, workspace: []const u8) bool {
-    if (!session_id.valid(reference) or !validSettings(workspace, model, label)) return false;
-    if (!validLink(parent, reference) or !validLink(creator, reference)) return false;
-    if (row.state_change_at < row.created_at or row.subtree_state_change_at < row.state_change_at or row.descendant_needs_you_count > row.descendant_count) return false;
-    if ((row.archive_state == .active) != (row.archive_seq == null)) return false;
-    if ((row.work.turn == null) != (row.work.operation == null)) return false;
-    const first = row.first_message orelse return true;
-    if (first.content == .unavailable) return true;
-    return first.position <= row.end and (first.sender != null or row.peers.from_person_at != null);
+fn validWork(work: anytype) bool {
+    if ((work.turn == null) != (work.operation == null)) return false;
+    if (!validOptionalNumber(work.turn) or !validOptionalNumber(work.operation) or !validOptionalNumber(work.first_action)) return false;
+    if (work.actions.interrupt) |target| if (!validNumber(target.turn) or !validNumber(target.operation)) return false;
+    if (!validOptionalNumber(work.actions.decide) or !validOptionalNumber(work.actions.retry_offer)) return false;
+    if (!validNumber(work.state.since())) return false;
+    return switch (work.state) {
+        .retrying => |retry| validNumber(retry.due_at_ms) and retry.cause.slice().len != 0 and validNumber(retry.attempt) and !retry_policy.isFinal(retry.attempt),
+        .bash => |bash| validNumber(bash.running) and bash.approvals <= max_number and (bash.call orelse 0) <= max_number and
+            (if (bash.description) |*text| tool_presentation.ToolPresentation.validDescription(text.slice()) else true),
+        .failed => |failed| failed.code.slice().len != 0 and validOptionalNumber(failed.resets_at) and
+            (failed.resets_at == null or transport_policy.Quota.ofFailureCode(failed.code.slice()) != null),
+        .idle, .pending, .working, .approval, .stopping, .finished, .stopped => true,
+    };
 }
 
 pub const Snapshot = struct {
