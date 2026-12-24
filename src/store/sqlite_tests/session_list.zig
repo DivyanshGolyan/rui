@@ -335,6 +335,13 @@ test "a list row whose settings read fails answers SessionReadFailed" {
     try expectListStepFailure(listStatementForTesting(error.SessionReadFailed, "SELECT session.session_ref,session.archive_seq,session.parent_ref"), error.SessionReadFailed, .queued);
 }
 
+fn expectOnlyLeftOut(listed: []const u8, reference: []const u8) !void {
+    var buffer: [64]u8 = undefined;
+    const named = try std.fmt.bufPrint(&buffer, "\"left_out\":[\"{s}\"]", .{reference});
+    try std.testing.expect(std.mem.indexOf(u8, listed, named) != null);
+    try std.testing.expectEqual(1, std.mem.count(u8, listed, reference));
+}
+
 test "a list page whose settings read fails reports SessionReadFailed before any row renders" {
     for ([_]bool{ false, true }) |armed| {
         var tmp = std.testing.tmpDir(.{});
@@ -351,7 +358,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         if (!armed) {
             const listed = try testingSessionList(&storage, &tmp, .{}, &used, 4);
             defer std.testing.allocator.free(listed);
-            try std.testing.expect(std.mem.indexOf(u8, listed, second.slice()) == null);
+            try expectOnlyLeftOut(listed, second.slice());
             continue;
         }
         var fault: TestingStatementFault = .{ .sql = listStatementForTesting(error.SessionReadFailed, "SELECT session.session_ref,session.archive_seq,session.parent_ref") };
@@ -375,7 +382,7 @@ test "a list leaves out a chat whose first Message's content is private" {
     var used = std.atomic.Value(u64).init(0);
     const listed = try testingSessionList(&storage, &tmp, .{}, &used, 5);
     defer std.testing.allocator.free(listed);
-    try std.testing.expect(std.mem.indexOf(u8, listed, session.slice()) == null);
+    try expectOnlyLeftOut(listed, session.slice());
 }
 
 test "a list page of mixed work takes its deepest row's rounds, and one pass per round" {

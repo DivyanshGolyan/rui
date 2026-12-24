@@ -3862,9 +3862,8 @@ fn stopAllSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void
             if (asked != 0) stderr.diagnostic("rui: the Session listing failed after {d} stops ({s}); Sessions it had not listed yet were not stopped.\n", .{ asked, @tagName(caller_error.of(err)) });
             return err;
         };
-        for (page.rows[0..page.count]) |*row| {
-            if (!row.work.actions.stop) continue;
-            const session = row.reference.slice();
+        var targets: [protocol.session_list_page_size][]const u8 = undefined;
+        for (page.stopTargets(&targets)) |session| {
             asked += 1;
             stderr.diagnostic("rui: stopping {s}\n", .{session});
             sendSessionStop(init, parsed, .{ .store = store, .session = session }, target) catch |err| {
@@ -5006,6 +5005,7 @@ fn sessionPage(init: std.process.Init, store: []const u8, workspace: ?[]const u8
     }
     if (page.count != 0 and rows.logicalPos() != 0) rows.interface.writeByte(',') catch return rows.err.?;
     page.writeRowsJson(&rows.interface) catch return rows.err.?;
+    for (page.omitted()) |*reference| stderr.diagnostic("rui: Session {s} is damaged, so it is not listed.\n", .{reference.slice()});
     return traversal.advance(page);
 }
 

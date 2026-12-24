@@ -78,7 +78,7 @@ fn runList(a: anytype) !void {
 }
 
 const list_ceiling = rsql.Read(.{
-    .sql = "SELECT coalesce(max(created_seq),0) AS ceiling FROM session",
+    .sql = "SELECT coalesce(max(created_seq),0) AS ceiling FROM session WHERE created_seq>0",
     .Args = struct {},
     .Row = struct { ceiling: u64 },
     .cardinality = .each,
@@ -111,7 +111,7 @@ const workspace_key = rsql.Read(.{
 const WorkspaceKey = struct {
     decoded: workspace_key.Row = undefined,
     key: u64 = 0,
-    failed: bool = false,
+    failed: bool = true,
 
     pub fn visit(self: *WorkspaceKey, row: *const workspace_key.Row) bool {
         self.key = row.workspace_key.get();
@@ -119,8 +119,7 @@ const WorkspaceKey = struct {
         return false;
     }
 
-    pub fn unreadable(self: *WorkspaceKey) bool {
-        self.failed = true;
+    pub fn unreadable(_: *WorkspaceKey) bool {
         return false;
     }
 };
@@ -179,7 +178,6 @@ const retry_crossings = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
-        "JOIN session_state state ON state.session_ref=o.session_ref " ++
         "JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 AND o.retry_due_at_ms<=?2 LIMIT " ++ std.fmt.comptimePrint("{d}", .{change_ring.Touched.max + 1}),
@@ -192,7 +190,6 @@ const next_retry_crossing = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
-        "JOIN session_state state ON state.session_ref=o.session_ref " ++
         "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 " ++
         "ORDER BY o.retry_due_at_ms LIMIT 1",
@@ -273,11 +270,11 @@ const archived_window_join = " FROM session @index(session_tab) CROSS JOIN comma
     report_domain.first_pick_content_join ++ " ";
 
 pub const archived_newest_source = "SELECT " ++ archived_columns ++ archived_window_join ++
-    "WHERE session.archive_seq<?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' " ++
-    "ORDER BY session.archive_seq DESC LIMIT ?2";
+    "WHERE session.archive_seq<?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' AND " ++ rsql.sessionRefSql("session.session_ref") ++
+    " ORDER BY session.archive_seq DESC LIMIT ?2";
 pub const archived_oldest_source = "SELECT " ++ archived_columns ++ archived_window_join ++
-    "WHERE session.archive_seq>?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' " ++
-    "ORDER BY session.archive_seq LIMIT ?2";
+    "WHERE session.archive_seq>?1 AND session.archive_seq>0 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' AND " ++ rsql.sessionRefSql("session.session_ref") ++
+    " ORDER BY session.archive_seq LIMIT ?2";
 
 pub const archived_newest_page = rsql.Read(.{
     .sql = archived_newest_source,
@@ -326,7 +323,7 @@ const ArchivedPage = struct {
                 }
             }
         }
-        shown.* = .{ .reference = held.session_ref.slice(), .archive_seq = held.archive_seq.get(), .stopped_at = stopped_at, .label = null, .first = null, .first_prefix = null };
+        shown.* = .{ .reference = held.session_ref.slice(), .archive_seq = held.archive_seq.get(), .stopped_at = stopped_at, .label = null, .first = null, .first_prefix = null, .unreadable = true };
         if (session_list.validArchivedRow(shown)) page.count += 1;
         return true;
     }
@@ -406,6 +403,7 @@ pub const Scratch = struct {
     list_rows: ListRows = .{},
     work_rows: report_domain.WorkRows = .{},
     subtree: SubtreeFold = .{},
+    left_out: [session_list.session_list_page_size]Id = undefined,
 };
 
 pub const Reading = struct {
@@ -418,9 +416,9 @@ pub const Reading = struct {
     changed_refs: []const Id = &.{},
     now: u64 = undefined,
     alone: bool = false,
-    bare: bool = false,
     at: usize = 0,
     kept: usize = 0,
+    left: usize = 0,
     pub const Stage = enum { window, workspace, candidates, page, rows };
 
     pub fn deinit(self: *Reading) void {
@@ -480,9 +478,9 @@ pub const Reading = struct {
         self.deinit();
         self.mode = .all;
         self.alone = false;
-        self.bare = false;
         self.at = 0;
         self.kept = 0;
+        self.left = 0;
         const request = self.request;
         const bound: u64 = if (request.after == 0) std.math.maxInt(i64) else request.ceiling;
         const page = &self.scratch.page;
@@ -548,10 +546,7 @@ pub const Reading = struct {
         subtree.roots = references;
         subtree.totals = rollups;
         subtree.now_ms = now;
-        subtree.failure = null;
-        subtree.cycle = false;
-        subtree.decoded.cycle = false;
-        if (references.len != 0 and !self.bare) {
+        if (references.len != 0) {
             const args = try subtreeArgs(request, references);
             a.readEach(descendant_work, args, std.math.maxInt(u64), subtree);
         }
@@ -566,23 +561,25 @@ pub const Reading = struct {
         if (try self.keepRows(references)) {
             self.kept += references.len;
             self.at += references.len;
-            self.bare = false;
         } else if (!self.alone) {
             self.alone = true;
-        } else if (!self.bare and !self.scratch.subtree.cycle) {
-            self.bare = true;
         } else {
+            self.leaveOut(&references[0]);
             self.at += 1;
-            self.bare = false;
         }
         if (self.at < self.refs().len) return self.rows(a, db);
         if (self.mode == .changed and self.kept < self.refs().len) return self.full(a);
         return null;
     }
 
+    fn leaveOut(self: *Reading, reference: *const Id) void {
+        if (self.mode != .all) return;
+        self.scratch.left_out[self.left] = reference.*;
+        self.left += 1;
+    }
+
     noinline fn keepRows(self: *Reading, references: []const change_ring.Id) !bool {
         const scratch = self.scratch;
-        if (scratch.subtree.failure != null) return false;
         scratch.work_rows.finish() catch return false;
         scratch.list_rows.finish() catch return false;
         const list = &scratch.list;
@@ -614,7 +611,7 @@ pub const Reading = struct {
         }
         const page = &self.scratch.page;
         const since = self.version.format(&token);
-        try visitor.tail(if (page.more) .{ .full = .{ .since = since, .after = page.last, .ceiling = page.maximum.row.?.ceiling } } else .{ .last = .{ .delta = .full, .since = since } });
+        try visitor.tail(if (page.more) .{ .full = .{ .left_out = self.scratch.left_out[0..self.left], .since = since, .after = page.last, .ceiling = page.maximum.row.?.ceiling } } else .{ .last = .{ .left_out = self.scratch.left_out[0..self.left], .delta = .full, .since = since } });
     }
 };
 
@@ -722,13 +719,13 @@ fn clockColumnsSql(comptime session: []const u8) []const u8 {
 
 pub const descendant_work_source = descendantWorkSource();
 fn descendantWorkSource() []const u8 {
-    return "WITH RECURSIVE descendants(origin,root_creator,session_ref,workspace_digest,workspace) AS (" ++
-        "SELECT session.session_ref,session.creator_ref,session.session_ref,session.workspace_digest,session.workspace FROM session " ++
+    return "WITH RECURSIVE descendants(origin,session_ref,workspace_digest,workspace) AS (" ++
+        "SELECT session.session_ref,session.session_ref,session.workspace_digest,session.workspace FROM session " ++
         "WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR (session.workspace_digest=?10 AND session.workspace=?9))" ++ archive_membership.filterSql("session", "?11") ++
-        " UNION SELECT parent.origin,parent.root_creator,session.session_ref,session.workspace_digest,session.workspace FROM descendants parent CROSS JOIN session @index(session_creator) " ++
+        " UNION SELECT parent.origin,session.session_ref,session.workspace_digest,session.workspace FROM descendants parent CROSS JOIN session @index(session_creator) " ++
         "ON session.creator_ref=parent.session_ref AND session.workspace_digest=parent.workspace_digest AND session.workspace=parent.workspace " ++
         "WHERE 1=1" ++ archive_membership.filterSql("session", "?11") ++ ") " ++
-        "SELECT (member.root_creator IS NOT NULL AND member.session_ref=member.root_creator) AS cycle,member.origin,work_session.session_ref,work_session.created_at," ++ nextPositionSql("work_session.session_ref") ++ " AS next_position," ++ clockColumnsSql("work_session.session_ref") ++ "," ++
+        "SELECT member.origin,work_session.session_ref,work_session.created_at," ++ nextPositionSql("work_session.session_ref") ++ " AS next_position," ++ clockColumnsSql("work_session.session_ref") ++ "," ++
         report_domain.workColumns() ++ " " ++
         "FROM descendants member CROSS JOIN session work_session ON work_session.session_ref=member.session_ref " ++
         report_domain.work_joins ++ "WHERE member.session_ref<>member.origin";
@@ -749,7 +746,6 @@ pub const descendant_work = rsql.Read(.{
         archive: session_archive.Filter,
     },
     .Row = report_domain.WithWork(struct {
-        cycle: bool,
         origin: SessionText,
         session_ref: SessionText,
         created_at: rsql.Positive,
@@ -791,29 +787,18 @@ const SubtreeFold = struct {
     roots: []const change_ring.Id = &.{},
     totals: []Rollup = &.{},
     now_ms: u64 = 0,
-    failure: ?error{ CorruptStore, ActionReadFailed } = null,
-    cycle: bool = false,
 
     pub fn visit(self: *SubtreeFold, row: *const descendant_work.Row) bool {
-        self.noteCycle(row.cycle);
-        self.fold(row) catch |err| {
-            self.failure = err;
-        };
+        self.fold(row) catch {};
         return true;
     }
 
-    pub fn unreadable(self: *SubtreeFold) bool {
-        self.noteCycle(self.decoded.cycle);
-        self.failure = error.CorruptStore;
+    pub fn unreadable(_: *SubtreeFold) bool {
         return true;
-    }
-
-    fn noteCycle(self: *SubtreeFold, found: bool) void {
-        self.cycle = self.cycle or found;
     }
 
     fn fold(self: *SubtreeFold, row: *const descendant_work.Row) error{ CorruptStore, ActionReadFailed }!void {
-        if (row.origin.slice().len != change_ring.id_bytes or !session_id.valid(row.session_ref.slice()) or row.cycle) return error.CorruptStore;
+        if (row.origin.slice().len != change_ring.id_bytes or !session_id.valid(row.session_ref.slice())) return error.CorruptStore;
         var index: usize = 0;
         while (index < self.roots.len and !std.mem.eql(u8, row.origin.slice(), &self.roots[index])) : (index += 1) {}
         if (index == self.roots.len) return error.CorruptStore;
@@ -841,7 +826,7 @@ const settings_columns = "session.session_ref,session.archive_seq,session.parent
 const awaiting_join = " LEFT JOIN action_operation awaiting ON awaiting.action_id=(" ++ report_domain.firstApprovalSql("session.session_ref") ++ ") ";
 
 pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.first_pick_columns ++ " FROM session" ++ report_domain.first_admission_join ++
-    report_domain.first_pick_content_join ++ awaiting_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
+    report_domain.first_pick_content_join ++ awaiting_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND session.created_seq>0";
 
 pub const list_rows = rsql.Read(.{
     .sql = page_slots.statement(list_rows_source),

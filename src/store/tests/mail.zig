@@ -1181,7 +1181,7 @@ test "Session mail leaves out a damaged recipient and delivers to the others" {
                 "UPDATE session SET provider='' WHERE session_ref=?1",
                 "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
                 "UPDATE session_mail SET target_ref='bad-id' WHERE target_ref=?1",
-                "UPDATE session_mail SET target_ref='éééééé' WHERE target_ref=?1",
+                "UPDATE session_mail SET target_ref=?2 WHERE target_ref=?1",
                 "UPDATE session_mail SET target_ref='0000000000000000000000000' WHERE target_ref=?1",
                 "UPDATE session_mail SET kind='unknown' WHERE target_ref=?1",
             }) |damage| try check(case, damage);
@@ -1205,7 +1205,8 @@ test "Session mail leaves out a damaged recipient and delivers to the others" {
             try std.testing.expect(try storage.sendAgentMessage(first, damaged.slice(), .{}) == .queued);
             _ = try sendNext(&storage);
             try std.testing.expectEqual(2, try undelivered(&storage));
-            try testing.handDelete(&storage, damage, .{damaged.slice()});
+            const arguments = if (comptime std.mem.indexOf(u8, damage, "?2") != null) .{ damaged.slice(), "\xff00000" } else .{damaged.slice()};
+            try testing.handDelete(&storage, damage, arguments);
             try drainMail(&storage);
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);

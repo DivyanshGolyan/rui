@@ -849,7 +849,7 @@ const base_operation_backfill = "UPDATE session_state SET context_base_operation
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
     const active = storage.lanes();
-    var seen: [store_core.compiled_lanes]i64 = undefined;
+    var seen: [store_core.compiled_lanes]?i64 = undefined;
     for (active, seen[0..active.len]) |*lane, *saved| {
         saved.* = lane.hand_edits.seen;
         lane.hand_edits.left(engineOf(lane).totalChanges());
@@ -1045,6 +1045,7 @@ pub fn refusesDamage(storage: *Store, comptime sql: [:0]const u8) bool {
         "UPDATE session_mail SET target_ref='é",
         "UPDATE action_operation SET sender_handle=",
         "UPDATE session_mail SET target_ref='000000",
+        "UPDATE session_mail SET target_ref=?2",
         "UPDATE session_mail SET kind=",
         "INSERT INTO pending_child_result",
         "UPDATE action_operation SET action_id=0",

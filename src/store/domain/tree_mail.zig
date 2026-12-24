@@ -254,7 +254,7 @@ pub const Drain = struct {
 const credit = @import("../mail_ready.zig").credit;
 const ready_targets = rsql.Read(.{
     .sql = "SELECT target_ref,target_birth FROM pending_child_result @index(pending_child_result_order) " ++
-        "WHERE delivered IS NULL AND target_ref>?1 AND @octets(target_ref)=6 AND target_birth>0 ORDER BY target_ref,target_birth,order_id LIMIT 16",
+        "WHERE delivered IS NULL AND target_ref>?1 AND " ++ rsql.sessionRefSql("target_ref") ++ " AND target_birth>0 ORDER BY target_ref,target_birth,order_id LIMIT 16",
     .Args = struct { after: Ref },
     .Row = struct { target_ref: Ref, target_birth: rsql.Positive },
     .cardinality = .{ .at_most = credit },
@@ -279,7 +279,6 @@ pub const DiscoverHeld = struct {
         }
         var result: Result = .{ .len = 0 };
         for (self.rows.slice()) |*row| {
-            if (!session_id.valid(row.target_ref.slice())) continue;
             const target: protocol.Birth = .{ .ref = row.target_ref.bytes, .id = row.target_birth.get() };
             if (result.len > 0 and result.targets[result.len - 1].eql(target)) continue;
             result.targets[result.len] = target;
