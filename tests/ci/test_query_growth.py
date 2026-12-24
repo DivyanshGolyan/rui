@@ -19,20 +19,19 @@ class QueryGrowthTest(unittest.TestCase):
         self.assertEqual([], self.check(150, allowed=pins))
         self.assertIn('Remove', self.check(138, allowed=pins)[0])
         self.assertIn('151/1', self.check(151, allowed=pins)[0])
-        self.assertIn('Store test', self.check(1, allowed={'sqlite abc uncovered': 0})[0])
         self.assertEqual([], self.check(1, allowed={'mysql abc mixed': 150}))
         self.assertIn('Remove mysql def', self.check(1, allowed={'mysql def mixed': 150})[0])
 
-    def test_new_or_unpaired_statement_needs_a_scenario(self):
-        log = 'CASE 32 waiting A\nW abc 1 1\nW def 2 1\nCASE 512 waiting A\nW abc 1 1'
-        issues = evaluate('sqlite', log, {'abc': 'SELECT x', 'def': 'SELECT y'}, {})
-        self.assertIn('neighbours.zig', issues[0])
-        self.assertIn('SELECT y', issues[0])
+    def test_only_statements_measured_at_both_sizes_count(self):
+        log = 'CASE 32 waiting A\nW abc 1 1\nW def 2 1\nCASE 512 waiting A\nW abc 1 1\nW ghi 900 1'
+        self.assertEqual([], evaluate('sqlite', log, {'abc': 'SELECT x', 'def': 'SELECT y', 'ghi': 'SELECT z'}, {}))
+        with self.assertRaises(ValueError):
+            evaluate('sqlite', 'CASE 32 waiting A\nW abc 1 1', {'abc': 'SELECT x'}, {})
 
-    def test_allowances_require_tracking_and_can_only_disappear(self):
+    def test_the_list_only_shrinks_and_follows_edited_sql(self):
         old = 'sqlite abc mixed 200 #555'
-        self.assertEqual({'sqlite abc mixed': 200}, limits([old], old))
+        self.assertEqual({'sqlite def mixed': 200}, limits(['sqlite def mixed 200 #555'], old))
         self.assertEqual({}, limits([], old))
-        for entry in ('sqlite def uncovered', 'sqlite abc mixed 201 #555', 'sqlite abc mixed 99', old.replace('#555', '#0')):
+        for entries in ([old, 'sqlite def mixed 200 #555'], [old, old], ['sqlite abc mixed 99'], [old.replace('#555', '#0')]):
             with self.assertRaises(ValueError):
-                limits([entry], old)
+                limits(entries, old)

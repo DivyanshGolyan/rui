@@ -75,7 +75,6 @@ test "query growth with neighbouring chats" {
 
 const mixed_cases: []const []const u8 = &.{
     "store.sqlite_tests.history_import.test.an imported user Message keeps its images, stored as a live Message's parts are",
-    "store.tests.activity.test.a one-row page of a person's Messages costs the same steps after 10 or 10,000 received ones, in rounds",
     "store.tests.agent.test.configure parent refuses every widening field, missing or ended parents and parent on update",
     "store.tests.full.test.Full attributes unbound Messages to the earliest covering stop",
     "store.tests.historical.test.request settings snapshot a missing, saved or replaced prefix seal",

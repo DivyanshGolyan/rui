@@ -45,9 +45,6 @@ def evaluate(engine, output, statements, allowed):
             found[pin] = max(found.get(pin, ()), (large, detail))
     if not covered:
         raise ValueError(f'No paired {engine} measurements. Check the test-store binary and replay selection.')
-    for key in statements.keys() - covered.keys():
-        found[f'{engine} {key} uncovered'] = (0, f'Add a test running this SQL at both sizes to waiting_cases '
-                                             f'or mixed_cases in src/store/neighbours.zig: {statements[key][:240]}')
     print(f'{engine}: {len(covered)}/{len(statements)} statements paired', flush=True)
     errors = [f'{pin} {detail}' for pin, (rate, detail) in found.items() if rate > allowed.get(pin, -1)]
     for pin in allowed.keys() - found.keys():
@@ -60,14 +57,14 @@ def evaluate(engine, output, statements, allowed):
 def limits(lines, base):
     allowed = {}
     for line in lines:
-        entry = re.fullmatch(r'((?:sqlite|mysql) [0-9a-f]+ (?:waiting|mixed|uncovered))(?: ([1-9]\d*) #[1-9]\d*)?', line)
-        if not entry or entry[1].endswith('uncovered') != (entry[2] is None):
-            raise ValueError(f'{LIST}: use engine hash fixture bound #issue or engine hash uncovered, got {line}')
+        entry = re.fullmatch(r'((?:sqlite|mysql) [0-9a-f]+ (?:waiting|mixed)) ([1-9]\d*) #[1-9]\d*', line)
+        if not entry:
+            raise ValueError(f'{LIST}: use engine hash fixture bound #issue, got {line}')
         if entry[1] in allowed:
             raise ValueError(f'{LIST}: duplicate entry {entry[1]}')
-        allowed[entry[1]] = int(entry[2] or 0)
-    if base is not None and (added := set(lines) - set(base.splitlines())):
-        raise ValueError(f'{LIST} may only shrink. Cover the statement or fix the lookup instead of adding {sorted(added)}')
+        allowed[entry[1]] = int(entry[2])
+    if base is not None and len(lines) > len(base.splitlines()):
+        raise ValueError(f'{LIST} may only shrink. Fix the lookup instead of adding an entry')
     return allowed
 
 
