@@ -4241,11 +4241,49 @@ test "a damaged Session's message decline is left out and other core work is sti
     }.run);
 }
 
+const lost_permission: [:0]const u8 = "UPDATE action_operation SET permission_revision=permission_revision+999999 WHERE session_ref=?1";
+
+test "a core call whose permission revision is lost never starts, and another chat's does" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            inline for (.{ "damaged", "healthy" }, &sessions) |name, *session| {
+                var configure = try completeConfiguration(name, "", workspace, "model-a");
+                configure.configuration.tools = try .of(&.{"read_transcript"});
+                configure.configuration.permission_mode.state = .value;
+                try configure.configuration.permission_mode.value.set("bypass");
+                session.* = (try storage.configure(&configure, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-input", session.slice(), "run");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleCallsForTesting(&storage, &tmp, binding, name ++ "-calls", &.{
+                    .{ .item_id = "item", .name = "read_transcript", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                });
+            }
+            _ = try storage.dispatchWork(false, .fromFree(2, true));
+            try store_testing.handDelete(&storage, lost_permission, .{sessions[0].slice()});
+            for (0..3) |_| {
+                _ = try storage.dispatchWork(false, .fromFree(2, true));
+                const next = (try storage.nextCoreWork(.fromFree(2, true))).?.action;
+                try std.testing.expectEqualStrings(sessions[1].slice(), next.session.slice());
+            }
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "dispatch work read leaves a damaged Session out and still offers another Session's work" {
     try store_testing.forEachEngine(struct {
         const Driver = enum { store_changed, store_rebuilt, units };
         const capacity: action_domain.Capacity = .fromFree(2, true);
         const damages = [_][:0]const u8{
+            lost_permission,
             "DELETE FROM action_operation WHERE session_ref=?1",
             "DELETE FROM session_revision WHERE session_ref=?1",
             "UPDATE action_operation SET parent_operation_id=parent_operation_id+999999 WHERE session_ref=?1",
@@ -4317,6 +4355,7 @@ test "dispatch work read leaves a damaged Session out and still offers another S
                 },
             }
             try std.testing.expectEqual(2, started.from_healthy);
+            if (comptime std.mem.eql(u8, damage, lost_permission)) try std.testing.expectEqual(0, started.from_damaged);
             try std.testing.expect(!storage.isFenced());
         }
 

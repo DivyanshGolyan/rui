@@ -1041,6 +1041,7 @@ pub fn refusesDamage(storage: *Store, comptime sql: [:0]const u8) bool {
     if (storage.kind() == .sqlite) return false;
     return comptime for ([_][]const u8{
         "UPDATE session SET provider='",
+        "UPDATE session SET session_ref='",
         "UPDATE session_state SET detail='",
         "UPDATE model_output_item SET field_metadata=",
         "UPDATE content SET digest=",
