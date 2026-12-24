@@ -14,6 +14,7 @@ const store_test_fixtures = @import("store/tests.zig");
 
 pub const ModelCatalogSource = @import("store/domain/model_facts.zig").Source;
 pub const Store = store_core.Store;
+pub const unsavedFailure = store_core.unsavedFailure;
 pub const MailLoop = @import("store/mail_round.zig").MailLoop;
 pub const LaneUnit = @import("store/lane_unit.zig").Unit;
 pub const QueueMeasurement = @import("store/queue.zig").Measurement;

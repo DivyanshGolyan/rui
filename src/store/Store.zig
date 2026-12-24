@@ -3629,11 +3629,17 @@ pub const Store = struct {
     }
 
     fn recoverPaged(lane: *Lane, comptime T: type, input: T.Input) !transition.Routed(bool) {
-        var page: action_domain.RecoveryPage = .{};
+        var page: action_domain.RecoveryPage = .{ .left = &lane.ready.left };
         var job = input;
         job.page = &page;
         while (true) {
-            const result = try transition.apply(lane, T, job, .{});
+            const result = transition.apply(lane, T, job, .{}) catch |err| {
+                const session = page.chosen orelse return err;
+                if (err != error.SessionDamaged) return err;
+                lane.dropDamaged(session, err, @typeName(T));
+                if (!page.skips(session)) return err;
+                continue;
+            };
             if (result == .routed or result.done or !page.advance()) return result;
         }
     }
@@ -6162,6 +6168,10 @@ pub const CorpusVisit = enum {
         }
     }
 };
+
+pub fn unsavedFailure(err: anyerror) anyerror {
+    return if (err == error.StaleAttemptBinding) error.SessionDamaged else err;
+}
 
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {

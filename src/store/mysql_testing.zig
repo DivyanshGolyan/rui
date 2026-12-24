@@ -5546,6 +5546,14 @@ pub const HostSchedule = struct {
         try exec(storage, "UPDATE content SET private=1 WHERE digest=?1", .{testing.Blob{ .bytes = &protocol.contentDigest(text) }});
     }
 
+    pub fn deleteRevisions(storage: *Store, session: []const u8) !void {
+        try execWithoutForeignKeys(storage, "DELETE FROM session_revision WHERE session_ref=?1", .{session});
+    }
+
+    pub fn expectRequest(storage: *Store, session: []const u8, request: []const u8) !void {
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(storage, "SELECT count(*) FROM model_call WHERE session_ref=?1 AND request_id=?2", .{ session, request }));
+    }
+
     pub fn expectResolution(storage: *Store, session: []const u8, code: []const u8) !void {
         try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(
             storage,
