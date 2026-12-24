@@ -4446,8 +4446,7 @@ fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, requests: Requests,
             owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
-            const served = run.settings.providers.get(request.provider).?;
-            _ = served.requestUrl(request.codec) catch |err| {
+            const served = run.settings.providers.serving(request.provider, request.codec) catch |err| {
                 request.deinit(run.shared.io, run.scratch_budget.?);
                 return finishModelPreparationFailure(run, slot, owner, err, model_adapter.preparationEvidence(err, null), null);
             };
