@@ -18,7 +18,7 @@ def owned(pr):
 def missing_parents(api, pr, repo=REPO):
     number, head = pr["number"], pr["head"]["sha"]
     parents = {}
-    commits = list(pages(api, f"repos/{repo}/pulls/{number}/commits?"))
+    commits = list(pages(api, f"repos/{repo}/compare/{pr['base']['ref']}...{head}?", "commits"))
     if len(commits) != pr["commits"] or not commits or commits[-1]["sha"] != head:
         raise ValueError("incomplete commit list")
     for commit in commits:
