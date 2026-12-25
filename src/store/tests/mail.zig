@@ -2191,6 +2191,8 @@ const Independent = struct {
         const loan = &unit.work.mail.loan;
         const state = engineOf(unit.lane).mysql.state;
         state.testing_drop = drop;
+        state.testing_hold_recovery = true;
+        defer state.testing_hold_recovery = false;
         while (unit.phase != .reclaiming) {
             try std.testing.expect(!unit.advance());
             if (unit.phase != .reclaiming) unit.awaitForTesting();
