@@ -569,8 +569,10 @@ class AdmissionTest(unittest.TestCase):
             'Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)',
         ):
             self.assertIn('--quarantine "$QUARANTINE"', step_script(worker, name))
+            self.assertIn('--stop-at-first-failure', step_script(worker, name))
             section = worker.split('- name: ' + name, 1)[1].split('      - name:', 1)[0]
             self.assertIn('QUARANTINE: ${{ needs.plan.outputs.quarantine }}', section)
+        self.assertEqual(CHECK.read_text().count('--stop-at-first-failure'), 2)
 
     def test_native_aggregate_requires_real_producers_and_every_suite(self):
         script = step_script(job(CHECK.read_text(), 'macos'), 'Require every selected Apple Silicon part')
