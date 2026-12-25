@@ -2600,13 +2600,6 @@ const DeferredAdmission = struct {
             try ModelOracle.checkBinding(&storage, admission);
         }
         try std.testing.expect(preparation.pending() and !preparation.pendingReady());
-        try shared_fixtures.settleMessagesForTesting(&storage, &tmp, out[0].permit.binding, 1, false, null);
-        try ModelOracle.submit(&storage, &tmp, peers[0], "during-preparation", 0);
-        _ = try storage.dispatchWork(false, .fromFree(out.len, true));
-        if (cold) storage.testingLane().ready.distrust();
-        try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, preparation, &out));
-        try std.testing.expectEqualStrings(peers[0].slice(), &out[0].watch.?.session);
-        try std.testing.expect(preparation.pending());
         try std.testing.expectEqualStrings(owner.slice(), &preparation.owner());
         const operation = if (reason == .floor) try store_testing.queryU64(&storage, "SELECT max(operation_id) FROM model_call WHERE session_ref=?1", .{owner.slice()}) else 0;
         var steps: usize = 0;

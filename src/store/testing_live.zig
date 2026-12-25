@@ -197,15 +197,20 @@ pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admissio
             const width = @min(out.len, Store.AdmissionUnit.limit);
             try surveyStale(allocator, storage, width);
             const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else try storage.pickTurn(.model);
-            var borrowed: Borrowed = undefined;
-            try borrowed.init(allocator, lane);
-            defer borrowed.deinit();
-            const done = (try borrowed.run(.{ .admit = .{ .kind = kind, .preparation = preparation, .width = width, .first = start, .faults = faults } })).?.admission;
-            for (done.saved) |saved| lane.finishAttempt(.of(saved.permit.binding), null);
-            const count = try done.result;
-            @memcpy(out[0..count], done.saved);
+            var fallback = false;
+            const count = admitted: {
+                var borrowed: Borrowed = undefined;
+                try borrowed.init(allocator, lane);
+                defer borrowed.deinit();
+                const done = (try borrowed.run(.{ .admit = .{ .kind = kind, .preparation = preparation, .width = width, .first = start, .faults = faults } })).?.admission;
+                for (done.saved) |saved| lane.finishAttempt(.of(saved.permit.binding), null);
+                const saved = try done.result;
+                @memcpy(out[0..saved], done.saved);
+                fallback = done.fallback;
+                break :admitted saved;
+            };
             if (count != 0) try storage.markTurnServed(lane);
-            if (count != 0 or (!done.fallback and preparation.next() == .idle)) return count;
+            if (count != 0 or (!fallback and preparation.next() == .idle)) return count;
         },
     };
     return error.AdmissionDidNotSettle;
