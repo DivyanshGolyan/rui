@@ -644,14 +644,11 @@ pub fn Run(comptime T: type) type {
                 const next = T.step(r.t, &round, r.core.last) catch |err| return r.finish(err);
                 switch (next) {
                     .round => |at| r.send(at),
-                    .commit => if (T.commit == .none) unreachable else switch (round_order.ending(T.commit, .commit, .none)) {
-                        .commit => if (@FieldType(State, "edges") != void and r.core.edges != null) {
-                            r.core.writer.sendPass();
-                            r.waiting.on(.edges);
-                            r.delay.hold();
-                        } else r.sendCommit(),
-                        else => unreachable,
-                    },
+                    .commit => if (T.commit == .none) unreachable else if (@FieldType(State, "edges") != void and r.core.edges != null) {
+                        r.core.writer.sendPass();
+                        r.waiting.on(.edges);
+                        r.delay.hold();
+                    } else r.sendCommit(),
                     .done => |result| return r.finish(result),
                 }
             }
@@ -760,18 +757,8 @@ pub fn Run(comptime T: type) type {
         fn committed(r: *Self, committing: Error!void) Error!T.Result {
             const t = r.t;
             committing catch |err| {
-                const declined: ?T.Declined = if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0)
-                    declinedBy(T, err)
-                else
-                    null;
-                switch (round_order.ending(T.commit, .commit, if (declined != null) .declined else .other)) {
-                    .declined_abandon_then_answer => if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0) {
-                        r.decline = declined;
-                        return err;
-                    } else unreachable,
-                    .fail => return err,
-                    else => unreachable,
-                }
+                r.decline = declinedBy(T, err);
+                return err;
             };
             if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(r.core.writer.lane, announcement);
             return T.committed(t);
