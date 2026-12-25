@@ -547,7 +547,7 @@ pub const Hop = struct {
     pub fn send(lane: *Lane, input: commands.SendAgentMessage.Input, faults: core.Faults) !?commands.SendResult {
         var hop = sending(input, faults);
         const sender = hop.sendingSession();
-        if (!try lane.post(&hop.loan, &sender, .direct)) return null;
+        if (!try lane.offer(&hop.loan, &sender, .direct)) return null;
         return try hop.work.send.run.answer;
     }
 
