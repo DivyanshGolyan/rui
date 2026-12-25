@@ -4909,6 +4909,15 @@ pub const Lane = struct {
         lane.testing_driven = true;
     }
 
+    pub fn awaitUngroupedForTesting(lane: *Lane) void {
+        if (!lane.host.queue().groupedForTesting()) lane.awaitAnswers();
+    }
+
+    pub fn currentForTesting(lane: *Lane) bool {
+        lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);
+        return lane.current();
+    }
+
     pub fn returnedForTesting(lane: *Lane) void {
         if (lane.unit != null) return;
         lane.hand_edits.left(lane.engine.totalChanges());
