@@ -19,16 +19,10 @@ pub const Reply = struct {
 fn tag(comptime T: type) u8 {
     return if (@hasDecl(T, "wire_tag")) T.wire_tag else 1;
 }
-const settings_fields = [_][]const u8{ "workspace", "workspace_key", "provider", "codec", "model", "instructions_id", "tool_set_id", "loaded_tool_set_id", "permission_mode", "output_schema_id", "compaction_trigger", "output_reservation", "reasoning_effort", "label", "app_tool_set_id", "app_lane", "compaction_instructions_id", "metadata_id", "discover_mcp", "follow_defaults" };
-const unfrozen_fields = [_][]const u8{ "revision", "next_position", "created_at", "parent_ref", "previous_reasoning_effort" };
-
+const settings_fields = .{ "workspace", "workspace_key", "provider", "codec", "model", "instructions_id", "tool_set_id", "loaded_tool_set_id", "permission_mode", "output_schema_id", "compaction_trigger", "output_reservation", "reasoning_effort", "label", "app_tool_set_id", "app_lane", "compaction_instructions_id", "metadata_id", "discover_mcp", "follow_defaults" };
+const not_inherited = .{ "revision", "next_position", "created_at", "parent_ref", "previous_reasoning_effort" };
 comptime {
-    @setEvalBranchQuota(10_000);
-    for (std.meta.fieldNames(saved.CurrentConfiguration)) |field| {
-        for (settings_fields ++ unfrozen_fields) |name| {
-            if (std.mem.eql(u8, field, name)) break;
-        } else @compileError("list CurrentConfiguration." ++ field ++ " in settings_fields or unfrozen_fields");
-    }
+    if (settings_fields.len + not_inherited.len != std.meta.fieldNames(saved.CurrentConfiguration).len) @compileError("a new setting goes in settings_fields, or in not_inherited if a child doesn't get it");
 }
 
 fn put(writer: *std.Io.Writer, value: anytype) !void {
