@@ -7371,12 +7371,7 @@ test "a failed model admission releases its reservation and fences the Store and
         unit.stop();
         unit.detach();
     }
-    while (unit.discovering()) {
-        try std.testing.expect(try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } }));
-        try LaunchHost.finish(unit);
-        _ = try unit.completion().recovery;
-    }
-    try LaunchHost.survey(unit);
+    try LaunchHost.recoverAndSurvey(unit);
     var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
     fixture.parts.probes.hooks = .{ .failures = .initOne(.attempt_before_commit) };
     try std.testing.expect(try home.startAdmission(&native, .message, null));
@@ -7451,10 +7446,12 @@ test "while a call prepares, one admission queues every ready chat without a req
     const preparing_binding = try execution_state.custody.attach(preparing, &permit);
     run.slots.table.set(run.slots.at(preparing.index), .{ .model_preparing = .{ .token = preparing, .binding = preparing_binding } });
     try std.testing.expect(modelLaneBusy(&run, 0));
-    _ = try storage.dispatchWork(false, run.dispatchCapacity());
 
     var model_preparation: model_adapter.Preparation = undefined;
-    try admitQueued(&run, .message, &model_preparation);
+    const lanes = AdmissionLanes.reserveWidth(&run, 2);
+    var admissions: [2]store_module.AttemptAdmission = undefined;
+    for (&admissions) |*admission| admission.* = (try storage.admitNextModelAttempt(.{})).?;
+    lanes.settle(&run, &admissions, &model_preparation, .prepare);
     try std.testing.expectEqual(@as(usize, 3), run.slots.table.count(.model_preparing));
     try std.testing.expectEqual(run.slots.at(preparing.index), startedModel(&run, 0).?);
     var queued: [2]store_module.AttemptBinding = undefined;
@@ -8711,11 +8708,11 @@ test "MCP list freshness follows new turns on every lane and fences only on Stor
             return !run.execution.relist.?.listing();
         }
 
-        fn admit(host: *PendingOverflowFixture, kind: store_module.ModelAdmissionKind) !store_module.AttemptBinding {
+        fn admit(host: *PendingOverflowFixture, kind: execution_turn.Kind) !store_module.AttemptBinding {
             const run = &host.run;
             const workspace = host.work.value;
             const preparation = &workspace.lane0.model_preparation;
-            try admitQueued(run, kind, preparation);
+            try admitLive(run, workspace, kind);
             const slot = oldestLaneModel(run, lane_zero) orelse return error.ExpectedModel;
             const binding = slot.model_preparing.binding;
             if (!slot.model_preparing.queued) preparation.cancel();
@@ -8750,6 +8747,9 @@ test "MCP list freshness follows new turns on every lane and fences only on Stor
     var vtable = io.vtable.*;
     vtable.now = Dispatch.now;
     run.shared.io.vtable = &vtable;
+    var served: providers.Providers = .{};
+    try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .none });
+    run.settings.providers = &served;
     host.execution.relist = &owner;
     run.scratch_budget = host.budget();
     run.history_memos = try .reserve(run.slots.capacity(), host.path());
@@ -8808,7 +8808,6 @@ test "MCP list freshness follows new turns on every lane and fences only on Stor
             try testing.settleItemsForTesting(storage, &host.tmp, joined, &.{done}, "done");
         } else {
             _ = try reloadSession(storage, &host.tmp, io, "new-turn");
-            _ = try storage.dispatchWork(false, run.dispatchCapacity());
             const joined = try Dispatch.admit(host, .message);
             try std.testing.expectEqual(binding.turn_id, joined.turn_id);
             try std.testing.expectEqual(1, run.slots.status().preparing);
@@ -9418,6 +9417,15 @@ const LaunchHost = struct {
         try std.testing.expect(!unit.lost());
     }
 
+    fn recoverAndSurvey(unit: *store_module.LaneUnit) !void {
+        while (unit.discovering()) {
+            try std.testing.expect(try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } }));
+            try finish(unit);
+            _ = try unit.completion().recovery;
+        }
+        try survey(unit);
+    }
+
     fn survey(unit: *store_module.LaneUnit) !void {
         _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(3, true) } });
         while (!unit.advance()) unit.awaitForTesting();
@@ -9463,15 +9471,23 @@ fn runCoreCall(run: *Run) !void {
     }
 }
 
-fn admitQueued(run: *Run, kind: store_module.ModelAdmissionKind, preparation: *model_adapter.Preparation) !void {
-    var pending: store_module.ModelAdmissionPreparation = undefined;
-    pending.init();
-    defer pending.deinit();
-    var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
-    const lanes = AdmissionLanes.reserveWidth(run, admissions.len);
-    var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..lanes.width] };
-    _ = try run.shared.store.admitModelBatch(kind, .{}, null, &pending, &batch);
-    lanes.settle(run, batch.items(), preparation, .prepare);
+fn admitLive(run: *Run, workspace: *Workspace, kind: execution_turn.Kind) !void {
+    var home: Home = .{ .link = .{ .unit = .{ .lane = run.shared.store.bind() } }, .scratch = &workspace.lane0 };
+    const unit = &home.link.unit;
+    unit.attach(run.shared.lifecycle.dispatchSender());
+    defer {
+        unit.stop();
+        unit.detach();
+    }
+    try LaunchHost.recoverAndSurvey(unit);
+    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+    const preparation = if (kind == .tool_continuation) &home.continuations else &home.messages;
+    while (oldestLaneModel(run, lane_zero) == null) {
+        if (!unit.lane.current()) try LaunchHost.survey(unit);
+        try std.testing.expect(if (preparation.next() == .idle) try home.startAdmission(&native, kind, null) else try unit.submit(.{ .prepare = preparation }));
+        try LaunchHost.finish(unit);
+        try home.finish(&native, false);
+    }
 }
 
 fn reconcileControlsLive(run: *Run, workspace: *Workspace) !void {
@@ -9526,12 +9542,7 @@ test "a home with only future retries reserves no admission credit until one is 
         unit.stop();
         unit.detach();
     }
-    while (unit.discovering()) {
-        try std.testing.expect(try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } }));
-        try LaunchHost.finish(unit);
-        _ = try unit.completion().recovery;
-    }
-    try LaunchHost.survey(unit);
+    try LaunchHost.recoverAndSurvey(unit);
     var native: NativeTurn = .{ .run = &fixture.run, .workspace = fixture.work.value, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
     try std.testing.expect(unit.lane.current() and unit.lane.ready.set.retryWaiting());
     const now = native.unixMilliseconds().?;
