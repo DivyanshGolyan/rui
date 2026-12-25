@@ -787,7 +787,7 @@ test "model admission work excludes failed historical Operation population" {
 
             var measured: @This() = .{};
             const admitted = blk: {
-                storage.testing_head_oracle = false;
+                storage.testing_oracles = false;
                 c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, &measured);
                 defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
                 break :blk (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -856,7 +856,7 @@ test "model admission work excludes accepted compaction base history" {
             try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "");
             var measured: @This() = .{};
             const admitted = blk: {
-                storage.testing_head_oracle = false;
+                storage.testing_oracles = false;
                 c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, &measured);
                 defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
                 break :blk (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -953,7 +953,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
             try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "");
             var measured: @This() = .{};
             const admitted = blk: {
-                storage.testing_head_oracle = false;
+                storage.testing_oracles = false;
                 c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, &measured);
                 defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
                 break :blk (try storage.admitNextModelAttempt(.{}) orelse return error.MissingPressureAdmission).permit.binding;

@@ -2966,7 +2966,7 @@ test "model admission work stays bounded for one and sixteen Sessions with cover
             const preparation = mapped.value;
             preparation.init();
             defer preparation.deinit();
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             var work: [2]u64 = undefined;
             for ([_]usize{ 16, 1, 16 }, 0..) |width, pass| {
                 var out: [16]ModelOracle.Admission = undefined;
@@ -3073,7 +3073,7 @@ test "model projection work grows with new entries and ignores another Session's
                 const growing = try seed(&storage, &tmp, "growing", 2000, n);
                 const stats = store_testing.HistoryStats.analyzed;
                 try stats.apply(&storage);
-                storage.testing_head_oracle = false;
+                storage.testing_oracles = false;
                 const batch = try project(case, &storage, growing);
                 const single = try project(case, &storage, fixed);
                 if (n == 1) baseline = single;
@@ -3191,7 +3191,7 @@ test "model projection partitions one write across Sessions with prior turns and
                     try a.seed(&storage);
                     try b.seed(&storage);
                     try stats.apply(&storage);
-                    storage.testing_head_oracle = false;
+                    storage.testing_oracles = false;
                     const total = a.count + b.count;
                     const costs: Costs = .{
                         .captures = try MeasuredWrite(Probe.captures).measureRows(case, &storage, &.{
@@ -3281,7 +3281,7 @@ test "model admission work for pressure and effort stays within the history budg
                 "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?1) " ++
                 "SELECT i+100,?2,?3,1,1,100+2*i,i=?1,0,1,CASE WHEN i=?1 THEN 'compacted' ELSE 'answer' END,1,?4,10000 FROM seq", .{ n, first.turn_id, session.slice(), tool_set });
             try stats.apply(&storage);
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             const frontier = 100 + 2 * n;
             var row: model_admission_domain.Probe.pressure.Args.Row = .{ .session = id, .covered = frontier, .frontier = frontier, .results = frontier, .first = 1, .cutoff = 1, .uncovered = 0 };
             _ = try Pressure.measure(case, &storage, row);
@@ -4344,7 +4344,7 @@ test "a connection leaves out damaged chats instead of picking them forever, and
             const healthy = try configureTestSession(&storage, "healthy");
             try ModelOracle.submit(&storage, &tmp, healthy, "healthy-input", 9);
             _ = try storage.dispatchWork(false, .fromFree(2, true));
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             for (chats, sessions[0..chats.len]) |chat, session| try damage(&storage, session, chat);
             const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
             defer mapped.unmap();
@@ -4970,7 +4970,7 @@ test "one or two survivors after stopped admissions take bounded selection, impo
                 try std.testing.expectEqual(last, facts.?.last_queued.?.get());
                 try std.testing.expectEqual(8 * survivors, facts.?.message_bytes);
             }
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             costs[3] = try MeasuredWrite(model_admission_domain.bind_admissions).measureCount(case, &storage, .{ .session = id, .turn_id = initial.turn_id, .first_admission = survivor, .cutoff = last }, survivors);
             try std.testing.expectEqual(initial.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE admission_id=?1", .{survivor}));
             try std.testing.expectEqual(n, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{&id}));
@@ -5156,7 +5156,7 @@ test "a Session stop over damaged operation rows leaves the Store open" {
             const running = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try std.testing.expectEqualStrings(healthy.slice(), &running.session);
             try store_testing.handDelete(&storage, damage, .{damaged.slice()});
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             var stop = try shared_fixtures.completeSessionStop("damaged-stop", damaged.slice());
             const reply = storage.stopSession(&stop, .{});
             try std.testing.expect(!storage.isFenced());
@@ -5183,7 +5183,7 @@ test "a Turn renumbered past the newest keeps its chat out of admission instead 
             try store_testing.handDelete(&storage, "UPDATE turn SET turn_id=turn_id+1000 WHERE session_ref=?1", .{session.slice()});
             try submitTestMessage(&storage, &tmp, "second", "second", session.slice(), "second");
             storage.bindToRef(session.slice()).ready.distrust();
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             try std.testing.expectEqual(null, try storage.admitModelAttempt(.message, .{}));
             try std.testing.expect(!storage.isFenced());
         }

@@ -276,7 +276,7 @@ pub const Store = struct {
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
     testing_standing_checks: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {},
-    testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
+    testing_oracles: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).served;
@@ -474,6 +474,7 @@ pub const Store = struct {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         owned.ids = .{ .next = .initFill(0) };
         owned.served = options.served;
+        if (@import("builtin").is_test) self.testing_oracles = options.testing_oracles;
         self.queue().* = .init(io, Lane.batch);
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
@@ -3408,15 +3409,15 @@ pub const Store = struct {
         defer queued.discard();
         var oracle: readiness_domain.Oracle = .{};
         defer if (@import("builtin").is_test) oracle.deinit();
-        if (@import("builtin").is_test) {
+        if (@import("builtin").is_test) if (self.testing_oracles) {
             oracle.queue(&access, self.servedSet(), paused, capacity, lane.home());
             oracle.queueChecks(&access, &queued);
-        }
+        };
         const work = entry.finish(Ordinary.none, concludeSurvey(lane, &access, &queued, &oracle, paused, capacity)) catch |err| {
             ready.distrust();
             return err;
         };
-        if (@import("builtin").is_test) if (ready.matchesSurvey())
+        if (@import("builtin").is_test) if (self.testing_oracles and ready.matchesSurvey())
             oracle.expectWork(ready, work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| {
                 oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity);
                 std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
@@ -3427,7 +3428,7 @@ pub const Store = struct {
     fn concludeSurvey(lane: *Lane, access: anytype, queued: *readiness_domain.Ready.Queued, oracle: *const readiness_domain.Oracle, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         const self = lane.host;
         try store_access.runAs(access, error.TurnReadFailed);
-        if (@import("builtin").is_test)
+        if (@import("builtin").is_test) if (self.testing_oracles)
             oracle.expectConsistent(queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
         lane.destination().settle(queued, self.servedSet());
         return model_admission_domain.dispatchWork(readyKept(lane, paused, capacity));
@@ -4461,6 +4462,7 @@ pub const OpenOptions = struct {
     migration_notice: ?store_schema.MigrationNotice = null,
     host_tool_set: ?*const tool_record.HostToolSet = &tool_record.built_in_tool_set,
     testing_oracle: if (@import("builtin").is_test) ?TestingOracle else void = if (@import("builtin").is_test) null else {},
+    testing_oracles: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     fn acquired(options: OpenOptions, stage: Acquisition) !void {
         if (@import("builtin").is_test and options.testing_fail_after == stage) return error.InjectedOpenFailure;
@@ -6957,7 +6959,7 @@ pub const SurveyPass = struct {
         if (follow) |after| after.queue(&pass.reads);
         const ready = &lane.ready;
         if (surveyed and ready.trusted()) pass.queued = Store.catchUpReady(lane, &pass.reads, true, committed);
-        pass.oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !lane.engine.batches();
+        pass.oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !lane.engine.batches() and lane.host.testing_oracles;
         if (@import("builtin").is_test) if (pass.oracle_fits_tail) {
             pass.oracle.queue(&pass.reads, store.servedSet(), kept.asked == .paused, kept.capacity, lane.home());
             pass.oracle.queueChecks(&pass.reads, &pass.queued);

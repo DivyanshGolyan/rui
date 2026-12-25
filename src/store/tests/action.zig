@@ -4275,7 +4275,7 @@ test "a connection leaves out a chat whose message decline can never be saved, a
                 try settleTwoActionsForTesting(&storage, &tmp, binding, label ++ "-calls");
                 try submitTestMessage(&storage, &tmp, label ++ "-next", label ++ "-next", session.slice(), "new instructions");
             }
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             var wake = try DispatchWake.init();
             defer wake.deinit();
             var unit: LaneUnit = .{ .lane = &storage.lanes()[0] };
@@ -4319,7 +4319,7 @@ test "a call that names another chat starts for neither, and the other chat's ow
                     .{ .item_id = "item", .name = "bash", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = test_bash_arguments, .decoded_arguments = test_bash_decoded },
                 });
             }
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             const lane = &storage.lanes()[0];
             _ = try storage.dispatchWork(false, .fromFree(1, true));
             try store_testing.handDelete(&storage, "UPDATE action_operation SET session_ref=?2 WHERE session_ref=?1", .{ sessions[0].slice(), sessions[1].slice() });
@@ -4431,7 +4431,7 @@ test "a chat whose core call can never be settled is left out, and another chat'
                 });
                 if (write == .unavailable) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL)", .{binding.operation_id});
             }
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             var wake = try DispatchWake.init();
             defer wake.deinit();
             var unit: LaneUnit = .{ .lane = &storage.lanes()[0] };

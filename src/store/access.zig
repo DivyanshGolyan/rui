@@ -779,7 +779,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn sendRound(a: *Self) void {
-            if (@import("builtin").is_test) a.lane.host.testing_content_work.rounds += 1;
+            if (@import("builtin").is_test) a.lane.host.testing_content_work.rounds +|= 1;
             a.sendPass();
         }
 
@@ -1125,7 +1125,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn sendRaw(a: *Self, content_id: u64, offset: u64, length: usize) void {
             if (a.queued != 0) @panic("readRaw is a round of its own; run what is queued first");
             if (a.failure != null or length == 0) return;
-            if (@import("builtin").is_test) a.lane.host.testing_content_work.content_rounds += 1;
+            if (@import("builtin").is_test) a.lane.host.testing_content_work.content_rounds +|= 1;
             a.raw.on(.send);
             a.lane.engine.sendRaw(content_id, offset, length) catch |err| a.raw.on(.{ .fail = err });
         }
@@ -1239,7 +1239,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn sendCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) void {
             comptime std.debug.assert(transacts or mode == .single);
-            if (comptime @import("builtin").is_test) a.lane.host.testing_content_work.rounds += 1;
+            if (comptime @import("builtin").is_test) a.lane.host.testing_content_work.rounds +|= 1;
             if (comptime mode == .single) if (a.failure == null and a.queued != 1)
                 @panic("a single Access commits exactly one write");
             if (!a.transactional()) return a.sendShaped(writes, survey, .plain, follow);

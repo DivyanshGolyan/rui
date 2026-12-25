@@ -308,6 +308,7 @@ pub const Lifecycle = struct {
     drain_until_ns: std.atomic.Value(u64) = .init(0),
     homes_started: std.Io.Event = .unset,
     dispatch_wake: DispatchWake = .{},
+    testing_wait: if (@import("builtin").is_test) ?struct { context: *anyopaque, run: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     intake_wake: ?std.posix.fd_t = null,
     local_gate: store_module.Store.LaunchGate = .{},
     diagnostics: ?*HostDiagnostics = null,
@@ -570,6 +571,7 @@ pub const Lifecycle = struct {
     }
 
     pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32, waiting: []const *store_module.Store.WaitingLane) void {
+        if (comptime @import("builtin").is_test) if (self.testing_wait) |hook| if (waiting.len == 0) return hook.run(hook.context);
         store_module.Store.awaitDispatch(waiting, self.dispatch_wake.waitUntil(DispatchWake.afterMs(timeout_ms)));
     }
 

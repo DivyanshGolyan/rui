@@ -342,19 +342,34 @@ pub fn sentWire(io: std.Io, allocator: std.mem.Allocator, reply: *Reply) ![]u8 {
     var sockets: [2]c_int = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets) != 0) return error.SocketPairFailed;
     defer _ = std.c.close(sockets[1]);
-    defer _ = std.c.close(sockets[0]);
-    try sendReply(io, sockets[0], reply);
-    _ = socket_os.shutdown(sockets[0], std.c.SHUT.WR);
     var received: std.ArrayList(u8) = .empty;
     errdefer received.deinit(allocator);
+    var failure: ?anyerror = null;
+    const reader = std.Thread.spawn(.{}, receiveAll, .{ sockets[1], allocator, &received, &failure }) catch |err| {
+        _ = std.c.close(sockets[0]);
+        return err;
+    };
+    const sent = sendReply(io, sockets[0], reply);
+    _ = std.c.close(sockets[0]);
+    reader.join();
+    try sent;
+    if (failure) |err| return err;
+    return received.toOwnedSlice(allocator);
+}
+
+fn receiveAll(fd: c_int, allocator: std.mem.Allocator, received: *std.ArrayList(u8), failure: *?anyerror) void {
     var chunk: [4096]u8 = undefined;
     while (true) {
-        const count = std.c.read(sockets[1], &chunk, chunk.len);
-        if (count < 0) return error.ReadFailed;
-        if (count == 0) break;
-        try received.appendSlice(allocator, chunk[0..@intCast(count)]);
+        const count = std.c.read(fd, &chunk, chunk.len);
+        if (count == 0) return;
+        if (count < 0) {
+            failure.* = error.ReadFailed;
+            return;
+        }
+        received.appendSlice(allocator, chunk[0..@intCast(count)]) catch |err| {
+            failure.* = err;
+        };
     }
-    return received.toOwnedSlice(allocator);
 }
 
 pub fn bodyOf(wire: []const u8) []const u8 {

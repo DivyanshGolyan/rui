@@ -294,7 +294,7 @@ test "a due retry whose call contradicts itself is left out, and another chat's 
                 try storage.settleModelAttemptFailure(last, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = retry_policy.default_waits_ms } }, .{});
                 if (std.mem.eql(u8, name, "damaged")) try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{last.operation_id});
             }
-            storage.testing_head_oracle = false;
+            storage.testing_oracles = false;
             try store_testing.handDelete(&storage, damage, .{last.operation_id});
             const lane = &storage.lanes()[0];
             lane.ready.distrust();
