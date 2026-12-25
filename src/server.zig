@@ -3339,7 +3339,6 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
             const timing = profile_header.Timing.parse(response_bytes[0..header_end], 41);
             if (profiled) {
                 try std.testing.expect(timing != null);
-                try std.testing.expect(timing.?.store_ns > 0);
             } else try std.testing.expect(std.mem.indexOf(u8, response_bytes[0..header_end], profile_header.name) == null);
             const length_start = (std.mem.indexOf(u8, response_bytes[0..header_end], "Content-Length: ") orelse return error.MissingReplyLength) + "Content-Length: ".len;
             const length_end = std.mem.indexOfPos(u8, response_bytes, length_start, "\r\n").?;

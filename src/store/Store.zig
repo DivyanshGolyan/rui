@@ -5202,23 +5202,21 @@ pub const Lane = struct {
     }
 
     pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !void {
+        if (@import("builtin").is_test and dispatch == .direct and try lane.serveForTesting(client, session)) return;
         if (!try lane.offer(client, session, dispatch)) return error.MultiLaneDispatchUnavailable;
     }
 
     pub fn offer(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
-        if (@import("builtin").is_test and dispatch == .direct and !lane.host.queue().groupedForTesting()) {
-            if (try lane.serveForTesting(client, session)) {
-                try client.wait(lane.host.io);
-                return true;
-            }
-        }
+        if (@import("builtin").is_test and dispatch == .direct and !lane.host.queue().groupedForTesting() and try lane.serveForTesting(client, session)) return true;
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         try client.wait(lane.host.io);
         return true;
     }
 
     fn serveForTesting(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
-        return @import("testing_live.zig").serve(std.testing.allocator, lane, client, session);
+        if (!try @import("testing_live.zig").serve(std.testing.allocator, lane, client, session)) return false;
+        try client.wait(lane.host.io);
+        return true;
     }
 
     fn releasedForTesting(lane: *Lane) void {
