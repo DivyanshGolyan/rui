@@ -445,11 +445,11 @@ fn fixtureStatement(self: *Sqlite, comptime sql: [:0]const u8) !*c.sqlite3_stmt 
 }
 
 fn shippedStatic(self: *Sqlite, comptime sql: [:0]const u8) !*c.sqlite3_stmt {
-    return cachedStatic(self, comptime meter.shipped(sql));
+    return cachedStatic(self, meter.shipped(sql));
 }
 
 fn prepareShipped(database: *c.sqlite3, comptime sql: [:0]const u8) !*c.sqlite3_stmt {
-    return sqlite.prepare(database, comptime meter.shipped(sql));
+    return sqlite.prepare(database, meter.shipped(sql));
 }
 
 fn cachedStatic(self: *Sqlite, sql: [:0]const u8) !*c.sqlite3_stmt {
