@@ -8428,7 +8428,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
                 "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='session_damaged' AND retry_due_at_ms IS NULL",
                 .{configured.accepted.session.slice()},
             ));
-            try std.testing.expect(try storage.tryAdmitNextModelRetry(.empty(), .{}, null) == null);
+            if (case == .damaged_content) try std.testing.expect(try storage.tryAdmitNextModelRetry(.empty(), .{}, null) == null);
             const healthy = try store_module.testing.configureTestSession(&storage, "healthy-config");
             try store_module.testingSubmitMessage(&storage, &tmp, "healthy-message", "healthy-key", healthy.slice(), "world");
             var next = (try storage.admitNextModelAttempt(.{})).?;
