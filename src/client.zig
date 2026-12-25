@@ -242,9 +242,12 @@ pub const Requests = struct {
         const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
         var token_buffer: [protocol_reply.SessionToken.max_bytes]u8 = undefined;
-        try body.appendShape(protocol.observe_command_request.head, .{ paths.store_identity.slice(), key });
-        if (since) |token| try body.appendShape(protocol.observe_command_request.since, .{@as(?[]const u8, token.format(&token_buffer))});
-        try body.appendShape(protocol.observe_command_request.tail, .{});
+        const request = protocol.observe_command_request;
+        const store = paths.store_identity.slice();
+        if (since) |token|
+            try body.appendShape(request.all, .{ store, key, @as(?[]const u8, token.format(&token_buffer)) })
+        else
+            try body.appendShape(request.head ++ request.tail, .{ store, key });
         const reply = try sendSource(self, paths, "/v1/observe-command", .{}, body.len, null, body.slice(), instance, null, reply_buffer, until).get();
         return protocol_reply.ObservationReply.parse(reply, key, since);
     }
@@ -372,10 +375,11 @@ pub const Requests = struct {
         try self.check();
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
-        try body.appendShape(protocol.session_search_request.head, .{paths.store_identity.slice()});
+        const shape = protocol.session_search_request;
+        const store = paths.store_identity.slice();
         switch (request.*) {
-            .start => |start| try body.appendShape(protocol.session_search_request.start, .{ start.query.slice(), start.kinds, start.archive, @as(u64, start.limit) }),
-            .continue_from => |cursor| try body.appendShape(protocol.session_search_request.continuation, .{cursor.slice()}),
+            .start => |start| try body.appendShape(shape.all, .{ store, start.query.slice(), start.kinds, start.archive, @as(u64, start.limit) }),
+            .continue_from => |cursor| try body.appendShape(shape.head ++ shape.continuation, .{ store, cursor.slice() }),
         }
         var read = try openRead(self, &paths, "/v1/session-search", body.slice(), null);
         defer read.close(self.io);
@@ -395,11 +399,10 @@ pub const Requests = struct {
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
         var text: [session_list.archived_cursor_text_bytes]u8 = undefined;
-        try body.appendShape(protocol.list_sessions_request.head, .{ paths.store_identity.slice(), @as(?[]const u8, null) });
-        try body.appendShape(protocol.list_sessions_request.archive, .{protocol.SessionArchiveFilter.archived});
-        try body.appendShape(protocol.list_sessions_request.cursor, .{ @as(u64, 0), @as(u64, 0) });
-        try body.appendShape(protocol.list_sessions_request.window, .{ session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows) });
-        try body.appendShape(protocol.list_sessions_request.tail, .{});
+        const request = protocol.list_sessions_request;
+        try body.appendShape(request.head ++ request.archived_archive ++ request.cursor ++ request.window ++ request.tail, .{
+            paths.store_identity.slice(), @as(?[]const u8, null), @as(u64, 0), @as(u64, 0), session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows),
+        });
         var read = try openRead(self, &paths, "/v1/list-sessions", body.slice(), null);
         defer read.close(self.io);
         return readReportResponse(self.measured(&read.attempt), read.fd, sink, reply_buffer, null);
@@ -451,9 +454,12 @@ pub const Requests = struct {
         var resolved: platform.Paths = undefined;
         const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
-        try body.appendShape(protocol.activity_page_request.head, .{ paths.store_identity.slice(), session, cursor.end, cursor.position, cursor.ordinal, cursor.direction, cursor.kinds, cursor.limit });
-        if (cursor.view != .raw) try body.appendShape(protocol.activity_page_request.view, .{cursor.view});
-        try body.appendShape(protocol.activity_page_request.tail, .{});
+        const request = protocol.activity_page_request;
+        const page = .{ paths.store_identity.slice(), session, cursor.end, cursor.position, cursor.ordinal, cursor.direction, cursor.kinds, cursor.limit };
+        if (cursor.view == .raw)
+            try body.appendShape(request.head ++ request.tail, page)
+        else
+            try body.appendShape(request.head ++ request.view ++ request.tail, page ++ .{cursor.view});
         var read = try openRead(self, paths, "/v1/activity-page", body.slice(), null);
         defer read.close(self.io);
         const Sink = struct {
@@ -2087,18 +2093,15 @@ pub fn listSessionsFiltered(
 }
 
 fn appendListSessions(body: anytype, store: []const u8, workspace: ?[]const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor) !void {
-    try body.appendShape(protocol.list_sessions_request.head, .{ store, workspace });
-    try body.appendShape(protocol.list_sessions_request.archive, .{archive});
-    try body.appendShape(protocol.list_sessions_request.cursor, .{ cursor.after, cursor.ceiling });
+    const request = protocol.list_sessions_request;
+    const first = request.head ++ request.archive ++ request.cursor;
+    const listed = .{ store, workspace, archive, cursor.after, cursor.ceiling };
     var token: [protocol.SinceToken.max_bytes]u8 = undefined;
-    if (cursor.since) |since| {
-        try body.appendShape(protocol.list_sessions_request.since, .{since.format(&token)});
-        if (cursor.changed) |*changed| {
-            try body.appendShape(protocol.list_sessions_request.through, .{changed.through});
-            try body.appendShape(protocol.list_sessions_request.after_reference, .{@as([]const u8, &changed.after_reference)});
-        }
-    }
-    try body.appendShape(protocol.list_sessions_request.tail, .{});
+    const since = if (cursor.since) |since| since.format(&token) else return body.appendShape(first ++ request.tail, listed);
+    if (cursor.changed) |*changed|
+        try body.appendShape(request.all, listed ++ .{ since, changed.through, @as([]const u8, &changed.after_reference) })
+    else
+        try body.appendShape(first ++ request.since ++ request.tail, listed ++ .{since});
 }
 
 pub fn readActionArguments(
