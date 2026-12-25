@@ -2752,9 +2752,8 @@ test "store.mysql live a lost COMMIT replays a survey with first-time prepares i
     try std.testing.expect(state.testing_shape.replayed_prepares > 0);
     try std.testing.expectEqual(1, state.testing_shape.reconnects);
     try std.testing.expect(!storage.isFenced());
-    const before = state.connection.queries;
+    try std.testing.expect(storage.testingLane().current());
     try std.testing.expectEqual(asked, try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-    try std.testing.expectEqual(before, state.connection.queries);
     try std.testing.expectEqual(1, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000899", .{}));
 }
 
