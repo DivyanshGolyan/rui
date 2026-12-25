@@ -40,7 +40,7 @@ CODE_UNITS = frozenset({
 })
 HOST_UNITS = frozenset({
     "case_deadline", "policy_suite", "prepush", "prepush_red", "store_shards.LauncherTest", "unit_reach",
-    "fixture_user", "control_fixture", "loop_cost",
+    "stop_at_first_failure", "fixture_user", "control_fixture", "loop_cost",
 })
 VERIFY_UNITS = frozenset({
     "verify_rui", "verify_rui_build_here", "verify_rui_host_serve", "verify_rui_seed_fixture", "verify_rui_shots",
@@ -61,7 +61,7 @@ FIXTURE_TREE_UNITS = frozenset({
     "caller_errors.TrustedPending", "deep_modules_allowance", "docs_only", "flake_sources.FlakeSourcesTest",
     "pr_shape", "selection.AssertedTextSelectionTest", "selection.BinarySourceSelectionTest", "admission",
     "agent_hooks", "release.PlanTest", "case_deadline", "prepush", "prepush_red", "unit_reach",
-    "control_fixture", "verify_rui",
+    "control_fixture", "stop_at_first_failure", "verify_rui",
 })
 ALWAYS_RUN_CLASSES = (
     "test_caller_errors.CallerErrors", "test_flake_sources.SleepOrderingTest", "test_quarantine.ListTest",
