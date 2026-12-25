@@ -5604,15 +5604,18 @@ test "a read lost to the Host's transport or its fence loses the Host and keeps 
         const key: feed_window.Key = .{ .position = 41, .ordinal = 1 };
         held.self.toggleTool(key);
         try held.read(.{ .tool = (try held.self.nextRead(.allow_margin)).?.open.target }, Worker.fenced);
+        try std.testing.expectEqual(1, host.lost);
         host.stopped = false;
         held.self.toggleTool(key);
         const again = (try held.self.nextRead(.allow_margin)).?.open.target;
         try std.testing.expectEqual(key, again.tool.key);
         try std.testing.expect(again.tool.open);
         try held.read(.{ .tool = again }, Worker.fenced);
+        try std.testing.expectEqual(2, host.lost);
         host.stopped = false;
         held.self.revealActivity(key);
         try held.read(.{ .reveal = .{ .key = (try held.self.nextRead(.allow_margin)).?.reveal } }, Worker.fenced);
+        try std.testing.expectEqual(3, host.lost);
         try std.testing.expectEqual(Landing.unavailable, landing(&held.self, null));
         try std.testing.expect(try rowWith(held, "Activity target unavailable.") == null);
     }
@@ -5624,7 +5627,192 @@ test "a read lost to the Host's transport or its fence loses the Host and keeps 
     try std.testing.expectEqual(0, host.lost);
 }
 
-test "a history page or a copy that cannot be prepared says so and keeps the chat open" {
+test "reader failure provenance keeps transport loss separate from local copy failures, reachable or held" {
+    const Probe = struct {
+        const Mode = enum { read_disconnect, copy_disconnect, command_disconnect, temporary, sink, rename };
+        var mode: Mode = undefined;
+        var local_effects: usize = 0;
+        fn create(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
+            if (mode == .temporary and std.mem.startsWith(u8, path, ".rui-")) {
+                local_effects += 1;
+                return error.FileNotFound;
+            }
+            return std.testing.io.vtable.dirCreateFile(userdata, dir, path, options);
+        }
+        fn write(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+            if (mode == .sink) {
+                local_effects += 1;
+                return error.BrokenPipe;
+            }
+            return std.testing.io.vtable.fileWritePositional(userdata, file, header, data, splat, offset);
+        }
+        fn rename(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir, _: []const u8) std.Io.Dir.RenameError!void {
+            local_effects += 1;
+            return error.FileNotFound;
+        }
+        fn command(_: std.process.Init, read: client.ReadContext, store: []const u8, session: []const u8, _: []u8) !void {
+            const requests = read.requests();
+            try std.testing.expect(requests.cancellation != null);
+            _ = try requests.activityPage(.{ .selected = store }, session, .{});
+            return error.TestUnexpectedResult;
+        }
+    };
+    const Peer = struct {
+        mode: Probe.Mode,
+        listener: *std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        result: anyerror!void = {},
+        pages: usize = 0,
+        contents: usize = 0,
+        const answer = "answer";
+        fn run(self: *@This()) void {
+            self.result = self.serve();
+        }
+        fn request(self: *@This(), route: []const u8) !std.Io.net.Stream {
+            const stream = try self.listener.accept(std.testing.io);
+            errdefer stream.close(std.testing.io);
+            if (self.stopping.load(.acquire)) return error.Cancelled;
+            var bytes: [4096]u8 = undefined;
+            var used: usize = 0;
+            while (true) {
+                const count = try std.posix.read(stream.socket.handle, bytes[used..]);
+                if (count == 0) return error.UnexpectedEof;
+                used += count;
+                if (std.mem.indexOf(u8, bytes[0..used], "\r\n\r\n")) |end| {
+                    const start = std.mem.indexOf(u8, bytes[0..end], "Content-Length: ").? + "Content-Length: ".len;
+                    const finish = std.mem.indexOf(u8, bytes[start..end], "\r\n").? + start;
+                    if (used == end + 4 + try std.fmt.parseInt(usize, bytes[start..finish], 10)) break;
+                }
+            }
+            var prefix: [96]u8 = undefined;
+            try std.testing.expectStringStartsWith(bytes[0..used], try std.fmt.bufPrint(&prefix, "POST {s} HTTP/1.1\r\n", .{route}));
+            return stream;
+        }
+        fn reply(stream: std.Io.net.Stream, content_type: []const u8, length: usize, extra: []const u8, body: []const u8) !void {
+            var header: [512]u8 = undefined;
+            var writer = stream.writer(std.testing.io, &.{});
+            try writer.interface.writeAll(try std.fmt.bufPrint(&header, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{ content_type, length, extra }));
+            try writer.interface.writeAll(body);
+        }
+        fn serve(self: *@This()) !void {
+            {
+                const page = try self.request("/v1/activity-page");
+                defer page.close(std.testing.io);
+                self.pages += 1;
+                if (self.mode == .read_disconnect or self.mode == .command_disconnect) return;
+                var facts: protocol.ActivityFacts = .{ .end = 1, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
+                try facts.work.workspace.set("/");
+                facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = answer.len, .digest = protocol.contentDigest(answer) } } }, .final = true } } };
+                facts.count = 1;
+                var bytes: [4096]u8 = undefined;
+                var body = std.Io.Writer.fixed(&bytes);
+                try activity_reply.writePage(&body, &facts);
+                try reply(page, "application/json", body.buffered().len, "", body.buffered());
+            }
+            if (self.mode == .temporary) return;
+            const content = try self.request("/v1/activity-content");
+            defer content.close(std.testing.io);
+            self.contents += 1;
+            var extra: [128]u8 = undefined;
+            try reply(content, "application/octet-stream", answer.len, try std.fmt.bufPrint(&extra, "X-Rui-Content-Bytes: {d}\r\nX-Rui-Next-Offset: {d}\r\n", .{ answer.len, answer.len }), if (self.mode == .copy_disconnect) answer[0..1] else answer);
+        }
+    };
+    const Discovery = struct {
+        unavailable: bool = false,
+        losses: usize = 0,
+        fn held(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.unavailable;
+        }
+        fn lost(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.unavailable = true;
+            self.losses += 1;
+        }
+        fn start(_: *anyopaque, _: *vxfw.EventContext) !bool {
+            return error.TestUnexpectedResult;
+        }
+        fn notice(_: *anyopaque) ?vxfw.Widget {
+            return null;
+        }
+    };
+    const io = std.testing.io;
+    for (std.enums.values(Probe.Mode)) |mode| for ([_]bool{ false, true }) |already_unavailable| {
+        errdefer std.debug.print("mode={s}, already unavailable={}\n", .{ @tagName(mode), already_unavailable });
+        Probe.mode = mode;
+        Probe.local_effects = 0;
+        var fixture: ChromeFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const self = fixture.self;
+        var tmp = try @import("socket_fixture.zig").Directory.init();
+        defer tmp.cleanup();
+        const root = tmp.root[0..tmp.root_len];
+        var lease: ?@import("platform.zig").StoreLease = try .acquire(io, root);
+        defer if (lease) |*held| held.release();
+        try lease.?.prepareForServing(false);
+        const paths = lease.?.paths;
+        var endpoint = try host_endpoint.claim(io, try .init(std.fs.path.dirname(paths.socket.slice()).?));
+        defer endpoint.retire() catch @panic("unable to retire fixture endpoint");
+        var listener: ?std.Io.net.Server = try endpoint.listen(.{});
+        defer if (listener) |*server| server.deinit(io);
+        var peer: Peer = .{ .mode = mode, .listener = if (listener) |*server| server else undefined };
+        const thread: ?std.Thread = if (listener != null) try std.Thread.spawn(.{}, Peer.run, .{&peer}) else null;
+        var joined = false;
+        defer if (!joined and thread != null) {
+            peer.stopping.store(true, .release);
+            if ((std.Io.net.UnixAddress.init(paths.socket.slice()) catch unreachable).connect(io)) |wake| wake.close(io) else |_| {}
+            thread.?.join();
+        };
+        var vtable = io.vtable.*;
+        vtable.dirCreateFile = Probe.create;
+        vtable.fileWritePositional = Probe.write;
+        if (mode == .rename) vtable.dirRename = Probe.rename;
+        self.init.io = .{ .userdata = io.userdata, .vtable = &vtable };
+        self.store = root;
+        self.pace.cycle.cursor = .{ .position = 19 };
+        self.reading.opening.on(if (mode == .read_disconnect) .created else .draft);
+        _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
+        var discovery: Discovery = .{};
+        self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.always, .start = Discovery.start, .notice = Discovery.notice };
+        self.command = Probe.command;
+        self.inspection.update(.{ .chose = if (mode == .command_disconnect) .command else .{ .copy = if (mode == .temporary or mode == .rename) .file else .answer } });
+        const job = self.freeze(if (mode == .read_disconnect) self.activityRead() else .{ .inspection = if (mode == .command_disconnect) .{ .command = .{} } else .{ .copy_answer = self.inspection.kind().copy } });
+        try self.launch(job);
+        discovery.unavailable = already_unavailable;
+        try self.settleReader();
+        const transport = mode == .read_disconnect or mode == .copy_disconnect or mode == .command_disconnect;
+        try std.testing.expectEqual(if (transport) client.FailureOrigin.host_transport else .local, self.reader.result.failure_origin);
+        try std.testing.expectError(if (transport) error.TruncatedResponse else if (mode == .sink) error.BrokenPipe else error.FileNotFound, self.reader.result.outcome.?);
+        if (thread) |worker| worker.join();
+        joined = true;
+        try peer.result;
+        try std.testing.expectEqual(@as(usize, @intFromBool(transport)), discovery.losses);
+        try std.testing.expectEqual(already_unavailable or transport, self.hostHeld());
+        try std.testing.expectEqual(@as(usize, @intFromBool(!transport)), Probe.local_effects);
+        try std.testing.expectEqual(@as(usize, 1), peer.pages);
+        try std.testing.expectEqual(@as(usize, @intFromBool(mode != .read_disconnect and mode != .command_disconnect and mode != .temporary)), peer.contents);
+        try std.testing.expect(self.reader.thread == null and self.presence == .here);
+        try std.testing.expectEqual(mode == .read_disconnect, self.reading.opening.owing());
+        try std.testing.expectEqual(@as(u64, 19), self.pace.cycle.cursor.?.position);
+        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
+        if (transport) {
+            try std.testing.expect(self.notice.pending() == null);
+        } else {
+            try say_text.expect("! Copy unavailable.", self.notice.pending().?);
+            try self.afterInput(&fixture.ctx);
+            const rows = try fixture.rows();
+            for (rows) |line| {
+                if (std.mem.indexOf(u8, line, "Copy unavailable.") != null) break;
+            } else {
+                for (rows) |line| std.debug.print("{s}\n", .{line});
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+}
+
+test "a history page that cannot be prepared says so and keeps the chat open" {
     const Worker = struct {
         fn local(_: *anyopaque, _: *Task) !void {
             return error.AccessDenied;
@@ -5635,9 +5823,6 @@ test "a history page or a copy that cannot be prepared says so and keeps the cha
     held.size.width = 120;
     try held.read(readOf(&held.self, .fill), Worker.local);
     try std.testing.expect(try rowWith(held, "Messages unavailable; scroll to retry.") != null);
-    held.self.inspection.update(.{ .chose = .{ .copy = .file } });
-    try held.read(.{ .inspection = .{ .copy_answer = .file } }, Worker.local);
-    try std.testing.expect(try rowWith(held, "This directory is not writable.") != null);
     try std.testing.expect(held.left == null);
 }
 
