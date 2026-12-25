@@ -10,28 +10,9 @@ import astra_review
 HEAD = "a1b2c3d4e" + "0" * 31
 
 
-def row(reference, creator=None, archive_state="active"):
-    return {"reference": reference, "creator": creator, "archive_state": archive_state}
-
-
 class AstraReviewTest(unittest.TestCase):
-    def test_archives_the_chat_and_all_it_started(self):
-        cases = (
-            ("alone", [row("root"), row("other")], ["root"]),
-            ("helpers of helpers, listed before their creator",
-             [row("grandchild", "child"), row("child", "root"), row("root", "author"), row("author"),
-              row("sibling", "author")], ["grandchild", "child", "root"]),
-            ("through an archived helper",
-             [row("root"), row("child", "root", "archived"), row("grandchild", "child"),
-              row("leaving", "root", "archiving")], ["grandchild", "root"]),
-        )
-        for name, sessions, expected in cases:
-            with self.subTest(name):
-                self.assertEqual(astra_review.to_archive(sessions, "root"), expected)
-
     def review(self, failing=None):
         out, calls, at_archive = io.StringIO(), [], []
-        rows = [row("root"), row("child", "root")]
 
         def run(argv, *, input="", cwd=None):
             calls.append(argv)
@@ -45,8 +26,6 @@ class AstraReviewTest(unittest.TestCase):
                 return json.dumps({"context": {"session": "root", "key": "key-1"}})
             if "read-result" in argv:
                 return "Verdict: clean"
-            if "list" in argv:
-                return json.dumps({"sessions": rows, "next": None})
             if "archive" in argv:
                 at_archive.append(out.getvalue())
             return ""
@@ -67,8 +46,11 @@ class AstraReviewTest(unittest.TestCase):
         printed, archived, at_archive, error = self.review()
         self.assertIsNone(error)
         self.assertEqual(printed, "Verdict: clean\nroot\n")
-        self.assertEqual(archived, ["child", "root"])
+        self.assertEqual(archived, ["root"])
         self.assertEqual(at_archive[0], "Verdict: clean\n")
+
+    def test_the_reviewer_cannot_start_chats_of_its_own(self):
+        self.assertNotIn("start_agent", astra_review.TOOLS.split(","))
 
     def test_an_unread_result_leaves_every_chat_and_the_worktree(self):
         for failing in ("wait", "read-result"):
