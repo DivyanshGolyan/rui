@@ -18,7 +18,7 @@ pub const Kind = round_order.Kind;
 pub const Path = store_access.Path;
 pub const Commit = round_order.Commit;
 pub const Owner = store_access.Owner;
-pub const Cohort = store_access.Unit.Cohort;
+pub const Cohort = store_access.WriteOwners.Cohort;
 
 pub fn ownerOf(ref: []const u8) Owner {
     return if (ref.len == @sizeOf(store_access.Id)) .{ .session = ref[0..@sizeOf(store_access.Id)].* } else .host;
@@ -148,7 +148,7 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
                 if (core.writer.queued != 0) @panic("a Session scan routes a Session before it writes");
                 return ref.*;
             }
-            core.writer.unit.on(.{ .discovered = ref });
+            core.writer.owners.on(.{ .discovered = ref });
             if (scan == .routed) return null;
         }
 
@@ -468,7 +468,7 @@ fn ErrorsOf(comptime f: anytype) type {
     };
 }
 
-fn unitFor(comptime T: type, t: *const T) store_access.Unit {
+fn ownersFor(comptime T: type, t: *const T) store_access.WriteOwners {
     if (@hasDecl(T, "scans_sessions")) {
         if (@hasDecl(T, "owner") or @hasDecl(T, "cohort")) @compileError(@typeName(T) ++ " cannot combine a Session scan with a static owner");
         if (T.scans_sessions == .routed and !(@typeInfo(T.Result) == .@"union" and @hasField(T.Result, "routed"))) @compileError(@typeName(T) ++ " routes Sessions and must answer transition.Routed(...)");
@@ -553,7 +553,7 @@ pub fn Run(comptime T: type) type {
                 r.reader.initResumable(entry);
             }
             if (T.commit != .none) {
-                r.core.writer.initUnit(entry, unitFor(T, t));
+                r.core.writer.initOwners(entry, ownersFor(T, t));
                 if (comptime passOf(T) == .wide) {
                     if (!@hasDecl(T, "needsWidePass") or t.needsWidePass()) r.core.writer.reserveWidePass();
                 }
@@ -1341,7 +1341,7 @@ pub fn Plan(comptime T: type) type {
                 r.plan = entry.lane.reportScratch(Self);
                 r.plan.prepare(r.selected.len, r.extra orelse &r.plan.single);
                 for (r.selected.slice(), 0..) |index, i| r.plan.inputs[i] = r.inputs[index];
-                r.writer.initUnit(entry, .{ .cohort = .{ .context = r.plan, .holds = Self.holds } });
+                r.writer.initOwners(entry, .{ .cohort = .{ .context = r.plan, .holds = Self.holds } });
                 r.opened = true;
                 r.follow = .{};
                 for (r.plan.inputs) |*input| if (!entry.lane.homes(&input.session)) return r.failed(error.SessionOutsideLane);

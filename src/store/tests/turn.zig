@@ -5,7 +5,7 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const store_testing = @import("../testing.zig");
 const turn_domain = @import("../domain/turn.zig");
-const old_format = @import("../history.zig");
+const old_store = @import("../old_store.zig");
 const failure_report = @import("../../failure_report.zig");
 const TurnOutcome = turn_domain.TurnOutcome;
 const configureTestSession = store_testing.configureTestSession;
@@ -179,7 +179,7 @@ test "saved Turn outcomes read back as the outcome that closed the Turn" {
     }
 }
 
-fn failureLines98() old_format.Start {
+fn failureLines98() old_store.Start {
     return .{ .format = 98, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(200,X'0000000000000000000000000000000000000000000000000000000000000000',30,0,X'70726f76696465725f687474705f3430303a206261642072657175657374'),(201,X'0000000000000000000000000000000000000000000000000000000000000000',31,0,X'70726f76696465725f687474705f3430303a207472756e6361746564e280a6'),(202,X'0000000000000000000000000000000000000000000000000000000000000000',3,0,X'e280a6');" ++
             "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,continuation_operation_id) VALUES(3,'d8mv7p',1,1,1,'provider_http_400',200,20,1793781720,NULL),(4,'d8mv7p',1,1,1,'retry_exhausted',201,21,1793781720,NULL),(5,'d8mv7p',1,1,1,'ResourceExceeded',202,22,1793781720,NULL),(6,'d8mv7p',1,1,1,'retry_exhausted',NULL,23,1793781720,NULL),(7,'d8mv7p',1,1,1,'cancelled',NULL,24,1793781720,NULL);",
@@ -196,7 +196,7 @@ test "INS-22 the step to format 99 moves a saved failure line into the message, 
             defer tmp.cleanup();
             var storage: Store = undefined;
             const start = comptime failureLines98();
-            try old_format.openAt(case, &storage, &tmp, std.testing.io, &start);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             const Row = struct { turn: u64, message: ?[]const u8, cut: u64 };
             const rows = [_]Row{
