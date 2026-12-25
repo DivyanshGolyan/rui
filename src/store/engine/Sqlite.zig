@@ -5,6 +5,7 @@ const content_string = @import("../../content_string.zig");
 const change_ring = @import("../../change_ring.zig");
 const engine = @import("../engine.zig");
 const rsql = @import("../rsql.zig");
+const meter = @import("../work_meter.zig");
 const store_schema = @import("../schema.zig");
 const sqlite = @import("../sqlite.zig");
 const api = @import("../../session_search.zig");
@@ -544,9 +545,9 @@ const Corpus = struct {
     fn register(self: *Sqlite, session: []const u8, position: u64, kind: api.Kind) !void {
         std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
         std.debug.assert(kind != .label);
-        const stmt = try self.cachedStatic("INSERT INTO corpus_publication(key,session_ref,position,kind) " ++
+        const stmt = try self.cachedStatic(meter.shipped("INSERT INTO corpus_publication(key,session_ref,position,kind) " ++
             "SELECT 1+max(coalesce(corpus_indexed,0)+(coalesce(corpus_field,0)!=0 OR coalesce(corpus_byte_offset,0)!=0 OR coalesce(corpus_chunk,0)!=0 OR coalesce(corpus_skipping,0)!=0),coalesce((" ++ latest_key ++ "),0)),?1,?2,?3 FROM store WHERE slot=1 " ++
-            "ON CONFLICT(session_ref,position) DO UPDATE SET key=excluded.key,kind=excluded.kind");
+            "ON CONFLICT(session_ref,position) DO UPDATE SET key=excluded.key,kind=excluded.kind"));
         defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
         try sqlite.bindU64(stmt, 2, position);
@@ -563,7 +564,7 @@ const Corpus = struct {
     };
 
     fn checkpoint(self: *Sqlite) !Checkpoint {
-        const stmt = try self.cachedStatic("SELECT corpus_generation,corpus_indexed,corpus_initial,coalesce((" ++ latest_key ++ "),0),corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping,store_id FROM store WHERE slot=1");
+        const stmt = try self.cachedStatic(meter.shipped("SELECT corpus_generation,corpus_indexed,corpus_initial,coalesce((" ++ latest_key ++ "),0),corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping,store_id FROM store WHERE slot=1"));
         defer sqlite.resetCached(stmt);
         if (!try row(stmt)) return error.CorruptStore;
         var result: Checkpoint = .{ .generation = .{}, .indexed = c.sqlite3_column_int64(stmt, 1), .initial = c.sqlite3_column_int64(stmt, 2), .latest = c.sqlite3_column_int64(stmt, 3), .progress = .{
@@ -807,7 +808,7 @@ const Corpus = struct {
     const Candidate = struct { key: i64, linked: bool };
 
     fn newest(db: *c.sqlite3, query: []const u8, before: i64) !?Candidate {
-        const stmt = try sqlite.prepare(db, "SELECT rowid,linked IS NOT NULL FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 1");
+        const stmt = try sqlite.prepare(db, meter.shipped("SELECT rowid,linked IS NOT NULL FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 1"));
         defer _ = c.sqlite3_finalize(stmt);
         try sqlite.bindText(stmt, 1, query);
         try sqlite.bindI64(stmt, 2, before * stride);
@@ -816,8 +817,8 @@ const Corpus = struct {
     }
 
     fn metadata(self: *Sqlite, first: i64, last: i64) !?Publication {
-        const stmt = try self.cachedStatic("SELECT s.session_ref,s.label,p.position,s.archive_seq IS NOT NULL,p.key,p.kind " ++
-            "FROM corpus_publication p LEFT JOIN session s USING(session_ref) WHERE p.key BETWEEN ?1 AND ?2 ORDER BY p.key LIMIT 1");
+        const stmt = try self.cachedStatic(meter.shipped("SELECT s.session_ref,s.label,p.position,s.archive_seq IS NOT NULL,p.key,p.kind " ++
+            "FROM corpus_publication p LEFT JOIN session s USING(session_ref) WHERE p.key BETWEEN ?1 AND ?2 ORDER BY p.key LIMIT 1"));
         defer sqlite.resetCached(stmt);
         try sqlite.bindI64(stmt, 1, first);
         try sqlite.bindI64(stmt, 2, last);
@@ -876,7 +877,7 @@ const Corpus = struct {
     }
 
     fn witness(db: *c.sqlite3, key: i64, word: search_cursor.Term, words: []const search_cursor.Term, out: *api.Witness) !bool {
-        const stmt = try sqlite.prepare(db, "SELECT body,field,part,byte_offset FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid>=?2 AND rowid<?3 ORDER BY rowid LIMIT 1");
+        const stmt = try sqlite.prepare(db, meter.shipped("SELECT body,field,part,byte_offset FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid>=?2 AND rowid<?3 ORDER BY rowid LIMIT 1"));
         defer _ = c.sqlite3_finalize(stmt);
         var query_buffer: [max_match_query_bytes]u8 = undefined;
         try sqlite.bindText(stmt, 1, try matchQuery(&query_buffer, word, false));

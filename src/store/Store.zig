@@ -6726,7 +6726,7 @@ pub const BatchExecutor = struct {
             const Ceiling = IdentityCeiling(column);
             const statement = try lane.engine.statementFor(Ceiling, false);
             defer lane.engine.endStatement(statement);
-            if (@import("builtin").is_test) _ = @import("work_meter.zig").Inventory(Ceiling.text);
+            if (@import("builtin").is_test) _ = @import("work_meter.zig").Inventory(Ceiling.text, Ceiling.sql);
             const before = if (@import("builtin").is_test) try lane.engine.startMeter(statement) else 0;
             if (!(lane.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
             var row: Ceiling.Row = undefined;

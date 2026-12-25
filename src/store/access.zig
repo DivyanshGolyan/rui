@@ -1570,7 +1570,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn queueStatement(a: *Self, comptime S: type, args: anytype, runner: Runner, target: @FieldType(Queued, "target")) bool {
-            if (@import("builtin").is_test) _ = @import("work_meter.zig").Inventory(S.text);
+            if (@import("builtin").is_test) {
+                const meter = @import("work_meter.zig");
+                _ = meter.Inventory(S.text, if (@TypeOf(args.*) != S.Args) rsql.sqliteOne(S).? else S.sql);
+                _ = meter.Inventory("", @import("schema.zig").ddl(.sqlite));
+                _ = meter.Inventory("", @import("schema.zig").ddl(.mysql));
+            }
             if (comptime path == .loop and !@import("builtin").is_test) if (comptime rsql.loopError(S)) |message| @compileError(message);
             if (comptime S.kind == .write) a.checkOwners(S, args);
             a.ensureOpen();

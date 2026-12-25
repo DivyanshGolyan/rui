@@ -539,6 +539,15 @@ pub fn build(b: *std.Build) void {
     fast_integrations.step.dependOn(&units.signal_stack_probe.step);
     fast_integrations.step.dependOn(&units.run_os_tests.step);
     check_step.dependOn(&fast_integrations.step);
+    if (units.native_binaries.len == 2 and target.result.os.tag == .linux) {
+        const unread_schema = b.addSystemCommand(&.{ "python3", "-B" });
+        unread_schema.addFileArg(b.path("tests/ci/unread_schema.py"));
+        unread_schema.addFileArg(release_safe);
+        unread_schema.addFileArg(ci.path(units.native_binaries[1]));
+        unread_schema.has_side_effects = true;
+        for ([_][]const u8{ "test-store", "test" }) |gate| b.top_level_steps.get(gate).?.step.dependOn(&unread_schema.step);
+        check_step.dependOn(&unread_schema.step);
+    }
     const host_memory_step = b.step(
         "host-memory",
         "Fail when an agent waiting on the model costs the Host more than its per-agent memory budget (Linux only; -Drui-under-test=<rui> measures that executable)",

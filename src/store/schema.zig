@@ -1314,7 +1314,7 @@ fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch
             return validateObjects(database, created_form, true);
         };
     };
-    const statement = try sqlite.prepare(database, "SELECT format,store_id,store_selector FROM store WHERE slot=1");
+    const statement = try sqlite.prepare(database, @import("work_meter.zig").shipped("SELECT format,store_id,store_selector FROM store WHERE slot=1"));
     defer _ = c.sqlite3_finalize(statement);
     const row: ?schema_catalog.StoreRow = if (c.sqlite3_step(statement) != c.SQLITE_ROW) null else .{
         .format = if (c.sqlite3_column_type(statement, 0) == c.SQLITE_INTEGER) c.sqlite3_column_int64(statement, 0) else null,
