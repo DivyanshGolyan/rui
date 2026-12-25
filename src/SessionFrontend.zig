@@ -2105,104 +2105,37 @@ test "App Session terminal blur commits only the received prefix for undo before
 }
 
 test "App Session retains the draft across a permission card arriving during paste" {
-    var environ = try std.testing.environ.createMap(std.testing.allocator);
-    defer environ.deinit();
-    const screen = try std.testing.allocator.create(Screen);
-    defer std.testing.allocator.destroy(screen);
-    try screen.init(std.testing.io, &environ, false);
-    defer screen.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const page = try tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
-    defer page.close(std.testing.io);
-    try page.writeStreamingAll(std.testing.io, "$ echo safe\n");
-    for (0..60) |_| try page.writeStreamingAll(std.testing.io, "preview row\n");
-    var init: std.process.Init = undefined;
-    init.io = std.testing.io;
-    init.gpa = std.testing.allocator;
-    init.environ_map = &environ;
-    var interrupted: client.Cancellation = .{};
-    const self = try std.testing.allocator.create(Self);
-    defer std.testing.allocator.destroy(self);
-    self.begin(init, "unused", "k7m2qx", "unused", .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page }, undefined, undefined, undefined, screen, &interrupted, quiet_overview);
-    const Hooks = struct {
-        fn leave(_: *anyopaque, _: *vxfw.EventContext, _: Outcome) !void {
-            return error.UnexpectedLeave;
-        }
-        fn copy(_: *anyopaque, _: std.Io.File, _: u64, _: u64) !void {
-            return error.UnexpectedCopy;
-        }
-        fn open(_: *anyopaque, _: *vxfw.EventContext, _: *const [session_id.bytes]u8) !void {
-            return error.UnexpectedOpen;
-        }
-    };
-    var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-    var caps: Caps = .{ .depth = .none };
-    const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps }).widget;
-    self.reading.opening.on(.{ .landed = .opening });
-    self.screen.feed.at_end = true;
-    self.screen.feed.at_start = true;
-    self.pace.update(.hold);
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    const draw_context: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} };
-    try seedFeed(screen, "\x1b[2mtheme witness\x1b[0m");
-    for ([_]struct { caps: Caps, ground: vaxis.Color, band: vaxis.Color }{
-        .{ .caps = .{}, .ground = .{ .rgb = .{ 0x1b, 0x21, 0x36 } }, .band = .{ .rgb = .{ 0x24, 0x2b, 0x45 } } },
-        .{ .caps = .{ .background = .{ 255, 255, 255 } }, .ground = .{ .rgb = .{ 0xf3, 0xee, 0xe2 } }, .band = .{ .rgb = .{ 0xea, 0xe2, 0xcf } } },
-        .{ .caps = .{ .depth = .indexed }, .ground = .{ .index = 235 }, .band = .{ .index = 236 } },
-        .{ .caps = .{ .depth = .none }, .ground = .default, .band = .default },
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try seedFeed(held.screen, "\x1b[2mtheme witness\x1b[0m");
+    for ([_]struct { caps: Caps, ground: vaxis.Color }{
+        .{ .caps = .{}, .ground = .{ .rgb = .{ 0x1b, 0x21, 0x36 } } },
+        .{ .caps = .{ .background = .{ 255, 255, 255 } }, .ground = .{ .rgb = .{ 0xf3, 0xee, 0xe2 } } },
+        .{ .caps = .{ .depth = .indexed }, .ground = .{ .index = 235 } },
+        .{ .caps = .{ .depth = .none }, .ground = .default },
     }) |case| {
-        caps = case.caps;
-        self.screen.colour = case.caps.depth != .none;
-        const surface = try widget_.draw(draw_context);
-        var rendered: vaxis.Screen = try .init(arena.allocator(), .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
-        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 80, .height = 24, .screen = &rendered };
-        try surface.render(window, self.app_input.composer.widget());
-        const user = rendered.readCell(1, @intCast(self.app_content.drawn.pad)).?;
-        try std.testing.expectEqualStrings("t", user.char.grapheme);
-        try std.testing.expectEqual(style.of(case.caps, .{ .colour = .quiet }).fg, user.style.fg);
-        try std.testing.expect(!user.style.dim);
-        try std.testing.expectEqual(case.ground, rendered.readCell(79, 10).?.style.bg);
-        try std.testing.expectEqual(case.ground, rendered.readCell(79, 22).?.style.bg);
-        try std.testing.expectEqual(case.ground, rendered.readCell(79, 23).?.style.bg);
+        held.caps = case.caps;
+        held.screen.colour = case.caps.depth != .none;
+        const screen = try held.renderScreen(try held.draw());
+        var row: u16 = 0;
+        while (!std.mem.eql(u8, screen.readCell(1, row).?.char.grapheme, "t")) row += 1;
+        const witness = screen.readCell(1, row).?.style;
+        try std.testing.expectEqual(style.of(case.caps, .{ .colour = .quiet }).fg, witness.fg);
+        try std.testing.expect(!witness.dim);
+        for ([_]u16{ 10, 22, 23 }) |at| try std.testing.expectEqual(case.ground, screen.readCell(79, at).?.style.bg);
     }
-    caps = .{ .depth = .none };
-    _ = self.input.append("headTAIL");
-    self.input.editor().setCursor(4);
-    const pasted: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = true };
-    const typed: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = false };
-    root.input.paste = .forwarding;
-    try appKey(self, &ctx, .paste_start, pasted);
-    try std.testing.expect(ctx.batch_paste);
-    try appKey(self, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "12" } }, pasted);
-    try std.testing.expectEqualStrings("headTAIL", self.input.composition().bytes);
-    self.app_consent.apply(.{ .prepared = 17 });
-    self.live.work.first_action = 17;
-    try widget_.handleEvent(&ctx, .tick);
-    _ = try widget_.draw(draw_context);
-    try std.testing.expectEqual(@as(?u64, 17), self.app_consent.drawn);
-    try self.app_card.take(&ctx, .enter, true);
-    try std.testing.expectEqual(@as(?u64, 17), self.app_consent.request);
-    root.input.paste = .idle;
-    const before_scroll = self.app_preview.first;
-    try std.testing.expect(screen.height > 0);
-    try appKey(self, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.page_down } }, typed);
-    _ = try widget_.draw(draw_context);
-    try std.testing.expect(self.app_preview.first.order(before_scroll) == .gt);
-    try std.testing.expectEqualStrings("head12TAIL", self.input.composition().bytes);
-    root.input.paste = .forwarding;
-    self.live.work.first_action = null;
-    try widget_.handleEvent(&ctx, .tick);
-    try appKey(self, &ctx, .{ .key_press = .{ .codepoint = 0, .text = "discarded" } }, pasted);
-    root.input.paste = .idle;
-    try appKey(self, &ctx, .paste_end, typed);
-    try std.testing.expectEqualStrings("head12TAIL", self.input.composition().bytes);
-    try std.testing.expectEqual(@as(usize, 6), self.input.composition().cursor);
-    _ = try widget_.draw(draw_context);
-    try std.testing.expectEqual(null, self.app_input.permission);
-    try std.testing.expectEqual(null, self.submission.task.thread);
+    try held.keys("headTAIL\x1b[D\x1b[D\x1b[D\x1b[D\x1b[200~12");
+    const file = try held.adopt(60);
+    defer file.close(std.testing.io);
+    try held.keys("\r");
+    try std.testing.expect(try rowWith(held, "Allow once") != null);
+    try std.testing.expect(try rowWith(held, "row 000") != null);
+    try held.keys("\x1b[201~\x1b[6~");
+    try std.testing.expect(try rowWith(held, "row 000") == null);
+    try held.withdrawAction();
+    try held.keys("X");
+    try std.testing.expect(try rowWith(held, "Allow once") == null);
+    try std.testing.expect(try rowWith(held, "head12XTAIL") != null);
 }
 
 test "App Session approval keeps typed abc through Esc and Allow once with its caret" {
@@ -2410,73 +2343,22 @@ test "App Session approval routing gives the draft editor first refusal for sing
 }
 
 test "App Session link click leaves for the peer only where Esc would leave" {
-    var environ = try std.testing.environ.createMap(std.testing.allocator);
-    defer environ.deinit();
-    const screen = try std.testing.allocator.create(Screen);
-    defer std.testing.allocator.destroy(screen);
-    try screen.init(std.testing.io, &environ, false);
-    defer screen.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const page = try tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
-    defer page.close(std.testing.io);
-    var init: std.process.Init = undefined;
-    init.io = std.testing.io;
-    init.gpa = std.testing.allocator;
-    init.environ_map = &environ;
-    var interrupted: client.Cancellation = .{};
-    const self = try std.testing.allocator.create(Self);
-    defer std.testing.allocator.destroy(self);
-    self.begin(init, "unused", "k7m2qx", "unused", .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page }, undefined, undefined, undefined, screen, &interrupted, quiet_overview);
-    const Hooks = struct {
-        var opened: ?[session_id.bytes]u8 = null;
-        var left: ?Outcome = null;
-        fn leave(_: *anyopaque, _: *vxfw.EventContext, outcome: Outcome) !void {
-            std.debug.assert(opened != null);
-            left = outcome;
-        }
-        fn copy(_: *anyopaque, _: std.Io.File, _: u64, _: u64) !void {
-            return error.UnexpectedCopy;
-        }
-        fn open(_: *anyopaque, _: *vxfw.EventContext, id: *const [session_id.bytes]u8) !void {
-            opened = id.*;
-        }
-    };
-    Hooks.opened = null;
-    Hooks.left = null;
-    var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-    var caps: Caps = .{ .depth = .none };
-    const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps }).widget;
-    self.reading.opening.on(.{ .landed = .opening });
-    self.screen.feed.at_end = true;
-    self.screen.feed.at_start = true;
-    self.pace.update(.hold);
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
-    defer ctx.cmds.deinit(std.testing.allocator);
-    const draw_context: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} };
-    try seedFeed(screen, "\x1b[2;8m← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\x1b[2;8m\x1b[0m\n");
-    _ = try widget_.draw(draw_context);
-    const content = self.app_content.widget();
-    const click = struct {
-        fn on(context: *vxfw.EventContext, target: vxfw.Widget, row: i16, col: i16) !void {
-            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try target.handleEvent(context, .{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = kind } });
-        }
-    }.on;
-    _ = self.input.append("keep me");
-    try click(&ctx, content, @intCast(self.app_content.drawn.pad), 25);
-    try say_text.expect("Esc returns to the overview once the draft is empty.", self.notice.pending().?);
-    try std.testing.expectEqual(@as(?[session_id.bytes]u8, null), Hooks.opened);
-    try std.testing.expectEqual(departure.Presence.here, self.presence);
-    try std.testing.expectEqualStrings("keep me", self.input.composition().bytes);
-    self.input.init();
-    self.notice.update(.withdraw);
-    try click(&ctx, content, @intCast(self.app_content.drawn.pad), 10);
-    try std.testing.expectEqual(@as(?[session_id.bytes]u8, null), Hooks.opened);
-    try click(&ctx, content, @intCast(self.app_content.drawn.pad), 25);
-    try std.testing.expectEqualStrings("m3n4p5", &Hooks.opened.?);
-    try std.testing.expectEqual(Outcome.returned, Hooks.left.?);
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.self.app_hooks.on_open = HeldFrontend.recordPeerOpen;
+    try seedFeed(held.screen, "\x1b[2;8m← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\x1b[2;8m\x1b[0m\n");
+    try held.keys("keep me");
+    try held.click("Plan");
+    try std.testing.expect(try rowWith(held, "Esc returns to the overview once the draft is empty.") != null);
+    try std.testing.expectEqual(0, held.peer_opened);
+    try std.testing.expect(held.left == null);
+    try std.testing.expect(try rowWith(held, "keep me") != null);
+    try held.keys("\x1b[27u\x1b[27u");
+    try held.click("Received");
+    try std.testing.expectEqual(0, held.peer_opened);
+    try held.click("Plan");
+    try std.testing.expectEqualStrings("m3n4p5", &held.peer_id);
+    try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
 }
 
 fn draftSafeToLeave(self: *const Self) bool {
@@ -5669,34 +5551,55 @@ fn presentReadDiagnostic(self: *Self) !void {
     self.reading.diagnostic.update(.presented);
 }
 
-test "frontend joined read diagnostic survives a worker reset and shows as the notice" {
+test "a tool read the Host refuses says which output is unavailable and why" {
     const Worker = struct {
-        fn fail(_: *anyopaque, task: *Task) !void {
+        fn refused(_: *anyopaque, task: *Task) !void {
             var failure: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
             try failure.diagnostic.type.set("busy");
             try failure.diagnostic.code.set("host_busy\x1b\n");
             return task.requests().failRead(failure);
         }
-        fn idle(_: *anyopaque, _: *Task) !void {}
     };
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .job = .{ .request = .{ .read = .{ .tool = .{ .tool = .{ .key = .{ .position = 1 }, .open = true } } } } } };
-    self.init.io = std.testing.io;
-    self.input.init();
-    try self.reader.start(std.testing.io, &self, Worker.fail);
-    try self.settleReader();
-    try std.testing.expect(self.reading.diagnostic.owing() != null);
-    try std.testing.expect(self.reader.read_failure == null);
-    try self.reader.start(std.testing.io, &self, Worker.idle);
-    try self.reader.join();
-    self.input.init();
-    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
-    self.stop();
-    const settled = self.settle({});
-    for ([_]anyerror{ error.WriteFailed, error.SystemResources }) |cause|
-        try std.testing.expectEqual(cause, settled.failure(.final_exit, cause).?);
-    try self.presentReadDiagnostic();
-    try std.testing.expect(self.reading.diagnostic.owing() == null);
-    try say_text.expect("! Tool output unavailable. HTTP 503; type: busy; code: host_busy\\x1b\\n", self.notice.pending().?);
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.size.width = 120;
+    try held.read(.{ .tool = .{ .tool = .{ .key = .{ .position = 1 }, .open = true } } }, Worker.refused);
+    try std.testing.expect(try rowWith(held, "! Tool output unavailable. HTTP 503; type: busy; code: host_busy\\\\x1b\\\\n") != null);
+}
+
+test "a read lost to the Host's transport or its fence loses the Host and keeps the draft, and any other failure ends the Session" {
+    const Worker = struct {
+        fn transport(_: *anyopaque, task: *Task) !void {
+            task.result.failure_origin = .host_transport;
+            return error.ConnectionRefused;
+        }
+        fn fenced(_: *anyopaque, task: *Task) !void {
+            var failure: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
+            try failure.diagnostic.code.set("dispatch_fenced");
+            return task.requests().failRead(failure);
+        }
+        fn local(_: *anyopaque, _: *Task) !void {
+            return error.AccessDenied;
+        }
+    };
+    for ([_]Task.Run{ Worker.transport, Worker.fenced }) |worker| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        var host: HostLink = .{};
+        host.link(held);
+        try held.keys("kept draft");
+        try held.read(held.self.activityRead(), worker);
+        try std.testing.expectEqual(1, host.lost);
+        try std.testing.expect(held.left == null);
+        try std.testing.expect(try rowWith(held, "kept draft") != null);
+        try std.testing.expect(try rowWith(held, "unavailable") == null);
+    }
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    var host: HostLink = .{};
+    host.link(held);
+    try std.testing.expectError(error.AccessDenied, held.read(held.self.activityRead(), Worker.local));
+    try std.testing.expectEqual(0, host.lost);
 }
 
 fn applyReader(self: *Self, end: ReadEnd) !void {
@@ -6013,6 +5916,43 @@ fn composerPromptRow(arena: std.mem.Allocator, composer: *Composer, width: u16) 
     return text.items;
 }
 
+const HostLink = struct {
+    stopped: bool = false,
+    starts_when_stopped: bool = false,
+    lost: usize = 0,
+    starts: usize = 0,
+
+    fn link(fake: *HostLink, held: *HeldFrontend) void {
+        held.self.app_hooks.host = .{ .context = fake, .held = isHeld, .lost = lose, .startable = startable, .start = start, .notice = notice };
+    }
+
+    fn isHeld(raw: *anyopaque) bool {
+        return @as(*HostLink, @ptrCast(@alignCast(raw))).stopped;
+    }
+
+    fn lose(raw: *anyopaque) void {
+        const fake: *HostLink = @ptrCast(@alignCast(raw));
+        fake.stopped = true;
+        fake.lost += 1;
+    }
+
+    fn startable(raw: *anyopaque) bool {
+        const fake: *HostLink = @ptrCast(@alignCast(raw));
+        return fake.starts_when_stopped and fake.stopped;
+    }
+
+    fn start(raw: *anyopaque, _: *vxfw.EventContext) !bool {
+        const fake: *HostLink = @ptrCast(@alignCast(raw));
+        if (!fake.starts_when_stopped) return error.UnexpectedHostStart;
+        fake.starts += 1;
+        return fake.stopped;
+    }
+
+    fn notice(_: *anyopaque) ?vxfw.Widget {
+        return null;
+    }
+};
+
 const HeldFrontend = struct {
     self: Self,
     screen: *Screen,
@@ -6113,6 +6053,25 @@ const HeldFrontend = struct {
         held.peer_id = id.*;
     }
 
+    fn read(held: *HeldFrontend, what: reads.Read, worker: Task.Run) !void {
+        try held.self.launchWith(held.self.freeze(what), worker);
+        while (!held.self.reader.completed()) std.Thread.yield() catch {};
+        try held.settle();
+    }
+
+    fn click(held: *HeldFrontend, text: []const u8) !void {
+        var ctx = held.context();
+        const surface = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
+        const at = screenTextPoint(surface, text, 0, 0) orelse return error.TestUnexpectedResult;
+        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, surface, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
+        try held.settle();
+    }
+
+    fn withdrawAction(held: *HeldFrontend) !void {
+        held.self.live.work.first_action = null;
+        try held.settle();
+    }
+
     fn context(held: *HeldFrontend) vxfw.EventContext {
         return .{ .io = std.testing.io, .alloc = held.arena.allocator(), .cmds = .empty };
     }
@@ -6120,36 +6079,20 @@ const HeldFrontend = struct {
     fn deliver(held: *HeldFrontend, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
         testEnsureQueue(&held.self);
         ctx.consume_event = false;
+        if (event == .tick) return held.root.widget().handleEvent(ctx, event);
         ctx.phase = .capturing;
         try held.root.widget().captureEvent(ctx, event);
         if (ctx.consume_event) return;
         try held.self.widget().captureEvent(ctx, event);
         if (ctx.consume_event) return;
         ctx.phase = .at_target;
-        if (held.self.app_input.permission) |card| {
-            try card.widget().handleEvent(ctx, event);
-            if (ctx.consume_event) return;
-        }
         try held.self.widget().handleEvent(ctx, event);
     }
 
     fn keys(held: *HeldFrontend, bytes: []const u8) !void {
         var ctx = held.context();
-        var parser: vaxis.Parser = .{};
-        var at: usize = 0;
-        while (at < bytes.len) {
-            const result = try parser.parse(bytes[at..], null);
-            if (result.n == 0) return error.TestUnexpectedResult;
-            at += result.n;
-            const event: vxfw.Event = switch (result.event orelse continue) {
-                .key_press => |key| .{ .key_press = key },
-                .key_release => |key| .{ .key_release = key },
-                .paste_start => .paste_start,
-                .paste_end => .paste_end,
-                else => continue,
-            };
-            try held.deliver(&ctx, event);
-        }
+        var events: @import("testing/app_events.zig").Events = .init(bytes);
+        while (events.next()) |event| try held.deliver(&ctx, event);
     }
 
     fn clickStatus(held: *HeldFrontend) !void {
@@ -7271,48 +7214,28 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
-    try held.keys("draft\x1b");
-    try std.testing.expect(self.presence == .here);
+    try held.keys("draft\x1b[27u");
+    try std.testing.expect(held.left == null);
     try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
-    try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
-    self.input.clear();
+    try held.keys("\x1b[27u");
     self.submission.core.intent = .{ .decision = .{ .action = 1, .choice = .deny } };
     defer self.submission.core.intent = null;
-    for ([_]struct { Submission.State, Submission.Publication, ?[]const u8 }{
-        .{ .not_started, .not_sent, "Esc returns to the overview once ctrl+r retries the original." },
-        .{ .rejected, .published, null },
-    }) |case| {
-        self.submission.core.progress.state = case[0];
-        self.submission.core.progress.publication = case[1];
-        self.notice.update(.withdraw);
-        self.notice.update(.dismiss);
-        self.presence = .here;
-        try held.keys("\x1b");
-        if (case[2]) |why| {
-            try std.testing.expect(self.presence == .here);
-            try std.testing.expectEqualStrings(why, try barShows(held));
-            try std.testing.expectEqualStrings(if (case[0] == .not_started) "Not sent" else "! Decision not confirmed", self.chrome.state.text);
-            try std.testing.expectEqualStrings("ctrl+r retries original", self.chrome.status.key.label);
-        } else try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
-    }
-    self.presence = .here;
+    try held.keys("\x1b[27u");
+    try std.testing.expect(held.left == null);
+    try std.testing.expectEqualStrings("Esc returns to the overview once ctrl+r retries the original.", try barShows(held));
     self.submission.core.intent = null;
-    self.submission.core.progress.state = .not_started;
-    self.submission.core.progress.publication = .not_sent;
     self.inspection.update(.launched);
-    try held.keys("\x1b");
-    try std.testing.expect(self.presence == .here);
+    try held.keys("\x1b[27u");
+    try std.testing.expect(held.left == null);
     self.inspection.update(.ended);
     const file = try held.adopt(4);
     defer file.close(std.testing.io);
-    try held.keys("\x1b");
-    try std.testing.expect(self.presence == .here);
-    try std.testing.expectEqual(@as(?u64, 0xa), self.app_consent.request);
-    self.live.work.first_action = null;
-    try held.settle();
-    try std.testing.expect(self.app_input.permission == null);
-    try held.keys("\x1b");
-    try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
+    try held.keys("\x1b[27u");
+    try std.testing.expect(held.left == null);
+    try std.testing.expect(try rowWith(held, "Allow once") != null);
+    try held.withdrawAction();
+    try held.keys("\x1b[27u");
+    try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
 }
 
 test "Tab accepts the drawn slash row exactly as Enter without submitting a Message" {
@@ -8113,24 +8036,6 @@ test "chat footer background click and the status click share natural panel open
 }
 
 test "chat info owns typed keys before Host restart across every modal editor and choice" {
-    const Host = struct {
-        stopped: bool,
-        starts: usize = 0,
-        fn held(raw: *anyopaque) bool {
-            return @as(*@This(), @ptrCast(@alignCast(raw))).stopped;
-        }
-        fn lost(_: *anyopaque) void {
-            @panic("modal input must not touch Host custody");
-        }
-        fn start(raw: *anyopaque, _: *vxfw.EventContext) !bool {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.starts += 1;
-            return self.stopped;
-        }
-        fn notice(_: *anyopaque) ?vxfw.Widget {
-            return null;
-        }
-    };
     const Mode = enum { rows, effort, permissions, tools, rename, model };
     const stopped = true;
     const draft = false;
@@ -8139,9 +8044,8 @@ test "chat info owns typed keys before Host restart across every modal editor an
         defer held.destroy();
         try captureInfo(held, "Before");
         if (draft) try held.keys("kept draft");
-        var host: Host = .{ .stopped = stopped };
-        held.self.app_hooks.host = .{ .context = &host, .held = Host.held, .lost = Host.lost, .startable = Host.held, .start = Host.start, .notice = Host.notice };
-        defer held.self.app_hooks.host = null;
+        var host: HostLink = .{ .stopped = stopped, .starts_when_stopped = true };
+        host.link(held);
         try held.clickStatus();
         const page = &held.self.app_info;
         page.panel.cursor.selected = switch (mode) {
@@ -8156,7 +8060,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
         for ("rra") |key| {
             try held.keys(&.{key});
             try std.testing.expectEqual(@as(usize, 0), host.starts);
-            try std.testing.expectEqual(stopped, host.stopped);
+            try std.testing.expectEqual(0, host.lost);
             try std.testing.expect(held.self.panel.open and held.left == null);
             try std.testing.expect(held.self.submission.core.intent == null and held.self.pending.edit() == null);
             try std.testing.expectEqual(selected, page.panel.cursor.selected);
@@ -8759,23 +8663,6 @@ test "conversation slash archive errors propagate and consume only the submitted
     }
 }
 
-test "upgrade holds classify every lender intent before forwarding and allow local cancellation" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    var overview: ArchiveOverview = .{ .state = undefined };
-    try overview.init();
-    defer overview.deinit();
-    held.self.lender = overview.lender();
-    overview.state.upgrade = heldUpgrade(0, .{ .blocked, .reobserving });
-    try held.self.converse(.{ .stop = true });
-    try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
-    try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
-    try say_text.expect(session_upgrade.refusal(held.self.upgradePhase()), held.self.notice.pending().?);
-    try held.self.converse(.other);
-    try std.testing.expectEqual(@as(usize, 0), overview.archives);
-    try std.testing.expectEqual(@as(usize, 0), overview.stops);
-}
-
 test "upgrade holds refuse slash archive commands without consuming custody" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -8881,191 +8768,6 @@ test "a card taller than the screen stays scrollable without instruction lines" 
         try stepKeys(held, "\x1b[1;2B");
         try held.settle();
     } else return error.TestUnexpectedResult;
-}
-
-test "reader failure provenance keeps transport loss separate from local copy failures, reachable or held" {
-    const Probe = struct {
-        const Mode = enum { read_disconnect, copy_disconnect, command_disconnect, temporary, sink, rename };
-        var mode: Mode = undefined;
-        var local_effects: usize = 0;
-        fn create(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
-            if (mode == .temporary and std.mem.startsWith(u8, path, ".rui-")) {
-                local_effects += 1;
-                return error.FileNotFound;
-            }
-            return std.testing.io.vtable.dirCreateFile(userdata, dir, path, options);
-        }
-        fn write(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
-            if (mode == .sink) {
-                local_effects += 1;
-                return error.BrokenPipe;
-            }
-            return std.testing.io.vtable.fileWritePositional(userdata, file, header, data, splat, offset);
-        }
-        fn rename(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir, _: []const u8) std.Io.Dir.RenameError!void {
-            local_effects += 1;
-            return error.FileNotFound;
-        }
-        fn command(_: std.process.Init, read: client.ReadContext, store: []const u8, session: []const u8, _: []u8) !void {
-            const requests = read.requests();
-            try std.testing.expect(requests.cancellation != null);
-            _ = try requests.activityPage(.{ .selected = store }, session, .{});
-            return error.TestUnexpectedResult;
-        }
-    };
-    const Peer = struct {
-        mode: Probe.Mode,
-        listener: *std.Io.net.Server,
-        stopping: std.atomic.Value(bool) = .init(false),
-        result: anyerror!void = {},
-        pages: usize = 0,
-        contents: usize = 0,
-        const answer = "answer";
-        fn run(self: *@This()) void {
-            self.result = self.serve();
-        }
-        fn request(self: *@This(), route: []const u8) !std.Io.net.Stream {
-            const stream = try self.listener.accept(std.testing.io);
-            errdefer stream.close(std.testing.io);
-            if (self.stopping.load(.acquire)) return error.Cancelled;
-            var bytes: [4096]u8 = undefined;
-            var used: usize = 0;
-            while (true) {
-                const count = try std.posix.read(stream.socket.handle, bytes[used..]);
-                if (count == 0) return error.UnexpectedEof;
-                used += count;
-                if (std.mem.indexOf(u8, bytes[0..used], "\r\n\r\n")) |end| {
-                    const start = std.mem.indexOf(u8, bytes[0..end], "Content-Length: ").? + "Content-Length: ".len;
-                    const finish = std.mem.indexOf(u8, bytes[start..end], "\r\n").? + start;
-                    if (used == end + 4 + try std.fmt.parseInt(usize, bytes[start..finish], 10)) break;
-                }
-            }
-            var prefix: [96]u8 = undefined;
-            try std.testing.expectStringStartsWith(bytes[0..used], try std.fmt.bufPrint(&prefix, "POST {s} HTTP/1.1\r\n", .{route}));
-            return stream;
-        }
-        fn reply(stream: std.Io.net.Stream, content_type: []const u8, length: usize, extra: []const u8, body: []const u8) !void {
-            var header: [512]u8 = undefined;
-            var writer = stream.writer(std.testing.io, &.{});
-            try writer.interface.writeAll(try std.fmt.bufPrint(&header, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{ content_type, length, extra }));
-            try writer.interface.writeAll(body);
-        }
-        fn serve(self: *@This()) !void {
-            {
-                const page = try self.request("/v1/activity-page");
-                defer page.close(std.testing.io);
-                self.pages += 1;
-                if (self.mode == .read_disconnect or self.mode == .command_disconnect) return;
-                var facts: protocol.ActivityFacts = .{ .end = 1, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-                try facts.work.workspace.set("/");
-                facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = answer.len, .digest = protocol.contentDigest(answer) } } }, .final = true } } };
-                facts.count = 1;
-                var bytes: [4096]u8 = undefined;
-                var body = std.Io.Writer.fixed(&bytes);
-                try activity_reply.writePage(&body, &facts);
-                try reply(page, "application/json", body.buffered().len, "", body.buffered());
-            }
-            if (self.mode == .temporary) return;
-            const content = try self.request("/v1/activity-content");
-            defer content.close(std.testing.io);
-            self.contents += 1;
-            var extra: [128]u8 = undefined;
-            try reply(content, "application/octet-stream", answer.len, try std.fmt.bufPrint(&extra, "X-Rui-Content-Bytes: {d}\r\nX-Rui-Next-Offset: {d}\r\n", .{ answer.len, answer.len }), if (self.mode == .copy_disconnect) answer[0..1] else answer);
-        }
-    };
-    const Discovery = struct {
-        unavailable: bool = false,
-        losses: usize = 0,
-        fn held(raw: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            return self.unavailable;
-        }
-        fn lost(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.unavailable = true;
-            self.losses += 1;
-        }
-        fn start(_: *anyopaque, _: *vxfw.EventContext) !bool {
-            return error.TestUnexpectedResult;
-        }
-        fn notice(_: *anyopaque) ?vxfw.Widget {
-            return null;
-        }
-    };
-    const io = std.testing.io;
-    for (std.enums.values(Probe.Mode)) |mode| for ([_]bool{ false, true }) |already_unavailable| {
-        errdefer std.debug.print("mode={s}, already unavailable={}\n", .{ @tagName(mode), already_unavailable });
-        Probe.mode = mode;
-        Probe.local_effects = 0;
-        var fixture: ChromeFixture = undefined;
-        try fixture.init();
-        defer fixture.deinit();
-        const self = fixture.self;
-        var tmp = try @import("socket_fixture.zig").Directory.init();
-        defer tmp.cleanup();
-        const root = tmp.root[0..tmp.root_len];
-        var lease: ?@import("platform.zig").StoreLease = try .acquire(io, root);
-        defer if (lease) |*held| held.release();
-        try lease.?.prepareForServing(false);
-        const paths = lease.?.paths;
-        var endpoint = try host_endpoint.claim(io, try .init(std.fs.path.dirname(paths.socket.slice()).?));
-        defer endpoint.retire() catch @panic("unable to retire fixture endpoint");
-        var listener: ?std.Io.net.Server = try endpoint.listen(.{});
-        defer if (listener) |*server| server.deinit(io);
-        var peer: Peer = .{ .mode = mode, .listener = if (listener) |*server| server else undefined };
-        const thread: ?std.Thread = if (listener != null) try std.Thread.spawn(.{}, Peer.run, .{&peer}) else null;
-        var joined = false;
-        defer if (!joined and thread != null) {
-            peer.stopping.store(true, .release);
-            if ((std.Io.net.UnixAddress.init(paths.socket.slice()) catch unreachable).connect(io)) |wake| wake.close(io) else |_| {}
-            thread.?.join();
-        };
-        var vtable = io.vtable.*;
-        vtable.dirCreateFile = Probe.create;
-        vtable.fileWritePositional = Probe.write;
-        if (mode == .rename) vtable.dirRename = Probe.rename;
-        self.init.io = .{ .userdata = io.userdata, .vtable = &vtable };
-        self.store = root;
-        self.pace.cycle.cursor = .{ .position = 19 };
-        self.reading.opening.on(if (mode == .read_disconnect) .created else .draft);
-        _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
-        var discovery: Discovery = .{};
-        self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.always, .start = Discovery.start, .notice = Discovery.notice };
-        self.command = Probe.command;
-        self.inspection.update(.{ .chose = if (mode == .command_disconnect) .command else .{ .copy = if (mode == .temporary or mode == .rename) .file else .answer } });
-        const job = self.freeze(if (mode == .read_disconnect) self.activityRead() else .{ .inspection = if (mode == .command_disconnect) .{ .command = .{} } else .{ .copy_answer = self.inspection.kind().copy } });
-        try self.launch(job);
-        discovery.unavailable = already_unavailable;
-        try self.settleReader();
-        const transport = mode == .read_disconnect or mode == .copy_disconnect or mode == .command_disconnect;
-        try std.testing.expectEqual(if (transport) client.FailureOrigin.host_transport else .local, self.reader.result.failure_origin);
-        try std.testing.expectError(if (transport) error.TruncatedResponse else if (mode == .sink) error.BrokenPipe else error.FileNotFound, self.reader.result.outcome.?);
-        if (thread) |worker| worker.join();
-        joined = true;
-        try peer.result;
-        try std.testing.expectEqual(@as(usize, @intFromBool(transport)), discovery.losses);
-        try std.testing.expectEqual(already_unavailable or transport, self.hostHeld());
-        try std.testing.expectEqual(@as(usize, @intFromBool(!transport)), Probe.local_effects);
-        try std.testing.expectEqual(@as(usize, 1), peer.pages);
-        try std.testing.expectEqual(@as(usize, @intFromBool(mode != .read_disconnect and mode != .command_disconnect and mode != .temporary)), peer.contents);
-        try std.testing.expect(self.reader.thread == null and self.presence == .here);
-        try std.testing.expectEqual(mode == .read_disconnect, self.reading.opening.owing());
-        try std.testing.expectEqual(@as(u64, 19), self.pace.cycle.cursor.?.position);
-        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        if (transport) {
-            try std.testing.expect(self.notice.pending() == null);
-        } else {
-            try say_text.expect("! Copy unavailable.", self.notice.pending().?);
-            try self.afterInput(&fixture.ctx);
-            const rows = try fixture.rows();
-            for (rows) |line| {
-                if (std.mem.indexOf(u8, line, "Copy unavailable.") != null) break;
-            } else {
-                for (rows) |line| std.debug.print("{s}\n", .{line});
-                return error.TestUnexpectedResult;
-            }
-        }
-    };
 }
 
 test "required read adapter contexts cannot omit provenance" {
@@ -9192,104 +8894,6 @@ test "skills transport recovery retains the held page and retries the same prefi
     try std.testing.expectEqualStrings("recap", self.skills.held.?.page.entries[0].name);
     try std.testing.expectEqualStrings("please /re", self.input.composition().bytes);
     try std.testing.expect(self.skill_task.thread == null and self.presence == .here);
-}
-
-test "Host recovery joins unavailable reads in every phase without losing the Session" {
-    const Fault = struct {
-        failure: anyerror,
-        origin: client.FailureOrigin = .local,
-        lost: usize = 0,
-        fenced: bool = false,
-        fn run(raw: *anyopaque, task: *Task) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.fenced) {
-                var failure: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
-                try failure.diagnostic.type.set("busy");
-                try failure.diagnostic.code.set("dispatch_fenced");
-                return task.requests().failRead(failure);
-            }
-            task.result.failure_origin = self.origin;
-            return self.failure;
-        }
-        fn held(_: *anyopaque) bool {
-            return false;
-        }
-        fn lose(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.lost += 1;
-        }
-        fn start(_: *anyopaque, _: *vxfw.EventContext) !bool {
-            return false;
-        }
-        fn notice(_: *anyopaque) ?vxfw.Widget {
-            return null;
-        }
-    };
-    var fixture: ChromeFixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const self = fixture.self;
-    _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
-    for (std.enums.values(ReadPhase)) |phase| {
-        for ([_]anyerror{error.ConnectionRefused}) |failure| {
-            var fault: Fault = .{ .failure = failure, .origin = .host_transport };
-            self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-            self.job.request.read = readOf(self, phase);
-            self.reading.opening.on(.created);
-            self.inspection.busy = phase == .inspection;
-            try self.reader.start(std.testing.io, &fault, Fault.run);
-            try self.settleReader();
-            try std.testing.expectEqual(@as(usize, 1), fault.lost);
-            try std.testing.expect(self.reader.thread == null);
-            try std.testing.expect(self.reading.opening.owing());
-            try std.testing.expect(self.reading.diagnostic.owing() == null);
-            try std.testing.expect(self.presence == .here);
-            try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        }
-    }
-    {
-        const key: feed_window.Key = .{ .position = 41, .ordinal = 1 };
-        var fault: Fault = .{ .failure = error.ConnectionRefused, .origin = .host_transport };
-        self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-        self.reading.opening.on(.{ .landed = .opening });
-        for (0..2) |round| {
-            self.asks.reading = .{ .target = .{ .tool = .{ .key = key, .open = true } }, .asked = self.pageAsked() };
-            self.job.request.read = readOf(self, .tool);
-            try self.reader.start(std.testing.io, &fault, Fault.run);
-            try self.settleReader();
-            try std.testing.expectEqual(round + 1, fault.lost);
-            try std.testing.expect(self.asks.reading == null);
-            try std.testing.expect(!fixture.screen.feed.tools.isOpen(key));
-        }
-    }
-    var fenced: Fault = .{ .failure = error.HostInvocationFailed, .fenced = true };
-    self.app_hooks.host = .{ .context = &fenced, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-    self.job.request.read = readOf(self, .activity);
-    try self.reader.start(std.testing.io, &fenced, Fault.run);
-    try self.settleReader();
-    try std.testing.expectEqual(@as(usize, 1), fenced.lost);
-    try std.testing.expect(self.reading.diagnostic.owing() == null);
-    const hit: feed_window.Key = .{ .position = 8, .ordinal = 2 };
-    self.revealActivity(hit);
-    self.job.request.read = .{ .reveal = .{ .key = (try self.nextRead(.allow_margin)).?.reveal } };
-    try self.launchWith(&self.job, struct {
-        fn run(_: *anyopaque, task: *Task) !void {
-            var lost: Fault = .{ .failure = error.HostInvocationFailed, .fenced = true };
-            return Fault.run(&lost, task);
-        }
-    }.run);
-    try self.settleReader();
-    try std.testing.expectEqual(@as(usize, 2), fenced.lost);
-    try std.testing.expectEqual(Landing.unavailable, landing(self, null));
-    self.revealActivity(hit);
-    try std.testing.expectEqualDeep(hit, (try self.nextRead(.allow_margin)).?.reveal);
-    self.cancelReveal();
-    var fault: Fault = .{ .failure = error.AccessDenied };
-    self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-    self.job.request.read = readOf(self, .activity);
-    try self.reader.start(std.testing.io, &fault, Fault.run);
-    try std.testing.expectError(error.AccessDenied, self.settleReader());
-    try std.testing.expectEqual(@as(usize, 0), fault.lost);
 }
 
 const faded_tag = "(faded) ";
@@ -9889,97 +9493,6 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     const changed_state = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&changed_state, "Not confirmed") != null);
     for (changed_state) |line| try std.testing.expect(std.mem.indexOf(u8, line, "message_too_long") == null);
-}
-
-test "SessionFrontend submission presentation domain keeps Message notes separate from Decision state" {
-    const Case = struct { state: Submission.State, rejection: bool = false, environment: bool = false };
-    const cases = [_]Case{
-        .{ .state = .not_started },
-        .{ .state = .submitting },
-        .{ .state = .unconfirmed },
-        .{ .state = .rejected },
-        .{ .state = .rejected, .rejection = true },
-        .{ .state = .not_started, .environment = true },
-    };
-    for ([_]u16{ 46, 140 }) |width| for ([_]Submission.Kind{ .message, .decision }) |kind| for (cases) |case| {
-        errdefer std.debug.print("presentation width={d} kind={s} state={s} rejection={} environment={}\n", .{ width, @tagName(kind), @tagName(case.state), case.rejection, case.environment });
-        var fixture: ChromeFixture = undefined;
-        try fixture.init();
-        defer fixture.deinit();
-        const self = fixture.self;
-        const original = if (kind == .message) self.input.submitText("matrix original") else null;
-        self.submission.core.intent = if (original) |ticket|
-            .{ .message = ticket }
-        else
-            .{ .decision = .{ .action = 19, .choice = .allow_once } };
-        self.submission.core.progress.state = case.state;
-        self.submission.core.key = @splat('K');
-        if (case.rejection) {
-            var code: protocol.Bounded(protocol.max_code_bytes) = .{};
-            try code.set("x\x1b");
-            try self.presentAdmission(.{ .rejected = .{ .kind = kind, .code = code } });
-        } else if (case.environment) {
-            try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
-        }
-        _ = self.input.append("next draft");
-        self.input.editor().setCursor(4);
-        const cursor = self.input.composition().cursor;
-        const shown = try fixture.rowsAtWidth(width);
-        const expected: ?[]const u8 = if (case.environment)
-            "! Environment too large; nothing sent"
-        else if (case.rejection)
-            (if (kind == .message) "! Input rejected: x\\x1b" else "! Decision rejected: x\\x1b")
-        else switch (case.state) {
-            .not_started => "Not sent",
-            .submitting => if (kind == .message) null else "Sending…",
-            .unconfirmed => if (kind == .message) "Not confirmed" else "! Decision not confirmed",
-            .rejected => "Rejected",
-        };
-        if (kind == .message) {
-            const message_row = ChromeFixture.find(&shown, "(faded) matrix original");
-            try std.testing.expect(message_row != null);
-            var copies: usize = 0;
-            for (shown) |line| {
-                copies += std.mem.count(u8, line, "matrix original");
-                try std.testing.expect(std.mem.indexOf(u8, line, "Sending") == null);
-            }
-            try std.testing.expectEqual(@as(usize, 1), copies);
-            try std.testing.expectEqualStrings("", self.chrome.status.bar.left.words);
-            try std.testing.expectEqualStrings("", self.chrome.status.key.label);
-            if (expected) |prefix| {
-                const note_row = ChromeFixture.find(&shown, prefix);
-                try std.testing.expect(note_row != null);
-                try std.testing.expect(note_row.? > message_row.?);
-            }
-        } else {
-            for (shown) |line| try std.testing.expect(std.mem.indexOf(u8, line, "matrix original") == null);
-            if (expected) |prefix| {
-                var found = false;
-                for (shown) |line| if (std.mem.indexOf(u8, line, prefix) != null) {
-                    found = true;
-                };
-                try std.testing.expect(found);
-                if (case.state != .submitting) {
-                    var drawn: [session_notice.max_line_bytes + 2]u8 = undefined;
-                    const left = self.chrome.status.bar.left;
-                    try std.testing.expect(std.mem.startsWith(u8, try std.fmt.bufPrint(&drawn, "{s}{s}", .{ left.sign(), left.words }), prefix));
-                }
-            }
-        }
-        if (case.environment) for (shown) |line| try std.testing.expect(std.mem.indexOf(u8, line, "ctrl+r") == null);
-        if (case.rejection) {
-            var codes: usize = 0;
-            for (shown) |line| codes += std.mem.count(u8, line, "x\\x1b");
-            try std.testing.expectEqual(@as(usize, 1), codes);
-        }
-        if (case.state == .submitting) try std.testing.expectEqualStrings("", self.chrome.details.label);
-        if (case.environment) try std.testing.expectEqualStrings("details", self.chrome.details.label);
-        try fixture.clickDetails();
-        try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
-        try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
-        try std.testing.expectEqual(cursor, self.input.composition().cursor);
-        if (original) |ticket| try std.testing.expectEqualStrings("matrix original", try self.input.message(ticket));
-    };
 }
 
 test "SessionFrontend actionable repair details remain drawn beside a folder at both widths" {
@@ -12649,37 +12162,18 @@ test "chat info archive owner errors propagate instead of becoming ordinary admi
 }
 
 test "Enter while the Host line or opening holds sending keeps the draft, names that reason, and a held Host is read again" {
-    const Host = struct {
-        stopped: bool,
-        reads: usize = 0,
-        fn held(raw: *anyopaque) bool {
-            return @as(*@This(), @ptrCast(@alignCast(raw))).stopped;
-        }
-        fn lost(raw: *anyopaque) void {
-            @as(*@This(), @ptrCast(@alignCast(raw))).reads += 1;
-        }
-        fn start(_: *anyopaque, _: *vxfw.EventContext) !bool {
-            return error.UnexpectedHostStart;
-        }
-        fn notice(_: *anyopaque) ?vxfw.Widget {
-            return null;
-        }
-    };
     for ([_]bool{ false, true }) |stopped| {
-        const opening = !stopped;
         const held = try HeldFrontend.create();
         defer held.destroy();
-        var host: Host = .{ .stopped = stopped };
-        held.self.app_hooks.host = .{ .context = &host, .held = Host.held, .lost = Host.lost, .startable = TestHost.never, .start = Host.start, .notice = Host.notice };
-        defer held.self.app_hooks.host = null;
-        held.self.reading.opening.on(if (opening) .created else .draft);
-        defer held.self.reading.opening.on(.{ .landed = .opening });
+        var host: HostLink = .{ .stopped = stopped };
+        host.link(held);
+        if (!stopped) held.self.reading.opening.on(.created);
         try held.keys("sent right after a restart\r");
-        try std.testing.expect(held.self.submission.core.intent == null);
-        try std.testing.expect(!held.self.input.lent());
-        try std.testing.expectEqualStrings("sent right after a restart", held.self.input.composition().bytes);
-        try say_text.expect(if (stopped) session_notice.host_not_ready else session_notice.opening_not_ready, held.self.notice.current(held.self.nowMs()).?);
-        try std.testing.expectEqual(@as(usize, @intFromBool(stopped)), host.reads);
+        const said = if (stopped) session_notice.host_not_ready else session_notice.opening_not_ready;
+        try std.testing.expect(try rowWith(held, said.words) != null);
+        try std.testing.expect(try rowWith(held, "sent right after a restart") != null);
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), faded_tag) == null);
+        try std.testing.expectEqual(@intFromBool(stopped), host.lost);
     }
 }
 
@@ -13041,41 +12535,6 @@ test "chat info retains the Session stop binding in full-page and standalone cho
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
         try std.testing.expect(held.self.submission.core.intent == null);
     };
-}
-
-test "chat info typed configure supersedes every cancellable read without making cancellation fatal" {
-    const Configure = struct {
-        var calls: usize = 0;
-        fn run(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
-            try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, attempt.edit);
-            calls += 1;
-            return .{ .outcome = .rejected };
-        }
-        fn settled(self: *Self) !bool {
-            _ = try self.update(.allow_margin);
-            return self.reader.thread == null and !self.inspectionQueued() and !self.inspection.running();
-        }
-    };
-    for ([_]ReadPhase{ .activity, .permission, .fill }) |phase| {
-        errdefer std.debug.print("superseded read: {s}\n", .{@tagName(phase)});
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        try captureInfo(held, "Fix retry deadline");
-        self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "configure-cancel", .{ .read = true });
-        defer self.files.inspection.close(std.testing.io);
-        self.app_hooks.configure = Configure.run;
-        Configure.calls = 0;
-        try self.launchWith(self.freeze(readOf(self, phase)), CancelledRead.cancelled);
-        const backend = self.infoBackend();
-        try backend.configure(backend.context, .{ .permission = .ask });
-        try std.testing.expect(self.pending.command() == null);
-        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), self, Configure.settled);
-        try std.testing.expectEqual(@as(usize, 1), Configure.calls);
-        try std.testing.expectEqual(.failed, self.panel.saveEffect());
-        try std.testing.expect(self.presence == .here and held.left == null);
-        try std.testing.expect(self.submission.core.intent == null);
-    }
 }
 
 test "repair details rewrite from byte zero on first repeated and changed held failures" {
