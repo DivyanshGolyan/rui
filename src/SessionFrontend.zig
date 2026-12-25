@@ -8955,12 +8955,6 @@ const ChromeFixture = struct {
         }
     }
 
-    fn clickDetails(fixture: *ChromeFixture) !void {
-        testEnsureQueue(fixture.self);
-        if (fixture.root.session == null) try fixture.root.openSession(&fixture.ctx, fixture.self.rootAttachment());
-        try chromeClick(.details)(fixture.self, &fixture.ctx);
-    }
-
     fn now() u64 {
         return @intCast(@max(std.Io.Clock.real.now(std.testing.io).toMilliseconds(), 0));
     }
