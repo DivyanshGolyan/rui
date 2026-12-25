@@ -5994,6 +5994,7 @@ pub const Lane = struct {
     }
 
     fn close(lane: *Lane) !void {
+        if (@import("builtin").is_test and lane.entry_owes != .free) @panic("a lane closed with an entry it never released");
         defer lane.ready.deinit();
         try lane.engine.close();
     }
