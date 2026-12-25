@@ -2410,7 +2410,20 @@ fn unitWithinBudget(outer: *const RoundMeter, point: EntryPoint, request: lane_u
 
 fn stopWithinBudget(meter: *RoundMeter, point: EntryPoint) !void {
     try meter.stop(point);
-    if (meter.checked) try std.testing.expectEqual(roundBudget(if (meter.storage.kind() == .sqlite) .sqlite else .mysql, point), meter.measured.get(point).?.rounds);
+    if (meter.checked and !withinBudget(if (meter.storage.kind() == .sqlite) .sqlite else .mysql, point, meter.measured.get(point).?)) return error.RoundBudgetExceeded;
+}
+
+fn withinBudget(engine: store_testing.Engine, point: EntryPoint, measured: RoundMeter.Measured) bool {
+    var within = measured.rounds == roundBudget(engine, point) and measured.content_rounds == contentRoundBudget(engine, point);
+    if (engine == .mysql) std.testing.expectEqual(measured.shape.expected(), measured.shape.queries) catch {
+        std.debug.print("{s}: COM_QUERY shape differs\n", .{@tagName(point)});
+        within = false;
+    };
+    if (!shared_fixtures.keepsPassBudget(point, measured.shape)) {
+        std.debug.print("{s}: Access passes {d}, budget {d}\n", .{ @tagName(point), measured.shape.access_passes, pass_budgets.get(point).? });
+        within = false;
+    }
+    return within;
 }
 
 fn failedResponseOnLoan(outer: *const RoundMeter, session: []const u8, attempt: store_core.AttemptBinding) !store_core.AttemptBinding {
@@ -2549,18 +2562,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
             failed = true;
             continue;
         };
-        if (!case.rerun and measured.rounds != roundBudget(case.engine, point)) failed = true;
-        if (!case.rerun and measured.content_rounds != contentRoundBudget(case.engine, point)) failed = true;
-        if (case.engine == .mysql and !case.rerun) {
-            std.testing.expectEqual(measured.shape.expected(), measured.shape.queries) catch {
-                std.debug.print("{s}: COM_QUERY shape differs\n", .{@tagName(point)});
-                failed = true;
-            };
-        }
-        if (!case.rerun and !shared_fixtures.keepsPassBudget(point, measured.shape)) {
-            std.debug.print("{s}: Access passes {d}, budget {d}\n", .{ @tagName(point), measured.shape.access_passes, pass_budgets.get(point).? });
-            failed = true;
-        }
+        if (!case.rerun and !withinBudget(case.engine, point, measured)) failed = true;
     }
     if (failed) {
         for (std.enums.values(EntryPoint)) |point| {
