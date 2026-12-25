@@ -353,7 +353,7 @@ test "Session archive pending and import defer child results through restore wit
             try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{parent}));
             try std.testing.expectEqual(.session_stop, (try storage.settleActionAttempt(receiver.binding, .cancelled, "Bash stopped.", .{})).outcome);
             try expectState(&storage, parent, .archived);
-            try testing.exec(&storage, "UPDATE session SET import_id=1,import_source_system='test',import_source_version='1',import_source_id='origin',import_transcript_version=1,import_next_ordinal=0,import_lost_calls=0,import_dropped_reasoning=0,import_begun_at=1 WHERE session_ref=?1", .{parent});
+            try testing.exec(&storage, "UPDATE session SET import_id=1,import_source_system='test',import_source_version='1',import_source_id='origin',import_transcript_version=1,import_next_ordinal=0 WHERE session_ref=?1", .{parent});
             try testing.drainPeerMail(&storage);
             try std.testing.expectEqual(1, try testing.queryU64(&storage, pending, .{parent}));
             try expectState(&storage, parent, .archived);
