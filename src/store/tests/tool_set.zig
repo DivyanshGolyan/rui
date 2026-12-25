@@ -14,6 +14,7 @@ const Store = store_core.Store;
 const command_domain = @import("../domain/command.zig");
 const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
+const unit_calls = @import("../testing_live.zig");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
 const store_slice = @import("../../store_slice.zig");
@@ -2206,7 +2207,7 @@ test "SH-172 after an app call's wait ends, the next model request carries the t
             defer storage.close() catch unreachable;
             var buffer: [128]u8 = undefined;
             const call = try appCall(&storage, &tmp, "sh172", "bypass", two_app_tools, &buffer);
-            try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, call.action_id)).?, .{}));
+            try std.testing.expect(try unit_calls.expireAppCall(&storage, (try waitUntil(&storage, call.action_id)).?, .{}));
             const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             var view: TestingPage = undefined;
             view.open(&storage, next);
@@ -2237,15 +2238,15 @@ test "opening skips missing Session state when claiming app calls or scheduling 
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             var buffer: [128]u8 = undefined;
             const call = try appCall(&storage, &tmp, "missing-app", "bypass", two_app_tools, &buffer);
-            const due = (try storage.nextAppCallDue()).?;
+            const due = (try unit_calls.nextAppCallDue(&storage)).?;
             try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{call.root});
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const handle = (app_call_domain.Claimant{ .instance = hostId(1), .line = 1 }).handle(1);
             try std.testing.expect(try storage.claimAppCall(call.root, &.{askDigest()}, &handle, due - 1, .{}) == null);
-            try std.testing.expectEqual(null, try storage.nextAppCallDue());
-            try std.testing.expect(!try storage.expireAppCall(due, .{}));
+            try std.testing.expectEqual(null, try unit_calls.nextAppCallDue(&storage));
+            try std.testing.expect(!try unit_calls.expireAppCall(&storage, due, .{}));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
@@ -2269,11 +2270,11 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
             const due = (try waitUntil(&storage, call.action_id)).?;
             const decided_ms = 1000 * try store_testing.queryU64(&storage, "SELECT decided_at FROM action_operation WHERE action_id=?1", .{call.action_id});
             try std.testing.expectEqual(decided_ms + tool_record.default_app_wait_ms, due);
-            try std.testing.expectEqual(@as(?u64, due), try storage.nextAppCallDue());
-            try std.testing.expect(!try storage.expireAppCall(due - 1, .{}));
+            try std.testing.expectEqual(@as(?u64, due), try unit_calls.nextAppCallDue(&storage));
+            try std.testing.expect(!try unit_calls.expireAppCall(&storage, due - 1, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, unresolved, .{call.action_id}));
             try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
-            try std.testing.expect(try storage.expireAppCall(due, .{}));
+            try std.testing.expect(try unit_calls.expireAppCall(&storage, due, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{call.action_id}));
             const api = @import("../../diagnostic_read.zig");
             var request: api.Request = .{};
@@ -2288,8 +2289,8 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
             try std.testing.expectEqual(.excluded, row.evidence.?.primary.effect);
             try resolutionText(&storage, call.action_id, app_wait_text);
             try std.testing.expectEqual(@as(?u64, null), try waitUntil(&storage, call.action_id));
-            try std.testing.expectEqual(@as(?u64, null), try storage.nextAppCallDue());
-            try std.testing.expect(!try storage.expireAppCall(due + 1, .{}));
+            try std.testing.expectEqual(@as(?u64, null), try unit_calls.nextAppCallDue(&storage));
+            try std.testing.expect(!try unit_calls.expireAppCall(&storage, due + 1, .{}));
         }
     }.run);
 }
@@ -2380,14 +2381,14 @@ fn appHomes(case: *store_testing.Case, units: bool) !void {
                 if (changed) expired += 1;
             }
         }
-    } else while (try storage.expireAppCall(latest, .{})) {
+    } else while (try unit_calls.expireAppCall(&storage, latest, .{})) {
         expired += 1;
     }
     try std.testing.expectEqual(count, expired);
     for (actions[0..count]) |action_id| {
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{action_id}));
     }
-    try std.testing.expect(!try storage.expireAppCall(latest + 1, .{}));
+    try std.testing.expect(!try unit_calls.expireAppCall(&storage, latest + 1, .{}));
 }
 
 test "L1 T02b an app call claim for a chat on the last home is taken once" {
@@ -2447,7 +2448,7 @@ test "SH-190 an app call's wait is its frozen record's: a declared wait sets the
             const declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"wait_ms\":90000}]";
             const call = try appCall(&storage, &tmp, "sh190", "bypass", declaration, &buffer);
             try std.testing.expectEqual(@as(u64, 90_000), try store_testing.queryU64(&storage, "SELECT app_wait_ms FROM action_operation WHERE action_id=?1", .{call.action_id}));
-            try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, call.action_id)).?, .{}));
+            try std.testing.expect(try unit_calls.expireAppCall(&storage, (try waitUntil(&storage, call.action_id)).?, .{}));
             try resolutionText(&storage, call.action_id, "No app claimed this call within 90 seconds.");
         }
     }.run);
@@ -2466,8 +2467,8 @@ test "SH-191 in ask mode an app call's wait starts when it is allowed, and a den
                 var key_buffer: [32]u8 = undefined;
                 const call = try appCall(&storage, &tmp, try std.fmt.bufPrint(&key_buffer, "sh191-{d}", .{index}), "ask", two_app_tools, &buffer);
                 try std.testing.expectEqual(@as(?u64, null), try waitUntil(&storage, call.action_id));
-                try std.testing.expectEqual(@as(?u64, null), try storage.nextAppCallDue());
-                try std.testing.expect(!try storage.expireAppCall(std.math.maxInt(i64), .{}));
+                try std.testing.expectEqual(@as(?u64, null), try unit_calls.nextAppCallDue(&storage));
+                try std.testing.expect(!try unit_calls.expireAppCall(&storage, std.math.maxInt(i64), .{}));
                 const waits = storage.appCallWaits();
                 var decide: protocol.PermissionDecisionCommand = .{ .action_id = call.action_id, .decision = decision };
                 try decide.key.set(try std.fmt.bufPrint(&key_buffer, "sh191-decide-{d}", .{index}));
@@ -2479,7 +2480,7 @@ test "SH-191 in ask mode an app call's wait starts when it is allowed, and a den
                         const due = (try waitUntil(&storage, call.action_id)).?;
                         const decided_ms = 1000 * try store_testing.queryU64(&storage, "SELECT decided_at FROM action_operation WHERE action_id=?1", .{call.action_id});
                         try std.testing.expectEqual(decided_ms + tool_record.default_app_wait_ms, due);
-                        try std.testing.expect(try storage.expireAppCall(due, .{}));
+                        try std.testing.expect(try unit_calls.expireAppCall(&storage, due, .{}));
                         try resolutionText(&storage, call.action_id, app_wait_text);
                     },
                     .deny => {
@@ -2508,14 +2509,14 @@ test "SH-192 a passed wait whose app call already resolved only ends, and a dele
             try stop.session.set(call.root);
             try std.testing.expect(storage.requestActionStop(&stop, .{}) == .accepted);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='cancelled'", .{call.action_id}));
-            try std.testing.expect(try storage.expireAppCall(due, .{}));
+            try std.testing.expect(try unit_calls.expireAppCall(&storage, due, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='cancelled'", .{call.action_id}));
             try std.testing.expectEqual(@as(?u64, null), try waitUntil(&storage, call.action_id));
             try store_testing.exec(&storage, "UPDATE action_operation SET app_wait_until=5 WHERE action_id=?1", .{call.action_id});
-            try std.testing.expectEqual(@as(?u64, 5), try storage.nextAppCallDue());
+            try std.testing.expectEqual(@as(?u64, 5), try unit_calls.nextAppCallDue(&storage));
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{call.action_id});
-            try std.testing.expectEqual(@as(?u64, null), try storage.nextAppCallDue());
-            try std.testing.expect(!try storage.expireAppCall(5, .{}));
+            try std.testing.expectEqual(@as(?u64, null), try unit_calls.nextAppCallDue(&storage));
+            try std.testing.expect(!try unit_calls.expireAppCall(&storage, 5, .{}));
         }
     }.run);
 }
@@ -2956,7 +2957,7 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
                     .decoded_arguments = "{}",
                 }});
                 const app_action = try store_testing.queryU64(&storage, "SELECT a.action_id FROM action_operation a WHERE a.app_wait_ms IS NOT NULL AND a.parent_operation_id=?1 AND a.resolution_code IS NULL", .{binding.operation_id});
-                try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, app_action)).?, .{}));
+                try std.testing.expect(try unit_calls.expireAppCall(&storage, (try waitUntil(&storage, app_action)).?, .{}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code='failed'", .{binding.operation_id}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code IS NULL", .{binding.operation_id}));
 
@@ -3051,7 +3052,7 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             try resolutionText(&storage, call.action_id, "answered");
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{call.action_id}));
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "again" }, .claimant = &first }, .{}));
-            try std.testing.expect(try storage.expireAppCall(now + 1, .{}));
+            try std.testing.expect(try unit_calls.expireAppCall(&storage, now + 1, .{}));
             try resolutionText(&storage, call.action_id, "answered");
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
             var stopped_buffer: [128]u8 = undefined;
@@ -3101,11 +3102,11 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
             try resolutionText(&storage, calls[2].action_id, tool_record.Runner.app.indeterminateText());
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, claimed_text, .{ calls[1].action_id, @as([]const u8, &handles[1]) }));
             const due = (try waitUntil(&storage, calls[3].action_id)).?;
-            while (try storage.expireAppCall(due, .{})) {}
+            while (try unit_calls.expireAppCall(&storage, due, .{})) {}
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{calls[3].action_id}));
             try resolutionText(&storage, calls[3].action_id, "The app claimed this call but did not answer within 15 minutes.");
             try resolutionText(&storage, calls[1].action_id, "The app claimed this call but did not answer within 15 minutes.");
-            try std.testing.expectEqual(@as(?u64, null), try storage.nextAppCallDue());
+            try std.testing.expectEqual(@as(?u64, null), try unit_calls.nextAppCallDue(&storage));
         }
     }.run);
 }
@@ -3279,7 +3280,7 @@ test "Action diagnostics fall back to acceptance position when the restart count
             var buffer: [128]u8 = undefined;
             const call = try appCall(&storage, &tmp, "legacy", "bypass", safe_ask_tool, &buffer);
             try store_testing.exec(&storage, "UPDATE action_operation SET app_restarts_left=2 WHERE action_id=?1", .{call.action_id});
-            try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, call.action_id)).?, .{}));
+            try std.testing.expect(try unit_calls.expireAppCall(&storage, (try waitUntil(&storage, call.action_id)).?, .{}));
             const position = try store_testing.queryU64(&storage, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{call.action_id});
             const api = @import("../../diagnostic_read.zig");
             var request: api.Request = .{};
@@ -3344,7 +3345,8 @@ test "SH-197 after a real Store reopen clears every claim, recovery still offers
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{safe.action_id}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{unsafe.action_id}));
-            try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, safe.action_id)).?, .{}));
+            const due = (try waitUntil(&storage, safe.action_id)).?;
+            while (try unit_calls.expireAppCall(&storage, due, .{})) {}
             const api = @import("../../diagnostic_read.zig");
             var request: api.Request = .{};
             try request.session.set(safe.root);

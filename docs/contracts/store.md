@@ -61,10 +61,8 @@ Provider labels and codec names are open by design (Divyansh, 2026-10-31 provide
 
 Some facts are stored although derivable, because they key an index or because the rationale is not recoverable from code:
 
-- `turn.continuation_operation_id` keys the `turn_tool_continuation` partial index, so continuation selection walks only ready Turns; a missed write would leave the Turn waiting forever, hence dispatch checks each open Turn it reads and leaves out a chat whose stored Turn disagrees, without fencing the Store.
 - An Action's `authorized` keys the admission index, which cannot see revisions or decisions; a denial is the `denied` Resolution, kept apart from `authorized` by a CHECK.
 - `model_call.auth_refresh_claimed` exists because without it no rule could allow exactly one refresh per Operation after a refreshed 401 and an intervening transient failure.
-- Three partial indexes that are empty in a valid Store let activity revalidation prove that no row lacks its position without reading history.
 
 A retry allowance derives from `attempt_ordinal`, and an Operation's uncertainty from an absent Resolution with a zero `retry_due_at_ms`; neither has a column.
 Four lifecycle CHECKs are null-total, because SQLite accepts a CHECK that evaluates to NULL.
@@ -99,9 +97,12 @@ Development test Stores and configure captures are recreated for changed formats
 
 #### Schema-change rules
 
-Four rules govern each Store format step, so a database team applies few statements and no table copies (issue #2367; owner: Divyansh, 2026-11-26, rule 1 revised 2026-12-07).
+Four rules govern each Store format step, so a database team applies few statements and no table copies (issue #2367; owner: Divyansh, 2026-11-26, rule 1 revised 2026-12-25).
 
-1. A new fact is a nullable column on the row that owns it; only a one-to-many fact or a row with its own identity gets a new table (Divyansh, 2026-12-07: database teams prefer few tables; v1 targets 21, #2369).
+1. Where a new fact lives follows from who reads it (Divyansh, 2026-12-25, replacing "a nullable column on the row that owns it"):
+   - a column when SQL filters, joins, orders, counts or decides on it;
+   - otherwise a member of a versioned JSON value on the row that owns it, as `session_state.detail` is, so the next such fact needs no format step;
+   - a table only when it repeats, has its own identity or outlives its owner. Never a general name and value table.
 2. Once the Host owns closed sets ([column rules](#store-format-and-upgrades)), a new enum value or command kind is a code change, not a format step.
 3. A drop or rename ships at least one release after the step that added its replacement (expand, then contract): 9 of the 46 steps before schema 97 reversed an earlier design in one breath.
    No check can judge this; a reader of the step history does.

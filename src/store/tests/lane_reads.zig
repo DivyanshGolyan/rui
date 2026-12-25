@@ -8,6 +8,7 @@ const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
 const action_task = @import("../domain/action_task.zig");
 const store_testing = @import("../testing.zig");
+const unit_calls = @import("../testing_live.zig");
 const shared_fixtures = @import("../tests.zig");
 const DispatchCapacity = action_domain.Capacity;
 const Session = protocol.Bounded(protocol.max_session_bytes);
@@ -87,7 +88,7 @@ fn damageAppCall(storage: *Store, action: u64) !void {
 }
 
 fn appCallDue(storage: *Store) !u64 {
-    return (try storage.nextAppCallDue()) orelse error.TestUnexpectedResult;
+    return (try unit_calls.nextAppCallDue(storage)) orelse error.TestUnexpectedResult;
 }
 
 fn startServerTask(storage: *Store, tmp: *std.testing.TmpDir, home: u8, comptime key: []const u8) !action_domain.ActionAttemptBinding {
