@@ -5388,7 +5388,8 @@ def main(mode="all", correlation_case="all"):
         processes.remove(host)
         database = sqlite3.connect(race_store / "rui.sqlite3")
         original_instructions = database.execute(
-            "SELECT instructions_content_id FROM session WHERE session_ref=?", (other_session,)
+            "SELECT instructions_content_id FROM session_revision WHERE session_ref=? AND revision=(SELECT revision FROM session WHERE session_ref=?)",
+            (other_session, other_session),
         ).fetchone()[0]
         database.execute(
             "INSERT INTO content(content_id,digest,byte_length,private,payload,form) "
@@ -5397,7 +5398,8 @@ def main(mode="all", correlation_case="all"):
         )
         database.execute("PRAGMA foreign_keys=OFF")
         database.execute(
-            "UPDATE session SET instructions_content_id=(SELECT max(content_id) FROM content) WHERE session_ref=?", (other_session,)
+            "UPDATE session_revision SET instructions_content_id=(SELECT max(content_id) FROM content) WHERE session_ref=? AND revision=(SELECT revision FROM session WHERE session_ref=?)",
+            (other_session, other_session),
         )
         database.commit()
         database.close()
@@ -5425,8 +5427,8 @@ def main(mode="all", correlation_case="all"):
         database = sqlite3.connect(race_store / "rui.sqlite3")
         database.execute("PRAGMA foreign_keys=OFF")
         database.execute(
-            "UPDATE session SET instructions_content_id=? WHERE session_ref=?",
-            (original_instructions, other_session),
+            "UPDATE session_revision SET instructions_content_id=? WHERE session_ref=? AND revision=(SELECT revision FROM session WHERE session_ref=?)",
+            (original_instructions, other_session, other_session),
         )
         database.commit()
         database.close()

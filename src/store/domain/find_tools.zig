@@ -24,9 +24,9 @@ const settings = rsql.Read(.{
 });
 
 const held_sets = rsql.Read(.{
-    .sql = "SELECT tool_set_id,loaded_tool_set_id FROM session_revision WHERE session_ref=?1 ORDER BY revision DESC LIMIT 1",
+    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id FROM session_revision WHERE session_ref=?1 ORDER BY revision DESC LIMIT 1",
     .Args = struct { session: []const u8 },
-    .Row = struct { tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive },
+    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive },
     .cardinality = .one,
 });
 
@@ -235,6 +235,7 @@ pub const FindTools = struct {
     }
 
     noinline fn offer(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
+        if (t.held.revision.get() != t.current.revision.get()) return error.CorruptStore;
         const arena = t.input.arena;
         t.matches = try arena.create(Matches);
         t.matches.* = .{};
