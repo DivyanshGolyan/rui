@@ -2130,6 +2130,7 @@ test "App Session retains the draft across a permission card arriving during pas
     try held.keys("\r");
     try std.testing.expect(try rowWith(held, "Allow once") != null);
     try std.testing.expect(try rowWith(held, "row 000") != null);
+    try std.testing.expect(try rowWith(held, "Sending") == null);
     try held.keys("\x1b[201~\x1b[6~");
     try std.testing.expect(try rowWith(held, "row 000") == null);
     try held.withdrawAction();
@@ -7802,6 +7803,12 @@ test "Ctrl-X stops the open Session through the overview at once, asking nothing
     try std.testing.expectEqual(@as(usize, 0), overview.stops);
     try std.testing.expect(try rowWith(held, "Session is opening.") != null);
     try std.testing.expectEqualStrings("x", held.self.input.composition().bytes);
+    held.self.reading.opening.on(.{ .landed = .opening });
+    held.upgrade = .{ .run = .checking };
+    held.self.lender.upgrade = HeldFrontend.shownUpgrade;
+    held.self.lender.context = held;
+    try held.keys("\x18");
+    try std.testing.expect(try rowWith(held, session_upgrade.refusal(.quiescing).words) != null);
 }
 
 fn rowWith(held: *HeldFrontend, needle: []const u8) !?[]const u8 {
