@@ -6451,7 +6451,7 @@ pub const BatchExecutor = struct {
         };
         try lane.engine.finishPass();
         const next = &lane.host.identities().next;
-        if (lane.unit != null) {
+        if (lane.unit != null and !(@import("builtin").is_test and @import("testing_live.zig").driving)) {
             for (std.enums.values(Identity)) |column| _ = @atomicRmw(u64, next.getPtr(column), .Max, read.get(column), .monotonic);
         } else {
             for (std.enums.values(Identity)) |column| if (!columns.contains(column)) {

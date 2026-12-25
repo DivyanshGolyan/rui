@@ -10,7 +10,7 @@ const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, next: ?*Dr
 
 var serial: std.Io.Mutex = .init;
 var driven: ?*Driven = null;
-threadlocal var driving = false;
+pub threadlocal var driving = false;
 
 fn linkTo(lane: *const Lane) *?*Driven {
     var link = &driven;
