@@ -4174,7 +4174,7 @@ test "a connection leaves out damaged chats instead of picking them forever, and
                 }
                 var kind: model_admission_domain.ModelAdmissionKind = .message;
                 for (0..32) |_| {
-                    if (!lane.current()) {
+                    if (!lane.currentForTesting()) {
                         _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
                         while (!unit.advance()) unit.awaitForTesting();
                         try unit.completion().survey;
@@ -4271,7 +4271,7 @@ pub fn admitUnit(lane: *store_core.Lane, kind: @import("../domain/model_admissio
         lane.inbox.protected.deinit(std.heap.page_allocator);
         lane.inbox.protected = .empty;
     };
-    const current = lane.current();
+    const current = lane.currentForTesting();
     if (!current) {
         _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(batch.out.len, true) } });
         while (!unit.advance()) unit.awaitForTesting();

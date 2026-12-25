@@ -3928,7 +3928,7 @@ test "a connection leaves out a chat whose message decline can never be saved, a
         }
 
         fn pick(unit: *LaneUnit) !?@FieldType(action_domain.CoreWork, "auto_deny") {
-            if (!unit.lane.current()) {
+            if (!unit.lane.currentForTesting()) {
                 _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } });
                 while (!unit.advance()) unit.awaitForTesting();
                 try unit.completion().survey;
@@ -4020,7 +4020,7 @@ test "a call that names another chat starts for neither, and the other chat's ow
             var input: action_domain.ActionExecutionInput = undefined;
             var started: usize = 0;
             for (0..16) |_| {
-                if (!lane.current()) {
+                if (!lane.currentForTesting()) {
                     _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
                     while (!unit.advance()) unit.awaitForTesting();
                     try unit.completion().survey;
@@ -4047,7 +4047,7 @@ test "a chat whose core call can never be settled is left out, and another chat'
         }
 
         fn pick(unit: *LaneUnit) !action_domain.CoreWork {
-            if (!unit.lane.current()) {
+            if (!unit.lane.currentForTesting()) {
                 _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } });
                 while (!unit.advance()) unit.awaitForTesting();
                 try unit.completion().survey;
@@ -4290,7 +4290,7 @@ test "dispatch work read leaves a damaged Session out and still offers another S
             }
             var input: action_domain.ActionExecutionInput = undefined;
             for (0..16) |_| {
-                if (!lane.current()) {
+                if (!lane.currentForTesting()) {
                     try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = capacity } }));
                     while (!unit.advance()) unit.awaitForTesting();
                     try unit.completion().survey;
