@@ -1,0 +1,93 @@
+[
+  {
+    "name": "keys",
+    "size": "140x40",
+    "files": {
+      "png": "keys@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ae74194860c474c594978c0277c76ea991a93b8",
+    "note": "Shared key reference, aligned pairs at 140 and one column at 46",
+    "cells_sha256": "cc23134f6af3f41737d9ea587025879f7dbf31d0e1085a622f52428abc1a7236"
+  },
+  {
+    "name": "keys",
+    "size": "46x30",
+    "files": {
+      "png": "keys@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ae74194860c474c594978c0277c76ea991a93b8",
+    "note": "Shared key reference, aligned pairs at 140 and one column at 46",
+    "cells_sha256": "67c4af34be55a5e7a32be1c71d291208482104f11a69cce520db7c7c652a90f7"
+  },
+  {
+    "name": "focus-chat",
+    "size": "140x40",
+    "files": {
+      "png": "focus-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ae74194860c474c594978c0277c76ea991a93b8",
+    "note": "Comparison screen: chat input focused with bright box edge and caret, list selection inactive.",
+    "cells_sha256": "55f836b423dce92e7f77dd5f5544e555c7a71a087e7e121cdf897ad8b9bb83d4"
+  },
+  {
+    "name": "left-to-list",
+    "size": "140x40",
+    "files": {
+      "png": "left-to-list@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ae74194860c474c594978c0277c76ea991a93b8",
+    "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+    "cells_sha256": "7935e3600d0d21926c3e054175be907c02695eaf06c588ed52925414fb914656"
+  },
+  {
+    "name": "left-to-list",
+    "size": "46x30",
+    "files": {
+      "png": "left-to-list@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ae74194860c474c594978c0277c76ea991a93b8",
+    "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+    "cells_sha256": "4e944ba64f5b327062c705be282e16c60dc4d2ad8d24a7e1ae51ea8fe7398412"
+  },
+  {
+    "name": "focus-list-A",
+    "size": "140x40",
+    "files": {
+      "png": "focus-list-A@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ae74194860c474c594978c0277c76ea991a93b8",
+    "note": "Ship A: focused list row, no chat caret, quiet box edge, unchanged feed.",
+    "cells_sha256": "7935e3600d0d21926c3e054175be907c02695eaf06c588ed52925414fb914656"
+  },
+  {
+    "name": "list-to-chat",
+    "size": "140x40",
+    "files": {
+      "png": "list-to-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ae74194860c474c594978c0277c76ea991a93b8",
+    "note": "Right on the open row returns to its retained input, without reopening the feed.",
+    "cells_sha256": "f270c00ab51ca98d23e28bcd21cf2b2ab0b3e0abcd50038e906da22874a48bbf"
+  }
+]

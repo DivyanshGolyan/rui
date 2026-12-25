@@ -1,0 +1,80 @@
+[
+  {
+    "name": "search-typed",
+    "size": "140x40",
+    "files": {
+      "png": "search-typed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "dbc27ff6c43e0572dd2dc1b04463057d93cc1a84",
+    "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+    "cells_sha256": "eb5adba8354d9434756b4e85960391af8038a7feed7ac65d4473a5fce41cc051"
+  },
+  {
+    "name": "search-typed",
+    "size": "46x30",
+    "files": {
+      "png": "search-typed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "dbc27ff6c43e0572dd2dc1b04463057d93cc1a84",
+    "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+    "cells_sha256": "be8bca13a6eceb579d94a4b583c101ff9c52c5e62aa0057ec387ab4c30a0591f"
+  },
+  {
+    "name": "search-names",
+    "size": "140x40",
+    "files": {
+      "png": "search-names@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "dbc27ff6c43e0572dd2dc1b04463057d93cc1a84",
+    "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+    "cells_sha256": "7ab1fac632a5b280da51743e67d87749571d71586c05e629228747d356e6fe63"
+  },
+  {
+    "name": "search-names",
+    "size": "46x30",
+    "files": {
+      "png": "search-names@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "dbc27ff6c43e0572dd2dc1b04463057d93cc1a84",
+    "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+    "cells_sha256": "be8bca13a6eceb579d94a4b583c101ff9c52c5e62aa0057ec387ab4c30a0591f"
+  },
+  {
+    "name": "search-lands-tool",
+    "size": "140x40",
+    "files": {
+      "png": "search-lands-tool@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "dbc27ff6c43e0572dd2dc1b04463057d93cc1a84",
+    "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+    "cells_sha256": "9239e7c351afb4958adbf7e8d861a10de26cc3c77be1d8cf50ba3e1ac703c5c8"
+  },
+  {
+    "name": "focus-chat",
+    "size": "140x40",
+    "files": {
+      "png": "focus-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "dbc27ff6c43e0572dd2dc1b04463057d93cc1a84",
+    "note": "Comparison screen: chat input focused with bright box edge and caret, list selection inactive.",
+    "cells_sha256": "2fc303a98c0abac36c390302d3a5a05bba90c180566aaa831fbb381746aa0b35"
+  }
+]

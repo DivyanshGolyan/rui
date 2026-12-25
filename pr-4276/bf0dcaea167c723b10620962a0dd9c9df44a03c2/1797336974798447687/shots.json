@@ -1,0 +1,54 @@
+[
+  {
+    "name": "overview-selection",
+    "size": "140x40",
+    "files": {
+      "png": "overview-selection@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "bf0dcaea167c723b10620962a0dd9c9df44a03c2",
+    "note": "Two selected chats expose actions above Settings without opening either chat.",
+    "cells_sha256": "c33b8e814054fa96afdfbc6eb1bcb77e9a008a11c55211120762b74cf8190977"
+  },
+  {
+    "name": "overview-selection",
+    "size": "46x30",
+    "files": {
+      "png": "overview-selection@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "bf0dcaea167c723b10620962a0dd9c9df44a03c2",
+    "note": "Two selected chats expose actions above Settings without opening either chat.",
+    "cells_sha256": "ca5f8ffcaa9b0a70071df11811213937b584745a86760c39c4d9fbce82fce43c"
+  },
+  {
+    "name": "overview-selection-cleared",
+    "size": "140x40",
+    "files": {
+      "png": "overview-selection-cleared@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "bf0dcaea167c723b10620962a0dd9c9df44a03c2",
+    "note": "Escape clears the selected rows and hides bulk actions.",
+    "cells_sha256": "5186ce2fccc55a004f727304fb8b96d6f95ef83614de398449fcadcd516a6577"
+  },
+  {
+    "name": "overview-selection-cleared",
+    "size": "46x30",
+    "files": {
+      "png": "overview-selection-cleared@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "bf0dcaea167c723b10620962a0dd9c9df44a03c2",
+    "note": "Escape clears the selected rows and hides bulk actions.",
+    "cells_sha256": "3eae9c1cd03218027b58e1dcb980ec33c69cabfdcf2f4ef67684231dd12cf457"
+  }
+]

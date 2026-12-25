@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-history-images",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-history-images",
+        "size": "140x40",
+        "files": {
+          "png": "chat-history-images@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8812b8a495de20a8cdebd71923e8aa839b18d0b4",
+        "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+        "cells_sha256": "22ded1c4a88af4577d5b591dabf00528fb48eab2373bf6c8fbd4a05567cd3abe"
+      }
+    },
+    {
+      "name": "chat-history-images",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-history-images",
+        "size": "46x30",
+        "files": {
+          "png": "chat-history-images@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8812b8a495de20a8cdebd71923e8aa839b18d0b4",
+        "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+        "cells_sha256": "b6ec72b1feeebde0d3c15c2083ce0f76fb8451cc8986840ec1ff8941ecd23202"
+      }
+    },
+    {
+      "name": "chat-tool-image",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-tool-image",
+        "size": "140x40",
+        "files": {
+          "png": "chat-tool-image@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8812b8a495de20a8cdebd71923e8aa839b18d0b4",
+        "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+        "cells_sha256": "31bbb08620b79742edcabefdfbfe26bd7c7b714f76f49b32d6dfe140f8475717"
+      }
+    },
+    {
+      "name": "chat-tool-image",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-tool-image",
+        "size": "46x30",
+        "files": {
+          "png": "chat-tool-image@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8812b8a495de20a8cdebd71923e8aa839b18d0b4",
+        "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+        "cells_sha256": "07edccdaa25d291b66a4d497fb3731de92d8b1d3258fe9356922858438e9f526"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

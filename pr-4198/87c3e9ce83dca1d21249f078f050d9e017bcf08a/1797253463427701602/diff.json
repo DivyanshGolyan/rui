@@ -1,0 +1,63 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "search-names",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-names",
+        "size": "140x40",
+        "files": {
+          "png": "search-names@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "87c3e9ce83dca1d21249f078f050d9e017bcf08a",
+        "note": "A chat found by its name occupies one row with each matched word bold.",
+        "cells_sha256": "8246ab69369417ab0d3ba1ce57a005d13f99554917744cbc357c251489cdc50e"
+      }
+    },
+    {
+      "name": "search-names",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "search-names",
+        "size": "46x30",
+        "files": {
+          "png": "search-names@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "87c3e9ce83dca1d21249f078f050d9e017bcf08a",
+        "note": "A chat found by its name occupies one row with each matched word bold.",
+        "cells_sha256": "9dbf5404850bcab97d68c19a9b5bb0f79066405d8f3a9716b007a630915e4d14"
+      }
+    },
+    {
+      "name": "search-lands-tool",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-tool",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-tool@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "87c3e9ce83dca1d21249f078f050d9e017bcf08a",
+        "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+        "cells_sha256": "c64ade8b92d6ee4d221c28cdcfecdbccc63de057bf15136774dced2601be9baf"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

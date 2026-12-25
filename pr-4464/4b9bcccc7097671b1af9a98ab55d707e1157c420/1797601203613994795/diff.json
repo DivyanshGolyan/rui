@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "140x40",
+        "files": {
+          "png": "settings@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "40f36b0d1f861b3444f68e8299648c8d6f91611ed24e0599a199d7452c6f0c7e"
+      }
+    },
+    {
+      "name": "settings",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "46x30",
+        "files": {
+          "png": "settings@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "5a51e65a5c2dc6aad8000fa1e294d20259e8fdc453b7b8f9604a158d7803d275"
+      }
+    },
+    {
+      "name": "settings-profiling",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-profiling",
+        "size": "140x40",
+        "files": {
+          "png": "settings-profiling@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "Open the local profiling choices without starting a recording.",
+        "cells_sha256": "c68ba5c8a4610541e621682002f8677216ed75649164445edc7fd39954559077"
+      }
+    },
+    {
+      "name": "settings-profiling",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-profiling",
+        "size": "46x30",
+        "files": {
+          "png": "settings-profiling@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "Open the local profiling choices without starting a recording.",
+        "cells_sha256": "1f8e6178315baa2a03e7e7ae4509cb6a9708a390040038fa407899cd9d452999"
+      }
+    },
+    {
+      "name": "keys",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "keys",
+        "size": "140x40",
+        "files": {
+          "png": "keys@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "Shared key reference, aligned pairs at 140 and one column at 46",
+        "cells_sha256": "cc23134f6af3f41737d9ea587025879f7dbf31d0e1085a622f52428abc1a7236"
+      }
+    },
+    {
+      "name": "keys",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "keys",
+        "size": "46x30",
+        "files": {
+          "png": "keys@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "Shared key reference, aligned pairs at 140 and one column at 46",
+        "cells_sha256": "67c4af34be55a5e7a32be1c71d291208482104f11a69cce520db7c7c652a90f7"
+      }
+    },
+    {
+      "name": "settings-connections",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+        "cells_sha256": "cb65b32eb67495e3baf7607bcfbadd219d765bb53caaf39570cc64b5af453366"
+      }
+    },
+    {
+      "name": "settings-connections",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+        "cells_sha256": "a838df09792cf9289272f061b1b58aa3cfa9833d26e31240d43b2e1aa285add7"
+      }
+    },
+    {
+      "name": "settings-mcp",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-mcp",
+        "size": "140x40",
+        "files": {
+          "png": "settings-mcp@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "The chat shortcut opens Host MCP servers without sending a message.",
+        "cells_sha256": "c2f1fff5870fbf85c3e44c998eace9ac5cab78d0457137fdcd380dd4b0106726"
+      }
+    },
+    {
+      "name": "settings-mcp",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-mcp",
+        "size": "46x30",
+        "files": {
+          "png": "settings-mcp@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4b9bcccc7097671b1af9a98ab55d707e1157c420",
+        "note": "The chat shortcut opens Host MCP servers without sending a message.",
+        "cells_sha256": "1f8216e2a1de4e5465d09ea382ac5ae61787dcba1cad3585f75c6203dfea9725"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

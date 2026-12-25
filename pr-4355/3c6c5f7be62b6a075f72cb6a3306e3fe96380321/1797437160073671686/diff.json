@@ -1,0 +1,351 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-peer-exchange",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "Incoming and outgoing peer messages appear in one activity group",
+        "cells_sha256": "d706003295be898fbe821622197b6ac847f66bc3561d334b54237f60aff2cfbb"
+      }
+    },
+    {
+      "name": "fold-peer-exchange",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "Incoming and outgoing peer messages appear in one activity group",
+        "cells_sha256": "66cd2d4d3f4dc3419f02c6d3d1def6ae46615998ee81bdb4d5fac54663411a6b"
+      }
+    },
+    {
+      "name": "chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat",
+        "size": "140x40",
+        "files": {
+          "png": "chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+        "cells_sha256": "8426b89aef3706954cb041f9815a1b949f4ca157280eb7e78fc2ec85b3c207ee"
+      }
+    },
+    {
+      "name": "chat",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat",
+        "size": "46x30",
+        "files": {
+          "png": "chat@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+        "cells_sha256": "e179dd63f65cca5be223f3c2a86ab46e17affc3d6860bbbfff759bd4a7bd59f0"
+      }
+    },
+    {
+      "name": "message-revealed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "message-revealed",
+        "size": "140x40",
+        "files": {
+          "png": "message-revealed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+        "cells_sha256": "8f5a1c523cb5bf04cd70a3ea141d3bfdadd7d642b9e4d339c5ef9be88a22ef86"
+      }
+    },
+    {
+      "name": "message-revealed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "message-revealed",
+        "size": "46x30",
+        "files": {
+          "png": "message-revealed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+        "cells_sha256": "708a686363665d9bf4a953dd419bf8adb8f4fedc13d6533c32351b9a9bba8afe"
+      }
+    },
+    {
+      "name": "answer-revealed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "answer-revealed",
+        "size": "140x40",
+        "files": {
+          "png": "answer-revealed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "10b-answer-revealed: a click on an answer shows the copy mark \u29c9 in the blank row under its last line, and nothing moves",
+        "cells_sha256": "46644c132ce6e07aeec525cf05b1473c5447aaaee707b8a4cda7e9ccbd359081"
+      }
+    },
+    {
+      "name": "answer-revealed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "answer-revealed",
+        "size": "46x30",
+        "files": {
+          "png": "answer-revealed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "10b-answer-revealed: a click on an answer shows the copy mark \u29c9 in the blank row under its last line, and nothing moves",
+        "cells_sha256": "7370958d9c9a67e6a6e184650d7a65a769cc82bd4f3f1f20fd4d8481037236eb"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "d6ff4d67b78bfc0bb7440ce9fb8cdb8b455d2fc9ffa6d1ac0e85f32a8ae29d73"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "293daab3e5f42420265572e8fa1c30338e21fb750cb355ccd7151b315cc1dd91"
+      }
+    },
+    {
+      "name": "message-open-in-place",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "message-open-in-place",
+        "size": "140x40",
+        "files": {
+          "png": "message-open-in-place@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "A long sent message opens in place: every line shows in the feed, ending in the mark that closes it.",
+        "cells_sha256": "ea27606282f37b5ff45e152eed0925ff7c3ba02f0f02b1c43d19a65d80e0401b"
+      }
+    },
+    {
+      "name": "markdown",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown",
+        "size": "140x40",
+        "files": {
+          "png": "markdown@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "12b-markdown-code-table-link",
+        "cells_sha256": "91ace32919a727afd064cc05dd3b52a7c54b322f16e1099a9f693283ab91e292"
+      }
+    },
+    {
+      "name": "markdown",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown",
+        "size": "46x30",
+        "files": {
+          "png": "markdown@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "12b-markdown-code-table-link",
+        "cells_sha256": "c6869760325493b2502247a952c092ee02a44239d9c3e2f8564452b56f9b5330"
+      }
+    },
+    {
+      "name": "markdown-wrapped",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-wrapped@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "c6869760325493b2502247a952c092ee02a44239d9c3e2f8564452b56f9b5330"
+      }
+    },
+    {
+      "name": "markdown-wrapped",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-wrapped@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "2e304fff4ab529ad94724e18fe5ba7fb0cfbbe4adb7ce7636cb11fd0ffcfa34c"
+      }
+    },
+    {
+      "name": "markdown-links",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-links",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-links@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "An inner autolink, a local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+        "cells_sha256": "6c92afd6ac9803808cf725e45ccfde9514147f0b96334ecd0361de74a47f854b"
+      }
+    },
+    {
+      "name": "markdown-links",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-links",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-links@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "An inner autolink, a local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+        "cells_sha256": "cec3113fdcce7a510116ab9ddda6f95cfbd688e5636f4aa2398f37bfae316071"
+      }
+    },
+    {
+      "name": "no-color",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "no-color",
+        "size": "140x40",
+        "files": {
+          "png": "no-color@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "72-no-color: quiet one-line sidebar alongside the chat",
+        "cells_sha256": "b745149721f58c45d1b72770a41d537a6d99e5610863be7dbe762a0a8b3e739f"
+      }
+    },
+    {
+      "name": "no-color",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "no-color",
+        "size": "46x30",
+        "files": {
+          "png": "no-color@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3c6c5f7be62b6a075f72cb6a3306e3fe96380321",
+        "note": "72-no-color: quiet one-line sidebar alongside the chat",
+        "cells_sha256": "34223630f9783304e403f1cc9f726cdd9a2dd3a5702a8bae99bf78e4943a1482"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

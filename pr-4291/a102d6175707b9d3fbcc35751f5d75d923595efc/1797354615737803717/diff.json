@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings-connections",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+        "cells_sha256": "cb65b32eb67495e3baf7607bcfbadd219d765bb53caaf39570cc64b5af453366"
+      }
+    },
+    {
+      "name": "settings-connections",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+        "cells_sha256": "a838df09792cf9289272f061b1b58aa3cfa9833d26e31240d43b2e1aa285add7"
+      }
+    },
+    {
+      "name": "settings-connections-remove",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-remove",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-remove@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+        "cells_sha256": "ee4ac7ad1a22c77e3b08e9ef877bb94151a169c99b7157cf24d264a5c0000b70"
+      }
+    },
+    {
+      "name": "settings-connections-remove",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-remove",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-remove@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+        "cells_sha256": "d9812456da950ab639710d1716bf502d62958f086f1089400a5f069ae33222f9"
+      }
+    },
+    {
+      "name": "settings-connections-check",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-check",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-check@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+        "cells_sha256": "074bb54ff590dd03b2536dc103c2fa2160e295141ce7d54b46cf89c6c36b3069"
+      }
+    },
+    {
+      "name": "settings-connections-check",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-check",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-check@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+        "cells_sha256": "8604365f2279545210a4a8b5e42c37dfe58bd8c7a972abd4bdf46fba06cd4c92"
+      }
+    },
+    {
+      "name": "settings-connections-signed-in-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-in-open",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-signed-in-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "The signed-in device-code connection opened with Enter: its account email, each usage window's bar and part used, and when usage was read",
+        "cells_sha256": "33b6ad63c000408a80412d4e06e1e164ec8ddf3fed790647de726bb1c40cca64"
+      }
+    },
+    {
+      "name": "settings-connections-signed-in-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-in-open",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-signed-in-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "The signed-in device-code connection opened with Enter: its account email, each usage window's bar and part used, and when usage was read",
+        "cells_sha256": "dc06aea5523c4000b92762f44cfd982ed42499414bdc218895b0d39fbb115cfc"
+      }
+    },
+    {
+      "name": "settings-connections-sign-out",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-sign-out",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-sign-out@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "The built-in device-code row asks before signing out of the local credential.",
+        "cells_sha256": "1865d1c6bce25cc2a9d79d1e5b6031edb03c007feefbfb323efbcb225695dacf"
+      }
+    },
+    {
+      "name": "settings-connections-sign-out",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-sign-out",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-sign-out@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "a102d6175707b9d3fbcc35751f5d75d923595efc",
+        "note": "The built-in device-code row asks before signing out of the local credential.",
+        "cells_sha256": "dcb28ea29fc881a38188cced9592dddaf0d66fee73acadcde10a0b2577aa5c9e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

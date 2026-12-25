@@ -1,0 +1,262 @@
+[
+  {
+    "name": "first-run",
+    "size": "140x40",
+    "files": {
+      "png": "first-run@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Centered guided account chooser; no Session or chat composer is created",
+    "cells_sha256": "202d3b2bed8f011d3fbbc3dee6fbffdf0064359ca474d96ff4109dfec678bc81"
+  },
+  {
+    "name": "first-run",
+    "size": "46x30",
+    "files": {
+      "png": "first-run@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Centered guided account chooser; no Session or chat composer is created",
+    "cells_sha256": "ff25c4a954ea60dd7d5abda0dec793bb49c9c9ce0fbaaacb3b428d57ca8f9bce"
+  },
+  {
+    "name": "first-run-key",
+    "size": "140x40",
+    "files": {
+      "png": "first-run-key@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Focusable masked key, editable base URL and model, no publication",
+    "cells_sha256": "c270c7df03c16e98eefc218afad8348cc15858adca0d81a646d78a06e1ec3d30"
+  },
+  {
+    "name": "first-run-key",
+    "size": "46x30",
+    "files": {
+      "png": "first-run-key@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Focusable masked key, editable base URL and model, no publication",
+    "cells_sha256": "29206695a4029224d41459cfbfa010bfbaaf44566dac217e847b1c80ac57ffbd"
+  },
+  {
+    "name": "first-run-custom",
+    "size": "140x40",
+    "files": {
+      "png": "first-run-custom@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Custom connection starts in Base URL on first run",
+    "cells_sha256": "c71934c157765a1b9a0647b553c55ea83db0b87c9ef3390115bc33b480b6e9a3"
+  },
+  {
+    "name": "first-run-custom",
+    "size": "46x30",
+    "files": {
+      "png": "first-run-custom@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Custom connection starts in Base URL on first run",
+    "cells_sha256": "d0e24926daa319eb8bca4c016465363cc676ac20c2223e04f1f1511595c089a4"
+  },
+  {
+    "name": "settings",
+    "size": "140x40",
+    "files": {
+      "png": "settings@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+    "cells_sha256": "ecf87b80524dc511277744d9aaa9bb2613ef2ab0fb5b40b08a7669ebe6a5bfa4"
+  },
+  {
+    "name": "settings",
+    "size": "46x30",
+    "files": {
+      "png": "settings@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+    "cells_sha256": "26fe245db1a137d1e4fd2c2f65cc5fc495dab3ea5e8532250df28284ec3459e6"
+  },
+  {
+    "name": "settings-signin",
+    "size": "140x40",
+    "files": {
+      "png": "settings-signin@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Open the Add connection chooser from Settings and inspect all three choices",
+    "cells_sha256": "68ed87f47460ea8f3caeecf3183ab14f88e923aad0eb7280f0cef8c6088118b9"
+  },
+  {
+    "name": "settings-signin",
+    "size": "46x30",
+    "files": {
+      "png": "settings-signin@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Open the Add connection chooser from Settings and inspect all three choices",
+    "cells_sha256": "d07e387a199fc513c1681de685e7594750f78425912e0d92ce91851c0d982ea7"
+  },
+  {
+    "name": "settings-connections",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+    "cells_sha256": "333aad92461f05f2c00b177022eaafd0bde57333723a22c082bf4d3ed32cc860"
+  },
+  {
+    "name": "settings-connections",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+    "cells_sha256": "5c08562372d4daf9b33c9356143098ae353adecd1e1340d5d33a2715abe25bf3"
+  },
+  {
+    "name": "settings-connections-editor",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-editor@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+    "cells_sha256": "d640b451315f3d9556ce9be1478148928b59b3ae7480157f3b0270f1b979c0d8"
+  },
+  {
+    "name": "settings-connections-editor",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-editor@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+    "cells_sha256": "955425829724ad20f26477923fe67965236a0137f28bacf21d653029883d9957"
+  },
+  {
+    "name": "settings-connections-signed-in-open",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-signed-in-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "The signed-in device-code connection opened with Enter: its account email, each usage window's bar and part used, and when usage was read",
+    "cells_sha256": "8bd5168858dc50172138b165b7b2a7a0ffa96bf4bba366d01b6a1e751c882fba"
+  },
+  {
+    "name": "settings-connections-signed-in-open",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-signed-in-open@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "The signed-in device-code connection opened with Enter: its account email, each usage window's bar and part used, and when usage was read",
+    "cells_sha256": "8278705cd5123272f4061e30eeb8de7fa1253e3bc25c282972c843dd3422fc9b"
+  },
+  {
+    "name": "settings-connections-reauth",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-reauth@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "The device-code account opens its own sign-in method and Escape returns to the same account.",
+    "cells_sha256": "7f98221738cba3fc8017862a410042928516342f6c70021d89184d486295e774"
+  },
+  {
+    "name": "settings-connections-reauth",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-reauth@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "The device-code account opens its own sign-in method and Escape returns to the same account.",
+    "cells_sha256": "d1a9bac4ade726825450c0798297f35d89bb2e87d244971c8d83a9823745b9d1"
+  },
+  {
+    "name": "settings-connections-sign-out",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-sign-out@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "The built-in device-code row asks before signing out of the local credential.",
+    "cells_sha256": "1865d1c6bce25cc2a9d79d1e5b6031edb03c007feefbfb323efbcb225695dacf"
+  },
+  {
+    "name": "settings-connections-sign-out",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-sign-out@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "170796afdb8e33a1b49129472295774b05e15b21",
+    "note": "The built-in device-code row asks before signing out of the local credential.",
+    "cells_sha256": "dcb28ea29fc881a38188cced9592dddaf0d66fee73acadcde10a0b2577aa5c9e"
+  }
+]

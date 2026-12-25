@@ -1,0 +1,67 @@
+[
+  {
+    "name": "chat-image-viewer",
+    "size": "140x40",
+    "files": {
+      "png": "chat-image-viewer@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e4b85fd84c4c25a5d5d5ace9588336825ca1f186",
+    "note": "a click on a draft image's tile opens it big over the cleared screen; the right arrow shows the next held image",
+    "cells_sha256": "aad20e457c783e0dcc55416c7aea650822559d6d873ec695e4b93faf8c83cc56"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "140x40",
+    "files": {
+      "png": "chat-history-images@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e4b85fd84c4c25a5d5d5ace9588336825ca1f186",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "b17946dcb90ddc597da12d969a611e90a82715b6a93b9f1b44fe69bf1fea8c20"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "46x30",
+    "files": {
+      "png": "chat-history-images@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e4b85fd84c4c25a5d5d5ace9588336825ca1f186",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "770c814ac0f56259952bc031ff502efd2d7f77b581aaf79c6b5e5937bfc505eb"
+  },
+  {
+    "name": "chat-image-tiles-keys",
+    "size": "140x40",
+    "files": {
+      "png": "chat-image-tiles-keys@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e4b85fd84c4c25a5d5d5ace9588336825ca1f186",
+    "note": "the caret on the first line of a draft with three pasted images: Up selects the last tile, which draws its line and strong \u2715 and the key hint in the foot",
+    "cells_sha256": "a9083faf66b7fe6e50e5e0d3c3f0417c91e23bc41b24866b9d39ef8c19d699b4"
+  },
+  {
+    "name": "chat-image-tiles-keys",
+    "size": "46x30",
+    "files": {
+      "png": "chat-image-tiles-keys@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e4b85fd84c4c25a5d5d5ace9588336825ca1f186",
+    "note": "the caret on the first line of a draft with three pasted images: Up selects the last tile, which draws its line and strong \u2715 and the key hint in the foot",
+    "cells_sha256": "b12c21ddc0a1382b8823e2be3214a4070da3063d8ab2cfa51afa983c00f606ff"
+  }
+]

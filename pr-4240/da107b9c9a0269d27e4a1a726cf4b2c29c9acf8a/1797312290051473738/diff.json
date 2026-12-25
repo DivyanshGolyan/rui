@@ -1,0 +1,99 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "search-lands-message",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-message",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-message@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da107b9c9a0269d27e4a1a726cf4b2c29c9acf8a",
+        "note": "Opening a message match highlights the matching reply with the composer focused.",
+        "cells_sha256": "4319f3e9317d70b178669df600c1c27e8581d36acf2e46af80f0d9d0ecbbaaf4"
+      }
+    },
+    {
+      "name": "search-edit-after-landing",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-edit-after-landing",
+        "size": "140x40",
+        "files": {
+          "png": "search-edit-after-landing@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da107b9c9a0269d27e4a1a726cf4b2c29c9acf8a",
+        "note": "Typing removes the highlight while the reply stays in view.",
+        "cells_sha256": "99ef93610a1b7169bccd939bb095b563ae65cf11048b5bfa707e439e972a5eb5"
+      }
+    },
+    {
+      "name": "chat-new-below",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-new-below",
+        "size": "140x40",
+        "files": {
+          "png": "chat-new-below@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da107b9c9a0269d27e4a1a726cf4b2c29c9acf8a",
+        "note": "12a-conversation-new-below: incoming answer preserves the scrolled anchor",
+        "cells_sha256": "89c64068e323f7c6657e4fbb05e030e52831e0defffb82a77de05fbd0cb070f7"
+      }
+    },
+    {
+      "name": "chat-new-below",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-new-below",
+        "size": "46x30",
+        "files": {
+          "png": "chat-new-below@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da107b9c9a0269d27e4a1a726cf4b2c29c9acf8a",
+        "note": "12a-conversation-new-below: incoming answer preserves the scrolled anchor",
+        "cells_sha256": "8509f19f3c2cb6410cbe09269f8fae143c73d68aecd4f54147267a8945f6358d"
+      }
+    },
+    {
+      "name": "search-lands-tool",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-tool",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-tool@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da107b9c9a0269d27e4a1a726cf4b2c29c9acf8a",
+        "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+        "cells_sha256": "84246d388e60680209101b06aed5ca818ab48f63058d9c50fd43e00f8bb2cba2"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

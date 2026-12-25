@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "quiet-sidebar-expanded",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "quiet-sidebar-expanded",
+        "size": "140x40",
+        "files": {
+          "png": "quiet-sidebar-expanded@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4ffc4a76ee88e1e84ec72995a6a673462cb4a00f",
+        "note": "Expand the family and check that only quiet children dim",
+        "cells_sha256": "755ba15daf164b99edca02590e4c34d992472f8d45d3f655e9b77fd6ea12f996"
+      }
+    },
+    {
+      "name": "many-sessions-middle",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "many-sessions-middle",
+        "size": "46x30",
+        "files": {
+          "png": "many-sessions-middle@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4ffc4a76ee88e1e84ec72995a6a673462cb4a00f",
+        "note": "51a-many-sessions-middle",
+        "cells_sha256": "29262e221011b5e4bd0747b5a803aba6eea761db6d86907b79b8402fe7c0156f"
+      }
+    },
+    {
+      "name": "many-sessions-middle",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "many-sessions-middle",
+        "size": "140x40",
+        "files": {
+          "png": "many-sessions-middle@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4ffc4a76ee88e1e84ec72995a6a673462cb4a00f",
+        "note": "51a-many-sessions-middle",
+        "cells_sha256": "0344bae883423cd68dc929a29218dedf5d779d29ea6b943e2f961b6564307213"
+      }
+    },
+    {
+      "name": "many-sessions-pinned-end",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "many-sessions-pinned-end",
+        "size": "46x30",
+        "files": {
+          "png": "many-sessions-pinned-end@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4ffc4a76ee88e1e84ec72995a6a673462cb4a00f",
+        "note": "51c-many-sessions-pinned-end",
+        "cells_sha256": "5162cff812b24863b869cafeea5c5d3c7f40a5dcf3eeed59893ff9f0afc1f12e"
+      }
+    },
+    {
+      "name": "many-sessions-pinned-end",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "many-sessions-pinned-end",
+        "size": "140x40",
+        "files": {
+          "png": "many-sessions-pinned-end@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4ffc4a76ee88e1e84ec72995a6a673462cb4a00f",
+        "note": "51c-many-sessions-pinned-end",
+        "cells_sha256": "522bc90cf9babee3ae90d4a1d38ac917865f4d11b54585b667a6cd7d27356454"
+      }
+    },
+    {
+      "name": "sidebar-resize",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-resize",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-resize@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4ffc4a76ee88e1e84ec72995a6a673462cb4a00f",
+        "note": "Drag the wide sidebar gap across both panes, then release at the minimum width.",
+        "cells_sha256": "6d3287bf33ab8bf174820511dc75680cbde9d5918fa1b5da4315d9218990628e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

@@ -1,0 +1,236 @@
+[
+  {
+    "name": "chat-effort",
+    "size": "140x40",
+    "files": {
+      "png": "chat-effort@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "d83bce94838c68ef6ef40ae3b2fa54b0dc24fbd90fe9a282b0757f5459627503"
+  },
+  {
+    "name": "chat-effort",
+    "size": "46x30",
+    "files": {
+      "png": "chat-effort@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "f1f14cdf574c8556198e7c3ae15dbbd473019d5ca6b4b9d5dcf3f3871281650c"
+  },
+  {
+    "name": "settings-connections-editor",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-editor@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+    "cells_sha256": "a1a666a64e943e017bdfd52075b68f63665f8c0ac58cb5d3d8278daec929a1d0"
+  },
+  {
+    "name": "settings-connections-editor",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-editor@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+    "cells_sha256": "3d1bc7fa15f218954b01793a5cac8a5c556b644601cb3fe11263576d08bfb9ac"
+  },
+  {
+    "name": "settings-connections-editor-choices",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-editor-choices@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Authentication's choices open in a box over the rows below; the form keeps its size and every row keeps its place.",
+    "cells_sha256": "ef6dad968f4ada1d46e6b511d43ca8981618baacfb6f35183d549765c70b45ab"
+  },
+  {
+    "name": "settings-connections-editor-choices",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-editor-choices@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Authentication's choices open in a box over the rows below; the form keeps its size and every row keeps its place.",
+    "cells_sha256": "2d67f565fccca6a9cc26613520eb07468482900aa447227a5de662bdc3bba1d0"
+  },
+  {
+    "name": "settings-connections-editor-formats",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-editor-formats@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Request format's choices list the four request shapes a new endpoint can speak.",
+    "cells_sha256": "5b2f838170000295c148a269362b06e81366e5d62c0003e400b9915d8e822bf6"
+  },
+  {
+    "name": "settings-connections-editor-formats",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-editor-formats@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Request format's choices list the four request shapes a new endpoint can speak.",
+    "cells_sha256": "4c7e99c059fcf91e46113dbbbce544b4bd2ab3e7aaa8c8892f1357cb203158ad"
+  },
+  {
+    "name": "settings-connections-saved",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-saved@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Saving a keyless endpoint adds its own pending row, named from what was typed, while leaving the running Host and its original connection in place.",
+    "cells_sha256": "e3411944ceb88861eb2bba17fde9755ece639a371970098875d964d39dba2626"
+  },
+  {
+    "name": "settings-connections-saved",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-saved@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Saving a keyless endpoint adds its own pending row, named from what was typed, while leaving the running Host and its original connection in place.",
+    "cells_sha256": "c04c1e263ca2dfd3aa58675892a78081e89fa3a9c0ef9c01a9b0de981da52843"
+  },
+  {
+    "name": "settings-connections-edit",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-edit@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "1ad84bfdb865ab0e47516092632c6accd86400e559f7c637a91463a2ceb49480"
+  },
+  {
+    "name": "settings-connections-edit",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-edit@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "c82c84a506971490d0907f6c518db683c7b6ec6807cbde799116ef3bb964eaca"
+  },
+  {
+    "name": "settings-connections-remove",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-remove@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+    "cells_sha256": "ee4ac7ad1a22c77e3b08e9ef877bb94151a169c99b7157cf24d264a5c0000b70"
+  },
+  {
+    "name": "settings-connections-remove",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-remove@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+    "cells_sha256": "d9812456da950ab639710d1716bf502d62958f086f1089400a5f069ae33222f9"
+  },
+  {
+    "name": "settings-connections-removed",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-removed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Cancel leaves the saved edit intact. Confirmed removal updates the saved list while the running Host stays in place.",
+    "cells_sha256": "36fac935b343e0a9ad23c8978ccc3b10698e625d60e969bff92cc9a0169f8a70"
+  },
+  {
+    "name": "settings-connections-removed",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-removed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "Cancel leaves the saved edit intact. Confirmed removal updates the saved list while the running Host stays in place.",
+    "cells_sha256": "758a61eaabbba06007528d556c0ba4178c479751efdffdc22055a1f43e7763b7"
+  },
+  {
+    "name": "model-picker",
+    "size": "140x40",
+    "files": {
+      "png": "model-picker@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "App settings inline Model value editor with compact matches",
+    "cells_sha256": "99310a89762932808cecd2b8b1aac3cc4440bbfa441e6f14a408ffeec4736691"
+  },
+  {
+    "name": "model-picker",
+    "size": "46x30",
+    "files": {
+      "png": "model-picker@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a0588fb5cc3bf0c0d9142ac52b4c27c6935ac84d",
+    "note": "App settings inline Model value editor with compact matches",
+    "cells_sha256": "1a152addef7cf8c1386dd1b270cee90a8577acfe447ec68da21f522ae6719ffc"
+  }
+]

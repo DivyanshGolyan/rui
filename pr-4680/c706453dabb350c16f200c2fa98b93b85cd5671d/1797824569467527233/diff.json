@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "140x40",
+        "files": {
+          "png": "settings@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c706453dabb350c16f200c2fa98b93b85cd5671d",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "0656105937c23d1d3741e81ec5854d6b1ca6b5e6bcdf5ae74efcc17f79248ad7"
+      }
+    },
+    {
+      "name": "settings",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "46x30",
+        "files": {
+          "png": "settings@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c706453dabb350c16f200c2fa98b93b85cd5671d",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "8d9c71b2e9111f359d74ec9e52ce67ca4ddb428c56d16a95001b94fcb80480e0"
+      }
+    },
+    {
+      "name": "settings-profiling",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-profiling",
+        "size": "140x40",
+        "files": {
+          "png": "settings-profiling@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c706453dabb350c16f200c2fa98b93b85cd5671d",
+        "note": "Open the local profiling choices without starting a recording.",
+        "cells_sha256": "bfb556a2271b11112ce3bbc255d2e09775102033c804ba83df6b9102b16963c8"
+      }
+    },
+    {
+      "name": "settings-profiling",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-profiling",
+        "size": "46x30",
+        "files": {
+          "png": "settings-profiling@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c706453dabb350c16f200c2fa98b93b85cd5671d",
+        "note": "Open the local profiling choices without starting a recording.",
+        "cells_sha256": "230b6e3d217ae58276e59bb4a21bb823c49a7440f65b9b7dd9241df80552c130"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

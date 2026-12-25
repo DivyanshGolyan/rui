@@ -1,0 +1,54 @@
+[
+  {
+    "name": "focus-chat",
+    "size": "140x40",
+    "files": {
+      "png": "focus-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0fa7ae2b74ba888d85570e5a163f6dd239bb73ba",
+    "note": "Comparison screen: chat input focused with bright box edge and caret, list selection inactive.",
+    "cells_sha256": "099944d91b7865dde4c3ab51efa617fdffec8c87e7da5de3af2c5bbae5c10ab9"
+  },
+  {
+    "name": "left-to-list",
+    "size": "140x40",
+    "files": {
+      "png": "left-to-list@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0fa7ae2b74ba888d85570e5a163f6dd239bb73ba",
+    "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+    "cells_sha256": "c163c393e4f7e248c115286f13113c22cefdddc68e3e286ef64934236d20a696"
+  },
+  {
+    "name": "left-to-list",
+    "size": "46x30",
+    "files": {
+      "png": "left-to-list@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0fa7ae2b74ba888d85570e5a163f6dd239bb73ba",
+    "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+    "cells_sha256": "9e9e1558004c8b45068f6b8717f28e87a91c49b9f6ee45960b3a4c6b09f3729d"
+  },
+  {
+    "name": "list-to-chat",
+    "size": "140x40",
+    "files": {
+      "png": "list-to-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0fa7ae2b74ba888d85570e5a163f6dd239bb73ba",
+    "note": "Right on the open row returns to its retained input, without reopening the feed.",
+    "cells_sha256": "696fa3c1f687d02aded8ff644192e906f367769f285e0d36939f57e83ff12472"
+  }
+]

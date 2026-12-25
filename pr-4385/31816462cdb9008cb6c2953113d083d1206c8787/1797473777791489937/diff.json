@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-draft-image-after-command",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-draft-image-after-command",
+        "size": "140x40",
+        "files": {
+          "png": "chat-draft-image-after-command@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "31816462cdb9008cb6c2953113d083d1206c8787",
+        "note": "Running a built-in command leaves the pasted image tile in the chat composer",
+        "cells_sha256": "0fbe788ec2fc78a028b85f1a1f9859bd2f617813cc3cc93cf44b064078d3d90d"
+      }
+    },
+    {
+      "name": "chat-draft-image-after-command",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-image-after-command",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-image-after-command@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "31816462cdb9008cb6c2953113d083d1206c8787",
+        "note": "Running a built-in command leaves the pasted image tile in the chat composer",
+        "cells_sha256": "75f0080528a56f2ca79430c7d24615d35365c346b42dbde33793c70ba21cc58e"
+      }
+    },
+    {
+      "name": "chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat",
+        "size": "140x40",
+        "files": {
+          "png": "chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "31816462cdb9008cb6c2953113d083d1206c8787",
+        "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+        "cells_sha256": "b3d9df0db3bedb38f1507f752d81e83f4f027f399dfe0b2a34bf7567f9817486"
+      }
+    },
+    {
+      "name": "chat",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat",
+        "size": "46x30",
+        "files": {
+          "png": "chat@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "31816462cdb9008cb6c2953113d083d1206c8787",
+        "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+        "cells_sha256": "5219e9f9115d392c11cc08c48733ef40488a634511ea2fc01cf91b0c75a12a5d"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "31816462cdb9008cb6c2953113d083d1206c8787",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "9e3d492e66a876fc7c35ce15d8ef0a15f5a6542d28771d2d2881047486e15c80"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "31816462cdb9008cb6c2953113d083d1206c8787",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "947f6cc97a0307328cf87cb1674916e855867d41d78509202e7d0c3d78db44ee"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

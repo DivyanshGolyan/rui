@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "first-run-key",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "first-run-key",
+        "size": "140x40",
+        "files": {
+          "png": "first-run-key@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ae338dbad3ba498cee9c802f3cadd2f08d73031e",
+        "note": "Masked OpenAI key and editable model at the standard endpoint",
+        "cells_sha256": "5a2f1349463d45ae74583ced692bcf5a9c8dea502e86c7f60356607bc8d17761"
+      }
+    },
+    {
+      "name": "first-run-key",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "first-run-key",
+        "size": "46x30",
+        "files": {
+          "png": "first-run-key@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ae338dbad3ba498cee9c802f3cadd2f08d73031e",
+        "note": "Masked OpenAI key and editable model at the standard endpoint",
+        "cells_sha256": "4e3c76ad356919d92a0aca879c4e09a9c14990358c410c4769f56ef1c0fe9dc2"
+      }
+    },
+    {
+      "name": "first-run-custom",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "first-run-custom",
+        "size": "140x40",
+        "files": {
+          "png": "first-run-custom@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ae338dbad3ba498cee9c802f3cadd2f08d73031e",
+        "note": "Custom connection starts in Base URL on first run",
+        "cells_sha256": "808ae22ac2c1b4cb329a64200dbb90eb9974db110915903fac116615033c393e"
+      }
+    },
+    {
+      "name": "first-run-custom",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "first-run-custom",
+        "size": "46x30",
+        "files": {
+          "png": "first-run-custom@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ae338dbad3ba498cee9c802f3cadd2f08d73031e",
+        "note": "Custom connection starts in Base URL on first run",
+        "cells_sha256": "c87b7b89164d8d94340c235408d3923831bc51d8df571f4907a5e4a41de47d1b"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

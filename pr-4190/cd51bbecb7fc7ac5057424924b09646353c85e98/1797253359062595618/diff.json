@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-mixed-activity",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-mixed-activity",
+        "size": "140x40",
+        "files": {
+          "png": "fold-mixed-activity@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "cd51bbecb7fc7ac5057424924b09646353c85e98",
+        "note": "The hosted web action and the local Bash call share the grouped row gutter",
+        "cells_sha256": "0592b1d8181857ea32656e5ce1956127fbc76c0d2e2a30a6d8108c963133d2b1"
+      }
+    },
+    {
+      "name": "fold-mixed-activity",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-mixed-activity",
+        "size": "46x30",
+        "files": {
+          "png": "fold-mixed-activity@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "cd51bbecb7fc7ac5057424924b09646353c85e98",
+        "note": "The hosted web action and the local Bash call share the grouped row gutter",
+        "cells_sha256": "0a6bf2121a3a0df07d50a9728b3a3b971306a9e6fda92ebbeff7aa83f76b600d"
+      }
+    },
+    {
+      "name": "fold-tool-parts",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-tool-parts",
+        "size": "140x40",
+        "files": {
+          "png": "fold-tool-parts@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "cd51bbecb7fc7ac5057424924b09646353c85e98",
+        "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
+        "cells_sha256": "59a396d0d9de9edf15a7c13fa9bc1f839e43dc7ac2f9fc32b8b555ed60ec3fe3"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "cd51bbecb7fc7ac5057424924b09646353c85e98",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "d6ff4d67b78bfc0bb7440ce9fb8cdb8b455d2fc9ffa6d1ac0e85f32a8ae29d73"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "cd51bbecb7fc7ac5057424924b09646353c85e98",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "7000adbc9c26e113ff7d82a9cfca6d8806787a281f3f5d48ce9510c0f6282600"
+      }
+    },
+    {
+      "name": "tool-output-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-output-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-output-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "cd51bbecb7fc7ac5057424924b09646353c85e98",
+        "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+        "cells_sha256": "95c5800d0fb98912bfb98ab2232e177175f2976cfad82e6d196ea44ccab8f0b6"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

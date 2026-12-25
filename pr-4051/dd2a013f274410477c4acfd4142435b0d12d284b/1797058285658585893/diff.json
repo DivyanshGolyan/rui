@@ -1,0 +1,99 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "search-typed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-typed",
+        "size": "140x40",
+        "files": {
+          "png": "search-typed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "dd2a013f274410477c4acfd4142435b0d12d284b",
+        "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+        "cells_sha256": "dcb45e1a14ae54dc3532d8f1e3f16cbdcabc00fe581606c5ebdf5fbd1b77f4e5"
+      }
+    },
+    {
+      "name": "search-typed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "search-typed",
+        "size": "46x30",
+        "files": {
+          "png": "search-typed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "dd2a013f274410477c4acfd4142435b0d12d284b",
+        "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+        "cells_sha256": "70ebf4c3dfad029a3a5c2aaf20f01e7b8e88ae3a333ccd536b0fc75af26fd826"
+      }
+    },
+    {
+      "name": "overview-printable-ignored",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "overview-printable-ignored",
+        "size": "140x40",
+        "files": {
+          "png": "overview-printable-ignored@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "dd2a013f274410477c4acfd4142435b0d12d284b",
+        "note": "The list ignores printable input and has no command path",
+        "cells_sha256": "69c28f188376a60e1ede3f8353fd6e61b5a20d6a9d51a418971e958d49e59ca1"
+      }
+    },
+    {
+      "name": "overview-printable-ignored",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "overview-printable-ignored",
+        "size": "46x30",
+        "files": {
+          "png": "overview-printable-ignored@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "dd2a013f274410477c4acfd4142435b0d12d284b",
+        "note": "The list ignores printable input and has no command path",
+        "cells_sha256": "f4b5887aaf7fe8c505e3de977c6ab68362ed741dc533b025d1db34cc5457b0ca"
+      }
+    },
+    {
+      "name": "focus-browse-wide",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "focus-browse-wide",
+        "size": "140x40",
+        "files": {
+          "png": "focus-browse-wide@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "dd2a013f274410477c4acfd4142435b0d12d284b",
+        "note": "Wide keyboard list moves only move the highlight: the open chat stays in the main pane until Enter.",
+        "cells_sha256": "68f42bad438aa4eaf3875a6a4a22e597e0e6b70845d1cb329f7ccf562cd08bd4"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

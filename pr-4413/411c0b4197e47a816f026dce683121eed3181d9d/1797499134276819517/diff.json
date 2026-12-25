@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "sidebar-available",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-available",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-available@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "411c0b4197e47a816f026dce683121eed3181d9d",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "2a945218d36234d699603cf9c9c7a47c8bc67c8dd1d111d710e12292dab26da1"
+      }
+    },
+    {
+      "name": "sidebar-available",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "sidebar-available",
+        "size": "46x30",
+        "files": {
+          "png": "sidebar-available@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "411c0b4197e47a816f026dce683121eed3181d9d",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "f57251a1f4828d6f7aacafbd46eefba4ccdae5dc7b95f8769484737eff26cd75"
+      }
+    },
+    {
+      "name": "chat-after-upgrade",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "140x40",
+        "files": {
+          "png": "chat-after-upgrade@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "411c0b4197e47a816f026dce683121eed3181d9d",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "613069e3d4733fa3a0e5763bd419d5a55c0a1ce426b1ee58200129fb7577252e"
+      }
+    },
+    {
+      "name": "chat-after-upgrade",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "46x30",
+        "files": {
+          "png": "chat-after-upgrade@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "411c0b4197e47a816f026dce683121eed3181d9d",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "8655d66f2e1174c4e92e684f12a3c6dd44aabef7d2140ef42dd8aa0b6144a425"
+      }
+    },
+    {
+      "name": "archived-view",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "archived-view",
+        "size": "140x40",
+        "files": {
+          "png": "archived-view@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "411c0b4197e47a816f026dce683121eed3181d9d",
+        "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+        "cells_sha256": "795ca611520cf86c0ffa6ae5b0be363eadab6d1f3ef39c7bf831e5992f365b2a"
+      }
+    },
+    {
+      "name": "archived-view",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "archived-view",
+        "size": "46x30",
+        "files": {
+          "png": "archived-view@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "411c0b4197e47a816f026dce683121eed3181d9d",
+        "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+        "cells_sha256": "35f9d920ea7fe2fb85cfa16056eab0bd44901534b63968baebc6365cac658293"
+      }
+    },
+    {
+      "name": "settings-available",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-available",
+        "size": "140x40",
+        "files": {
+          "png": "settings-available@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "411c0b4197e47a816f026dce683121eed3181d9d",
+        "note": "App settings while a newer release is offered: Version names it after the installed version",
+        "cells_sha256": "a3c56b48bc5abc6bbb42e05e7e77e750e878370966c660779612cc70628ce469"
+      }
+    },
+    {
+      "name": "settings-available",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-available",
+        "size": "46x30",
+        "files": {
+          "png": "settings-available@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "411c0b4197e47a816f026dce683121eed3181d9d",
+        "note": "App settings while a newer release is offered: Version names it after the installed version",
+        "cells_sha256": "2d39d00e4247b102183078ee5a7c6952da0136173661924421c21891ce32444d"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

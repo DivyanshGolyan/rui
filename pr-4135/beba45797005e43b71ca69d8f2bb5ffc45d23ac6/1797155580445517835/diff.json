@@ -1,0 +1,171 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "list-hover",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "list-hover",
+        "size": "140x40",
+        "files": {
+          "png": "list-hover@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "beba45797005e43b71ca69d8f2bb5ffc45d23ac6",
+        "note": "Pointer over Release notes for 0.60; L2 SGR motion, selection unchanged",
+        "cells_sha256": "25c3474964d326f46c056740e3103b7563a92e7692beef1f0907af5b634b250d"
+      }
+    },
+    {
+      "name": "list-hover",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "list-hover",
+        "size": "46x30",
+        "files": {
+          "png": "list-hover@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "beba45797005e43b71ca69d8f2bb5ffc45d23ac6",
+        "note": "Pointer over Release notes for 0.60; L2 SGR motion, selection unchanged",
+        "cells_sha256": "a4ac3f47c15237adf24cd659d3be7c7fc0113a5ceb1a6f722721ef536e580644"
+      }
+    },
+    {
+      "name": "search-names",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-names",
+        "size": "140x40",
+        "files": {
+          "png": "search-names@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "beba45797005e43b71ca69d8f2bb5ffc45d23ac6",
+        "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+        "cells_sha256": "d9ef0b7d1ea852a1e0631eee3bc13d38ebca10476d151e3106dca32cf18ea59b"
+      }
+    },
+    {
+      "name": "search-names",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "search-names",
+        "size": "46x30",
+        "files": {
+          "png": "search-names@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "beba45797005e43b71ca69d8f2bb5ffc45d23ac6",
+        "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+        "cells_sha256": "5adf3d50def2153dcfc1198a6cb07fd0ed9ed30e5c0b2b6f8b8d89ca630e7702"
+      }
+    },
+    {
+      "name": "many-sessions-middle",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "many-sessions-middle",
+        "size": "46x30",
+        "files": {
+          "png": "many-sessions-middle@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "beba45797005e43b71ca69d8f2bb5ffc45d23ac6",
+        "note": "51a-many-sessions-middle",
+        "cells_sha256": "6e80c0d47136090cce4cf91ad54f98f86724351c1cdf8480068370abf4b85c4f"
+      }
+    },
+    {
+      "name": "many-sessions-middle",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "many-sessions-middle",
+        "size": "140x40",
+        "files": {
+          "png": "many-sessions-middle@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "beba45797005e43b71ca69d8f2bb5ffc45d23ac6",
+        "note": "51a-many-sessions-middle",
+        "cells_sha256": "93480ece0acf364b5ee22556afec135424428a638e8ade87c656e2a8e59092aa"
+      }
+    },
+    {
+      "name": "many-sessions-pinned-end",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "many-sessions-pinned-end",
+        "size": "46x30",
+        "files": {
+          "png": "many-sessions-pinned-end@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "beba45797005e43b71ca69d8f2bb5ffc45d23ac6",
+        "note": "51c-many-sessions-pinned-end",
+        "cells_sha256": "8ac3c18d899385378f15423768c2cc85e7d275329b928d82906e55f01e4f2e86"
+      }
+    },
+    {
+      "name": "many-sessions-pinned-end",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "many-sessions-pinned-end",
+        "size": "140x40",
+        "files": {
+          "png": "many-sessions-pinned-end@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "beba45797005e43b71ca69d8f2bb5ffc45d23ac6",
+        "note": "51c-many-sessions-pinned-end",
+        "cells_sha256": "6f1d758c61499ea7adb77168be8138ff64bbd5376fb778a6e1128aeee91f7495"
+      }
+    },
+    {
+      "name": "chat-sidebar-rows",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-sidebar-rows",
+        "size": "140x40",
+        "files": {
+          "png": "chat-sidebar-rows@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "beba45797005e43b71ca69d8f2bb5ffc45d23ac6",
+        "note": "51e-chat-sidebar-populated",
+        "cells_sha256": "c62e9cf92ae52726f8beb2e6032692db26d0b382ffd14333f9649bca0af93401"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

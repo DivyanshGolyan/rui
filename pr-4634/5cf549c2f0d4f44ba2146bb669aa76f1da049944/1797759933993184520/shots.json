@@ -1,0 +1,93 @@
+[
+  {
+    "name": "chat-image-viewer",
+    "size": "140x40",
+    "files": {
+      "png": "chat-image-viewer@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf549c2f0d4f44ba2146bb669aa76f1da049944",
+    "note": "a click on a draft image's tile opens it big over the cleared screen; the right arrow shows the next held image",
+    "cells_sha256": "11d6ea01fca341f3b513973e39965e87deafe158b389d5b41518f440ae791ef1"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "140x40",
+    "files": {
+      "png": "chat-history-images@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf549c2f0d4f44ba2146bb669aa76f1da049944",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "b17946dcb90ddc597da12d969a611e90a82715b6a93b9f1b44fe69bf1fea8c20"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "46x30",
+    "files": {
+      "png": "chat-history-images@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf549c2f0d4f44ba2146bb669aa76f1da049944",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "770c814ac0f56259952bc031ff502efd2d7f77b581aaf79c6b5e5937bfc505eb"
+  },
+  {
+    "name": "markdown-wrapped",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-wrapped@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf549c2f0d4f44ba2146bb669aa76f1da049944",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "016cdbf4aa2096099a103c25fc8a9609a070db342ab43637d493a8cdec26cccf"
+  },
+  {
+    "name": "markdown-wrapped",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-wrapped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf549c2f0d4f44ba2146bb669aa76f1da049944",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "96ed775ccb35117118d8b4c1040cb947b0cd889d162b1a293636cab2363c792d"
+  },
+  {
+    "name": "markdown-fence",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-fence@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf549c2f0d4f44ba2146bb669aa76f1da049944",
+    "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
+    "cells_sha256": "527cf45f79c48eba9fe45bfaac621dc17f25dad889b30fc77c7302fd06c33ea3"
+  },
+  {
+    "name": "markdown-fence",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-fence@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf549c2f0d4f44ba2146bb669aa76f1da049944",
+    "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
+    "cells_sha256": "6393d0ce3aa5c35f0a8bff87036386ab7a457b6db58f1b78a066497dd0fcbb15"
+  }
+]

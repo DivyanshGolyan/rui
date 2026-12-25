@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-scrolled",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-scrolled",
+        "size": "140x40",
+        "files": {
+          "png": "chat-scrolled@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d8bf70ba3d07ddbbd5b3f6d8c54be091dbbcc1e6",
+        "note": "11-conversation-scrolled",
+        "cells_sha256": "8ceb597786958d763ecd4d4dd6720938f5fb5ef870e1f6354c1aa3c0bee0c0fe"
+      }
+    },
+    {
+      "name": "chat-scrolled",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-scrolled",
+        "size": "46x30",
+        "files": {
+          "png": "chat-scrolled@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d8bf70ba3d07ddbbd5b3f6d8c54be091dbbcc1e6",
+        "note": "11-conversation-scrolled",
+        "cells_sha256": "8e3ea1836b4a9123f50133907264f96a406f8b3137649f10c640b70490fe9b91"
+      }
+    },
+    {
+      "name": "chat-new-below",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-new-below",
+        "size": "140x40",
+        "files": {
+          "png": "chat-new-below@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d8bf70ba3d07ddbbd5b3f6d8c54be091dbbcc1e6",
+        "note": "12a-conversation-new-below: incoming answer preserves the scrolled anchor",
+        "cells_sha256": "fcc678af849139e1c2ad794faa52b5c51852b5353bd596ee2f3aaf653d6f5fdc"
+      }
+    },
+    {
+      "name": "chat-new-below",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-new-below",
+        "size": "46x30",
+        "files": {
+          "png": "chat-new-below@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d8bf70ba3d07ddbbd5b3f6d8c54be091dbbcc1e6",
+        "note": "12a-conversation-new-below: incoming answer preserves the scrolled anchor",
+        "cells_sha256": "8509f19f3c2cb6410cbe09269f8fae143c73d68aecd4f54147267a8945f6358d"
+      }
+    },
+    {
+      "name": "chat-sidebar-rows",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-sidebar-rows",
+        "size": "140x40",
+        "files": {
+          "png": "chat-sidebar-rows@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d8bf70ba3d07ddbbd5b3f6d8c54be091dbbcc1e6",
+        "note": "51e-chat-sidebar-populated",
+        "cells_sha256": "4fc06dc11f368684fce64f745b2a952554918aa9a79e6428ac8d9c46da493a89"
+      }
+    },
+    {
+      "name": "list-to-chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "list-to-chat",
+        "size": "140x40",
+        "files": {
+          "png": "list-to-chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d8bf70ba3d07ddbbd5b3f6d8c54be091dbbcc1e6",
+        "note": "Right on the open row returns to its retained input, without reopening the feed.",
+        "cells_sha256": "a6eaa5eb4182c6ff5b2328d4c558a2d1af1da997aa335d75d700a6ceb3f86ca5"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

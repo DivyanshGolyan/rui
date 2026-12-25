@@ -1,0 +1,67 @@
+[
+  {
+    "name": "fold-tool-parts",
+    "size": "140x40",
+    "files": {
+      "png": "fold-tool-parts@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0b4ea78d3106df02406a6bf21bcec953b2572462",
+    "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
+    "cells_sha256": "8d2ded6e9bb1eddd68ef432acba14791014cffde7046ee0e2c6332812b1ffd28"
+  },
+  {
+    "name": "empty-answer-after-tools",
+    "size": "140x40",
+    "files": {
+      "png": "empty-answer-after-tools@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0b4ea78d3106df02406a6bf21bcec953b2572462",
+    "note": "A completed zero-byte answer takes no row after the closed tool group",
+    "cells_sha256": "682717cc090d174e1cbdd6b6d82f403977d49710cc19df1b96d5213227d4cf4f"
+  },
+  {
+    "name": "empty-answer-after-tools",
+    "size": "46x30",
+    "files": {
+      "png": "empty-answer-after-tools@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0b4ea78d3106df02406a6bf21bcec953b2572462",
+    "note": "A completed zero-byte answer takes no row after the closed tool group",
+    "cells_sha256": "9a192adb280007604b7173a8928cbccdf1482b0c46d53d112cf6e60d7d9fa381"
+  },
+  {
+    "name": "tools-steps-running",
+    "size": "140x40",
+    "files": {
+      "png": "tools-steps-running@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0b4ea78d3106df02406a6bf21bcec953b2572462",
+    "note": "The turn's finished steps fold into one group row while the next call runs on the tail row",
+    "cells_sha256": "9d23a20324be6eff26ab2c7891a948f2b3d11985c04ea6f325bf99bf963d8437"
+  },
+  {
+    "name": "tools-steps-running",
+    "size": "46x30",
+    "files": {
+      "png": "tools-steps-running@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0b4ea78d3106df02406a6bf21bcec953b2572462",
+    "note": "The turn's finished steps fold into one group row while the next call runs on the tail row",
+    "cells_sha256": "7ce60f43ee40f1ca7743a2fd296a009b3ba065acffedb223ce1ef605e3d46e6e"
+  }
+]

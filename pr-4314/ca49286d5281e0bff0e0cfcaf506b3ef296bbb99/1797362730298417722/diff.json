@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "quiet-sidebar",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "quiet-sidebar",
+        "size": "140x40",
+        "files": {
+          "png": "quiet-sidebar@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "The collapsed family keeps its child and attention counts. Narrow terminals show only the conversation.",
+        "cells_sha256": "5d302d87de709e0f31e9baf8b33d64970033d97545916bf8a18f3a4c26588e32"
+      }
+    },
+    {
+      "name": "quiet-sidebar",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "quiet-sidebar",
+        "size": "46x30",
+        "files": {
+          "png": "quiet-sidebar@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "The collapsed family keeps its child and attention counts. Narrow terminals show only the conversation.",
+        "cells_sha256": "628f23ec81fb92614b9caf74750d9ad5ddc6772d1a45583cea793a8e8c660c97"
+      }
+    },
+    {
+      "name": "quiet-sidebar-expanded",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "quiet-sidebar-expanded",
+        "size": "140x40",
+        "files": {
+          "png": "quiet-sidebar-expanded@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "Expand the family and check that only quiet children dim",
+        "cells_sha256": "2460b7e0bca41b5022eede9b8f23c700be4f9bd6424734d54d5404cbe4c56878"
+      }
+    },
+    {
+      "name": "chat-sidebar-rows",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-sidebar-rows",
+        "size": "140x40",
+        "files": {
+          "png": "chat-sidebar-rows@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "51e-chat-sidebar-populated",
+        "cells_sha256": "76df73cb3c51d1d42671698c801c0c307d8545b2a778063bbabb07d877682f26"
+      }
+    },
+    {
+      "name": "sidebar-resize-start",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-resize-start",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-resize-start@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "The open chat starts with a 40-column sidebar.",
+        "cells_sha256": "ac63efd041434488083dc28ac2d777cfd44a9f09e3f73cd5e6292a9cb07c2cda"
+      }
+    },
+    {
+      "name": "sidebar-resize-wide",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-resize-wide",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-resize-wide@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "Drag the visible right border into the chat and release at 65 columns.",
+        "cells_sha256": "0a5e26777401ca7a9f8b28a4714538ffaa01586d8580b7512b8b9b9e88d7d110"
+      }
+    },
+    {
+      "name": "focus-chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "focus-chat",
+        "size": "140x40",
+        "files": {
+          "png": "focus-chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "Comparison screen: chat input focused with bright box edge and caret, list selection inactive.",
+        "cells_sha256": "8d1d1bde07a14b0e97979a7091af826dfc47394c3fe8f2a108d141c8827f8e9c"
+      }
+    },
+    {
+      "name": "left-to-list",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "left-to-list",
+        "size": "140x40",
+        "files": {
+          "png": "left-to-list@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+        "cells_sha256": "30611e340d0d4c89936d95d3b5f2e887033802319a11176963aef2f1d99602f4"
+      }
+    },
+    {
+      "name": "left-to-list",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "left-to-list",
+        "size": "46x30",
+        "files": {
+          "png": "left-to-list@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+        "cells_sha256": "5e5344ac41d40994bba4275138fb65e8608a0b5c7b5630598453507eb8b0bc2a"
+      }
+    },
+    {
+      "name": "focus-list-A",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "focus-list-A",
+        "size": "140x40",
+        "files": {
+          "png": "focus-list-A@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ca49286d5281e0bff0e0cfcaf506b3ef296bbb99",
+        "note": "Ship A: focused list row, no chat caret, quiet box edge, unchanged feed.",
+        "cells_sha256": "30611e340d0d4c89936d95d3b5f2e887033802319a11176963aef2f1d99602f4"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

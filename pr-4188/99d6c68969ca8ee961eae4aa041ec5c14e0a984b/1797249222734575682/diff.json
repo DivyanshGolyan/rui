@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "background-list",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "140x40",
+        "files": {
+          "png": "background-list@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "99d6c68969ca8ee961eae4aa041ec5c14e0a984b",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "9c89cc8359b80740022c0eecd557c6d5ab780985ca23a9734c42fb1f3645efd5"
+      }
+    },
+    {
+      "name": "background-list",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "46x30",
+        "files": {
+          "png": "background-list@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "99d6c68969ca8ee961eae4aa041ec5c14e0a984b",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "476db278b9817df42e6c245b1caeaeb7c1b39a833e7cb6730ec9575000c3bf95"
+      }
+    },
+    {
+      "name": "many-sessions-middle",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "many-sessions-middle",
+        "size": "46x30",
+        "files": {
+          "png": "many-sessions-middle@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "99d6c68969ca8ee961eae4aa041ec5c14e0a984b",
+        "note": "51a-many-sessions-middle",
+        "cells_sha256": "21296d26ab44384a673294bff75540c614b816dd4a52caa4858ddb502bfe7d97"
+      }
+    },
+    {
+      "name": "many-sessions-middle",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "many-sessions-middle",
+        "size": "140x40",
+        "files": {
+          "png": "many-sessions-middle@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "99d6c68969ca8ee961eae4aa041ec5c14e0a984b",
+        "note": "51a-many-sessions-middle",
+        "cells_sha256": "9f5598c2c84c6294a5554f7d6d2348517a160bdb3fceec3cce8a9117ce879cbe"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

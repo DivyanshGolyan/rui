@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "start-model",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "start-model",
+        "size": "140x40",
+        "files": {
+          "png": "start-model@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "Empty-chat model word opens the shared Model choice alone above the input",
+        "cells_sha256": "b0018e2d51c5bc8a280f62e4471e04acd3891216c079c8c64c27ec7d71ebf065"
+      }
+    },
+    {
+      "name": "start-model",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "start-model",
+        "size": "46x30",
+        "files": {
+          "png": "start-model@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "Empty-chat model word opens the shared Model choice alone above the input",
+        "cells_sha256": "f805b3ee69c671a350c1daf432b5a33e0da51946c01c42c5726a289d402d36b3"
+      }
+    },
+    {
+      "name": "start-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "start-effort",
+        "size": "140x40",
+        "files": {
+          "png": "start-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "Tab Tab Enter opens the shared Effort choice alone above the input",
+        "cells_sha256": "4a56c7591da90a0ace9ac36265d7f91fc037fc703bebf2c627ed8e8c3cbebf82"
+      }
+    },
+    {
+      "name": "start-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "start-effort",
+        "size": "46x30",
+        "files": {
+          "png": "start-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "Tab Tab Enter opens the shared Effort choice alone above the input",
+        "cells_sha256": "572ddae4ea231cfa6a4ffcd6765aa52e205a856b17b387a0c9cef9ff67265d59"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "140x40",
+        "files": {
+          "png": "chat-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "dbb9cd8b5900dc8a90497405e843588e8b3089079ec87d3034bf91ef7dc5ff46"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "46x30",
+        "files": {
+          "png": "chat-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "f1f14cdf574c8556198e7c3ae15dbbd473019d5ca6b4b9d5dcf3f3871281650c"
+      }
+    },
+    {
+      "name": "model-picker",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "model-picker",
+        "size": "140x40",
+        "files": {
+          "png": "model-picker@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "App settings inline Model value editor with compact matches",
+        "cells_sha256": "8a2949bbd62706a863ac64411de7c4e1a205bc2ca12d567abf14b43b35601dfa"
+      }
+    },
+    {
+      "name": "model-picker",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "model-picker",
+        "size": "46x30",
+        "files": {
+          "png": "model-picker@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "App settings inline Model value editor with compact matches",
+        "cells_sha256": "65b98caae6ff2d65460d27c466ac545e37d08c47064cceeffa59abfc46b9802a"
+      }
+    },
+    {
+      "name": "model-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "model-filter",
+        "size": "140x40",
+        "files": {
+          "png": "model-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "App settings Model inline value filtered by ter; no separate Filter row",
+        "cells_sha256": "ec94a2ac3adef25f4ee8f4f04f4a9485afa11b1525db3423f6562efa833455f6"
+      }
+    },
+    {
+      "name": "model-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "model-filter",
+        "size": "46x30",
+        "files": {
+          "png": "model-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7d610b87f045add0da003461b3da6e63b836bf43",
+        "note": "App settings Model inline value filtered by ter; no separate Filter row",
+        "cells_sha256": "fc7cd9eaf2f4d6dbccab93685f318a7aa7d67455671018bc9275f48102a0769b"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

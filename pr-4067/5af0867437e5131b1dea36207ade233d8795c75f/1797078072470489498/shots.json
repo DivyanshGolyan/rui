@@ -1,0 +1,80 @@
+[
+  {
+    "name": "settings-mcp",
+    "size": "140x40",
+    "files": {
+      "png": "settings-mcp@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5af0867437e5131b1dea36207ade233d8795c75f",
+    "note": "The chat shortcut opens Host MCP servers without sending a message.",
+    "cells_sha256": "52d739a02710a0228fec2b2633caca553500f532f74074d79a3707bfd4f004dd"
+  },
+  {
+    "name": "settings-mcp",
+    "size": "46x30",
+    "files": {
+      "png": "settings-mcp@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5af0867437e5131b1dea36207ade233d8795c75f",
+    "note": "The chat shortcut opens Host MCP servers without sending a message.",
+    "cells_sha256": "e0ba338595078378a2d10435117f6795259b0d895e043d53c07f684413d6514a"
+  },
+  {
+    "name": "settings-mcp-http",
+    "size": "140x40",
+    "files": {
+      "png": "settings-mcp-http@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5af0867437e5131b1dea36207ade233d8795c75f",
+    "note": "Settings opens the HTTP server form next to Connections.",
+    "cells_sha256": "87f4e394a86685db8b5bd2bc1fcf598ca057b87fc1978a3264e09e1d2b62525e"
+  },
+  {
+    "name": "settings-mcp-http",
+    "size": "46x30",
+    "files": {
+      "png": "settings-mcp-http@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5af0867437e5131b1dea36207ade233d8795c75f",
+    "note": "Settings opens the HTTP server form next to Connections.",
+    "cells_sha256": "815e5b5bc09dcf3f65db121330d23f6b02ff8c1091ab5785ee800364b782ff13"
+  },
+  {
+    "name": "settings-mcp-stdio",
+    "size": "140x40",
+    "files": {
+      "png": "settings-mcp-stdio@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5af0867437e5131b1dea36207ade233d8795c75f",
+    "note": "The local server form separates command and arguments.",
+    "cells_sha256": "27a3c23628a32eae7d02a2f219aeed3979f3e7682bc1e898c76e5e8ffd520e70"
+  },
+  {
+    "name": "settings-mcp-stdio",
+    "size": "46x30",
+    "files": {
+      "png": "settings-mcp-stdio@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5af0867437e5131b1dea36207ade233d8795c75f",
+    "note": "The local server form separates command and arguments.",
+    "cells_sha256": "f4063ce018b9c569289d665132a9ee34cce7e3296828383da8bbd62d8a74cd7a"
+  }
+]

@@ -1,0 +1,54 @@
+[
+  {
+    "name": "sidebar-failure",
+    "size": "140x40",
+    "files": {
+      "png": "sidebar-failure@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3d1c2b76d73656d3e9dc151ccf41889813ba016a",
+    "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+    "cells_sha256": "8664bb29279828df28f4afe6fbb191df043e1fb050b0d8dc8396825b79747f30"
+  },
+  {
+    "name": "sidebar-failure",
+    "size": "46x30",
+    "files": {
+      "png": "sidebar-failure@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3d1c2b76d73656d3e9dc151ccf41889813ba016a",
+    "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+    "cells_sha256": "47ac4d80bf12676fd2a508bec988e9ab39c047166daffda2106512f20c0e869c"
+  },
+  {
+    "name": "chat-after-upgrade",
+    "size": "140x40",
+    "files": {
+      "png": "chat-after-upgrade@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3d1c2b76d73656d3e9dc151ccf41889813ba016a",
+    "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+    "cells_sha256": "cc31ec21da129fe4319c6964e64b1693c3fbe70e8b7a2e3865df8be2497cb754"
+  },
+  {
+    "name": "chat-after-upgrade",
+    "size": "46x30",
+    "files": {
+      "png": "chat-after-upgrade@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3d1c2b76d73656d3e9dc151ccf41889813ba016a",
+    "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+    "cells_sha256": "8655d66f2e1174c4e92e684f12a3c6dd44aabef7d2140ef42dd8aa0b6144a425"
+  }
+]

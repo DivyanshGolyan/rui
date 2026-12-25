@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "quiet-overview",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "quiet-overview",
+        "size": "140x40",
+        "files": {
+          "png": "quiet-overview@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "00fff4fea458b2e8d5e98a7cdfd3e508ec61857c",
+        "note": "Whole rows, including marks, names and compact activity ages, dim only for never-written finished and working chats; approval stays loud",
+        "cells_sha256": "69b9d64487e530b0fbf98da5830647120d86b73806c0c11c26bbe079aab1ff79"
+      }
+    },
+    {
+      "name": "quiet-overview",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "quiet-overview",
+        "size": "46x30",
+        "files": {
+          "png": "quiet-overview@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "00fff4fea458b2e8d5e98a7cdfd3e508ec61857c",
+        "note": "Whole rows, including marks, names and compact activity ages, dim only for never-written finished and working chats; approval stays loud",
+        "cells_sha256": "4ccea80d85171fc02de29ccdede068f6ffbcc3c6e41e71e574b4ed346b0813f5"
+      }
+    },
+    {
+      "name": "search-lands-tool",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-tool",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-tool@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "00fff4fea458b2e8d5e98a7cdfd3e508ec61857c",
+        "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+        "cells_sha256": "9aca30131ea81cfa13508a87812bf8f42f4654639420de1816eae3cc6697f980"
+      }
+    },
+    {
+      "name": "chat-sidebar-rows",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-sidebar-rows",
+        "size": "140x40",
+        "files": {
+          "png": "chat-sidebar-rows@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "00fff4fea458b2e8d5e98a7cdfd3e508ec61857c",
+        "note": "51e-chat-sidebar-populated",
+        "cells_sha256": "7b7e62d7446e75c99de81f63e2d95decd8e0f33ddbaaa7acbbaabd1125eb5d0e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

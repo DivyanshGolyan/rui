@@ -1,0 +1,99 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "focus-chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "focus-chat",
+        "size": "140x40",
+        "files": {
+          "png": "focus-chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "837afb51bb4e2aa0f0350bf75b6b926473f5d0db",
+        "note": "Comparison screen: chat input focused with bright box edge and caret, list selection inactive.",
+        "cells_sha256": "55f836b423dce92e7f77dd5f5544e555c7a71a087e7e121cdf897ad8b9bb83d4"
+      }
+    },
+    {
+      "name": "left-to-list",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "left-to-list",
+        "size": "140x40",
+        "files": {
+          "png": "left-to-list@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "837afb51bb4e2aa0f0350bf75b6b926473f5d0db",
+        "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+        "cells_sha256": "7935e3600d0d21926c3e054175be907c02695eaf06c588ed52925414fb914656"
+      }
+    },
+    {
+      "name": "left-to-list",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "left-to-list",
+        "size": "46x30",
+        "files": {
+          "png": "left-to-list@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "837afb51bb4e2aa0f0350bf75b6b926473f5d0db",
+        "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+        "cells_sha256": "4e944ba64f5b327062c705be282e16c60dc4d2ad8d24a7e1ae51ea8fe7398412"
+      }
+    },
+    {
+      "name": "focus-list-A",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "focus-list-A",
+        "size": "140x40",
+        "files": {
+          "png": "focus-list-A@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "837afb51bb4e2aa0f0350bf75b6b926473f5d0db",
+        "note": "Ship A: focused list row, no chat caret, quiet box edge, unchanged feed.",
+        "cells_sha256": "7935e3600d0d21926c3e054175be907c02695eaf06c588ed52925414fb914656"
+      }
+    },
+    {
+      "name": "list-to-chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "list-to-chat",
+        "size": "140x40",
+        "files": {
+          "png": "list-to-chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "837afb51bb4e2aa0f0350bf75b6b926473f5d0db",
+        "note": "Right on the open row returns to its retained input, without reopening the feed.",
+        "cells_sha256": "f270c00ab51ca98d23e28bcd21cf2b2ab0b3e0abcd50038e906da22874a48bbf"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

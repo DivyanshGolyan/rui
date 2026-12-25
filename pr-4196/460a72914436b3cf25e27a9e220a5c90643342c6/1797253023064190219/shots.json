@@ -1,0 +1,28 @@
+[
+  {
+    "name": "background-list",
+    "size": "140x40",
+    "files": {
+      "png": "background-list@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "460a72914436b3cf25e27a9e220a5c90643342c6",
+    "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+    "cells_sha256": "c2779455bc3fc852f9c607962857f1fce06a58de4029a890938096b6b5fc89e1"
+  },
+  {
+    "name": "background-list",
+    "size": "46x30",
+    "files": {
+      "png": "background-list@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "460a72914436b3cf25e27a9e220a5c90643342c6",
+    "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+    "cells_sha256": "7cdfd3f0c1276cd04e06a79a75efffa1c730477650dec6c36a09cea6174ddd3a"
+  }
+]

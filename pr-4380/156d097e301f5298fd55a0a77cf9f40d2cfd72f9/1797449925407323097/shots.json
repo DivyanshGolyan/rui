@@ -1,0 +1,28 @@
+[
+  {
+    "name": "chat-failed",
+    "size": "140x40",
+    "files": {
+      "png": "chat-failed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "156d097e301f5298fd55a0a77cf9f40d2cfd72f9",
+    "note": "16-conversation-failed: \u00d7 The model's reply didn't come through, without a saved code or provider report",
+    "cells_sha256": "c881027fe52f67ebda42827d95fca99de7c59fd4bebb41406270ca043960f62d"
+  },
+  {
+    "name": "chat-failed",
+    "size": "46x30",
+    "files": {
+      "png": "chat-failed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "156d097e301f5298fd55a0a77cf9f40d2cfd72f9",
+    "note": "16-conversation-failed: \u00d7 The model's reply didn't come through, without a saved code or provider report",
+    "cells_sha256": "f85f764c8306347537f7ce5626d9a73f91e52f4b1099e2d586c16177890e6501"
+  }
+]

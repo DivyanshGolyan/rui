@@ -1,0 +1,63 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-draft-multiline",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-draft-multiline",
+        "size": "140x40",
+        "files": {
+          "png": "chat-draft-multiline@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "69498ec2f693c223947a63cbddf21c484b46e78e",
+        "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+        "cells_sha256": "2fbd36f508f05afb0a89b54e8c8ebc780d31b010958957e7776a84e899934d08"
+      }
+    },
+    {
+      "name": "chat-draft-multiline",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-multiline",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-multiline@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "69498ec2f693c223947a63cbddf21c484b46e78e",
+        "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+        "cells_sha256": "409eb68198dd24f450806ec59b846183c1cad93e811081ea7f01fbb9931eb4ab"
+      }
+    },
+    {
+      "name": "chat-draft-row-erase",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-row-erase",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-row-erase@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "69498ec2f693c223947a63cbddf21c484b46e78e",
+        "note": "Ctrl+U (Cmd+Delete in Ghostty) on a wrapped row erases from that row's start to the caret, not from the line's start",
+        "cells_sha256": "9fc7b5bebf2aa7798e01930a3556b43691c8480b18df483f2af9f0a965709335"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

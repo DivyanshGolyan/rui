@@ -1,0 +1,54 @@
+[
+  {
+    "name": "chat-draft-kept",
+    "size": "140x40",
+    "files": {
+      "png": "chat-draft-kept@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3a26cca92bab4ff9bd1581615b249cf27444066e",
+    "note": "chat draft and caret kept after Esc and reopening",
+    "cells_sha256": "0cf1b1584a7916e8190b26d0b3c07ac98a66c2c6e5d2e0aa347ac5968782299f"
+  },
+  {
+    "name": "chat-draft-kept",
+    "size": "46x30",
+    "files": {
+      "png": "chat-draft-kept@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3a26cca92bab4ff9bd1581615b249cf27444066e",
+    "note": "chat draft and caret kept after Esc and reopening",
+    "cells_sha256": "44843551c8add7b2b3eea7162dac32e325be4907648f5e1e76fef0b6ded405d4"
+  },
+  {
+    "name": "chat-draft-multiline",
+    "size": "140x40",
+    "files": {
+      "png": "chat-draft-multiline@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3a26cca92bab4ff9bd1581615b249cf27444066e",
+    "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+    "cells_sha256": "0fcf2ac6fac8a9804bcecd7f04605701a77a809135e8fb29ecb46bfaba3fc715"
+  },
+  {
+    "name": "chat-draft-multiline",
+    "size": "46x30",
+    "files": {
+      "png": "chat-draft-multiline@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "3a26cca92bab4ff9bd1581615b249cf27444066e",
+    "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+    "cells_sha256": "409eb68198dd24f450806ec59b846183c1cad93e811081ea7f01fbb9931eb4ab"
+  }
+]

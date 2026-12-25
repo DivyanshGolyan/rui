@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-peer-exchange",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8fb598919abf7fdbe153db960eea9b3b5c9cf262",
+        "note": "Opening the activity group shows both peer summaries with their bodies closed",
+        "cells_sha256": "5f61f02ce6fb0512a2b19857d4a6c125d0e8d533f49f114b34693896e21ef88e"
+      }
+    },
+    {
+      "name": "fold-peer-exchange",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8fb598919abf7fdbe153db960eea9b3b5c9cf262",
+        "note": "Opening the activity group shows both peer summaries with their bodies closed",
+        "cells_sha256": "031fde918538afae14f5c312d628648ad811d4faf99b7da088d4b90391a937ff"
+      }
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8fb598919abf7fdbe153db960eea9b3b5c9cf262",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "af8c5d2f1a235cca13a124015de052b2b3bb048c2dc87ad338a080d65edff155"
+      }
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8fb598919abf7fdbe153db960eea9b3b5c9cf262",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "88c09b3c09074ad2c13e05ca285ef5e49a5af1bc5cb724b198a91c63a20f0cbd"
+      }
+    },
+    {
+      "name": "fold-hover",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-hover",
+        "size": "140x40",
+        "files": {
+          "png": "fold-hover@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8fb598919abf7fdbe153db960eea9b3b5c9cf262",
+        "note": "Group header clicked open; pointer over Fail with an excerpt; L2 SGR motion, selection unchanged",
+        "cells_sha256": "da42d1fd2766a7b202ba6a7559d674a02ad4e7d304d5e540f01319e07e096a8c"
+      }
+    },
+    {
+      "name": "fold-hover",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-hover",
+        "size": "46x30",
+        "files": {
+          "png": "fold-hover@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8fb598919abf7fdbe153db960eea9b3b5c9cf262",
+        "note": "Group header clicked open; pointer over Fail with an excerpt; L2 SGR motion, selection unchanged",
+        "cells_sha256": "81cfa0c6e4f120b06d14f84a7f71910d24481b016decf189d096234319b51932"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

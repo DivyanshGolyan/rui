@@ -1,0 +1,135 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-mixed-activity",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-mixed-activity",
+        "size": "140x40",
+        "files": {
+          "png": "fold-mixed-activity@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "17837cd3c81612945ceca25a9741f82bc7404e28",
+        "note": "The hosted web action and the local Bash call share the grouped row gutter",
+        "cells_sha256": "4bfd1f70576a987d2793f20826ec4f9001fde0809616aa7d6aac4ebeb9435f58"
+      }
+    },
+    {
+      "name": "fold-mixed-activity",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-mixed-activity",
+        "size": "46x30",
+        "files": {
+          "png": "fold-mixed-activity@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "17837cd3c81612945ceca25a9741f82bc7404e28",
+        "note": "The hosted web action and the local Bash call share the grouped row gutter",
+        "cells_sha256": "116fa7a5d7b7ed217b56f4c23b6f85828650d4ee1528b4548903962a577e143b"
+      }
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "17837cd3c81612945ceca25a9741f82bc7404e28",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "02bc7b656c08a1da633d689c5faf0702ab19b28aecf8a3d4b1552273161ad000"
+      }
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "17837cd3c81612945ceca25a9741f82bc7404e28",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "88c09b3c09074ad2c13e05ca285ef5e49a5af1bc5cb724b198a91c63a20f0cbd"
+      }
+    },
+    {
+      "name": "fold-tool-parts",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-tool-parts",
+        "size": "140x40",
+        "files": {
+          "png": "fold-tool-parts@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "17837cd3c81612945ceca25a9741f82bc7404e28",
+        "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
+        "cells_sha256": "7d8afb90e60f0a38cab631d8c1b34c0fd2b5394159988566e44981009a797ce3"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "17837cd3c81612945ceca25a9741f82bc7404e28",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "548d238ef05a661eba3c564831cd69627838529eb81f614c6039e1b4f3b9dd63"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "17837cd3c81612945ceca25a9741f82bc7404e28",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "1d6eb5d6ca0a4fb78bd21ce9b13d31a348df4d02a9c00ec73766ef799536dd50"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

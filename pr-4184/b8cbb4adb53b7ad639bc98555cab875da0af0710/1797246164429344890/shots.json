@@ -1,0 +1,54 @@
+[
+  {
+    "name": "markdown-wrapped",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-wrapped@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b8cbb4adb53b7ad639bc98555cab875da0af0710",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "c6869760325493b2502247a952c092ee02a44239d9c3e2f8564452b56f9b5330"
+  },
+  {
+    "name": "markdown-wrapped",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-wrapped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b8cbb4adb53b7ad639bc98555cab875da0af0710",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "9421cf7b493482ac76e5024adcb0e7aa4e232c4da8cde0fc5d0445086fd6c56c"
+  },
+  {
+    "name": "markdown-links",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-links@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b8cbb4adb53b7ad639bc98555cab875da0af0710",
+    "note": "A local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+    "cells_sha256": "9c21a83d2349d4bd44139e3efaabf07be52e5be3866d3d6afdfe262b9f11095e"
+  },
+  {
+    "name": "markdown-links",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-links@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b8cbb4adb53b7ad639bc98555cab875da0af0710",
+    "note": "A local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+    "cells_sha256": "4502f1390b38e34cc5f595006afb10beddc824a122b625e3ace8b385c44f38c5"
+  }
+]

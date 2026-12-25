@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings-connections-edit",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-edit",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-edit@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "225c8e1e49add3294960b2e21841077a255c3caf",
+        "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+        "cells_sha256": "1ad84bfdb865ab0e47516092632c6accd86400e559f7c637a91463a2ceb49480"
+      }
+    },
+    {
+      "name": "settings-connections-edit",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-edit",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-edit@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "225c8e1e49add3294960b2e21841077a255c3caf",
+        "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+        "cells_sha256": "c82c84a506971490d0907f6c518db683c7b6ec6807cbde799116ef3bb964eaca"
+      }
+    },
+    {
+      "name": "settings-connections-check",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-check",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-check@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "225c8e1e49add3294960b2e21841077a255c3caf",
+        "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+        "cells_sha256": "074bb54ff590dd03b2536dc103c2fa2160e295141ce7d54b46cf89c6c36b3069"
+      }
+    },
+    {
+      "name": "settings-connections-check",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-check",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-check@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "225c8e1e49add3294960b2e21841077a255c3caf",
+        "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+        "cells_sha256": "8604365f2279545210a4a8b5e42c37dfe58bd8c7a972abd4bdf46fba06cd4c92"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
