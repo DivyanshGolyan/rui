@@ -9085,7 +9085,7 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     try std.testing.expect(!storage.isFenced());
 }
 
-test "a find_tools reload that runs out of heap keeps its asks, which fold into one more list" {
+test "a find_tools reload that runs out of heap saves nothing, and its asks fold into one more list once it runs" {
     const testing = store_module.testing;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -9105,6 +9105,17 @@ test "a find_tools reload that runs out of heap keeps its asks, which fold into 
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
 
+    const session = try reloadSession(&storage, &tmp, io, "reload-oom-config");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try store_module.settleCallsForTesting(&storage, &tmp, model, "reload-oom-calls", &.{.{
+        .item_id = "item-1",
+        .name = "find_tools",
+        .encoded_call_id = "call-1",
+        .decoded_call_id = "call-1",
+        .encoded_arguments = "{\\\"reload\\\":true}",
+        .decoded_arguments = "{\"reload\":true}",
+    }});
+    const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
@@ -9117,6 +9128,22 @@ test "a find_tools reload that runs out of heap keeps its asks, which fold into 
     var failing_report: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
     try std.testing.expectError(error.WriteFailed, findToolsReload(&run, failing_report.allocator()));
     try std.testing.expectEqual(@as(u64, 2), owner.rows[0].ask_generation.load(.acquire));
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        run.shared.allocator = failing.allocator();
+        const ran = runCoreCall(&run);
+        run.shared.allocator = std.testing.allocator;
+        try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+        if (!failing.has_induced_failure) break try ran;
+        if (ran) |_| return error.TestExpectedError else |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => {},
+            else => return err,
+        }
+    }
+    try std.testing.expect(owner.rows[0].ask_generation.load(.acquire) >= 3);
+    var text: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(reload_asked_one, try reloadText(&storage, session, input.binding.action_id, &text));
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     try std.testing.expectEqual(@as(usize, 2), fixture.script.requests.load(.acquire));
     try std.testing.expect(!storage.isFenced());
