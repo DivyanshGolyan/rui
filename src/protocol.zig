@@ -3398,6 +3398,7 @@ pub fn FixedJsonBuffer(comptime capacity: usize) type {
         }
 
         pub fn appendShape(self: *@This(), comptime shape: anytype, args: anytype) error{BufferTooLarge}!void {
+            comptime if (shapeBytes(shape) > capacity) @compileError("this buffer is too small for the widest value of the shape");
             return self.render(JsonOut.appendShape, .{ shape, args });
         }
 
