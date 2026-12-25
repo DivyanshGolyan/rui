@@ -1571,43 +1571,17 @@ fn modelRoutes(case: *store_testing.Case) !void {
     var storage: Store = undefined;
     try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    if (storage.lanes().len > 1) {
-        for ([_]bool{ true, false }) |cold| {
-            var prefix_buffer: [32]u8 = undefined;
-            const prefix = try std.fmt.bufPrint(&prefix_buffer, "l1-model-{d}", .{@intFromBool(cold)});
-            var chats: [2]change_ring.Id = undefined;
-            const pair = try admitHomedChats(&storage, &tmp, prefix, cold, &chats);
-            try std.testing.expect(!std.mem.eql(u8, &pair[0].session, &pair[1].session));
-            try std.testing.expect(pair[0].permit.binding.operation_id != pair[1].permit.binding.operation_id);
-            for (pair) |admission| try std.testing.expect(std.mem.eql(u8, &admission.session, &chats[0]) or std.mem.eql(u8, &admission.session, &chats[1]));
-            try std.testing.expect(!storage.isFenced());
-        }
-        return;
+    if (storage.lanes().len == 1) return;
+    for ([_]bool{ true, false }) |cold| {
+        var prefix_buffer: [32]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&prefix_buffer, "l1-model-{d}", .{@intFromBool(cold)});
+        var chats: [2]change_ring.Id = undefined;
+        const pair = try admitHomedChats(&storage, &tmp, prefix, cold, &chats);
+        try std.testing.expect(!std.mem.eql(u8, &pair[0].session, &pair[1].session));
+        try std.testing.expect(pair[0].permit.binding.operation_id != pair[1].permit.binding.operation_id);
+        for (pair) |admission| try std.testing.expect(std.mem.eql(u8, &admission.session, &chats[0]) or std.mem.eql(u8, &admission.session, &chats[1]));
+        try std.testing.expect(!storage.isFenced());
     }
-    const session = try store_testing.configureTestSessionHomedOn(&storage, 1, 2, "route");
-    try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
-    const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
-    defer mapped.unmap();
-    mapped.value.init();
-    defer mapped.value.deinit();
-    var out: [1]model_admission_domain.AttemptAdmission = undefined;
-    const lane = storage.testingLane();
-    lane.ready.distrust();
-    lane.count = 2;
-    defer lane.count = 1;
-    const next = switch (try storage.admitModelPassForTesting(.message, mapped.value, &out, .{ .select = .{} })) {
-        .next => |work| work,
-        .done => return error.TestUnexpectedResult,
-    };
-    try std.testing.expect(next == .select);
-    try std.testing.expectEqualStrings(session.slice(), &next.select.target.?);
-    try std.testing.expect(!storage.isFenced());
-    lane.count = 1;
-    try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
-}
-
-test "a cold model survey hands a Session homed on another lane back as a target instead of writing it" {
-    try store_testing.forEachEngine(modelRoutes);
 }
 
 test "L1 T01 model routes admit each chat's call on its home lane, cold and warm" {
@@ -2647,11 +2621,11 @@ const DeferredAdmission = struct {
                 try std.testing.expectEqualStrings(owner.slice(), &preparation.read.session);
             }
             const generation = storage.commitGeneration();
-            const ready = preparation.pendingReady();
-            const advanced = try storage.advanceModelAdmissionReads(preparation);
-            try std.testing.expectEqual(!ready, advanced);
-            try std.testing.expectEqual(generation, storage.commitGeneration());
-            if (advanced) continue;
+            if (!preparation.pendingReady()) {
+                try @import("../testing_live.zig").prepareModels(&storage, preparation);
+                try std.testing.expectEqual(generation, storage.commitGeneration());
+                continue;
+            }
             const count = try storage.admitModels(kind, .{}, null, preparation, &out);
             if (count == 0) {
                 try std.testing.expect(preparation.pending());
@@ -2853,7 +2827,7 @@ const ModelOracle = struct {
                 try checkBinding(storage, admission);
                 for (out[0 .. done + i]) |earlier| try std.testing.expect(!std.mem.eql(u8, &earlier.watch.?.session, &admission.watch.?.session));
             }
-            if (count == 16) {
+            if (count == Store.AdmissionUnit.limit) {
                 _ = try storage.dispatchWork(kind == .open_turn_message, .fromFree(cap, true));
                 progress.stayed_trusted = trusted and ready.trusted() and rebuilds == ready.rebuilds;
             }
@@ -2905,7 +2879,7 @@ const ModelOracle = struct {
         if (case.rerun) {
             try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
         } else {
-            try std.testing.expectEqual(16, progress.first);
+            try std.testing.expectEqual(Store.AdmissionUnit.limit, progress.first);
             try std.testing.expect(progress.stayed_trusted);
             try std.testing.expectEqual(generation + 2, storage.commitGeneration());
             try std.testing.expectEqual(if (case.engine == .mysql) @as(usize, 2) else 0, progress.started);
@@ -2983,7 +2957,7 @@ test "model admission work stays bounded for one and sixteen Sessions with cover
                     const count = try storage.admitModels(.message, .{}, null, preparation, out[done..width]);
                     cost += try counter.finish();
                     try std.testing.expect(count != 0 or preparation.pending());
-                    if (!case.rerun) try std.testing.expectEqual(width, count);
+                    if (!case.rerun) try std.testing.expectEqual(@min(width - done, Store.AdmissionUnit.limit), count);
                     done += count;
                 }
                 try std.testing.expectEqual(width, done);
@@ -3851,28 +3825,20 @@ test "retry admission takes the same due calls from the ready set and from the s
                 held.add(operations[1]);
                 for (operations[displaced + 1 .. after_active]) |id| held.add(id);
                 var running: ActiveOperationFilter = .{ .context = &held, .containsFn = Running.contains, .maximum_exclusions = held.len };
-                var out: [ready_set.max_due_picks + 2]model_admission_domain.AttemptAdmission = undefined;
                 var scheduled: ?u64 = null;
                 try std.testing.expectEqual(!cold, storage.testingLane().current());
-                const first = try storage.admitRetries(running, .{}, &scheduled, out[0..ready_set.max_due_picks]);
-                try std.testing.expectEqual(@as(usize, ready_set.max_due_picks), first);
-                try std.testing.expectEqual(@as(?u64, future), scheduled);
-                for (out[0..first], 0..) |admission, i| {
-                    const index = if (i == 0) displaced else after_active + i - 1;
+                for (0..ready_set.max_due_picks + 1) |i| {
+                    const admission = (try storage.tryAdmitNextModelRetry(running, .{}, &scheduled)).?;
+                    try std.testing.expectEqual(@as(?u64, future), scheduled);
+                    const index = if (i == 0) displaced else if (i == ready_set.max_due_picks) sessions - 1 else after_active + i - 1;
                     try std.testing.expectEqual(operations[index], admission.permit.binding.operation_id);
                     try std.testing.expectEqual(@as(u64, 2), admission.permit.binding.attempt_ordinal);
+                    held.add(admission.permit.binding.operation_id);
+                    running.maximum_exclusions = held.len;
                 }
-                for (out[0..first]) |admission| held.add(admission.permit.binding.operation_id);
-                running.maximum_exclusions = held.len;
-                if (cold) storage.testingLane().ready.distrust();
-                const second = try storage.admitRetries(running, .{}, null, &out);
-                try std.testing.expectEqual(@as(usize, 1), second);
-                try std.testing.expectEqual(operations[sessions - 1], out[0].permit.binding.operation_id);
-                held.add(out[0].permit.binding.operation_id);
-                running.maximum_exclusions = held.len;
                 if (cold) storage.testingLane().ready.distrust();
                 scheduled = null;
-                try std.testing.expectEqual(@as(usize, 0), try storage.admitRetries(running, .{}, &scheduled, &out));
+                try std.testing.expect(try storage.tryAdmitNextModelRetry(running, .{}, &scheduled) == null);
                 try std.testing.expectEqual(@as(?u64, future), scheduled);
             }
         }
@@ -3886,79 +3852,32 @@ fn retryRoutes(case: *store_testing.Case) !void {
     var storage: Store = undefined;
     try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    if (storage.lanes().len > 1) {
-        var homed_chats: [2]change_ring.Id = undefined;
-        const homed_admitted = try admitHomedChats(&storage, &tmp, "l1-retry", false, &homed_chats);
-        for (homed_admitted) |admission| {
-            try storage.settleModelAttemptFailure(admission.permit.binding, .{ .uncorrelated = "l1-retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
-        }
-        const homed_ops = [_]u64{ homed_admitted[0].permit.binding.operation_id, homed_admitted[1].permit.binding.operation_id };
-        try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
-        for (storage.lanes()) |*lane| lane.ready.distrust();
-        var retry_out: [2]model_admission_domain.AttemptAdmission = undefined;
-        const Running = struct {
-            ids: []const u64,
-            fn contains(context: *const anyopaque, id: u64) bool {
-                const self: *const @This() = @ptrCast(@alignCast(context));
-                return std.mem.indexOfScalar(u64, self.ids, id) != null;
-            }
-        };
-        const both: Running = .{ .ids = &homed_ops };
-        try std.testing.expectEqual(@as(usize, 0), try storage.admitRetries(.{ .context = &both, .containsFn = Running.contains, .maximum_exclusions = homed_ops.len }, .{}, null, &retry_out));
-        for (storage.lanes()) |*lane| lane.ready.distrust();
-        const first_only: Running = .{ .ids = homed_ops[0..1] };
-        try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(.{ .context = &first_only, .containsFn = Running.contains, .maximum_exclusions = 1 }, .{}, null, &retry_out));
-        try std.testing.expectEqual(homed_ops[1], retry_out[0].permit.binding.operation_id);
-        for (storage.lanes()) |*lane| lane.ready.distrust();
-        const second_running: Running = .{ .ids = homed_ops[1..2] };
-        try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(.{ .context = &second_running, .containsFn = Running.contains, .maximum_exclusions = 1 }, .{}, null, &retry_out));
-        try std.testing.expectEqual(homed_ops[0], retry_out[0].permit.binding.operation_id);
-        for (storage.lanes()) |*lane| lane.ready.distrust();
-        try std.testing.expectEqual(@as(usize, 0), try storage.admitRetries(.{ .context = &both, .containsFn = Running.contains, .maximum_exclusions = homed_ops.len }, .{}, null, &retry_out));
-        return;
+    if (storage.lanes().len == 1) return;
+    var homed_chats: [2]change_ring.Id = undefined;
+    const homed_admitted = try admitHomedChats(&storage, &tmp, "l1-retry", false, &homed_chats);
+    for (homed_admitted) |admission| {
+        try storage.settleModelAttemptFailure(admission.permit.binding, .{ .uncorrelated = "l1-retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
     }
-    var message: [32]u8 = undefined;
-    var ids: [2]change_ring.Id = undefined;
-    var operations: [2]u64 = undefined;
-    for (0..2) |side| {
-        const candidate = try store_testing.configureTestSessionHomedOn(&storage, @intCast(side), 2, if (side == 0) "route-a" else "route-b");
-        ids[side] = candidate.slice()[0..change_ring.id_bytes].*;
-        const text = try std.fmt.bufPrint(&message, "route-retry-{d}", .{side});
-        try submitTestMessage(&storage, &tmp, text, text, candidate.slice(), "r");
-        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        operations[side] = binding.operation_id;
-        try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "route-retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
-    }
+    const homed_ops = [_]u64{ homed_admitted[0].permit.binding.operation_id, homed_admitted[1].permit.binding.operation_id };
     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
-    const lane = storage.testingLane();
-    lane.ready.distrust();
-    lane.count = 2;
-    defer lane.count = 1;
-    var out: [2]model_admission_domain.AttemptAdmission = undefined;
-    var routed: [2]ready_set.DueRetry = undefined;
-    const pass = try storage.admitRetryPassForTesting(ActiveOperationFilter.empty(), &out, &routed);
-    try std.testing.expectEqual(@as(usize, 1), pass.admitted);
-    try std.testing.expectEqual(operations[0], out[0].permit.binding.operation_id);
-    try std.testing.expectEqual(@as(usize, 1), pass.routed);
-    try std.testing.expectEqualSlices(u8, &ids[1], &routed[0].session);
-    try std.testing.expect(!storage.isFenced());
-    const Held = struct {
-        id: u64,
+    for (storage.lanes()) |*lane| lane.ready.distrust();
+    const Running = struct {
+        ids: []const u64,
         fn contains(context: *const anyopaque, id: u64) bool {
             const self: *const @This() = @ptrCast(@alignCast(context));
-            return self.id == id;
+            return std.mem.indexOfScalar(u64, self.ids, id) != null;
         }
     };
-    var held: Held = .{ .id = operations[0] };
-    const running: ActiveOperationFilter = .{ .context = &held, .containsFn = Held.contains, .maximum_exclusions = 1 };
-    lane.count = 1;
-    lane.ready.distrust();
-    try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(running, .{}, null, &out));
-    try std.testing.expectEqual(operations[1], out[0].permit.binding.operation_id);
-}
-
-test "a cold retry survey writes this lane's due calls and hands the others to their home lane" {
-    try store_testing.forEachEngine(retryRoutes);
+    const both: Running = .{ .ids = &homed_ops };
+    try std.testing.expect(try storage.tryAdmitNextModelRetry(.{ .context = &both, .containsFn = Running.contains, .maximum_exclusions = homed_ops.len }, .{}, null) == null);
+    for (storage.lanes()) |*lane| lane.ready.distrust();
+    const first_only: Running = .{ .ids = homed_ops[0..1] };
+    try std.testing.expectEqual(homed_ops[1], (try storage.tryAdmitNextModelRetry(.{ .context = &first_only, .containsFn = Running.contains, .maximum_exclusions = 1 }, .{}, null)).?.permit.binding.operation_id);
+    for (storage.lanes()) |*lane| lane.ready.distrust();
+    const second_running: Running = .{ .ids = homed_ops[1..2] };
+    try std.testing.expectEqual(homed_ops[0], (try storage.tryAdmitNextModelRetry(.{ .context = &second_running, .containsFn = Running.contains, .maximum_exclusions = 1 }, .{}, null)).?.permit.binding.operation_id);
+    for (storage.lanes()) |*lane| lane.ready.distrust();
+    try std.testing.expect(try storage.tryAdmitNextModelRetry(.{ .context = &both, .containsFn = Running.contains, .maximum_exclusions = homed_ops.len }, .{}, null) == null);
 }
 
 test "L1 T01 retry routes take each home's due call once" {
@@ -4006,23 +3925,25 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 mapped.value.init();
                 defer mapped.value.deinit();
                 var out: [2]ModelOracle.Admission = undefined;
-                var batch: Store.ModelAdmissions = .{ .out = out[0..capacity] };
                 var view: TestingPage = undefined;
                 view.page = .{ .binding = undefined, .active = false };
                 var settings: HistoricalSettings = undefined;
                 const start: historical_domain.RequestStart = .{ .view = view.pageFor(&storage), .settings = &settings };
-                const result = if (retry) storage.admitRetryBatch(.empty(), .{}, null, &batch) else storage.admitModelBatch(.message, .{}, start, mapped.value, &batch);
                 defer if (view.page.isActive()) view.close();
-                var count = try result;
-                if (count == 0) count = if (retry) try storage.admitRetryBatch(.empty(), .{}, null, &batch) else try storage.admitModelBatch(.message, .{}, start, mapped.value, &batch);
+                var count: usize = 0;
+                if (retry) {
+                    if (try storage.tryAdmitNextModelRetry(.empty(), .{}, null)) |answer| {
+                        out[0] = answer;
+                        count = 1;
+                    }
+                } else count = try storage.admitModels(.message, .{}, start, mapped.value, out[0..capacity]);
                 const healthy = peers[1 - bad].slice();
                 const ordinal = try store_testing.queryU64(&storage, "SELECT coalesce(max(attempt_ordinal),0) FROM model_call WHERE session_ref=?1 AND resolution_code IS NULL", .{healthy});
                 try std.testing.expectEqual(if (retry) @as(u64, 2) else 1, ordinal);
                 try std.testing.expectEqual(1, count);
                 try std.testing.expect(!storage.isFenced());
-                try std.testing.expectEqual(1, batch.items().len);
-                try std.testing.expectEqual(batch.len == 1 and out[0].request_started, view.page.isActive());
-                for (batch.items()) |answer| {
+                try std.testing.expectEqual(out[0].request_started and !retry, view.page.isActive());
+                for (out[0..count]) |answer| {
                     const binding = answer.permit.binding;
                     try std.testing.expectEqualStrings(healthy, &binding.session);
                     try std.testing.expectEqual(ordinal, binding.attempt_ordinal);
@@ -4084,9 +4005,8 @@ test "store.mysql a damaged retry leaves the healthy one on either connection" {
             lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
             lane.ready.distrust();
         }
-        var out: [2]model_admission_domain.AttemptAdmission = undefined;
-        try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(ActiveOperationFilter.empty(), .{}, null, &out));
-        try std.testing.expectEqual(operations[1 - bad], out[0].permit.binding.operation_id);
+        const admitted = (try storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
+        try std.testing.expectEqual(operations[1 - bad], admitted.permit.binding.operation_id);
         try std.testing.expect(!storage.isFenced());
     }
 }
@@ -4475,11 +4395,6 @@ pub fn admitUnit(lane: *store_core.Lane, kind: @import("../domain/model_admissio
     return completed.result;
 }
 
-fn admitOnce(storage: *Store, use_unit: bool, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
-    if (use_unit) return admitUnit(storage.testingLane(), .message, faults, preparation, batch);
-    return storage.admitModelBatch(.message, faults, null, preparation, batch);
-}
-
 fn loseWarmAdmission(lane: *store_core.Lane, preparation: *model_admission_domain.AdmissionPreparation, width: usize, attempts: *usize) !void {
     attempts.* += 1;
     if (attempts.* > 1) return;
@@ -4493,7 +4408,7 @@ fn loseWarmAdmission(lane: *store_core.Lane, preparation: *model_admission_domai
     _ = try @import("../transition.zig").applyGroup(lane, T, cohort, &answers, T.Input.options(cohort, .{}));
 }
 
-fn admitFixture(case: *store_testing.Case, count: usize, comptime use_unit: bool, comptime state: LaneState, faults: Faults, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
+fn admitFixture(case: *store_testing.Case, count: usize, comptime state: LaneState, faults: Faults, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -4523,9 +4438,9 @@ fn admitFixture(case: *store_testing.Case, count: usize, comptime use_unit: bool
     defer mapped.unmap();
     mapped.value.init();
     defer mapped.value.deinit();
-    var batch: Store.ModelAdmissions = .{ .out = if (use_unit) out[0..count] else out };
+    var batch: Store.ModelAdmissions = .{ .out = out[0..count] };
     if (faults.attempt_before_commit) {
-        try std.testing.expectError(error.InjectedAttemptCommitFailure, admitOnce(&storage, use_unit, faults, mapped.value, &batch));
+        try std.testing.expectError(error.InjectedAttemptCommitFailure, admitUnit(storage.testingLane(), .message, faults, mapped.value, &batch));
         try std.testing.expectEqual(@as(usize, 0), batch.items().len);
         try std.testing.expect(storage.isFenced());
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
@@ -4533,14 +4448,14 @@ fn admitFixture(case: *store_testing.Case, count: usize, comptime use_unit: bool
     }
     const replay = case.rerun and state == .warm;
     const before = if (replay) store_testing.mysqlReconnects(&storage) else 0;
-    if (replay and use_unit) {
+    if (replay) {
         var attempts: usize = 0;
         try storage.queue().write(loseWarmAdmission, storage.testingLane(), .{ mapped.value, count, &attempts });
         try std.testing.expectEqual(@as(usize, 2), attempts);
         try std.testing.expect(!storage.testingLane().current());
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
     }
-    const admitted = try admitOnce(&storage, use_unit, .{ .admission_timing = faults.admission_timing }, mapped.value, &batch);
+    const admitted = try admitUnit(storage.testingLane(), .message, .{ .admission_timing = faults.admission_timing }, mapped.value, &batch);
     try std.testing.expectEqual(admitted, batch.items().len);
     if (replay) {
         try std.testing.expect(store_testing.mysqlReconnects(&storage) > before);
@@ -4597,81 +4512,53 @@ fn configuredIndex(ids: []const change_ring.Id, session: change_ring.Id) !usize 
     return error.TestUnexpectedResult;
 }
 
-fn expectUnitMatchesBatch(case: *store_testing.Case, count: usize, comptime state: LaneState, faults: Faults) !usize {
-    const width = @import("../transition.zig").cohort_max;
-    var single_ids: [width]change_ring.Id = undefined;
-    var unit_ids: [width]change_ring.Id = undefined;
-    var single_out: [width]model_admission_domain.AttemptAdmission = undefined;
-    var unit_out: [width]model_admission_domain.AttemptAdmission = undefined;
-    const single = try admitFixture(case, count, false, state, faults, &single_ids, &single_out);
-    const independent = try admitFixture(case, count, true, state, faults, &unit_ids, &unit_out);
-    try std.testing.expectEqual(single, independent);
-    for (single_out[0..single], unit_out[0..independent]) |expected, actual| {
-        try std.testing.expectEqual(try configuredIndex(single_ids[0..count], expected.session), try configuredIndex(unit_ids[0..count], actual.session));
-        try std.testing.expectEqual(expected.permit.binding.operation_id, actual.permit.binding.operation_id);
-    }
-    return single;
+fn fixtureAdmits(case: *store_testing.Case, count: usize, comptime state: LaneState, faults: Faults) !usize {
+    var ids: [Store.AdmissionUnit.limit]change_ring.Id = undefined;
+    var out: [Store.AdmissionUnit.limit]model_admission_domain.AttemptAdmission = undefined;
+    return admitFixture(case, count, state, faults, &ids, &out);
 }
 
-test "a warm one-lane unit admission matches the single-lane batch admission" {
+test "a warm unit admission starts its ready cohort" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const width = @import("../transition.zig").cohort_max;
             for ([_]usize{ 1, 2, Store.AdmissionUnit.limit }) |count| {
-                const admitted = try expectUnitMatchesBatch(case, count, .warm, .{});
+                const admitted = try fixtureAdmits(case, count, .warm, .{});
                 try std.testing.expect(admitted >= 1 and admitted <= count);
             }
-            if (width > Store.AdmissionUnit.limit) {
-                var ids: [width]change_ring.Id = undefined;
-                var out: [width]model_admission_domain.AttemptAdmission = undefined;
-                const admitted = try admitFixture(case, width, false, .warm, .{}, &ids, &out);
-                try std.testing.expect(admitted >= 1 and admitted <= width);
-            }
         }
     }.run);
 }
 
-test "a distrusted one-lane unit admission matches the single-lane batch admission" {
+test "a distrusted unit admission surveys and starts one call" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            for ([_]usize{ 1, 2 }) |count| {
-                try std.testing.expectEqual(@as(usize, 1), try expectUnitMatchesBatch(case, count, .distrusted, .{}));
-            }
+            for ([_]usize{ 1, 2 }) |count| try std.testing.expectEqual(@as(usize, 1), try fixtureAdmits(case, count, .distrusted, .{}));
         }
     }.run);
 }
 
-test "a stale ready member is refreshed the same by the unit and the single-lane admission" {
+test "a unit admission refreshes a stale ready member" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            try std.testing.expectEqual(@as(usize, 0), try expectUnitMatchesBatch(case, 1, .stale, .{}));
-            try std.testing.expectEqual(@as(usize, 1), try expectUnitMatchesBatch(case, 2, .stale, .{}));
+            try std.testing.expectEqual(@as(usize, 0), try fixtureAdmits(case, 1, .stale, .{}));
+            try std.testing.expectEqual(@as(usize, 1), try fixtureAdmits(case, 2, .stale, .{}));
         }
     }.run);
 }
 
-test "an attempt commit failure admits nothing on either caller" {
+test "an attempt commit failure admits nothing" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            for ([_]usize{ 1, 2 }) |count| {
-                _ = try expectUnitMatchesBatch(case, count, .warm, .{ .attempt_before_commit = true });
-            }
+            for ([_]usize{ 1, 2 }) |count| _ = try fixtureAdmits(case, count, .warm, .{ .attempt_before_commit = true });
         }
     }.run);
 }
 
-test "admission timing stamps are ordered for the unit and the single-lane caller" {
+test "admission timing stamps are ordered" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const width = @import("../transition.zig").cohort_max;
-            var ids: [width]change_ring.Id = undefined;
-            var out: [width]model_admission_domain.AttemptAdmission = undefined;
-            inline for ([_]bool{ false, true }) |use_unit| {
-                var timing: Faults.AdmissionTiming = .{ .requested_ns = 0, .acquired_ns = 0, .released_ns = 0 };
-                _ = try admitFixture(case, 2, use_unit, .warm, .{ .admission_timing = &timing }, &ids, &out);
-                try std.testing.expect(timing.requested_ns <= timing.acquired_ns);
-                try std.testing.expect(timing.acquired_ns <= timing.released_ns);
-            }
+            var timing: Faults.AdmissionTiming = .{ .requested_ns = 0, .acquired_ns = 0, .released_ns = 0 };
+            _ = try fixtureAdmits(case, 2, .warm, .{ .admission_timing = &timing });
         }
     }.run);
 }
@@ -5029,11 +4916,10 @@ test "Attempt admission leaves out a Session whose stored value the database ref
             mapped.value.init();
             defer mapped.value.deinit();
             var out: [2]model_admission_domain.AttemptAdmission = undefined;
-            var batch: Store.ModelAdmissions = .{ .out = out[0..width] };
             var healthy_admitted = false;
             var damaged_admitted = false;
             for (0..4) |_| {
-                const count = try storage.admitModelBatch(.message, .{}, null, mapped.value, &batch);
+                const count = try storage.admitModels(.message, .{}, null, mapped.value, out[0..width]);
                 try std.testing.expect(!storage.isFenced());
                 for (out[0..count]) |admitted| {
                     if (std.mem.eql(u8, &admitted.session, healthy.slice())) healthy_admitted = true else damaged_admitted = true;

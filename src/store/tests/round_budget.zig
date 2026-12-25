@@ -75,7 +75,7 @@ test "every function that enters the Store has a round budget" {
                 const phase = std.meta.stringToEnum(Phase, source[fn_at..end]) orelse return error.EntryPointWithoutBudget;
                 const point: EntryPoint = switch (phase) {
                     .begin => .admitBash,
-                    .claim => .admitRetries,
+                    .claim => .tryAdmitNextModelRetry,
                     .submit => .dispatchWork,
                     .readArguments => .readOwnedContent,
                 };

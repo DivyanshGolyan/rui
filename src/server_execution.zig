@@ -8428,8 +8428,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
                 "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='session_damaged' AND retry_due_at_ms IS NULL",
                 .{configured.accepted.session.slice()},
             ));
-            var retried: [1]store_module.AttemptAdmission = undefined;
-            try std.testing.expectEqual(0, try storage.admitRetries(store_module.ActiveOperationFilter.empty(), .{}, null, &retried));
+            try std.testing.expect(try storage.tryAdmitNextModelRetry(.empty(), .{}, null) == null);
             const healthy = try store_module.testing.configureTestSession(&storage, "healthy-config");
             try store_module.testingSubmitMessage(&storage, &tmp, "healthy-message", "healthy-key", healthy.slice(), "world");
             var next = (try storage.admitNextModelAttempt(.{})).?;
@@ -9469,9 +9468,8 @@ fn admitQueued(run: *Run, kind: store_module.ModelAdmissionKind, preparation: *m
     defer pending.deinit();
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     const lanes = AdmissionLanes.reserveWidth(run, admissions.len);
-    var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..lanes.width] };
-    _ = try run.shared.store.admitModelBatch(kind, .{}, null, &pending, &batch);
-    lanes.settle(run, batch.items(), preparation, .prepare);
+    const count = try run.shared.store.admitModels(kind, .{}, null, &pending, admissions[0..lanes.width]);
+    lanes.settle(run, admissions[0..count], preparation, .prepare);
 }
 
 fn reconcileControlsLive(run: *Run, workspace: *Workspace) !void {

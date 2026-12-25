@@ -2037,44 +2037,12 @@ pub const Store = struct {
         return entry.finishSessionRead(Ordinary.action_content, "Action content read", action_domain.actionContent(&access, session_ref, action_id, field));
     }
 
-    pub fn admitNextModelAttempt(self: *Store, faults: Faults) !?AttemptAdmission {
-        if (!@import("builtin").is_test) @compileError("Production admission must select an explicit work kind");
-        return try self.admitModelAttempt(.message, faults) orelse
-            self.admitModelAttempt(.tool_continuation, faults);
-    }
-
-    pub fn admitModelAttempt(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults) !?AttemptAdmission {
-        return self.admitModelAttemptInto(admission_kind, faults, null);
-    }
-
-    pub fn admitModelAttemptInto(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart) !?AttemptAdmission {
-        const mapped = try @import("../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
-        defer mapped.unmap();
-        mapped.value.init();
-        defer mapped.value.deinit();
-        while (true) switch (try self.admitModelAttemptStep(admission_kind, faults, start, mapped.value)) {
-            .progress => {},
-            .done => |selected_attempt| return selected_attempt,
-        };
-    }
-
-    pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
-        var out: [1]AttemptAdmission = undefined;
-        if (try self.admitModels(admission_kind, faults, start, preparation, &out) != 0) return .{ .done = out[0] };
-        return if (preparation.pending()) .progress else .{ .done = null };
-    }
-
-    pub fn advanceModelAdmissionReads(self: *Store, preparation: *model_admission_domain.AdmissionPreparation) !bool {
-        if (!preparation.pending() or preparation.pendingReady()) return false;
-        errdefer preparation.deinit();
-        const session = preparation.owner();
-        self.readModelAdmission(preparation) catch |err| {
-            if (err != error.SessionDamaged) return err;
-            try self.leaveOut(session);
-            preparation.deinit();
-        };
-        return true;
-    }
+    pub const admitNextModelAttempt = @import("testing_live.zig").admitNextModelAttempt;
+    pub const admitModelAttempt = @import("testing_live.zig").admitModelAttempt;
+    pub const admitModelAttemptInto = @import("testing_live.zig").admitModelAttemptInto;
+    pub const admitModelAttemptStep = @import("testing_live.zig").admitModelAttemptStep;
+    pub const admitModels = @import("testing_live.zig").admitModels;
+    pub const tryAdmitNextModelRetry = @import("testing_live.zig").tryAdmitNextModelRetry;
 
     pub fn leaveOut(self: *Store, session: change_ring.Id) !void {
         return self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
@@ -2088,42 +2056,10 @@ pub const Store = struct {
         lane.leaveOut(session);
     }
 
-    fn readModelAdmission(self: *Store, preparation: *model_admission_domain.AdmissionPreparation) !void {
-        if (preparation.phase == .weighing) {
-            if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-        } else {
-            _ = try self.advanceHistoryFloorFor(&preparation.floor_session, preparation.floor.?.value);
-        }
-    }
-
     pub const ModelAdmissions = model_admission_domain.Admissions;
 
     fn closeStartedRequest(items: []const AttemptAdmission, start: ?historical_domain.RequestStart) void {
         for (items) |answer| if (answer.request_started) start.?.view.close();
-    }
-
-    fn discardAdmissions(batch: *ModelAdmissions, start: ?historical_domain.RequestStart) void {
-        closeStartedRequest(batch.items(), start);
-        batch.len = 0;
-    }
-
-    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
-        var batch: ModelAdmissions = .{ .out = out };
-        errdefer discardAdmissions(&batch, start);
-        return self.admitModelBatch(admission_kind, faults, start, preparation, &batch);
-    }
-
-    pub fn admitModelBatch(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions) !usize {
-        comptime std.debug.assert(@import("builtin").is_test);
-        batch.len = 0;
-        var completion: Queue.Completion = .rejected;
-        errdefer if (completion == .rejected) discardAdmissions(batch, start);
-        if (batch.out.len == 0) return 0;
-        const selected = switch (try self.admissionSelect(admission_kind, preparation, batch.out.len)) {
-            .done => return 0,
-            .work => |work| work,
-        };
-        return self.admitModelsFrom(admission_kind, faults, start, preparation, batch, selected, &completion);
     }
 
     pub const AdmissionUnit = struct {
@@ -2220,9 +2156,8 @@ pub const Store = struct {
 
         pub fn resolve(slot: *AdmissionUnit, lane: *Lane, lost: bool) void {
             if (!lost and slot.fallback and slot.width != 0 and slot.answers[0].verdict == .deferred) {
-                _ = slot.prep.deferPick(&slot.inputs[0], &slot.answers[0], null) catch |err| blk: {
+                slot.prep.deferPick(&slot.inputs[0], &slot.answers[0]) catch |err| {
                     slot.result = err;
-                    break :blk null;
                 };
             } else slot.prep.deinit();
             if (lost) {
@@ -2242,48 +2177,6 @@ pub const Store = struct {
             }
         }
     };
-
-    fn admissionSelect(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize) !union(enum) { done, work: model_admission_domain.AdmitModel.Work } {
-        var work: model_admission_domain.AdmitModel.Work = .{ .select = .{} };
-        if (preparation.pending()) {
-            const owner = preparation.owner();
-            if (preparation.kind != admission_kind) {
-                work.select.skip = owner;
-            } else if (!try self.advanceModelAdmissionReads(preparation)) {
-                work.select.target = owner;
-            } else {
-                if (width == 1) return .done;
-                work.select.skip = owner;
-            }
-        }
-        return .{ .work = work };
-    }
-
-    fn admitModelsFrom(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, first_work: model_admission_domain.AdmitModel.Work, completion: *Queue.Completion) !usize {
-        errdefer preparation.deinit();
-        if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        var work = first_work;
-        while (true) {
-            const lane = try self.modelLane(work);
-            switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
-                .done => |n| {
-                    if (n != 0) try self.markTurnServed(lane);
-                    if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
-                    work = .{ .select = .{ .skip = preparation.owner() } };
-                },
-                .next => |next| {
-                    if (work == .freeze and self.queue().groupedForTesting()) try self.settle();
-                    work = next;
-                },
-            }
-        }
-    }
-
-    fn modelLane(self: *Store, work: model_admission_domain.AdmitModel.Work) error{StoreFenced}!*Lane {
-        if (work == .freeze) return self.bindTo(&work.freeze.session);
-        if (work.select.target) |target| return self.bindTo(&target);
-        return try self.pickTurn(.model);
-    }
 
     pub const TurnRequest = enum { model, bash, core, action, retry };
     pub const TurnOrder = struct { lanes: [store_slice.max_count]u8 = undefined, len: u8 = 0 };
@@ -2316,7 +2209,7 @@ pub const Store = struct {
         owned.turns.served(lane.index, @intCast(count));
     }
 
-    fn pickTurn(self: *Store, request: TurnRequest) error{StoreFenced}!*Lane {
+    pub fn pickTurn(self: *Store, request: TurnRequest) error{StoreFenced}!*Lane {
         if (self.lanes().len == 1) return self.bind();
         return self.queue().run(pickTurnHeld, self.bind(), .{request});
     }
@@ -2325,7 +2218,7 @@ pub const Store = struct {
         return lane.host.turnLane(request);
     }
 
-    fn markTurnServed(self: *Store, lane: *Lane) error{StoreFenced}!void {
+    pub fn markTurnServed(self: *Store, lane: *Lane) error{StoreFenced}!void {
         if (self.lanes().len == 1) return;
         return self.queue().runSettled(markTurnServedHeld, lane, .{});
     }
@@ -2346,22 +2239,6 @@ pub const Store = struct {
         return entry.finishSessionRead(Ordinary.none, "Session size read", read.step(&access));
     }
 
-    noinline fn admitModelsWatched(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const self = lane.host;
-        if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
-        defer if (faults.admission_timing) |timing| {
-            timing.released_ns = Faults.AdmissionTiming.now(self.io);
-        };
-        discardAdmissions(batch, start);
-        defer for (batch.items()) |*answer| {
-            answer.* = watchedFrom(lane, answer.*).?;
-        };
-        const pass = try admitModelsHeld(lane, admission_kind, faults, start, preparation, batch, work);
-        if (pass == .next) return pass;
-        if (work.select.skip == null and preparation.pendingReady()) preparation.deinit();
-        return pass;
-    }
-
     pub fn stampWatch(lane: *Lane, session: *const change_ring.Id) struct { generation: u64, staged: u64 } {
         return .{ .generation = lane.host.recordedGeneration(), .staged = if (lane.homes(session)) lane.staged else 0 };
     }
@@ -2374,77 +2251,6 @@ pub const Store = struct {
             watch.staged = stamp.staged;
         }
         return admission;
-    }
-
-    pub fn admitModelPassForTesting(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        comptime std.debug.assert(@import("builtin").is_test);
-        var batch: ModelAdmissions = .{ .out = out };
-        return self.queue().write(admitModelsWatched, try self.modelLane(work), .{ admission_kind, Faults{}, null, preparation, &batch, work });
-    }
-
-    fn admitModelsHeld(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var starting = lane.requestStarting(start);
-        const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, batch, work);
-        return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
-            if (err != error.FloorPreparationRequired) return err;
-            try preparation.prepareFloor(preparation.floor_operation);
-            preparation.kind = admission_kind;
-            return .{ .done = 0 };
-        };
-    }
-
-    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?*model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const T = model_admission_domain.AdmitModel;
-        if (work == .freeze) {
-            const offer = try T.FreezeOffer.run(entry, work.freeze.offered, faults);
-            return .{ .next = .{ .select = .{ .target = work.freeze.session, .offer = offer } } };
-        }
-        const ready = &entry.lane.ready;
-        if (work.select.skip != null and batch.out.len > 1 and !entry.lane.current()) try refreshSelection(entry);
-        var select = work.select;
-        var inputs: [transition.cohort_max]T.Input = undefined;
-        var contexts: [inputs.len]T.Context = undefined;
-        var picks: [inputs.len]ready_set.Pick = undefined;
-        var refreshed = false;
-        while (true) {
-            const cold = try mustSurvey(entry);
-            const width = if (select.target != null or cold) width: {
-                const session = select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
-                if (select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
-                if (select.target == null and !entry.lane.homes(&session)) return .{ .next = .{ .select = .{ .target = session, .skip = select.skip } } };
-                inputs[0] = T.input(entry.lane, admission_kind, session, 0, if (select.skip == null) preparation else null, &contexts[0]);
-                inputs[0].offer = select.offer;
-                inputs[0].starting = starting;
-                break :width 1;
-            } else model_admission_domain.AdmitModel.Input.cohort(entry.lane, admission_kind, select.skip, preparation, starting, picks[0..@min(batch.out.len, picks.len)], &inputs, &contexts).len;
-            if (width == 0) return .{ .done = 0 };
-            var stale: T.Stale = .{};
-            const pass = try T.admit(entry, inputs[0..width], preparation, faults, batch, &stale);
-            try refreshStaleModels(entry, &stale);
-            if (stale.damaged_len != 0) {
-                if (cold) {
-                    try refreshSelection(entry);
-                    for (stale.damaged[0..stale.damaged_len]) |session| entry.lane.leaveOut(session);
-                }
-                if (preparation.pending()) for (stale.damaged[0..stale.damaged_len]) |session| {
-                    if (std.mem.eql(u8, &session, &preparation.owner())) {
-                        preparation.deinit();
-                        break;
-                    }
-                };
-            }
-            if (pass == .next or pass.done != 0 or preparation.pending()) return pass;
-            if (stale.damaged_len != 0 and entry.lane.current()) {
-                select.target = null;
-                select.offer = .{};
-                continue;
-            }
-            if (select.target != null or cold) return pass;
-            if (refreshed) ready.distrust();
-            refreshed = true;
-        }
     }
 
     fn mustSurvey(entry: *const Entry) !bool {
@@ -3385,156 +3191,6 @@ pub const Store = struct {
 
     fn claimAppCallHeld(lane: *Lane, app_lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !transition.Routed(?app_call_steps.Claimed) {
         return transition.apply(lane, app_call_steps.ClaimNext, .{ .lane = app_lane, .served = served, .handle = handle, .clock = .{ .at = now_ms } }, faults);
-    }
-
-    pub fn tryAdmitNextModelRetry(
-        self: *Store,
-        active: ActiveOperationFilter,
-        faults: Faults,
-        scheduled: ?*?u64,
-    ) !?AttemptAdmission {
-        var out: [1]AttemptAdmission = undefined;
-        return if (try self.admitRetries(active, faults, scheduled, &out) == 0) null else out[0];
-    }
-
-    pub fn admitRetries(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
-        var batch: ModelAdmissions = .{ .out = out };
-        return self.admitRetryBatch(active, faults, scheduled, &batch);
-    }
-
-    const RetryRoute = struct {
-        base: usize = 0,
-        chosen: [transition.cohort_max]ready_set.DueRetry = undefined,
-        chosen_len: usize = 0,
-        routed: [transition.cohort_max]ready_set.DueRetry = undefined,
-        routed_len: usize = 0,
-    };
-
-    pub fn admitRetryBatch(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions) !usize {
-        comptime std.debug.assert(@import("builtin").is_test);
-        batch.len = 0;
-        var route: RetryRoute = .{};
-        var completion: Queue.Completion = .rejected;
-        errdefer if (completion == .rejected) {
-            batch.len = route.base;
-        };
-        if (batch.out.len == 0) return 0;
-        var pending: [transition.cohort_max]ready_set.DueRetry = undefined;
-        var pending_len: usize = 0;
-        var lane = self.bind();
-        var next_scheduled = scheduled;
-        while (true) {
-            route.base = batch.len;
-            completion = .rejected;
-            _ = try self.queue().writeWithCompletion(admitRetriesHeld, lane, .{ active, faults, next_scheduled, batch, &route }, &completion);
-            next_scheduled = null;
-            for (route.routed[0..route.routed_len]) |due| {
-                pending[pending_len] = due;
-                pending_len += 1;
-            }
-            if (pending_len == 0 or batch.len == batch.out.len) return batch.len;
-            const home = self.bindTo(&pending[0].session);
-            route.chosen_len = 0;
-            var kept: usize = 0;
-            for (pending[0..pending_len]) |due| {
-                if (route.chosen_len < batch.out.len - batch.len and self.bindTo(&due.session) == home) {
-                    route.chosen[route.chosen_len] = due;
-                    route.chosen_len += 1;
-                } else {
-                    pending[kept] = due;
-                    kept += 1;
-                }
-            }
-            pending_len = kept;
-            lane = home;
-        }
-    }
-
-    pub fn admitRetryPassForTesting(self: *Store, active: ActiveOperationFilter, out: []AttemptAdmission, routed: []ready_set.DueRetry) !struct { admitted: usize, routed: usize } {
-        comptime std.debug.assert(@import("builtin").is_test);
-        var batch: ModelAdmissions = .{ .out = out };
-        var route: RetryRoute = .{};
-        const admitted = try self.queue().write(admitRetriesHeld, self.bind(), .{ active, Faults{}, null, &batch, &route });
-        @memcpy(routed[0..route.routed_len], route.routed[0..route.routed_len]);
-        return .{ .admitted = admitted, .routed = route.routed_len };
-    }
-
-    fn admitRetriesHeld(lane: *Lane, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions, route: *RetryRoute) !usize {
-        batch.len = route.base;
-        route.routed_len = 0;
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        return entry.finish(Ordinary.none, admitRetriesPicked(&entry, active, faults, scheduled, batch, route));
-    }
-
-    fn admitRetriesPicked(entry: *const Entry, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions, route: *RetryRoute) !usize {
-        const store = entry.lane.host;
-        const T = model_admission_domain.AdmitRetry;
-        const Group = transition.Plan(T);
-        const now_ms = std.math.cast(u64, try readUnixMilliseconds(store.io)) orelse return error.IntegerOutOfRange;
-        var picked: [transition.cohort_max]ready_set.DueRetry = undefined;
-        const width = @min(batch.out.len - batch.len, picked.len);
-        if (width == 0) return batch.len;
-        const ready = &entry.lane.ready;
-        var chosen_len = route.chosen_len;
-        var next_scheduled = scheduled;
-        while (true) {
-            const cold = try mustSurvey(entry);
-            const sessions = if (chosen_len != 0) route.chosen[0..chosen_len] else if (!cold) ready: {
-                const admitted = readiness_domain.admitted(entry.lane.admissionGate());
-                if (next_scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-                break :ready ready.set.pickDueRetries(now_ms, admitted, .scheduled_and_running, active, picked[0..width]);
-            } else surveyed: {
-                var access: ReadAccess = .open(entry);
-                defer access.deinit();
-                const found = try model_admission_domain.surveyDueRetries(&access, active, now_ms, next_scheduled, picked[0..width]);
-                var kept: usize = 0;
-                for (found) |due| {
-                    if (entry.lane.homes(&due.session)) {
-                        picked[kept] = due;
-                        kept += 1;
-                    } else {
-                        route.routed[route.routed_len] = due;
-                        route.routed_len += 1;
-                    }
-                }
-                break :surveyed picked[0..kept];
-            };
-            chosen_len = 0;
-            next_scheduled = null;
-            if (sessions.len == 0) return batch.len;
-            var inputs: [transition.cohort_max]T.Input = undefined;
-            for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
-            var answers: [transition.cohort_max]Group.Answer = undefined;
-            const selected = try Group.run(entry, inputs[0..sessions.len], &answers, .{
-                .faults = faults,
-                .credit = width,
-                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
-            });
-            var failure: ?anyerror = null;
-            var left: [transition.cohort_max]change_ring.Id = undefined;
-            var left_len: usize = 0;
-            for (selected.slice()) |index| {
-                const session = inputs[index].session;
-                if (entry.lane.retryAnswer(session, answers[index].verdict)) |answer| switch (answer) {
-                    .admitted => |admission| batch.add(watchedFrom(entry.lane, admission).?),
-                    .none => {},
-                    .left => {
-                        left[left_len] = session;
-                        left_len += 1;
-                    },
-                } else |err| if (failure == null) {
-                    failure = err;
-                }
-            }
-            if (failure) |err| return err;
-            if (left_len == 0) return batch.len;
-            if (cold) {
-                try refreshSelection(entry);
-                for (left[0..left_len]) |session| entry.lane.leaveOut(session);
-            }
-            if (batch.len != route.base or !entry.lane.current()) return batch.len;
-        }
     }
 
     pub fn readRequestPage(self: *Store, page: *RequestPage) !void {

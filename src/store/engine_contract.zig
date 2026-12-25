@@ -1268,7 +1268,7 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
 fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
-        .admitRetries => if (engine == .sqlite) round_budgets.get(point) else 0,
+        .tryAdmitNextModelRetry => if (engine == .sqlite) round_budgets.get(point) else 0,
         else => round_budgets.get(point),
     };
 }
@@ -3296,7 +3296,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try meter.stop(.settleModelAttemptFailurePrepared);
     meter.start();
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
-    try meter.stop(.admitRetries);
+    try meter.stop(.tryAdmitNextModelRetry);
     storage.testingLane().ready.distrust();
     storage.testingLane().survey.kept = .none;
     meter.start();

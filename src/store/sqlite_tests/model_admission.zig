@@ -1062,7 +1062,7 @@ test "model admission keeps a saved sibling across observation and refresh error
             }.once, &read);
         }
         if (fault == .rollback) store_testing.failCommits(&storage, true);
-        const result = storage.admitModelBatch(.message, .{}, null, mapped.value, &batch);
+        const result = @import("../tests/model_admission.zig").admitUnit(storage.testingLane(), .message, .{}, mapped.value, &batch);
         if (fault == .rollback) store_testing.failCommits(&storage, false);
         if (fault == .refresh) read.disarm(storage.sqliteDatabase());
         switch (fault) {
