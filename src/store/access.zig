@@ -707,7 +707,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         };
 
         pub fn open(entry: *const store_core.Entry) Self {
-            entry.reading();
             return .{ .lane = entry.lane, .heads_read = headsOf(entry.lane) };
         }
 
@@ -821,6 +820,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.lane.engine.batches() and a.failure == null)
                 for (a.slotsOf()[0..a.queued]) |*entry| entry.borrowed.check();
             if (a.queued != 0 and a.failure == null) {
+                a.lane.owesAnswer();
                 if (@import("builtin").is_test) a.lane.host.testingAccessPasses().* += 1;
                 a.sendMessage();
             }
@@ -1134,6 +1134,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.failure != null or length == 0) return;
             if (@import("builtin").is_test) a.lane.host.testing_content_work.content_rounds +|= 1;
             a.raw.on(.send);
+            a.lane.owesAnswer();
             a.lane.engine.sendRaw(content_id, offset, length) catch |err| a.raw.on(.{ .fail = err });
         }
 

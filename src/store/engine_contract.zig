@@ -2449,11 +2449,16 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
 const SqliteDigests = struct { plain: [32]u8, masked: [32]u8, replies: [32]u8, replies_masked: [32]u8 };
 var sh110_sqlite_digest: ?SqliteDigests = null;
 
-fn driveUnit(storage: *Store, request: lane_unit.Unit.Request) !lane_unit.Unit.Result {
-    var unit: lane_unit.Unit = .{ .lane = storage.testingLane() };
+fn unitWithinBudget(outer: *const RoundMeter, point: EntryPoint, request: lane_unit.Unit.Request) !lane_unit.Unit.Result {
+    var meter: RoundMeter = .{ .storage = outer.storage, .checked = outer.checked };
+    var unit: lane_unit.Unit = .{ .lane = meter.storage.testingLane() };
+    meter.start();
     try std.testing.expect(try unit.submit(request));
     while (!unit.advance()) unit.awaitForTesting();
-    return unit.completion();
+    const result = unit.completion();
+    try meter.stop(point);
+    if (meter.checked) try std.testing.expectEqual(roundBudget(if (meter.storage.kind() == .sqlite) .sqlite else .mysql, point), meter.measured.get(point).?.rounds);
+    return result;
 }
 
 fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void {
@@ -2476,8 +2481,9 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
     defer replies.deinit();
     var clock: lane_unit.Unit.Crossings = .{};
+    try (try unitWithinBudget(&meter, .publishRetryCrossings, .{ .crossings = .{ .clock = &clock, .now = 1 } })).survey;
     meter.start();
-    try (try driveUnit(&storage, .{ .crossings = .{ .clock = &clock, .now = 1 } })).survey;
+    _ = try storage.publishRetryCrossings(0, 1);
     try meter.stop(.publishRetryCrossings);
     meter.start();
     try storage.saveModelFacts(&.{.{ .id = "catalog-budget", .context_window = null, .efforts = .{}, .provider = "openai" }}, null, null);
@@ -3016,9 +3022,9 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
         .{ .item_id = "app-item-two", .name = "ask", .encoded_call_id = "app-call-two", .decoded_call_id = "app-call-two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     });
     meter.start();
-    const waiting = try (try driveUnit(&storage, .app_wait)).app_wait;
+    const due = (try storage.nextAppCallDue()).?;
     try meter.stop(.nextAppCallDue);
-    const due = waiting.?.wait_until;
+    try std.testing.expectEqual(due, (try (try unitWithinBudget(meter, .nextAppCallDue, .app_wait)).app_wait).?.wait_until);
     const handle = storage.appClaimant(1).handle(1);
     const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
     meter.start();
@@ -3364,6 +3370,9 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     _ = try replies.keep(storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
     try meter.stop(.dispatchWork);
+    storage.testingLane().ready.distrust();
+    storage.testingLane().survey.kept = .none;
+    try (try unitWithinBudget(meter, .dispatchWork, .{ .survey = .{ .paused = false, .capacity = .{ .free_credit = .one, .mcp_open = true } } })).survey;
     meter.start();
     try std.testing.expect(!try replies.keep(storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty())));
     try meter.stop(.recoverOneExhaustedModelAttempt);

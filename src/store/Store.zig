@@ -5142,6 +5142,10 @@ const Inbox = struct {
 };
 
 pub const Lane = struct {
+    pub fn owesAnswer(lane: *Lane) void {
+        if (@import("builtin").is_test and lane.entry_owes != .nothing) lane.entry_owes = .answer;
+    }
+
     pub fn noticeMail(lane: *Lane) void {
         lane.mail_notice.store(true, .release);
     }
@@ -6454,10 +6458,6 @@ pub const Entry = struct {
         };
         var read: Read = .{ .query = .{ .input = input } };
         return transition.run(self, Read, &read, .{});
-    }
-
-    pub fn reading(self: Entry) void {
-        if (@import("builtin").is_test and self.lane.entry_owes != .nothing) self.lane.entry_owes = .answer;
     }
 
     pub fn answering(self: Entry) void {
