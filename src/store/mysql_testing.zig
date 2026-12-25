@@ -6364,9 +6364,11 @@ fn recoverToolWrites(drop: Drop, lose_mcp: bool) !void {
     try std.testing.expectEqual(before + 2, storage.commitGeneration());
     try action_tests.expectResolution(&storage, local.action_id, "succeeded", "Found");
 
-    var page: [2]@import("domain/action_task.zig").Open = undefined;
+    const action_task = @import("domain/action_task.zig");
+    var page: [2]action_task.Open = undefined;
+    var decoded: action_task.open_tasks.Row = undefined;
     engineOf(core.lane).mysql.state.testing_drop = .next_pass;
-    _ = try core.submit(.{ .mcp_tasks = .{ .after = 0, .out = &page } });
+    _ = try core.submit(.{ .mcp_tasks = .{ .after = 0, .out = &page, .decoded = &decoded } });
     try holdLoss(&core);
     try surveyIndependent(&mcp);
     try recoverLoss(&core);

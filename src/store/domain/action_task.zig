@@ -110,7 +110,7 @@ pub const Open = struct {
     handed_at: u64,
 };
 
-const open_tasks = rsql.Read(.{
+pub const open_tasks = rsql.Read(.{
     .sql = "SELECT @bytes(action.session_ref) AS session_ref,action.action_id,action.parent_operation_id,operation.turn_id,action.task," ++
         "action.task_handed_at AS handed_at " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
@@ -132,7 +132,7 @@ const Page = struct {
     out: []Open,
     count: usize = 0,
     corrupt: bool = false,
-    decoded: *open_tasks.Row = undefined,
+    decoded: *open_tasks.Row,
 
     pub fn visit(page: *Page, row: *const open_tasks.Row) bool {
         page.out[page.count] = opened(row) catch {
@@ -180,7 +180,6 @@ pub const OpenPage = struct {
     }
     pub fn step(t: *OpenPage, r: *transition.Round(OpenPage), ran: ?rounds.At) !transition.Next(OpenPage) {
         if (ran != null) return .{ .done = try t.page.read() };
-        t.page.decoded = try r.declarationArena().create(open_tasks.Row);
         r.readEach(open_tasks, .{ .after = t.after }, t.page.out.len, &t.page);
         return .{ .round = .tasks };
     }
@@ -188,8 +187,8 @@ pub const OpenPage = struct {
 
 pub fn readOpen(a: anytype, after: u64, out: []Open) !usize {
     std.debug.assert(out.len > 0);
-    var page: Page = .{ .out = out };
-    page.decoded = try a.declarationArena().create(open_tasks.Row);
+    var decoded: open_tasks.Row = undefined;
+    var page: Page = .{ .out = out, .decoded = &decoded };
     a.readEach(open_tasks, .{ .after = after }, out.len, &page);
     try a.run();
     return page.read();

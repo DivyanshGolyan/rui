@@ -59,6 +59,7 @@ pub const Discovery = struct {
     homes: [slice.max_count]*Tasks = undefined,
     count: u8 = 0,
     page: [store.server_task_page]store.ServerTask = undefined,
+    decoded: store.ServerTaskRow = undefined,
     after: ?u64 = 0,
 
     pub fn register(scan: *Discovery, tasks: *Tasks) bool {
@@ -69,7 +70,7 @@ pub const Discovery = struct {
 
     pub fn start(scan: *Discovery, unit: *store.LaneUnit) !bool {
         const after = scan.after orelse return false;
-        return unit.submit(.{ .mcp_tasks = .{ .after = after, .out = &scan.page } });
+        return unit.submit(.{ .mcp_tasks = .{ .after = after, .out = &scan.page, .decoded = &scan.decoded } });
     }
 
     pub fn distribute(scan: *Discovery, results: tool_result.Results, servers: server_settings.Connections, count: usize) !void {

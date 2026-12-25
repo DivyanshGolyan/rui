@@ -431,6 +431,7 @@ pub const SubmitMessage = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .replay = .{.branch},
+        .missing = .{.branch},
         .saved_tools = .{.branch},
         .lane = .{.branch},
         .declaration_host = .{.branch},
@@ -500,6 +501,7 @@ pub const SubmitMessage = struct {
     head: rsql.SessionHead = undefined,
     later: union {
         replay: message_replay.Result,
+        reply: saved_reply.Result,
         saved: tool_set.SavedSelection,
         failure: skills_domain.ImportingFailure,
         skills: skills_domain.SavingBound,
@@ -520,6 +522,10 @@ pub const SubmitMessage = struct {
         switch (at) {
             .facts => return t.decide(r),
             .replay => return t.replayed(),
+            .missing => {
+                t.missing = try savedMissing(&t.later.reply);
+                return t.done(t.rejectedReply(.missing_settings, true));
+            },
             .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => {
                 return t.validate(r, switch (at) {
                     inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
@@ -602,8 +608,10 @@ pub const SubmitMessage = struct {
             .fresh => {},
             .conflict => return t.done(.conflict),
             .rejected => |code| {
-                t.missing = try savedMissing(&message.saved);
-                return t.done(t.rejectedReply(code, true));
+                if (code != .missing_settings) return t.done(t.rejectedReply(code, true));
+                t.later = .{ .reply = undefined };
+                r.read(saved_reply, .{ .key = command.key.slice() }, &t.later.reply);
+                return .{ .round = .missing };
             },
             .accepted => |existing| {
                 _ = existing.primary_content_id orelse return error.CorruptStore;
@@ -1941,6 +1949,7 @@ pub const Configure = struct {
         .failure = .{.paged},
         .post = .{.paged},
         .receipt = .{.branch},
+        .missing = .{.branch},
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -1983,6 +1992,7 @@ pub const Configure = struct {
     parent_text: [256]u8 = undefined,
     later: union {
         replay: creation_receipt_read.Row,
+        reply: saved_reply.Result,
         saved: tool_set.SavedSelection,
         failure: skills_domain.ImportingFailure,
         reload: skills_domain.Reloading,
@@ -2002,6 +2012,7 @@ pub const Configure = struct {
                 if (t.state.saved.?.created and !t.receipt_found.get()) return error.CorruptStore;
                 return t.finishReplay();
             },
+            .missing => return t.done(t.rejectedAgain(.missing_settings, try savedMissing(&t.later.reply))),
             .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => return t.validate(r, switch (at) {
                 inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                 else => unreachable,
@@ -2043,6 +2054,10 @@ pub const Configure = struct {
         return .{ .round = .facts };
     }
 
+    fn rejectedAgain(t: *const Configure, code: configuration_admission.Rejection, missing: ?required_settings.Missing) configuration_domain.ConfigureReply {
+        return .{ .rejected = .{ .replayed = true, .code = code, .message = t.reads.hostMissingTool(code, &t.input.command.configuration.tools), .missing = missing } };
+    }
+
     noinline fn decide(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
         const command = t.input.command;
         const reads = t.reads;
@@ -2066,7 +2081,12 @@ pub const Configure = struct {
                 }
                 return t.finishReplay();
             },
-            .rejected => |code| return t.done(.{ .rejected = .{ .replayed = true, .code = code, .message = reads.hostMissingTool(code, &command.configuration.tools), .missing = try savedMissing(saved) } }),
+            .rejected => |code| {
+                if (code != .missing_settings) return t.done(t.rejectedAgain(code, null));
+                t.later = .{ .reply = undefined };
+                r.read(saved_reply, .{ .key = command.key.slice() }, &t.later.reply);
+                return .{ .round = .missing };
+            },
         }
         const importing = if (t.target) |target| target.importing else false;
         switch (configure_gate.of(.{
@@ -2792,7 +2812,7 @@ const clear_pin = rsql.Write(.{
     .expect = .{ .at_most = 1 },
 });
 
-const pin_request = rsql.Read(.{
+const saved_reply = rsql.Read(.{
     .sql = "SELECT reply FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct { reply: Reply.Saved },
@@ -3367,7 +3387,7 @@ fn Replay(comptime Rejection: type) type {
     };
 }
 
-const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,reply,0 AS claimed_key FROM command WHERE command_key=?1";
+const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,0 AS claimed_key FROM command WHERE command_key=?1";
 pub const saved_command = rsql.Read(.{
     .sql = command_by_key,
     .Args = struct { key: []const u8 },
@@ -3380,7 +3400,6 @@ pub const saved_command = rsql.Read(.{
         revision: u64,
         created: bool,
         primary_content_id: ?rsql.Positive,
-        reply: *Reply.Saved,
         claimed_key: bool,
     },
     .cardinality = .optional,
@@ -3389,7 +3408,7 @@ pub const saved_command = rsql.Read(.{
 const mutation_key = rsql.Read(.{
     .sql = "SELECT coalesce(c.kind,0) AS kind,coalesce(c.target,b.target_ref) AS target,coalesce(c.input_digest,b.input_digest) AS input_digest," ++
         "coalesce(c.accepted,0) AS accepted,coalesce(c.code,'') AS code,coalesce(c.revision,0) AS revision,coalesce(c.created,0) AS created," ++
-        "c.primary_content_id,c.reply,c.command_key IS NULL AS claimed_key FROM @rows(?1) k " ++
+        "c.primary_content_id,c.command_key IS NULL AS claimed_key FROM @rows(?1) k " ++
         "LEFT JOIN command c ON c.command_key=k.command_key LEFT JOIN birth_reservation b ON b.command_key=k.command_key " ++
         "WHERE c.command_key IS NOT NULL OR b.command_key IS NOT NULL",
     .Args = rsql.RowListOf(struct { command_key: rsql.RowText(idempotency_key.max_bytes) }, 1),
@@ -3404,12 +3423,8 @@ pub noinline fn lookupMutation(r: anytype, key: []const u8, destination: *saved_
     r.read(mutation_key, keys.args(), destination);
 }
 
-fn savedMissing(saved: *const saved_command.Result) error{CorruptStore}!?required_settings.Missing {
-    const row = if (saved.*) |*row| row else return error.CorruptStore;
-    const named = std.mem.eql(u8, row.code.slice(), "missing_settings");
-    const value = (try Reply.read(row.reply.*)).missing orelse return if (named) error.CorruptStore else null;
-    if (!named) return error.CorruptStore;
-    return try required_settings.Missing.fromStored(value);
+fn savedMissing(saved: *const saved_reply.Result) error{CorruptStore}!required_settings.Missing {
+    return required_settings.Missing.fromStored((try Reply.read(saved.reply)).missing orelse return error.CorruptStore);
 }
 
 pub noinline fn lookupCommand(a: anytype, key: []const u8, destination: *saved_command.Result) void {
@@ -3648,7 +3663,7 @@ pub const Observe = struct {
         selection: stop_selection.Row,
         archive: archive_request.Row,
         retry: retry_receipt.Row,
-        pin: pin_request.Row,
+        pin: saved_reply.Row,
         interruption: interruption_target.Row,
         permission: permission_target.Row,
         action_stop: stop.Saved,
@@ -3714,7 +3729,7 @@ pub const Observe = struct {
                 .session_pin => {
                     observation.kind = .{ .session_pin = null };
                     if (!command.accepted) return false;
-                    a.read(pin_request, .{ .key = key }, &details.pin);
+                    a.read(saved_reply, .{ .key = key }, &details.pin);
                 },
                 .model_interruption => a.read(interruption_target, .{ .key = key }, &details.interruption),
                 .action_stop => details.action_stop.queue(a, key),
