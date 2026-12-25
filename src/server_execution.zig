@@ -10658,7 +10658,10 @@ fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
     home.startMail(storage, .{});
     run.shared.lifecycle.finishHomeStartup();
     var drained = false;
-    defer if (!drained) drainHomes(&native, homes);
+    defer if (!drained) {
+        drainHomes(&native, homes);
+        shutdownExecution(run, fixture.work.value);
+    };
     while (unit.discovering()) {
         try std.testing.expect(try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } }));
         try LaunchHost.finish(unit);
