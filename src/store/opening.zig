@@ -47,15 +47,22 @@ pub fn deriveHeads(self: *Store) !void {
     var checked: []const u8 = "";
     while (true) {
         try readPage(self, checked, &page);
-        if (page.count == 0) return;
         for (lanes) |*lane| {
             const heads = page.selectHome(lane.index, @intCast(lanes.len), &selected);
             if (heads.len == 0) continue;
-            try deriveSelected(self, lane, heads, &derived);
+            deriveSelected(self, lane, heads, &derived) catch |err| {
+                if (!damaged(err)) return err;
+                for (0..heads.len) |at| deriveSelected(self, lane, heads[at..][0..1], &derived) catch |alone|
+                    if (!damaged(alone)) return alone;
+            };
         }
         after = page.after() orelse return;
         checked = &after;
     }
+}
+
+fn damaged(err: anyerror) bool {
+    return store_core.Ordinary.contains(head_derivation.RepairPage.Ordinary, err);
 }
 
 pub fn readPage(self: *Store, after: []const u8, page: *head_derivation.Page) !void {

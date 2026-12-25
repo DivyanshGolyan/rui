@@ -27,8 +27,16 @@ pub const Page = struct {
 
     sessions: [capacity]rsql.SessionHead = undefined,
     count: usize = 0,
+    last: ?change_ring.Id = null,
+    decoded: unchecked.Row = undefined,
+
+    pub fn unreadable(page: *Page) bool {
+        if (page.decoded.session.ref[0] != 0) page.last = page.decoded.session.ref;
+        return true;
+    }
 
     pub fn visit(page: *Page, row: *const unchecked.Row) bool {
+        page.last = row.session.ref;
         page.sessions[page.count] = row.session;
         page.count += 1;
         return true;
@@ -39,7 +47,7 @@ pub const Page = struct {
     }
 
     pub fn after(page: *const Page) ?change_ring.Id {
-        return if (page.count == capacity) page.sessions[capacity - 1].ref else null;
+        return page.last;
     }
 
     pub fn selectHome(page: *const Page, index: u8, count: u8, out: []rsql.SessionHead) []rsql.SessionHead {
@@ -95,7 +103,7 @@ test "Page with no rows has no heads and no continuation" {
     }
 }
 
-test "Page takes a full page in order and continues after its last row" {
+test "Page takes rows in order and continues after its last row" {
     var page: Page = .{};
     var refs: [Page.capacity]change_ring.Id = undefined;
     for (&refs, 0..) |*ref, n| ref.* = testRef(n + 1);
@@ -106,16 +114,6 @@ test "Page takes a full page in order and continues after its last row" {
     try std.testing.expectEqualSlices(u8, &refs[Page.capacity - 1], &last);
     var out: [Page.capacity]rsql.SessionHead = undefined;
     try expectRefs(&refs, page.selectHome(0, 1, &out));
-}
-
-test "Page with fewer rows than capacity has no continuation" {
-    var page: Page = .{};
-    var refs: [Page.capacity - 1]change_ring.Id = undefined;
-    for (&refs, 0..) |*ref, n| ref.* = testRef(n + 1);
-    try fill(&page, &refs);
-    try std.testing.expectEqual(@as(usize, Page.capacity - 1), page.count);
-    try std.testing.expect(page.after() == null);
-    try expectRefs(&refs, page.heads());
 }
 
 test "Page selectHome keeps each home's rows in page order under interleaved homes" {
@@ -191,6 +189,8 @@ pub const ReadPage = struct {
     pub fn step(t: *ReadPage, r: *transition.Round(ReadPage), ran: ?rounds.At) !transition.Next(ReadPage) {
         if (ran != null) return .{ .done = {} };
         t.input.page.count = 0;
+        t.input.page.last = null;
+        t.input.page.decoded.session.ref = @splat(0);
         r.readEach(unchecked, .{ .after = t.input.after, .idle = session_state.detail.idle_text }, Page.capacity, t.input.page);
         return .{ .round = .unchecked };
     }
@@ -205,7 +205,7 @@ pub const RepairPage = struct {
     pub const begin: ?rounds.At = .derived;
     pub const Input = struct { selected: []const rsql.SessionHead, derived: *Scratch };
     pub const Result = void;
-    pub const Ordinary = store_core.Ordinary.none;
+    pub const Ordinary = error{ CorruptStore, ValueRefused };
     pub const Guards = error{};
     pub const Declined = error{};
 
