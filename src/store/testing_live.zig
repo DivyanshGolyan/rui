@@ -62,9 +62,7 @@ pub fn yielded(io: std.Io, lane: *Lane) bool {
         if (held.owner == std.Thread.getCurrentId()) return false;
         freed.waitUncancelable(io, &serial);
     }
-    lane.inbox.mutex.lockUncancelable(io);
-    defer lane.inbox.mutex.unlock(io);
-    return lane.unit == null;
+    return lane.detachedForTesting();
 }
 
 fn drive(unit: *Unit) void {
