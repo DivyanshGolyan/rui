@@ -1,0 +1,17 @@
+# Throwaway: opens the benchmark preview in Safari and prints what WebGPU says. Never merged.
+name: Try cloth in Safari
+on:
+  push:
+    branches: [try-cloth-in-safari]
+permissions:
+  contents: read
+jobs:
+  safari:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/scratch_safari
+          persist-credentials: false
+      - run: sw_vers; sudo safaridriver --enable; python3 tests/scratch_safari/safari.py
