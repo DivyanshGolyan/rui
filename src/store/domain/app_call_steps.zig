@@ -13,9 +13,11 @@ const tool_record = @import("../../tool_record.zig");
 const rules = @import("../rules/rule.zig");
 const ActionAttemptBinding = @import("../../attempt.zig").ActionAttemptBinding;
 
+const chat_joins = "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref ";
+
 const oldest_due = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id,action.app_wait_until AS wait_until," ++ rsql.session_head_columns ++ " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+    .sql = "SELECT action.action_id,action.app_wait_until AS wait_until," ++ rsql.session_head_columns ++ " FROM action_operation action " ++ chat_joins ++
         "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND (?2 IS NULL OR action.action_id=?2) ORDER BY action.app_wait_until,action.action_id LIMIT 1",
     .Args = struct { now_ms: u64, action_id: ?u64 = null },
     .Row = struct { action_id: rsql.Positive, wait_until: u64, session: rsql.SessionHead },
@@ -28,7 +30,7 @@ const oldest_waiting = rsql.Read(.{
         "action.attempt_ordinal<>0 AS claimed," ++ rules.render(action.directStop("action")) ++ " AS direct_stop," ++
         rsql.session_head_columns ++ " " ++
         "FROM action_operation action " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++ chat_joins ++
         "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND (?2 IS NULL OR action.action_id=?2) AND action.resolution_code IS NULL " ++
         "ORDER BY action.app_wait_until,action.action_id LIMIT 1",
     .Args = struct { now_ms: u64, action_id: ?u64 = null },
@@ -41,7 +43,7 @@ pub const Deadline = struct { action_id: u64, wait_until: u64 };
 pub const HomeWait = struct {
     const waiting = rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT action.action_id,action.session_ref AS session,action.app_wait_until AS wait_until FROM action_operation action JOIN session_state s_state ON s_state.session_ref=action.session_ref WHERE action.app_wait_until IS NOT NULL ORDER BY action.app_wait_until,action.action_id",
+        .sql = "SELECT action.action_id,action.session_ref AS session,action.app_wait_until AS wait_until FROM action_operation action " ++ chat_joins ++ "WHERE action.app_wait_until IS NOT NULL ORDER BY action.app_wait_until,action.action_id",
         .Args = struct {},
         .Row = struct { action_id: rsql.Positive, session: Bounded(@import("../../change_ring.zig").id_bytes), wait_until: u64 },
         .cardinality = .each,
