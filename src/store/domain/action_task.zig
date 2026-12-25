@@ -132,7 +132,7 @@ const Page = struct {
     out: []Open,
     count: usize = 0,
     corrupt: bool = false,
-    decoded: open_tasks.Row = undefined,
+    decoded: *open_tasks.Row = undefined,
 
     pub fn visit(page: *Page, row: *const open_tasks.Row) bool {
         page.out[page.count] = opened(row) catch {
@@ -180,6 +180,7 @@ pub const OpenPage = struct {
     }
     pub fn step(t: *OpenPage, r: *transition.Round(OpenPage), ran: ?rounds.At) !transition.Next(OpenPage) {
         if (ran != null) return .{ .done = try t.page.read() };
+        t.page.decoded = try r.declarationArena().create(open_tasks.Row);
         r.readEach(open_tasks, .{ .after = t.after }, t.page.out.len, &t.page);
         return .{ .round = .tasks };
     }
@@ -188,6 +189,7 @@ pub const OpenPage = struct {
 pub fn readOpen(a: anytype, after: u64, out: []Open) !usize {
     std.debug.assert(out.len > 0);
     var page: Page = .{ .out = out };
+    page.decoded = try a.declarationArena().create(open_tasks.Row);
     a.readEach(open_tasks, .{ .after = after }, out.len, &page);
     try a.run();
     return page.read();

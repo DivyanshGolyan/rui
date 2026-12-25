@@ -3380,7 +3380,7 @@ pub const saved_command = rsql.Read(.{
         revision: u64,
         created: bool,
         primary_content_id: ?rsql.Positive,
-        reply: Reply.Saved,
+        reply: *Reply.Saved,
         claimed_key: bool,
     },
     .cardinality = .optional,
@@ -3407,7 +3407,7 @@ pub noinline fn lookupMutation(r: anytype, key: []const u8, destination: *saved_
 fn savedMissing(saved: *const saved_command.Result) error{CorruptStore}!?required_settings.Missing {
     const row = if (saved.*) |*row| row else return error.CorruptStore;
     const named = std.mem.eql(u8, row.code.slice(), "missing_settings");
-    const value = (try Reply.read(row.reply)).missing orelse return if (named) error.CorruptStore else null;
+    const value = (try Reply.read(row.reply.*)).missing orelse return if (named) error.CorruptStore else null;
     if (!named) return error.CorruptStore;
     return try required_settings.Missing.fromStored(value);
 }
