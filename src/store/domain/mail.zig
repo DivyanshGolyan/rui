@@ -452,7 +452,7 @@ pub const Forget = struct {
 };
 
 test "mail cohorts admit targets for receipt and senders for cleanup before the first round" {
-    const Unit = @import("../unit.zig").Unit;
+    const WriteOwners = @import("../write_owners.zig").WriteOwners;
     const a: mail.Birth = .{ .ref = "aaaaaa".*, .id = 1 };
     const b: mail.Birth = .{ .ref = "bbbbbb".*, .id = 2 };
     const c: mail.Birth = .{ .ref = "cccccc".*, .id = 3 };
@@ -462,8 +462,8 @@ test "mail cohorts admit targets for receipt and senders for cleanup before the 
     var hook: void = {};
     const receive: Receive(void) = .{ .input = .{ .keys = &.{ .of(ab), .of(bc) }, .hook = &hook, .scratch = &scratch } };
     const forget: Forget = .{ .input = &.{ .{ .address = .{ .pair = ab, .id = 4 } }, .{ .address = .{ .pair = bc, .id = 5 } } } };
-    const targets: Unit = .{ .cohort = receive.cohort() };
-    const senders: Unit = .{ .cohort = forget.cohort() };
+    const targets: WriteOwners = .{ .cohort = receive.cohort() };
+    const senders: WriteOwners = .{ .cohort = forget.cohort() };
     try std.testing.expect(!targets.admits(&a.ref) and targets.admits(&b.ref) and targets.admits(&c.ref));
     try std.testing.expect(senders.admits(&a.ref) and senders.admits(&b.ref) and !senders.admits(&c.ref));
 }

@@ -33,7 +33,7 @@ pub const Portable = struct {
             @setEvalBranchQuota(100_000);
             const refused = [_][]const u8{ "zeroblob", "randomblob", "unixepoch", "RANDOM_BYTES", "REPEAT(", "||", "`", "INSERT OR", "ON CONFLICT", "PRAGMA" };
             for (refused) |token| if (std.mem.indexOf(u8, text, token) != null)
-                @compileError("history: portable format SQL uses the engine-only form " ++ token ++ "; use per_engine or a portable literal");
+                @compileError("old_store: portable format SQL uses the engine-only form " ++ token ++ "; use per_engine or a portable literal");
         }
         return .{ .text = text };
     }

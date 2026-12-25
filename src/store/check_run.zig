@@ -2,7 +2,7 @@ const std = @import("std");
 const schema = @import("schema.zig");
 const sqlite = @import("sqlite.zig");
 const store_check = @import("store_check.zig");
-const history = @import("history.zig");
+const old_store = @import("old_store.zig");
 const c = sqlite.c;
 
 pub const Result = struct {
@@ -51,7 +51,7 @@ pub const broken_row_lines = "content_part.ordinal\t1\ncontent_part#0\t1\nconten
 const test_broken_row = "PRAGMA ignore_check_constraints=ON;PRAGMA foreign_keys=OFF;INSERT INTO content_part(content_id,ordinal,part_content_id) VALUES(5,-1,5)";
 
 pub fn storeFileForTesting(tmp: *std.testing.TmpDir, io: std.Io, format: u32, broken: bool) ![:0]u8 {
-    var built = try history.build(io, .sqlite, tmp, &.{ .format = format, .baseline_rows = false });
+    var built = try old_store.build(io, .sqlite, tmp, &.{ .format = format, .baseline_rows = false });
     defer built.deinit();
     if (broken) try built.exec(test_broken_row);
     return std.fmt.allocPrintSentinel(std.testing.allocator, "{s}", .{built.path()}, 0);
