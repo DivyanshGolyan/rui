@@ -2105,7 +2105,7 @@ pub const Store = struct {
                 return false;
             }
             slot.starting = lane.requestStarting(start);
-            const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, null, preparation, if (slot.starting) |*value| value else null, slot.picks[0..width], &slot.inputs, &slot.contexts);
+            const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, preparation, if (slot.starting) |*value| value else null, slot.picks[0..width], &slot.inputs, &slot.contexts);
             if (members.len == 0) {
                 slot.entry.release();
                 return false;
@@ -5173,15 +5173,8 @@ pub const Lane = struct {
         }
     }
 
-    pub fn oldestAdmissionPicks(lane: *Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, picks: []ready_set.Pick) []ready_set.Pick {
-        const run = lane.ready.oldestModels(lane.admissionGate(), kind, picks);
-        var count: usize = 0;
-        for (run) |pick| {
-            if (skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
-            picks[count] = pick;
-            count += 1;
-        }
-        return picks[0..count];
+    pub fn oldestAdmissionPicks(lane: *Lane, kind: ModelAdmissionKind, picks: []ready_set.Pick) []ready_set.Pick {
+        return lane.ready.oldestModels(lane.admissionGate(), kind, picks);
     }
 
     pub fn homes(lane: *const Lane, ref: *const change_ring.Id) bool {

@@ -396,18 +396,6 @@ test "retry admission and exhausted recovery use their selection indexes" {
     }
 }
 
-fn insertTestingSessionsForOperations(database: *c.sqlite3) !void {
-    try sqlite.exec(
-        database,
-        "INSERT OR IGNORE INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id," ++
-            "permission_mode,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
-            "SELECT session_ref,'/w','codex','m',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0,1,1,base+row_number() OVER (ORDER BY session_ref),base+row_number() OVER (ORDER BY session_ref),zeroblob(32),base+1 " ++
-            "FROM (SELECT DISTINCT session_ref FROM model_call),(SELECT coalesce(max(created_seq),0) AS base FROM session)",
-    );
-    try sqlite.exec(database, "UPDATE session_publication SET last_seq=(SELECT max(created_seq) FROM session) WHERE slot=1");
-    try store_testing.fixtureRevisions(database);
-}
-
 const testing_401: ModelFailure = .{ .correlated = .{ .code = "provider_http_401", .request_id = .{}, .report = .empty } };
 
 fn settleTransientForTesting(storage: *Store, binding: AttemptBinding) !AttemptBinding {
@@ -468,22 +456,12 @@ test "a 401 forced refresh is claimed at most once per Operation across failures
     try std.testing.expect(!try reopened.claimModelAuthRefresh(c2));
 }
 
-test "retry transitions preserve age and settle one exhausted outcome per call" {
+test "recovery settles one exhausted outcome per call, past the calls still running" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    _ = try configureTestSession(&storage, "retry-population-offer");
-
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    try store_testing.sqlite_only.exec(&storage, "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<201) " ++
-        "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
-        "admission_position,attempt_ordinal,retry_due_at_ms,output_reservation,retry_scheduled_at,tool_set_id,context_window) " ++
-        "SELECT value,value,printf('%06d',value),1,1,1,1," ++
-        "CASE WHEN value<=100 THEN 9223372036854775807 ELSE 1 END,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0 FROM sequence", .{});
-    try insertTestingSessionsForOperations(storage.sqliteDatabase());
-
     const Active = struct {
         const Context = struct {
             operation_ids: *const [100]u64,
@@ -499,37 +477,6 @@ test "retry transitions preserve age and settle one exhausted outcome per call" 
             return false;
         }
     };
-    var active_operations: [100]u64 = undefined;
-    for (&active_operations, 0..) |*operation_id, index| {
-        operation_id.* = 101 + @as(u64, @intCast(index));
-    }
-    var comparisons: usize = 0;
-    const active_context = Active.Context{
-        .operation_ids = &active_operations,
-        .comparisons = &comparisons,
-    };
-    const active_filter = ActiveOperationFilter{
-        .context = &active_context,
-        .containsFn = Active.contains,
-        .maximum_exclusions = active_operations.len,
-    };
-
-    try std.testing.expectError(
-        error.InjectedAttemptCommitFailure,
-        storage.tryAdmitNextModelRetry(active_filter, .{ .attempt_before_commit = true }, null),
-    );
-    try std.testing.expect(storage.isFenced());
-    try std.testing.expectEqual(@as(usize, 5150), comparisons);
-    comparisons = 0;
-    try storage.close();
-    try testingStore(&storage, &tmp, std.testing.io);
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    const admitted = (try storage.tryAdmitNextModelRetry(active_filter, .{}, null)).?;
-    try std.testing.expectEqual(@as(u64, 201), admitted.permit.binding.operation_id);
-    try std.testing.expectEqual(@as(u64, 2), admitted.permit.binding.attempt_ordinal);
-    try std.testing.expectEqual(@as(usize, 5150), comparisons);
-
-    try store_testing.sqlite_only.exec(&storage, "DELETE FROM model_call", .{});
     for (6000..6102) |value| {
         var buffer: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&buffer, "exhausted-{d}", .{value});

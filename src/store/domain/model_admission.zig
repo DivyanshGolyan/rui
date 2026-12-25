@@ -2102,9 +2102,9 @@ pub const AdmitModel = struct {
         offer: tool_offer.Stored = .{},
         starting: ?*Starting = null,
 
-        pub fn cohort(lane: *store_core.Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, preparation: ?*const AdmissionPreparation, starting: ?*Starting, picks: []ready_set.Pick, inputs: []Input, contexts: []Context) []Input {
-            const run = lane.oldestAdmissionPicks(kind, skip, picks);
-            for (run, 0..) |pick, i| inputs[i] = input(lane, kind, pick.session, i, if (i == 0 and skip == null) preparation else null, &contexts[i]);
+        pub fn cohort(lane: *store_core.Lane, kind: ModelAdmissionKind, preparation: ?*const AdmissionPreparation, starting: ?*Starting, picks: []ready_set.Pick, inputs: []Input, contexts: []Context) []Input {
+            const run = lane.oldestAdmissionPicks(kind, picks);
+            for (run, 0..) |pick, i| inputs[i] = input(lane, kind, pick.session, i, if (i == 0) preparation else null, &contexts[i]);
             if (run.len != 0) {
                 inputs[0].starting = starting;
                 if (inputs[0].preparation) |prep| if (prep.target) |target| {
