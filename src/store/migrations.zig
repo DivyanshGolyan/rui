@@ -3559,6 +3559,7 @@ pub const steps = [_]Step{
     .{
         .sqlite = &.{
             "DROP INDEX turn_outcome_unpositioned",
+            "ALTER TABLE session_state DROP COLUMN open_action_count",
             "ALTER TABLE model_call DROP COLUMN response_id",
             "ALTER TABLE context_capture DROP COLUMN recorded_at",
             "ALTER TABLE model_output_item DROP COLUMN replay_omits_reasoning_text",
@@ -3566,6 +3567,9 @@ pub const steps = [_]Step{
         },
         .mysql = &.{
             "SET @rui_drop=(SELECT IF(COUNT(*)=0,'DO 0','ALTER TABLE turn DROP INDEX turn_outcome_unpositioned') FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='turn' AND INDEX_NAME='turn_outcome_unpositioned')",
+            "PREPARE rui_drop FROM @rui_drop",
+            "EXECUTE rui_drop",
+            "SET @rui_drop=(SELECT IF(COUNT(*)=0,'DO 0',CONCAT('ALTER TABLE session_state DROP COLUMN open_action_count',COALESCE((SELECT GROUP_CONCAT(CONCAT(', DROP CHECK `',REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR '') FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_state' AND tc.CONSTRAINT_TYPE='CHECK' AND cc.CHECK_CLAUSE LIKE '%open_action_count%'),''))) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='session_state' AND COLUMN_NAME='open_action_count')",
             "PREPARE rui_drop FROM @rui_drop",
             "EXECUTE rui_drop",
             "SET @rui_drop=(SELECT IF(COUNT(*)=0,'DO 0',CONCAT('ALTER TABLE model_call DROP COLUMN response_id',COALESCE((SELECT GROUP_CONCAT(CONCAT(', DROP CHECK `',REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR '') FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='model_call' AND tc.CONSTRAINT_TYPE='CHECK' AND cc.CHECK_CLAUSE LIKE '%response_id%'),''))) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='model_call' AND COLUMN_NAME='response_id')",

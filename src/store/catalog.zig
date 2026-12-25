@@ -481,7 +481,6 @@ const written_tables = blk: {
                 .{ .name = "next_position", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "open_turn_id", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "open_call_id", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "open_action_count", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "detail", .text_role = .exact, .type = .{ .text = .{ .min = 7, .max = session_state.detail.max_bytes } }, .nullable = true, .after_stamps = true },
                 .{ .name = "turn_continues", .type = .flag, .default = "0", .after_stamps = true },
                 .{ .name = "effort_binding", .type = .int, .nullable = true, .range = .{ .min = 0 }, .after_stamps = true },
