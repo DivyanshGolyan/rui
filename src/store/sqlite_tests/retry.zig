@@ -462,6 +462,7 @@ test "recovery settles one exhausted outcome per call, past the calls still runn
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     const Active = struct {
         const Context = struct {
             operation_ids: *const [100]u64,
