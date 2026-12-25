@@ -1297,6 +1297,12 @@ class JobGraphTest(unittest.TestCase):
         for runs in (ready, draft, documentation):
             self.assertFalse(macos & runs)
 
+    def test_the_mac_build_starts_only_after_a_successful_plan(self):
+        for plan, starts in (('success', True), ('failure', False)):
+            runs = jobs_running(CHECK.read_text(), {'native': 'true'}, 'workflow_call', root_result=plan,
+                                names=['macos_build'])
+            self.assertEqual('macos_build' in runs, starts, plan)
+
     def test_non_pull_request_events_keep_the_macos_jobs_and_the_linux_aggregate(self):
         with PlanFixture() as fixture:
             fixture.write('build.zig', plan_sources()['build.zig'] + '\n// fixture change\n')
