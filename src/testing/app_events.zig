@@ -18,8 +18,8 @@ pub const Events = struct {
 
     pub fn next(self: *Events) ?vxfw.Event {
         while (self.at < self.bytes.len) {
-            const result = self.parser.parse(self.bytes[self.at..], null) catch return null;
-            if (result.n == 0) return null;
+            const result = self.parser.parse(self.bytes[self.at..], null) catch |err| std.debug.panic("a test sent keys that do not parse at byte {d}: {s}", .{ self.at, @errorName(err) });
+            if (result.n == 0) std.debug.panic("a test sent an unfinished key sequence at byte {d}", .{self.at});
             self.at += result.n;
             const event: vxfw.Event = switch (result.event orelse continue) {
                 .key_press => |key| .{ .key_press = key },
