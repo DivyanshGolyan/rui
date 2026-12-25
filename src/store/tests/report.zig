@@ -1359,7 +1359,7 @@ test "compound report preparation can cancel and restarts stale pressure before 
             try std.testing.expectEqual(body.len, try report.read(0, body));
             var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
             defer parsed.deinit();
-            const fresh_body = try store_testing.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
+            const fresh_body = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
             defer std.testing.allocator.free(fresh_body);
             try std.testing.expectEqualStrings(fresh_body, body);
             try std.testing.expect(!storage.isFenced());
