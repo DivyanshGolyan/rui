@@ -52,16 +52,14 @@ const Provider = struct {
 
     fn stop(self: *Provider) void {
         self.stopping.store(true, .release);
-        var address = std.Io.net.IpAddress.parseLiteral("127.0.0.1:0") catch unreachable;
-        address.setPort(self.port);
-        const wake: ?std.Io.net.Stream = address.connect(io, .{ .mode = .stream }) catch null;
-        if (wake) |stream| stream.close(io);
         if (self.thread) |thread| thread.join();
         _ = std.c.close(self.listener);
     }
 
     fn serve(self: *Provider) void {
+        var arrivals = [_]std.posix.pollfd{.{ .fd = self.listener, .events = std.posix.POLL.IN, .revents = 0 }};
         while (!self.stopping.load(.acquire)) {
+            if ((std.posix.poll(&arrivals, 20) catch 0) == 0) continue;
             const fd = std.c.accept(self.listener, null, null);
             if (fd < 0) continue;
             defer _ = std.c.close(fd);
@@ -133,7 +131,7 @@ const Seed = struct {
     admissions: []const Position,
     actions: []const Position,
     keys: []const []const u8,
-    operations: []const u64,
+    operations: []const Position,
     pending_action: u64,
     chunks: []const []const u8,
 };
@@ -352,7 +350,7 @@ fn seed(arena: Allocator, tmp: *std.testing.TmpDir, path: []const u8, variant: V
     var admissions: std.ArrayList(Position) = .empty;
     var actions: std.ArrayList(Position) = .empty;
     var keys: std.ArrayList([]const u8) = .empty;
-    var operations: std.ArrayList(u64) = .empty;
+    var operations: std.ArrayList(Position) = .empty;
     for (try query(arena, database, "SELECT session_ref,session_position FROM conversation_entry UNION SELECT session_ref,admission_position FROM admission WHERE admission_position IS NOT NULL")) |row| {
         const owner = try Id.from(row[0]);
         if (!owner.eql(victim.slice())) continue;
@@ -366,8 +364,9 @@ fn seed(arena: Allocator, tmp: *std.testing.TmpDir, path: []const u8, variant: V
     }
     for (try query(arena, database, "SELECT session_ref,action_id FROM action_operation")) |row|
         try actions.append(arena, .{ .session = try Id.from(row[0]), .value = try std.fmt.parseInt(u64, row[1], 10) });
-    for (try query(arena, database, "SELECT operation_id FROM model_call WHERE session_ref<>(SELECT session_ref FROM session ORDER BY created_seq LIMIT 1) LIMIT 4")) |row|
-        try operations.append(arena, try std.fmt.parseInt(u64, row[0], 10));
+    for (try query(arena, database, try std.fmt.allocPrint(arena, "SELECT operation_id FROM model_call WHERE session_ref='{s}' ORDER BY operation_id LIMIT 4", .{victim.slice()}))) |row|
+        try operations.append(arena, .{ .session = victim, .value = try std.fmt.parseInt(u64, row[0], 10) });
+
     const pending = try query(arena, database, try std.fmt.allocPrint(arena, "SELECT action_id FROM action_operation WHERE session_ref='{s}'", .{waiting.slice()}));
 
     var chunks: std.ArrayList([]const u8) = .empty;
@@ -653,7 +652,7 @@ const World = struct {
     }
 };
 
-const Kind = enum { list, current, full, page, search_activity, activity_content, parts, part_content, result, command, action, arguments, call_id, search, diagnostics, message, configure, permission, stop, archive, pin, retry };
+const Kind = enum { list, current, full, page, search_activity, activity_content, parts, part_content, result, command, action, arguments, call_id, failed_response, skills, search, diagnostics, message, configure, permission, stop, archive, pin, retry };
 
 const Step = struct {
     name: []const u8,
@@ -719,6 +718,10 @@ fn steps(arena: Allocator, plan: *const Seed) ![]const Step {
         try readRequest(arena, &out, .arguments, false, .{ .read_action_arguments = read }, "victim arguments {d}", .{action.value});
         try readRequest(arena, &out, .call_id, false, .{ .read_action_call_id = read }, "victim call id {d}", .{action.value});
     }
+    for (plan.operations) |operation|
+        try readRequest(arena, &out, .failed_response, false, .{ .inspect_session = .{ .session = operation.session, .failed_response = .{ .operation = operation.value, .attempt = 1, .part = .body } } }, "victim failed response of call {d}", .{operation.value});
+    try readRequest(arena, &out, .skills, true, .{ .skill_suggestions = .{ .session = plan.healthy } }, "healthy skills", .{});
+    try readRequest(arena, &out, .skills, false, .{ .skill_suggestions = .{ .session = plan.victim } }, "victim skills", .{});
     try sessionSearch(arena, &out, "before host");
     try out.append(arena, .{ .name = "healthy message before host", .action = .{ .healthy_message = .{ .word = "osprey", .run_host = false } } });
     try out.append(arena, .{ .name = "index", .action = .index });
@@ -806,7 +809,7 @@ fn decodeReply(w: *World, kind: Kind, request: *const wire_request.Request, stat
         },
         .search => {
             const decoded = try protocol_reply.SessionSearchReply.decode(io, file, report);
-            if (decoded != .page) return 0;
+            if (decoded != .page) return error.SearchRefused;
             const page = &decoded.page;
             var healthy: usize = 0;
             for (page.hits[0..page.count]) |*hit| if (hit.session.eql(w.plan.healthy.slice())) {
@@ -847,6 +850,12 @@ fn mutationCount(reply: protocol_reply.MutationReply) !usize {
 }
 
 fn send(w: *World, step: anytype) !Outcome {
+    return (try exchange(w, step)).outcome;
+}
+
+const Exchange = struct { outcome: Outcome, body: []const u8 = "" };
+
+fn exchange(w: *World, step: anytype) !Exchange {
     const arena = w.arena;
     var request = step.request;
     var offer = try SessionEnvironments.Offer.init(gpa, 0);
@@ -873,21 +882,21 @@ fn send(w: *World, step: anytype) !Outcome {
     try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = if (request == .message) &offer else null, .parts = null, .retained_scratch = &retained });
     const wire = server_reply.sentWire(io, gpa, &reply) catch |err| {
         if (w.storage.isFenced()) w.host.lifecycle.fenceDispatch("public content", err);
-        return .{ .status = 1, .code = @errorName(err) };
+        return .{ .outcome = .{ .status = 1, .code = @errorName(err) } };
     };
     defer gpa.free(wire);
-    if (wire.len < 12) return .{ .status = 2, .code = "no reply" };
+    if (wire.len < 12) return .{ .outcome = .{ .status = 2, .code = "no reply" } };
     const status = try std.fmt.parseInt(u16, wire[9..12], 10);
     const body = try arena.dupe(u8, server_reply.bodyOf(wire));
     var outcome: Outcome = .{ .status = status, .code = if (status == 200) "" else try errorCode(arena, body) };
-    if (w.fenced()) return outcome;
+    if (w.fenced()) return .{ .outcome = outcome, .body = body };
     switch (step.kind) {
         .activity_content, .part_content, .arguments, .call_id => outcome.count = if (status == 200) body.len else 0,
         else => outcome.count = decodeReply(w, step.kind, &request, status, body) catch |err| {
-            return .{ .status = 3, .code = try std.fmt.allocPrint(arena, "client refused {d} reply: {s}", .{ status, @errorName(err) }) };
+            return .{ .outcome = .{ .status = 3, .code = try std.fmt.allocPrint(arena, "client refused {d} reply: {s}", .{ status, @errorName(err) }) } };
         },
     }
-    return outcome;
+    return .{ .outcome = outcome, .body = body };
 }
 
 const Drive = struct {
@@ -979,6 +988,7 @@ fn healthyMessage(w: *World, provider: *Provider, word: []const u8, run_host: bo
     if (w.fenced() or host.status != 200) return host;
     const api = @import("session_search.zig");
     const page = try w.arena.create(api.Page);
+    if (run_host and !try healthyAnswered(w, name)) return .{ .status = 6, .code = if (w.fenced()) "fence" else "healthy message never answered" };
     w.storage.searchSessions(&.{ .start = .{ .query = try api.Query.from(word) } }, page) catch |err| {
         if (w.storage.isFenced()) w.host.lifecycle.fenceDispatch("session search", err);
         return .{ .status = 6, .code = try std.fmt.allocPrint(w.arena, "healthy search {s}", .{@errorName(err)}) };
@@ -986,6 +996,13 @@ fn healthyMessage(w: *World, provider: *Provider, word: []const u8, run_host: bo
     if (page.status != .ready or page.catching_up) return .{ .status = 6, .code = "search never finished indexing" };
     for (page.hits[0..page.count]) |*hit| if (hit.session.eql(w.plan.healthy.slice())) return .{ .status = 200, .count = 1 };
     return .{ .status = 6, .code = "healthy message not found by search" };
+}
+
+fn healthyAnswered(w: *World, key: []const u8) !bool {
+    var read: protocol.ReadResult = .{};
+    try read.key.set(key);
+    const reply = try exchange(w, .{ .kind = Kind.result, .request = wire_request.Request{ .read_result = read } });
+    return reply.outcome.status == 200 and std.mem.eql(u8, reply.body, "provider answer");
 }
 
 const Mode = enum { live, reopened };
@@ -1025,8 +1042,9 @@ const Report = struct {
     }
 };
 
-fn failedReply(status: u16) bool {
-    return status < 100 or status >= 500;
+fn failedReply(outcome: *const Outcome, answers_damage: bool) bool {
+    if (outcome.status < 100) return true;
+    return outcome.status >= 500 and !(answers_damage and std.mem.eql(u8, outcome.code, "SessionDamaged"));
 }
 
 const Runner = struct {
@@ -1104,7 +1122,7 @@ const Runner = struct {
                     std.debug.print("baseline fenced at {s}: {s}\n", .{ step.name, try w.fenceCause() });
                     return error.BaselineFenced;
                 }
-                if (failedReply(outcome.status)) {
+                if (failedReply(&outcome, false)) {
                     std.debug.print("baseline failed at {s}: status={d} {s}\n", .{ step.name, outcome.status, outcome.code });
                     return error.BaselineFailed;
                 }
@@ -1133,8 +1151,8 @@ const Runner = struct {
                 .healthy_message => true,
                 .index => false,
             };
-            const kind: []const u8 = if (outcome.status == 3) "client-refused" else if (outcome.status == 4 or outcome.status == 5) "endless" else if (outcome.status == 7) "harness-error" else if (failedReply(outcome.status)) "reply-failed" else if (healthy) "healthy-differs" else "victim-differs";
-            const failure = failedReply(outcome.status) or step.action == .healthy_message;
+            const kind: []const u8 = if (outcome.status == 3) "client-refused" else if (outcome.status == 4 or outcome.status == 5) "endless" else if (outcome.status == 7) "harness-error" else if (failedReply(&outcome, !healthy)) "reply-failed" else if (healthy) "healthy-differs" else "victim-differs";
+            const failure = failedReply(&outcome, !healthy) or step.action == .healthy_message;
             const format = "{s}\t{t}\t{s}\t{s}\tstatus={d}/{d} code={s} count={d}/{d}";
             const args = .{ prefix, mode, step.name, kind, outcome.status, expected.status, outcome.code, outcome.count, expected.count };
             if (record) |out| try if (failure) out.failed(format, args) else out.line(format, args);
