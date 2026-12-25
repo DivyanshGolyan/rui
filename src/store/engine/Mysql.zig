@@ -97,6 +97,7 @@ pub const State = struct {
     group_bytes: u64 = 0,
     testing_elapsed_ns: if (is_test) u64 else void = if (is_test) 0 else {},
     testing_drop_armed: if (is_test) bool else void = if (is_test) false else {},
+    testing_dropped: if (is_test) bool else void = if (is_test) false else {},
     testing_pause_reload: if (is_test) bool else void = if (is_test) false else {},
     testing_hold_recovery: if (is_test) bool else void = if (is_test) false else {},
     testing_drop: if (is_test) enum { none, before_commit, after_commit, after_commit_answer, next_pass } else void = if (is_test) .none else {},
@@ -786,9 +787,12 @@ fn sendMessage(self: *Mysql) Failure!void {
     self.state.commit_stood = false;
     self.state.tail = self.state.tail.on(.sent, self.state.lanes);
     if (is_test and (self.state.testing_drop == .next_pass or ((self.state.commit_result != 0 or self.state.inline_commit != .none) and
-        (self.state.testing_drop == .before_commit or (self.state.testing_drop_armed and self.state.armed)))))
+        (self.state.testing_drop == .before_commit or (self.state.testing_drop_armed and self.state.armed and !self.state.testing_dropped)))))
     {
-        if (self.state.testing_drop_armed and self.state.armed) self.state.testing_elapsed_ns += window_ns;
+        if (self.state.testing_drop_armed and self.state.armed) {
+            self.state.testing_elapsed_ns += window_ns;
+            self.state.testing_dropped = true;
+        }
         self.state.testing_drop = .none;
         self.state.connection.disconnect();
     }
@@ -888,6 +892,7 @@ fn committed(self: *Mysql) void {
     s.endTransaction();
     s.commit_seq += 1;
     s.armed = false;
+    if (is_test) s.testing_dropped = false;
     if (is_test and s.testing_drop == .after_commit_answer) {
         s.testing_drop = .none;
         s.connection.disconnect();
