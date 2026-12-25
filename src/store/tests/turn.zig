@@ -198,21 +198,26 @@ test "INS-22 the step to format 99 moves a saved failure line into the message, 
             const start = comptime failureLines98();
             try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
-            const Row = struct { turn: u64, sqlite: ?[]const u8 = null, mysql: ?[]const u8 = null };
-            const rows = [_]Row{
-                .{ .turn = 3, .sqlite = "{\"v\":1,\"message\":\"provider_http_400: bad request\"}", .mysql = "{\"v\": 1, \"message\": \"provider_http_400: bad request\"}" },
-                .{ .turn = 4, .sqlite = "{\"v\":1,\"message\":\"provider_http_400: truncated\",\"message_cut\":true}", .mysql = "{\"v\": 1, \"message\": \"provider_http_400: truncated\", \"message_cut\": true}" },
-                .{ .turn = 5, .sqlite = "{\"v\":1,\"message\":\"…\"}", .mysql = "{\"v\": 1, \"message\": \"…\"}" },
+            const rows = [_]struct { turn: u64, message: []const u8 = "", cut: bool = false }{
+                .{ .turn = 1 },
+                .{ .turn = 3, .message = "provider_http_400: bad request" },
+                .{ .turn = 4, .message = "provider_http_400: truncated", .cut = true },
+                .{ .turn = 5, .message = "…" },
                 .{ .turn = 6 },
                 .{ .turn = 7 },
-                .{ .turn = 1 },
             };
-            for (rows) |row| {
-                if (if (storage.kind() == .mysql) row.mysql else row.sqlite) |report| {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND outcome_report=?2", .{ row.turn, report }));
-                } else {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND outcome_report IS NULL", .{row.turn}));
-                }
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.turn_ended) };
+            try request.session.set("d8mv7p");
+            const page = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(rows.len, page.count);
+            for (page.items[0..page.count]) |item| {
+                const ended = item.value.turn_ended;
+                const row = for (rows) |row| {
+                    if (row.turn == ended.turn) break row;
+                } else return error.TestUnexpectedResult;
+                try std.testing.expectEqualStrings("", ended.report.code.text.slice());
+                try std.testing.expectEqualStrings(row.message, ended.report.message.text.slice());
+                try std.testing.expectEqual([2]bool{ false, row.cut }, [2]bool{ ended.report.code.cut, ended.report.message.cut });
             }
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_content_id IS NOT NULL", .{}));
             try std.testing.expectEqual(@as(u64, 5), try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=1", .{}));
