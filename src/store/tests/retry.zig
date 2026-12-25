@@ -308,7 +308,7 @@ test "a due retry whose call contradicts itself is left out, and another chat's 
             }
             var admitted: usize = 0;
             for (0..16) |_| {
-                if (!lane.current()) {
+                if (!lane.currentForTesting()) {
                     _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
                     while (!unit.advance()) unit.awaitForTesting();
                     try unit.completion().survey;

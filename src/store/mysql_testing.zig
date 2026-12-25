@@ -3737,7 +3737,7 @@ fn proveIndependent(comptime fast: u8) !void {
         var wrong = action;
         wrong.action_id += 1;
         try std.testing.expect(!unit.lane.authorized(wrong));
-        if (!unit.lane.current()) try surveyIndependent(&unit);
+        if (!unit.lane.currentForTesting()) try surveyIndependent(&unit);
         try std.testing.expect(unit.lane.current());
         try std.testing.expect(try unit.admit(.message, &prep, 4, null, .{}));
         storage.changePauses(.{ .pause = .{ .name = "codex", .until_ms = 200 } });
@@ -3801,7 +3801,7 @@ fn proveIndependent(comptime fast: u8) !void {
         try finishIndependent(&unit);
         try std.testing.expectEqual(.background, (try unit.completion().promote).accepted.selection.kind);
         try std.testing.expect(unit.lane.authorized(action));
-        if (!unit.lane.current()) try surveyIndependent(&unit);
+        if (!unit.lane.currentForTesting()) try surveyIndependent(&unit);
         try std.testing.expect(try unit.admit(.tool_continuation, &prep, 1, null, .{}));
         try finishIndependent(&unit);
         const continuation = unit.completion().admission;
@@ -5809,7 +5809,7 @@ fn restartWithProvider(served: bool) !void {
             try std.testing.expectEqualDeep(binding.session, visits.next().?.session);
             try std.testing.expect(visits.next() == null);
         }
-        if (!home.lane.current()) try surveyIndependent(&home);
+        if (!home.lane.currentForTesting()) try surveyIndependent(&home);
         try std.testing.expect(!try home.publishDue(&clock, due));
         const request: LaneUnit.Request = .{ .retry = .{ .now_ms = due, .reach = .scheduled_and_running, .active = inactive, .faults = .{} } };
         if (!served) return std.testing.expect(!try home.submit(request));
@@ -5830,7 +5830,7 @@ fn restartWithProvider(served: bool) !void {
         const claimed = result.saved[0].permit.binding;
         try std.testing.expectEqualDeep(replacement, claimed);
         try std.testing.expect(home.lane.authorized(claimed));
-        if (!home.lane.current()) try surveyIndependent(&home);
+        if (!home.lane.currentForTesting()) try surveyIndependent(&home);
         try std.testing.expect(!try home.submit(request));
     }
     {
@@ -5947,7 +5947,7 @@ test "store.mysql independent lane restart keeps its FIFO place through a claime
             continue;
         }
         for (&queue) |*read| {
-            if (!home.lane.current()) try surveyIndependent(home);
+            if (!home.lane.currentForTesting()) try surveyIndependent(home);
             try std.testing.expect(!try home.submit(scan));
             try driveClient(home, &read.loan);
             try std.testing.expect(out.found);
@@ -6064,7 +6064,7 @@ test "store.mysql independent lane reselects after compound pressure and a stale
     var reweighed = false;
     var froze = false;
     for (0..64) |_| {
-        if (!home.lane.current()) try surveyIndependent(&home);
+        if (!home.lane.currentForTesting()) try surveyIndependent(&home);
         const work = prep.next();
         if (try home.submit(.{ .prepare = &prep })) {
             if (previous) |revision| if (work == .pressure) {
@@ -6184,7 +6184,7 @@ test "store.mysql independent lanes freeze the same unseen offer while the first
     try std.testing.expectEqual(winner, preparations[1].offer.set);
     try std.testing.expectEqual(before + 1, try queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
     for (&units, &preparations) |*unit, *prep| {
-        if (!unit.lane.current()) try surveyIndependent(unit);
+        if (!unit.lane.currentForTesting()) try surveyIndependent(unit);
         try std.testing.expect(try unit.admit(.message, prep, 1, null, .{}));
         try finishIndependent(unit);
         const answer = unit.completion().admission;

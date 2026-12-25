@@ -2195,7 +2195,7 @@ pub const Store = struct {
         if (owned_lanes.len == 1) return self.bind();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         var has_work: [store_slice.max_count]bool = undefined;
-        for (owned_lanes, has_work[0..owned_lanes.len]) |*lane, *work| work.* = lane.eligible(request);
+        for (owned_lanes, has_work[0..owned_lanes.len]) |*lane, *work| work.* = !lane.currentForTesting() or lane.eligible(request);
         const index = owned.turns.next(has_work[0..owned_lanes.len]) orelse return self.bind();
         return &owned_lanes[index];
     }
@@ -2204,7 +2204,7 @@ pub const Store = struct {
         const owned_lanes = lane.host.lanes();
         const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
         var has_work: [store_slice.max_count]bool = undefined;
-        for (owned_lanes, has_work[0..owned_lanes.len]) |*other, *work| work.* = other.eligible(request);
+        for (owned_lanes, has_work[0..owned_lanes.len]) |*other, *work| work.* = !other.currentForTesting() or other.eligible(request);
         var order: TurnOrder = .{};
         const indices = owned.turns.order(has_work[0..owned_lanes.len], &order.lanes);
         order.len = @intCast(indices.len);
