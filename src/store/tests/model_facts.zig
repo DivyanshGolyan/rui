@@ -283,7 +283,7 @@ test "runtime catalog failed publication retains the selected generation for con
                 try std.testing.expect(storage.isFenced());
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena.deinit();
-                try std.testing.expectError(error.StoreFenced, storage.readModelCatalog(arena.allocator(), openai_facts));
+                try std.testing.expectError(error.MultiLaneDispatchUnavailable, storage.readModelCatalog(arena.allocator(), openai_facts));
             }
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;

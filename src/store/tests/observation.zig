@@ -266,7 +266,7 @@ test "observation since leaves absent and non Session targets untokened and repo
             const token = observed.full.token.?;
             var failed = try completeConfiguration("observe-fence", "", workspace, "model-a");
             try std.testing.expect(try storage.configure(&failed, .{ .before_commit = true }) == .infrastructure_failure);
-            try std.testing.expectError(error.StoreFenced, storage.observeCommand("observe-before-fence", token, &observed));
+            try std.testing.expectError(error.MultiLaneDispatchUnavailable, storage.observeCommand("observe-before-fence", token, &observed));
             try std.testing.expectError(error.StoreFenced, storage.observeCommand("observe-before-fence", null, &observed));
         }
     }.run);

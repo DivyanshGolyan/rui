@@ -299,7 +299,7 @@ test "one committed selection freezes its settings and input prefix" {
         error.InjectedAttemptCommitFailure,
         storage.admitNextModelAttempt(.{ .attempt_before_commit = true }),
     );
-    try std.testing.expectError(error.StoreFenced, store_testing.observeCommandForTesting(&storage, "dispatch-1"));
+    try std.testing.expectError(error.MultiLaneDispatchUnavailable, store_testing.observeCommandForTesting(&storage, "dispatch-1"));
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
     try std.testing.expect(
