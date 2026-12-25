@@ -262,7 +262,7 @@ pub const Store = struct {
     mail: struct {
         configure: *const fn (*Store, command_domain.Configure.Input, Faults, MessageDispatch) anyerror!void,
         submit_message: *const fn (*Store, MessageDispatch, command_domain.SubmitMessage.Input, Faults) anyerror!void,
-        send: *const fn (*Lane, command_domain.SendAgentMessage.Input, Faults) anyerror!?command_domain.SendResult,
+        send: *const fn (*Lane, command_domain.SendAgentMessage.Input, Faults) anyerror!command_domain.SendResult,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
         finish_parked: *const fn (*Store) anyerror!void,
@@ -3234,9 +3234,7 @@ pub const Store = struct {
 
     pub fn postAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !command_domain.SendResult {
         const birth = try self.targetBirth(target);
-        const lane = self.bindTo(&binding.session);
-        if (try self.mail.send(lane, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults)) |result| return result;
-        return self.queue().write(sendAgentMessageHeld, lane, .{ binding, target, birth, text, faults });
+        return self.mail.send(self.bindTo(&binding.session), .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
     }
 
     pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
@@ -3246,10 +3244,6 @@ pub const Store = struct {
             try self.bindToRef(target).post(&job.loan, target, .direct);
             return if (job.query.birth.answer) |found| found.birth_id else null;
         }
-    }
-
-    fn sendAgentMessageHeld(lane: *Lane, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, text: []const u8, faults: Faults) !command_domain.SendResult {
-        return transition.apply(lane, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {
