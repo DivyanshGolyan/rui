@@ -1,6 +1,7 @@
 const std = @import("std");
 const Lane = @import("Store.zig").Lane;
 const Store = @import("Store.zig").Store;
+const core = @import("Store.zig");
 const Faults = @import("Store.zig").Faults;
 const Unit = @import("lane_unit.zig").Unit;
 const LaneLoan = @import("Store.zig").LaneLoan;
@@ -168,6 +169,7 @@ const Borrowed = struct {
 
 fn surveyStale(allocator: std.mem.Allocator, storage: *Store, width: usize) !void {
     for (storage.lanes()) |*lane| {
+        (try core.enter(lane, .none)).release();
         if (lane.current()) continue;
         var borrowed: Borrowed = undefined;
         try borrowed.init(allocator, lane);
