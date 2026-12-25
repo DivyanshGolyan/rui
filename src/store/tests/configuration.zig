@@ -285,7 +285,7 @@ test "Store configuration requires Workspace and model and, on a Host serving se
                     try std.testing.expect(reply == .rejected);
                     try std.testing.expectEqual(protocol.ConfigurationRejection.missing_settings, reply.rejected.code);
                     try std.testing.expectEqual(expected, reply.rejected.missing.?.bits);
-                    try std.testing.expect(!(try storage.inspectSessionForTesting(command.session.slice())).found);
+                    try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
                     const replay = try storage.configure(&command, .{});
                     try std.testing.expect(replay == .rejected and replay.rejected.replayed);
                     try std.testing.expectEqual(protocol.ConfigurationRejection.missing_settings, replay.rejected.code);
@@ -1497,7 +1497,7 @@ test "capability-required configuration rejects on replacement and replays its s
             const rejected = try storage.configure(&command, .{});
             try std.testing.expect(rejected == .rejected);
             try std.testing.expectEqual(protocol.ConfigurationRejection.model_capability_unavailable, rejected.rejected.code);
-            try std.testing.expect(!(try storage.inspectSessionForTesting(command.session.slice())).found);
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             const replay = try storage.configure(&command, .{});
             try std.testing.expect(replay == .rejected and replay.rejected.replayed);
             try std.testing.expectEqual(rejected.rejected.code, replay.rejected.code);
@@ -1662,7 +1662,7 @@ test "a Label is never a model input and two Sessions may share one" {
                 try session.set(created.accepted.session.slice());
             }
             try std.testing.expect(!std.mem.eql(u8, sessions[0].slice(), sessions[1].slice()));
-            try std.testing.expect(!(try storage.inspectSessionForTesting(label)).found);
+            try std.testing.expectError(error.MultiLaneRequiresExistingSession, storage.inspectSessionForTesting(label));
             try store_testing.submitTestMessage(&storage, &tmp, "label-share-msg", "label-share-msg", sessions[0].slice(), "continue");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             var view: store_testing.TestingPage = undefined;

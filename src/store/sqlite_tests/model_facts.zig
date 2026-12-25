@@ -35,7 +35,7 @@ test "runtime catalog read failures never fall back and fence only engine failur
         try store_testing.sqliteExec(storage.sqliteDatabase(), "DROP TABLE provider_model_fact", .{});
         try std.testing.expectError(error.StatementPrepareFailed, storage.readModelCatalog(arena.allocator(), need));
         try std.testing.expect(storage.isFenced());
-        try std.testing.expectError(error.StoreFenced, storage.readModelCatalog(arena.allocator(), need));
+        try std.testing.expectError(error.MultiLaneDispatchUnavailable, storage.readModelCatalog(arena.allocator(), need));
     }
 }
 

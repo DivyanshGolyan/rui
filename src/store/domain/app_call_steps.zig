@@ -62,13 +62,6 @@ pub const HomeWait = struct {
     }
 };
 
-pub fn nextDue(a: anytype) !?u64 {
-    var row: oldest_due.Result = null;
-    a.read(oldest_due, .{ .now_ms = std.math.maxInt(i64) }, &row);
-    try a.run();
-    return if (row) |found| found.wait_until else null;
-}
-
 const max_expired_text_bytes = 96;
 
 const Stage = enum { unclaimed, claimed };

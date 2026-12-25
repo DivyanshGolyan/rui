@@ -7543,7 +7543,7 @@ test "no-work admission restores only its temporary custody reservation" {
             try std.testing.expect(host.lifecycle.launchAllowed());
             try std.testing.expectEqual(baseline, execution_state.custody.occupied());
             try Slots.checkSlotCustodyAgreement(run.slots.table.entries(), &execution_state.custody, null);
-            try std.testing.expect(!(try storage.inspectSessionForTesting("direct/no-work")).found);
+            try std.testing.expectEqual(0, try store_module.testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT count(*) FROM session", .{}));
 
             var reused: [records.len]execution.CustodyToken = undefined;
             const free = records.len - baseline;

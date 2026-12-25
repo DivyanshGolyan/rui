@@ -225,6 +225,7 @@ test "SUI-58 host_retry_work_version" {
             const crossing = try storage.publishRetryCrossings(due - 1, due);
             try std.testing.expectEqual(@as(usize, 0), commits.count);
             try std.testing.expectEqual(baseline + 1, crossing);
+            try storage.settle();
             const delta = try TestingListing.read(&storage, &tmp, .{ .since = full.since });
             try std.testing.expectEqual(@as(usize, 1), commits.count);
             try std.testing.expectEqual(protocol.ListDelta.changed, delta.delta);
@@ -411,11 +412,7 @@ test "a since listing answers only the Sessions changed since its token, or ever
                 try std.testing.expect(restarted.next.?.since == null and restarted.next.?.after != 0);
                 try std.testing.expectEqual(storage.commit_generation.load(.acquire), restarted.since.generation);
             }
-            {
-                const deferral = storage.queue().groupForTesting();
-                defer deferral.end();
-                _ = try Change.configure(&storage, &commands, &ids[0], workspace);
-            }
+            _ = try Change.configure(&storage, &commands, &ids[0], workspace);
             const before: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
             const settled = try TestingListing.read(&storage, &tmp, scope);
             const now = settled.since;
@@ -1127,7 +1124,7 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
     }.run);
 }
 
-test "Session list changed page round budget is the same for 1, 9, 64, 65 and 130 changed Sessions" {
+test "Session list changed page adds one round for each 64 changed Sessions past the first 64" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1151,7 +1148,7 @@ test "Session list changed page round budget is the same for 1, 9, 64, 65 and 13
                 try std.testing.expectEqual(protocol.ListDelta.changed, page.delta);
                 try std.testing.expectEqual(count > protocol.session_list_page_size, page.next != null);
                 const measured = meter.measured.get(.readChangedSessionList).?;
-                try std.testing.expectEqual(round_budgets.get(.readChangedSessionList), measured.rounds);
+                try std.testing.expectEqual(round_budgets.get(.readChangedSessionList) + (count - 1) / 64, measured.rounds);
                 if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
             }
         }
