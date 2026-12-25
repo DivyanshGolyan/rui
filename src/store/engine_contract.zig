@@ -2409,6 +2409,27 @@ fn unitWithinBudget(outer: *const RoundMeter, point: EntryPoint, request: lane_u
     return result;
 }
 
+fn failedResponseOnLoan(outer: *const RoundMeter, session: []const u8, attempt: store_core.AttemptBinding) !store_core.AttemptBinding {
+    const Ignored = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var meter: RoundMeter = .{ .storage = outer.storage, .checked = outer.checked };
+    var wake = try @import("../DispatchWake.zig").init();
+    defer wake.deinit();
+    var unit: lane_unit.Unit = .{ .lane = meter.storage.testingLane() };
+    unit.attach(wake.sender());
+    defer unit.detach();
+    defer unit.stop();
+    var request: @import("client_request.zig") = .{ .store = meter.storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = Ignored.notify } };
+    defer request.deinit();
+    try request.submitRead(.{ .report = .{ .session = session, .failed = .{ .operation = attempt.operation_id, .attempt = attempt.attempt_ordinal } } });
+    meter.start();
+    try std.testing.expect(unit.receive(false));
+    while (!unit.advance()) unit.awaitForTesting();
+    try meter.stop(.failedResponseBinding);
+    return (try request.collect()).report.?;
+}
+
 fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3352,6 +3373,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     const binding = try replies.keep(storage.failedResponseBinding(session.slice(), continuation.operation_id, continuation.attempt_ordinal));
     try meter.stop(.failedResponseBinding);
     try std.testing.expectEqualDeep(continuation, binding);
+    try std.testing.expectEqualDeep(continuation, try failedResponseOnLoan(meter, session.slice(), continuation));
     try std.testing.expect(try store_testing.deliverChildEnding(storage, continuation.turn_id, .{}));
     const cancel = try completeSessionStop("budget-tools-parent-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&cancel, .{}) == .accepted);

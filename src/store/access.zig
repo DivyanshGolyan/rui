@@ -819,8 +819,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             bump(&a.passes);
             if (a.lane.engine.batches() and a.failure == null)
                 for (a.slotsOf()[0..a.queued]) |*entry| entry.borrowed.check();
+            if (a.queued != 0 or a.failure != null) a.lane.owesAnswer();
             if (a.queued != 0 and a.failure == null) {
-                a.lane.owesAnswer();
                 if (@import("builtin").is_test) a.lane.host.testingAccessPasses().* += 1;
                 a.sendMessage();
             }

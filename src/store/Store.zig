@@ -4553,7 +4553,7 @@ pub const LaneLoan = struct {
             pre.caller = caller;
             pre.entry = try enter(lane, switch (caller.kind) {
                 .permission => .permissionTarget,
-                .report => .readSessionReport,
+                .report => if (@as(*session_report_read.CurrentPage, @fieldParentPtr("loan", caller)).failed != null) .failedResponseBinding else .readSessionReport,
                 .preflight => .messagePreflight,
                 else => unreachable,
             }, .none);
