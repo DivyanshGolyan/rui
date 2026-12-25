@@ -412,11 +412,7 @@ test "a since listing answers only the Sessions changed since its token, or ever
                 try std.testing.expect(restarted.next.?.since == null and restarted.next.?.after != 0);
                 try std.testing.expectEqual(storage.commit_generation.load(.acquire), restarted.since.generation);
             }
-            {
-                const deferral = storage.queue().groupForTesting();
-                defer deferral.end();
-                _ = try Change.configure(&storage, &commands, &ids[0], workspace);
-            }
+            _ = try Change.configure(&storage, &commands, &ids[0], workspace);
             const before: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
             const settled = try TestingListing.read(&storage, &tmp, scope);
             const now = settled.since;
