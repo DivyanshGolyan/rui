@@ -32,15 +32,7 @@ BUDGET = {
     "round_trips": 24,
     "idle_round_trips": 0,
 }
-FALLING = ("statements", "derived_statements", "first_commits", "first_write_round_trips", "commits", "write_round_trips", "idle_round_trips")
-
-
-def notice(line):
-    print(f"::notice title=Store round trips::{line}")
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary and os.access(summary, os.W_OK):
-        with open(summary, "a", encoding="utf-8") as file:
-            file.write(f"- Store round trips: {line}\n")
+VARYING = ("round_trips",)
 
 
 class Relay:
@@ -299,6 +291,6 @@ def measure(rui, admin, socket, password, label):
     for name, bound in BUDGET.items():
         if measured[name] > bound:
             failures.append(f"{name} is {measured[name]}, above its budget {bound}")
-        elif name in FALLING and measured[name] < bound:
-            notice(f"{label}: {name} fell to {measured[name]}: lower its budget from {bound}")
+        elif name not in VARYING and measured[name] < bound:
+            failures.append(f"{name} fell to {measured[name]}: lower its budget from {bound} so the saving stays")
     assert not failures, f"{label}: " + "; ".join(failures)
