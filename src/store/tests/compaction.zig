@@ -1315,14 +1315,14 @@ test "bounded compound admission freezes its pending prefix while later input ar
             const preparation = mapped.value;
             preparation.init();
             defer preparation.deinit();
-            try std.testing.expect(try storage.admitModelAttemptStep(.message, .{}, null, preparation) == .progress);
+            try std.testing.expect(try @import("../testing_live.zig").admitModelAttemptStep(std.testing.allocator, &storage, .message, .{}, null, preparation) == .progress);
             const cutoff = preparation.read.cutoff;
             var step: usize = 0;
             while (!preparation.pendingReady()) : (step += 1) {
                 try std.testing.expect(step < 64);
                 var meter: shared_fixtures.RoundMeter = .{ .storage = &storage };
                 meter.start();
-                try std.testing.expect(try storage.admitModelAttemptStep(.message, .{}, null, preparation) == .progress);
+                try std.testing.expect(try @import("../testing_live.zig").admitModelAttemptStep(std.testing.allocator, &storage, .message, .{}, null, preparation) == .progress);
                 try meter.stop(.advancePartsPressure);
                 const work = meter.measured.get(.advancePartsPressure).?;
                 try std.testing.expect(work.rounds + work.content_rounds <= 1);
@@ -1331,7 +1331,7 @@ test "bounded compound admission freezes its pending prefix while later input ar
                 const key = try std.fmt.bufPrint(&key_buffer, "bounded-pressure-later-{d}", .{step});
                 try submitTestMessage(&storage, &tmp, key, key, session.slice(), "later");
             }
-            const result = try storage.admitModelAttemptStep(.message, .{}, null, preparation);
+            const result = try @import("../testing_live.zig").admitModelAttemptStep(std.testing.allocator, &storage, .message, .{}, null, preparation);
             try std.testing.expect(result == .done and result.done != null);
             const binding = result.done.?.permit.binding;
             try std.testing.expectEqual(ModelOperationKind.assistant_response, try storage.modelOperationKind(binding));
@@ -1359,20 +1359,20 @@ test "bounded compound admission invalidates revised and stopped work and releas
                 const preparation = mapped.value;
                 preparation.init();
                 defer preparation.deinit();
-                try std.testing.expect(try storage.admitModelAttemptStep(.message, .{}, null, preparation) == .progress);
+                try std.testing.expect(try @import("../testing_live.zig").admitModelAttemptStep(std.testing.allocator, &storage, .message, .{}, null, preparation) == .progress);
                 const revision = preparation.revision;
                 if (change == .cancel) {
-                    while (preparation.read.cursor == null) try std.testing.expect(try storage.admitModelAttemptStep(.message, .{}, null, preparation) == .progress);
+                    while (preparation.read.cursor == null) try std.testing.expect(try @import("../testing_live.zig").admitModelAttemptStep(std.testing.allocator, &storage, .message, .{}, null, preparation) == .progress);
                     preparation.deinit();
                     try std.testing.expect(!preparation.pending() and preparation.read.cursor == null);
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
                     continue;
                 }
-                while (!preparation.pendingReady()) try std.testing.expect(try storage.admitModelAttemptStep(.message, .{}, null, preparation) == .progress);
+                while (!preparation.pendingReady()) try std.testing.expect(try @import("../testing_live.zig").admitModelAttemptStep(std.testing.allocator, &storage, .message, .{}, null, preparation) == .progress);
                 if (change == .stop) {
                     var command = try completeSessionStop("bounded-pressure-stop", session.slice());
                     try std.testing.expect(storage.stopSession(&command, .{}) == .accepted);
-                    const result = try storage.admitModelAttemptStep(.message, .{}, null, preparation);
+                    const result = try @import("../testing_live.zig").admitModelAttemptStep(std.testing.allocator, &storage, .message, .{}, null, preparation);
                     try std.testing.expect(result == .done and result.done == null);
                     try std.testing.expect(!preparation.pending());
                 } else {
@@ -1382,7 +1382,7 @@ test "bounded compound admission invalidates revised and stopped work and releas
                     patch.configuration.output_reservation.state = .value;
                     try patch.configuration.output_reservation.value.set("1");
                     try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
-                    try std.testing.expect(try storage.admitModelAttemptStep(.message, .{}, null, preparation) == .progress);
+                    try std.testing.expect(try @import("../testing_live.zig").admitModelAttemptStep(std.testing.allocator, &storage, .message, .{}, null, preparation) == .progress);
                     try std.testing.expect(preparation.revision > revision and !preparation.pendingReady());
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
                 }

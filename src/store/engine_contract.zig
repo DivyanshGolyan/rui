@@ -4618,7 +4618,7 @@ fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void
     const state = engineOf(storage.testingLane()).mysql.state;
     state.testing_metrics = .{};
     state.testing_drop = .after_commit;
-    const unread = (try storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
+    const unread = (try @import("testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
     try expectGroupCommit(state, .observed_write);
     try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
     try std.testing.expect(!unread.request_started);
@@ -4628,7 +4628,7 @@ fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void
     try submitTestMessage(&storage, &tmp, "closed-view-two", "closed-view-two", session.slice(), "two");
     try mt.rawExec(&storage, "CREATE TRIGGER refuse_operation BEFORE INSERT ON model_call FOR EACH ROW SIGNAL SQLSTATE '45000'");
     defer mt.rawExec(&storage, "DROP TRIGGER refuse_operation") catch @panic("cannot restore Operation inserts");
-    if (storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })) |_| return error.TestUnexpectedResult else |_| {}
+    if (@import("testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expect(!view.isActive());
 }
 

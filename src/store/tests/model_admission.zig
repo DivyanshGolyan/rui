@@ -1437,7 +1437,7 @@ test "an admission's commit reads the request's settings where its message carri
                 try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
                 var view: TestingPage = undefined;
                 var settings: HistoricalSettings = undefined;
-                const admitted = (try storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
+                const admitted = (try @import("../testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
                 const binding = admitted.permit.binding;
                 if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
                 if (!admitted.request_started) view.open(&storage, binding);
@@ -1492,7 +1492,7 @@ test "an admission joining an open MySQL group still carries the request's setti
             var settings: HistoricalSettings = undefined;
             const deferral = storage.queue().groupForTesting();
             defer deferral.end();
-            const admitted = (try storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
+            const admitted = (try @import("../testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
             try std.testing.expect(admitted.request_started);
             defer view.close();
             const before = storage.testing_content_work.rounds;
@@ -1515,7 +1515,7 @@ test "a member admitted earlier and opened just before an admission reads its se
             const opened = try configureTestSession(&storage, "opened");
             const next = try configureTestSession(&storage, "next");
             try submitTestMessage(&storage, &tmp, "one", "one", opened.slice(), "one");
-            const first = (try storage.admitModelAttemptInto(.message, .{}, null)).?;
+            const first = (try @import("../testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, null)).?;
             const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
             defer mapped.unmap();
             mapped.value.init();
@@ -1661,7 +1661,7 @@ test "a request start reads the first history round from where its caller rememb
                     .settings = &settings,
                     .remembered = .{ .context = &memory, .of = Memory.of },
                 };
-                const admitted = (try storage.admitModelAttemptInto(.message, .{}, start)).?;
+                const admitted = (try @import("../testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, start)).?;
                 binding = admitted.permit.binding;
                 if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
                 try std.testing.expectEqualStrings(session.slice(), &admitted.session);
@@ -2622,7 +2622,7 @@ const DeferredAdmission = struct {
             }
             const generation = storage.commitGeneration();
             if (!preparation.pendingReady()) {
-                try @import("../testing_live.zig").prepareModels(&storage, preparation);
+                try @import("../testing_live.zig").prepareModels(std.testing.allocator, &storage, preparation);
                 try std.testing.expectEqual(generation, storage.commitGeneration());
                 continue;
             }

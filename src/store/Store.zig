@@ -2037,12 +2037,21 @@ pub const Store = struct {
         return entry.finishSessionRead(Ordinary.action_content, "Action content read", action_domain.actionContent(&access, session_ref, action_id, field));
     }
 
-    pub const admitNextModelAttempt = @import("testing_live.zig").admitNextModelAttempt;
-    pub const admitModelAttempt = @import("testing_live.zig").admitModelAttempt;
-    pub const admitModelAttemptInto = @import("testing_live.zig").admitModelAttemptInto;
-    pub const admitModelAttemptStep = @import("testing_live.zig").admitModelAttemptStep;
-    pub const admitModels = @import("testing_live.zig").admitModels;
-    pub const tryAdmitNextModelRetry = @import("testing_live.zig").tryAdmitNextModelRetry;
+    pub fn admitNextModelAttempt(self: *Store, faults: Faults) !?AttemptAdmission {
+        return @import("testing_live.zig").admitNextModelAttempt(std.testing.allocator, self, faults);
+    }
+
+    pub fn admitModelAttempt(self: *Store, admission_kind: model_admission_domain.ModelAdmissionKind, faults: Faults) !?AttemptAdmission {
+        return @import("testing_live.zig").admitModelAttempt(std.testing.allocator, self, admission_kind, faults);
+    }
+
+    pub fn admitModels(self: *Store, admission_kind: model_admission_domain.ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
+        return @import("testing_live.zig").admitModels(std.testing.allocator, self, admission_kind, faults, start, preparation, out);
+    }
+
+    pub fn tryAdmitNextModelRetry(self: *Store, active: action_domain.ActiveOperationFilter, faults: Faults, scheduled: ?*?u64) !?AttemptAdmission {
+        return @import("testing_live.zig").tryAdmitNextModelRetry(std.testing.allocator, self, active, faults, scheduled);
+    }
 
     pub fn leaveOut(self: *Store, session: change_ring.Id) !void {
         return self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});

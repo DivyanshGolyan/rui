@@ -9,7 +9,6 @@ const action_value = @import("domain/action_value.zig");
 const action_domain = @import("domain/action.zig");
 const admission = @import("domain/model_admission.zig");
 const historical = @import("domain/historical.zig");
-const pages = @import("../os/pages.zig");
 
 const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
 
@@ -120,13 +119,17 @@ pub fn publishActionValueFaulted(storage: *Store, handle: []const u8, key: []con
 }
 
 const Borrowed = struct {
-    unit: Unit,
+    allocator: std.mem.Allocator,
+    unit: *Unit,
     wake: ?DispatchWake,
 
-    fn init(b: *Borrowed, lane: *Lane) !void {
+    fn init(b: *Borrowed, allocator: std.mem.Allocator, lane: *Lane) !void {
         serial.lockUncancelable(lane.host.io);
         errdefer serial.unlock(lane.host.io);
-        b.* = .{ .unit = .{ .lane = lane }, .wake = null };
+        const unit = try allocator.create(Unit);
+        errdefer allocator.destroy(unit);
+        unit.* = .{ .lane = lane };
+        b.* = .{ .allocator = allocator, .unit = unit, .wake = null };
         if (lane.host.lanes().len == 1 or lane.unit != null) return;
         b.wake = try DispatchWake.init();
         b.unit.attach(b.wake.?.sender());
@@ -142,6 +145,7 @@ const Borrowed = struct {
             lane.inbox.protected.deinit(std.heap.page_allocator);
             lane.inbox.protected = .empty;
         }
+        b.allocator.destroy(b.unit);
         serial.unlock(lane.host.io);
     }
 
@@ -152,37 +156,37 @@ const Borrowed = struct {
     }
 };
 
-fn surveyStale(storage: *Store, width: usize) !void {
+fn surveyStale(allocator: std.mem.Allocator, storage: *Store, width: usize) !void {
     for (storage.lanes()) |*lane| {
         if (lane.current()) continue;
         var borrowed: Borrowed = undefined;
-        try borrowed.init(lane);
+        try borrowed.init(allocator, lane);
         defer borrowed.deinit();
         try (try borrowed.run(.{ .survey = .{ .paused = false, .capacity = .fromFree(width, true) } })).?.survey;
     }
 }
 
-pub fn prepareModels(storage: *Store, preparation: *admission.AdmissionPreparation) !void {
+pub fn prepareModels(allocator: std.mem.Allocator, storage: *Store, preparation: *admission.AdmissionPreparation) !void {
     var borrowed: Borrowed = undefined;
-    try borrowed.init(storage.bindTo(&preparation.owner()));
+    try borrowed.init(allocator, storage.bindTo(&preparation.owner()));
     defer borrowed.deinit();
     try (try borrowed.run(.{ .prepare = preparation })).?.preparation;
 }
 
-pub fn admitModels(storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart, preparation: *admission.AdmissionPreparation, out: []admission.AttemptAdmission) !usize {
+pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart, preparation: *admission.AdmissionPreparation, out: []admission.AttemptAdmission) !usize {
     errdefer preparation.deinit();
     for (0..16) |step| switch (preparation.next()) {
         .pressure, .floor => return if (step == 0) blk: {
-            try prepareModels(storage, preparation);
+            try prepareModels(allocator, storage, preparation);
             break :blk 0;
         } else 0,
-        .dropped, .measure, .freeze => try prepareModels(storage, preparation),
+        .dropped, .measure, .freeze => try prepareModels(allocator, storage, preparation),
         .idle => {
             const width = @min(out.len, Store.AdmissionUnit.limit);
-            try surveyStale(storage, width);
+            try surveyStale(allocator, storage, width);
             const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else try storage.pickTurn(.model);
             var borrowed: Borrowed = undefined;
-            try borrowed.init(lane);
+            try borrowed.init(allocator, lane);
             defer borrowed.deinit();
             const done = (try borrowed.run(.{ .admit = .{ .kind = kind, .preparation = preparation, .width = width, .first = start, .faults = faults } })).?.admission;
             for (done.saved) |saved| lane.finishAttempt(.of(saved.permit.binding), null);
@@ -195,36 +199,36 @@ pub fn admitModels(storage: *Store, kind: admission.ModelAdmissionKind, faults: 
     return error.AdmissionDidNotSettle;
 }
 
-pub fn admitModelAttemptStep(storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart, preparation: *admission.AdmissionPreparation) !admission.AdmissionProgress {
+pub fn admitModelAttemptStep(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart, preparation: *admission.AdmissionPreparation) !admission.AdmissionProgress {
     var out: [1]admission.AttemptAdmission = undefined;
-    if (try admitModels(storage, kind, faults, start, preparation, &out) != 0) return .{ .done = out[0] };
+    if (try admitModels(allocator, storage, kind, faults, start, preparation, &out) != 0) return .{ .done = out[0] };
     return if (preparation.pending()) .progress else .{ .done = null };
 }
 
-pub fn admitModelAttemptInto(storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart) !?admission.AttemptAdmission {
-    const mapped = try pages.Mapped(admission.AdmissionPreparation).map();
-    defer mapped.unmap();
-    mapped.value.init();
-    defer mapped.value.deinit();
-    while (true) switch (try admitModelAttemptStep(storage, kind, faults, start, mapped.value)) {
+pub fn admitModelAttemptInto(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart) !?admission.AttemptAdmission {
+    const preparation = try allocator.create(admission.AdmissionPreparation);
+    defer allocator.destroy(preparation);
+    preparation.init();
+    defer preparation.deinit();
+    while (true) switch (try admitModelAttemptStep(allocator, storage, kind, faults, start, preparation)) {
         .progress => {},
         .done => |selected| return selected,
     };
 }
 
-pub fn admitModelAttempt(storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults) !?admission.AttemptAdmission {
-    return admitModelAttemptInto(storage, kind, faults, null);
+pub fn admitModelAttempt(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults) !?admission.AttemptAdmission {
+    return admitModelAttemptInto(allocator, storage, kind, faults, null);
 }
 
-pub fn admitNextModelAttempt(storage: *Store, faults: Faults) !?admission.AttemptAdmission {
-    return try admitModelAttempt(storage, .message, faults) orelse
-        admitModelAttempt(storage, .tool_continuation, faults);
+pub fn admitNextModelAttempt(allocator: std.mem.Allocator, storage: *Store, faults: Faults) !?admission.AttemptAdmission {
+    return try admitModelAttempt(allocator, storage, .message, faults) orelse
+        admitModelAttempt(allocator, storage, .tool_continuation, faults);
 }
 
-pub fn tryAdmitNextModelRetry(storage: *Store, active: action_domain.ActiveOperationFilter, faults: Faults, scheduled: ?*?u64) !?admission.AttemptAdmission {
+pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, active: action_domain.ActiveOperationFilter, faults: Faults, scheduled: ?*?u64) !?admission.AttemptAdmission {
     const now_ms: u64 = @intCast(std.Io.Timestamp.now(storage.io, .real).toMilliseconds());
     for (0..2) |_| {
-        try surveyStale(storage, 1);
+        try surveyStale(allocator, storage, 1);
         if (scheduled) |next| {
             next.* = null;
             for (storage.lanes()) |*lane| if (lane.nextAdmittedRetry(now_ms)) |due| {
@@ -234,7 +238,7 @@ pub fn tryAdmitNextModelRetry(storage: *Store, active: action_domain.ActiveOpera
         var declined = false;
         for (storage.lanes()) |*lane| {
             var borrowed: Borrowed = undefined;
-            try borrowed.init(lane);
+            try borrowed.init(allocator, lane);
             defer borrowed.deinit();
             const done = (try borrowed.run(.{ .retry = .{ .now_ms = now_ms, .reach = .scheduled_and_running, .active = active, .faults = faults } }) orelse continue).admission;
             if (try done.result == 0) {

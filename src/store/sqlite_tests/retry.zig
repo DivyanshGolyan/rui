@@ -586,6 +586,7 @@ test "retry admission reads past a full page of active Operations" {
     defer std.testing.allocator.free(insert);
     try sqlite.exec(storage.sqliteDatabase(), insert);
     try insertTestingSessionsForOperations(storage.sqliteDatabase());
+    storage.testingLane().ready.distrust();
     const Active = struct {
         fn contains(_: *const anyopaque, operation_id: u64) bool {
             return operation_id <= retry_admission_page_rows;
