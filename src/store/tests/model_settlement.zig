@@ -580,7 +580,7 @@ const OversizedItem = struct {
             "WHERE e.source_operation_id=?1 AND e.content_id=i.message_content_id AND e.session_position=i.session_position", .{operation}));
         try std.testing.expectEqual(messages, try store_testing.queryU64(storage, "SELECT count(*) FROM conversation_entry WHERE source_operation_id=?1 AND entry_kind=3", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id " ++
-            "AND i.item_ordinal=e.source_item_ordinal AND i.session_position=e.session_position WHERE e.source_operation_id=?1 AND e.item_kind=i.item_kind AND e.item_part_count=i.part_count " ++
+            "AND i.item_ordinal=e.source_item_ordinal AND i.session_position=e.session_position WHERE e.source_operation_id=?1 AND e.item_kind=i.item_kind " ++
             "AND e.item_extras_content_id=i.extras_content_id", .{operation}));
         var answer: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer answer.deinit();

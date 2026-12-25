@@ -2497,7 +2497,7 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
     const inline_keys = engine == .mysql and later.len > 0 and later[0].from <= 184;
     while (lines.next()) |line| {
         if (inline_keys and std.mem.startsWith(u8, line, " KEY(")) continue;
-        if (inline_keys and std.mem.startsWith(u8, line, ") ENGINE=") and std.mem.endsWith(u8, kept.items, ",")) _ = kept.pop();
+        if (std.mem.startsWith(u8, line, ")") and std.mem.endsWith(u8, kept.items, ",")) _ = kept.pop();
         if (!droppedAfter(later, engine, table, line)) {
             if (!first) try kept.append(allocator, '\n');
             if (try modifiedAfter(allocator, later, engine, table, line)) |definition| {
