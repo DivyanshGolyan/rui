@@ -1197,7 +1197,7 @@ test "variable core, skill and find_tools outcomes page across MySQL queue and p
                     const words: @import("../../find_tools_words.zig").FindTools = .{ .count = 0, .report = text };
                     try storage.findTools(input.binding, arena.allocator(), &words, null, .{});
                 },
-                1 => try std.testing.expect(try storage.settleSkillTool(input.binding, arena.allocator(), &.{ .invocation = text }, .{})),
+                1 => try storage.settleSkillTool(input.binding, arena.allocator(), &.{ .invocation = text }, .{}),
                 2 => try std.testing.expect(try storage.succeedCoreCall(input.binding, text, .{})),
                 else => {
                     var spec = try testingAgentSpec(&.{}, "ask");
