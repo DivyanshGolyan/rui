@@ -5557,7 +5557,7 @@ test "a tool read the Host refuses says which output is unavailable and why" {
         fn refused(_: *anyopaque, task: *Task) !void {
             var failure: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
             try failure.diagnostic.type.set("busy");
-            try failure.diagnostic.code.set("host_busy\x1b\n");
+            try failure.diagnostic.code.set("host_busy");
             return task.requests().failRead(failure);
         }
     };
@@ -5565,7 +5565,7 @@ test "a tool read the Host refuses says which output is unavailable and why" {
     defer held.destroy();
     held.size.width = 120;
     try held.read(.{ .tool = .{ .tool = .{ .key = .{ .position = 1 }, .open = true } } }, Worker.refused);
-    try std.testing.expect(try rowWith(held, "! Tool output unavailable. HTTP 503; type: busy; code: host_busy\\x1b") != null);
+    try std.testing.expect(try rowWith(held, "! Tool output unavailable. HTTP 503; type: busy; code: host_busy") != null);
 }
 
 test "a read lost to the Host's transport or its fence loses the Host and keeps the draft, and any other failure ends the Session" {

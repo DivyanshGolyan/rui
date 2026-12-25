@@ -39,7 +39,7 @@ pub fn Owed(comptime Failure: type) type {
 
         pub fn writeFailure(self: *const Self, out: *std.Io.Writer) !bool {
             const pending = self.pending orelse return false;
-            try pending.failure.write(out, .escaped);
+            try pending.failure.write(out);
             return true;
         }
 
@@ -50,7 +50,7 @@ pub fn Owed(comptime Failure: type) type {
                 .copy => reading.copy_unavailable.words,
             });
             try out.writeAll(" ");
-            try pending.failure.write(out, .raw);
+            try pending.failure.write(out);
         }
     };
 }
