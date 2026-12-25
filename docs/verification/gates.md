@@ -123,7 +123,7 @@ After 60 seconds of warmup, `window` counts synthetic model responses flushed in
 
 ### MySQL latency diagnostic
 
-For a MySQL-only comparison, add `-f mysql_added_rtt_ms=0`, `0.5` or `1` to the paired dispatch. Both revisions must support `-Dstore-metrics-prefix`. Use the same revision twice to check the setup. The default `off` keeps the ordinary two-engine comparison.
+For a MySQL-only comparison, add `-f mysql_added_rtt_ms=0`, `0.5` or `1` to the paired dispatch. Both revisions must use the counter layout that `tests/ci/mysql_cost.py` on the workflow's revision reads (`_VERSION`). Use the same revision twice to check the setup. The default `off` keeps the ordinary two-engine comparison.
 
 The diagnostic pins the Host and MySQL to disjoint logical CPU sets, enables stage timing on the disposable server and delays replies inside its network namespace. Zero means no added delay, not zero network latency. Keep the raw CPU assignments and added delay with each result.
 
