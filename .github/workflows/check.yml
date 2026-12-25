@@ -977,7 +977,6 @@ jobs:
       - uses: ./.github/actions/linux-live-engines
         with:
           mysql: 'true'
-          postgres: 'true'
       - name: Restore the verified unit roots
         env:
           TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
@@ -1043,7 +1042,6 @@ jobs:
       - uses: ./.github/actions/linux-live-engines
         with:
           mysql: ${{ env.LIVE_MYSQL }}
-          postgres: ${{ matrix.live_postgres && env.RUN_PART != 'processes' }}
       - name: Use the verified producer artifact or compile locally
         id: restore
         env:

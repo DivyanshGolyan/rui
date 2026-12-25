@@ -51,7 +51,7 @@ PACKAGES = {"std", "builtin", "pele", "vaxis", "terminal_width", "terminal_unico
             "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition",
             "store_sources"}
 
-PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-http", "test-pg"})
+PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-http"})
 
 
 def unit_gate_sources(root=ROOT):
@@ -534,21 +534,15 @@ RULES += ((("src/InputCapture.zig", "src/client.zig", "src/mutation_answer.zig",
            "Ordered message capture, recovery and provider delivery invariants"),)
 
 LIVE_MYSQL_DIALECT_TARGETS = frozenset({"test", "test-store", "check", "check-full"})
-LIVE_POSTGRES_TARGETS = frozenset({"test-pg", "check", "check-full"})
 
-STORE_LIVE_MYSQL_PATHS = ("src/store.zig", "src/store/*", "!src/store/wire/pg*.zig", "!src/store/wire/scram.zig",
-                          "!src/store/wire/tls.zig", "tests/integration/mysql_server.py",
-                          "tests/integration/live_engines.py", "tests/ci/live_engine_step.py")
+STORE_LIVE_MYSQL_PATHS = ("src/store.zig", "src/store/*", "!src/store/wire/tls.zig",
+                          "tests/integration/mysql_server.py", "tests/integration/live_engines.py", "tests/ci/live_engine_step.py")
 
 LIVE_RULES = (
     (("src/host_settings.zig", "src/host_start.zig", "src/server_mcp_settings.zig", "src/mysql_url.zig", "tests/integration/settings*", "tests/integration/mysql_launch_admin.zig", "tests/integration/attached_creation_cases.py"),
      ("test", "settings-integration"), ("settings-integration",),
      "The settings-document Host opens a live MySQL Store on Linux; macOS skips the live server",
      frozenset({"settings-integration", "check", "check-full"})),
-    (("src/store/wire/pg*.zig", "src/store/wire/scram.zig", "src/store/wire/tls.zig", "src/tls_client/*",
-      "tests/integration/live_engines.py", "tests/ci/live_engine_step.py"),
-     ("test-pg",), ("test-pg",), "The Postgres wire client's own tests, live against postgres:15 on Linux",
-     LIVE_POSTGRES_TARGETS),
     (("src/store/wire/mysql.zig", "src/store/wire/mysql_connection.zig", "src/store/wire/tls.zig", "tests/integration/mysql_wire*",
       "tests/integration/mysql_server.py", "build.zig"),
      ("test-logic", "mysql-wire-integration"), ("test-logic",),
@@ -586,7 +580,7 @@ BUILD_MODULES = {
     "build/ci.zig": BUILD_HUB,
     "build/store_sources.zig": BUILD_HUB,
     "build/screen.zig": ("check-full", "skills-integration", "upgrade-integration"),
-    "build/unit.zig": ("test", "test-full", "test-logic", "test-http", "test-pg", "mysql-wire-integration"),
+    "build/unit.zig": ("test", "test-full", "test-logic", "test-http", "mysql-wire-integration"),
     FIXTURE_TABLE: tuple(sorted(step for step, owner in build_files.steps().items() if owner == FIXTURE_TABLE)),
     "build/cross.zig": (),
     "build/link_table.zig": BUILD_HUB,
@@ -628,7 +622,7 @@ COMMENT_LINT_INPUTS = (TRUSTED_MAIN, "tests/ci/comments.py", "tests/ci/comment_r
                        "tests/ci/test_comment_lex.py")
 
 CHECK_COVERS = {
-    "test", "test-native", "test-store", "test-http", "test-pg", "admission-integration", "dispatch-integration",
+    "test", "test-native", "test-store", "test-http", "admission-integration", "dispatch-integration",
     "dispatch-retention-integration",
     "read-image-integration", "bash-owner-integration", "bash-lifecycle-integration", "bash-recovery-integration",
     "bash-integration", "bash-environment-integration", "codex-integration", "control-integration",
@@ -816,9 +810,7 @@ def mysql_provisioning(targets, part, platform, mysql_suites):
         targets & (LIVE_MYSQL_DIALECT_TARGETS - {"check-full"})
         or "check-full" in targets and part != "callers")
     return {"live_mysql": linux and (dialect or bool(targets & mysql_suites)),
-            "mysql_dialect": dialect,
-            "live_postgres": linux and bool(targets & (LIVE_POSTGRES_TARGETS - {"check-full"})
-                                            or "check-full" in targets and part != "callers")}
+            "mysql_dialect": dialect}
 
 
 def live_mysql_suites(targets, mysql_suites):

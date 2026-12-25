@@ -33,7 +33,6 @@ class UnitRootRegistryTest(unittest.TestCase):
             "parser-fuzz-parser_fuzz_tests": "fuzz-parsers",
             "parser-fuzz-llvm-parser_fuzz_tests": "fuzz-parsers",
             "test-http": "test-http",
-            "test-pg": "test-pg",
             "rui-mysql-wire-test-mysql_wire_test": "mysql-wire-integration",
         })
         self.assertEqual(len(rows), len(binaries))
@@ -110,8 +109,8 @@ class UnitRootRegistryTest(unittest.TestCase):
             ("test-store", "all"), ("test", "all"), ("check", "all"),
             ("check-full", "all"), ("check-full", "execution"),
         })
-        self.change("build/unit.zig", '.gate = "check", .items = &.{ .native_pair, .http, .pg }',
-                    '.gate = "check", .items = &.{ .http, .pg }')
+        self.change("build/unit.zig", '.gate = "check", .items = &.{ .native_pair, .http }',
+                    '.gate = "check", .items = &.{.http}')
         changed = memberships()
         self.assertNotIn(("check", "all"), changed["unit-native-tests"])
         self.assertNotIn(("check", "all"), changed["unit-store-store_tests"])
@@ -137,7 +136,7 @@ class UnitRootRegistryTest(unittest.TestCase):
         path = self.root / "build/unit.zig"
         original = path.read_text()
         for before, after in (
-            ('.gate = "check", .items = &.{ .native_pair, .http, .pg }', '.gate = "check", .items = &.{.unknown}'),
+            ('.gate = "check", .items = &.{ .native_pair, .http }', '.gate = "check", .items = &.{.unknown}'),
             ('.roots = &.{ .native, .store }', '.roots = computed_roots'),
             ('.parts = &.{ .all, .execution }', '.parts = &.{.unknown}'),
         ):
@@ -155,7 +154,7 @@ class UnitRootRegistryTest(unittest.TestCase):
         for path in ("src/tests.zig", "src/logic_tests.zig", "src/parser_fuzz_tests.zig"):
             self.assertNotIn('b.path("' + path + '")', unit_source)
         top = build_files.source(self.root)
-        for root in ("http", "pg", "mysql"):
+        for root in ("http", "mysql"):
             self.assertIn(f"unit_module.root(.{root})", top)
             self.assertIn(f".name = {root}_root.name", top)
             self.assertIn(f"b.path({root}_root.source)", top)

@@ -5,20 +5,13 @@ const store_testing = @import("../testing.zig");
 test "RUI_TEST_REQUIRE_ENGINES names engines by exact token" {
     const Name = store_testing.EngineName;
     try std.testing.expectEqual(0, (try store_testing.parseRequiredEngines("")).count());
-    const listed = try store_testing.parseRequiredEngines("postgres,mysql");
-    try std.testing.expect(listed.contains(Name.mysql) and listed.contains(Name.postgres) and !listed.contains(Name.sqlite));
-    try std.testing.expect((try store_testing.parseRequiredEngines("sqlite")).contains(Name.sqlite));
-    for ([_][]const u8{ "mysqlx", "my", " mysql", "mysql,", ",sqlite", "postgres,,mysql", "MySQL", "oracle" }) |list| {
+    const listed = try store_testing.parseRequiredEngines("mysql,sqlite");
+    try std.testing.expect(listed.contains(Name.mysql) and listed.contains(Name.sqlite));
+    const only = try store_testing.parseRequiredEngines("sqlite");
+    try std.testing.expect(only.contains(Name.sqlite) and !only.contains(Name.mysql));
+    for ([_][]const u8{ "mysqlx", "my", " mysql", "mysql,", ",sqlite", "sqlite,,mysql", "postgres", "MySQL", "oracle" }) |list| {
         try std.testing.expectError(error.UnknownRequiredEngine, store_testing.parseRequiredEngines(list));
     }
-}
-
-test "a required engine these tests do not build fails them" {
-    const Name = store_testing.EngineName;
-    try std.testing.expectEqual(null, store_testing.unbuiltEngine(.empty, .empty));
-    try std.testing.expectEqual(null, store_testing.unbuiltEngine(.initMany(&.{ Name.sqlite, Name.mysql }), .empty));
-    try std.testing.expectEqual(Name.postgres, store_testing.unbuiltEngine(.initMany(&.{ Name.sqlite, Name.postgres }), .initOne(Name.mysql)));
-    try std.testing.expectEqual(null, store_testing.unbuiltEngine(.initMany(&.{ Name.sqlite, Name.mysql, Name.postgres }), store_testing.checked_elsewhere));
 }
 
 test "a fixture's SQL is portable Rui SQL and names no SQLite mechanism" {

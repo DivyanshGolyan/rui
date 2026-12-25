@@ -134,9 +134,7 @@ pub fn build(b: *std.Build) void {
     b.step("model-catalog", "Write the shipped catalog from a models.dev api.json snapshot").dependOn(&update_catalog.step);
 
     const http_root = unit_module.root(.http);
-    const pg_root = unit_module.root(.pg);
     const http_test_step = b.step(http_root.target, "Run the HTTP/2 client's own tests");
-    const pg_test_step = b.step(pg_root.target, "Run the Postgres wire client's tests (live ones against RUI_TEST_PG_PORT)");
     if (product.addTlsClient(b, target, .ReleaseSafe, pinned_transport, product.addUrl(b), product.addOs(b))) |tls_client| {
         const http = product.addHttp(b, target, .ReleaseSafe, pinned_transport, product.addTestPoll(b), tls_client, product.addHttp1(b));
         http.root_source_file = b.path(http_root.source);
@@ -145,13 +143,6 @@ pub fn build(b: *std.Build) void {
         run_http_tests.has_side_effects = true;
         unit_runs.set(.http, &run_http_tests.step);
         unit_module.attach(http_root.target, .all, http_test_step, &unit_runs, .runs);
-        const pg = product.addPg(b, target, .ReleaseSafe, tls_client);
-        pg.root_source_file = b.path(pg_root.source);
-        const pg_tests = b.addTest(.{ .name = pg_root.name, .root_module = pg, .filters = test_filters });
-        const run_pg_tests = ci.run(pg_tests);
-        run_pg_tests.has_side_effects = true;
-        unit_runs.set(.pg, &run_pg_tests.step);
-        unit_module.attach(pg_root.target, .all, pg_test_step, &unit_runs, .runs);
     }
 
     const test_actor_llvm: ?bool = if (target.result.cpu.arch == .x86_64) false else null;

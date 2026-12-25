@@ -19,7 +19,7 @@ from unittest.mock import patch
 import build_files
 import fixture_reach
 from dependency_replay import sqlite_bump, with_entry
-from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LIVE_POSTGRES_TARGETS, LIVE_RULES,
+from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LIVE_RULES,
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
                           unchanged_self_checks, unit_source,
                           setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, tooling)
@@ -675,7 +675,6 @@ class SelectionTest(unittest.TestCase):
     def test_mysql_provisioning_owner_combinations(self):
         cases = (([], "all", False, False),
                  (["plain"], "all", False, False),
-                 (["test-pg"], "all", False, False),
                  (["fixture"], "all", True, False),
                  (["test-native"], "all", False, False),
                  (["test"], "all", True, True),
@@ -689,12 +688,9 @@ class SelectionTest(unittest.TestCase):
         for targets, part, live, dialect in cases:
             for platform in ("linux", "macos"):
                 with self.subTest(targets=targets, part=part, platform=platform):
-                    postgres = platform == "linux" and bool(
-                        {"test-pg", "check"} & set(targets) or "check-full" in targets and part != "callers")
                     self.assertEqual(mysql_provisioning(targets, part, platform, {"fixture"}),
                                      {"live_mysql": live and platform == "linux",
-                                      "mysql_dialect": dialect and platform == "linux",
-                                      "live_postgres": postgres})
+                                      "mysql_dialect": dialect and platform == "linux"})
                     for row in shards(targets, platform, mysql_suites={"fixture"})["include"]:
                         self.assertEqual(row["live_mysql"], platform == "linux" and (
                             "fixture" in row["targets"] or row["mysql_dialect"]))
@@ -872,12 +868,12 @@ class SelectionTest(unittest.TestCase):
 
     def test_prepush_leaves_server_targets_to_ci(self):
         import prepush
-        for path in ("src/store/rsql.zig", "src/store/wire/mysql_connection.zig", "src/store/wire/pg.zig"):
+        for path in ("src/store/rsql.zig", "src/store/wire/mysql_connection.zig"):
             with self.subTest(path=path):
                 builds = [command for name, command in prepush.checks([path], AVAILABLE, "HEAD") if name == "development selection"]
                 self.assertEqual(builds, [])
 
-    def test_workflow_consumes_mysql_provisioning_and_postgres_condition(self):
+    def test_workflow_consumes_mysql_provisioning(self):
         workflow = Path(".github/workflows/check.yml").read_text()
 
         workers = workflow.split("  linux_early_units:\n", 1)[1].split("  linux:\n", 1)[0]
@@ -886,17 +882,11 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(re.findall(r"RUI_QUERY_GROWTH[:=] *(\w+)", pr), ["sqlite", "sqlite"])
         self.assertIn("RUI_QUERY_GROWTH: mysql", units)
         self.assertIn("mysql: 'true'", units)
-        self.assertIn("postgres: 'true'", units)
         self.assertIn("live_engine_step.py verify mysql", units)
         self.assertIn("LIVE_MYSQL: ${{ matrix.live_mysql &&", processes)
-        self.assertIn("postgres: ${{ matrix.live_postgres && env.RUN_PART != 'processes' }}", processes)
         self.assertIn("if: ${{ !cancelled() && matrix.mysql_dialect && env.RUN_PART != 'processes' }}", processes)
         engines = Path(".github/actions/linux-live-engines/action.yml").read_text()
-        self.assertIn("if: ${{ inputs.postgres == 'true' }}", engines)
         self.assertIn("if: ${{ inputs.mysql == 'true' }}", engines)
-        self.assertEqual({target for target in LIVE_POSTGRES_TARGETS
-                          if mysql_provisioning([target], "all", "linux", set())["live_postgres"]},
-                         LIVE_POSTGRES_TARGETS)
 
     def test_portable_owner_does_not_require_full_suite(self):
         result = select(["src/request_encoding.zig"], "review", AVAILABLE)
@@ -999,18 +989,14 @@ class SelectionTest(unittest.TestCase):
                 self.assertNotIn("check", targets)
         self.assertIn("test-logic", select(["src/http/policy.zig"], "review", AVAILABLE)["targets"])
 
-    def test_postgres_wire_client_selects_its_own_tests_and_shared_trust_reaches_them(self):
-        self.assertEqual(select(["src/store/wire/pg.zig"], "review", AVAILABLE)["targets"], ["deep-modules", "test-pg"])
+    def test_shared_trust_reaches_both_tls_clients(self):
         shared = set(select(["src/tls_client/tls_client.zig"], "review", AVAILABLE)["targets"])
-        self.assertTrue({"test-http", "test-pg", "mysql-wire-integration"} <= shared)
-        for path in ("src/http/tls.zig", "src/http/Engine.zig", "src/http/Connection.zig", "src/http/Stream.zig"):
-            with self.subTest(path=path):
-                self.assertNotIn("test-pg", select([path], "review", AVAILABLE)["targets"])
+        self.assertTrue({"test-http", "mysql-wire-integration"} <= shared)
 
     def test_store_rule_leaves_wire_clients_to_their_own_rules(self):
         self.assertNotIn("dispatch-debug-integration", select(["src/store/wire/mysql.zig"], "review", AVAILABLE)["targets"])
         self.assertIn("dispatch-debug-integration", select(["src/store/rsql.zig"], "review", AVAILABLE)["targets"])
-        self.assertFalse(matches("src/store/wire/pg.zig", ("src/store/*", "!src/store/wire/*")))
+        self.assertFalse(matches("src/store/wire/mysql.zig", ("src/store/*", "!src/store/wire/*")))
         self.assertTrue(matches("src/store/domain/turn.zig", ("src/store/*", "!src/store/wire/*")))
 
     def test_portable_roots_keep_their_native_owner_checks(self):
@@ -3304,7 +3290,7 @@ class StoreLiveMysqlLegTest(unittest.TestCase):
                 self.assertFalse(self.selection(path, {path: contents})["mysql_migration"])
 
     def test_a_change_outside_the_store_runs_no_live_mysql_leg(self):
-        for path in ("src/renderer.zig", "src/store/wire/pg.zig"):
+        for path in ("src/renderer.zig",):
             with self.subTest(path=path):
                 result = self.selection(path, {path: ("", "pub const probe = 1;\n")})
                 self.assertFalse(result["mysql_migration"])

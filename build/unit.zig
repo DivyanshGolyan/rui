@@ -13,7 +13,7 @@ pub const UnitRoot = struct {
     filter: ?[]const u8 = null,
     filtered_only: bool = false,
 
-    pub const Id = enum { native, store, filtered, deadline, logic, parser_seed, parser_llvm, http, pg, mysql, native_pair, signal_probe, renderer_probe };
+    pub const Id = enum { native, store, filtered, deadline, logic, parser_seed, parser_llvm, http, mysql, native_pair, signal_probe, renderer_probe };
 };
 
 pub const roots = [_]UnitRoot{
@@ -25,7 +25,6 @@ pub const roots = [_]UnitRoot{
     .{ .id = .parser_seed, .name = "parser-fuzz", .source = "src/parser_fuzz_tests.zig", .target = "fuzz-parsers" },
     .{ .id = .parser_llvm, .name = "parser-fuzz-llvm", .source = "src/parser_fuzz_tests.zig", .target = "fuzz-parsers" },
     .{ .id = .http, .name = "test", .source = "src/http/http.zig", .target = "test-http" },
-    .{ .id = .pg, .name = "test", .source = "src/store/wire/pg.zig", .target = "test-pg" },
     .{ .id = .mysql, .name = "rui-mysql-wire-test", .source = "tests/integration/mysql_wire_test.zig", .target = "mysql-wire-integration" },
 };
 
@@ -56,10 +55,9 @@ pub const compositions = [_]Composition{
     .{ .gate = "test-logic-only", .items = &.{.logic}, .parts = &.{.all} },
     .{ .gate = "fuzz-parsers", .items = &.{.parser_llvm}, .parts = &.{.all} },
     .{ .gate = "test-http", .items = &.{.http}, .parts = &.{.all} },
-    .{ .gate = "test-pg", .items = &.{.pg}, .parts = &.{.all} },
     .{ .gate = "mysql-wire-integration", .items = &.{.mysql}, .parts = &.{.all} },
-    .{ .gate = "check", .items = &.{ .native_pair, .http, .pg }, .parts = &.{.all} },
-    .{ .gate = "check-full", .items = &.{ .native_pair, .http, .pg }, .parts = &.{ .all, .execution } },
+    .{ .gate = "check", .items = &.{ .native_pair, .http }, .parts = &.{.all} },
+    .{ .gate = "check-full", .items = &.{ .native_pair, .http }, .parts = &.{ .all, .execution } },
 };
 
 pub fn root(id: UnitRoot.Id) UnitRoot {

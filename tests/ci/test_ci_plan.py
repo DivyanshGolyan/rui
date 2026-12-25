@@ -108,8 +108,8 @@ class PlanTest(unittest.TestCase):
     def test_only_unit_compile_selection_uses_main_unit_cache(self):
         for targets, expected in (
                 ([], False), (['test'], True), (['test-native', 'test-store'], True),
-                (['test-pg', 'test-logic'], False), (['test-http'], False), (['test-logic'], False),
-                (['test-store', 'test-pg'], False), (['test-native', 'human-cli-integration'], False)):
+                (['test-http'], False), (['test-logic'], False),
+                (['test-store', 'test-http'], False), (['test-native', 'human-cli-integration'], False)):
             with self.subTest(targets=targets):
                 p = selection()
                 p['fast_targets'] = targets

@@ -6,7 +6,6 @@ INFRA_STEPS = frozenset({
     "Install the pinned workflow linter",
     "Start MySQL 8.4 for the live dialect and settings-document checks",
     "Wait for MySQL 8.4",
-    "Start Postgres 15 with TLS for test-pg's live rounds",
     "Check out the previous known installed build",
     "Restore the pinned previous release's compilation",
 })
