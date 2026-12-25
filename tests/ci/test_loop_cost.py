@@ -145,7 +145,7 @@ class TargetListTest(unittest.TestCase):
             ("UPDATE `action_operation` SET `resolution_code` = ? WHERE `action_id` = ?", True),
             ("WITH `said` AS ( SELECT `m` . `session_ref` FROM `admission` `m` ) SELECT * FROM `said`", False),
             ("INSERT INTO `conversation_entry` ( `session_ref` ) SELECT `op` . `session_ref` FROM `model_call` `op`", False),
-            ("UPDATE `session_state` SET `state_version` = `state_version` WHERE `session_ref` = ? AND "
+            ("UPDATE `session_state` SET `next_position` = `next_position` WHERE `session_ref` = ? AND "
              "( ( SELECT CASE WHEN COUNT ( * ) = ? THEN ? END FROM `content` `c` ) < ? )", False),
             ("SELECT `a` . `x` FROM `action_operation` `a` JOIN `model_call` `o` ON ? JOIN SESSION `s` ON ?", False),
             ("INSERT INTO `model_output_item` ( `operation_id` ) VALUES (...)", False),

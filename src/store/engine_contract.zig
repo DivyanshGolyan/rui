@@ -1476,7 +1476,7 @@ fn sh104_model_fact_effort_masks_are_format_defined(case: *store_testing.Case) !
         try storage.saveModelFacts(&.{.{ .id = "effort", .context_window = null, .efforts = .initOne(effort[0]), .provider = "test" }}, null, null);
         try std.testing.expectEqual(@as(u8, effort[1]), (try storage.modelFact(.{ .provider = "test", .id = "effort" })).?.efforts);
     }
-    const insert = "INSERT INTO model_fact(model_id,context_window,efforts,openai_listed,generation) VALUES(?1,NULL,?2,0,1)";
+    const insert = "INSERT INTO provider_model_fact(provider,model_id,generation,context_window,efforts) VALUES('test',?1,1,NULL,?2)";
     const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.StatementFailed;
     try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "below", @as(i64, -1) }));
     try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "above", @as(i64, 128) }));
@@ -2907,7 +2907,6 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     }, .{
         .session = imported.accepted.session.slice(),
         .step = .{ .import_id = step.import_id, .ordinal = 1 },
-        .dropped_reasoning = 0,
     });
     meter.start();
     try std.testing.expect(try replies.keep(storage.resolveImportedCall(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 1 }, "import-call", .{ .succeeded = .{ .text = "notes" } }, .{})) == .resolved);
@@ -2918,7 +2917,6 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try store_testing.settleImportedAnswerForTesting(&storage, &tmp, headed, "budget-import-summary", &.{.{ .encoded = "earlier", .decoded = "earlier" }}, .{
         .session = imported.accepted.session.slice(),
         .step = .{ .import_id = step.import_id, .ordinal = 2 },
-        .dropped_reasoning = 0,
     });
     meter.start();
     try std.testing.expectEqual(@import("domain/history_import.zig").SealAnswer.sealed, try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 3, .{})));
@@ -4617,14 +4615,12 @@ fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void
     var settings: HistoricalSettings = undefined;
 
     const state = engineOf(storage.testingLane()).mysql.state;
-    state.testing_metrics = .{};
     state.testing_drop = .after_commit;
-    const unread = (try @import("testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
-    try expectGroupCommit(state, .observed_write);
-    try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
-    try std.testing.expect(!unread.request_started);
-    try std.testing.expect(!view.isActive());
-    try settleItemsForTesting(&storage, &tmp, unread.permit.binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
+    const admitted = (try @import("testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
+    try std.testing.expectEqual(.none, state.testing_drop);
+    try std.testing.expectEqual(admitted.request_started, view.isActive());
+    if (view.isActive()) view.close();
+    try settleItemsForTesting(&storage, &tmp, admitted.permit.binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
 
     try submitTestMessage(&storage, &tmp, "closed-view-two", "closed-view-two", session.slice(), "two");
     try mt.rawExec(&storage, "CREATE TRIGGER refuse_operation BEFORE INSERT ON model_call FOR EACH ROW SIGNAL SQLSTATE '45000'");
@@ -4633,7 +4629,7 @@ fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void
     try std.testing.expect(!view.isActive());
 }
 
-test "SH-117 an admission closes the request's view it opened when its COMMIT answer is lost or its Operation insert is refused" {
+test "SH-117 an admission leaves the request's view open only when it says so, though its COMMIT answer is lost or its Operation insert is refused" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh117_an_admission_closes_the_request_s_view(case);

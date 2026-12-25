@@ -1628,7 +1628,7 @@ pub const Unit = struct {
 
     pub fn settleForTesting(u: *Unit) void {
         while (!u.idle() and !u.advance()) u.awaitForTesting();
-        u.lane.awaitUngroupedForTesting();
+        u.lane.awaitAnswers();
     }
 
     pub fn awaitForTesting(u: *Unit) void {
