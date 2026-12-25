@@ -22,7 +22,7 @@ after the run, for this run's database only). Each MySQL statement is also match
 call's statement list (verb and first table in plain shape: no WITH, no subquery, no
 INSERT ... SELECT, at most one JOIN; schema setup is not counted): off_list_statements_per_call is the input every v3.1 PR must lower, and
 compare prints it beside its target of 0. on_list_cpu_ms_per_call is the server CPU the listed statements
-still cost, and commits_per_call counts COMMITs (passes) per call, which batching must keep low. --mysql-sql names a command that reads SQL
+still cost, and commits_per_call counts COMMITs per call, which batching must keep low. --mysql-sql names a command that reads SQL
 on stdin and prints tab-separated rows, for example `docker exec -i db mysql -uroot -pPW -N`.
 
 Each MySQL run owns a temporary Host interface under /var/tmp. Its scratch I/O may differ from older runs
@@ -31,13 +31,10 @@ after reaping the Host. A hard kill of the benchmark parent can bypass teardown 
 
 Use --mysql-metrics-dir only with a matching instrumented binary and a dedicated MySQL server.
 It enables server-wide Performance Schema stage timers. See docs/verification/gates.md.
-The same counters say how wide a batch of chats at one step could be. Each loop pass samples the chats ready for
-each step: ready_<step>_p50/p95 over passes that had any (17 means more than 16), ready_<step>_busy_share the share
-of passes that had any. trips_<transition>_per_call and same_pass_<transition>_p95 (runs of it in one pass) come from
-the transition driver; trips_outside_transitions_per_call is the rest. A transition that runs in cohorts also reports
-cohorts_<transition>_per_call and the chats admitted per cohort: cohort_<transition>_mean, _p50 and _p95, where a
-partial cohort counts at its real size. redos_per_call and group_rollbacks_per_call count rewound passes and held
-groups rolled back. homes_<name>_per_call split each commit by the lane homes its Sessions span: changed,
+trips_<transition>_per_call comes from the transition driver; trips_outside_transitions_per_call is the rest. A
+transition that runs in cohorts also reports cohorts_<transition>_per_call and the chats admitted per cohort:
+cohort_<transition>_mean, _p50 and _p95, where a partial cohort counts at its real size. redos_per_call and
+group_rollbacks_per_call count rewound attempts and held groups rolled back. homes_<name>_per_call split each commit by the lane homes its Sessions span: changed,
 everything, no_session, one_session, many_one_home2 and span_home2 partition the commits, span_home4 is independent
 of that partition: it counts multi-Session commits whose Sessions span more than one home at 4 lanes.
 

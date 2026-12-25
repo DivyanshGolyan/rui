@@ -40,32 +40,6 @@ pub const HostedActions = struct {
         return false;
     }
 
-    pub fn shortPolls(self: *const HostedActions, comptime wait: enum { transport, bash }) bool {
-        if (wait == .transport) return self.mcp.any();
-        inline for (kinds) |kind| {
-            switch (kind) {
-                .timers => {},
-                else => if (@field(self, @tagName(kind)).any()) return true,
-            }
-        }
-        return false;
-    }
-
-    pub fn service(self: *HostedActions, parts: action_attempt.Parts, results: tool_result.Results, servers: server_mcp.Servers, lifecycle: *const Lifecycle, clock: anytype, controls: u64) bool {
-        var progress = false;
-        inline for (kinds) |kind| {
-            const advanced = switch (kind) {
-                .mcp => self.mcp.service(parts, results, servers),
-                .mcp_tools => self.mcp_tools.service(false),
-                .images => self.images.service(results),
-                .watches => self.watches.service(results),
-                .timers => self.timers.service(results.allocator, lifecycle, clock, controls),
-            };
-            progress = advanced or progress;
-        }
-        return progress;
-    }
-
     pub fn admit(self: *HostedActions, comptime kind: std.meta.Tag(store.CoreWork), call: anytype, parts: action_attempt.Parts, results: tool_result.Results, servers: server_mcp.Servers, management: ?*McpManager) Admission {
         return switch (kind) {
             .mcp => self.mcp.admit(parts, results, servers, call),
@@ -90,9 +64,9 @@ pub const HostedActions = struct {
     }
 };
 
-test "every kind keeps the Host busy, and all but timers keep the loop on its short Bash poll" {
+test "every kind keeps the Host busy" {
     var hosted: HostedActions = .{};
-    try std.testing.expect(!hosted.any() and !hosted.shortPolls(.bash) and !hosted.shortPolls(.transport));
+    try std.testing.expect(!hosted.any());
     var call: std.meta.Child(@TypeOf(hosted.mcp.entries.items)) = undefined;
     var job: std.meta.Child(std.meta.Child(@TypeOf(hosted.mcp_tools.first))) = undefined;
     var image: [1]std.meta.Child(@TypeOf(hosted.images.tracked.entries.items)) = undefined;
@@ -108,8 +82,6 @@ test "every kind keeps the Host busy, and all but timers keep the loop on its sh
             .timers => hosted.timers.tracked.entries.items = &timer,
         }
         try std.testing.expect(hosted.any());
-        try std.testing.expectEqual(kind != .timers, hosted.shortPolls(.bash));
-        try std.testing.expectEqual(kind == .mcp, hosted.shortPolls(.transport));
     }
 }
 

@@ -14,7 +14,7 @@ Use a new output directory: existing evidence is never overwritten. Omit `--inst
 
 The workload configures one Session, waits with one provider request active, returns exactly 100,000 ASCII answer bytes, reads the saved answer, and checks zero occupied custody and charged scratch before retained-idle observations. It allocates eight execution slots. End-of-trial termination is not graceful-shutdown evidence.
 
-Output contains executable, dSYM, type layout, provenance, per-run manifests, raw tool output, lifecycle/SQLite diagnostics and optionally an Instruments trace. Keep these bulky, machine-specific bundles outside Git. The source and any uncommitted diff identified in provenance must remain available to reproduce a dirty-checkout experiment. Prefer a clean checkout for shared evidence.
+Output contains executable, dSYM, type layout, provenance, per-run manifests, raw tool output, lifecycle diagnostics and optionally an Instruments trace. Keep these bulky, machine-specific bundles outside Git. The source and any uncommitted diff identified in provenance must remain available to reproduce a dirty-checkout experiment. Prefer a clean checkout for shared evidence.
 
 Open `instruments/host.trace` in Instruments. Allocations describes retained versus transient allocations; VM Tracker and native VM snapshots describe regions. Attach-mode recording begins after startup, so startup origins come from the separate malloc-logging run. A saved trace file alone is not success: the driver checks final recording diagnostics. OS permissions or unsupported tooling are failures, not zero usage.
 
