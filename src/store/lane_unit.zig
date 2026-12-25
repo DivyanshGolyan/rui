@@ -1631,6 +1631,11 @@ pub const Unit = struct {
         u.lane.awaitAnswers();
     }
 
+    pub fn settleUngroupedForTesting(u: *Unit) void {
+        while (!u.idle() and !u.advance()) u.awaitForTesting();
+        u.lane.awaitUngroupedForTesting();
+    }
+
     pub fn awaitForTesting(u: *Unit) void {
         comptime assert(@import("builtin").is_test);
         if (u.ready()) return;
