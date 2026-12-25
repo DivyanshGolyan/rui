@@ -2,9 +2,6 @@ const std = @import("std");
 
 pub const Kind = enum { always, branch, paged, raw };
 pub const Commit = enum { none, transaction, single };
-pub const Next = enum { done, commit };
-pub const CommitError = enum { none, declined, other };
-pub const Ending = enum { answer, abandon_then_answer, commit, declined_abandon_then_answer, fail };
 
 pub fn follows(kinds: []const Kind, last: ?u8, next: u8) bool {
     const before = last orelse return true;
@@ -28,16 +25,6 @@ pub fn budget(kinds: []const Kind, commit: Commit) usize {
     var count: usize = @intFromBool(commit != .none);
     for (kinds) |kind| count += @intFromBool(kind == .always);
     return count;
-}
-
-pub fn ending(commit: Commit, next: Next, commit_error: CommitError) Ending {
-    if (next == .done) return if (commit == .none) .answer else .abandon_then_answer;
-    std.debug.assert(commit != .none);
-    return switch (commit_error) {
-        .none => .commit,
-        .declined => .declined_abandon_then_answer,
-        .other => .fail,
-    };
 }
 
 test "SH-97 round ordering and budget over all declarations" {
@@ -100,19 +87,6 @@ test "SH-97 transaction boundary and admitted states" {
     };
     try std.testing.expect(inside(.transaction, 0, 255));
     try std.testing.expect(inside(.single, 0, 255));
-}
-
-test "SH-97 ending decisions for admitted combinations" {
-    const commits = [_]Commit{ .none, .transaction, .single };
-    const done = [_]Ending{ .answer, .abandon_then_answer, .abandon_then_answer };
-    const errors = [_]CommitError{ .none, .declined, .other };
-    const expected = [_]Ending{ .commit, .declined_abandon_then_answer, .fail };
-    for (commits, done) |commit, result| {
-        try std.testing.expectEqual(result, ending(commit, .done, .none));
-        if (commit != .none) for (errors, expected) |err, want| {
-            try std.testing.expectEqual(want, ending(commit, .commit, err));
-        };
-    }
 }
 
 test "SH-97 admission and pre-effect assertion products" {

@@ -20,6 +20,15 @@ fn tag(comptime T: type) u8 {
     return if (@hasDecl(T, "wire_tag")) T.wire_tag else 1;
 }
 const settings_fields = .{ "workspace", "workspace_key", "provider", "codec", "model", "instructions_id", "tool_set_id", "loaded_tool_set_id", "permission_mode", "output_schema_id", "compaction_trigger", "output_reservation", "reasoning_effort", "label", "app_tool_set_id", "app_lane", "compaction_instructions_id", "metadata_id", "discover_mcp", "follow_defaults" };
+const not_inherited = .{ "revision", "next_position", "created_at", "parent_ref", "previous_reasoning_effort" };
+comptime {
+    @setEvalBranchQuota(10_000);
+    for (std.meta.fieldNames(saved.CurrentConfiguration)) |field| {
+        var listed = 0;
+        for (settings_fields ++ not_inherited) |name| listed += @intFromBool(std.mem.eql(u8, name, field));
+        if (listed != 1) @compileError(field ++ " goes once in settings_fields, or in not_inherited if a child doesn't get it");
+    }
+}
 
 fn put(writer: *std.Io.Writer, value: anytype) !void {
     const T = @TypeOf(value);

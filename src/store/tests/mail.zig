@@ -2283,6 +2283,30 @@ test "store.mysql cross home overlapping lists release markers before a visitor 
     try std.testing.expect(!db.isFenced());
 }
 
+test "store.mysql overlapping lists without attached units wait for each other" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    _ = try testing.configureTestSessionHomedOn(&db, 0, 2, "list-one");
+    const total = try settledSessionCount(&db);
+    for (0..50) |_| {
+        var listings: [2]Listing = @splat(.{ .db = &db, .disconnected = false });
+        {
+            const other = try std.Thread.spawn(.{}, Listing.run, .{&listings[1]});
+            defer other.join();
+            Listing.run(&listings[0]);
+        }
+        for (&listings) |*listing| {
+            try listing.result;
+            try std.testing.expectEqual(@min(total, Listing.lists.session_list_page_size), listing.rows);
+        }
+        for (db.lanes()) |*lane| try std.testing.expect(lane.unit == null and !lane.snapshotHeld());
+    }
+}
+
 test "store.mysql cross home list of a damaged row leaves that chat out and keeps the Store open" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     for ([_]bool{ false, true }) |archived| {

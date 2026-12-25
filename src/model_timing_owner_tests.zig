@@ -204,13 +204,15 @@ test "model resolution owner captures timings for success failure interruption s
                 try std.testing.expectEqual(@as(usize, 1), page.count);
                 const call = page.items[0].value.model_call;
                 const raced = observation == .during_capture or observation == .after_capture;
-                const recaptured = raced and case.rerun;
-                try std.testing.expectEqual(if (phase == .replacement_prelaunch or observation == .prelaunch) @as(?u64, null) else if (recaptured) @as(u64, 28) else 23, call.latency_ms);
-                try std.testing.expectEqual(if (phase == .replacement_prelaunch) @as(?u64, null) else if (observation == .response) @as(?u64, 5) else if (recaptured) @as(?u64, 28) else null, call.first_event_ms);
+                try std.testing.expectEqual(if (phase == .replacement_prelaunch or observation == .prelaunch) @as(?u64, null) else 23, call.latency_ms);
+                try std.testing.expectEqual(if (phase == .replacement_prelaunch) @as(?u64, null) else if (observation == .response) @as(?u64, 5) else null, call.first_event_ms);
                 try std.testing.expectEqual(@as(u64, if (phase == .replacement_prelaunch) 2 else 1), call.attempts);
                 if (call.first_event_ms) |first| try std.testing.expect(first <= (call.latency_ms orelse return error.MissingSend));
                 try std.testing.expectEqual(@as(usize, if (raced) 1 else 0), Clock.callbacks);
-                try std.testing.expectEqual(@as(usize, if (case.rerun) 2 else 1) * @as(usize, if (phase == .backoff_attached) 2 else 1), capture.reads);
+                const settlement: usize = if (case.rerun) 2 else 1;
+                const retrying: usize = if (phase == .backoff_attached or phase == .backoff_retired) settlement else 0;
+                const ending: usize = if (phase == .backoff_retired) 0 else if (outcome == .success or outcome == .failure) settlement else 1;
+                try std.testing.expectEqual(retrying + ending, capture.reads);
                 if (raced) try std.testing.expectEqual(@as(?u64, 28), transfer.timing.?.firstEventMs());
                 const expected_status = switch (outcome) {
                     .success => "answer",
