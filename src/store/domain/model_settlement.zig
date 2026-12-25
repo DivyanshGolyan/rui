@@ -453,13 +453,9 @@ pub const SettleFailure = struct {
         return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .refusal;
-    pub const Scratch = struct {
-        floor: history_floor_domain.FloorSearch,
-        report: [failure_report.json.max_bytes]u8,
-    };
     pub const Input = struct {
         entry: *const store_core.Entry,
-        scratch: *Scratch,
+        floor: *history_floor_domain.FloorSearch,
         prepared: ?*const history_floor_domain.Prepared = null,
         io: std.Io,
         binding: AttemptBinding,
@@ -498,8 +494,8 @@ pub const SettleFailure = struct {
                 const row = try currentAttempt(&t.facts, binding);
                 if (t.settling() != .context_overflow) return t.settle(r, false);
                 if (row.compaction) {
-                    t.input.scratch.floor = .{ .operation = binding.operation_id, .entry = t.input.entry, .prepared = t.input.prepared };
-                    t.reads = .{ .floor = &t.input.scratch.floor };
+                    t.input.floor.* = .{ .operation = binding.operation_id, .entry = t.input.entry, .prepared = t.input.prepared };
+                    t.reads = .{ .floor = t.input.floor };
                     t.reads.floor.start(r);
                     return .{ .round = .floor };
                 }
@@ -533,7 +529,7 @@ pub const SettleFailure = struct {
         const row = try currentAttempt(&t.facts, binding);
         const session = row.session;
         if (row.retry_waiting) return error.StaleAttemptBinding;
-        const report = failure_report.json.encode(failure.report(), &t.input.scratch.report);
+        const report = failure_report.json.encode(failure.report(), t.input.entry.lane.reportScratch([failure_report.json.max_bytes]u8));
         var retry_due_ms: ?u64 = null;
         switch (try t.settling().settle(code, .{
             .attempt_ordinal = binding.attempt_ordinal,
