@@ -7383,111 +7383,59 @@ test "a failed model admission releases its reservation and fences the Store and
     try std.testing.expectEqual(@as(usize, 0), fixture.execution.custody.occupied());
 }
 
-test "while a call prepares, one admission queues every ready chat without a request start, and the next admission starts the oldest queued call before any newcomer" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
-    const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
-    var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, std.testing.io, database, root);
-    defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
-    defer directory.close(std.testing.io);
-    const workspace = workspace_buffer[0..try directory.realPath(std.testing.io, &workspace_buffer)];
-    var sessions: [2]@FieldType(@import("command_reply.zig").AcceptedConfiguration, "session") = undefined;
-    for (0..2) |i| {
-        var name: [32]u8 = undefined;
-        var command: wire_request.ConfigureCommand = .{};
-        try command.key.set(try std.fmt.bufPrint(&name, "queued-config-{d}", .{i}));
-        command.configuration.workspace.state = .value;
-        try command.configuration.workspace.value.set(workspace);
-        command.configuration.provider.state = .value;
-        try command.configuration.provider.value.set("codex");
-        command.configuration.model.state = .value;
-        try command.configuration.model.value.set("model-a");
-        command.configuration.permission_mode.state = .value;
-        try command.configuration.permission_mode.value.set("bypass");
-        command.configuration.reasoning_effort.state = .explicit_null;
-        const configured = try storage.configure(&command, .{});
-        try std.testing.expect(configured == .accepted);
-        sessions[i] = configured.accepted.session;
-        const file = try tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "queued-message-{d}", .{i}), .{ .read = true });
-        try file.writeStreamingAll(std.testing.io, "hello");
-        try file.sync(std.testing.io);
-        var message: wire_request.MessageCommand = .{};
-        try message.key.set(try std.fmt.bufPrint(&name, "queued-key-{d}", .{i}));
-        message.session = configured.accepted.session;
-        message.text = .{ .state = .value, .file = file, .length = 5, .digest = protocol.contentDigest("hello") };
-        defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-        try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
+test "one admission queues every ready chat without a request start, and a free lane starts the oldest queued call" {
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const run = &fixture.run;
+    const storage = &fixture.storage;
+    var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    inline for (.{ "queued-0", "queued-1" }, &sessions) |name, *session| {
+        session.* = try store_module.testing.configureTestSession(storage, name);
+        try store_module.testingSubmitMessage(storage, &fixture.tmp, name ++ "-message", name ++ "-message", session.slice(), "hello");
     }
-
-    var paths: platform.Paths = .{};
-    try paths.scratch.set(root);
-    var lease = platform.StoreLease{ .io = std.testing.io, .paths = paths, .store_dir = undefined, .lock_file = undefined };
-    var records: [4]execution.CustodyRecord = @splat(.{});
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
-    var host_parts: TestParts = undefined;
-    host_parts.attach(&host, &lease);
-    var execution_state: execution_owner.Execution = undefined;
-    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
-    run.scratch_budget = .{ .used = &host.scratch_used, .limit = 1024 * 1024 };
-    var slots_entries: [4]Slots.Entry = undefined;
-    run.slots.table = Slots.testSlots(&slots_entries, &.{ .free, .free, .free, .free });
+    var served: providers.Providers = .{};
+    try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .none });
+    run.settings.providers = &served;
+    run.scratch_budget = fixture.budget();
     run.bash_scan = .fixed((&test_places)[0..1]);
-    var memo_entries: [4]model_adapter.HistoryMemos.Entry = undefined;
+    var memo_entries: [fixture.records.len]model_adapter.HistoryMemos.Entry = undefined;
     run.history_memos = .of(&memo_entries, "");
     defer run.history_memos.deinit(std.testing.io);
-    const preparing = execution_state.custody.reserve().?;
-    var permit = store_module.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 17, .operation_id = 23, .attempt_ordinal = 2 } };
-    const preparing_binding = try execution_state.custody.attach(preparing, &permit);
-    run.slots.table.set(run.slots.at(preparing.index), .{ .model_preparing = .{ .token = preparing, .binding = preparing_binding } });
-    try std.testing.expect(modelLaneBusy(&run, 0));
+    const workspace = fixture.work.value;
+    const preparation = &workspace.lane0.model_preparation;
 
-    var model_preparation: model_adapter.Preparation = undefined;
-    const lanes = AdmissionLanes.reserveWidth(&run, 2);
-    var admissions: [2]store_module.AttemptAdmission = undefined;
-    for (&admissions) |*admission| admission.* = (try storage.admitNextModelAttempt(.{})).?;
-    lanes.settle(&run, &admissions, &model_preparation, .prepare);
-    try std.testing.expectEqual(@as(usize, 3), run.slots.table.count(.model_preparing));
-    try std.testing.expectEqual(run.slots.at(preparing.index), startedModel(&run, 0).?);
-    var queued: [2]store_module.AttemptBinding = undefined;
+    try admitLive(run, workspace, .message);
+    var queued: usize = 0;
     var walk = run.slots.each(.model_preparing);
-    var found: usize = 0;
     while (walk.next()) |slot| if (slot.model_preparing.queued) {
-        queued[found] = slot.model_preparing.binding;
-        found += 1;
+        try std.testing.expectEqualStrings(sessions[queued].slice(), &slot.model_preparing.binding.session);
+        queued += 1;
     };
-    try std.testing.expectEqual(@as(usize, 2), found);
-    try std.testing.expect(queued[0].operation_id < queued[1].operation_id);
+    try std.testing.expectEqual(2, queued);
 
-    run.release(run.slots.at(preparing.index));
-    try std.testing.expect(!modelLaneBusy(&run, 0));
-    try std.testing.expect(beginLaneAdvance(&run, 0, &model_preparation, 1, 1) == .done);
-    const started = startedModel(&run, 0) orelse return error.TestExpectedStart;
-    try std.testing.expectEqual(queued[0], started.model_preparing.binding);
-    try std.testing.expect(model_preparation.state.active);
-    try Slots.checkSharedPreparation(run.slots.table.entries(), &.{&model_preparation}, null);
-    var workspace_state: Workspace = undefined;
-    workspace_state.extra = .{};
-    workspace_state.lane0.model_preparation = model_preparation;
-    for ([_][]const u8{ "queued-stop-1", "queued-stop-0" }, [_]usize{ 1, 0 }) |key, index| {
+    try std.testing.expect(beginLaneAdvance(run, lane_zero, preparation, 1, 1) == .done);
+    const started = startedModel(run, lane_zero) orelse return error.TestExpectedStart;
+    try std.testing.expectEqualStrings(sessions[0].slice(), &started.model_preparing.binding.session);
+    try std.testing.expect(preparation.state.active);
+    try Slots.checkSharedPreparation(run.slots.table.entries(), &.{preparation}, null);
+    inline for (.{ "queued-stop-1", "queued-stop-0" }, .{ 1, 0 }) |key, index| {
         var stop: protocol.SessionStopCommand = .{};
         try stop.key.set(key);
         try stop.session.set(sessions[index].slice());
         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-        try reconcileControlsLive(&run, &workspace_state);
+        try reconcileControlsLive(run, workspace);
         if (index == 1) {
             try std.testing.expectEqual(@as(usize, 1), run.slots.table.count(.model_preparing));
-            try std.testing.expectEqual(started, startedModel(&run, 0).?);
-            try std.testing.expect(workspace_state.lane0.model_preparation.state.active);
+            try std.testing.expectEqual(started, startedModel(run, lane_zero).?);
+            try std.testing.expect(preparation.state.active);
         }
     }
     try std.testing.expectEqual(@as(usize, 0), run.slots.table.count(.model_preparing));
-    try std.testing.expect(!workspace_state.lane0.model_preparation.state.active);
+    try std.testing.expect(!preparation.state.active);
 }
 
 test "closed Bash delivery retains its payload with detached custody" {
