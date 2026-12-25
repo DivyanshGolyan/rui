@@ -539,20 +539,40 @@ test "a MySQL upgrade interrupted during index removal resumes from its saved fo
     }
 }
 
-test "a MySQL upgrade interrupted after any statement of a column drop finishes it" {
+test "a MySQL upgrade interrupted after any statement of steps 186 and 187 finishes them" {
     if (!try mysql_testing.available()) return error.SkipZigTest;
-    for ([_]u32{ 186, 187 }) |drops_from| {
-        const step = schema.migrations[drops_from - schema.migration_baseline];
-        for (0..step.mysql.len) |ran| {
+    for ([_]u32{ 186, 187 }) |from| {
+        const step = schema.migrations[from - schema.migration_baseline];
+        for (0..step.mysql.len + 1) |ran| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = drops_from });
+            var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = from });
             defer built.deinit();
             for (step.mysql[0..ran]) |statement| try built.exec(statement);
             try built.upgrade();
             try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
+            try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
         }
     }
+}
+
+test "a revision saved with codec options is still refused after the unread schema drop" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |damaged| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_core.Store = undefined;
+                var built = try build(std.testing.io, case.engine, &tmp, &.{ .format = 186 });
+                if (damaged) try built.exec("UPDATE session_revision SET codec_options=x'00'");
+                try upgradeAndOpen(case, &storage, &tmp, &built);
+                defer storage.close() catch unreachable;
+                const revisions = try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{});
+                try std.testing.expect(revisions > 0);
+                try std.testing.expectEqual(if (damaged) revisions else 0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE codec='unsupported'", .{}));
+            }
+        }
+    }.run);
 }
 
 test "a Store built at every format from the baseline to the current one upgrades to a current Store" {
