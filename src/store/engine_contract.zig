@@ -2404,9 +2404,13 @@ fn unitWithinBudget(outer: *const RoundMeter, point: EntryPoint, request: lane_u
     try std.testing.expect(try unit.submit(request));
     while (!unit.advance()) unit.awaitForTesting();
     const result = unit.completion();
+    try stopWithinBudget(&meter, point);
+    return result;
+}
+
+fn stopWithinBudget(meter: *RoundMeter, point: EntryPoint) !void {
     try meter.stop(point);
     if (meter.checked) try std.testing.expectEqual(roundBudget(if (meter.storage.kind() == .sqlite) .sqlite else .mysql, point), meter.measured.get(point).?.rounds);
-    return result;
 }
 
 fn failedResponseOnLoan(outer: *const RoundMeter, session: []const u8, attempt: store_core.AttemptBinding) !store_core.AttemptBinding {
@@ -2426,7 +2430,7 @@ fn failedResponseOnLoan(outer: *const RoundMeter, session: []const u8, attempt: 
     meter.start();
     try std.testing.expect(unit.receive(false));
     while (!unit.advance()) unit.awaitForTesting();
-    try meter.stop(.failedResponseBinding);
+    try stopWithinBudget(&meter, .failedResponseBinding);
     return (try request.collect()).report.?;
 }
 
