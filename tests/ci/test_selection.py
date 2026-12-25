@@ -34,7 +34,7 @@ AVAILABLE = set(build_files.steps())
 
 
 CODE_UNITS = frozenset({
-    "caller_errors.TrustedPending", "comments", "conflict_alert", "deep_modules_allowance", "docs_only",
+    "astra_review", "caller_errors.TrustedPending", "comments", "conflict_alert", "deep_modules_allowance", "docs_only",
     "flake_sources.FlakeSourcesTest", "fresh_candidate", "historical_upgrade_artifact", "mac_runner",
     "release_under_test", "screens_cleanup", "sparse_checkouts", "typescript_policy",
 })
