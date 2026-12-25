@@ -43,6 +43,7 @@ pub const Start = struct {
     format: u32,
     sql: FormatSql = FormatSql.neutral(""),
     baseline_rows: bool = true,
+    kept_constraints: bool = false,
 };
 
 pub const Built = struct {
@@ -103,6 +104,8 @@ pub const Built = struct {
     }
 };
 
+const constraint_drop_step = 99;
+
 fn stepsBelow(format: u32) []const schema.Migration {
     std.debug.assert(format >= schema.migration_baseline and format <= schema.schema_version);
     return schema.migrations[0 .. format - schema.migration_baseline];
@@ -110,6 +113,7 @@ fn stepsBelow(format: u32) []const schema.Migration {
 
 pub fn build(io: std.Io, engine: Engine, tmp: *std.testing.TmpDir, start: *const Start) !Built {
     if (start.format < schema.migration_baseline or start.format > schema.schema_version) return error.StartFormatOutOfRange;
+    if (start.kept_constraints and (engine == .mysql or start.format <= constraint_drop_step)) return error.StartFormatOutOfRange;
     var built: Built = .{
         .io = io,
         .engine = engine,
@@ -152,7 +156,10 @@ fn buildSqlite(built: *Built, start: *const Start) !void {
         try sqlite.exec(database, std.fmt.comptimePrint("PRAGMA application_id={d};PRAGMA user_version={d}", .{ schema.application_id, schema.migration_baseline }));
         try insertBaselineMeta(database, built.root());
         if (start.baseline_rows) try sqlite.exec(database, store_testing.baseline_rows);
-        for (stepsBelow(start.format)) |step| try schema.applySqliteStep(database, step);
+        for (stepsBelow(start.format)) |step| {
+            if (start.kept_constraints and step.from == constraint_drop_step) continue;
+            try schema.applySqliteStep(database, step);
+        }
         try setSqliteFormat(database, start.format);
         try sqlite.exec(database, "COMMIT");
     }
@@ -383,6 +390,24 @@ test "schema 165 migrates only missing ending effects in sender position order" 
     }.run);
 }
 
+test "the imported owner step keeps a tool record's app policy" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const forms: []const bool = if (case.engine == .sqlite) &.{ false, true } else &.{false};
+            for (forms) |kept_constraints| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_core.Store = undefined;
+                try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 112, .kept_constraints = kept_constraints, .sql = FormatSql.neutral(
+                    "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1)",
+                ) });
+                defer storage.close() catch unreachable;
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000", .{}));
+            }
+        }
+    }.run);
+}
+
 test "format 106 preserves bound and queued Messages and replays the queued receipt" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -516,13 +541,14 @@ test "a MySQL upgrade interrupted during index removal resumes from its saved fo
 
 test "a Store built at every format from the baseline to the current one upgrades to a current Store" {
     const io = std.testing.io;
-    {
+    inline for (.{ schema.Form.plain, schema.Form.strict }) |form| {
         var seed_tmp = std.testing.tmpDir(.{});
         defer seed_tmp.cleanup();
-        var seed = try build(io, .sqlite, &seed_tmp, &.{ .format = schema.migration_baseline });
+        const first = if (form == .plain) schema.migration_baseline else constraint_drop_step + 1;
+        var seed = try build(io, .sqlite, &seed_tmp, &.{ .format = first, .kept_constraints = form == .strict });
         defer seed.deinit();
         try sqlite.exec(seed.raw.?, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
-        var format: u32 = schema.migration_baseline;
+        var format: u32 = first;
         while (format <= schema.schema_version) : (format += 1) {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -531,6 +557,7 @@ test "a Store built at every format from the baseline to the current one upgrade
             try std.testing.expectEqual(format, try built.storedFormat());
             try built.upgrade();
             try schema.openExisting(io, built.raw.?, built.root(), null, null);
+            try schema.validateObjects(built.raw.?, form, true);
             try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
             if (format < schema.schema_version) try nextSqliteHistory(&seed, format);
         }
