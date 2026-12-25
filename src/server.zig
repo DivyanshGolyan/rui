@@ -1547,6 +1547,10 @@ const StartupMigration = struct {
 };
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
+
+fn testIntake(host: *Fixture, replies: *Replies) Intake {
+    return Intake.parts(server_replies.testing_parts.sharedOf(host), server_replies.testing_parts.factsOf(host), host.limits.client_send_buffer_bytes, replies);
+}
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
 
 fn attemptStartup(root: []const u8, interface: ?[]const u8, kind: platform.Kind, tuning: Tuning) !void {
@@ -2159,11 +2163,10 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     };
     host_parts.attachWithWake(&host, &lease, wake[1]);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 0 }, &.{});
     host.retention = &retention;
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-    var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+    var intake = testIntake(&host, &replies);
     intake.wake = wake;
     defer intake.polls.deinit(host.allocator);
     defer intake.exchanges.deinit(host.allocator);
@@ -2421,7 +2424,7 @@ test "inline skills binding under heap exhaustion answers 503 without key admiss
         var oom_offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
         failing = .init(std.testing.allocator, .{ .fail_index = fail_index });
         host.allocator = failing.allocator();
-        var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+        var replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
         const result = Replies.submitMessage(&replies, &command, &oom_offer, null);
         host.allocator = std.testing.allocator;
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
@@ -2431,8 +2434,8 @@ test "inline skills binding under heap exhaustion answers 503 without key admiss
     }
     try std.testing.expect(fail_index > 2);
     try std.testing.expect(try storage.commandExists(command.key.slice()));
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-    var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
+    var intake = testIntake(&host, &replies);
     const accepted_at = nowNs(std.testing.io);
     var exchange = Intake.Exchange{ .owner = &intake, .fd = -1, .accepted_at_ns = accepted_at, .deadline = @as(i128, accepted_at) + 10 * std.time.ns_per_s };
     defer if (exchange.reply) |reply| {
@@ -2444,20 +2447,20 @@ test "inline skills binding under heap exhaustion answers 503 without key admiss
     defer std.testing.allocator.free(sent);
     try std.testing.expect(std.mem.startsWith(u8, sent, "HTTP/1.1 503 "));
     host.allocator = failing.allocator();
-    replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
     try std.testing.expectError(error.OutOfMemory, Replies.readSkillSuggestions(&replies, std.testing.allocator, .{ .session = configured.accepted.session.slice() }, ""));
     host.allocator = std.testing.allocator;
     try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
-    replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
     try std.testing.expectError(error.OutOfMemory, Replies.readSkillSuggestions(&replies, failing.allocator(), .{ .session = configured.accepted.session.slice() }, ""));
     try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
-    replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
     var preview = try Replies.readSkillSuggestions(&replies, std.testing.allocator, .{ .session = configured.accepted.session.slice() }, "");
     defer preview.deinit(std.testing.allocator);
     try std.testing.expectEqual(@import("skill_suggestions.zig").capacity, preview.entries.len);
     try std.testing.expectEqual(entries.len, preview.total);
     var retry_offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
-    replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
     const accepted = try Replies.submitMessage(&replies, &command, &retry_offer, null);
     try std.testing.expect(accepted == .accepted and accepted.accepted.replayed);
     try std.testing.expectEqual(@as(u64, text.len), accepted.accepted.content.text.length);
@@ -2471,7 +2474,7 @@ test "inline skills binding under heap exhaustion answers 503 without key admiss
     while (true) : (fail_index += 1) {
         failing = .init(std.testing.allocator, .{ .fail_index = fail_index });
         host.allocator = failing.allocator();
-        replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+        replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
         const result = Replies.submitConfigure(&replies, &reload, null);
         host.allocator = std.testing.allocator;
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
@@ -2484,7 +2487,7 @@ test "inline skills binding under heap exhaustion answers 503 without key admiss
     }
     try std.testing.expect(fail_index > 2);
     try store_module.testingFailReadsOf(&storage, "session");
-    replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
     try std.testing.expectError(error.CanonicalStoreFailure, Replies.readSkillSuggestions(&replies, std.testing.allocator, .{ .session = configured.accepted.session.slice() }, ""));
     try std.testing.expect(storage.isFenced() and !host.lifecycle.launchAllowed());
 }
@@ -2512,9 +2515,8 @@ test "discovery identity exhaustion cannot start a new error delivery budget" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-    var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+    var test_owner = testIntake(&host, &replies);
     test_owner.requests.store(std.math.maxInt(u64), .release);
     const exchange = try host.allocator.create(Intake.Exchange);
     exchange.* = .{ .owner = &test_owner, .fd = sockets[0], .accepted_at_ns = 0, .deadline = 10 * std.time.ns_per_s };
@@ -2735,9 +2737,8 @@ test "retired reserved exchanges cannot block their successors while workers are
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, undefined);
             var execution_state: execution_owner.Execution = undefined;
-            execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-            var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-            var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+            var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+            var intake = testIntake(&host, &replies);
             defer intake.exchanges.deinit(host.allocator);
             defer for (intake.exchanges.items) |exchange| {
                 std.debug.assert(exchange.destroy());
@@ -2812,11 +2813,10 @@ test "disconnected reserved peers release classification while half-closed peers
                 var host_parts: TestParts = undefined;
                 host_parts.attach(&host, &lease);
                 var execution_state: execution_owner.Execution = undefined;
-                execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
                 var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
                 host.retention = &retention;
-                var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-                var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+                var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+                var intake = testIntake(&host, &replies);
                 defer intake.exchanges.deinit(host.allocator);
                 defer for (intake.exchanges.items) |exchange| std.debug.assert(exchange.destroy());
                 const places: usize = if (std.mem.eql(u8, path, "host-info")) 1 else 2;
@@ -2879,9 +2879,8 @@ test "file-free retirement releases intake places before acceptance with occupie
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, undefined);
             var execution_state: execution_owner.Execution = undefined;
-            execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-            var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-            var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+            var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+            var intake = testIntake(&host, &replies);
             defer intake.exchanges.deinit(host.allocator);
             defer for (intake.exchanges.items) |exchange| {
                 std.debug.assert(exchange.destroy());
@@ -2930,8 +2929,7 @@ test "intake teardown releases healthy peers before retrying retained scratch" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
     var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), null, &replies);
     intake.wake = try Intake.openIntakeWake();
     {
@@ -2967,9 +2965,8 @@ test "retired ordinary capture still consumes its intake classification and reso
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, &lease);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-        var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-        var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+        var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+        var intake = testIntake(&host, &replies);
         defer intake.exchanges.deinit(host.allocator);
         defer {
             for (intake.exchanges.items) |exchange| {
@@ -3052,9 +3049,8 @@ test "shutdown fences every unhanded route while preserving request and reply cu
     host.instance = @splat(17);
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-    var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+    var test_owner = testIntake(&host, &replies);
     var exchange = Intake.Exchange{ .owner = &test_owner, .fd = -1, .accepted_at_ns = 0, .deadline = 0 };
     const State = @TypeOf(exchange.state);
     for (std.enums.values(Route)) |route| {
@@ -3074,7 +3070,7 @@ test "shutdown fences every unhanded route while preserving request and reply cu
     exchange.retireUnhanded();
     try std.testing.expectEqual(.retired, exchange.state);
 
-    var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var intake = testIntake(&host, &replies);
     defer intake.exchanges.deinit(std.testing.allocator);
     for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
     try intake.exchanges.append(std.testing.allocator, &exchange);
@@ -3152,9 +3148,8 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     const wake = try Intake.openIntakeWake();
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
     var intake: Intake = undefined;
     intake.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies, wake, intake_worker_stack_bytes) catch |err| {
         for (wake) |fd| _ = std.c.close(fd);
@@ -3246,10 +3241,9 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     var host_parts: TestParts = undefined;
                     host_parts.attach(&host, &lease);
                     var execution_state: execution_owner.Execution = undefined;
-                    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
                     _ = host.lifecycle.advance(.stopping);
-                    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-                    var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+                    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+                    var intake = testIntake(&host, &replies);
                     var startup_lifetime: StartupLifetime = .{ .lifetime = lifetime, .deadline_armed = .init(true) };
                     intake.lifetime = &startup_lifetime;
                     for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
@@ -3405,10 +3399,9 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         var host_parts: TestParts = undefined;
         host_parts.attachWithWake(&host, &lease, wake[1]);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
         var retention = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
         host.retention = &retention;
-        var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+        var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
         var intake: Intake = undefined;
         intake.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies, wake, std.Thread.SpawnConfig.default_stack_size) catch |err| {
             for (wake) |fd| _ = std.c.close(fd);
@@ -3532,11 +3525,10 @@ test "readable ingress cannot cross its header or body deadline" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
     host.retention = &retention;
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-    var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+    var test_owner = testIntake(&host, &replies);
     for ([_]Route{ .host_stop, .host_info }) |route| {
         for ([_]bool{ false, true }) |body_only| {
             for ([_]i96{ -1, 0, 1 }) |offset| {
@@ -3605,11 +3597,10 @@ test "ingress resumes its peer wait after local capture completion" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
     host.retention = &retention;
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-    var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+    var test_owner = testIntake(&host, &replies);
     var sockets: [2]c_int = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
     defer _ = std.c.close(sockets[1]);
@@ -3624,7 +3615,7 @@ test "ingress resumes its peer wait after local capture completion" {
     exchange.* = .{ .owner = &test_owner, .fd = sockets[0], .accepted_at_ns = std.time.ns_per_s, .deadline = 10 * std.time.ns_per_s };
     defer std.debug.assert(exchange.destroy());
 
-    var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var intake = testIntake(&host, &replies);
     defer intake.exchanges.deinit(std.testing.allocator);
     for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
     try intake.exchanges.append(std.testing.allocator, exchange);
@@ -3659,11 +3650,10 @@ test "a Message's environment header and entries are checked before admission" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
     host.retention = &retention;
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-    var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+    var test_owner = testIntake(&host, &replies);
     const request = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"k7m2qx\",\"text\":{\"state\":\"value\",\"value\":\"x\"}}";
     const Case = struct { route: []const u8 = "message", header: []const u8, entries: []const u8 = "", record: bool = true, result: anyerror!?[]const u8 };
     for ([_]Case{
@@ -3747,9 +3737,8 @@ test "only a fresh Message changes its Session's environment; a replay or a reje
     const Send = struct {
         fn message(owner: *Fixture, key: []const u8, to: []const u8, entries: []const u8) !void {
             var helper_execution: execution_owner.Execution = undefined;
-            helper_execution.init(&.{}, null, owner.lifecycle, &owner.scratch_used, null);
-            var replies = Replies.init(server_replies.testing_parts.sharedOf(owner), server_replies.testing_parts.factsOf(owner), &helper_execution);
-            var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(owner), server_replies.testing_parts.factsOf(owner), owner.limits.client_send_buffer_bytes, &replies);
+            var replies = server_replies.testing_parts.startReplies(owner, &helper_execution);
+            var test_owner = testIntake(owner, &replies);
             var request_buffer: [512]u8 = undefined;
             const request = try std.fmt.bufPrint(&request_buffer, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"{s}\",\"session\":\"{s}\",\"text\":{{\"state\":\"value\",\"value\":\"x\"}}}}", .{ key, to });
             var sockets: [2]c_int = undefined;
@@ -3811,9 +3800,8 @@ test "exchange retirement retains failed ingress cleanup through retry" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-    var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+    var test_owner = testIntake(&host, &replies);
     const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"peer\",\"text\":{\"state\":\"value\",\"value\":\"";
     const payload = @as([8192]u8, @splat('x'));
     const suffix = "\"}}";
@@ -3850,7 +3838,7 @@ test "exchange retirement retains failed ingress cleanup through retry" {
             try std.testing.expectError(error.AccessDenied, ingress.finish());
         }
 
-        var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+        var intake = testIntake(&host, &replies);
         defer intake.exchanges.deinit(std.testing.allocator);
         for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
         try intake.exchanges.append(std.testing.allocator, exchange);
@@ -3943,7 +3931,6 @@ test "creation receipt survives dropped and failed reply allocation" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     const request = try std.testing.allocator.create(wire_request.Request);
     defer std.testing.allocator.destroy(request);
     request.* = .{ .configure = try store_module.testingCompleteConfiguration("receipt-allocation", "", root, "model-a") };
@@ -3951,7 +3938,7 @@ test "creation receipt survives dropped and failed reply allocation" {
     var header = Header{ .route = .configure, .content_length = 0 };
     var receipt_failure = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     host.allocator = receipt_failure.allocator();
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
     var reply: Reply = undefined;
     reply.init(std.testing.io, std.testing.allocator, null);
     defer reply.deinit();
@@ -3962,7 +3949,7 @@ test "creation receipt survives dropped and failed reply allocation" {
     host.allocator = accounting.allocator();
     var output_failure = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     reply.deinit();
-    replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
     reply.init(std.testing.io, output_failure.allocator(), null);
     try prepareTest(&replies, &reply, header, request, null, null);
     try std.testing.expect(reply.next(0) == .retire);
@@ -4060,11 +4047,10 @@ test "inline skills suggestions answer heap exhaustion as busy, not a catalog re
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
     host.retention = &retention;
-    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-    var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
+    var test_owner = testIntake(&host, &replies);
     var request_buffer: [512]u8 = undefined;
     const request = try std.fmt.bufPrint(&request_buffer, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"skill_suggestions\",\"store\":\"s\",\"workspace\":\"{s}\",\"prefix\":\"\"}}", .{root});
     var fail_index: usize = 0;
@@ -4084,13 +4070,13 @@ test "inline skills suggestions answer heap exhaustion as busy, not a catalog re
         const reply = try exchange.ensureReply();
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
         host.allocator = failing.allocator();
-        replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-        test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+        replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
+        test_owner = testIntake(&host, &replies);
         exchange.apply(.prepare);
         exchange.prepare() catch |err| exchange.fail(err);
         host.allocator = std.testing.allocator;
-        replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-        test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+        replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
+        test_owner = testIntake(&host, &replies);
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
         const status = reply.header[0..reply.header_length];
         if (!failing.has_induced_failure) {
@@ -4178,9 +4164,8 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
     const exchangeRead = struct {
         fn run(serving: *Fixture, allocator: std.mem.Allocator, read: Read) !Answer {
             var helper_execution: execution_owner.Execution = undefined;
-            helper_execution.init(&.{}, null, serving.lifecycle, &serving.scratch_used, null);
-            var replies = Replies.init(server_replies.testing_parts.sharedOf(serving), server_replies.testing_parts.factsOf(serving), &helper_execution);
-            var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(serving), server_replies.testing_parts.factsOf(serving), serving.limits.client_send_buffer_bytes, &replies);
+            var replies = server_replies.testing_parts.startReplies(serving, &helper_execution);
+            var test_owner = testIntake(serving, &replies);
             var sockets: [2]c_int = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
             defer _ = std.c.close(sockets[1]);
@@ -4293,9 +4278,8 @@ test "INS-11 public part content windows" {
     const exchange = struct {
         fn run(serving: *Fixture, allocator: std.mem.Allocator, path: []const u8, body: []const u8) !Answer {
             var helper_execution: execution_owner.Execution = undefined;
-            helper_execution.init(&.{}, null, serving.lifecycle, &serving.scratch_used, null);
-            var replies = Replies.init(server_replies.testing_parts.sharedOf(serving), server_replies.testing_parts.factsOf(serving), &helper_execution);
-            var test_owner = Intake.parts(server_replies.testing_parts.sharedOf(serving), server_replies.testing_parts.factsOf(serving), serving.limits.client_send_buffer_bytes, &replies);
+            var replies = server_replies.testing_parts.startReplies(serving, &helper_execution);
+            var test_owner = testIntake(serving, &replies);
             var sockets: [2]c_int = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
             defer _ = std.c.close(sockets[1]);
@@ -5309,8 +5293,7 @@ test "SH-65 Host wire admits image bytes in order and preserves refusal identity
             var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
             defer offer.deinit(std.testing.allocator);
             var helper_execution: execution_owner.Execution = undefined;
-            helper_execution.init(&.{}, null, owner.lifecycle, &owner.scratch_used, null);
-            var replies = Replies.init(server_replies.testing_parts.sharedOf(owner), server_replies.testing_parts.factsOf(owner), &helper_execution);
+            var replies = server_replies.testing_parts.startReplies(owner, &helper_execution);
             var reply: Reply = undefined;
             reply.init(std.testing.io, std.testing.allocator, null);
             defer reply.deinit();
@@ -5494,7 +5477,7 @@ const LaneMessageTest = struct {
         parts.attach(&host, &lease);
         var execution_state: execution_owner.Execution = undefined;
         execution_state.init(&.{}, null, &parts.lifecycle, &host.scratch_used, null);
-        var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+        var replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
         replies.serveStore();
         var wake = try Wake.init();
         defer wake.deinit();
