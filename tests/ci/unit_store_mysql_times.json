@@ -184,7 +184,6 @@
   "store.queue.test.the holder runs queued writes in order, and hands the Store to anything else": 0.000714,
   "store.queue.test.writes queued behind the holder share one batch and hear it fail together": 0.003977,
   "store.round_order.test.SH-97 admission and pre-effect assertion products": 0.000557,
-  "store.round_order.test.SH-97 ending decisions for admitted combinations": 0.0001,
   "store.round_order.test.SH-97 round ordering and budget over all declarations": 0.000168,
   "store.round_order.test.SH-97 transaction boundary and admitted states": 0.0001,
   "store.rsql.test.@after is one comparison for one key column, and a row value for more": 0.0001,
