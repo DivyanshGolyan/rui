@@ -1364,9 +1364,9 @@ test "creating captured Messages reuse matching configuration content" {
                     const saved = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key='matching-message'", .{});
                     const input = if (compound) try store_testing.queryU64(&storage, "SELECT part_content_id FROM content_part WHERE content_id=?1 AND ordinal=0", .{saved}) else saved;
                     const configured = if (field == .output_schema)
-                        try store_testing.queryU64(&storage, "SELECT output_schema_content_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{reply.accepted.session.slice()})
+                        try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT output_schema_content_id FROM head_settings session WHERE session_ref=?1", .{reply.accepted.session.slice()})
                     else
-                        try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{reply.accepted.session.slice()});
+                        try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT instructions_content_id FROM head_settings session WHERE session_ref=?1", .{reply.accepted.session.slice()});
                     try std.testing.expectEqual(input, configured);
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND byte_length=?2 AND private=0", .{ store_testing.Blob{ .bytes = &protocol.contentDigest(text) }, text.len }));
                 }

@@ -1848,8 +1848,8 @@ test "a tool whose description and schema a database team deleted is offered wit
             const session = try configureTestSession(&storage, "gone-tool");
             try submitTestMessage(&storage, &tmp, "gone-tool-one", "gone-tool-one", session.slice(), "question");
             const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const description = try store_testing.queryU64(&storage, "SELECT tool.description_content_id FROM " ++ store_testing.head_settings ++ " s JOIN tool_set_member member ON member.tool_set_id=s.tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE s.session_ref=?1 AND member.ordinal=0", .{session.slice()});
-            const schema = try store_testing.queryU64(&storage, "SELECT tool.input_schema_content_id FROM " ++ store_testing.head_settings ++ " s JOIN tool_set_member member ON member.tool_set_id=s.tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE s.session_ref=?1 AND member.ordinal=0", .{session.slice()});
+            const description = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT tool.description_content_id FROM head_settings s JOIN tool_set_member member ON member.tool_set_id=s.tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE s.session_ref=?1 AND member.ordinal=0", .{session.slice()});
+            const schema = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT tool.input_schema_content_id FROM head_settings s JOIN tool_set_member member ON member.tool_set_id=s.tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE s.session_ref=?1 AND member.ordinal=0", .{session.slice()});
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (?1,?2)", .{ description, schema });
             var view: TestingPage = undefined;
             view.open(&storage, attempt);

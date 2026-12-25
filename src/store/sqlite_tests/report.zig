@@ -125,7 +125,7 @@ test "canonical report and Action read failures damage their Session, and dispat
     try testingStore(&report_store, &report_tmp, std.testing.io);
     defer report_store.close() catch unreachable;
     const allocated_session_0 = try configureTestSession(&report_store, "report-corrupt-config");
-    const instructions = try store_testing.sqlite_only.queryU64(&report_store, "SELECT instructions_content_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{allocated_session_0.slice()});
+    const instructions = try store_testing.sqlite_only.queryU64(&report_store, store_testing.head_settings ++ "SELECT instructions_content_id FROM head_settings session WHERE session_ref=?1", .{allocated_session_0.slice()});
     try store_testing.sqlite_only.exec(&report_store, "UPDATE content SET private=1 WHERE content_id=?1", .{instructions});
     var report_root: [protocol.max_store_bytes]u8 = undefined;
     const report_root_length = try report_tmp.dir.realPath(std.testing.io, &report_root);

@@ -40,7 +40,7 @@ fn count(storage: *Store, session: []const u8, comptime table: []const u8) !u64 
 }
 
 fn loaded(storage: *Store, session: []const u8, name: []const u8) !bool {
-    return 1 == try testing.queryU64(storage, "SELECT count(*) FROM " ++ testing.head_settings ++ " s JOIN tool_set_member m ON m.tool_set_id=" ++ testing.offeredSetSql("s") ++ " " ++
+    return 1 == try testing.queryU64(storage, testing.head_settings ++ "SELECT count(*) FROM head_settings s JOIN tool_set_member m ON m.tool_set_id=" ++ testing.offeredSetSql("s") ++ " " ++
         "JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name=?2", .{ session, name });
 }
 
@@ -93,7 +93,7 @@ test "find_tools loads saved name and description matches once in one revision a
             try std.testing.expectEqual(revisions + 1, try count(&storage, session.slice(), "session_revision"));
             try std.testing.expectEqual(changes + 1, try count(&storage, session.slice(), "session_change"));
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND revision=2 AND field='loaded_tools'", .{session.slice()}));
-            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(DISTINCT loaded_tool_set_id) FROM " ++ testing.head_settings ++ " session WHERE session_ref=?1 OR session_ref=?2", .{ session.slice(), donor.slice() }));
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, testing.head_settings ++ "SELECT count(DISTINCT loaded_tool_set_id) FROM head_settings session WHERE session_ref=?1 OR session_ref=?2", .{ session.slice(), donor.slice() }));
             const names = try result(&storage, session, alloc);
             try std.testing.expect(std.mem.indexOf(u8, names, "bash") != null and std.mem.indexOf(u8, names, "read_transcript") != null);
             try settleSearch(&storage, alloc, &input, .{});
@@ -154,7 +154,7 @@ test "find_tools no match and bad words resolve without revisions then equality 
             try std.testing.expect(std.mem.indexOf(u8, try result(&storage, session, alloc), "words") != null);
             const input = try call(&storage, &tmp, session.slice(), "{\"words\":\"bash\"}", "find-equality", alloc);
             try settleSearch(&storage, alloc, &input, .{});
-            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM " ++ testing.head_settings ++ " session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL AND revision=2", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, testing.head_settings ++ "SELECT count(*) FROM head_settings session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL AND revision=2", .{session.slice()}));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);

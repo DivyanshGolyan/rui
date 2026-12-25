@@ -1011,7 +1011,7 @@ test "loaded tools select saved records even after the Host tool set changes or 
             const first = (try storage.configure(&create, .{})).accepted.session;
             try create.key.set("loaded-records-second");
             const second = (try storage.configure(&create, .{})).accepted.session;
-            const saved_record = try store_testing.queryU64(&storage, "SELECT t.tool_record_id FROM " ++ store_testing.head_settings ++ " s JOIN tool_set_member m ON m.tool_set_id=s.tool_set_id " ++
+            const saved_record = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT t.tool_record_id FROM head_settings s JOIN tool_set_member m ON m.tool_set_id=s.tool_set_id " ++
                 "JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name='fetch_page'", .{first.slice()});
 
             const fetch_index = original.find("fetch_page").?;
@@ -1026,12 +1026,12 @@ test "loaded tools select saved records even after the Host tool set changes or 
             update.session = first;
             update.configuration.loaded_tools = try .of(&.{ "fetch_page", "find_tools" });
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            const loaded_record = try store_testing.queryU64(&storage, "SELECT t.tool_record_id FROM " ++ store_testing.head_settings ++ " s JOIN tool_set_member m ON m.tool_set_id=s.loaded_tool_set_id " ++
+            const loaded_record = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT t.tool_record_id FROM head_settings s JOIN tool_set_member m ON m.tool_set_id=s.loaded_tool_set_id " ++
                 "JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name='fetch_page'", .{first.slice()});
             try std.testing.expectEqual(saved_record, loaded_record);
             var expected_detail: tool_set_domain.SelectionDetail = .{};
             const expected_loaded = tool_set_domain.Selection.of(&original, &update.configuration.loaded_tools, &expected_detail).?;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " s JOIN tool_set saved ON saved.tool_set_id=s.loaded_tool_set_id WHERE s.session_ref=?1 AND saved.digest=?2", .{ first.slice(), store_testing.Blob{ .bytes = &expected_loaded.digest } }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings s JOIN tool_set saved ON saved.tool_set_id=s.loaded_tool_set_id WHERE s.session_ref=?1 AND saved.digest=?2", .{ first.slice(), store_testing.Blob{ .bytes = &expected_loaded.digest } }));
 
             var removed_records: [records.len - 1]tool_defs.Record = undefined;
             @memcpy(removed_records[0..fetch_index], records[0..fetch_index]);
@@ -1043,7 +1043,7 @@ test "loaded tools select saved records even after the Host tool set changes or 
             try update.key.set("loaded-records-removed");
             update.session = second;
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(DISTINCT loaded_tool_set_id) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1 OR session_ref=?2", .{ first.slice(), second.slice() }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(DISTINCT loaded_tool_set_id) FROM head_settings session WHERE session_ref=?1 OR session_ref=?2", .{ first.slice(), second.slice() }));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
@@ -1398,7 +1398,7 @@ test "explicit native and preset restrictions survive reopen and resumed model r
                     const resumed = try storage.inspectSessionForTesting(session.slice());
                     try std.testing.expectEqual(@as(u64, 2), resumed.revision);
                     try expectToolSetNames(&storage, resumed.tool_set_id, selection.allowed);
-                    const loaded_id = try store_testing.queryU64(&storage, "SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{session.slice()});
+                    const loaded_id = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM head_settings session WHERE session_ref=?1", .{session.slice()});
                     try expectToolSetNames(&storage, loaded_id, selection.loaded);
                     try std.testing.expectEqualStrings("ask", resumed.permission_mode.slice());
                 }

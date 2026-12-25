@@ -943,11 +943,11 @@ fn rawExec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (storage.kind() == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
 }
 
-pub const head_settings = "(SELECT s.session_ref,s.parent_ref,r.revision,r.model,r.instructions_content_id,r.tool_set_id,r.loaded_tool_set_id,r.permission_mode,r.output_schema_content_id,r.compaction_trigger,r.output_reservation,r.reasoning_effort,r.app_tool_set_id " ++
-    "FROM session s JOIN session_revision r ON r.session_ref=s.session_ref AND r.revision=s.revision)";
+pub const head_settings = "WITH head_settings AS (SELECT s.session_ref,s.parent_ref,r.revision,r.model,r.instructions_content_id,r.tool_set_id,r.loaded_tool_set_id,r.permission_mode,r.output_schema_content_id,r.compaction_trigger,r.output_reservation,r.reasoning_effort,r.app_tool_set_id " ++
+    "FROM session s JOIN session_revision r ON r.session_ref=s.session_ref AND r.revision=s.revision) ";
 
 pub fn setLoadedToolsForTesting(storage: *Store, session: []const u8, source: []const u8) !void {
-    const set = try queryU64(storage, "SELECT tool_set_id FROM " ++ head_settings ++ " session WHERE session_ref=?1", .{source});
+    const set = try queryU64(storage, head_settings ++ "SELECT tool_set_id FROM head_settings session WHERE session_ref=?1", .{source});
     try exec(storage, "UPDATE session_revision SET loaded_tool_set_id=?1 WHERE session_ref=?2", .{ set, session });
 }
 

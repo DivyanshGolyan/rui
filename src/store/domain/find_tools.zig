@@ -17,9 +17,16 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 
 const settings = rsql.Read(.{
-    .sql = "SELECT s.revision,head.tool_set_id,head.loaded_tool_set_id,s.discover_mcp," ++ tool_set.modeSql("s") ++ " AS tool_mode FROM session s" ++ rsql.headRevisionSql("s", "head") ++ "WHERE s.session_ref=?1",
+    .sql = "SELECT revision,discover_mcp," ++ tool_set.modeSql("s") ++ " AS tool_mode FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive, discover_mcp: ?bool, tool_mode: u64 },
+    .Row = struct { revision: rsql.Positive, discover_mcp: ?bool, tool_mode: u64 },
+    .cardinality = .one,
+});
+
+const held_sets = rsql.Read(.{
+    .sql = "SELECT tool_set_id,loaded_tool_set_id FROM session_revision WHERE session_ref=?1 ORDER BY revision DESC LIMIT 1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive },
     .cardinality = .one,
 });
 
@@ -160,6 +167,7 @@ pub const FindTools = struct {
     key: []const u8 = &.{},
     facts: action.core_facts.Result = undefined,
     current: settings.Result = undefined,
+    held: held_sets.Result = undefined,
     catalog: host_catalog.Result = undefined,
     matches: *Matches = undefined,
     pending: *Candidates = undefined,
@@ -208,6 +216,7 @@ pub const FindTools = struct {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (found.stopped) return .{ .done = false };
         r.read(settings, .{ .session = &found.session.ref }, &t.current);
+        r.read(held_sets, .{ .session = &found.session.ref }, &t.held);
         r.read(host_catalog, .{}, &t.catalog);
         return .{ .round = .settings };
     }
@@ -218,11 +227,11 @@ pub const FindTools = struct {
     }
 
     fn configured(t: *const FindTools) u64 {
-        return t.current.tool_set_id.get();
+        return t.held.tool_set_id.get();
     }
 
     fn loadedIntent(t: *const FindTools) ?u64 {
-        return if (t.current.loaded_tool_set_id) |id| id.get() else null;
+        return if (t.held.loaded_tool_set_id) |id| id.get() else null;
     }
 
     noinline fn offer(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
