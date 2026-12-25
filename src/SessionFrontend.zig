@@ -5608,6 +5608,7 @@ test "a read lost to the Host's transport or its fence loses the Host and keeps 
         held.self.revealActivity(key);
         try held.read(.{ .reveal = .{ .key = (try held.self.nextRead(.allow_margin)).?.reveal } }, Worker.fenced);
         try std.testing.expectEqual(Landing.unavailable, landing(&held.self, null));
+        try std.testing.expect(try rowWith(held, "Activity target unavailable.") == null);
     }
     const held = try HeldFrontend.create();
     defer held.destroy();
