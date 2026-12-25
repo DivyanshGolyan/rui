@@ -1478,7 +1478,7 @@ pub fn Plan(comptime T: type) type {
 }
 
 pub fn applyGroup(lane: *store_core.Lane, comptime T: type, ready: []const T.Input, answers: []Plan(T).Answer, options: Plan(T).Options) !Selection {
-    const entry = try store_core.enterTransition(T, lane, .fromControl(options.faults.control_trace));
+    const entry = try store_core.enterFixture(lane, .fromControl(options.faults.control_trace));
     defer entry.release();
     return entry.finish(error{}, Plan(T).run(&entry, ready, answers, options));
 }
