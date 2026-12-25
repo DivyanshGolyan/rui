@@ -24,30 +24,32 @@ ALLOWED = {
 }
 STAMPS = {'created_at', 'updated_at'}
 FIX = 'Drop it from src/store/catalog.zig in a new format step, or read it in a shipped statement.'
-ASSIGNMENT = re.compile(r'(?<![\w.])(\w+)=((?:(?!,\s*\w+=).)*)', re.S)
+ASSIGNMENT = re.compile(r'(?<![\w.])(\w+)\s*=\s*((?:(?!,\s*\w+\s*=).)*)', re.S)
 
 
-def unread_itself(assigned):
+def unread_itself(assigned, own):
     column, value = assigned[1], assigned[2]
     if '(SELECT' not in value:
-        value = re.sub(rf'(?<![\w.]){column}\b', 'NULL', value)
+        value = re.sub(rf'(?<![\w.])(?:{own}\.)?{column}\b', 'NULL', value)
     return f'{column}={value}'
 
 
 def inventory(rui, tests):
     marked = re.findall(rb'rui-growth\x1f([^\x00\x1c]*)\x1c([^\x00\x1c]+)\x1c', tests)
-    held = b'\0'.join(re.findall(rb'(?:DELETE|INSERT|REPLACE|SELECT|UPDATE|WITH) [^\x00]*', rui)) + b'\0'
+    released, tested = (set(re.findall(rb'(?:DELETE|INSERT|REPLACE|SELECT|UPDATE|WITH) [^\x00\x1c]*', binary)) for binary in (rui, tests))
+    held = b'\0'.join(released) + b'\0'
     shipped = sorted({sql.decode() for text, sql in marked if text and sql + b'\0' in held})
     mysql, sqlite = sorted({sql.decode() for text, sql in marked if not text}, key=lambda ddl: ' STRICT' in ddl)
-    return sqlite, mysql, shipped
+    return sqlite, mysql, shipped, sorted(sql.decode(errors='replace') for sql in released - tested)
 
 
-def findings(ddl, shipped, elsewhere=frozenset()):
+def findings(ddl, shipped, elsewhere=frozenset(), untested=()):
     db = sqlite3.connect(':memory:', cached_statements=0)
     db.executescript(ddl)
     for name in ('rui_served', 'rui_admits', 'rui_catalog_provider'):
         db.create_function(name, -1, lambda *args: 1, deterministic=True)
     reads, tables_read, used = set(), set(), set()
+    tables = [row[1] for row in db.execute('PRAGMA main.table_list')]
 
     def authorize(action, table, column, *_):
         if action == sqlite3.SQLITE_READ:
@@ -56,22 +58,24 @@ def findings(ddl, shipped, elsewhere=frozenset()):
                 tables_read.add(table)
         return sqlite3.SQLITE_OK
 
-    for sql in shipped:
+    for number, sql in enumerate((*shipped, *untested)):
         written = re.match(r'(?:DELETE FROM|UPDATE(?: OR \w+)?) (\w+)', sql)
         own = written and written[1]
         sql = re.sub(r'\bSET\b.*?(?=\bWHERE\b|\bFROM\b|\bRETURNING\b|$)',
-                     lambda clause: ASSIGNMENT.sub(unread_itself, clause[0]), sql, flags=re.S)
-        numbered = [int(number) for number in re.findall(r'\?(\d+)', sql)]
+                     lambda clause: ASSIGNMENT.sub(lambda assigned: unread_itself(assigned, own), clause[0]), sql, flags=re.S)
+        numbered = [int(digits) for digits in re.findall(r'\?(\d+)', sql)]
         db.set_authorizer(authorize)
         try:
             plan = db.execute('EXPLAIN QUERY PLAN ' + sql, [None] * max(numbered, default=sql.count('?'))).fetchall()
-        except sqlite3.OperationalError as error:
+        except sqlite3.Error as error:
             missing = re.search(r'(?:no such table: |has no column named |no such column: )(?:\w+\.)?(\w+)', str(error))
-            if not missing or missing[1] not in elsewhere:
+            if number < len(shipped) and (not missing or missing[1] not in elsewhere):
                 raise
             continue
         finally:
             db.set_authorizer(None)
+        reads |= {(table, column.strip()) for names in re.findall(r'USING\s*\(([\w, ]+)\)', sql) for column in names.split(',')
+                  for table in tables if re.search(rf'\b{table}\b', sql)}
         used.update(name for row in plan for name in re.findall(r'INDEX (\w+)', row[-1]))
 
     found = {}
@@ -81,9 +85,9 @@ def findings(ddl, shipped, elsewhere=frozenset()):
         keys = set()
         for _, index, unique, *_ in db.execute(f'PRAGMA index_list({table})').fetchall():
             columns = {row[2] for row in db.execute(f'PRAGMA index_info({index})')}
-            if unique or index in used:
+            if unique:
                 keys |= columns
-            elif not columns <= STAMPS:
+            elif index not in used and not columns <= STAMPS:
                 found[f'index {index}'] = f'no shipped statement uses index {index} on {table}. {FIX}'
         if table not in tables_read:
             found[f'table {table}'] = f'no shipped statement reads table {table}. {FIX}'
@@ -110,9 +114,9 @@ def errors(found, allowed):
 
 def main(rui, tests):
     rui, tests = Path(rui).read_bytes(), Path(tests).read_bytes()
-    ddl, mysql_ddl, shipped = inventory(rui, tests)
+    ddl, mysql_ddl, shipped, untested = inventory(rui, tests)
     mysql_only = objects(mysql_ddl) - objects(ddl)
-    found = findings(ddl, shipped, {re.split(r'[ .]', name)[-1] for name in mysql_only})
+    found = findings(ddl, shipped, {re.split(r'[ .]', name)[-1] for name in mysql_only}, untested)
     for name in sorted(mysql_only):
         if f"table {name.partition('.')[0]}" not in mysql_only - {name}:
             found[name] = f'MySQL-only {name} is outside this SQLite check; list it in ALLOWED with what reads it'

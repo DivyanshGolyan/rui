@@ -23,15 +23,35 @@ class UnreadSchemaTest(unittest.TestCase):
         self.assertEqual(set(findings(DDL, (*SHIPPED, 'SELECT spare FROM turn WHERE spare=?1',
                                             'SELECT line FROM log'))), set())
 
+    def test_how_a_column_is_read(self):
+        ddl = 'CREATE TABLE t(id INTEGER PRIMARY KEY,k,n);CREATE TABLE u(id INTEGER PRIMARY KEY,n);CREATE INDEX by_k ON t(k,n);'
+        reads = 'SELECT id FROM t WHERE k=?1', 'SELECT id FROM u'
+        for sql, unread in (
+            ('UPDATE t SET n=n+1', {'t.n', 'u.n'}),
+            ('UPDATE t SET n = n + 1 , k = 2', {'t.n', 'u.n'}),
+            ('UPDATE t SET n=t.n+1', {'t.n', 'u.n'}),
+            ('UPDATE t SET n=u.n+1 FROM u WHERE u.id=t.id', {'t.n'}),
+            ('UPDATE t SET k=n', {'u.n'}),
+            ('SELECT t.id FROM t JOIN u USING(n)', set()),
+            ('SELECT t.id FROM t JOIN u ON t.n=u.n', set()),
+            ('SELECT id FROM t WHERE k=?1 ORDER BY n', {'u.n'}),
+        ):
+            with self.subTest(sql):
+                self.assertEqual(set(findings(ddl, (*reads, sql))), unread)
+
     def test_message_names_the_column_and_fix_and_a_stale_entry_fails(self):
         unread, stale = errors(findings(DDL, (*SHIPPED, 'SELECT line FROM log')), {'index turn_spare': 'x', 'turn.code': 'x'})
         self.assertIn('reads column turn.spare. Drop it from src/store/catalog.zig', unread)
         self.assertIn('Remove turn.code from ALLOWED', stale)
 
     def test_only_statements_the_shipped_binary_holds_count(self):
-        tests = b''.join(b'rui-growth\x1f' + text + b'\x1c' + sql + b'\x1c' for text, sql in (
+        tests = b''.join(b'rui-growth\x1f' + text + b'\x1c' + sql + b'\x1c\0' for text, sql in (
             (b'a', b'SELECT 1'), (b'b', b'SELECT 2'), (b'', b'x STRICT'), (b'', b'y ENGINE=InnoDB')))
-        self.assertEqual(inventory(b'SELECT 1\0', tests), ('x STRICT', 'y ENGINE=InnoDB', ['SELECT 1']))
+        self.assertEqual(inventory(b'SELECT 1\0SELECT 3\0', tests), ('x STRICT', 'y ENGINE=InnoDB', ['SELECT 1'], ['SELECT 3']))
+
+    def test_a_statement_only_the_release_holds_counts_when_sqlite_can_read_it(self):
+        untested = 'SELECT spare FROM turn WHERE spare=?1', 'SELECT line FROM'
+        self.assertEqual(set(findings(DDL, SHIPPED, untested=untested)), {'table log'})
 
     def test_mysql_objects(self):
         found = objects(DDL + 'CREATE INDEX turn_updated_at ON turn(updated_at);')
