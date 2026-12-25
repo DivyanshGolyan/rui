@@ -196,6 +196,7 @@ pub const ReadPage = struct {
 };
 
 pub const RepairPage = struct {
+    pub const answers_damaged = true;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .derived = .{.always} });
     pub const round_budget = 2;
@@ -204,7 +205,7 @@ pub const RepairPage = struct {
     pub const begin: ?rounds.At = .derived;
     pub const Input = struct { selected: []const rsql.SessionHead, derived: *Scratch };
     pub const Result = void;
-    pub const Ordinary = error{ CorruptStore, ValueRefused };
+    pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};
     pub const Declined = error{};
 

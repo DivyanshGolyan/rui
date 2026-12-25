@@ -26,7 +26,7 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     for ([_]bool{ false, true }) |authorized| {
         var after: u64 = 0;
         var seen: u64 = 0;
-        while (retireOne(self, .{ .after = after, .authorized = authorized, .seen = &seen }) catch |err| if (seen != after and damaged(action.RetireOne, err)) true else return err) after = seen;
+        while (retireOne(self, .{ .after = after, .authorized = authorized, .seen = &seen }) catch |err| if (seen != after and err == error.SessionDamaged) true else return err) after = seen;
     }
     for (self.lanes()) |*lane| try self.queue().run(store_core.Lane.releaseOpeningMemory, lane, .{});
 }
@@ -52,18 +52,14 @@ pub fn deriveHeads(self: *Store) !void {
             const heads = page.selectHome(lane.index, @intCast(lanes.len), &selected);
             if (heads.len == 0) continue;
             deriveSelected(self, lane, heads, &derived) catch |err| {
-                if (!damaged(head_derivation.RepairPage, err)) return err;
+                if (err != error.SessionDamaged) return err;
                 for (0..heads.len) |at| deriveSelected(self, lane, heads[at..][0..1], &derived) catch |alone|
-                    if (!damaged(head_derivation.RepairPage, alone)) return alone;
+                    if (alone != error.SessionDamaged) return alone;
             };
         }
         after = page.after() orelse return;
         checked = &after;
     }
-}
-
-fn damaged(comptime T: type, err: anyerror) bool {
-    return store_core.Ordinary.contains(T.Ordinary, err);
 }
 
 pub fn readPage(self: *Store, after: []const u8, page: *head_derivation.Page) !void {

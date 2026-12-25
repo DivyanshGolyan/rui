@@ -142,20 +142,22 @@ test "retired tools fail before dispatch, keep approvals and never replay interr
 }
 
 test "a damaged chat with a retired tool neither stops the Store opening nor keeps a healthy chat's tool from retiring" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    const damaged = try settleCall(&storage, &tmp, .github_pr_watch, "damaged-watch", "bypass");
-    _ = try settleCall(&storage, &tmp, .github_pr_watch, "healthy-watch", "bypass");
-    const healthy_action = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
-    try store_testing.sqlite_only.restoreLegacyPullRequestWatch(&storage);
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET workspace_key=0 WHERE session_ref=?1", .{damaged.slice()});
-    try storage.close();
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    try expectResolution(&storage, healthy_action, "failed", "This tool was removed.");
+    for ([_][:0]const u8{ "UPDATE session SET workspace_key=0 WHERE session_ref=?1", "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1" }) |damage| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+        const damaged = try settleCall(&storage, &tmp, .github_pr_watch, "damaged-watch", "bypass");
+        _ = try settleCall(&storage, &tmp, .github_pr_watch, "healthy-watch", "bypass");
+        const healthy_action = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
+        try store_testing.sqlite_only.restoreLegacyPullRequestWatch(&storage);
+        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
+        try store_testing.sqlite_only.exec(&storage, damage, .{damaged.slice()});
+        try storage.close();
+        try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        try expectResolution(&storage, healthy_action, "failed", "This tool was removed.");
+    }
 }
 
 test "a call whose name content is gone is never selected, and settles and recovers without a runner's wording" {

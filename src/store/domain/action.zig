@@ -1746,6 +1746,7 @@ const RetiredChoice = struct {
 };
 
 pub const RetireOne = struct {
+    pub const answers_damaged = true;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
@@ -1754,7 +1755,7 @@ pub const RetireOne = struct {
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { after: u64, authorized: bool, seen: *u64 };
     pub const Result = transition.Routed(bool);
-    pub const Ordinary = error{ CorruptStore, ValueRefused };
+    pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};
     pub const Declined = error{};
 
