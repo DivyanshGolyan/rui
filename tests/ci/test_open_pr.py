@@ -69,7 +69,7 @@ class OpenPrTest(unittest.TestCase):
                     else:
                         self.assertEqual(result, 0)
                         self.assertEqual("Requested Codex review" in stdout.getvalue(), codex)
-                        self.assertEqual("rui session start --model gpt-6.3-astra" in stdout.getvalue(), not codex)
+                        self.assertEqual("python3 tests/ci/astra_review.py 9" in stdout.getvalue(), not codex)
                         self.assertEqual("open_pr.py ready" in stdout.getvalue(), codex and draft)
 
     def test_a_second_fix_for_an_active_red_is_refused_until_the_first_goes_quiet(self):
