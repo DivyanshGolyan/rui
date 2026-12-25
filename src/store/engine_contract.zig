@@ -1530,7 +1530,7 @@ fn sh104_model_fact_effort_masks_are_format_defined(case: *store_testing.Case) !
         try storage.saveModelFacts(&.{.{ .id = "effort", .context_window = null, .efforts = .initOne(effort[0]), .provider = "test" }}, null, null);
         try std.testing.expectEqual(@as(u8, effort[1]), (try storage.modelFact(.{ .provider = "test", .id = "effort" })).?.efforts);
     }
-    const insert = "INSERT INTO model_fact(model_id,context_window,efforts,openai_listed,generation) VALUES(?1,NULL,?2,0,1)";
+    const insert = "INSERT INTO provider_model_fact(provider,model_id,generation,context_window,efforts) VALUES('test',?1,1,NULL,?2)";
     const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.StatementFailed;
     try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "below", @as(i64, -1) }));
     try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "above", @as(i64, 128) }));
@@ -2961,7 +2961,6 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     }, .{
         .session = imported.accepted.session.slice(),
         .step = .{ .import_id = step.import_id, .ordinal = 1 },
-        .dropped_reasoning = 0,
     });
     meter.start();
     try std.testing.expect(try replies.keep(storage.resolveImportedCall(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 1 }, "import-call", .{ .succeeded = .{ .text = "notes" } }, .{})) == .resolved);
@@ -2972,7 +2971,6 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try store_testing.settleImportedAnswerForTesting(&storage, &tmp, headed, "budget-import-summary", &.{.{ .encoded = "earlier", .decoded = "earlier" }}, .{
         .session = imported.accepted.session.slice(),
         .step = .{ .import_id = step.import_id, .ordinal = 2 },
-        .dropped_reasoning = 0,
     });
     meter.start();
     try std.testing.expectEqual(@import("domain/history_import.zig").SealAnswer.sealed, try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 3, .{})));

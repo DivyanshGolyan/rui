@@ -83,7 +83,7 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
             opened = (try storage.openImportedOperation(bad.slice(), step, set, .{})).opened;
         }
         const imported_calls = [_]tests.TestingCall{.{ .item_id = "item", .name = "read_file", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
-        const item: @import("../domain/model_settlement.zig").ImportedItem = .{ .session = bad.slice(), .step = step, .dropped_reasoning = 0 };
+        const item: @import("../domain/model_settlement.zig").ImportedItem = .{ .session = bad.slice(), .step = step };
         if (kind == .import_call) try tests.settleImportedCallsForTesting(&storage, &tmp, opened, "imported-calls", &imported_calls, item);
         var sender: @import("../domain/action.zig").ActionAttemptBinding = undefined;
         if (kind == .delivery) {
@@ -431,7 +431,7 @@ test "persisted settings survive reopen and a corrupt canonical provider damages
     try std.testing.expectError(error.SessionDamaged, testSettings(&view));
     view.close();
     try store_testing.sqlite_only.exec(&storage, "UPDATE session_revision SET provider='codex' WHERE session_ref=?1", .{created_session_0.slice()});
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT codec='openai-responses/2' AND codec_options IS NULL FROM session_revision WHERE session_ref=?1 AND revision=1", .{created_session_0.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT codec='openai-responses/2' FROM session_revision WHERE session_ref=?1 AND revision=1", .{created_session_0.slice()}));
     for ([_][:0]const u8{
         "UPDATE session SET provider='Codex' WHERE session_ref=?1",
         "UPDATE session_revision SET provider='9codex' WHERE session_ref=?1",
@@ -439,7 +439,6 @@ test "persisted settings survive reopen and a corrupt canonical provider damages
         "UPDATE session SET provider='' WHERE session_ref=?1",
         "UPDATE session SET provider='abcdefghijklmnopq' WHERE session_ref=?1",
         "UPDATE session_revision SET codec='' WHERE session_ref=?1",
-        "UPDATE session_revision SET codec_options=x'' WHERE session_ref=?1",
     }) |fault| try std.testing.expectError(error.StatementFailed, store_testing.sqliteExec(storage.sqliteDatabase(), fault, .{created_session_0.slice()}));
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
@@ -453,7 +452,6 @@ test "a Session pinned to a codec this Host cannot build reads as a damaged Sess
     for ([_]?[:0]const u8{
         null,
         "UPDATE session_revision SET codec='unknown-codec/1' WHERE session_ref=?1",
-        "UPDATE session_revision SET codec_options=x'00' WHERE session_ref=?1",
     }) |fault| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -461,7 +459,7 @@ test "a Session pinned to a codec this Host cannot build reads as a damaged Sess
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         const session = try configureTestSession(&storage, "config");
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT codec='openai-responses/2' AND codec_options IS NULL FROM session_revision WHERE session_ref=?1 AND revision=1", .{session.slice()}));
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT codec='openai-responses/2' FROM session_revision WHERE session_ref=?1 AND revision=1", .{session.slice()}));
         try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "text");
         const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         if (fault) |sql| try store_testing.sqliteExec(storage.sqliteDatabase(), sql, .{session.slice()});

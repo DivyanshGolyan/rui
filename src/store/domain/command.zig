@@ -802,7 +802,7 @@ pub const SubmitMessage = struct {
         t.answer = .{ .accepted = true };
         if (t.supersession) |pending| try pending.save(r, t.head);
         const admission_id = try admitPerson(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer, skillTotals(t.input.captured), sized);
-        if (t.input.import_step) |own| own.queueAdvance(r, t.head, .{ .operation = null });
+        if (t.input.import_step) |own| own.queueAdvance(r, t.head, null);
         t.later = .{ .skills = .of(admission_id, &t.head, boundOf(t.input.captured)) };
         t.admission_id = admission_id;
         return t.saveSkills(r);
@@ -2115,7 +2115,7 @@ pub const Configure = struct {
         const command = t.input.command;
         t.state.answer = .{ .accepted = true, .revision = applied.revision, .created = command.session.len == 0 };
         try configuration_domain.queueConfiguredCommand(r, applied, command.key.slice(), .configure, &t.state.digest, applied.instructions_id, applied.output_schema_id, &t.state.answer);
-        if (t.input.import_step) |own| own.queueAdvance(r, applied.head, .{ .operation = null });
+        if (t.input.import_step) |own| own.queueAdvance(r, applied.head, null);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }

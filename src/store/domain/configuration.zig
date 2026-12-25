@@ -716,7 +716,7 @@ fn insertSession(a: anytype, head: rsql.SessionHead, creation: *const Creation, 
 }
 
 const insert_state = rsql.Write(.{
-    .sql = "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail,effort_binding,offer_key,offer_set) VALUES(@session(?1),1,1,0,0,0,?2,0,?3,?4)",
+    .sql = "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,open_action_count,detail,effort_binding,offer_key,offer_set) VALUES(@session(?1),1,0,0,0,?2,0,?3,?4)",
     .Args = struct { session: rsql.SessionHead, detail: []const u8, offer_key: u64, offer_set: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -768,11 +768,10 @@ pub const update_session_sql = update_session.sql;
 const insert_revision = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO session_revision(session_ref,revision,command_key,workspace,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,app_tool_set_id," ++
-        "permission_mode,output_schema_content_id,provider,codec,codec_options,compaction_trigger,output_reservation,reasoning_effort,label,effort_source_revision," ++
+        "permission_mode,output_schema_content_id,provider,codec,compaction_trigger,output_reservation,reasoning_effort,label,effort_source_revision," ++
         "compaction_instructions_content_id,metadata_content_id,changed_fields,change_position,changed_at) " ++
         "SELECT session_ref,revision,?2,workspace,model,instructions_content_id,?3,tool_set_id,loaded_tool_set_id,app_tool_set_id,permission_mode,output_schema_content_id,provider," ++
         "CASE WHEN ?5 IS NULL THEN (SELECT prior.codec FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) ELSE ?5 END," ++
-        "CASE WHEN ?5 IS NULL THEN (SELECT prior.codec_options FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) END," ++
         "compaction_trigger,output_reservation,reasoning_effort,label,CASE WHEN revision=1 OR ?4 THEN revision ELSE (SELECT prior.effort_source_revision FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) END," ++
         "CASE WHEN ?6 THEN ?7 ELSE (SELECT prior.compaction_instructions_content_id FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) END," ++
         "CASE WHEN ?6 THEN ?8 ELSE (SELECT prior.metadata_content_id FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) END," ++

@@ -204,7 +204,7 @@ pub const HeadChange = struct {
 
     fn SetHead(comptime Row: type, comptime extra: []const u8) type {
         return rsql.Write(.{
-            .sql = "UPDATE session_state SET state_version=state_version+1,next_position=r.following_position,detail=r.state_detail," ++
+            .sql = "UPDATE session_state SET next_position=r.following_position,detail=r.state_detail," ++
                 "open_turn_id=r.turn_id,open_call_id=r.call_id,open_action_count=r.action_count,turn_continues=r.continues,queue_first=nullif(r.queued,0)," ++
                 "history_entry_bytes=history_entry_bytes+r.entry_bytes,history_entry_parts=history_entry_parts+r.entry_parts,history_item_bytes=history_item_bytes+r.item_bytes," ++
                 "history_result_bytes=history_result_bytes+r.result_bytes,history_result_parts=history_result_parts+r.result_parts," ++
@@ -327,7 +327,7 @@ pub const HeadChange = struct {
 };
 
 const record_state = rsql.Write(.{
-    .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
+    .sql = "UPDATE session_state SET next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
         "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,turn_continues=CASE WHEN ?6 THEN ?9 ELSE turn_continues END,effort_binding=CASE WHEN ?10 THEN ?11 ELSE effort_binding END,effort_revision=CASE WHEN ?10 THEN ?12 ELSE effort_revision END," ++
         "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END," ++

@@ -28,10 +28,10 @@ INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id
 ('d8mv7p','/home/user/rui-pr6d','codex','model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,1,1,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'d8mv7p'),
 ('brhkcj','/home/user/rui-pr6d','codex','model-a',1,2,0,NULL,1,NULL,NULL,NULL,NULL,1793781720,2,2,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'brhkcj'),
 ('rhvzwc','/home/user/rui-pr6d','codex','model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,3,3,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'rhvzwc');
-INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,context,history_entry_bytes,history_item_bytes) VALUES
-('d8mv7p',1,6,0,0,0,json_object('usage',json_object('position',4,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a')),5,19),
-('brhkcj',1,6,2,0,2,json_object('usage',json_object('position',5,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a')),7,177),
-('rhvzwc',1,2,0,0,0,NULL,0,0);
+INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,open_action_count,context,history_entry_bytes,history_item_bytes) VALUES
+('d8mv7p',6,0,0,0,json_object('usage',json_object('position',4,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a')),5,19),
+('brhkcj',6,2,0,2,json_object('usage',json_object('position',5,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a')),7,177),
+('rhvzwc',2,0,0,0,NULL,0,0);
 INSERT INTO command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,turn_id,operation_id,action_id,decision,session_ref,selected_turn_id,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) VALUES
 ('fixture-answer-config',1,'d8mv7p',X'da30d53055d72b570beed083a96a9fbff59605a11f6606d8c06009c43a705489',NULL,NULL,1,'',1,1,1,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
 ('fixture-answer-key',2,'d8mv7p',X'f1c556d56340cf43f947a5c7efa143b121b78165d59292dc801d9331b8e7206a',2,NULL,1,'',0,0,2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
@@ -65,8 +65,6 @@ INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_posi
 (1,0,'d8mv7p',4,2,5,1,X'39dbe3cba52908fdb3610df812d007a7fc134eea8803b34a97e9aa229d815fae',0,0,4,1,NULL,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
 (2,0,'brhkcj',4,3,NULL,1,X'0fdadc71d7984bbccd4a62ba37f7193aa30afb66119760165a70058d4aea629d',0,0,7,0,NULL,0,0,9,10,11,'Run first command',NULL,X'0400000000000000a0fbca0ae84c22252231e4bffa4714809c6d0949720b266767b8fce2aae5055706000000000000005e2ab58aab1f361a7463d83515ae4f2519f54468f5dbc37e1a30c35f7b6defed4100000000000000f1a4d9bc3bf8c59e61a8111bc926dbd19ecd2adb95e7879a75e598dc0876b115',NULL,NULL,NULL,1),
 (2,1,'brhkcj',5,3,NULL,1,X'f9102a092552727d93c8e12e9a1a876ff1935a88476f27d45f0af576e99c4ce5',0,0,8,0,NULL,0,1,9,12,13,'Run second command',NULL,X'0400000000000000a0fbca0ae84c22252231e4bffa4714809c6d0949720b266767b8fce2aae5055706000000000000002424a1124da95105ad0cae02f8974290bcdfa6b8f722ab0a9010a03d85dc70aa4200000000000000218db1eed2b15d82d37c2be4440ff39e46365886bd914326b0bf6fceee17f4d1',NULL,NULL,NULL,1);
-INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) VALUES
-(1,0,0,1,1,11,NULL,3);
 INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,attempt_ordinal,bash_timeout_override_ms,attempt_timeout_ms,sender_handle,resolution_code,resolution_content_id,acceptance_position,attempt_at,decided_at,resolved_at,approval_position) VALUES
 (1,2,0,'brhkcj',1,1,1,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1793781720,0,4),
 (2,2,1,'brhkcj',1,1,0,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,5);

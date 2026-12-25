@@ -743,7 +743,7 @@ test "schema 54 gains empty model catalog tables at 55 without changing its rows
     defer storage.close() catch unreachable;
     try std.testing.expectEqual(@as(u64, schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT format FROM store", .{}));
     try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{})) > 0);
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_fact", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM provider_model_fact", .{}));
     try std.testing.expect(try storage.readModelCatalogSource() == null);
 }
 
