@@ -393,14 +393,17 @@ test "schema 165 migrates only missing ending effects in sender position order" 
 test "the imported owner step keeps a tool record's app policy" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: store_core.Store = undefined;
-            try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 112, .sql = FormatSql.neutral(
-                "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1)",
-            ) });
-            defer storage.close() catch unreachable;
-            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000", .{}));
+            const forms: []const bool = if (case.engine == .sqlite) &.{ false, true } else &.{false};
+            for (forms) |kept_constraints| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_core.Store = undefined;
+                try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 112, .kept_constraints = kept_constraints, .sql = FormatSql.neutral(
+                    "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1)",
+                ) });
+                defer storage.close() catch unreachable;
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000", .{}));
+            }
         }
     }.run);
 }

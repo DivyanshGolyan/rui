@@ -1309,13 +1309,18 @@ pub fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) 
         }
     }
     if (!objects_found.complete()) {
-        if (comptime @import("builtin").is_test) if (report) for (comptime objectsIn(.sqlite, form)) |object| {
-            var buffer: [256]u8 = undefined;
-            const found = try sqlite.pragmaInt(database, try std.fmt.bufPrintSentinel(&buffer, "SELECT count(*) FROM sqlite_schema WHERE name='{s}'", .{object.name}, 0));
-            if (found == 0) std.debug.print("SQLite lacks {s}\n", .{object.name});
+        if (comptime @import("builtin").is_test) if (report) {
+            for (comptime objectsIn(.sqlite, form)) |object| try printIfMissing(database, object.name);
+            for (shadows) |shadow| try printIfMissing(database, shadow.name);
         };
         return error.WrongStoreSchema;
     }
+}
+
+fn printIfMissing(database: *c.sqlite3, name: []const u8) !void {
+    var buffer: [256]u8 = undefined;
+    const found = try sqlite.pragmaInt(database, try std.fmt.bufPrintSentinel(&buffer, "SELECT count(*) FROM sqlite_schema WHERE name='{s}'", .{name}, 0));
+    if (found == 0) std.debug.print("SQLite lacks {s}\n", .{name});
 }
 
 fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {
