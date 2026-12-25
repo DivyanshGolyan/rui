@@ -826,7 +826,7 @@ const Corpus = struct {
 
     fn metadata(self: *Sqlite, first: i64, last: i64) !?Publication {
         const stmt = try self.shippedStatic("SELECT s.session_ref,s.label,p.position,s.archive_seq IS NOT NULL,p.key,p.kind " ++
-            "FROM corpus_publication p LEFT JOIN session s USING(session_ref) WHERE p.key BETWEEN ?1 AND ?2 ORDER BY p.key LIMIT 1");
+            "FROM corpus_publication p LEFT JOIN session s ON s.session_ref=p.session_ref WHERE p.key BETWEEN ?1 AND ?2 ORDER BY p.key LIMIT 1");
         defer sqlite.resetCached(stmt);
         try sqlite.bindI64(stmt, 1, first);
         try sqlite.bindI64(stmt, 2, last);

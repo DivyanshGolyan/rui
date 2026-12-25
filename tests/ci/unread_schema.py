@@ -33,14 +33,36 @@ ALLOWED = {
 }
 STAMPS = {'created_at', 'updated_at'}
 FIX = 'Drop it from src/store/catalog.zig in a new format step, or read it in a shipped statement.'
-ASSIGNMENT = re.compile(r'(?<![\w.])(\w+)\s*=\s*((?:(?!,\s*\w+\s*=).)*)', re.S)
+TOKEN = re.compile(r"'(?:[^']|'')*'|\w+|\s+|.", re.S)
+CLAUSES = {'WHERE', 'FROM', 'RETURNING', 'ON'}
 
 
-def unread_itself(assigned, own):
-    column, value = assigned[1], assigned[2]
-    if '(SELECT' not in value:
-        value = re.sub(rf'(?<![\w.])(?:{own}\.)?{column}\b', 'NULL', value)
-    return f'{column}={value}'
+def without_self_reads(sql, names):
+    tokens = TOKEN.findall(sql)
+    words = [index for index, token in enumerate(tokens) if not token.isspace()]
+    depth, subqueries, setting, column = 0, [], False, None
+    for at, index in enumerate(words):
+        token, before = tokens[index], [tokens[word] for word in words[max(at - 2, 0):at]]
+        after = tokens[words[at + 1]] if at + 1 < len(words) else ''
+        if token == '(':
+            depth += 1
+            if after in ('SELECT', 'WITH'):
+                subqueries.append(depth)
+        elif token == ')':
+            if subqueries and subqueries[-1] == depth:
+                subqueries.pop()
+            depth -= 1
+        elif depth == 0 and token in CLAUSES | {'SET'}:
+            setting, column = token == 'SET', None
+        elif setting and depth == 0 and before[-1] in ('SET', ','):
+            column = token
+        elif setting and not subqueries and token == column:
+            if before[-1] != '.':
+                tokens[index] = 'NULL'
+            elif before[0] in names:
+                tokens[words[at - 2]] = tokens[words[at - 1]] = ''
+                tokens[index] = 'NULL'
+    return ''.join(tokens)
 
 
 def inventory(rui, tests):
@@ -58,20 +80,19 @@ def findings(ddl, shipped, elsewhere=frozenset(), untested=()):
     for name in ('rui_served', 'rui_admits', 'rui_catalog_provider'):
         db.create_function(name, -1, lambda *args: 1, deterministic=True)
     reads, tables_read, used = set(), set(), set()
-    tables = [row[1] for row in db.execute('PRAGMA main.table_list')]
 
     def authorize(action, table, column, *_):
         if action == sqlite3.SQLITE_READ:
-            reads.add((table, column))
-            if table != own:
-                tables_read.add(table)
+            read.add((table, column))
         return sqlite3.SQLITE_OK
 
     for number, sql in enumerate((*shipped, *untested)):
-        written = re.match(r'(?:DELETE FROM|UPDATE(?: OR \w+)?) (\w+)', sql)
-        own = written and written[1]
-        sql = re.sub(r'\bSET\b.*?(?=\bWHERE\b|\bFROM\b|\bRETURNING\b|$)',
-                     lambda clause: ASSIGNMENT.sub(lambda assigned: unread_itself(assigned, own), clause[0]), sql, flags=re.S)
+        if re.search(r'\bUSING\s*\(', sql):
+            raise SystemExit(f'SQLite does not report what USING reads. Join with ON instead: {sql}')
+        written = re.match(r'(?:DELETE FROM|(?:INSERT|REPLACE)(?: OR \w+)? INTO|UPDATE(?: OR \w+)?) (\w+)(?: AS (\w+))?', sql)
+        own = written and not sql.startswith(('INSERT', 'REPLACE')) and written[1]
+        sql = without_self_reads(sql, set(written.groups()) if written else set())
+        read = set()
         numbered = [int(digits) for digits in re.findall(r'\?(\d+)', sql)]
         db.set_authorizer(authorize)
         try:
@@ -83,8 +104,8 @@ def findings(ddl, shipped, elsewhere=frozenset(), untested=()):
             continue
         finally:
             db.set_authorizer(None)
-        reads |= {(table, column.strip()) for names in re.findall(r'USING\s*\(([\w, ]+)\)', sql) for column in names.split(',')
-                  for table in tables if re.search(rf'\b{table}\b', sql)}
+        reads |= read
+        tables_read |= {table for table, _ in read if table != own}
         used.update(name for row in plan for name in re.findall(r'INDEX (\w+)', row[-1]))
 
     found = {}

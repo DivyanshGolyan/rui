@@ -32,12 +32,21 @@ class UnreadSchemaTest(unittest.TestCase):
             ('UPDATE t SET n=t.n+1', {'t.n', 'u.n'}),
             ('UPDATE t SET n=u.n+1 FROM u WHERE u.id=t.id', {'t.n'}),
             ('UPDATE t SET k=n', {'u.n'}),
-            ('SELECT t.id FROM t JOIN u USING(n)', set()),
+            ('UPDATE t AS x SET n=x.n+1', {'t.n', 'u.n'}),
+            ('UPDATE t SET n=n+(SELECT 1)', {'t.n', 'u.n'}),
+            ('UPDATE t SET n=(SELECT max(n) FROM t)', {'u.n'}),
+            ('UPDATE t SET n=n+(SELECT 1 FROM u WHERE u.n=2),k=k+1 WHERE id=1', {'t.n'}),
+            ('INSERT INTO t AS x(id,n) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET n=x.n+excluded.n', {'t.n', 'u.n'}),
+            ('UPDATE t SET k=1 WHERE n=2', {'u.n'}),
             ('SELECT t.id FROM t JOIN u ON t.n=u.n', set()),
             ('SELECT id FROM t WHERE k=?1 ORDER BY n', {'u.n'}),
         ):
             with self.subTest(sql):
                 self.assertEqual(set(findings(ddl, (*reads, sql))), unread)
+
+    def test_using_is_refused_because_sqlite_does_not_report_its_reads(self):
+        with self.assertRaisesRegex(SystemExit, 'Join with ON'):
+            findings(DDL, ('SELECT 1 FROM turn JOIN log USING(updated_at)',))
 
     def test_message_names_the_column_and_fix_and_a_stale_entry_fails(self):
         unread, stale = errors(findings(DDL, (*SHIPPED, 'SELECT line FROM log')), {'index turn_spare': 'x', 'turn.code': 'x'})
@@ -50,7 +59,7 @@ class UnreadSchemaTest(unittest.TestCase):
         self.assertEqual(inventory(b'SELECT 1\0SELECT 3\0', tests), ('x STRICT', 'y ENGINE=InnoDB', ['SELECT 1'], ['SELECT 3']))
 
     def test_a_statement_only_the_release_holds_counts_when_sqlite_can_read_it(self):
-        untested = 'SELECT spare FROM turn WHERE spare=?1', 'SELECT line FROM'
+        untested = 'SELECT spare FROM turn WHERE spare=?1', 'SELECT line,missing FROM log'
         self.assertEqual(set(findings(DDL, SHIPPED, untested=untested)), {'table log'})
 
     def test_mysql_objects(self):
