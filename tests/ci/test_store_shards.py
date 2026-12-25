@@ -125,7 +125,6 @@ class LauncherTest(unittest.TestCase):
             (True, "linux", "run", sqlite, enough - 1, False),
             (True, "linux", "run", {shards.live_engines.REQUIRE: "sqlite,mysql"}, enough, False),
             (True, "linux", "run", dict(sqlite, RUI_TEST_MYSQL_SOCKET="fixture"), enough, False),
-            (True, "linux", "run", dict(sqlite, RUI_TEST_PG_PORT="8888"), enough, False),
             *((True, "linux", mode, sqlite, enough, False) for mode in ("native", "aggregate", "measure")),
         )
         for hosted, platform, mode, environ, space, expected in cases:

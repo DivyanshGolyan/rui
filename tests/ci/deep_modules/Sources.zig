@@ -332,25 +332,25 @@ test "display and commonParent" {
     const s = try loadWith(arena.allocator(), &.{
         .{ .path = "src/cli.zig", .text = "const C = @import(\"Composer.zig\");\nconst st = @import(\"store.zig\");\n" },
         .{ .path = "src/Composer.zig", .text = "" },
-        .{ .path = "src/store.zig", .text = "const e = @import(\"store/engine/sqlite.zig\");\nconst w = @import(\"store/wire/pg.zig\");\n" },
+        .{ .path = "src/store.zig", .text = "const e = @import(\"store/engine/sqlite.zig\");\nconst w = @import(\"store/wire/mysql.zig\");\n" },
         .{ .path = "src/store/engine/sqlite.zig", .text = "" },
-        .{ .path = "src/store/wire/pg.zig", .text = "" },
+        .{ .path = "src/store/wire/mysql.zig", .text = "" },
     }, "src/cli.zig", &.{}, &failure);
     const composer = nodeOf(&s, "src/Composer.zig");
     const store = nodeOf(&s, "src/store.zig");
     const sqlite = nodeOf(&s, "src/store/engine/sqlite.zig");
-    const pg = nodeOf(&s, "src/store/wire/pg.zig");
+    const mysql = nodeOf(&s, "src/store/wire/mysql.zig");
     const engine = s.parent(sqlite).?;
-    const wire = s.parent(pg).?;
+    const wire = s.parent(mysql).?;
     try testing.expectEqualStrings("Composer", s.display(composer));
     try testing.expectEqualStrings("store", s.display(store));
     try testing.expectEqualStrings("store/engine/sqlite", s.display(sqlite));
     try testing.expectEqualStrings("store/engine", s.display(engine));
-    try testing.expectEqualStrings("store/wire/pg", s.display(pg));
+    try testing.expectEqualStrings("store/wire/mysql", s.display(mysql));
     try testing.expect(s.isWithin(sqlite, store));
     try testing.expect(!s.isWithin(store, sqlite));
 
-    const siblings = s.commonParent(sqlite, pg).?;
+    const siblings = s.commonParent(sqlite, mysql).?;
     try testing.expectEqual(store, siblings.parent);
     try testing.expectEqual(engine, siblings.a);
     try testing.expectEqual(wire, siblings.b);

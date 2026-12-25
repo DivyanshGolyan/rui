@@ -510,7 +510,6 @@ class PrepushTest(unittest.TestCase):
             "src/host_start.zig": (["settings-integration"], None),
             "src/find_tools_tests.zig": (None, [no_root]),
             "src/read_transcript.zig": (None, [no_root]),
-            "src/store/wire/pg.zig": (None, ["(test-pg)"]),
             "src/store/wire/mysql_connection.zig": (["test-store"], ["(mysql-wire-integration)"]),
         }
         for path, (live, left) in cases.items():

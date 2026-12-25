@@ -84,7 +84,7 @@ def pack_promotion_callers(matrix):
     packed, separate = [], []
     for row in matrix["include"]:
         callers = row["part"] == "callers" or len(row["targets"]) > 1
-        if callers and not (row["live_mysql"] or row["live_postgres"] or row.get("groups")):
+        if callers and not (row["live_mysql"] or row.get("groups")):
             packed.append(row)
         else:
             separate.append(row)
@@ -93,7 +93,7 @@ def pack_promotion_callers(matrix):
     separate.append(dict(
         name="+".join(row["name"] for row in packed),
         targets=sorted({target for row in packed for target in row["targets"]}),
-        part="all", live_mysql=False, live_postgres=False, mysql_dialect=False,
+        part="all", live_mysql=False, mysql_dialect=False,
         groups=[{"name": row["name"], "targets": row["targets"], "part": row["part"]} for row in packed],
     ))
     return {"include": separate}
@@ -117,7 +117,7 @@ def pair_promotion_processes(matrix):
     rows = matrix["include"]
     processes = [row for row in rows if isolated_lane(row) == "processes"]
     engine = [row for row in rows if isolated_lane(row) == "settings" and row["live_mysql"]
-              and not row["live_postgres"] and not row["mysql_dialect"] and not row.get("groups")]
+              and not row["mysql_dialect"] and not row.get("groups")]
     if len(processes) != 1 or len(engine) != 1:
         return matrix
     execution, mysql = processes[0], engine[0]
@@ -131,7 +131,7 @@ def pair_promotion_processes(matrix):
 def pair_promotion_clients(matrix):
     paired = []
     for row in matrix["include"]:
-        if (row["part"] == "all" and "ts-client" in row["targets"] and not row["live_postgres"]
+        if (row["part"] == "all" and "ts-client" in row["targets"]
                 and not row["mysql_dialect"] and not row.get("groups")):
             cli_targets = [target for target in row["targets"] if target != "ts-client"]
             cli = dict(name="+".join(cli_targets), targets=cli_targets, part="all")

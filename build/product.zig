@@ -641,17 +641,6 @@ fn linkUnixTransport(module: *std.Build.Module) void {
     module.linkSystemLibrary("dl", .{});
 }
 
-pub fn addPg(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, tls_client: *std.Build.Module) *std.Build.Module {
-    const module = b.createModule(.{
-        .root_source_file = b.path("src/store/wire/pg.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    module.addImport("tls_client", tls_client);
-    return module;
-}
-
 fn addTransportHeaders(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.LazyPath {
     const generate = b.addSystemCommand(&.{"sh"});
     generate.addFileArg(b.path("src/build_transport_headers.sh"));
