@@ -12,6 +12,7 @@ const change_ring = @import("../change_ring.zig");
 const store_slice = @import("../store_slice.zig");
 const session_state = @import("../session_state.zig");
 const wire_request = @import("../wire_request.zig");
+const command_input = @import("../command_input.zig");
 const output_format = @import("../output_format.zig");
 const output_decode = @import("../output_decode.zig");
 const store_core = @import("Store.zig");
@@ -532,6 +533,19 @@ pub const TestingStoreOptions = struct {
 pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
 pub const LaneMessage = store_core.LaneMessage;
+
+pub const LaneStop = struct {
+    command: command_input.SessionStopCommand = .{},
+    cancelled: command_domain.CancellationBatch = undefined,
+    job: store_core.Mutation(command_domain.StopSession) = undefined,
+
+    pub fn enqueue(self: *LaneStop, lane: *store_core.Lane, session: []const u8) !void {
+        try self.command.key.set("arriving-stop");
+        try self.command.session.set(session);
+        self.job = .{ .input = .ofStop(&self.command, &self.cancelled), .faults = .{}, .reply = .conflict };
+        try std.testing.expect(try lane.enqueue(&self.job.loan, session, .fixture));
+    }
+};
 
 pub fn openLiveMysqlLanes(storage: *Store, tmp: *std.testing.TmpDir) !void {
     if (store_core.compiled_lanes < 2 or !try mysql_testing.available()) return error.SkipZigTest;
