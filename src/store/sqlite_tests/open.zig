@@ -412,7 +412,10 @@ test "a damaged chat neither stops the Store opening nor hides a healthy chat th
         &.{"UPDATE session SET workspace_key=0 WHERE session_ref<>?1"},
         &.{"UPDATE session_state SET effort_override='damaged' WHERE session_ref<>?1"},
         &.{ "UPDATE session SET session_ref=session_ref||'0' WHERE session_ref<>?1", "UPDATE session_state SET session_ref=session_ref||'0' WHERE session_ref<>?1" },
-        &.{ "UPDATE session SET session_ref=substr(session_ref,1,5)||'~' WHERE session_ref<>?1", "UPDATE session_state SET session_ref=substr(session_ref,1,5)||'~' WHERE session_ref<>?1" },
+        &.{
+            "UPDATE session_state SET session_ref=(SELECT printf('!%05d',session.rowid) FROM session WHERE session.session_ref=session_state.session_ref) WHERE session_ref<>?1",
+            "UPDATE session SET session_ref=printf('!%05d',rowid) WHERE session_ref<>?1",
+        },
     };
     for (damages) |damage| {
         var tmp = std.testing.tmpDir(.{});
