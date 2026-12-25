@@ -90,12 +90,12 @@ Maintenance also publishes the pinned historical executable per platform as a 30
 The API-only cleanup job runs trusted main code with cache-deletion permission and consumes no producer code, caches or artifacts.
 Completion-triggered cleanup follows main's cache producers. Pull request checks and on-demand macOS qualification restore caches without starting cleanup.
 
-CI uses standard `ubuntu-24.04` and Apple Silicon `macos-15` runners, plus `ubuntu-24.04-arm` for the Linux arm64 release build and the optional [self-hosted Mac runner](#self-hosted-mac-runner) for eligible Selected checks, including promotion's, with no paid host or storage expansion.
+CI uses standard `ubuntu-24.04` and Apple Silicon `macos-15` runners, plus `ubuntu-24.04-arm` for the Linux arm64 release build, with no paid host or storage expansion.
 Free eligibility does not prove capacity; report the actual runner outcome and do not raise paid spend silently.
 Automatic test retries are limited to [listed flakes](#listed-flakes) and one failed-batch rerun on a manually dispatched non-promotion run whose diff touches no strict path. Retain both results for a rerun.
 [Retry infrastructure failures](../../.github/workflows/infra-retry.yml) retries failed jobs after the first attempt of a PR at its current head or the latest Promote run if every failure was infrastructure (no runner took or kept the job, or a step that only fetches, installs or starts services failed with a network error such as GitHub's 504).
 On later attempts, only the latest Promote run retries, and only when every failed job outside the aggregates had no runner and no steps.
-Any check failure or failed job routed to `rui-mac` (whose hook rejects the bot that triggers the rerun) prevents automatic retries.
+Any check failure prevents automatic retries.
 A promotion's rerun also reruns the tier's `qualify / qualified` verdict and Release, so publication still requires every tier, and Release resumes an interrupted publication rather than publishing twice ([Release publication](release.md#release-publication)).
 
 ## On-demand Linux Store checks
@@ -132,41 +132,6 @@ The diagnostic pins the Host and MySQL to disjoint logical CPU sets, enables sta
 - Each confirmed commit gets one cause. When the Store considers keeping a group open, it reports the first barrier in this order: batching unavailable, fenced Store, observed write, waiting writer, isolated pass, pending announcement or byte cap. A forced close instead names the caller, such as a queue observer, launch handoff or pass end. The pass-end total includes redo, shutdown, no immediate progress, and the execution group limit, in that priority order. These count only closes that actually commit. A ticket requested outside the deferring thread first settles through queue observation. A parked ticket does not count as a commit. Inline delivery is a separate property, not another cause.
 - Query gap is the Host's query time minus server statement time. It includes transport and client work. Time outside queries includes the benchmark's final quiet interval. Stage timings describe server work within statements, not extra elapsed time. The parse and optimize estimate includes setup in MySQL's `starting` stage.
 - At 0.5 ms added RTT the comparison also models a 3 ms commit. It subtracts measured `COMMIT` statement time from elapsed time and adds 3 ms per commit. This estimate does not measure a deployment or simulate changes to batching.
-
-## Self-hosted Mac runner
-
-Selected checks decides once per run, promotion included, whether to send `macos_build` and `macos_suites` to `["self-hosted", "macOS", "ARM64", "rui-mac"]`.
-Pull requests never run `mac_runner` (they select no native macOS work); manual dispatches by allowlisted actors are eligible.
-The allowlist lives in [mac_runner.py](../../tests/ci/mac_runner.py).
-Fork PRs, including NimishGolyan/rui, stay hosted.
-A promotion dispatched by an allowlisted actor routes by the same rule, so hosted macOS capacity no longer gates a release; its Mac suite jobs then share the one runner, and their measurements are not comparable with hosted VMs.
-A scheduled promotion passes the same runner-status token, but [mac_runner.py](../../tests/ci/mac_runner.py) admits only a dispatch or a same-repository pull request, so its Mac jobs stay hosted; the previous-release upgrade and cache-execution checks of a promotion, and the Release builds (cold, released bytes), keep their hosted runners.
-The routing job reads `GET /repos/{repo}/actions/runners` with the repository secret `MAC_RUNNER_STATUS_TOKEN`, a fine-grained PAT limited to this repository with Administration: read; Promote passes only that secret to its Selected checks call.
-An online `rui-mac` selects the Mac when idle or when its queued jobs are fewer than hosted queued jobs plus one if at least five hosted jobs are running; ties select `macos-15`. If queue data is unavailable, only an idle Mac is selected; unavailable runner status, an offline runner or `RUI_MAC_RUNNER=off` selects hosted macOS.
-This is a snapshot, not a reservation: after choosing the Mac, jobs queue for its one runner process; a later disconnect does not reroute that run.
-The Mac restores caches but never publishes them to GitHub.
-Compilation and build-runner cache keys include the actual native-tool identity (including Xcode and SDK); compiler/package caches have their existing platform/dependency keys.
-
-An administrator signed into `gh` as DivyanshGolyan runs `bash tests/ci/mac-runner/install.sh` on the Apple Silicon Mac with full Xcode selected.
-The script checks native fixture tools, warns about a readable admin home (`--lock-home` sets mode 700), enables approval for all external fork contributors, and installs one runner under hidden standard user `ruici` with a LaunchDaemon at lowered priority.
-Rerunning repairs or updates the installation.
-One root-owned registration record retains the installed name and remote ID across hostname changes and interrupted setup/removal; repair and uninstall check that identity against a fresh API snapshot.
-Conflicting remote identities, missing credentials or damaged configuration preserve local recovery state; an old removal marker never authorizes deleting a new registration.
-`bash tests/ci/mac-runner/install.sh status-token` opens GitHub's fine-grained-token form; select only this repository, then supply the token on stdin to store the status secret.
-The root-owned job-started hook, installed `mac_runner.py` policy and generated allowlist live outside the runner application under the protected `ruici` home.
-Routing and the hook call the same pure admission predicate; the hook executes the exact protected installed source bytes, avoiding checkout, package and bytecode shadowing.
-Before any job step, the hook rejects another repository, event, actor, triggering actor, fork head or non-allowlisted PR author, independently of workflow routing.
-A nonzero hook exit alone still permits workflow steps using `always()`; on any hook failure, its Bash exit trap kills its direct parent job worker so those steps cannot run.
-This relies on the direct worker-child process relationship checked in `actions/runner` v2.338.2; a rejection can appear in GitHub as a crashed-worker failure.
-Never run `job-started.sh` directly: a rejected invocation kills its calling process.
-The process-supervision test runs in a disposable subprocess; installation and native Actions behavior still need verification on the Mac.
-It deletes the global Zig cache before a job when that cache exceeds 40 GiB.
-After admission it also stops every other `ruici` process outside its own runner ancestry and empties `ruici`'s TMPDIR, because only one job runs at a time and a hosted VM would have discarded both; a leftover `rui host serve` otherwise shows up in a later job's Host discovery.
-The separate account isolates local files; it still executes trusted PR code on a personal Mac.
-
-Pause scheduling with `gh variable set RUI_MAC_RUNNER --repo DivyanshGolyan/rui --body off` (unset it or set `on` to resume).
-Stop the local service with `sudo launchctl bootout system /Library/LaunchDaemons/com.rui.actions-runner.plist`; bootstrap the same plist to resume it.
-Run `bash tests/ci/mac-runner/uninstall.sh` as the signed-in administrator to stop the daemon, deregister the runner and delete `ruici` and its home.
 
 ## Race sweep
 

@@ -14,9 +14,6 @@ on:
         description: Label for the issue each failure cause files
         type: string
         required: true
-    secrets:
-      MAC_RUNNER_STATUS_TOKEN:
-        required: false
     outputs:
       version:
         description: Release version the archives were built for
@@ -65,8 +62,6 @@ jobs:
       promotion-head: ${{ inputs.head }}
       release-version: ${{ needs.release_plan.outputs.version }}
       upgrade-owns-startup: true
-    secrets:
-      MAC_RUNNER_STATUS_TOKEN: ${{ secrets.MAC_RUNNER_STATUS_TOKEN }}
   qualified:
     needs: [release_plan, selected]
     if: ${{ always() }}

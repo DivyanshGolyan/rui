@@ -600,7 +600,7 @@ class AdmissionTest(unittest.TestCase):
             checkouts = re.findall(r'(?ms)^      - uses: actions/checkout@.*?(?=^      - |\Z)', body)
             for checkout in checkouts:
                 with self.subTest(job=name):
-                    expected = '${{ github.sha }}' if name in ('plan', 'policy', 'mac_runner') else '${{ needs.plan.outputs.candidate_ref }}'
+                    expected = '${{ github.sha }}' if name in ('plan', 'policy') else '${{ needs.plan.outputs.candidate_ref }}'
                     if name == 'memory':
                         expected = '${{ inputs.promotion-head }}'
                     if name in ('pr_linux', 'admission'):
@@ -1281,7 +1281,7 @@ class JobGraphTest(unittest.TestCase):
         return jobs_running(workflow, output, event, root_result='skipped' if draft else 'success')
 
     def test_a_pull_request_push_runs_only_the_linux_part_and_admission(self):
-        macos = {'mac_runner', 'macos_build', 'macos_suites', 'macos', 'linux'}
+        macos = {'macos_build', 'macos_suites', 'macos', 'linux'}
         with PlanFixture() as fixture:
             fixture.write('build.zig', plan_sources()['build.zig'] + '\n// fixture change\n')
             candidate = fixture.commit()
@@ -1297,26 +1297,25 @@ class JobGraphTest(unittest.TestCase):
         for runs in (ready, draft, documentation):
             self.assertFalse(macos & runs)
 
-    def test_non_pull_request_events_keep_mac_runner_and_the_linux_aggregate(self):
+    def test_non_pull_request_events_keep_the_macos_jobs_and_the_linux_aggregate(self):
         with PlanFixture() as fixture:
             fixture.write('build.zig', plan_sources()['build.zig'] + '\n// fixture change\n')
             candidate = fixture.commit()
             dispatched = self.runs(fixture, event='workflow_dispatch', candidate=candidate,
                                    native_targets=['test-logic'])
-            self.assertTrue({'mac_runner', 'macos_build', 'macos_suites', 'macos', 'linux'} <= dispatched)
+            self.assertTrue({'macos_build', 'macos_suites', 'macos', 'linux'} <= dispatched)
             self.assertFalse({'admission', 'pr_linux'} & dispatched)
             focused = self.runs(fixture, event='workflow_dispatch', candidate=candidate)
-            self.assertEqual(focused, {'mac_runner', 'plan', 'pr_linux', 'linux'})
+            self.assertEqual(focused, {'plan', 'pr_linux', 'linux'})
             promoted = self.runs(fixture, event='workflow_call', candidate=candidate, promotion=True)
-            self.assertTrue({'mac_runner', 'macos_build', 'macos_suites', 'linux'} <= promoted)
+            self.assertTrue({'macos_build', 'macos_suites', 'linux'} <= promoted)
             self.assertFalse({'admission', 'pr_linux'} & promoted)
             compiled = self.runs(fixture, event='workflow_call', candidate=candidate, compile_only=True)
-            self.assertTrue({'mac_runner', 'linux'} <= compiled)
+            self.assertTrue({'linux'} <= compiled)
             self.assertFalse({'admission', 'macos_build', 'macos_suites', 'macos'} & compiled)
 
     def test_pull_request_gates_are_declared_where_the_graph_test_reads_them(self):
         text = CHECK.read_text()
-        self.assertIn("if: ${{ github.event_name != 'pull_request' }}", job(text, 'mac_runner'))
         linux, admission = job(text, 'linux'), job(text, 'admission')
         self.assertIn("github.event_name != 'pull_request'", linux)
         self.assertIn("if: ${{ !cancelled() && github.event_name == 'pull_request' }}", admission)

@@ -56,8 +56,6 @@ on:
         description: Results of the required release checks and planned archive jobs
         value: ${{ jobs.release_checks.outputs.results }}
     secrets:
-      MAC_RUNNER_STATUS_TOKEN:
-        required: false
       R2_ACCOUNT_ID:
         required: false
       R2_READ_ACCESS_KEY_ID:
@@ -241,116 +239,6 @@ jobs:
             fi
           fi
           echo "results=$REQUIRED" >> "$GITHUB_OUTPUT"
-  mac_runner:
-    if: ${{ github.event_name != 'pull_request' }}
-    continue-on-error: true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 3
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      runs_on: ${{ steps.decide.outputs.runs_on || '"macos-15"' }}
-      self_hosted: ${{ steps.decide.outputs.self_hosted || 'false' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        continue-on-error: true
-        with:
-          ref: ${{ github.sha }}
-          sparse-checkout: tests/ci/mac_runner.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Read the runner status snapshot
-        continue-on-error: true
-        env:
-          MAC_RUNNER_STATUS_TOKEN: ${{ secrets.MAC_RUNNER_STATUS_TOKEN }}
-        run: |
-          if [ -n "$MAC_RUNNER_STATUS_TOKEN" ]; then
-            curl --fail --silent --show-error --max-time 10 \
-              -H "Authorization: Bearer $MAC_RUNNER_STATUS_TOKEN" \
-              -H 'Accept: application/vnd.github+json' \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" \
-              -o "$RUNNER_TEMP/mac-runners.json" || rm -f "$RUNNER_TEMP/mac-runners.json"
-          fi
-      - name: Read the workflow queue snapshot
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          QUEUE_PATH: ${{ runner.temp }}/mac-queue.json
-        run: |
-          rm -f "$QUEUE_PATH" "$QUEUE_PATH.tmp"
-          trap 'rm -f "$QUEUE_PATH.tmp"' EXIT
-          timeout 60s python3 - <<'PY'
-          import json
-          import os
-          import urllib.parse
-          import urllib.request
-
-          base = os.environ['GITHUB_API_URL'].rstrip('/') + '/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions'
-          headers = {'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
-                     'Accept': 'application/vnd.github+json'}
-
-          def pages(path, key, params):
-              rows = []
-              page = 1
-              while True:
-                  query = urllib.parse.urlencode(dict(params, per_page=100, page=page))
-                  request = urllib.request.Request(base + path + '?' + query, headers=headers)
-                  with urllib.request.urlopen(request, timeout=10) as response:
-                      data = json.load(response)
-                  batch = data[key]
-                  if not isinstance(batch, list):
-                      raise ValueError('Malformed Actions API response')
-                  rows.extend(batch)
-                  # A short page ends the list. total_count is not used: for
-                  # status-filtered runs GitHub reports more than it returns
-                  # (run 44107206214), which made every snapshot unavailable.
-                  if len(batch) < 100:
-                      return rows
-                  page += 1
-
-          runs = []
-          for status in ('queued', 'in_progress'):
-              runs.extend(pages('/runs', 'workflow_runs', {'status': status}))
-          counts = {'mac_queued': 0, 'hosted_queued': 0, 'hosted_running': 0}
-          seen = set()
-          for run in runs:
-              run_id = run['id']
-              if type(run_id) is not int or run_id <= 0:
-                  raise ValueError('Invalid workflow run ID')
-              if run_id in seen:
-                  continue
-              seen.add(run_id)
-              for job in pages('/runs/' + str(run_id) + '/jobs', 'jobs', {}):
-                  labels, status = job['labels'], job['status']
-                  if not isinstance(labels, list) or any(not isinstance(label, str) for label in labels) or not isinstance(status, str):
-                      raise ValueError('Malformed workflow job')
-                  if 'rui-mac' in labels and status == 'queued':
-                      counts['mac_queued'] += 1
-                  if 'macos-15' in labels:
-                      if status == 'queued':
-                          counts['hosted_queued'] += 1
-                      elif status == 'in_progress':
-                          counts['hosted_running'] += 1
-          path = os.environ['QUEUE_PATH']
-          with open(path + '.tmp', 'w') as output:
-              json.dump(counts, output)
-          os.replace(path + '.tmp', path)
-          PY
-      - name: Choose the Mac runner with hosted fallback
-        id: decide
-        if: ${{ always() }}
-        continue-on-error: true
-        env:
-          INPUTS: ${{ toJSON(inputs) }}
-          RUI_MAC_RUNNER: ${{ vars.RUI_MAC_RUNNER }}
-          RUNNERS_PATH: ${{ runner.temp }}/mac-runners.json
-          QUEUE_PATH: ${{ runner.temp }}/mac-queue.json
-        run: python3 -B tests/ci/mac_runner.py
-      - name: Explain an unavailable routing decision
-        if: ${{ always() && steps.decide.outcome != 'success' }}
-        continue-on-error: true
-        run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
     if: ${{ !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
@@ -951,9 +839,9 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome }}
           work-outcome: ${{ steps.compile.outcome }}
   macos_build:
-    needs: [plan, mac_runner]
+    needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.native == 'true' }}
-    runs-on: ${{ fromJSON(needs.mac_runner.outputs.runs_on || '"macos-15"') }}
+    runs-on: macos-15
     timeout-minutes: 90
     outputs:
       artifact: ${{ steps.publish.outputs.artifact-id }}
@@ -964,7 +852,6 @@ jobs:
       - uses: ./.github/actions/setup
         id: setup
         with:
-          publish-caches: ${{ github.ref == 'refs/heads/main' && needs.mac_runner.outputs.self_hosted != 'true' && 'true' || 'false' }}
           targets: ${{ needs.plan.outputs.native_targets }}
           check-part: compiled
       - name: Compile selected gates once, never test acceptance
@@ -1313,11 +1200,11 @@ jobs:
         run: python3 -B tests/ci/failure_cause.py explain
   macos_suites:
     name: macos suites (${{ matrix.name }})
-    needs: [plan, mac_runner, macos_build, darwin_archive]
+    needs: [plan, macos_build, darwin_archive]
     if: ${{ !cancelled() && needs.plan.outputs.native == 'true' && needs.macos_build.result == 'success' && (inputs.release-version == '' || (needs.darwin_archive.result == 'success' && needs.darwin_archive.outputs.artifact != '')) }}
     env:
       DARWIN_RELEASE_ARTIFACT: ${{ needs.darwin_archive.outputs.artifact }}
-    runs-on: ${{ fromJSON(needs.mac_runner.outputs.runs_on || '"macos-15"') }}
+    runs-on: macos-15
     timeout-minutes: ${{ inputs.promotion && 300 || 60 }}
     strategy:
       fail-fast: false
@@ -1330,7 +1217,6 @@ jobs:
       - uses: ./.github/actions/setup
         id: setup
         with:
-          publish-caches: ${{ github.ref == 'refs/heads/main' && needs.mac_runner.outputs.self_hosted != 'true' && 'true' || 'false' }}
           targets: ${{ toJSON(matrix.targets) }}
           compiled: 'true'
       - name: Use the verified producer artifact or compile locally

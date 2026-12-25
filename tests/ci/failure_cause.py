@@ -25,8 +25,6 @@ PROMOTE = "Promote"
 PROMOTE_EVENTS = frozenset({"workflow_dispatch", "schedule"})
 # GitHub: a called workflow's jobs are named after each caller job ("qualify / selected / linux").
 PROMOTE_AGGREGATES = frozenset({"qualified"})
-SELF_HOSTED_LABEL = "rui-mac"
-PINNED = f"; it was routed to {SELF_HOSTED_LABEL}, whose job-started hook rejects an automatic rerun"
 INFRA = frozenset({"infra", "unassigned"})
 
 
@@ -40,8 +38,6 @@ def causes(jobs, annotations_of, log_of, finished=True):
         kind, why = cause(job, annotations_of(job), log_of(job) if needs_log(job) else None)
         if kind == "infra" and not (job.get("runner_id") or job.get("runner_name") or job.get("steps")):
             kind = "unassigned"
-        if SELF_HOSTED_LABEL in (job.get("labels") or ()):
-            why += PINNED
         found.append((job["name"], kind, why))
     return found
 
@@ -57,8 +53,6 @@ def attempt_refusal(run, found):
         return "only an aggregate failed, so the failure is its requirement, not infrastructure"
     if checks := [name for name, kind, _ in found if kind not in INFRA]:
         return "checks failed: " + ", ".join(checks)
-    if pinned := [name for name, _, why in found if why.endswith(PINNED)]:
-        return f"{SELF_HOSTED_LABEL} would reject a bot-triggered rerun of " + ", ".join(pinned)
     if run["run_attempt"] != 1:
         if not promotion(run):
             return f"attempt {run['run_attempt']} already follows a retry or a manual rerun"
