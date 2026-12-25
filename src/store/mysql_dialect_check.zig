@@ -977,7 +977,7 @@ test "MySQL upgrade restores the names of the forced unique keys, again after an
         "' AND TABLE_NAME='model_output_item' AND INDEX_NAME='model_output_history'";
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var built = try @import("history.zig").build(io, .mysql, &tmp, &.{ .format = before, .baseline_rows = false });
+    var built = try @import("old_store.zig").build(io, .mysql, &tmp, &.{ .format = before, .baseline_rows = false });
     defer built.deinit();
     {
         mutex.lockUncancelable(io);
@@ -1614,10 +1614,10 @@ test "schema 75 MySQL pin migration handles fresh and historically upgraded kind
         restoreNamed("USE " ++ database_sql);
     }
     inline for (.{ false, true }) |historical| {
-        const start: @import("history.zig").Start = .{ .format = 74, .baseline_rows = true };
+        const start: @import("old_store.zig").Start = .{ .format = 74, .baseline_rows = true };
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        var built = try @import("history.zig").build(io, .mysql, &tmp, &start);
+        var built = try @import("old_store.zig").build(io, .mysql, &tmp, &start);
         defer built.deinit();
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);

@@ -501,7 +501,7 @@ class RecordedExcerptTest(unittest.TestCase):
         self.assertEqual(entry_["excerpt"][0], "line 11")
 
     def test_the_record_leads_with_the_failing_tests_named_above_the_tail(self):
-        failing = ["error: 'store.history.test.a Store built at every format' failed (MysqlRefusedMigration)",
+        failing = ["error: 'store.old_store.test.a Store built at every format' failed (MysqlRefusedMigration)",
                    "failed command: .zig-cache/o/ci-compiled/unit-store-tests"]
         output = "\n".join(["passing line"] * 5 + failing * 2 + ["build tree line"] * 200)
         with tempfile.TemporaryDirectory() as scratch:

@@ -8,9 +8,10 @@ fn kind(path: []const u8) Kind {
         if (std.mem.startsWith(u8, path, directory)) return .tests;
     }
     for ([_][]const u8{
-        "column_rules_tests.zig",  "engine_contract.zig",     "history.zig",       "loop_plans.zig",
-        "mysql_dialect_check.zig", "mysql_session_tests.zig", "mysql_testing.zig", "rule_probe_tests.zig",
-        "sqlite_tests.zig",        "tests.zig",
+        "column_rules_tests.zig",  "engine_contract.zig",     "loop_plans.zig",
+        "mysql_dialect_check.zig", "mysql_session_tests.zig", "mysql_testing.zig",
+        "old_store.zig",           "rule_probe_tests.zig",    "sqlite_tests.zig",
+        "tests.zig",
     }) |name| {
         if (std.mem.eql(u8, path, name)) return .tests;
     }
