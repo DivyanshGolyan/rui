@@ -416,11 +416,12 @@ pub const WorkBound = struct {
 pub const ReadWork = struct {
     storage: *Store = undefined,
     engine: Engine = undefined,
+    write_runs: u64 = 1,
     before: u64 = 0,
     steps: u64 = 0,
 
     pub fn begin(self: *ReadWork, case: *const Case, storage: *Store) !void {
-        self.* = .{ .storage = storage, .engine = case.engine };
+        self.* = .{ .storage = storage, .engine = case.engine, .write_runs = if (case.rerun) 2 else 1 };
         switch (self.engine) {
             .sqlite => sqlite.c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, self),
             .mysql => self.before = try mysql_testing.ActivityTables.reads(storage),
@@ -435,6 +436,11 @@ pub const ReadWork = struct {
             },
             .mysql => try mysql_testing.ActivityTables.reads(self.storage) - self.before,
         };
+    }
+
+    pub fn finishWrite(self: *ReadWork) !u64 {
+        const reads = try self.finish();
+        return (reads + self.write_runs - 1) / self.write_runs;
     }
 
     pub fn cancel(self: *ReadWork) void {

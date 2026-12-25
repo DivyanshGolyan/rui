@@ -2981,7 +2981,7 @@ test "model admission work stays bounded for one and sixteen Sessions with cover
                     try counter.begin(case, &storage);
                     defer counter.cancel();
                     const count = try storage.admitModels(.message, .{}, null, preparation, out[done..width]);
-                    cost += try counter.finish();
+                    cost += try counter.finishWrite();
                     try std.testing.expect(count != 0 or preparation.pending());
                     if (!case.rerun) try std.testing.expectEqual(width, count);
                     done += count;
@@ -3034,8 +3034,7 @@ fn MeasuredWrite(comptime S: type) type {
             try work.begin(case, storage);
             defer work.cancel();
             try storage.queue().write(write, storage.testingLane(), .{&self});
-            const reads = try work.finish();
-            return if (case.rerun) try std.math.divCeil(u64, reads, 2) else reads;
+            return work.finishWrite();
         }
     };
 }
