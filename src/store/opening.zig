@@ -25,16 +25,17 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     }
     for ([_]bool{ false, true }) |authorized| {
         var after: u64 = 0;
-        while (try retireOne(self, .{ .after = after, .authorized = authorized })) |id| after = id;
+        var seen: u64 = 0;
+        while (retireOne(self, .{ .after = after, .authorized = authorized, .seen = &seen }) catch |err| if (seen != after and damaged(action.RetireOne, err)) true else return err) after = seen;
     }
     for (self.lanes()) |*lane| try self.queue().run(store_core.Lane.releaseOpeningMemory, lane, .{});
 }
 
-pub fn retireOne(self: *Store, input: action.RetireOne.Input) !?u64 {
+pub fn retireOne(self: *Store, input: action.RetireOne.Input) !bool {
     return self.routeScan(retireOneHeld, .{input});
 }
 
-fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !transition.Routed(?u64) {
+fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !transition.Routed(bool) {
     return transition.apply(lane, action.RetireOne, input, .{});
 }
 
@@ -51,9 +52,9 @@ pub fn deriveHeads(self: *Store) !void {
             const heads = page.selectHome(lane.index, @intCast(lanes.len), &selected);
             if (heads.len == 0) continue;
             deriveSelected(self, lane, heads, &derived) catch |err| {
-                if (!damaged(err)) return err;
+                if (!damaged(head_derivation.RepairPage, err)) return err;
                 for (0..heads.len) |at| deriveSelected(self, lane, heads[at..][0..1], &derived) catch |alone|
-                    if (!damaged(alone)) return alone;
+                    if (!damaged(head_derivation.RepairPage, alone)) return alone;
             };
         }
         after = page.after() orelse return;
@@ -61,8 +62,8 @@ pub fn deriveHeads(self: *Store) !void {
     }
 }
 
-fn damaged(err: anyerror) bool {
-    return store_core.Ordinary.contains(head_derivation.RepairPage.Ordinary, err);
+fn damaged(comptime T: type, err: anyerror) bool {
+    return store_core.Ordinary.contains(T.Ordinary, err);
 }
 
 pub fn readPage(self: *Store, after: []const u8, page: *head_derivation.Page) !void {
