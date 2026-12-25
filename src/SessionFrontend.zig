@@ -7680,6 +7680,7 @@ fn heldUpgrade(hold: usize, afters: [2]session_upgrade.After) session_upgrade.Up
 const FakeOverview = struct {
     stopping: bool = false,
     stops: usize = 0,
+    shown: session_upgrade.Upgrade = .{},
 
     fn step(raw: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
         const fake: *FakeOverview = @ptrCast(@alignCast(raw));
@@ -7700,8 +7701,13 @@ const FakeOverview = struct {
         return .{ .stoppable = can_stop and !fake.stopping };
     }
 
+    fn upgrade(raw: *anyopaque) session_upgrade.Upgrade {
+        const fake: *FakeOverview = @ptrCast(@alignCast(raw));
+        return fake.shown;
+    }
+
     fn lender(fake: *FakeOverview) Lender {
-        return .{ .context = fake, .step = FakeOverview.step, .service = FakeOverview.service, .line = FakeOverview.line, .observed = quiet_overview.observed, .upgrade = quiet_overview.upgrade };
+        return .{ .context = fake, .step = FakeOverview.step, .service = FakeOverview.service, .line = FakeOverview.line, .observed = quiet_overview.observed, .upgrade = FakeOverview.upgrade };
     }
 };
 
@@ -7728,10 +7734,9 @@ test "Ctrl-X stops the open Session through the overview at once, asking nothing
     try std.testing.expect(try rowWith(held, "Session is opening.") != null);
     try std.testing.expectEqualStrings("x", held.self.input.composition().bytes);
     held.self.reading.opening.on(.{ .landed = .opening });
-    held.upgrade = .{ .run = .checking };
-    held.self.lender.upgrade = HeldFrontend.shownUpgrade;
-    held.self.lender.context = held;
+    overview.shown = .{ .run = .checking };
     try held.keys("\x18");
+    try std.testing.expectEqual(@as(usize, 0), overview.stops);
     try std.testing.expect(try rowWith(held, session_upgrade.refusal(.quiescing).words) != null);
 }
 

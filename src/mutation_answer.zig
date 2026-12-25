@@ -972,29 +972,36 @@ pub const ReadFailure = struct {
         return self.status == 409 and self.diagnostic.code.eql(instance_changed_code);
     }
 
-    pub fn write(self: ReadFailure, out: *std.Io.Writer) !void {
-        try out.print("HTTP {d}; type: ", .{self.status});
-        var text: @import("TerminalText.zig") = .{ .mode = .line };
-        try text.feed(out, self.diagnostic.type.slice());
-        try text.finish(out);
-        try out.writeAll("; code: ");
-        try text.feed(out, self.diagnostic.code.slice());
-        try text.finish(out);
+    pub const Spelling = enum { escaped, raw };
+
+    pub fn write(self: ReadFailure, out: *std.Io.Writer, spelling: Spelling) !void {
+        try out.print("HTTP {d}", .{self.status});
+        for ([_][2][]const u8{ .{ "; type: ", self.diagnostic.type.slice() }, .{ "; code: ", self.diagnostic.code.slice() } }) |field| {
+            try out.writeAll(field[0]);
+            if (spelling == .raw) {
+                try out.writeAll(field[1]);
+                continue;
+            }
+            var text: @import("TerminalText.zig") = .{ .mode = .line };
+            try text.feed(out, field[1]);
+            try text.finish(out);
+        }
     }
 };
 
-test "a read failure writes the Host's type and code as escaped line text" {
+test "a read failure writes the Host's type and code escaped, or raw for a reader that escapes" {
     var failure: ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
     try failure.diagnostic.type.set("busy");
     var bytes: [1024]u8 = undefined;
-    for ([_][2][]const u8{
-        .{ "classification_capacity_exhausted", "HTTP 503; type: busy; code: classification_capacity_exhausted" },
-        .{ "other\x1b\n", "HTTP 503; type: busy; code: other\\x1b\\n" },
+    for ([_]struct { []const u8, ReadFailure.Spelling, []const u8 }{
+        .{ "classification_capacity_exhausted", .escaped, "HTTP 503; type: busy; code: classification_capacity_exhausted" },
+        .{ "other\x1b\n\\", .escaped, "HTTP 503; type: busy; code: other\\x1b\\n\\\\" },
+        .{ "other\x1b\n\\", .raw, "HTTP 503; type: busy; code: other\x1b\n\\" },
     }) |case| {
         try failure.diagnostic.code.set(case[0]);
         var out = std.Io.Writer.fixed(&bytes);
-        try failure.write(&out);
-        try std.testing.expectEqualStrings(case[1], out.buffered());
+        try failure.write(&out, case[1]);
+        try std.testing.expectEqualStrings(case[2], out.buffered());
     }
 }
 
