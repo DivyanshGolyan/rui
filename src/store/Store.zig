@@ -1049,10 +1049,6 @@ pub const Store = struct {
         if (failure) return error.StoreFenced;
     }
 
-    fn settleDeferred(lane: *Lane) error{StoreFenced}!void {
-        if (lane.host.queue().groupedForTesting()) try settleHeld(lane, .settle);
-    }
-
     fn settleHeld(lane: *Lane, cause: CommitCause) error{StoreFenced}!void {
         if (lane.host.queue().resolveHeld(lane, requestObservation(lane, cause, null)) != .durable) return error.StoreFenced;
     }
@@ -1294,13 +1290,6 @@ pub const Store = struct {
             try lane.post(&job.loan, session, .direct);
             return job.query.exists.saved != null;
         }
-    }
-
-    fn commandExistsOn(a: anytype, key: []const u8) !bool {
-        var saved: command_domain.saved_command.Result = undefined;
-        command_domain.lookupCommand(a, key, &saved);
-        try a.run();
-        return saved != null;
     }
 
     pub fn crossHomeReady(self: *Store) bool {
@@ -2047,19 +2036,6 @@ pub const Store = struct {
             held += 1;
         }
         try homes[held].post(&job.loan, "", .direct);
-    }
-
-    fn SessionListHeld(comptime Visitor: type) type {
-        return struct {
-            fn readSessionListHeld(lane: *Lane, request: *const session_list.ListSessions, pages: *session_list_read.Scratch, watched: *session_list_read.Watched(Visitor)) !void {
-                const entry = try enter(lane, .none);
-                defer entry.release();
-                var access: EdgeReadAccess = .open(&entry);
-                defer access.deinit();
-                const result = session_list_read.readSessionList(&access, request, pages, watched);
-                return entry.finishCapture(watched.failed, result);
-            }
-        };
     }
 
     pub fn readAction(self: *Store, request: *const @import("../action_read.zig").Request, out: *@import("../action_read.zig").Read) !void {
@@ -4913,7 +4889,7 @@ pub const Lane = struct {
     }
 
     fn releaseMarker(lane: *Lane) void {
-        defer if (@import("builtin").is_test) @import("testing_live.zig").released(lane);
+        defer if (@import("builtin").is_test) lane.releasedForTesting();
         const inbox = &lane.inbox;
         inbox.mutex.lockUncancelable(lane.host.io);
         defer inbox.mutex.unlock(lane.host.io);
@@ -5231,7 +5207,7 @@ pub const Lane = struct {
 
     pub fn offer(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
         if (@import("builtin").is_test and dispatch == .direct) {
-            if (try @import("testing_live.zig").serve(lane, client, session)) {
+            if (try lane.serveForTesting(client, session)) {
                 try client.wait(lane.host.io);
                 return true;
             }
@@ -5239,6 +5215,14 @@ pub const Lane = struct {
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         try client.wait(lane.host.io);
         return true;
+    }
+
+    fn serveForTesting(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
+        return @import("testing_live.zig").serve(std.testing.allocator, lane, client, session);
+    }
+
+    fn releasedForTesting(lane: *Lane) void {
+        @import("testing_live.zig").released(std.testing.allocator, lane);
     }
 
     pub fn enqueue(lane: *Lane, client: *LaneLoan, session: []const u8, origin: union(enum) { client: Store.MessageDispatch, fixture, internal }) !bool {
@@ -6202,14 +6186,6 @@ pub const Entry = struct {
     fn SessionRead(comptime Result: type) type {
         const info = @typeInfo(Result).error_union;
         return (info.error_set || error{SessionDamaged})!info.payload;
-    }
-
-    fn finishCapture(self: Entry, ordinary: bool, result: anytype) @TypeOf(result) {
-        comptime assertSmallResult(@TypeOf(result));
-        return result catch |err| {
-            if (ordinary) return err;
-            return self.lane.classify(err);
-        };
     }
 
     pub fn release(self: Entry) void {

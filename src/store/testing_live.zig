@@ -19,7 +19,7 @@ fn find(lane: *const Lane) ?*?*Driven {
     return null;
 }
 
-pub fn serve(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
+pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
     if (driving) return false;
     const io = lane.host.io;
     serial.lockUncancelable(io);
@@ -28,10 +28,10 @@ pub fn serve(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
     if (lane.unit != null) return false;
     driving = true;
     defer driving = false;
-    const held = try std.heap.page_allocator.create(Driven);
+    const held = try allocator.create(Driven);
     held.lane = lane;
     held.wake = try DispatchWake.init();
-    held.unit = try std.heap.page_allocator.create(Unit);
+    held.unit = try allocator.create(Unit);
     held.unit.init(lane);
     const noticed = lane.mail_notice.load(.acquire);
     held.unit.attach(held.wake.sender());
@@ -41,7 +41,7 @@ pub fn serve(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
             slot.* = held;
             break;
         };
-    } else close(held);
+    } else close(allocator, held);
     std.debug.assert(try lane.enqueue(client, session, .fixture));
     drive(held.unit);
     std.debug.assert(client.returned());
@@ -52,15 +52,15 @@ fn drive(unit: *Unit) void {
     while (unit.receive(false)) unit.settleForTesting();
 }
 
-fn close(held: *Driven) void {
+fn close(allocator: std.mem.Allocator, held: *Driven) void {
     held.unit.stop();
     held.unit.detach();
     held.wake.deinit();
-    std.heap.page_allocator.destroy(held.unit);
-    std.heap.page_allocator.destroy(held);
+    allocator.destroy(held.unit);
+    allocator.destroy(held);
 }
 
-pub fn released(lane: *Lane) void {
+pub fn released(allocator: std.mem.Allocator, lane: *Lane) void {
     serial.lockUncancelable(lane.host.io);
     defer serial.unlock(lane.host.io);
     const slot = find(lane) orelse return;
@@ -69,7 +69,7 @@ pub fn released(lane: *Lane) void {
     defer driving = false;
     drive(held.unit);
     slot.* = null;
-    close(held);
+    close(allocator, held);
 }
 
 fn answer(lane: *Lane, request: Unit.Request) !Unit.Result {
