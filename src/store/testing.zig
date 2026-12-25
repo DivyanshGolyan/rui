@@ -408,9 +408,8 @@ pub const WorkBound = struct {
     pub fn check(bound: WorkBound, case: *const Case, stats: HistoryStats, name: []const u8, small: u64, large: u64) !void {
         std.debug.print("work {s} {s} rerun={} {s} {d} -> {d}\n", .{ @tagName(case.engine), @tagName(stats), case.rerun, name, small, large });
         try std.testing.expect(small > 0 and large > 0);
-        const runs: u64 = if (case.rerun) 2 else 1;
-        try std.testing.expect(@max(small, large) <= runs * bound.ceiling);
-        try std.testing.expect(large <= small + runs * bound.allowance);
+        try std.testing.expect(@max(small, large) <= bound.ceiling);
+        try std.testing.expect(large <= small + bound.allowance);
     }
 };
 

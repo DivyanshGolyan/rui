@@ -3034,7 +3034,8 @@ fn MeasuredWrite(comptime S: type) type {
             try work.begin(case, storage);
             defer work.cancel();
             try storage.queue().write(write, storage.testingLane(), .{&self});
-            return work.finish();
+            const reads = try work.finish();
+            return if (case.rerun) try std.math.divCeil(u64, reads, 2) else reads;
         }
     };
 }
