@@ -5179,6 +5179,10 @@ pub const Lane = struct {
         return true;
     }
 
+    fn yieldedForTesting(context: *anyopaque) bool {
+        return @import("testing_live.zig").yielded(std.testing.io, fromContext(context));
+    }
+
     fn releasedForTesting(lane: *Lane) void {
         @import("testing_live.zig").released(std.testing.allocator, lane);
     }
@@ -5303,7 +5307,7 @@ pub const Lane = struct {
         return if (lane.unit) |phase| phase.* == .idle and !lane.snapshotHeld() else true;
     }
 
-    const batch: Queue.Batch = .{ .offline = offline, .start = startBatch, .finish = finishBatch, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
+    const batch: Queue.Batch = .{ .offline = offline, .yielded = if (@import("builtin").is_test) yieldedForTesting else {}, .start = startBatch, .finish = finishBatch, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
 
     pub fn beginSurvey(lane: *Lane, reader: anytype, paused: bool, capacity: action_domain.Capacity) readiness_domain.Ready.Queued {
         lane.survey = .{ .asked = if (paused) .paused else .running, .capacity = capacity };
