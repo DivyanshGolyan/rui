@@ -1155,10 +1155,13 @@ pub fn applySqliteStep(database: *c.sqlite3, step: Migration) !void {
     }
     if (step.from == 175) try sqlite.migrationHash(database, true);
     defer if (step.from == 175) sqlite.migrationHash(database, false) catch unreachable;
-    const strict = try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='tool_set' AND instr(sql,'CHECK(')>0") != 0;
-    if (strict) {
+    if (try keptConstraints(database)) {
         for (step.sqlite) |statement| try sqlite.exec(database, inForm(statement, .strict));
     } else for (step.sqlite_plain orelse step.sqlite) |statement| try sqlite.exec(database, statement);
+}
+
+fn keptConstraints(database: *c.sqlite3) !bool {
+    return try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='tool_set' AND instr(sql,'CHECK(')>0") != 0;
 }
 
 fn inForm(statement: [:0]const u8, comptime form: Form) [:0]const u8 {
@@ -1295,14 +1298,24 @@ pub fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) 
         };
         switch (objects_found.take(row)) {
             .admitted => {},
-            .refused => return error.WrongStoreSchema,
+            .refused => {
+                if (comptime @import("builtin").is_test) if (report) std.debug.print("SQLite has an unexpected object {s}\n", .{row.name});
+                return error.WrongStoreSchema;
+            },
             .differs => |object| {
                 if (comptime @import("builtin").is_test) if (report) std.debug.print("SQLite object definition differs {s}\nexpected: {s}\nfound: {s}\n", .{ object.name, object.sql, row.sql.? });
                 return error.WrongStoreSchema;
             },
         }
     }
-    if (!objects_found.complete()) return error.WrongStoreSchema;
+    if (!objects_found.complete()) {
+        if (comptime @import("builtin").is_test) if (report) for (comptime objectsIn(.sqlite, form)) |object| {
+            var buffer: [256]u8 = undefined;
+            const found = try sqlite.pragmaInt(database, try std.fmt.bufPrintSentinel(&buffer, "SELECT count(*) FROM sqlite_schema WHERE name='{s}'", .{object.name}, 0));
+            if (found == 0) std.debug.print("SQLite lacks {s}\n", .{object.name});
+        };
+        return error.WrongStoreSchema;
+    }
 }
 
 fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {
@@ -1311,7 +1324,8 @@ fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch
         const other: Form = if (created_form == .strict) .plain else .strict;
         validateObjects(database, other, false) catch |second| {
             if (second != error.WrongStoreSchema) return second;
-            return validateObjects(database, created_form, true);
+            if (try keptConstraints(database)) return validateObjects(database, .strict, true);
+            return validateObjects(database, .plain, true);
         };
     };
     const statement = try sqlite.prepare(database, "SELECT format,store_id,store_selector FROM store WHERE slot=1");
