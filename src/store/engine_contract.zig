@@ -49,6 +49,7 @@ const store_access = @import("access.zig");
 const store_core = @import("Store.zig");
 const store_schema = @import("schema.zig");
 const store_testing = @import("testing.zig");
+const unit_calls = @import("testing_live.zig");
 const engineOf = store_testing.engineOf;
 const submitTestMessage = store_testing.submitTestMessage;
 const testing = @import("testing.zig");
@@ -3007,7 +3008,7 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
         .{ .item_id = "app-item-two", .name = "ask", .encoded_call_id = "app-call-two", .decoded_call_id = "app-call-two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     });
     meter.start();
-    const due = (try storage.nextAppCallDue()).?;
+    const due = (try unit_calls.nextAppCallDue(&storage)).?;
     try meter.stop(.nextAppCallDue);
     const handle = storage.appClaimant(1).handle(1);
     const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
@@ -3026,10 +3027,10 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try std.testing.expect(try replies.keep(storage.cutOffAppCall(.{ .context = &storage, .contains = NoLineOpen.contains })));
     try meter.stop(.cutOffAppCall);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.expireAppCall(due, .{})));
+    try std.testing.expect(try replies.keep(unit_calls.expireAppCall(&storage, due, .{})));
     try meter.stop(.expireAppCall);
-    try std.testing.expect(try replies.keep(storage.expireAppCall(due, .{})));
-    try std.testing.expect((try replies.keep(storage.nextAppCallDue())) == null);
+    try std.testing.expect(try replies.keep(unit_calls.expireAppCall(&storage, due, .{})));
+    try std.testing.expect((try replies.keep(unit_calls.nextAppCallDue(&storage))) == null);
     try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);
 }
 

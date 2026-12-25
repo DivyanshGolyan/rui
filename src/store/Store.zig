@@ -3317,26 +3317,6 @@ pub const Store = struct {
         _ = self.identities().app_call_waits.fetchAdd(1, .release);
     }
 
-    pub fn nextAppCallDue(self: *Store) !?u64 {
-        return self.queue().run(nextAppCallDueAcross, self.bind(), .{});
-    }
-
-    fn nextAppCallDueAcross(first: *Lane) !?u64 {
-        var due: ?u64 = null;
-        for (first.host.lanes()) |*lane| {
-            if (try nextAppCallDueHeld(lane)) |next| due = if (due) |earliest| @min(earliest, next) else next;
-        }
-        return due;
-    }
-
-    fn nextAppCallDueHeld(lane: *Lane) !?u64 {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.none, app_call_steps.nextDue(&access));
-    }
-
     pub fn heldAppCall(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
         return self.queue().run(heldAppCallAcross, self.bind(), .{handle});
     }
@@ -3371,14 +3351,6 @@ pub const Store = struct {
                 lane = home;
             },
         };
-    }
-
-    pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
-        return self.routeScan(expireAppCallHeld, .{ now_ms, faults });
-    }
-
-    fn expireAppCallHeld(lane: *Lane, now_ms: u64, faults: Faults) !transition.Routed(bool) {
-        return transition.apply(lane, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
