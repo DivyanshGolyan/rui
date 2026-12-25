@@ -1,7 +1,3 @@
-"""Fail when a catalog table, column or index is read by no statement the shipped rui runs.
-
-    python3 tests/ci/unread_schema.py <rui> <Store test binary>
-"""
 import re
 import sqlite3
 import sys

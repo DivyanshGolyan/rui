@@ -895,7 +895,6 @@ const written_tables = blk: {
                 .{ .name = "directory_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } }, .nullable = true },
                 .{ .name = "content_id", .type = .int },
                 .{ .name = "recorded_at", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "throwaway_unread", .type = .int, .nullable = true },
             },
             .primary_key = &.{ "session_ref", "sequence" },
             .uniques = &.{&.{ "admission_id", "position" }},
