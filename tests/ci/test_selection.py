@@ -35,7 +35,7 @@ AVAILABLE = set(build_files.steps())
 
 CODE_UNITS = frozenset({
     "astra_review", "caller_errors.TrustedPending", "comments", "conflict_alert", "deep_modules_allowance", "docs_only",
-    "flake_sources.FlakeSourcesTest", "fresh_candidate", "historical_upgrade_artifact", "mac_runner",
+    "flake_sources.FlakeSourcesTest", "fresh_candidate", "historical_upgrade_artifact",
     "release_under_test", "screens_cleanup", "sparse_checkouts", "typescript_policy",
 })
 HOST_UNITS = frozenset({
@@ -1255,7 +1255,8 @@ class SelectionTest(unittest.TestCase):
         self.assertNotIn('macos_split', workflow)
         self.assertNotIn('macos_split', Path('tests/ci/ci_plan.py').read_text())
         job = jobs['macos_build']
-        self.assertIn('needs: [plan, mac_runner]', job)
+        self.assertIn('    needs: plan\n', job)
+        self.assertIn('    runs-on: macos-15\n', job)
         self.assertIn('timeout-minutes: 90', job)
         self.assertIn('check-part: compiled\n', job)
         self.assertIn('TARGETS: ${{ needs.plan.outputs.native_targets }}', job)
@@ -1269,7 +1270,9 @@ class SelectionTest(unittest.TestCase):
         self.assertIn('uses: ./.github/actions/setup/fixtures', job)
         self.assertIn("targets: '[\"test-native\", \"test-store\"]'", job)
         suites = jobs['macos_suites']
-        self.assertIn('needs: [plan, mac_runner, macos_build, darwin_archive]', suites)
+        self.assertIn('needs: [plan, macos_build, darwin_archive]', suites)
+        self.assertIn('    runs-on: macos-15\n', suites)
+        self.assertIn('test "$(uname -m)" = arm64', suites)
         self.assertIn('ARTIFACT_ID: ${{ needs.macos_build.outputs.artifact }}', suites)
         self.assertNotIn('UNIT_ARTIFACT_ID', suites)
         restore = 'python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID"'
@@ -1963,13 +1966,6 @@ fi
                     self.assertEqual(workflow.count(diagnostic_gate), 1)
                     self.assertIn('tests/ci/cache_snapshot_proof.py', producer)
                     workflow = workflow.replace(diagnostic_gate, '', 1)
-                    mac_gate = ("publish-caches: ${{ github.ref == 'refs/heads/main' && "
-                                "needs.mac_runner.outputs.self_hosted != 'true' && 'true' || 'false' }}")
-                    for name in ('macos_build', 'macos_suites'):
-                        native = re.search(r'(?ms)^  ' + name + r':\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
-                        self.assertEqual(native.count(mac_gate), 1, name)
-                    self.assertEqual(workflow.count(mac_gate), 2)
-                    workflow = workflow.replace(mac_gate, '')
                     pr_job = re.search(r'(?ms)^  pr_linux:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                     self.assertIn("if: ${{ needs.plan.outputs.pr_job == 'true' }}", pr_job)
                     self.assertEqual(pr_job.count("publish-caches: 'false'"), 1)

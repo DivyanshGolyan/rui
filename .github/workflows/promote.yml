@@ -140,8 +140,6 @@ jobs:
       base: ${{ needs.batch.outputs.base }}
       head: ${{ needs.batch.outputs.head }}
       red-label: ${{ needs.batch.outputs.scheduled == 'true' && 'main-red' || 'promotion-red' }}
-    secrets:
-      MAC_RUNNER_STATUS_TOKEN: ${{ secrets.MAC_RUNNER_STATUS_TOKEN }}
   release:
     needs: [batch, qualify]
     if: ${{ !cancelled() && needs.batch.result == 'success' && needs.batch.outputs.size != '0' && (needs.batch.outputs.reuse == 'true' || needs.qualify.result == 'success') && !(needs.batch.outputs.scheduled == 'true' && vars.SCHEDULED_RELEASES == 'paused') }}
