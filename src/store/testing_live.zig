@@ -202,7 +202,6 @@ fn surveyStale(allocator: std.mem.Allocator, storage: *Store, paused: bool, capa
     for (storage.lanes()) |*lane| {
         if (lane.currentForTesting()) continue;
         try (try borrowedRun(allocator, lane, .{ .survey = .{ .paused = paused, .capacity = capacity } })).survey;
-        try lane.checkSurveyForTesting(paused, capacity);
     }
 }
 
@@ -210,7 +209,10 @@ pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool,
     if (storage.isFenced()) return error.StoreFenced;
     try surveyStale(allocator, storage, paused, capacity);
     var work: DispatchWork = .{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
-    for (storage.lanes()) |*lane| work = work.merge(lane.surveyedWork(paused, capacity));
+    for (storage.lanes()) |*lane| {
+        try lane.checkSurveyForTesting(paused, capacity);
+        work = work.merge(lane.surveyedWork(paused, capacity));
+    }
     return work;
 }
 

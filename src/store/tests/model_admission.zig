@@ -168,7 +168,10 @@ test "continuations are admitted in the order surveys found them ready, and by S
             try std.testing.expect(lower.operation_id < higher.operation_id);
 
             try settleCallsForTesting(&storage, &tmp, higher, "higher-output", &calls);
-            if (survey_between) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            if (survey_between) {
+                storage.testingLane().ready.through = 0;
+                _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            }
             try settleCallsForTesting(&storage, &tmp, lower, "lower-output", &calls);
             _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
 
