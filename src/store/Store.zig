@@ -4810,7 +4810,7 @@ const Inbox = struct {
 
 pub const Lane = struct {
     pub fn owesAnswer(lane: *Lane) void {
-        if (@import("builtin").is_test and lane.entry_owes != .nothing) lane.entry_owes = .answer;
+        if (@import("builtin").is_test and lane.entry_owes == .answered) lane.entry_owes = .answer;
     }
 
     pub fn noticeMail(lane: *Lane) void {
