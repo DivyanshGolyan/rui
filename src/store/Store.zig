@@ -4844,6 +4844,12 @@ pub const Lane = struct {
         return true;
     }
 
+    pub fn detachedForTesting(lane: *Lane) bool {
+        lane.inbox.mutex.lockUncancelable(std.testing.io);
+        defer lane.inbox.mutex.unlock(std.testing.io);
+        return lane.unit == null;
+    }
+
     fn yieldedForTesting(context: *anyopaque) bool {
         return @import("testing_live.zig").yielded(std.testing.io, fromContext(context));
     }
