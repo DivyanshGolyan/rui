@@ -539,6 +539,41 @@ test "a MySQL upgrade interrupted during index removal resumes from its saved fo
     }
 }
 
+test "a MySQL upgrade interrupted after any statement of the unread schema drop finishes it" {
+    if (!try mysql_testing.available()) return error.SkipZigTest;
+    const drops_from = 186;
+    const step = schema.migrations[drops_from - schema.migration_baseline];
+    for (0..step.mysql.len + 1) |ran| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = drops_from });
+        defer built.deinit();
+        for (step.mysql[0..ran]) |statement| try built.exec(statement);
+        try built.upgrade();
+        try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
+        try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
+    }
+}
+
+test "a revision saved with codec options is still refused after the unread schema drop" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |damaged| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_core.Store = undefined;
+                var built = try build(std.testing.io, case.engine, &tmp, &.{ .format = 186 });
+                if (damaged) try built.exec("UPDATE session_revision SET codec_options=x'00'");
+                try upgradeAndOpen(case, &storage, &tmp, &built);
+                defer storage.close() catch unreachable;
+                const revisions = try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{});
+                try std.testing.expect(revisions > 0);
+                try std.testing.expectEqual(if (damaged) revisions else 0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE codec='unsupported'", .{}));
+            }
+        }
+    }.run);
+}
+
 test "a Store built at every format from the baseline to the current one upgrades to a current Store" {
     const io = std.testing.io;
     inline for (.{ schema.Form.plain, schema.Form.strict }) |form| {
@@ -643,7 +678,7 @@ test "schema 174 migration backfills births and publishes above installed rows a
     }.run);
 }
 
-test "schema 179 copies active OpenAI facts and keeps the original model rows" {
+test "schema 179 copies active OpenAI facts" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const catalog = @import("../model_catalog.zig");
@@ -666,7 +701,6 @@ test "schema 179 copies active OpenAI facts and keeps the original model rows" {
             try std.testing.expectEqual(100, source.fetched_at);
             try std.testing.expectEqualStrings("openai", source.scope.?.slice());
             try std.testing.expect(source.etag == null and source.origin == null);
-            try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_fact", .{}));
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM provider_model_fact", .{}));
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM provider_model_fact WHERE created_at=90 AND updated_at=95", .{}));
             const fact = (try storage.modelFact(.{ .provider = "openai", .id = "kept" })).?;
@@ -687,7 +721,6 @@ test "schema 179 copies active OpenAI facts and keeps the original model rows" {
             try std.testing.expectEqual(8, refreshed.generation);
             try std.testing.expect(refreshed.scope == null);
             try std.testing.expectEqual(0, (try storage.readModelCatalog(arena.allocator(), need)).len);
-            try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_fact", .{}));
         }
     }.run);
 }

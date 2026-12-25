@@ -233,6 +233,7 @@ pub const ItemFlow = struct {
     codec: protocol.Codec = undefined,
     offered: tool_record.HostToolSet = undefined,
     imported: store_module.ImportedItem = undefined,
+    dropped_reasoning: u64 = 0,
     frame: ?Frame = null,
     capture: ?*InputCapture = null,
     next: usize = 0,
@@ -275,7 +276,8 @@ pub const ItemFlow = struct {
             .head => |head| try import_output.frameSummary(flow.arena, flow.codec, model, head.summary orelse no_recorded_summary),
             else => unreachable,
         };
-        flow.imported = .{ .session = flow.session, .step = flow.step, .dropped_reasoning = framed.dropped_reasoning };
+        flow.imported = .{ .session = flow.session, .step = flow.step };
+        flow.dropped_reasoning = framed.dropped_reasoning;
         flow.frame = try doors.prepareFrame(binding, flow.codec, framed);
         return flow.frame != null;
     }
@@ -375,7 +377,7 @@ pub const ItemFlow = struct {
                 .import_settle => {
                     flow.frame.?.close();
                     flow.frame = null;
-                    flow.landed = .{ .dropped_reasoning = flow.imported.dropped_reasoning };
+                    flow.landed = .{ .dropped_reasoning = flow.dropped_reasoning };
                 },
                 .import_resolve => |answer| {
                     if (flow.capture) |capture| capture.close();

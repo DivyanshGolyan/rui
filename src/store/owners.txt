@@ -7,7 +7,6 @@ content_part interned
 tool_record interned
 tool_set interned
 tool_set_member interned
-model_fact config
 provider_model_fact config
 session sessions session_ref parent_ref creator_ref app_lane
 session_model_choice sessions session_ref
@@ -28,7 +27,6 @@ model_call sessions session_ref
 context_capture sessions session_ref
 conversation_entry sessions session_ref
 model_output_item sessions session_ref
-model_output_part parent
 model_output_page parent
 action_operation sessions session_ref
 action_stop parent
