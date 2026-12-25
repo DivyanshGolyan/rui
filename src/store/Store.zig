@@ -2920,6 +2920,7 @@ pub const Store = struct {
     pub fn dispatchWorkHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         const self = lane.host;
         defer lane.ready.arrive();
+        if (!lane.currentForTesting()) lane.survey.kept = .none;
         const survey = lane.survey;
         const asked: @FieldType(Survey, "asked") = if (paused) .paused else .running;
         lane.survey.kept = .none;

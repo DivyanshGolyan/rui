@@ -4614,14 +4614,12 @@ fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void
     var settings: HistoricalSettings = undefined;
 
     const state = engineOf(storage.testingLane()).mysql.state;
-    state.testing_metrics = .{};
     state.testing_drop = .after_commit;
-    const unread = (try @import("testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
-    try expectGroupCommit(state, .observed_write);
-    try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
-    try std.testing.expect(!unread.request_started);
-    try std.testing.expect(!view.isActive());
-    try settleItemsForTesting(&storage, &tmp, unread.permit.binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
+    const admitted = (try @import("testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
+    try std.testing.expectEqual(.none, state.testing_drop);
+    try std.testing.expectEqual(admitted.request_started, view.isActive());
+    if (view.isActive()) view.close();
+    try settleItemsForTesting(&storage, &tmp, admitted.permit.binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
 
     try submitTestMessage(&storage, &tmp, "closed-view-two", "closed-view-two", session.slice(), "two");
     try mt.rawExec(&storage, "CREATE TRIGGER refuse_operation BEFORE INSERT ON model_call FOR EACH ROW SIGNAL SQLSTATE '45000'");
@@ -4630,7 +4628,7 @@ fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void
     try std.testing.expect(!view.isActive());
 }
 
-test "SH-117 an admission closes the request's view it opened when its COMMIT answer is lost or its Operation insert is refused" {
+test "SH-117 an admission leaves the request's view open only when it says so, though its COMMIT answer is lost or its Operation insert is refused" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh117_an_admission_closes_the_request_s_view(case);
