@@ -198,27 +198,19 @@ test "INS-22 the step to format 99 moves a saved failure line into the message, 
             const start = comptime failureLines98();
             try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
-            const rows = [_]struct { turn: u64, message: []const u8 = "", cut: bool = false }{
-                .{ .turn = 1 },
-                .{ .turn = 3, .message = "provider_http_400: bad request" },
+            const reports = [_]struct { turn: u64, message: []const u8, cut: bool }{
+                .{ .turn = 3, .message = "provider_http_400: bad request", .cut = false },
                 .{ .turn = 4, .message = "provider_http_400: truncated", .cut = true },
-                .{ .turn = 5, .message = "…" },
-                .{ .turn = 6 },
-                .{ .turn = 7 },
+                .{ .turn = 5, .message = "…", .cut = false },
             };
-            var request: protocol.ActivityPage = .{ .kinds = .initOne(.turn_ended) };
-            try request.session.set("d8mv7p");
-            const page = try store_core.activityPageForTesting(&storage, request);
-            try std.testing.expectEqual(rows.len, page.count);
-            for (page.items[0..page.count]) |item| {
-                const ended = item.value.turn_ended;
-                const row = for (rows) |row| {
-                    if (row.turn == ended.turn) break row;
-                } else return error.TestUnexpectedResult;
-                try std.testing.expectEqualStrings("", ended.report.code.text.slice());
-                try std.testing.expectEqualStrings(row.message, ended.report.message.text.slice());
-                try std.testing.expectEqual([2]bool{ false, row.cut }, [2]bool{ ended.report.code.cut, ended.report.message.cut });
+            for (reports) |expected| {
+                const saved = try store_testing.queryText(failure_report.json.max_bytes, &storage, "SELECT outcome_report FROM turn WHERE turn_id=?1", .{expected.turn});
+                const report = failure_report.json.decode(saved.slice()).?;
+                try std.testing.expectEqualStrings("", report.code.text.slice());
+                try std.testing.expectEqualStrings(expected.message, report.message.text.slice());
+                try std.testing.expectEqual([2]bool{ false, expected.cut }, [2]bool{ report.code.cut, report.message.cut });
             }
+            try std.testing.expectEqual(@as(u64, reports.len), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_report IS NOT NULL", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_content_id IS NOT NULL", .{}));
             try std.testing.expectEqual(@as(u64, 5), try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=1", .{}));
         }
