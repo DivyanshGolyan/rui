@@ -5565,7 +5565,7 @@ test "a tool read the Host refuses says which output is unavailable and why" {
     defer held.destroy();
     held.size.width = 120;
     try held.read(.{ .tool = .{ .tool = .{ .key = .{ .position = 1 }, .open = true } } }, Worker.refused);
-    try std.testing.expect(try rowWith(held, "! Tool output unavailable. HTTP 503; type: busy; code: host_busy\\\\x1b\\\\n") != null);
+    try std.testing.expect(try rowWith(held, "! Tool output unavailable. HTTP 503; type: busy; code: host_busy\\x1b") != null);
 }
 
 test "a read lost to the Host's transport or its fence loses the Host and keeps the draft, and any other failure ends the Session" {

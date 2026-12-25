@@ -49,8 +49,7 @@ pub fn Owed(comptime Failure: type) type {
                 .say => |said| said.words,
                 .copy => reading.copy_unavailable.words,
             });
-            try out.writeAll(" ");
-            try pending.failure.write(out);
+            try out.print(" HTTP {d}; type: {s}; code: {s}", .{ pending.failure.status, pending.failure.diagnostic.type.slice(), pending.failure.diagnostic.code.slice() });
         }
     };
 }
