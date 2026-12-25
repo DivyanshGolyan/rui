@@ -244,7 +244,7 @@ test "Full history answers a list's first check before a later list's failed ste
                 var capture: report_domain.SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 1024 * 1024 } };
                 try capture.create(root[0..length], 1, false);
                 defer capture.deinit();
-                const entry = try store_core.enter(storage.testingLane(), .none);
+                const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
                 defer entry.release();
                 var a: reads_domain.EdgeReadAccess = .open(&entry);
                 defer a.deinit();
@@ -385,7 +385,7 @@ test "Full revision queries bound the rows MySQL must drain after a streaming st
                     return true;
                 }
             };
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
             defer entry.release();
             var a: reads_domain.ReadAccess = .open(&entry);
             defer a.deinit();

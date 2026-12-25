@@ -738,7 +738,7 @@ test "Attempt checks keep main cost and prefix seals include one frontier reconc
         }
     }
     const head = try storage.attemptHeadForTesting(attempt.binding);
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     {
         var a: store_access.Access(.read, error{}) = .open(&entry);

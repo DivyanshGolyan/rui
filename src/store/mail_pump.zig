@@ -53,7 +53,7 @@ const Submission = struct {
 
     fn selectBirthHeld(lane: *Lane, input: Submission) !claims.Selection {
         const self = lane.host;
-        const entry = try core.enter(lane, .none);
+        const entry = try core.enter(lane, .selectBirth, .none);
         defer entry.release();
         var a: Reader = .open(&entry);
         defer a.deinit();
@@ -89,7 +89,7 @@ fn forHost(db: *Store, original: anytype) @TypeOf(original) {
 }
 
 fn configureHeld(lane: *Lane, input: commands.Configure.Input, faults: core.Faults) !commands.Configure.Result {
-    return transition.apply(lane, commands.Configure, forHost(lane.host, input), faults);
+    return transition.apply(lane, .configure, commands.Configure, forHost(lane.host, input), faults);
 }
 
 fn submitMessage(db: *Store, dispatch: Store.MessageDispatch, input: commands.SubmitMessage.Input, faults: core.Faults) !void {
@@ -97,11 +97,11 @@ fn submitMessage(db: *Store, dispatch: Store.MessageDispatch, input: commands.Su
 }
 
 fn submitMessageWithModelHeld(lane: *Lane, input: commands.SubmitMessage.Input, faults: core.Faults) !commands.SubmitMessage.Result {
-    return transition.apply(lane, commands.SubmitMessage, forHost(lane.host, input), faults);
+    return transition.apply(lane, .submitMessageWithModel, commands.SubmitMessage, forHost(lane.host, input), faults);
 }
 
 fn startAgentHeld(lane: *Lane, input: commands.StartAgent.Input, faults: core.Faults) !commands.StartAgent.Result {
-    return transition.apply(lane, commands.StartAgent, forHost(lane.host, input), faults);
+    return transition.apply(lane, .startAgent, commands.StartAgent, forHost(lane.host, input), faults);
 }
 
 fn makeBirth(db: *Store, comptime T: type, pending: Submission, input: T.Input, faults: core.Faults) mail_round.Birth {

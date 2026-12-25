@@ -296,7 +296,7 @@ test "floor preparation yields between manifest reads and accepts its frozen pre
 }
 
 fn expectMalformedPressurePreparationForTesting(storage: *Store, session: []const u8) !void {
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var access: @import("../access.zig").Access(.read, error{}) = .open(&entry);
     defer access.deinit();

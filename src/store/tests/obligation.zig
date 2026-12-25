@@ -112,7 +112,7 @@ fn compareOracleBatch(storage: *Store, sessions: []const []const u8, when: []con
         try std.testing.expectEqual(bytes, text.len);
         ref.* = text[0..bytes].*;
     }
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();
@@ -322,7 +322,7 @@ const LocalChanges = struct {
     }
 
     fn run(storage: *Store, changes: LocalChanges) !void {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var body = changes;
         return entry.finishTransaction(store_core.Ordinary.none, .{}, shared_fixtures.TestingScript(LocalChanges).run(&entry, &body));
@@ -825,7 +825,7 @@ test "obligation frontier preserves eligible admission times when clocks step ba
 
         fn expectSeed(storage: *Store, root: []const u8, expected: ?u64) !void {
             try store_testing.drainPeerMail(storage);
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
             defer entry.release();
             var a: reads_domain.ReadAccess = .open(&entry);
             defer a.deinit();

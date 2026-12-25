@@ -125,7 +125,7 @@ fn takeEveryIdentityForTesting(storage: *Store) ![std.enums.values(store_core.Id
         "SELECT max(outbox_id) FROM session_mail",
     };
     var taken: [maxima.len]u64 = undefined;
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     try store_core.begin(storage.testingLane());
     inline for (comptime std.enums.values(store_core.Identity), maxima, &taken) |column, maximum, *value| {
@@ -209,7 +209,7 @@ test "a round queues one statement any number of times, an engine pass before ea
             return .done;
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var rebinding: Rebinding = .{ .storage = &storage };
     try TestingScript(Rebinding).run(&entry, &rebinding);
@@ -251,7 +251,7 @@ test "a guard that fails in an engine pass fails the next run, and nothing after
             return store_testing.sqlite_only.queryU64(b.storage, "SELECT created_at FROM session WHERE session_ref=?1", .{b.session});
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var dating: Dating = .{ .storage = &storage, .session = session.slice() };
     try std.testing.expectError(error.TestingGuard, TestingScript(Dating).run(&entry, &dating));
@@ -358,7 +358,7 @@ test "SQLite single commit keeps autocommit on success guard failure and abandon
         pub fn committed(_: *const @This()) Result {}
     };
     for (std.enums.values(Outcome)) |outcome| {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var statements: TestingStatements = .{};
         statements.begin(storage.sqliteDatabase());
@@ -500,7 +500,7 @@ test "a round's failed step is named by the statement that failed" {
     defer storage.close() catch unreachable;
     _ = try configureTestSession(&storage, "failed-on");
     inline for (.{ .{ Pair.first, error.FirstFailed }, .{ Pair.second, error.SecondFailed } }) |case| {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var a: reads_domain.EdgeReadAccess = .open(&entry);
         defer a.deinit();

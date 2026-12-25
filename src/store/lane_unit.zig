@@ -260,7 +260,7 @@ const Bash = struct {
     result: anyerror!?action.ActionAttemptAdmission,
 
     fn begin(b: *Bash, lane: *Lane) bool {
-        b.entry = core.enter(lane, .none) catch |err| {
+        b.entry = core.enter(lane, .admitBash, .none) catch |err| {
             b.result = err;
             return false;
         };
@@ -393,7 +393,7 @@ const Retry = struct {
     result: anyerror!usize = 0,
 
     fn claim(retry: *Retry, lane: *Lane) bool {
-        retry.entry = core.enter(lane, .none) catch |err| {
+        retry.entry = core.enter(lane, .admitRetries, .none) catch |err| {
             retry.result = err;
             return false;
         };
@@ -829,7 +829,7 @@ pub const Unit = struct {
                 const lane = u.lane;
                 u.select(.survey);
                 const s = &u.work.survey;
-                s.entry = try core.enter(lane, .none);
+                s.entry = try core.enter(lane, .dispatchWork, .none);
                 s.reader.initResumable(&s.entry);
                 switch (request) {
                     .app_wait => {
@@ -1402,7 +1402,7 @@ pub const Unit = struct {
         u.select(.arguments);
         const lane = u.lane;
         const a = &u.work.arguments;
-        a.* = .{ .entry = try core.enter(lane, .none), .reader = undefined, .source = source, .start = start, .into = into[0..count] };
+        a.* = .{ .entry = try core.enter(lane, .readOwnedContent, .none), .reader = undefined, .source = source, .start = start, .into = into[0..count] };
         a.reader.initResumable(&a.entry);
         a.reader.sendRaw(@intCast(source.window.content_id), start, count);
         u.enterPhase(.arguments);

@@ -625,11 +625,17 @@ pub fn WritePass(comptime Refusal: type) type {
     };
 }
 
+fn onlyReads(comptime mode: Mode) void {
+    if (mode != .read and mode != .survey) @compileError("only the transition runner opens a writing Access");
+}
+
 pub fn Access(comptime mode: Mode, comptime Guards: type) type {
+    onlyReads(mode);
     return AccessOn(.loop, mode, Guards);
 }
 
 pub fn EdgeAccess(comptime mode: Mode, comptime Guards: type) type {
+    onlyReads(mode);
     return AccessOn(.edge, mode, Guards);
 }
 
@@ -701,6 +707,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         };
 
         pub fn open(entry: *const store_core.Entry) Self {
+            entry.reading();
             return .{ .lane = entry.lane, .heads_read = headsOf(entry.lane) };
         }
 
@@ -1946,7 +1953,7 @@ test "SH-205 the set head write and record_state save the same Session claim" {
 
         fn loadClaimForTesting(self: *Store, session: []const u8) !rsql.SessionHead {
             const lane = self.testingLane();
-            const entry = try store_core.enter(lane, .none);
+            const entry = try store_core.enter(lane, .checkAttempt, .none);
             defer entry.release();
             var read: Access(.read, error{}) = .open(&entry);
             defer read.deinit();
@@ -1960,9 +1967,9 @@ test "SH-205 the set head write and record_state save the same Session claim" {
         fn writeClaimForTesting(comptime S: type, self: *Store, claim: *Positions, change: ?HeadChange) !void {
             const scalar = if (change == null) try claim.sessionWrite() else null;
             const lane = self.testingLane();
-            const entry = try store_core.enter(lane, .none);
+            const entry = try store_core.enter(lane, .configure, .none);
             defer entry.release();
-            var writer: Access(.single, error{SetCountMiss}) = undefined;
+            var writer: AccessOn(.loop, .single, error{SetCountMiss}) = undefined;
             writer.initUnit(&entry, .init(.{ .session = claim.head.ref }));
             defer writer.deinit();
             var list: S.Args.Buffer = .{};
@@ -1998,7 +2005,7 @@ test {
 }
 
 test "a write names its Session outside the unit unless the decision owns it, its cohort holds it or a crossing grants it" {
-    var a: Access(.write, error{}) = .{ .lane = undefined };
+    var a: AccessOn(.loop, .write, error{}) = .{ .lane = undefined };
     const one = rsql.Positive.of(1);
     const Pair = struct { session: rsql.SessionHead, sender: rsql.SessionHead, ordinal: u64 };
     const pair: Pair = .{

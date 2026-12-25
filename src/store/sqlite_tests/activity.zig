@@ -184,7 +184,7 @@ test "the queued Messages cost the queue, not the history after a page's end" {
         const statement = try store_testing.engineOf(storage.testingLane()).sqlite.cachedTyped(reads_domain.queued);
         for ([_]u64{ 2, 2 * history + 1 }, [_]u64{ 1, history }, cost) |end, newest, *probe| {
             _ = c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_VM_STEP, 1);
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
             defer entry.release();
             var access: reads_domain.ReadAccess = .open(&entry);
             defer access.deinit();

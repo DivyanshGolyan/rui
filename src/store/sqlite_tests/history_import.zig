@@ -62,11 +62,11 @@ fn importBindsOneFreshSessionPerSource(case: *store_testing.Case) !void {
 
     const second = try begun(try storage.beginHistoryImport(other.slice(), second_source, 1, .{}));
     const facts = lookup: {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         break :lookup (try entry.lookup(history_import.SealFacts, second.import_id)).?;
     };
-    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try @import("../transition.zig").apply(storage.testingLane(), history_import.Seal, .{ .import_id = first.import_id, .items = 0, .facts = facts }, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try @import("../transition.zig").applyUnnamed(storage.testingLane(), history_import.Seal, .{ .import_id = first.import_id, .items = 0, .facts = facts }, .{}));
     try std.testing.expectEqual(second, try begun(try storage.beginHistoryImport(other.slice(), second_source, 1, .{})));
     try std.testing.expectEqual(history_import.SealAnswer{ .count_mismatch = .{ .landed = 0 } }, try storage.sealHistoryImport(first.import_id, 3, .{}));
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(first.import_id, 0, .{}));
@@ -616,11 +616,11 @@ fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
     try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 1, "call-1", .{ .succeeded = .{ .text = "notes" } }));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
     const facts = lookup: {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         break :lookup (try entry.lookup(history_import.SealFacts, id)).?;
     };
-    try std.testing.expectEqual(history_import.SealAnswer.item_unfinished, try @import("../transition.zig").apply(storage.testingLane(), history_import.Seal, .{ .import_id = id, .items = 1, .facts = facts, .refresh = true }, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.item_unfinished, try @import("../transition.zig").applyUnnamed(storage.testingLane(), history_import.Seal, .{ .import_id = id, .items = 1, .facts = facts, .refresh = true }, .{}));
     try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(s, .{ .import_id = id, .ordinal = 1 }, tools, .{}));
     try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, id, 1, "call-1", .{ .succeeded = .{ .text = "notes" } }));
 

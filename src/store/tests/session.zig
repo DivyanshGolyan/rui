@@ -188,14 +188,14 @@ const SessionInsert = struct {
 };
 
 fn insertSessionForTesting(storage: *Store, current: *const configuration_domain.CurrentConfiguration, ref: *const [protocol.session_id_bytes]u8) !void {
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var insert: SessionInsert = .{ .current = current, .ref = ref, .then = .done };
     return TestingScript(SessionInsert).run(&entry, &insert);
 }
 
 fn writeSessionForTesting(storage: *Store, current: *const configuration_domain.CurrentConfiguration, ref: *const [protocol.session_id_bytes]u8, then: TestingAsk) !void {
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var insert: SessionInsert = .{ .current = current, .ref = ref, .then = then };
     return entry.finish(store_core.Ordinary.none, TestingScript(SessionInsert).run(&entry, &insert));
@@ -453,7 +453,7 @@ test "L1 a Host-wide write on a lane other than lane 0 fences the Host and saves
             const entries = [_]model_catalog.Entry{.{ .id = "host-wide-lane", .context_window = 1, .efforts = .{}, .provider = "openai" }};
             const save = struct {
                 fn run(lane: *store_core.Lane, saved: []const model_catalog.Entry) !void {
-                    return transition.apply(lane, model_facts_domain.Save, .{ .entries = saved, .etag = @as(?[]const u8, "\"lane\"") }, .{});
+                    return transition.applyUnnamed(lane, model_facts_domain.Save, .{ .entries = saved, .etag = @as(?[]const u8, "\"lane\"") }, .{});
                 }
             }.run;
             try std.testing.expectError(error.HostOutsideLane, storage.queue().write(save, &storage.lanes()[1], .{entries[0..]}));

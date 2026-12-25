@@ -362,7 +362,7 @@ pub fn finishParked(db: *Store) !void {
 pub fn discoverMailHeld(lane: *Lane, cursor: ?mail.Cursor) !mail.Discover.Result {
     const empty = if (cursor == null) lane.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.pairs)) return .{};
-    const page = try transition.apply(lane, mail.Discover, cursor, .{});
+    const page = try transition.apply(lane, .discoverMail, mail.Discover, cursor, .{});
     if (empty) |indexes| if (page.len == 0 and page.after == null) indexes.insert(.pairs);
     return page;
 }
@@ -370,7 +370,7 @@ pub fn discoverMailHeld(lane: *Lane, cursor: ?mail.Cursor) !mail.Discover.Result
 fn discoverResultsHeld(lane: *Lane, cursor: ?Ref) !tree.DiscoverHeld.Result {
     const empty = if (cursor == null) lane.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.results)) return .{ .len = 0 };
-    const page = try transition.apply(lane, tree.DiscoverHeld, cursor, .{});
+    const page = try transition.apply(lane, .discoverResults, tree.DiscoverHeld, cursor, .{});
     if (empty) |indexes| if (page.len == 0 and page.after == null) indexes.insert(.results);
     return page;
 }
@@ -380,11 +380,11 @@ pub fn discoverResults(self: *Store, cursor: ?Ref) !tree.DiscoverHeld.Result {
 }
 
 pub fn drainResultHeld(lane: *Lane, target: protocol.Birth, captured: ?*const Capture, faults: core.Faults) !tree.Drain.Result {
-    return transition.apply(lane, tree.Drain, .{ .target = target, .captured = captured }, faults);
+    return transition.apply(lane, .drainResult, tree.Drain, .{ .target = target, .captured = captured }, faults);
 }
 
 pub fn heldBindingHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Allocator) !?Store.MailBinding {
-    const entry = try core.enter(lane, .none);
+    const entry = try core.enter(lane, .heldBinding, .none);
     defer entry.release();
     var a: Reader = .open(&entry);
     defer a.deinit();
@@ -414,7 +414,7 @@ fn resultBinding(a: *Reader, handle: content.Field.Present, arena: std.mem.Alloc
 }
 
 pub fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview, bindings: []?Store.MailBinding, arena: std.mem.Allocator) !void {
-    const entry = try core.enter(lane, .none);
+    const entry = try core.enter(lane, .mailPreflight, .none);
     defer entry.release();
     var a: Reader = .open(&entry);
     defer a.deinit();
@@ -445,7 +445,7 @@ pub fn receiveWrite(db: *Store, comptime Hook: type, keys: []const ready.Key, ho
     const Job = struct {
         fn receiveMailHeld(lane: *Lane, input: Receive.Input, initial: Hook, inject: core.Faults) !mail.Results {
             input.hook.* = initial;
-            return transition.apply(lane, Receive, input, inject);
+            return transition.apply(lane, .receiveMail, Receive, input, inject);
         }
     };
     var scratch: mail.Scratch = undefined;
@@ -453,7 +453,7 @@ pub fn receiveWrite(db: *Store, comptime Hook: type, keys: []const ready.Key, ho
 }
 
 pub fn forgetMailHeld(lane: *Lane, tokens: []const mail.DeliveryToken) !void {
-    return transition.apply(lane, mail.Forget, tokens, .{});
+    return transition.apply(lane, .forgetMail, mail.Forget, tokens, .{});
 }
 
 fn forgetWrite(db: *Store, tokens: []const mail.DeliveryToken) !void {

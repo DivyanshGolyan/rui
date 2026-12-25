@@ -554,7 +554,7 @@ pub fn openContentIdentity(lane: *store_core.Lane, reference: ContentReference, 
 }
 
 fn openContentIdentityHeld(lane: *store_core.Lane, reference: ContentReference, consumer: Consumer) !ContentLocation {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .openContentIdentity, .none);
     defer entry.release();
     const id = try readContentId(&entry, reference, consumer);
     return .{ .lane = lane, .reference = reference, .content_id = id };
@@ -623,7 +623,7 @@ pub fn readContent(lane: *store_core.Lane, window: *ContentWindow, start: u64, d
 }
 
 fn readOwnedContentHeld(lane: *store_core.Lane, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !void {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .readOwnedContent, .none);
     defer entry.release();
     var a: Access(.read, error{}) = .open(&entry);
     defer a.deinit();

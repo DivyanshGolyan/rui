@@ -773,7 +773,7 @@ fn agreedReadiness(storage: *Store, sessions: []const change_ring.Id, out: []?re
     var start: usize = 0;
     while (start < sessions.len) : (start += readiness_domain.batch) {
         const end = @min(start + readiness_domain.batch, sessions.len);
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var a: reads_domain.ReadAccess = .open(&entry);
         defer a.deinit();
@@ -796,7 +796,7 @@ fn consistency(storage: *Store, sessions: []const change_ring.Id, out: []@FieldT
     var start: usize = 0;
     while (start < sessions.len) : (start += readiness_domain.batch) {
         const end = @min(start + readiness_domain.batch, sessions.len);
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var a: reads_domain.ReadAccess = .open(&entry);
         defer a.deinit();
@@ -1066,7 +1066,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
 const Selected = @FieldType(model_admission_domain.Probe.Answers, "plain");
 
 fn agreedSelection(storage: *Store, kind: ModelAdmissionKind, session: *const change_ring.Id) !Selected {
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();
@@ -3012,7 +3012,7 @@ fn MeasuredWrite(comptime S: type) type {
         }
 
         fn write(lane: *store_core.Lane, self: *Self) !void {
-            const entry = try store_core.enter(lane, .none);
+            const entry = try store_core.enterUnnamed(lane, .none);
             defer entry.release();
             var sessions = self.rows.args().sessions();
             while (sessions.next()) |session| try shared_fixtures.touchForTesting(lane.host, &session);
@@ -3350,7 +3350,7 @@ test "catalog provider lookup is byte exact for live, configured and unknown con
             var storage: Store = undefined;
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
             defer storage.close() catch unreachable;
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
             defer entry.release();
             var a: reads_domain.EdgeReadAccess = .open(&entry);
             defer a.deinit();
@@ -4946,7 +4946,7 @@ test "one or two survivors after stopped admissions take bounded selection, impo
             try std.testing.expectEqual(survivors, selection.selected);
             try std.testing.expectEqual(8 * survivors, selection.message_bytes);
             {
-                const entry = try store_core.enter(storage.testingLane(), .none);
+                const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
                 defer entry.release();
                 var reader: reads_domain.ReadAccess = .open(&entry);
                 defer reader.deinit();

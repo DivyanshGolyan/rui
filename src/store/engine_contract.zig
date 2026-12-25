@@ -750,7 +750,7 @@ fn planTrips(case: *store_testing.Case) !void {
     defer seed.close();
     const storage = &seed.storage;
     const before = RoundMeter.QueryShape.snapshot(storage);
-    _ = try transition.apply(storage.testingLane(), TestingDating, .{ .session = &seed.sessions[0], .revision = 1, .finish = .commit }, .{});
+    _ = try transition.applyUnnamed(storage.testingLane(), TestingDating, .{ .session = &seed.sessions[0], .revision = 1, .finish = .commit }, .{});
     const scalar = RoundMeter.QueryShape.snapshot(storage).since(before);
     var inputs: [transition.cohort_max]T.Input = undefined;
     for (&inputs, seed.sessions[0..inputs.len]) |*input, session| input.* = .{ .session = session };
@@ -1218,7 +1218,7 @@ const TestingFollow = struct {
     }
 
     fn held(lane: *store_core.Lane, session: []const u8, follows: bool) !Result {
-        return transition.apply(lane, TestingFollow, .{ .session = session, .follow = follows }, .{});
+        return transition.applyUnnamed(lane, TestingFollow, .{ .session = session, .follow = follows }, .{});
     }
 };
 
@@ -1311,7 +1311,7 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
             return .commit;
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var counted: Counted = .{ .session = session, .at = at, .revision = revision, .rows = rows };
     return entry.finishTransaction(error{TestingGuard}, .{}, TestingScript(Counted).run(&entry, &counted));
@@ -1343,7 +1343,7 @@ fn sh103_a_transition_s_commit_lands_its_writes(case: *store_testing.Case) !void
     const session = try configureTestSession(&storage, "transition-commit");
     const before: TestingDatingState = try .of(&storage);
     const rounds = storage.testing_content_work.rounds;
-    const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
+    const result = try transition.applyUnnamed(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
     try std.testing.expectEqual(TestingDating.Result{ .committed = before.next_position }, result);
     if (!case.rerun) try std.testing.expectEqual(rounds + 2, storage.testing_content_work.rounds);
     const after: TestingDatingState = try .of(&storage);
@@ -1360,7 +1360,7 @@ fn sh103_a_transition_that_ends_done_leaves_nothing(case: *store_testing.Case) !
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-done");
     const before: TestingDatingState = try .of(&storage);
-    const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .done }, .{});
+    const result = try transition.applyUnnamed(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .done }, .{});
     try std.testing.expectEqual(TestingDating.Result.done, result);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     try std.testing.expect(!storage.isFenced());
@@ -1374,7 +1374,7 @@ fn sh103_a_transition_s_declined_guard_answers_declined(case: *store_testing.Cas
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-declined");
     const before: TestingDatingState = try .of(&storage);
-    const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 99, .finish = .commit }, .{});
+    const result = try transition.applyUnnamed(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 99, .finish = .commit }, .{});
     try std.testing.expectEqual(TestingDating.Result.declined, result);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     try std.testing.expect(!storage.isFenced());
@@ -1389,14 +1389,14 @@ fn sh103_a_transition_s_failure_hook_runs_when(case: *store_testing.Case) !void 
     const session = try configureTestSession(&storage, "transition-failing");
     const before: TestingDatingState = try .of(&storage);
     var failed = false;
-    try std.testing.expectError(error.TestingGuard, transition.apply(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 99, .fail_step = false, .failed = &failed }, .{}));
+    try std.testing.expectError(error.TestingGuard, transition.applyUnnamed(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 99, .fail_step = false, .failed = &failed }, .{}));
     try std.testing.expect(failed);
     failed = false;
-    try std.testing.expectError(error.TestingStep, transition.apply(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = true, .failed = &failed }, .{}));
+    try std.testing.expectError(error.TestingStep, transition.applyUnnamed(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = true, .failed = &failed }, .{}));
     try std.testing.expect(failed);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     failed = false;
-    try transition.apply(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = false, .failed = &failed }, .{});
+    try transition.applyUnnamed(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = false, .failed = &failed }, .{});
     try std.testing.expect(!failed);
     try std.testing.expect(!storage.isFenced());
 }
@@ -1409,7 +1409,7 @@ fn sh103_a_transition_s_guard_that_it_does(case: *store_testing.Case) !void {
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-guard");
     const before: TestingDatingState = try .of(&storage);
-    try std.testing.expectError(error.TestingGuard, transition.apply(storage.testingLane(), TestingBegin, .{ .lane = storage.testingLane(), .session = session.slice(), .revision = 99 }, .{}));
+    try std.testing.expectError(error.TestingGuard, transition.applyUnnamed(storage.testingLane(), TestingBegin, .{ .lane = storage.testingLane(), .session = session.slice(), .revision = 99 }, .{}));
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
     try std.testing.expect(!storage.isFenced());
@@ -1696,7 +1696,7 @@ fn sh105_a_queued_read_s_destination_holds_poison(case: *store_testing.Case) !vo
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "poison");
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
@@ -1729,7 +1729,7 @@ fn sh105_a_queued_readinto_s_found_is_pending(case: *store_testing.Case) !void {
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "found-pending");
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
@@ -1788,9 +1788,9 @@ fn sh105_a_transition_s_round_names_the_failed(case: *store_testing.Case) !void 
         try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         const session = try configureTestSession(&storage, "transition-named");
-        try transition.apply(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{});
+        try transition.applyUnnamed(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{});
         try store_testing.failReadsOf(&storage, failing[0]);
-        try std.testing.expectError(failing[1], transition.apply(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{}));
+        try std.testing.expectError(failing[1], transition.applyUnnamed(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{}));
         try std.testing.expect(!storage.isFenced());
     }
 }
@@ -1835,7 +1835,7 @@ fn sh105_store_mysql_live_first_access_guard_survives() !void {
         }
     };
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var guarded: Guarded = .{ .lane = entry.lane, .duplicate = duplicate };
         try std.testing.expectError(error.LiveGuard, TestingScript(Guarded).run(&entry, &guarded));
@@ -1857,7 +1857,7 @@ fn sh106_a_transition_with_a_wide_pass_steps(case: *store_testing.Case) !void {
     inline for (.{ transition.Pass.wide, transition.Pass.ordinary }, &passes) |width, *taken| {
         const before = RoundMeter.QueryShape.snapshot(&storage);
         const rounds = storage.testing_content_work.rounds;
-        try transition.apply(storage.testingLane(), TestingPassWidth(width), .{}, .{});
+        try transition.applyUnnamed(storage.testingLane(), TestingPassWidth(width), .{}, .{});
         taken.* = RoundMeter.QueryShape.snapshot(&storage).since(before).access_passes;
         if (!case.rerun) try std.testing.expectEqual(rounds + (if (width == .wide) 1 else 2), storage.testing_content_work.rounds);
     }
@@ -1875,9 +1875,9 @@ fn sh106_a_step_sees_its_transaction_open_once(case: *store_testing.Case) !void 
     const session = try configureTestSession(&storage, "transition-open");
     const taken = try store_testing.queryU64(&storage, "SELECT min(content_id) FROM content", .{});
     const input: TestingTransactionOpen(.inside).Input = .{ .session = session.slice(), .taken = taken };
-    try std.testing.expectEqual([3]bool{ false, true, true }, try transition.apply(storage.testingLane(), TestingTransactionOpen(.inside), input, .{}));
-    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.apply(storage.testingLane(), TestingTransactionOpen(.outside), input, .{}));
-    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.apply(storage.testingLane(), TestingTransactionOpen(.failed), input, .{}));
+    try std.testing.expectEqual([3]bool{ false, true, true }, try transition.applyUnnamed(storage.testingLane(), TestingTransactionOpen(.inside), input, .{}));
+    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.applyUnnamed(storage.testingLane(), TestingTransactionOpen(.outside), input, .{}));
+    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.applyUnnamed(storage.testingLane(), TestingTransactionOpen(.failed), input, .{}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -1890,7 +1890,7 @@ fn sh106_a_transition_s_paged_round_runs_again(case: *store_testing.Case) !void 
     for ([_][]const u8{ "pages-a", "pages-b", "pages-c" }) |key| _ = try configureTestSession(&storage, key);
     const sessions = try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{});
     const rounds = storage.testing_content_work.rounds;
-    try std.testing.expectEqual(sessions, try transition.apply(storage.testingLane(), TestingSessionPages, .{}, .{}));
+    try std.testing.expectEqual(sessions, try transition.applyUnnamed(storage.testingLane(), TestingSessionPages, .{}, .{}));
     try std.testing.expectEqual(rounds + sessions + 1, storage.testing_content_work.rounds);
 }
 
@@ -1920,7 +1920,7 @@ fn sh106_a_transition_s_rounds_before_begin_read(case: *store_testing.Case) !voi
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-begin");
-    const open = try transition.apply(storage.testingLane(), TestingBegin, .{ .lane = storage.testingLane(), .session = session.slice(), .revision = 1 }, .{});
+    const open = try transition.applyUnnamed(storage.testingLane(), TestingBegin, .{ .lane = storage.testingLane(), .session = session.slice(), .revision = 1 }, .{});
     try std.testing.expectEqual([2]bool{ false, true }, open);
     try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
 }
@@ -1986,7 +1986,7 @@ fn sh107_buffered_payload_boundaries_and_streamed_payloads_preserve(case: *store
     };
     for ([_]usize{ 0, 1, chunk - 1, chunk, chunk + 1, 3 * chunk + 17, source.len }) |length| {
         const bytes = source[0..length];
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var import: Import = .{ .bytes = bytes };
         try TestingScript(Import).run(&entry, &import);
@@ -2052,7 +2052,7 @@ fn sh107_a_content_sink_opens_only_on_a(case: *store_testing.Case) !void {
             return .round;
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var sinks: Sinks = .{ .lane = entry.lane, .existing = existing };
     try TestingScript(Sinks).run(&entry, &sinks);
@@ -2209,7 +2209,7 @@ fn sh108_every_round_of_a_write_access_dates(case: *store_testing.Case) !void {
             }
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var dating: Dating = .{ .lane = entry.lane, .io = io, .sessions = .{ first.slice(), second.slice() } };
     try TestingScript(Dating).run(&entry, &dating);
@@ -2331,7 +2331,7 @@ fn sh109_more_touches_than_fit(case: *store_testing.Case) !void {
         }
     };
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var overflow: Overflow = .{ .all = &sessions };
         try entry.finishTransaction(error{TestingGuard}, .{}, TestingScript(Overflow).run(&entry, &overflow));
@@ -2353,7 +2353,7 @@ fn sh109_the_touch_oracle_names_a_session_whose(case: *store_testing.Case) !void
     const session = configured.accepted.session.slice();
     const generation = storage.commit_generation.load(.acquire);
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         try std.testing.expect(store_core.untouchedForTesting(storage.testingLane()) == null);
         try store_testing.exec(&storage, "UPDATE session SET label='forgot' WHERE session_ref=?1", .{session});
@@ -2414,7 +2414,7 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     const session = try testing.configureTestSession(&storage, "oracle-uncommitted");
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     const Head = @import("tests.zig").TestingRound.head;
     var head: Head.Row = undefined;
@@ -3777,7 +3777,7 @@ fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case, 
     const session = try configureTestSession(&storage, "transition-refused-commit");
     const before: TestingDatingState = try .of(&storage);
     store_testing.failCommits(&storage, true);
-    const result = transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
+    const result = transition.applyUnnamed(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
     store_testing.failCommits(&storage, false);
     try std.testing.expectError(error.SqliteExecFailed, result);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
@@ -3816,7 +3816,7 @@ const cardinality_each = rsql.Read(.{
 });
 
 fn runCardinalityRead(storage: *Store, comptime S: type, destination: *S.Result) !void {
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
@@ -3850,7 +3850,7 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
     try runCardinalityRead(&storage, cardinality_at_most, &at_most);
     try std.testing.expectEqual(@as(usize, 0), at_most.len);
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
@@ -3873,7 +3873,7 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
     try std.testing.expectEqual(@as(usize, 2), at_most.len);
     visitor = .{};
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
@@ -3920,11 +3920,11 @@ fn sh206_a_key_list_read_answers_each_listed_key_that_has_a_row(case: *store_tes
     const second = try configureTestSession(&storage, "keyed-second");
     var json: [128]u8 = undefined;
     const keys = try std.fmt.bufPrint(&json, "[[7,\"{s}\"],[5,\"nosuch\"],[3,\"{s}\"]]", .{ second.slice(), first.slice() });
-    const both = try transition.apply(storage.testingLane(), TestingKeyed, .{ .keys = keys }, .{});
+    const both = try transition.applyUnnamed(storage.testingLane(), TestingKeyed, .{ .keys = keys }, .{});
     try std.testing.expectEqual(@as(u16, 2), both.len);
     try std.testing.expectEqual(@as(u64, 3), both.items[0].id);
     try std.testing.expectEqual(@as(u64, 7), both.items[1].id);
-    try std.testing.expectEqual((try transition.apply(storage.testingLane(), TestingKeyed, .{ .keys = "[]" }, .{})).len, 0);
+    try std.testing.expectEqual((try transition.applyUnnamed(storage.testingLane(), TestingKeyed, .{ .keys = "[]" }, .{})).len, 0);
 }
 
 test "SH-206 a key-list read answers each listed key that has a row, in one statement, on every engine" {
@@ -4045,7 +4045,7 @@ test "survey tails keep their handed heads and declarations when the second lane
             _ = try storage.dispatchWork(false, .fromFree(1, true));
             var heads: [1]?@import("../session_state.zig").State = undefined;
             try store_core.deriveHeadsForTesting(storage, &.{self.id}, &heads);
-            self.entry = try store_core.enter(storage.testingLane(), .none);
+            self.entry = try store_core.enterUnnamed(storage.testingLane(), .none);
             errdefer self.entry.release();
             const lane = self.entry.lane;
             lane.resetDeclarations();
@@ -4312,7 +4312,7 @@ fn sh200_a_transaction_counts_the_bytes_it_sent(case: *store_testing.Case) !void
         .values = .{ .ofBytes(&payloads[0], false), .ofBytes(&payloads[1], false) },
     };
     {
-        const entry = try store_core.enter(importing.lane, .none);
+        const entry = try store_core.enterUnnamed(importing.lane, .none);
         defer entry.release();
         try TestingScript(Importing).run(&entry, &importing);
     }
@@ -4714,7 +4714,7 @@ test "a Store never issues an identity again after a database team deletes each 
         };
 
         fn issue(storage: *Store, refuse: bool) !Issued {
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
             defer entry.release();
             var body: Issue = .{ .refuse = refuse };
             try entry.finishTransaction(error{Refused}, .{}, TestingScript(Issue).run(&entry, &body));

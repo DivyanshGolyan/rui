@@ -11,6 +11,7 @@ pub fn hostLanes(mysql: bool) u8 {
 }
 const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
+const EntryPoint = @import("entry_point.zig").EntryPoint;
 const mail_ready = @import("mail_ready.zig");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
@@ -397,7 +398,7 @@ pub const Store = struct {
 
     fn prefixSealForTestingHeld(lane: *Lane, binding: AttemptBinding) !?PrefixSeal {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .recordPrefixSeal, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -415,7 +416,7 @@ pub const Store = struct {
 
     fn attemptHeadForTestingHeld(lane: *Lane, binding: AttemptBinding) !rsql.SessionHead {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .checkAttempt, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -533,7 +534,7 @@ pub const Store = struct {
 
     fn saveModelFactsHeld(lane: *Lane, entries: []const model_catalog.Entry, etag: ?[]const u8, origin: ?[]const u8) !void {
         defer lane.releaseBulkMemory(.saved);
-        return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag, .origin = origin }, .{});
+        return transition.apply(lane, .saveModelFacts, model_facts_domain.Save, .{ .entries = entries, .etag = etag, .origin = origin }, .{});
     }
 
     pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator, need: model_catalog.Selection) ![]const model_catalog.Entry {
@@ -548,7 +549,7 @@ pub const Store = struct {
     }
 
     fn readModelCatalogHeld(lane: *Lane, arena: std.mem.Allocator, need: model_catalog.Selection) ![]const model_catalog.Entry {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readModelCatalog, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{OutOfMemory}) = .open(&entry);
         defer access.deinit();
@@ -565,7 +566,7 @@ pub const Store = struct {
     }
 
     fn readModelCatalogSourceHeld(lane: *Lane) !?model_facts_domain.Source {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readModelCatalogSource, .none);
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -584,7 +585,7 @@ pub const Store = struct {
     }
 
     fn modelFactHeld(lane: *Lane, key: model_catalog.Key) !?model_facts_domain.Fact {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .modelFact, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -705,7 +706,7 @@ pub const Store = struct {
     }
 
     fn readToolPrefixesHeld(lane: *Lane, prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readToolPrefixes, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -755,7 +756,7 @@ pub const Store = struct {
     }
 
     fn readToolSetHeadHeld(lane: *Lane, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readToolSetHead, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -856,7 +857,7 @@ pub const Store = struct {
     }
 
     fn readHostToolSetSetHeld(lane: *Lane) !tool_set_domain.SavedHostToolSet {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readHostToolSetSet, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -864,7 +865,7 @@ pub const Store = struct {
     }
 
     fn readHostToolSetRecordsHeld(lane: *Lane, set: u64, ordinal: usize, rows: []tool_set_domain.host_tool_records.Row) !usize {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readHostToolSetRecords, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -876,7 +877,7 @@ pub const Store = struct {
     }
 
     fn readToolDigestsForTestingHeld(lane: *Lane, set: u64, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readToolSetHead, .none);
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -901,7 +902,7 @@ pub const Store = struct {
     }
 
     fn readHostToolSetTextHeld(lane: *Lane, content_id: u64, start: usize, window: []u8) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readHostToolSetText, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -1342,7 +1343,7 @@ pub const Store = struct {
     }
 
     fn commandExistsHeld(lane: *Lane, key: []const u8, parent: ?[]const u8, workspace: ?*Bounded(workspace_path.max_bytes)) !bool {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .commandExists, .none);
         defer entry.release();
         var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
@@ -1394,7 +1395,7 @@ pub const Store = struct {
         const self = lane.host;
         if (settled.answered and !self.isFenced()) return settled.answer();
         var read: PreflightRead = .{ .key = settled.key, .session = settled.session, .row = .{ .workspace = settled.row.workspace } };
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .messagePreflight, .none);
         defer entry.release();
         var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
@@ -1463,7 +1464,7 @@ pub const Store = struct {
     }
 
     fn readSkillsHeld(lane: *Lane, allocator: std.mem.Allocator, session: []const u8, out: *SkillsState) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readSkills, .none);
         defer entry.release();
         var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
         defer access.deinit();
@@ -1493,7 +1494,7 @@ pub const Store = struct {
     }
 
     fn readAgentsMdHeld(lane: *Lane, session: []const u8, query: *AgentsMdQuery) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readAgentsMd, .none);
         defer entry.release();
         var access: Access(.read, error{SessionNotFound}) = .open(&entry);
         defer access.deinit();
@@ -1514,7 +1515,7 @@ pub const Store = struct {
     }
 
     fn readAgentsMdLatestHeld(lane: *Lane, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readAgentsMdLatest, .none);
         defer entry.release();
         var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
         defer access.deinit();
@@ -1759,7 +1760,7 @@ pub const Store = struct {
         faults: Faults,
     ) SessionStopReply {
         var cancel_batch: command_domain.CancellationBatch = undefined;
-        const result = transition.apply(lane, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch |err| return commandFailure(SessionStopReply, err);
+        const result = transition.apply(lane, .stopSession, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch |err| return commandFailure(SessionStopReply, err);
         return noteControl(lane, result);
     }
 
@@ -1768,7 +1769,7 @@ pub const Store = struct {
     }
 
     fn retrySessionHeld(lane: *Lane, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
-        return transition.apply(lane, command_domain.SaveSessionControl(.session_retry), .{ .command = command }, faults) catch |err| commandFailure(SessionRetryReply, err);
+        return transition.apply(lane, .retrySession, command_domain.SaveSessionControl(.session_retry), .{ .command = command }, faults) catch |err| commandFailure(SessionRetryReply, err);
     }
 
     pub fn pinSession(self: *Store, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
@@ -1776,7 +1777,7 @@ pub const Store = struct {
     }
 
     fn pinSessionHeld(lane: *Lane, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return transition.apply(lane, command_domain.SaveSessionControl(.session_pin), .{ .command = command }, faults) catch |err| commandFailure(SessionPinReply, err);
+        return transition.apply(lane, .pinSession, command_domain.SaveSessionControl(.session_pin), .{ .command = command }, faults) catch |err| commandFailure(SessionPinReply, err);
     }
 
     pub fn archiveSession(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
@@ -1792,7 +1793,7 @@ pub const Store = struct {
 
     fn archiveSessionHeld(lane: *Lane, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
         var cancel_batch: command_domain.CancellationBatch = undefined;
-        return noteControl(lane, transition.apply(lane, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch |err| commandFailure(SessionArchiveReply, err));
+        return noteControl(lane, transition.apply(lane, .archiveSession, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch |err| commandFailure(SessionArchiveReply, err));
     }
 
     pub fn interruptModel(
@@ -1814,7 +1815,7 @@ pub const Store = struct {
         command: *const command_input.ModelInterruptionCommand,
         faults: Faults,
     ) ModelInterruptionReply {
-        return noteControl(lane, transition.apply(lane, command_domain.InterruptModel, .{ .command = command }, faults) catch |err| commandFailure(ModelInterruptionReply, err));
+        return noteControl(lane, transition.apply(lane, .interruptModel, command_domain.InterruptModel, .{ .command = command }, faults) catch |err| commandFailure(ModelInterruptionReply, err));
     }
 
     pub fn decidePermission(
@@ -1860,7 +1861,7 @@ pub const Store = struct {
 
     fn permissionTargetHeld(lane: *Lane, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
         try settleDeferred(lane);
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .permissionTarget, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -1868,7 +1869,7 @@ pub const Store = struct {
     }
 
     fn decidePermissionHeld(lane: *Lane, input: command_domain.DecidePermission.Input, faults: Faults) PermissionDecisionReply {
-        return noteControl(lane, transition.apply(lane, command_domain.DecidePermission, input, faults) catch |err| commandFailure(PermissionDecisionReply, err));
+        return noteControl(lane, transition.apply(lane, .decidePermission, command_domain.DecidePermission, input, faults) catch |err| commandFailure(PermissionDecisionReply, err));
     }
 
     pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
@@ -1893,7 +1894,7 @@ pub const Store = struct {
     }
 
     fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
-        const entry = try enter(lane, .fromControl(faults.control_trace));
+        const entry = try enter(lane, .publishActionValue, .fromControl(faults.control_trace));
         defer entry.release();
         const publication = try entry.finishSessionRead(Ordinary.none, "Action value publication", entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload }));
         var publish: action_value.Publish = .{ .input = switch (publication) {
@@ -1913,7 +1914,7 @@ pub const Store = struct {
     }
 
     fn backgroundActionHeld(lane: *Lane, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
-        const entry = enter(lane, .fromControl(faults.control_trace)) catch return .infrastructure_failure;
+        const entry = enter(lane, .backgroundAction, .fromControl(faults.control_trace)) catch return .infrastructure_failure;
         defer entry.release();
         const Control = action_control_domain.Control;
         var control: Control = .{ .input = .{ .source = source, .scratch = lane.reportScratch(Control.Scratch) } };
@@ -1977,7 +1978,7 @@ pub const Store = struct {
 
     fn observeCommandHeld(lane: *Lane, key: []const u8, since: ?change_ring.SessionToken, out: *Observed) !void {
         const self = lane.host;
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .observeCommand, .none);
         defer entry.release();
         const generation = self.commitGeneration();
         if (self.unchangedSessionHeld(since, generation)) |token| {
@@ -2001,7 +2002,7 @@ pub const Store = struct {
     }
 
     fn commandResultHeld(lane: *Lane, key: []const u8) !ContentReference {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .commandResult, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -2018,7 +2019,7 @@ pub const Store = struct {
     }
 
     fn inspectSessionHeld(lane: *Lane, session_ref: []const u8, out: *SessionObservation) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .inspectSession, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -2031,7 +2032,7 @@ pub const Store = struct {
     }
 
     fn readDiagnosticsHeld(lane: *Lane, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readDiagnostics, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -2052,7 +2053,7 @@ pub const Store = struct {
 
     fn activityPageHeld(lane: *Lane, job: *LaneRead) !void {
         try settleDeferred(lane);
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .activityPage, .none);
         defer entry.release();
         var scratch: reads_domain.ActivityQuery.Scratch = undefined;
         var query = lane.activityQuery(job, &scratch) orelse return;
@@ -2080,7 +2081,7 @@ pub const Store = struct {
     }
 
     fn catchUpCorpusHeld(lane: *Lane) !bool {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .catchUpCorpus, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(&entry));
     }
@@ -2096,7 +2097,7 @@ pub const Store = struct {
             out.reset(.unsupported);
             return;
         }
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .searchSessions, .none);
         defer entry.release();
         return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(&entry, request, out));
     }
@@ -2140,7 +2141,7 @@ pub const Store = struct {
 
     fn activityToolHeld(lane: *Lane, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityTool {
         if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .activityTool, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2152,7 +2153,7 @@ pub const Store = struct {
     }
 
     fn failedResponseBindingHeld(lane: *Lane, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .failedResponseBinding, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -2191,7 +2192,7 @@ pub const Store = struct {
         return struct {
             fn readSessionReportHeld(lane: *Lane, session_ref: []const u8, profile: cli_value.ReportProfile, watched: *session_report_read.Watched(Visitor), pressure: *session_report_read.Pressure, token: *?change_ring.SessionToken) !bool {
                 const self = lane.host;
-                const entry = try enter(lane, .none);
+                const entry = try enter(lane, .readSessionReport, .none);
                 defer entry.release();
                 const generation = self.commitGeneration();
                 if (pressure.hasRead() and self.unchangedSessionHeld(token.*, generation) == null) pressure.* = .{};
@@ -2201,9 +2202,13 @@ pub const Store = struct {
                 if (result) |_| {} else |err| {
                     if (err == error.PartsPressureRequired) {
                         token.* = .{ .instance = self.instance, .generation = generation, .session = session_ref[0..session_id.bytes].* };
+                        entry.answering();
                         return false;
                     }
-                    if (watched.failed) return err;
+                    if (watched.failed) {
+                        entry.answering();
+                        return err;
+                    }
                 }
                 try entry.finishSessionRead(Ordinary.none, "report read", result);
                 return true;
@@ -2217,7 +2222,7 @@ pub const Store = struct {
 
     fn publishRetryCrossingsHeld(lane: *Lane, from: u64, now: u64) !u64 {
         const self = lane.host;
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .publishRetryCrossings, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2255,7 +2260,7 @@ pub const Store = struct {
     fn SessionListHeld(comptime Visitor: type) type {
         return struct {
             fn readSessionListHeld(lane: *Lane, request: *const session_list.ListSessions, pages: *session_list_read.Scratch, watched: *session_list_read.Watched(Visitor)) !void {
-                const entry = try enter(lane, .none);
+                const entry = try enter(lane, .readSessionList, .none);
                 defer entry.release();
                 var access: EdgeReadAccess = .open(&entry);
                 defer access.deinit();
@@ -2270,7 +2275,7 @@ pub const Store = struct {
     }
 
     fn readActionHeld(lane: *Lane, request: *const @import("../action_read.zig").Request, out: *@import("../action_read.zig").Read) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readAction, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2290,7 +2295,7 @@ pub const Store = struct {
     }
 
     fn actionContentHeld(lane: *Lane, session_ref: []const u8, action_id: u64, field: tool_proposal.Field) !ContentReference {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .actionContent, .none);
         defer entry.release();
         if (action_id == 0 or action_id > std.math.maxInt(i64)) return error.ActionNotFound;
         var access: EdgeReadAccess = .open(&entry);
@@ -2411,7 +2416,7 @@ pub const Store = struct {
             std.debug.assert(width > 0 and width <= limit);
             if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(lane.host.io);
             slot.* = .{ .prep = preparation, .pauses = undefined, .timing = faults.admission_timing, .run = undefined, .entry = undefined, .inputs = undefined, .contexts = undefined, .picks = undefined, .answers = undefined, .admitted = undefined };
-            slot.entry = enter(lane, .none) catch |err| {
+            slot.entry = enter(lane, .admitModelLane, .none) catch |err| {
                 slot.result = err;
                 return false;
             };
@@ -2600,7 +2605,7 @@ pub const Store = struct {
     }
 
     fn advancePartsPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .advancePartsPressure, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2644,7 +2649,7 @@ pub const Store = struct {
     }
 
     fn admitModelsHeld(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .admitModels, .none);
         defer entry.release();
         var starting = lane.requestStarting(start);
         const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, batch, work);
@@ -2844,7 +2849,7 @@ pub const Store = struct {
     }
 
     fn admitBashHeld(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .admitBash, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, admitBashPicked(&entry, capacity, timeout_ms, faults, admissions));
     }
@@ -2956,7 +2961,7 @@ pub const Store = struct {
     fn admitActionAttemptHeld(lane: *Lane, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
         const self = lane.host;
         try action_domain.validateTimeout(timeout_ms);
-        return lane.selectedAnswer(selected.session, transition.apply(lane, action_domain.AdmitSelected, .{ .io = self.io, .selected = selected, .timeout_ms = timeout_ms }, faults));
+        return lane.selectedAnswer(selected.session, transition.apply(lane, .admitActionAttempt, action_domain.AdmitSelected, .{ .io = self.io, .selected = selected, .timeout_ms = timeout_ms }, faults));
     }
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         return switch (runner) {
@@ -2967,7 +2972,7 @@ pub const Store = struct {
     }
 
     fn readMcpExecutionInputHeld(lane: *Lane, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readMcpExecutionInput, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2975,7 +2980,7 @@ pub const Store = struct {
     }
 
     fn readLocalExecutionInputHeld(lane: *Lane, runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readLocalExecutionInput, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2990,7 +2995,7 @@ pub const Store = struct {
     }
 
     fn revokeActionSenderHeld(lane: *Lane, binding: ActionAttemptBinding) !void {
-        return transition.apply(lane, action_domain.RevokeSender, .{ .binding = binding }, .{});
+        return transition.apply(lane, .revokeActionSender, action_domain.RevokeSender, .{ .binding = binding }, .{});
     }
 
     pub fn actionSupersededByStop(self: *Store, binding: ActionAttemptBinding) !?SupersedingControl {
@@ -2998,7 +3003,7 @@ pub const Store = struct {
     }
 
     fn actionSupersededByStopHeld(lane: *Lane, binding: ActionAttemptBinding) !?SupersedingControl {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .actionSupersededByStop, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -3049,7 +3054,7 @@ pub const Store = struct {
     }
 
     fn withActionDispatchHandoffHeld(lane: *Lane, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .withActionDispatchHandoff, .none);
         defer entry.release();
         if (watch) |known| {
             try handoffDurable(lane, ticket, .action_handoff);
@@ -3081,7 +3086,7 @@ pub const Store = struct {
     }
 
     fn messageAfterActionLaunchHeld(lane: *Lane, binding: ActionAttemptBinding, cutoff: u64) !bool {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .messageAfterActionLaunch, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -3134,7 +3139,7 @@ pub const Store = struct {
         var stopped: content_parts.Saving = undefined;
         var captures: agents_md_domain.Saving = undefined;
         const item: ActionSettleItem = .{ .binding = binding, .code = code, .result = result, .faults = faults };
-        return transition.apply(lane, action_domain.SettleAttempt, try self.prepareActionSettlement(item, saving, &stopped, &captures), faults);
+        return transition.apply(lane, .settleActionAttempt, action_domain.SettleAttempt, try self.prepareActionSettlement(item, saving, &stopped, &captures), faults);
     }
 
     pub const ActionSettleItem = struct {
@@ -3182,7 +3187,7 @@ pub const Store = struct {
     }
 
     fn handActionToServerHeld(lane: *Lane, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
-        return transition.apply(lane, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
+        return transition.apply(lane, .handActionToServer, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
     }
 
     pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
@@ -3191,7 +3196,7 @@ pub const Store = struct {
     }
 
     fn beginHistoryImportHeld(lane: *Lane, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
-        return transition.apply(lane, history_import_domain.Begin, .{ .session = session, .source = source, .transcript_version = transcript_version }, faults);
+        return transition.apply(lane, .beginHistoryImport, history_import_domain.Begin, .{ .session = session, .source = source, .transcript_version = transcript_version }, faults);
     }
 
     pub fn sealHistoryImport(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
@@ -3199,7 +3204,7 @@ pub const Store = struct {
     }
 
     fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !transition.Routed(history_import_domain.SealAnswer) {
-        const entry = try enter(lane, .fromControl(faults.control_trace));
+        const entry = try enter(lane, .sealHistoryImport, .fromControl(faults.control_trace));
         defer entry.release();
         const found = entry.lookup(history_import_domain.SealFacts, import_id);
         const facts = try entry.finishSessionRead(Ordinary.none, "history import seal", found) orelse return .{ .done = .import_not_found };
@@ -3214,7 +3219,7 @@ pub const Store = struct {
 
     fn openImportedOperationHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
         defer lane.releaseScratch();
-        return transition.apply(lane, import_open.OpenImported, .{ .served = lane.host.servedSet(), .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
+        return transition.apply(lane, .openImportedOperation, import_open.OpenImported, .{ .served = lane.host.servedSet(), .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
@@ -3223,7 +3228,7 @@ pub const Store = struct {
 
     fn openImportedHeadHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
         defer lane.releaseScratch();
-        return transition.apply(lane, import_open.OpenImported, .{ .served = lane.host.servedSet(), .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
+        return transition.apply(lane, .openImportedHead, import_open.OpenImported, .{ .served = lane.host.servedSet(), .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
     }
 
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
@@ -3238,7 +3243,7 @@ pub const Store = struct {
             .succeeded, .failed => |value| try value.save(saving),
             .lost => {},
         }
-        return transition.apply(lane, import_result.ResolveImported, .{ .session = session, .step = &step, .call_id = call_id, .outcome = recorded, .saving = saving, .io = self.io }, faults);
+        return transition.apply(lane, .resolveImportedCall, import_result.ResolveImported, .{ .session = session, .step = &step, .call_id = call_id, .outcome = recorded, .saving = saving, .io = self.io }, faults);
     }
 
     pub fn configureImported(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
@@ -3254,7 +3259,7 @@ pub const Store = struct {
     fn appendImportedMessageHeld(lane: *Lane, command: *const content_custody.MessageCommand, saving: ?*content_parts.Saving, step: history_import_domain.Step, faults: Faults) MessageReply {
         const self = lane.host;
         var reply: MessageReply = undefined;
-        transition.apply(lane, command_domain.SubmitMessage, .{
+        transition.apply(lane, .appendImportedMessage, command_domain.SubmitMessage, .{
             .io = self.io,
             .served = self.servedSet(),
             .tools = self.hostTools(),
@@ -3302,7 +3307,7 @@ pub const Store = struct {
     }
 
     fn readServerTasksHeld(lane: *Lane, after: u64, out: []action_task_domain.Open) !usize {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readServerTasks, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -3330,7 +3335,7 @@ pub const Store = struct {
     }
 
     fn nextAppCallDueHeld(lane: *Lane) !?u64 {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .nextAppCallDue, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -3350,7 +3355,7 @@ pub const Store = struct {
     }
 
     fn heldAppCallHeld(lane: *Lane, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .heldAppCall, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -3378,7 +3383,7 @@ pub const Store = struct {
     }
 
     fn expireAppCallHeld(lane: *Lane, now_ms: u64, faults: Faults) !transition.Routed(bool) {
-        return transition.apply(lane, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
+        return transition.apply(lane, .expireAppCall, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
@@ -3400,7 +3405,7 @@ pub const Store = struct {
         lane.survey.asked = asked;
         lane.survey.capacity = capacity;
         if (survey.answers(asked, capacity, self.isFenced())) |work| return work;
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .dispatchWork, .none);
         defer entry.release();
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
@@ -3463,7 +3468,7 @@ pub const Store = struct {
     }
 
     fn nextCoreWorkHeld(lane: *Lane, capacity: action_domain.Capacity) !?CoreWork {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .nextCoreWork, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, readPicked(&entry, capacity, .core));
     }
@@ -3504,7 +3509,7 @@ pub const Store = struct {
     }
 
     fn targetBirthHeld(lane: *Lane, target: []const u8) !?u64 {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .targetBirth, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -3512,7 +3517,7 @@ pub const Store = struct {
     }
 
     fn sendAgentMessageHeld(lane: *Lane, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, text: []const u8, faults: Faults) !command_domain.SendResult {
-        return transition.apply(lane, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
+        return transition.apply(lane, .sendAgentMessage, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {
@@ -3534,7 +3539,7 @@ pub const Store = struct {
     }
 
     fn modelConnectionChoiceHeld(lane: *Lane, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .modelConnectionChoice, .none);
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -3568,7 +3573,7 @@ pub const Store = struct {
     }
 
     fn findToolsHeld(lane: *Lane, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
-        return transition.apply(lane, @import("domain/find_tools.zig").FindTools, .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal }, faults);
+        return transition.apply(lane, .findTools, @import("domain/find_tools.zig").FindTools, .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal }, faults);
     }
 
     pub fn settleSkillTool(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
@@ -3576,7 +3581,7 @@ pub const Store = struct {
     }
 
     fn settleSkillToolHeld(lane: *Lane, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
-        return transition.apply(lane, skills_domain.SettleTool, .{ .binding = binding, .allocator = allocator, .captured = captured }, faults);
+        return transition.apply(lane, .settleSkillTool, skills_domain.SettleTool, .{ .binding = binding, .allocator = allocator, .captured = captured }, faults);
     }
 
     pub fn stopAction(self: *Store, source: ActionAttemptBinding, target: u64, faults: Faults) !@import("domain/action_stop.zig").Outcome {
@@ -3592,7 +3597,7 @@ pub const Store = struct {
     fn stopActionHeld(lane: *Lane, source: @import("domain/action_stop.zig").Source, faults: Faults) !@import("domain/action_stop.zig").Stop.Result {
         defer lane.releaseScratch();
         const Stop = @import("domain/action_stop.zig").Stop;
-        const result = try transition.apply(lane, Stop, .{ .source = source, .scratch = lane.reportScratch(Stop.Scratch) }, faults);
+        const result = try transition.apply(lane, .stopAction, Stop, .{ .source = source, .scratch = lane.reportScratch(Stop.Scratch) }, faults);
         const selected = switch (result) {
             .model => |outcome| outcome == .selected or outcome == .pending,
             .command => |reply| reply == .accepted,
@@ -3610,7 +3615,7 @@ pub const Store = struct {
     }
 
     fn resolveCoreCallHeld(lane: *Lane, binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, faults: Faults) !bool {
-        return transition.apply(lane, command_domain.ResolveCoreCall, .{ .binding = binding, .code = code, .result = result }, faults);
+        return transition.apply(lane, .resolveCoreCall, command_domain.ResolveCoreCall, .{ .binding = binding, .code = code, .result = result }, faults);
     }
 
     pub fn nextAction(self: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
@@ -3627,7 +3632,7 @@ pub const Store = struct {
         return null;
     }
     fn nextActionHeld(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .nextAction, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, switch (runner) {
             inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| readPicked(&entry, capacity, action_runner),
@@ -3639,7 +3644,7 @@ pub const Store = struct {
     }
     fn resolveActionHeld(lane: *Lane, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
         if (text.len == 0) return error.InvalidActionResult;
-        return transition.apply(lane, action_domain.ResolveSelected, .{ .selected = selected, .code = code, .text = text }, faults);
+        return transition.apply(lane, .resolveAction, action_domain.ResolveSelected, .{ .selected = selected, .code = code, .text = text }, faults);
     }
 
     pub fn recoverOneUncertainAction(self: *Store, active: ActiveOperationFilter) !bool {
@@ -3659,12 +3664,12 @@ pub const Store = struct {
         return self.routeScan(cutOffAppCallHeld, .{open});
     }
 
-    fn recoverPaged(lane: *Lane, comptime T: type, input: T.Input) !transition.Routed(bool) {
+    fn recoverPaged(lane: *Lane, point: EntryPoint, comptime T: type, input: T.Input) !transition.Routed(bool) {
         var page: action_domain.RecoveryPage = .{ .left = lane.ready.leftOut() };
         var job = input;
         job.page = &page;
         while (true) {
-            const result = transition.apply(lane, T, job, .{}) catch |err| {
+            const result = transition.apply(lane, point, T, job, .{}) catch |err| {
                 const chosen = page.chosen orelse return err;
                 if (err != error.SessionDamaged) return err;
                 lane.dropDamaged(chosen.session, err, @typeName(T));
@@ -3684,12 +3689,12 @@ pub const Store = struct {
     fn cutOffAppCallHeld(lane: *Lane, open: app_call_domain.OpenLine) !transition.Routed(bool) {
         const self = lane.host;
         const instance = app_call_domain.Claimant.instanceRange(self.instance);
-        return recoverPaged(lane, action_domain.RecoverUncertain, .{ .page = undefined, .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } });
+        return recoverPaged(lane, .cutOffAppCall, action_domain.RecoverUncertain, .{ .page = undefined, .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } });
     }
 
     fn recoverOneUncertainActionHeld(lane: *Lane, active: ActiveOperationFilter) !transition.Routed(bool) {
         const self = lane.host;
-        return recoverPaged(lane, action_domain.RecoverUncertain, .{ .page = undefined, .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } });
+        return recoverPaged(lane, .recoverOneUncertainAction, action_domain.RecoverUncertain, .{ .page = undefined, .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } });
     }
 
     pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
@@ -3698,7 +3703,7 @@ pub const Store = struct {
     }
 
     fn claimAppCallHeld(lane: *Lane, app_lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !transition.Routed(?app_call_steps.Claimed) {
-        return transition.apply(lane, app_call_steps.ClaimNext, .{ .lane = app_lane, .served = served, .handle = handle, .clock = .{ .at = now_ms } }, faults);
+        return transition.apply(lane, .claimAppCall, app_call_steps.ClaimNext, .{ .lane = app_lane, .served = served, .handle = handle, .clock = .{ .at = now_ms } }, faults);
     }
 
     pub fn tryAdmitNextModelRetry(
@@ -3776,7 +3781,7 @@ pub const Store = struct {
     fn admitRetriesHeld(lane: *Lane, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions, route: *RetryRoute) !usize {
         batch.len = route.base;
         route.routed_len = 0;
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .admitRetries, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, admitRetriesPicked(&entry, active, faults, scheduled, batch, route));
     }
@@ -3881,7 +3886,7 @@ pub const Store = struct {
 
     fn readPublicHeld(lane: *Lane, job: *LaneRead) !void {
         try settleDeferred(lane);
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .readPublicParts, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -3988,7 +3993,7 @@ pub const Store = struct {
 
     fn supersededSinceHeld(lane: *Lane, controls: *const change_ring.Controls, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash, home: ?model_settlement_domain.Home) !void {
         if (!model_settlement_domain.reached(controls, models, bashes, home)) return;
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .supersededSince, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -3996,7 +4001,7 @@ pub const Store = struct {
     }
 
     fn operationSupersededByControlHeld(lane: *Lane, binding: AttemptBinding) !?SupersedingControl {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .operationSupersededByControl, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -4027,7 +4032,7 @@ pub const Store = struct {
     }
 
     fn withDispatchHandoffHeld(lane: *Lane, binding: AttemptBinding, watch: ?attempt.Watch, ticket: Ticket) !void {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .withDispatchHandoff, .none);
         defer entry.release();
         if (watch) |known| {
             try handoffDurable(lane, ticket, .model_handoff);
@@ -4104,7 +4109,7 @@ pub const Store = struct {
     }
 
     fn claimModelAuthRefreshHeld(lane: *Lane, binding: AttemptBinding, evidence: Evidence) !bool {
-        return transition.apply(lane, model_settlement_domain.ClaimAuthRefresh, .{ .binding = binding, .evidence = evidence }, .{});
+        return transition.apply(lane, .claimModelAuthRefresh, model_settlement_domain.ClaimAuthRefresh, .{ .binding = binding, .evidence = evidence }, .{});
     }
 
     pub fn settleModelAttemptFailure(
@@ -4139,7 +4144,7 @@ pub const Store = struct {
     }
 
     fn advanceHistoryFloorHeld(lane: *Lane, work: *@import("domain/history_floor.zig").Preparation) !bool {
-        const entry = try enter(lane, .none);
+        const entry = try enter(lane, .advanceHistoryFloor, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -4173,7 +4178,7 @@ pub const Store = struct {
         if (failure.diagnostic()) |detail| {
             std.debug.assert(detail.len <= 512 and std.unicode.utf8ValidateSlice(detail));
         }
-        const entry = try enter(lane, .fromControl(faults.control_trace));
+        const entry = try enter(lane, .settleModelAttemptFailurePrepared, .fromControl(faults.control_trace));
         defer entry.release();
         var settlement: model_settlement_domain.SettleFailure = .{ .input = .{ .entry = &entry, .floor = lane.reportScratch(@import("domain/history_floor.zig").FloorSearch), .prepared = prepared, .io = self.io, .binding = binding, .failure = &failure, .disposition = &disposition } };
         entry.finishRequest(model_settlement_domain.SettleFailure.Ordinary, faults, "model failure save", transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults)) catch |err| {
@@ -4194,7 +4199,7 @@ pub const Store = struct {
         lane: *Lane,
         active: ActiveOperationFilter,
     ) !transition.Routed(bool) {
-        return recoverPaged(lane, model_settlement_domain.RecoverExhausted, .{ .page = undefined, .active = active });
+        return recoverPaged(lane, .recoverOneExhaustedModelAttempt, model_settlement_domain.RecoverExhausted, .{ .page = undefined, .active = active });
     }
 
     pub fn recordPrefixSeal(self: *Store, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
@@ -4205,7 +4210,7 @@ pub const Store = struct {
     }
 
     fn recordPrefixSealHeld(lane: *Lane, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
-        return transition.apply(lane, historical_domain.RecordSeal, .{ .binding = binding, .session = session, .seal = seal }, .{});
+        return transition.apply(lane, .recordPrefixSeal, historical_domain.RecordSeal, .{ .binding = binding, .session = session, .seal = seal }, .{});
     }
 
     pub fn settleModelSuccess(
@@ -4293,7 +4298,7 @@ pub const Store = struct {
         reservation: ?action_domain.BashReservation,
     ) !?ActionAttemptAdmission {
         var settlement_scratch: model_settlement_domain.SettlementScratch = undefined;
-        return transition.apply(lane, model_settlement_domain.SettleSuccess, .{
+        return transition.apply(lane, .settleModelSuccess, model_settlement_domain.SettleSuccess, .{
             .io = lane.host.io,
             .binding = binding,
             .output = output,
@@ -4866,7 +4871,7 @@ pub const LaneLoan = struct {
             pre.raw = null;
             pre.full = null;
             pre.caller = caller;
-            pre.entry = try enter(lane, .none);
+            pre.entry = try enter(lane, .messagePreflight, .none);
             pre.reader.initResumable(&pre.entry);
             if (caller.kind == .permission) {
                 const decision: *Mutation(command_domain.DecidePermission) = @fieldParentPtr("loan", caller);
@@ -4874,7 +4879,10 @@ pub const LaneLoan = struct {
             } else if (caller.kind == .report) {
                 const report: *session_report_read.CurrentPage = @fieldParentPtr("loan", caller);
                 if (report.full) |reply| pre.full = .{ .session = report.session, .reply = reply };
-                _ = report.advance(&pre.reader, pre, .start) catch |err| return pre.finish(.{ .done = err }).done;
+                _ = report.advance(&pre.reader, pre, .start) catch |err| {
+                    pre.entry.answering();
+                    return pre.finish(.{ .done = err }).done;
+                };
             } else {
                 const query: *Store.PreflightRead = @fieldParentPtr("loan", caller);
                 std.debug.assert(lane.host.bindToRef(query.session) == lane);
@@ -4904,7 +4912,10 @@ pub const LaneLoan = struct {
             if (pre.caller.kind == .report) {
                 const report: *session_report_read.CurrentPage = @fieldParentPtr("loan", pre.caller);
                 const result = report.advance(&pre.reader, pre, .reply);
-                if (report.visitorFailed()) return result;
+                if (report.visitorFailed()) {
+                    pre.entry.answering();
+                    return result;
+                }
                 return pre.entry.finishSessionRead(error{ OutOfMemory, ReportScratchExhausted }, "report read", result);
             }
             try pre.entry.finishSessionRead(error{}, "client read", pre.reader.receiveRound());
@@ -5595,6 +5606,7 @@ pub const Lane = struct {
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
     hand_edits: readiness_domain.HandEdits = .{},
+    entry_owes: if (@import("builtin").is_test) enum { nothing, named, answer } else void = if (@import("builtin").is_test) .nothing else {},
     proof: Proof = .{},
     recorded: u64 = 0,
     loss: LaneLoss = .{},
@@ -6423,7 +6435,16 @@ pub const Entry = struct {
         return transition.run(self, Read, &read, .{});
     }
 
+    pub fn reading(self: Entry) void {
+        if (@import("builtin").is_test and self.lane.entry_owes == .named) self.lane.entry_owes = .answer;
+    }
+
+    pub fn answering(self: Entry) void {
+        if (@import("builtin").is_test) self.lane.entry_owes = .nothing;
+    }
+
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {
+        self.answering();
         comptime Ordinary.produced(Expected, @TypeOf(result));
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
@@ -6433,6 +6454,7 @@ pub const Entry = struct {
     }
 
     pub fn finishTransaction(self: Entry, comptime Expected: type, faults: Faults, result: anytype) Transaction(@TypeOf(result)) {
+        self.answering();
         comptime Ordinary.produced(Expected, @TypeOf(result));
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
@@ -6446,6 +6468,7 @@ pub const Entry = struct {
     }
 
     pub fn finishRequest(self: Entry, comptime Expected: type, faults: Faults, request: []const u8, result: anytype) Transaction(@TypeOf(result)) {
+        self.answering();
         const Result = @TypeOf(result);
         return result catch |err| {
             rollbackAfterError(self.lane, faults) catch |rollback_err| {
@@ -6463,6 +6486,7 @@ pub const Entry = struct {
     }
 
     pub fn finishSessionRead(self: Entry, comptime Expected: type, request: []const u8, result: anytype) SessionRead(@TypeOf(result)) {
+        self.answering();
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
             if (sessionDamaged(Expected, err)) {
@@ -6486,6 +6510,7 @@ pub const Entry = struct {
     }
 
     fn finishCapture(self: Entry, ordinary: bool, result: anytype) @TypeOf(result) {
+        self.answering();
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
             if (ordinary) return err;
@@ -6494,6 +6519,7 @@ pub const Entry = struct {
     }
 
     pub fn release(self: Entry) void {
+        if (@import("builtin").is_test and self.lane.entry_owes == .answer) @panic("an entry read the Store and was released without finishing or leaving");
         const store = self.lane.host;
         self.lane.engine.releaseEntry();
         self.lane.releaseScratch();
@@ -6533,7 +6559,15 @@ pub const Entry = struct {
     }
 };
 
-pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
+pub fn enter(lane: *Lane, _: EntryPoint, trace: EntryTrace) error{StoreFenced}!Entry {
+    const entry = try admit(lane, trace);
+    if (@import("builtin").is_test) lane.entry_owes = .named;
+    return entry;
+}
+
+pub const enterUnnamed = admit;
+
+fn admit(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
     const self = lane.host;
     if (self.isFenced() or !write_batch.admits(lane.shard.batch) or lane.loss.rewind_pending or (self.queue().groupedForTesting() and lane.redoPending())) return error.StoreFenced;
     if (!lane.available()) return error.StoreFenced;
@@ -7095,7 +7129,7 @@ pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
 
 pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, heads: []?@import("../session_state.zig").State) !void {
     const lane = self.testingLane();
-    const entry = try enter(lane, .none);
+    const entry = try enter(lane, .deriveHeads, .none);
     defer entry.release();
     var a: ReadAccess = .open(&entry);
     defer a.deinit();
@@ -7108,7 +7142,7 @@ pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, hea
 
 pub fn readSessionForTesting(self: *Store, session_ref: []const u8) !?CurrentConfiguration {
     const lane = self.testingLane();
-    const entry = try enter(lane, .none);
+    const entry = try enter(lane, .inspectSession, .none);
     defer entry.release();
     var a: ReadAccess = .open(&entry);
     defer a.deinit();

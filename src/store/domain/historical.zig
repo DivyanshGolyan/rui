@@ -758,7 +758,7 @@ fn readHistoricalSettings(self: *Store, view: *RequestPage, out: *HistoricalSett
 
 fn readHistoricalSettingsHeld(lane: *store_core.Lane, view: *RequestPage, out: *HistoricalSettings) !void {
     const self = lane.host;
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .readHistoricalSettings, .none);
     defer entry.release();
     var scratch: SettingsQuery.Scratch = undefined;
     var query: SettingsQuery = .{ .view = view, .out = out, .selector = self.storedSelector(), .scratch = &scratch };
@@ -1321,7 +1321,7 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
 }
 
 fn readHistoricalQuestionHeld(lane: *store_core.Lane, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .readHistoricalParts, .none);
     defer entry.release();
     var scratch: PageQuery.Scratch = undefined;
     var query: PageQuery = .{ .view = page, .question = question, .data = &scratch };
@@ -1335,7 +1335,7 @@ fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !R
 }
 
 fn readHistoricalEntryHeld(lane: *store_core.Lane, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .readHistoricalEntry, .none);
     defer entry.release();
     var batch: BatchRead = undefined;
     var query: EntryQuery = .{ .view = view, .after = after_position, .batch = &batch };
