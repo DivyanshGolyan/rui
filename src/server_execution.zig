@@ -10537,6 +10537,15 @@ const Schedule = struct {
         if (unit.receive(false)) return true;
         if (try store_module.MailLoop.advance(self.home.mail.?)) return true;
         if (unit.lane.available() and try self.home.start(self.native, self.observed_ms)) return true;
+        if (self.native.advanceDurableLaunches()) return true;
+        const run = self.native.run;
+        var launching = run.slots.each(.launching);
+        const slot = launching.next() orelse return false;
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), .{ .store = run.shared.store, .ticket = slot.provider.awaiting_sync.? }, struct {
+            fn settled(context: anytype) !bool {
+                return context.store.ticketState(context.ticket) != .pending;
+            }
+        }.settled);
         return self.native.advanceDurableLaunches();
     }
 
@@ -10567,7 +10576,9 @@ fn settleArrival(schedule: Schedule, arrival: Arrival, stop: *store_module.testi
         if (!try schedule.step()) {
             if (answered) break;
             answered = true;
-            try if (arrival == .session_stop) stop.job.loan.wait(std.testing.io) else message.job.loan.wait(std.testing.io);
+            const loan = if (arrival == .session_stop) &stop.job.loan else &message.job.loan;
+            try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), loan, store_module.LaneLoan.returned);
+            try loan.wait(std.testing.io);
         } else if (arrival == .session_stop and schedule.home.link.unit.idle() and stop.job.reply == .accepted) {
             if (handed_over) |before| try std.testing.expect(schedule.handedOver() <= before) else handed_over = schedule.handedOver();
         }
@@ -10658,6 +10669,7 @@ fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
     const reached = for (0..after) |_| {
         if (!try schedule.step()) break false;
     } else true;
+    if (!reached) try std.testing.expectEqual(1, schedule.handedOver());
 
     var stop: store_module.testing.LaneStop = .{};
     var message: LaunchHost.Message = undefined;
@@ -10671,6 +10683,8 @@ fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
         try settleArrival(schedule, arrival, &stop, &message);
         try std.testing.expect(run.shared.lifecycle.launchAllowed());
         try expectHomeIdle(home);
+        try std.testing.expect(!fixture.work.value.lane0.model_preparation.state.active);
+        try std.testing.expectEqual(schedule.handedOver(), run.slots.status().occupied);
     }
     drained = true;
     drainHomes(&native, homes);
