@@ -572,7 +572,6 @@ const OversizedItem = struct {
                 },
             }
         }
-        try std.testing.expectEqual(0, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part WHERE operation_id=?1", .{operation}));
         try std.testing.expectEqual(overflow, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_page WHERE operation_id=?1", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND " ++
             "session_position-item_ordinal=(SELECT min(session_position) FROM model_output_item WHERE operation_id=?1)", .{operation}));
@@ -652,7 +651,6 @@ test "an item with more content than a batch holds saves nothing when a part aft
             try std.testing.expectError(error.OutputSourceChanged, item.settle(&storage, &tmp, binding, 295));
             try std.testing.expect(storage.isFenced());
             try std.testing.expectEqual(contents, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part", .{}));
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_page", .{}));
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE source_operation_id=?1 AND item_parts IS NOT NULL", .{binding.operation_id}));
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));

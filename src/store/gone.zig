@@ -108,8 +108,6 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "model_output_item(message_content_id)->content", .content_unavailable },
     .{ "model_output_item(extras_content_id)->content", .content_unavailable },
     .{ "model_output_item(hosted_pattern_content_id)->content", .content_unavailable },
-    .{ "model_output_part(text_content_id)->content", .content_unavailable },
-    .{ "model_output_part(extras_content_id)->content", .content_unavailable },
     .{ "model_output_item(operation_id,session_ref)->model_call", .undecided },
     .{ "model_output_item(name_content_id)->content", .content_unavailable },
     .{ "model_output_item(call_id_content_id)->content", .content_unavailable },

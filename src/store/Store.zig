@@ -6417,8 +6417,8 @@ pub const BatchExecutor = struct {
             var row: Ceiling.Row = undefined;
             try lane.engine.decodeRow(Ceiling.Row, statement, &row, null);
             if (@import("builtin").is_test) try lane.engine.endMeter(Ceiling.text, statement, before);
-            const reserved = if (column == .birth_id) row.reserved else 0;
-            read.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
+            const reserved: i64 = if (column == .birth_id) row.reserved else 0;
+            read.set(column, @max(row.mark orelse return error.IdentityReadFailed, @max(row.ceiling, 0), @max(reserved, 0)) + 1);
         };
         try lane.engine.finishPass();
         const next = &lane.host.identities().next;
@@ -7449,7 +7449,7 @@ fn IdentityCeiling(comptime column: Identity) type {
     return rsql.Read(.{
         .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT max(m." ++ issued.mark() ++ ") FROM store_lane m) AS mark" ++ reservation ++ " FROM " ++ issued.table,
         .Args = struct {},
-        .Row = if (column == .birth_id) struct { ceiling: u64, mark: ?u64, reserved: u64 } else struct { ceiling: u64, mark: ?u64 },
+        .Row = if (column == .birth_id) struct { ceiling: i64, mark: ?u64, reserved: i64 } else struct { ceiling: i64, mark: ?u64 },
         .cardinality = .one,
     });
 }

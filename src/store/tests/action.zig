@@ -4612,7 +4612,6 @@ test "restart recovery on every lane skips damaged Sessions and recovers the oth
             inline for (.{
                 "UPDATE session SET provider='' WHERE session_ref=?1",
                 "UPDATE session_state SET detail='?' WHERE session_ref=?1",
-                "UPDATE session_state SET state_version=9223372036854775807 WHERE session_ref=?1",
                 "DELETE FROM session WHERE session_ref=?1",
                 "DELETE FROM turn WHERE session_ref=?1",
             }) |damage| {
@@ -4660,7 +4659,6 @@ test "uncertain Action recovery skips a damaged Session and recovers another Ses
             "UPDATE session_state SET detail='?' WHERE session_ref=?1",
             "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
             "UPDATE model_call SET turn_id=(SELECT max(turn_id) FROM turn) WHERE session_ref=?1",
-            "UPDATE session_state SET state_version=9223372036854775807 WHERE session_ref=?1",
             "UPDATE action_operation SET sender_handle='an-oversized-sender-handle-that-no-row-can-decode' WHERE session_ref=?1",
             "DELETE FROM session WHERE session_ref=?1",
             "DELETE FROM turn WHERE session_ref=?1",

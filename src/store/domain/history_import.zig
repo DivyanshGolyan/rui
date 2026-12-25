@@ -34,14 +34,8 @@ pub const Step = struct {
         return import_hold.of(if (step) |own| own.key(&buffer) else null, command_key, importing, next);
     }
 
-    pub const Counts = struct {
-        operation: ?u64,
-        dropped_reasoning: u64 = 0,
-        lost_calls: u64 = 0,
-    };
-
-    pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, counts: Counts) void {
-        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .dropped_reasoning = counts.dropped_reasoning, .lost_calls = counts.lost_calls, .operation = counts.operation });
+    pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, operation: ?u64) void {
+        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .operation = operation });
     }
 
     pub fn queueTurn(_: Step, a: anytype, session: rsql.SessionHead, turn_id: u64) void {
@@ -59,9 +53,9 @@ const next_item = rsql.Read(.{
 
 const advance = rsql.Write(.{
     .loop_debt = true,
-    .sql = "UPDATE session SET import_next_ordinal=?3+CASE WHEN ?6 IS NULL THEN 1 WHEN EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=@session(?2) AND o.parent_operation_id=?6 AND o.resolution_code IS NULL) THEN 0 ELSE 1 END," ++
-        "import_dropped_reasoning=import_dropped_reasoning+?4,import_lost_calls=import_lost_calls+?5 WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
-    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, dropped_reasoning: u64, lost_calls: u64, operation: ?u64 },
+    .sql = "UPDATE session SET import_next_ordinal=?3+CASE WHEN ?4 IS NULL THEN 1 WHEN EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=@session(?2) AND o.parent_operation_id=?4 AND o.resolution_code IS NULL) THEN 0 ELSE 1 END " ++
+        "WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
+    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, operation: ?u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -157,7 +151,7 @@ const Bound = struct {
 
 const insert = rsql.Write(.{
     .sql = "UPDATE session SET import_id=?1,import_source_system=?3,import_source_version=?4,import_source_id=?5,import_transcript_version=?6," ++
-        "import_next_ordinal=0,import_lost_calls=0,import_dropped_reasoning=0,import_begun_at=@now WHERE session_ref=@session(?2) AND import_id IS NULL",
+        "import_next_ordinal=0 WHERE session_ref=@session(?2) AND import_id IS NULL",
     .Args = struct { import_id: u64, session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: u32 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
