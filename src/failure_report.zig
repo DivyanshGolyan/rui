@@ -106,8 +106,8 @@ pub const json = struct {
         v: u64,
         code: ?[]const u8 = null,
         message: ?[]const u8 = null,
-        code_cut: ?bool = null,
-        message_cut: ?bool = null,
+        code_cut: bool = false,
+        message_cut: bool = false,
     };
 
     pub fn encode(report: *const Report, out: *[max_bytes]u8) ?[]const u8 {
@@ -116,8 +116,8 @@ pub const json = struct {
             .v = stored_json.version,
             .code = if (report.code.text.len == 0) null else report.code.text.slice(),
             .message = if (report.message.text.len == 0) null else report.message.text.slice(),
-            .code_cut = if (report.code.cut) true else null,
-            .message_cut = if (report.message.cut) true else null,
+            .code_cut = report.code.cut,
+            .message_cut = report.message.cut,
         }, out);
     }
 
@@ -125,7 +125,7 @@ pub const json = struct {
         if (text.len > max_bytes) return null;
         var scratch: stored_json.Scratch(max_bytes) = undefined;
         const stored = stored_json.decode(Stored, text, &scratch) orelse return null;
-        const report = Report.restore(stored.code, stored.code_cut orelse false, stored.message, stored.message_cut orelse false) catch return null;
+        const report = Report.restore(stored.code, stored.code_cut, stored.message, stored.message_cut) catch return null;
         return if (report.isEmpty()) null else report;
     }
 };
@@ -203,6 +203,8 @@ test "every report survives its JSON, and text of another version or shape is no
         "{\"v\":\"1\",\"message\":\"m\"}",
         "{\"v\":1,\"message\":[109]}",
         "{\"v\":1,\"message\":\"m\",\"message_cut\":2}",
+        "{\"v\":1,\"message\":\"m\",\"message_cut\":null}",
+        "{\"v\":1,\"code\":\"c\",\"code_cut\":null}",
         "{\"v\":1,\"message\":\"\"}",
         "{\"v\":1,\"message\":\"a\\nb\"}",
         "{\"v\":1,\"message\":\"\xff\"}",

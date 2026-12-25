@@ -670,7 +670,7 @@ test "command replies and server tasks saved before format 190 read the same aft
                 "('old-pin',7,'brhkcj" ++ digest ++ "900,NULL,1,NULL,NULL),('old-unpin',7,'brhkcj" ++ digest ++ "901,NULL,0,NULL,NULL)," ++
                 "('old-background',8,'brhkcj" ++ digest ++ "902,1,NULL,'background',5),('old-final',8,'brhkcj" ++ digest ++ "903,1,NULL,'final',4)," ++
                 "('old-refused',8,'brhkcj" ++ digest ++ "904,1,NULL,NULL,NULL);" ++
-                "UPDATE action_operation SET task_server='docs',task_id='a\"b',task_ttl_ms=60000,task_handed_at=1793781720 WHERE action_id=2") });
+                "UPDATE action_operation SET task_server='docs',task_id='a\"b',task_ttl_ms=60000,task_poll_interval_ms=2500,task_handed_at=1793781720,attempt_ordinal=1 WHERE action_id=2") });
             defer storage.close() catch unreachable;
             for ([_][]const u8{ "old-pin", "old-unpin" }, [_]bool{ true, false }) |key, pinned| {
                 try std.testing.expectEqual(pinned, (try store_testing.observeCommandForTesting(&storage, key)).kind.session_pin.?.pinned);
@@ -680,12 +680,14 @@ test "command replies and server tasks saved before format 190 read the same aft
             for ([_][]const u8{ "old-background", "old-final", "old-refused" }, [_]?Selection{ .{ .kind = .background, .position = 5 }, .{ .kind = .final, .position = 4 }, null }) |key, selection| {
                 try std.testing.expectEqualDeep(selection, (try store_testing.observeCommandForTesting(&storage, key)).kind.action_background.selection);
             }
-            const task = if (case.engine == .sqlite)
-                "{\"v\":1,\"server\":\"docs\",\"id\":\"a\\\"b\",\"ttl_ms\":60000}"
-            else
-                "{\"v\": 1, \"id\": \"a\\\"b\", \"server\": \"docs\", \"ttl_ms\": 60000}";
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=2 AND task=?1", .{@as([]const u8, task)}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE task IS NOT NULL", .{}));
+            var open: [2]@import("../domain/action_task.zig").Open = undefined;
+            try std.testing.expectEqual(1, try storage.readServerTasks(0, &open));
+            try std.testing.expectEqual(2, open[0].binding.action_id);
+            try std.testing.expectEqualStrings("docs", open[0].server.slice());
+            try std.testing.expectEqualStrings("a\"b", open[0].task_id.slice());
+            try std.testing.expectEqual(60000, open[0].ttl_ms);
+            try std.testing.expectEqual(2500, open[0].poll_interval_ms);
+            try std.testing.expectEqual(1793781720, open[0].handed_at);
         }
     }.run);
 }
