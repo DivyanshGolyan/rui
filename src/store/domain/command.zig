@@ -4,6 +4,7 @@ const Sized = @import("../../history_totals.zig").Sized;
 const connection = @import("../../connection.zig");
 const session_state = @import("../../session_state.zig");
 const std = @import("std");
+const stored_json = @import("../../stored_json.zig");
 const required_settings = @import("../../required_settings.zig");
 const model_attempt = @import("model_attempt.zig");
 const command_reply = @import("../../command_reply.zig");
@@ -100,12 +101,28 @@ pub const Detail = struct {
     turn_id: ?u64 = null,
     operation_id: ?u64 = null,
     action_id: ?u64 = null,
-    decision: ?mutation_answer.PermissionDecision = null,
     archived: ?bool = null,
+    reply: Reply = .none,
+    resolution_position: ?u64 = null,
+};
+
+pub const Reply = struct {
+    v: u64,
+    missing: ?u8 = null,
+    decision: ?mutation_answer.PermissionDecision = null,
     pinned: ?bool = null,
     selection: ?@FieldType(@import("../../action_control.zig").Selection, "kind") = null,
-    selection_position: ?u64 = null,
-    resolution_position: ?u64 = null,
+    position: ?u64 = null,
+
+    pub const none: Reply = .{ .v = stored_json.version };
+    pub const max_bytes = command_replay.max_stored_reply_bytes;
+    pub const Saved = ?Bounded(max_bytes);
+
+    pub fn read(saved: Saved) error{CorruptStore}!Reply {
+        const text = if (saved) |*bytes| bytes.slice() else return none;
+        var scratch: [2 * max_bytes]u8 = undefined;
+        return stored_json.decode(Reply, text, &scratch) orelse error.CorruptStore;
+    }
 };
 
 pub fn storedId(id: ?u64) ?i64 {
@@ -2776,9 +2793,9 @@ const clear_pin = rsql.Write(.{
 });
 
 const pin_request = rsql.Read(.{
-    .sql = "SELECT pinned FROM command WHERE command_key=?1",
+    .sql = "SELECT reply FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { pinned: ?bool },
+    .Row = struct { reply: Reply.Saved },
     .cardinality = .one,
 });
 
@@ -2924,7 +2941,7 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
             const decision = t.decide(request);
             t.answer = .{ .accepted = decision == .accept };
             if (decision == .reject) try t.answer.code.set(@tagName(decision.reject));
-            const detail: Detail = if (kind == .session_pin and decision == .accept) .{ .pinned = request.pinned } else .{};
+            const detail: Detail = if (kind == .session_pin and decision == .accept) .{ .reply = .{ .v = stored_json.version, .pinned = request.pinned } } else .{};
             try queueCommand(r, key, kind, session, &t.digest, null, null, &t.answer, detail);
             t.reply = switch (decision) {
                 .accept => |change| reply: {
@@ -3289,7 +3306,7 @@ pub const DecidePermission = struct {
             if (r.faults().content_import) return error.InjectedContentImportFailure;
             break :denied try content_domain.ContentCopy.saveBytes(r, &t.content, t.input.denial_reason orelse denial_text) orelse return .{ .round = .payload };
         } else null;
-        try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer, .{ .action_id = command.action_id, .decision = command.decision });
+        try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer, .{ .action_id = command.action_id, .reply = .{ .v = stored_json.version, .decision = command.decision } });
         if (t.rejection == null) try t.applyDecision(r, denied_id);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.trace = r.faults().control_trace;
@@ -3350,7 +3367,7 @@ fn Replay(comptime Rejection: type) type {
     };
 }
 
-const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,missing_settings,0 AS claimed_key FROM command WHERE command_key=?1";
+const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,reply,0 AS claimed_key FROM command WHERE command_key=?1";
 pub const saved_command = rsql.Read(.{
     .sql = command_by_key,
     .Args = struct { key: []const u8 },
@@ -3363,7 +3380,7 @@ pub const saved_command = rsql.Read(.{
         revision: u64,
         created: bool,
         primary_content_id: ?rsql.Positive,
-        missing_settings: ?u8,
+        reply: Reply.Saved,
         claimed_key: bool,
     },
     .cardinality = .optional,
@@ -3372,7 +3389,7 @@ pub const saved_command = rsql.Read(.{
 const mutation_key = rsql.Read(.{
     .sql = "SELECT coalesce(c.kind,0) AS kind,coalesce(c.target,b.target_ref) AS target,coalesce(c.input_digest,b.input_digest) AS input_digest," ++
         "coalesce(c.accepted,0) AS accepted,coalesce(c.code,'') AS code,coalesce(c.revision,0) AS revision,coalesce(c.created,0) AS created," ++
-        "c.primary_content_id,c.missing_settings,c.command_key IS NULL AS claimed_key FROM @rows(?1) k " ++
+        "c.primary_content_id,c.reply,c.command_key IS NULL AS claimed_key FROM @rows(?1) k " ++
         "LEFT JOIN command c ON c.command_key=k.command_key LEFT JOIN birth_reservation b ON b.command_key=k.command_key " ++
         "WHERE c.command_key IS NOT NULL OR b.command_key IS NOT NULL",
     .Args = rsql.RowListOf(struct { command_key: rsql.RowText(idempotency_key.max_bytes) }, 1),
@@ -3390,7 +3407,7 @@ pub noinline fn lookupMutation(r: anytype, key: []const u8, destination: *saved_
 fn savedMissing(saved: *const saved_command.Result) error{CorruptStore}!?required_settings.Missing {
     const row = if (saved.*) |*row| row else return error.CorruptStore;
     const named = std.mem.eql(u8, row.code.slice(), "missing_settings");
-    const value = row.missing_settings orelse return if (named) error.CorruptStore else null;
+    const value = (try Reply.read(row.reply)).missing orelse return if (named) error.CorruptStore else null;
     if (!named) return error.CorruptStore;
     return try required_settings.Missing.fromStored(value);
 }
@@ -3452,8 +3469,8 @@ pub const stop_cutoff = rsql.Read(.{
     .cardinality = .each,
 });
 
-const command_columns = "command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,missing_settings," ++
-    "turn_id,operation_id,action_id,decision,archived,pinned,selection,selection_position,resolution_position";
+const command_columns = "command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,reply," ++
+    "turn_id,operation_id,action_id,archived,resolution_position";
 
 const CommandArgs = struct {
     key: []const u8,
@@ -3467,20 +3484,16 @@ const CommandArgs = struct {
     revision: u64,
     created: bool,
     command_seq: u64,
-    missing_settings: ?u8,
+    reply: ?[]const u8,
     turn_id: ?i64,
     operation_id: ?i64,
     action_id: ?i64,
-    decision: ?mutation_answer.PermissionDecision,
     archived: ?bool,
-    pinned: ?bool,
-    selection: ?@FieldType(Detail, "selection"),
-    selection_position: ?u64,
     resolution_position: ?u64,
 };
 
 const insert_command = rsql.Write(.{
-    .sql = "INSERT INTO command(" ++ command_columns ++ ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+    .sql = "INSERT INTO command(" ++ command_columns ++ ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
     .Args = CommandArgs,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -3496,7 +3509,7 @@ const StopArgs = blk: {
 
 const insert_stop = rsql.Write(.{
     .sql = "INSERT INTO command(" ++ command_columns ++ ",session_ref,selected_turn_id,admission_cutoff,stop_position,stopped_at,parent_caused,action_cutoff) " ++
-        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,@session(?22),?23,?24,?25,@now,?26,?27)",
+        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,@session(?18),?19,?20,?21,@now,?22,?23)",
     .Args = StopArgs,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -3511,7 +3524,10 @@ fn commandArgs(
     answer: *const StoredAnswer,
     detail: Detail,
     seq: u64,
+    stored: *[Reply.max_bytes]u8,
 ) CommandArgs {
+    var reply = detail.reply;
+    if (answer.missing) |missing| reply.missing = missing.stored();
     return .{
         .key = key,
         .kind = command_replay.codeOf(kind),
@@ -3524,15 +3540,11 @@ fn commandArgs(
         .revision = answer.revision,
         .created = answer.created,
         .command_seq = seq,
-        .missing_settings = if (answer.missing) |missing| missing.stored() else null,
+        .reply = if (std.meta.eql(reply, .none)) null else stored_json.encode(reply, stored),
         .turn_id = storedId(detail.turn_id),
         .operation_id = storedId(detail.operation_id),
         .action_id = storedId(detail.action_id),
-        .decision = detail.decision,
         .archived = detail.archived,
-        .pinned = detail.pinned,
-        .selection = detail.selection,
-        .selection_position = detail.selection_position,
         .resolution_position = detail.resolution_position,
     };
 }
@@ -3548,12 +3560,14 @@ pub noinline fn queueCommand(
     answer: *const StoredAnswer,
     detail: Detail,
 ) !void {
-    a.write(insert_command, commandArgs(key, kind, target, digest, primary_content_id, secondary_content_id, answer, detail, try a.identity(.command_seq)));
+    const stored = try a.declarationArena().create([Reply.max_bytes]u8);
+    a.write(insert_command, commandArgs(key, kind, target, digest, primary_content_id, secondary_content_id, answer, detail, try a.identity(.command_seq), stored));
 }
 
 noinline fn queueStop(a: anytype, key: []const u8, kind: cli_value.CommandKind, target: []const u8, digest: *const [32]u8, answer: *const StoredAnswer, detail: Detail, stop: Stop) !u64 {
     const seq = try a.identity(.command_seq);
-    const row = commandArgs(key, kind, target, digest, null, null, answer, detail, seq);
+    const stored = try a.declarationArena().create([Reply.max_bytes]u8);
+    const row = commandArgs(key, kind, target, digest, null, null, answer, detail, seq, stored);
     var args: StopArgs = undefined;
     inline for (@typeInfo(CommandArgs).@"struct".field_names) |name| @field(args, name) = @field(row, name);
     args.session = stop.session;
@@ -3612,9 +3626,9 @@ const message_observation = rsql.Read(.{
 });
 
 const permission_target = rsql.Read(.{
-    .sql = "SELECT action_id,decision FROM command WHERE command_key=?1",
+    .sql = "SELECT action_id,reply FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { action_id: ?i64, decision: ?mutation_answer.PermissionDecision },
+    .Row = struct { action_id: ?i64, reply: Reply.Saved },
     .cardinality = .one,
 });
 
@@ -3739,11 +3753,11 @@ pub const Observe = struct {
                 observation.kind.session_archive.?.completion = stopObservation(&details.selection).completion;
             },
             .session_retry => observation.kind.session_retry = .{ .retry_offer = details.retry.retry_turn_id.get() },
-            .session_pin => observation.kind.session_pin = .{ .pinned = details.pin.pinned orelse return error.CorruptStore },
+            .session_pin => observation.kind.session_pin = .{ .pinned = (try Reply.read(details.pin.reply)).pinned orelse return error.CorruptStore },
             .model_interruption => observation.kind = .{ .model_interruption = try modelInterruptionTarget(&details.interruption) },
             .action_stop => observation.kind = .{ .action_stop = try details.action_stop.result() },
             .action_background => observation.kind = .{ .action_background = try details.action_background.result() },
-            .permission_decision => observation.kind = .{ .permission_decision = .{ .action_id = try requestId(details.permission.action_id), .decision = details.permission.decision orelse return error.CorruptStore } },
+            .permission_decision => observation.kind = .{ .permission_decision = .{ .action_id = try requestId(details.permission.action_id), .decision = (try Reply.read(details.permission.reply)).decision orelse return error.CorruptStore } },
         }
         return false;
     }

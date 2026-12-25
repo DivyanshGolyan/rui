@@ -2,6 +2,7 @@ const std = @import("std");
 const outcome_code = @import("outcome_code.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const utf8_validation = @import("utf8_validation.zig");
+const stored_json = @import("stored_json.zig");
 
 pub const max_part_bytes = outcome_code.max_report_part_bytes;
 pub const max_stored_bytes = outcome_code.max_report_bytes;
@@ -97,45 +98,34 @@ pub const Report = struct {
 };
 
 pub const json = struct {
-    pub const version = 1;
     // MySQL: JSON text it builds has a space after each colon and comma.
     const widest_framing = "{\"v\": 1, \"code\": \"\", \"message\": \"\", \"code_cut\": true, \"message_cut\": true}";
     pub const max_bytes = 2 * max_stored_bytes + widest_framing.len;
-
-    pub fn encode(report: *const Report, out: *[max_bytes]u8) ?[]const u8 {
-        if (report.isEmpty()) return null;
-        var writer: std.Io.Writer = .fixed(out);
-        write(report, &writer) catch unreachable;
-        return writer.buffered();
-    }
-
-    fn write(report: *const Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("{{\"v\":{d}", .{version});
-        for ([_]*const Part{ &report.code, &report.message }, [_][]const u8{ "code", "message" }) |part, name| {
-            if (part.text.len == 0) continue;
-            try w.print(",\"{s}\":", .{name});
-            try std.json.Stringify.encodeJsonString(part.text.slice(), .{}, w);
-        }
-        if (report.code.cut) try w.writeAll(",\"code_cut\":true");
-        if (report.message.cut) try w.writeAll(",\"message_cut\":true");
-        try w.writeAll("}");
-    }
 
     const Stored = struct {
         v: u64,
         code: ?[]const u8 = null,
         message: ?[]const u8 = null,
-        code_cut: bool = false,
-        message_cut: bool = false,
+        code_cut: ?bool = null,
+        message_cut: ?bool = null,
     };
+
+    pub fn encode(report: *const Report, out: *[max_bytes]u8) ?[]const u8 {
+        if (report.isEmpty()) return null;
+        return stored_json.encode(Stored{
+            .v = stored_json.version,
+            .code = if (report.code.text.len == 0) null else report.code.text.slice(),
+            .message = if (report.message.text.len == 0) null else report.message.text.slice(),
+            .code_cut = if (report.code.cut) true else null,
+            .message_cut = if (report.message.cut) true else null,
+        }, out);
+    }
 
     pub fn decode(text: []const u8) ?Report {
         if (text.len > max_bytes) return null;
         var scratch: [2 * max_bytes]u8 = undefined;
-        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
-        const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
-        if (stored.v != version) return null;
-        const report = Report.restore(stored.code, stored.code_cut, stored.message, stored.message_cut) catch return null;
+        const stored = stored_json.decode(Stored, text, &scratch) orelse return null;
+        const report = Report.restore(stored.code, stored.code_cut orelse false, stored.message, stored.message_cut orelse false) catch return null;
         return if (report.isEmpty()) null else report;
     }
 };

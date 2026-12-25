@@ -55,9 +55,9 @@ const accept_background = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
 const saved_selection = rsql.Read(.{
-    .sql = "SELECT action_id,selection,selection_position FROM command WHERE command_key=?1",
+    .sql = "SELECT action_id,reply FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { action_id: ?i64, selection: ?@FieldType(control.Selection, "kind"), selection_position: ?rsql.Positive },
+    .Row = struct { action_id: ?i64, reply: command_domain.Reply.Saved },
     .cardinality = .one,
 });
 
@@ -65,8 +65,9 @@ pub const Observation = control.Observation;
 
 fn observation(row: saved_selection.Row) error{CorruptStore}!Observation {
     const action_id = try command_domain.requestId(row.action_id);
-    if ((row.selection == null) != (row.selection_position == null)) return error.CorruptStore;
-    const selected: ?control.Selection = if (row.selection) |kind| .{ .kind = kind, .position = row.selection_position.?.get() } else null;
+    const reply = try command_domain.Reply.read(row.reply);
+    if ((reply.selection == null) != (reply.position == null) or reply.position == 0) return error.CorruptStore;
+    const selected: ?control.Selection = if (reply.selection) |kind| .{ .kind = kind, .position = reply.position.? } else null;
     return .{ .action_id = action_id, .selection = selected };
 }
 
@@ -175,7 +176,7 @@ pub const Control = struct {
             .refused => unreachable,
         };
         t.answer = .{ .accepted = true };
-        try command_domain.queueCommand(r, request.key.slice(), .action_background, request.session.slice(), &t.digest, null, null, &t.answer, .{ .action_id = request.action_id, .selection = selection.kind, .selection_position = selection.position });
+        try command_domain.queueCommand(r, request.key.slice(), .action_background, request.session.slice(), &t.digest, null, null, &t.answer, .{ .action_id = request.action_id, .reply = .{ .v = @import("../../stored_json.zig").version, .selection = selection.kind, .position = selection.position } });
         t.reply = .{ .accepted = .{ .replayed = false, .action_id = request.action_id, .selection = selection } };
         return t.finish(r);
     }

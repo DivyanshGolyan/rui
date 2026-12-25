@@ -539,9 +539,9 @@ test "a MySQL upgrade interrupted during index removal resumes from its saved fo
     }
 }
 
-test "a MySQL upgrade interrupted after any statement of steps 186 through 188 finishes them" {
+test "a MySQL upgrade interrupted after any statement of steps 186 through 189 finishes them" {
     if (!try mysql_testing.available()) return error.SkipZigTest;
-    for ([_]u32{ 186, 187, 188 }) |from| {
+    for ([_]u32{ 186, 187, 188, 189 }) |from| {
         const step = schema.migrations[from - schema.migration_baseline];
         for (0..step.mysql.len + 1) |ran| {
             var tmp = std.testing.tmpDir(.{});
