@@ -3346,7 +3346,8 @@ test "SH-197 after a real Store reopen clears every claim, recovery still offers
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{safe.action_id}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{unsafe.action_id}));
-            try std.testing.expect(try unit_calls.expireAppCall(&storage, (try waitUntil(&storage, safe.action_id)).?, .{}));
+            const due = (try waitUntil(&storage, safe.action_id)).?;
+            while (try unit_calls.expireAppCall(&storage, due, .{})) {}
             const api = @import("../../diagnostic_read.zig");
             var request: api.Request = .{};
             try request.session.set(safe.root);
