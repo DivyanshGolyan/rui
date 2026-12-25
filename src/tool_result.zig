@@ -998,63 +998,63 @@ test "file results release unkept output and suppress footer when retention is d
         try std.testing.expectEqual(@as(u64, if (retain) 0 else 16), used.load(.acquire));
     }
 }
-test "file results match base Bash formatter for generated stream pairs" {
-    const legacy = @import("bash_result_legacy_test.zig");
-    const allocator = std.testing.allocator;
-    const data = try allocator.alloc(u8, 24_000);
-    defer allocator.free(data);
-    const expected = try allocator.alloc(u8, 40_000);
-    defer allocator.free(expected);
-    for ([_]usize{ 0, 1, 9_999, 10_000, 10_001, 24_000 }) |stdout_len| {
-        for ([_]usize{ 0, 3, 9_999, 10_001, 24_000 }) |stderr_len| {
-            for (0..4) |pattern| {
-                for (0..3) |mode| {
-                    var tmp = std.testing.tmpDir(.{});
-                    defer tmp.cleanup();
-                    var root_buffer: [std.posix.PATH_MAX]u8 = undefined;
-                    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-                    var used: std.atomic.Value(u64) = .init(0);
-                    var entries: [2]retention.Entry = @splat(.{});
-                    var queue = retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = 100_000 }, &entries);
-                    defer queue.cleanupAll();
-                    const results: Results = .{ .io = std.testing.io, .allocator = allocator, .retention = &queue };
-                    const stdout = try tmp.dir.createFile(std.testing.io, "stdout", .{ .read = true });
-                    const stderr = try tmp.dir.createFile(std.testing.io, "stderr", .{ .read = true });
-                    const files = [_]std.Io.File{ stdout, stderr };
-                    const lengths = [_]usize{ stdout_len, stderr_len };
-                    for (files, lengths, 0..) |file, length, stream| {
-                        for (data, 0..) |*byte, i| byte.* = switch (pattern) {
-                            0 => if (stream == 0) 'x' else 'y',
-                            1 => if ((i + stream * 17) % 113 == 0) '\n' else 'z',
-                            2 => if ((i + stream) % 7 == 0) 0xff else if (i % 101 == 0) '\n' else 'q',
-                            else => ("é🙂\xff\nabc")[(i + stream) % "é🙂\xff\nabc".len],
-                        };
-                        try file.writeStreamingAll(std.testing.io, data[0..length]);
-                    }
-                    try std.testing.expect(queue.budget.charge(stdout_len + stderr_len));
-                    var first: FileTestCapture = .{ .queue = &queue, .name = "stdout", .file = stdout, .charged = stdout_len, .refuse = mode == 2 };
-                    var second: FileTestCapture = .{ .queue = &queue, .name = "stderr", .file = stderr, .charged = stderr_len, .refuse = mode == 2 };
-                    defer first.cleanup(tmp.dir);
-                    defer second.cleanup(tmp.dir);
-                    var oracle: std.Io.Writer = .fixed(expected);
-                    try legacy.format(&oracle, files, .{ stdout_len, stderr_len }, root, mode == 0, mode != 1);
-                    const result = try results.create(1, .{ .excerpt_bytes = 20_000, .retain = mode != 1 });
-                    defer result.destroy();
-                    try result.frame("Bash succeeded. Exit code: 0.\n");
-                    try result.files(&.{
-                        .{ .label = "stdout", .section = "stdout:\n", .file = stdout, .length = stdout_len, .context = &first, .adopt = FileTestCapture.adopt },
-                        .{ .label = "stderr", .section = "stderr:\n", .file = stderr, .length = stderr_len, .context = &second, .adopt = FileTestCapture.adopt },
-                    });
-                    const finished = result.finish();
-                    try std.testing.expect(finished == .value and finished.value == .text);
-                    if (!std.mem.eql(u8, oracle.buffered(), finished.value.text)) {
-                        std.debug.print("stream lengths {d}/{d}, pattern {d}, mode {d}\n", .{ stdout_len, stderr_len, pattern, mode });
-                        try std.testing.expectEqualStrings(oracle.buffered(), finished.value.text);
-                    }
-                }
-            }
-        }
-    }
+test "a combined Bash result shows both streams, shares the allowance and names only retained cut output" {
+    const Kept = enum { retained, disabled, refused };
+    const Row = struct { stdout: []const u8, stderr: []const u8, shown: []const u8, cut: []const []const u8 };
+    const long = "abcdefghijklmnop";
+    const upper = "ABCDEFGHIJKLMNOP";
+    const rows = [_]Row{
+        .{ .stdout = "", .stderr = "", .shown = "", .cut = &.{} },
+        .{ .stdout = "out", .stderr = "err", .shown = "stdout:\nout\nstderr:\nerr", .cut = &.{} },
+        .{ .stdout = long, .stderr = "", .shown = "stdout:\nabcd\n[8 bytes left out]\nmnop", .cut = &.{"stdout"} },
+        .{ .stdout = "", .stderr = upper, .shown = "stderr:\nABCD\n[8 bytes left out]\nMNOP", .cut = &.{"stderr"} },
+        .{ .stdout = long, .stderr = "no", .shown = "stdout:\nabc\n[10 bytes left out]\nnop\nstderr:\nno", .cut = &.{"stdout"} },
+        .{ .stdout = "ok", .stderr = upper, .shown = "stdout:\nok\nstderr:\nABC\n[10 bytes left out]\nNOP", .cut = &.{"stderr"} },
+        .{ .stdout = long, .stderr = upper, .shown = "stdout:\nab\n[12 bytes left out]\nop\nstderr:\nAB\n[12 bytes left out]\nOP", .cut = &.{ "stdout", "stderr" } },
+        .{ .stdout = "\xffab", .stderr = upper, .shown = "stdout:\n[1 bytes left out]\nab\nstderr:\nAB\n[12 bytes left out]\nOP", .cut = &.{ "stdout", "stderr" } },
+    };
+    for (rows, 0..) |row, at| for (std.enums.values(Kept)) |kept| {
+        errdefer std.debug.print("row {d}, {s}\n", .{ at, @tagName(kept) });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [std.posix.PATH_MAX]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+        var used: std.atomic.Value(u64) = .init(0);
+        var entries: [2]retention.Entry = @splat(.{});
+        var queue = retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = 100_000 }, &entries);
+        defer queue.cleanupAll();
+        const results: Results = .{ .io = std.testing.io, .allocator = std.testing.allocator, .retention = &queue };
+        const stdout = try tmp.dir.createFile(std.testing.io, "stdout", .{ .read = true });
+        try stdout.writeStreamingAll(std.testing.io, row.stdout);
+        const stderr = try tmp.dir.createFile(std.testing.io, "stderr", .{ .read = true });
+        try stderr.writeStreamingAll(std.testing.io, row.stderr);
+        try std.testing.expect(queue.budget.charge(row.stdout.len + row.stderr.len));
+        var first: FileTestCapture = .{ .queue = &queue, .name = "stdout", .file = stdout, .charged = row.stdout.len, .refuse = kept == .refused };
+        var second: FileTestCapture = .{ .queue = &queue, .name = "stderr", .file = stderr, .charged = row.stderr.len, .refuse = kept == .refused };
+        defer first.cleanup(tmp.dir);
+        defer second.cleanup(tmp.dir);
+        const result = try results.create(1, .{ .excerpt_bytes = 8, .retain = kept != .disabled });
+        defer result.destroy();
+        try result.frame("Bash succeeded. Exit code: 0.\n");
+        try result.files(&.{
+            .{ .label = "stdout", .section = "stdout:\n", .file = stdout, .length = row.stdout.len, .context = &first, .adopt = FileTestCapture.adopt },
+            .{ .label = "stderr", .section = "stderr:\n", .file = stderr, .length = row.stderr.len, .context = &second, .adopt = FileTestCapture.adopt },
+        });
+        const finished = result.finish();
+        try std.testing.expect(finished == .value and finished.value == .text);
+        var expected_buffer: [3 * std.posix.PATH_MAX]u8 = undefined;
+        var expected: std.Io.Writer = .fixed(&expected_buffer);
+        try expected.print("Bash succeeded. Exit code: 0.\n{s}", .{row.shown});
+        if (row.cut.len != 0) switch (kept) {
+            .disabled => {},
+            .refused => try expected.writeAll("\nFull output was not retained.\n"),
+            .retained => {
+                try expected.writeByte('\n');
+                for (row.cut) |label| try expected.print("Full {s}: {s}/{s}\n", .{ label, root, label });
+            },
+        };
+        try std.testing.expectEqualStrings(expected.buffered(), finished.value.text);
+    };
 }
 
 test "EXR-101 Results.create refuses an oversized profile before allocating" {
