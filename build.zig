@@ -472,7 +472,7 @@ pub fn build(b: *std.Build) void {
     ts_client.addArgs(&.{ "exec-mysql", "env" });
     ts_client.addPrefixedFileArg("RUI_BINARY=", release_safe);
     ts_client.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
-    ts_client.addArgs(&.{ "node", "--experimental-strip-types", "--test", "--test-concurrency=1", "test/*.test.ts" });
+    ts_client.addArgs(&.{ "npm", "test" });
     ts_client.setCwd(b.path("clients/ts"));
     b.step("ts-client", "Run the TypeScript client against a built Rui (needs Node 22.6 or later)").dependOn(&ts_client.step);
 
