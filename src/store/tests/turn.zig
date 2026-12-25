@@ -198,21 +198,20 @@ test "INS-22 the step to format 99 moves a saved failure line into the message, 
             const start = comptime failureLines98();
             try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
-            const Row = struct { turn: u64, message: ?[]const u8, cut: u64 };
+            const Row = struct { turn: u64, sqlite: ?[]const u8 = null, mysql: ?[]const u8 = null };
             const rows = [_]Row{
-                .{ .turn = 3, .message = "provider_http_400: bad request", .cut = 0 },
-                .{ .turn = 4, .message = "provider_http_400: truncated", .cut = 1 },
-                .{ .turn = 5, .message = "…", .cut = 0 },
-                .{ .turn = 6, .message = null, .cut = 0 },
-                .{ .turn = 7, .message = null, .cut = 0 },
-                .{ .turn = 1, .message = null, .cut = 0 },
+                .{ .turn = 3, .sqlite = "{\"v\":1,\"message\":\"provider_http_400: bad request\"}", .mysql = "{\"v\": 1, \"message\": \"provider_http_400: bad request\"}" },
+                .{ .turn = 4, .sqlite = "{\"v\":1,\"message\":\"provider_http_400: truncated\",\"message_cut\":true}", .mysql = "{\"v\": 1, \"message\": \"provider_http_400: truncated\", \"message_cut\": true}" },
+                .{ .turn = 5, .sqlite = "{\"v\":1,\"message\":\"…\"}", .mysql = "{\"v\": 1, \"message\": \"…\"}" },
+                .{ .turn = 6 },
+                .{ .turn = 7 },
+                .{ .turn = 1 },
             };
             for (rows) |row| {
-                const where = "turn_id=?1 AND outcome_report_code IS NULL AND outcome_report_code_cut=0 AND outcome_report_message_cut=?2";
-                if (row.message) |message| {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE " ++ where ++ " AND outcome_report_message=?3", .{ row.turn, row.cut, message }));
+                if (if (storage.kind() == .mysql) row.mysql else row.sqlite) |report| {
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND outcome_report=?2", .{ row.turn, report }));
                 } else {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE " ++ where ++ " AND outcome_report_message IS NULL", .{ row.turn, row.cut }));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND outcome_report IS NULL", .{row.turn}));
                 }
             }
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_content_id IS NOT NULL", .{}));

@@ -54,6 +54,7 @@ Migration choices a reader of the step text cannot recover:
 - Step 179 copies only active `model_fact` rows with `openai_listed` into `provider_model_fact`. The old format did not identify the other providers. A nonempty legacy generation covers OpenAI only, so other providers use the bundle until a full refresh. A saved empty generation still covers every provider. A missing generation covers none. The old rows remain, and the first refresh requests the full catalog rather than reusing a validator for the old projection.
 - Step 180 drops the single-column `created_at` and `updated_at` indexes on SQLite and leaves MySQL's.
 - Step 186 drops `model_fact`, `model_output_part`, `session_state.state_version`, `session_revision.codec_options` and the Session's import lost-call, dropped-reasoning and begin-time columns, which nothing reads.
+- Step 187 copies each failure report's four columns on `turn` and `model_call` into one versioned JSON column, `outcome_report` or `refusal_report`, and drops the four in the same step.
 
 The schema writes each closed value set as fixed literals, so the Store format never silently follows a code enum, and changing a set is a format change.
 Provider labels and codec names are open by design (Divyansh, 2026-10-31 provider-plugin design).

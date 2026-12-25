@@ -883,7 +883,7 @@ test "model rejection diagnostic is atomic Attempt-bound provenance not Turn out
                     try std.testing.expectEqual(@as(u64, if (request_id.len == 0) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE request_id IS NOT NULL", .{}));
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
                     try expectActivityOutcome(&storage, session.slice(), binding, .failed, "unsupported_provider_output");
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_report_message=?1 AND outcome_content_id IS NULL", .{"provider words"}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_report=?1 AND outcome_content_id IS NULL", .{"{\"v\":1,\"message\":\"provider words\"}"}));
                 }
             }
         }
@@ -1011,7 +1011,7 @@ test "retries that never reached the provider end the Turn with the last attempt
                     binding = (try admitRetryForTesting(&storage)).?.permit.binding;
                 }
             }
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_code='retry_exhausted' AND outcome_report_message=?1", .{"connection refused"}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_code='retry_exhausted' AND outcome_report=?1", .{"{\"v\":1,\"message\":\"connection refused\"}"}));
         }
     }.run);
 }

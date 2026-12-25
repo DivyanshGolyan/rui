@@ -399,9 +399,9 @@ const insert_effort_refusal = rsql.Write(.{
 });
 
 const write_effort_refusal_report = rsql.Write(.{
-    .sql = "UPDATE model_call SET refusal_report_code=?3,refusal_report_message=?4,refusal_report_code_cut=?5,refusal_report_message_cut=?6 " ++
+    .sql = "UPDATE model_call SET refusal_report=?3 " ++
         "WHERE operation_id=?2 AND session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, operation: u64, report_code: ?[]const u8, report_message: ?[]const u8, report_code_cut: bool, report_message_cut: bool },
+    .Args = struct { session: rsql.SessionHead, operation: u64, report: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
@@ -411,19 +411,12 @@ const invalidate_effort_prefix = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
-fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, operation: u64, report: *const failure_report.Report) !void {
+fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, operation: u64, report: ?[]const u8) !void {
     const positions = try a.positions(session);
     const position = try positions.take(1);
     positions.effortMoved(.uncertain);
     a.write(insert_effort_refusal, .{ .session = session, .position = position, .revision = revision, .operation = operation });
-    if (!report.isEmpty()) a.write(write_effort_refusal_report, .{
-        .session = session,
-        .operation = operation,
-        .report_code = if (report.code.text.len == 0) null else report.code.text.slice(),
-        .report_message = if (report.message.text.len == 0) null else report.message.text.slice(),
-        .report_code_cut = report.code.cut,
-        .report_message_cut = report.message.cut,
-    });
+    if (report) |saved| a.write(write_effort_refusal_report, .{ .session = session, .operation = operation, .report = saved });
     a.write(invalidate_effort_prefix, .{ .session = session });
 }
 
@@ -460,9 +453,13 @@ pub const SettleFailure = struct {
         return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .refusal;
+    pub const Scratch = struct {
+        floor: history_floor_domain.FloorSearch,
+        report: [failure_report.json.max_bytes]u8,
+    };
     pub const Input = struct {
         entry: *const store_core.Entry,
-        floor: *history_floor_domain.FloorSearch,
+        scratch: *Scratch,
         prepared: ?*const history_floor_domain.Prepared = null,
         io: std.Io,
         binding: AttemptBinding,
@@ -501,8 +498,8 @@ pub const SettleFailure = struct {
                 const row = try currentAttempt(&t.facts, binding);
                 if (t.settling() != .context_overflow) return t.settle(r, false);
                 if (row.compaction) {
-                    t.input.floor.* = .{ .operation = binding.operation_id, .entry = t.input.entry, .prepared = t.input.prepared };
-                    t.reads = .{ .floor = t.input.floor };
+                    t.input.scratch.floor = .{ .operation = binding.operation_id, .entry = t.input.entry, .prepared = t.input.prepared };
+                    t.reads = .{ .floor = &t.input.scratch.floor };
                     t.reads.floor.start(r);
                     return .{ .round = .floor };
                 }
@@ -536,6 +533,7 @@ pub const SettleFailure = struct {
         const row = try currentAttempt(&t.facts, binding);
         const session = row.session;
         if (row.retry_waiting) return error.StaleAttemptBinding;
+        const report = failure_report.json.encode(failure.report(), &t.input.scratch.report);
         var retry_due_ms: ?u64 = null;
         switch (try t.settling().settle(code, .{
             .attempt_ordinal = binding.attempt_ordinal,
@@ -571,14 +569,14 @@ pub const SettleFailure = struct {
                     .closes => |close| {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
-                        try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.CorruptStore);
+                        try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, report, error.CorruptStore);
                         if (close.fillsContext()) try child_domain.propagate(r, &row.session.ref, row.birth_id.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
                     },
                 }
             },
         }
         facts_writer.queueModel(r, session, row.created_seq.get(), binding, .settle, failure.evidence(), retry_due_ms);
-        if (t.refused_revision) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, failure.report());
+        if (t.refused_revision) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, report);
         if (faults.before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -672,7 +670,7 @@ pub const RecoverExhausted = struct {
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = retry_policy.maximum_attempts,
         }, .settle, facts_writer.interrupted, null);
-        try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.CorruptStore);
+        try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, null, error.CorruptStore);
         return .commit;
     }
 
@@ -1731,7 +1729,7 @@ pub const SettleSuccess = struct {
         if (turn_policy.completesTurn(output_fact, t.input_waiting)) {
             if (!row.turn_open) return error.StaleAttemptBinding;
             const answer = s.answer_id orelse return error.CorruptOutputMetadata;
-            try turn_domain.queueCloseOr(r, s.positions, binding.turn_id, .{ .completed = @intCast(answer) }, &failure_report.Report.empty, error.StaleAttemptBinding);
+            try turn_domain.queueCloseOr(r, s.positions, binding.turn_id, .{ .completed = @intCast(answer) }, null, error.StaleAttemptBinding);
         } else try turn_domain.queueContinuation(r, binding.turn_id, row.session);
         if (t.input.imported) |item| item.step.queueAdvance(r, row.session, binding.operation_id);
         if (s.faults.output_commit) return error.InjectedOutputCommitFailure;

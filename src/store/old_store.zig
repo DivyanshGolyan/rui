@@ -539,18 +539,19 @@ test "a MySQL upgrade interrupted during index removal resumes from its saved fo
     }
 }
 
-test "a MySQL upgrade interrupted after any statement of the unread schema drop finishes it" {
+test "a MySQL upgrade interrupted after any statement of a column drop finishes it" {
     if (!try mysql_testing.available()) return error.SkipZigTest;
-    const drops_from = 186;
-    const step = schema.migrations[drops_from - schema.migration_baseline];
-    for (0..step.mysql.len) |ran| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = drops_from });
-        defer built.deinit();
-        for (step.mysql[0..ran]) |statement| try built.exec(statement);
-        try built.upgrade();
-        try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
+    for ([_]u32{ 186, 187 }) |drops_from| {
+        const step = schema.migrations[drops_from - schema.migration_baseline];
+        for (0..step.mysql.len) |ran| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = drops_from });
+            defer built.deinit();
+            for (step.mysql[0..ran]) |statement| try built.exec(statement);
+            try built.upgrade();
+            try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
+        }
     }
 }
 

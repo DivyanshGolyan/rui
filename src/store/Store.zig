@@ -4163,7 +4163,7 @@ pub const Store = struct {
         }
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
-        var settlement: model_settlement_domain.SettleFailure = .{ .input = .{ .entry = &entry, .floor = lane.reportScratch(@import("domain/history_floor.zig").FloorSearch), .prepared = prepared, .io = self.io, .binding = binding, .failure = &failure, .disposition = &disposition } };
+        var settlement: model_settlement_domain.SettleFailure = .{ .input = .{ .entry = &entry, .scratch = lane.reportScratch(model_settlement_domain.SettleFailure.Scratch), .prepared = prepared, .io = self.io, .binding = binding, .failure = &failure, .disposition = &disposition } };
         entry.finishRequest(model_settlement_domain.SettleFailure.Ordinary, faults, "model failure save", transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults)) catch |err| {
             if (err == error.FloorPreparationRequired) return false;
             return err;
