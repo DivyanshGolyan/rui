@@ -70,8 +70,8 @@ pub fn laneOf(runner: tool_record.Runner) ?ready_set.Lane {
         .core => .core,
         .mcp => .mcp,
         .bash => .bash,
-        .provider, .app => null,
-        .read_image, .github_pr_watch, .timer, .imported => .local,
+        .provider, .app, .imported => null,
+        .read_image, .github_pr_watch, .timer => .local,
     };
 }
 
@@ -372,7 +372,7 @@ test "each runner's calls take its lane, oldest first, and a stop_action waits f
     try std.testing.expectEqual(@as(u64, 100 - 4), work.actions.get(.core).?.key);
     try std.testing.expectEqual(@as(u64, 100 - 5), work.actions.get(.mcp).?.key);
     try std.testing.expectEqual(@as(u64, 100 - 1), work.actions.get(.bash).?.key);
-    try std.testing.expectEqual(@as(u64, 100 - 9), work.actions.get(.local).?.key);
+    try std.testing.expectEqual(@as(u64, 100 - 8), work.actions.get(.local).?.key);
     var waiting = readyCall(3, .core);
     waiting.waits = true;
     work.addCall(waiting);

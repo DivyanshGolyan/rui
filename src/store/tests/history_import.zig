@@ -1,5 +1,6 @@
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
+const change_ring = @import("../../change_ring.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const history_import = @import("../domain/history_import.zig");
@@ -566,7 +567,9 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND authorized=1", .{opened.operation_id}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{session.slice()}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE app_wait_ms IS NOT NULL", .{}));
+    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
+    try std.testing.expect(!storage.leavesOut(session.slice()[0..change_ring.id_bytes]));
     try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
     const page = try store_core.activityPageForTesting(&storage, .{ .session = session });
     const lines = page.aggregates.?.call_activity;
