@@ -5593,6 +5593,21 @@ test "a read lost to the Host's transport or its fence loses the Host and keeps 
         try std.testing.expect(held.left == null);
         try std.testing.expect(try rowWith(held, "kept draft") != null);
         try std.testing.expect(try rowWith(held, "unavailable") == null);
+        try std.testing.expect(held.self.reading.diagnostic.owing() == null);
+    }
+    {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        var host: HostLink = .{};
+        host.link(held);
+        const key: feed_window.Key = .{ .position = 41, .ordinal = 1 };
+        held.self.asks.reading = .{ .target = .{ .tool = .{ .key = key, .open = true } }, .asked = held.self.pageAsked() };
+        try held.read(readOf(&held.self, .tool), Worker.fenced);
+        try std.testing.expect(held.self.asks.reading == null);
+        host.stopped = false;
+        held.self.revealActivity(key);
+        try held.read(.{ .reveal = .{ .key = (try held.self.nextRead(.allow_margin)).?.reveal } }, Worker.fenced);
+        try std.testing.expectEqual(Landing.unavailable, landing(&held.self, null));
     }
     const held = try HeldFrontend.create();
     defer held.destroy();
