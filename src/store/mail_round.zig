@@ -1,4 +1,5 @@
 const std = @import("std");
+const EntryPoint = @import("entry_point.zig").EntryPoint;
 const builtin = @import("builtin");
 const core = @import("Store.zig");
 const Store = core.Store;
@@ -616,6 +617,22 @@ pub const Hop = struct {
         switch (hop.work) {
             inline else => |*job| job.t = .{ .input = job.t.input },
         }
+    }
+
+    pub fn point(hop: *const Hop) EntryPoint {
+        return switch (hop.work) {
+            .prepare => .prepareMail,
+            .pairs => .discoverMail,
+            .held => .discoverResults,
+            .drain => .drainResult,
+            .receive => .receiveMail,
+            .forget => .forgetMail,
+            .select => .selectBirth,
+            .configure => .configure,
+            .message => .submitMessageWithModel,
+            .agent => .startAgent,
+            .send => .sendAgentMessage,
+        };
     }
 
     pub fn writes(hop: *const Hop) bool {

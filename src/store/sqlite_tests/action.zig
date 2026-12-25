@@ -183,7 +183,7 @@ test "a stale Action settlement leaves the Store byte-identical" {
     defer guarded.deinit();
     const unclaimed = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state", .{});
     {
-        const entry = try store_core.enter(storage.testingLane(), null, .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var saving = try @import("../domain/content_parts.zig").Saving.init(.{ .text = .{ .slice = "A result the guard refuses." } });
         var stopped: @import("../domain/content_parts.zig").Saving = undefined;

@@ -1953,7 +1953,7 @@ test "SH-205 the set head write and record_state save the same Session claim" {
 
         fn loadClaimForTesting(self: *Store, session: []const u8) !rsql.SessionHead {
             const lane = self.testingLane();
-            const entry = try store_core.enter(lane, .checkAttempt, .none);
+            const entry = try store_core.enterFixture(lane, .none);
             defer entry.release();
             var read: Access(.read, error{}) = .open(&entry);
             defer read.deinit();
@@ -1967,7 +1967,7 @@ test "SH-205 the set head write and record_state save the same Session claim" {
         fn writeClaimForTesting(comptime S: type, self: *Store, claim: *Positions, change: ?HeadChange) !void {
             const scalar = if (change == null) try claim.sessionWrite() else null;
             const lane = self.testingLane();
-            const entry = try store_core.enter(lane, .configure, .none);
+            const entry = try store_core.enterFixture(lane, .none);
             defer entry.release();
             var writer: AccessOn(.loop, .single, error{SetCountMiss}) = undefined;
             writer.initUnit(&entry, .init(.{ .session = claim.head.ref }));

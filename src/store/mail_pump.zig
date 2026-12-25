@@ -1,4 +1,5 @@
 const std = @import("std");
+const capture = @import("domain/mail_capture.zig");
 const core = @import("Store.zig");
 const Store = core.Store;
 const Lane = core.Lane;
@@ -200,6 +201,17 @@ pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: 
     meter.start();
     try db.queue().run(mail_round.mailPreflightHeld, db.bindTo(&keys[0].target), .{ &keys, scratch, &preview, &bindings, arena.allocator() });
     try meter.stop(.mailPreflight);
+    var input: capture.Input = .{ .io = db.io, .files = undefined, .source = .{ .held = pair.to } };
+    input.start(&pair.to.ref);
+    defer input.deinit();
+    var prepare: capture.Prepare = .{ .input = &input };
+    var run: transition.Run(capture.Prepare) = undefined;
+    meter.start();
+    try std.testing.expect(run.beginUnit(db.bindTo(&pair.to.ref), .prepareMail, &prepare, .{}));
+    while (!run.settled()) run.awaitAnswer();
+    run.finishUnit();
+    try run.answer;
+    try meter.stop(.prepareMail);
     meter.start();
     const results = try mail_round.receiveWrite(db, @TypeOf(hook.*), &keys, hook, .{});
     try db.settle();

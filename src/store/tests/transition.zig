@@ -59,7 +59,7 @@ test "a Run entered by hand commits what apply commits and releases its lane ent
             const by_hand = [_]model_catalog.Entry{.{ .id = "unit-by-hand", .context_window = 100, .efforts = .{}, .provider = "openai" }};
             var by_hand_save: Save = .{ .input = .{ .entries = &by_hand, .etag = "\"hand\"" } };
             var entered: transition.Run(Save) = undefined;
-            try std.testing.expect(entered.beginUnit(lane, &by_hand_save, .{}));
+            try std.testing.expect(entered.beginUnitFixture(lane, &by_hand_save, .{}));
             var outcome: (transition.Run(Save).Error || error{ CanonicalRollbackFailed, SessionDamaged })!void = undefined;
             while (true) switch (entered.advance()) {
                 .pending => {
@@ -74,11 +74,11 @@ test "a Run entered by hand commits what apply commits and releases its lane ent
             try std.testing.expectEqual(@as(u64, 1), (try storage.readModelCatalogSource()).?.generation);
             try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact(.{ .provider = "openai", .id = "unit-by-hand" })).?.context_window);
 
-            var second = try store_core.enter(lane, null, .none);
+            var second = try store_core.enterFixture(lane, .none);
             second.release();
 
             const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after", .context_window = 200, .efforts = .{}, .provider = "openai" }};
-            try transition.apply(lane, null, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
+            try transition.applyFixture(lane, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
             try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
             try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact(.{ .provider = "openai", .id = "apply-after" })).?.context_window);
         }

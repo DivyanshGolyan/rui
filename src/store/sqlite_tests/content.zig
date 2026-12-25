@@ -38,7 +38,7 @@ fn importCommittedForTesting(lane: *store_core.Lane, bytes: []const u8) !void {
             return .commit;
         }
     };
-    const entry = try store_core.enter(lane, null, .none);
+    const entry = try store_core.enterFixture(lane, .none);
     defer entry.release();
     var import: Import = .{ .bytes = bytes, .value = .ofBytes(bytes, false) };
     return TestingScript(Import).run(&entry, &import);
@@ -189,7 +189,7 @@ test "real SQLite full during import publishes no canonical prefix" {
     try std.testing.expectError(
         error.CanonicalStorageFull,
         configure: {
-            const entry = try store_core.enter(storage.testingLane(), null, .none);
+            const entry = try store_core.enterFixture(storage.testingLane(), .none);
             defer entry.release();
             var reply: configuration_domain.ConfigureReply = undefined;
             var configuring: command_domain.Configure = .{ .input = .{

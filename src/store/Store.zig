@@ -398,7 +398,7 @@ pub const Store = struct {
 
     fn prefixSealForTestingHeld(lane: *Lane, binding: AttemptBinding) !?PrefixSeal {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        const entry = try enter(lane, .recordPrefixSeal, .none);
+        const entry = try enterFixture(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -416,7 +416,7 @@ pub const Store = struct {
 
     fn attemptHeadForTestingHeld(lane: *Lane, binding: AttemptBinding) !rsql.SessionHead {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        const entry = try enter(lane, .checkAttempt, .none);
+        const entry = try enterFixture(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -877,7 +877,7 @@ pub const Store = struct {
     }
 
     fn readToolDigestsForTestingHeld(lane: *Lane, set: u64, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
-        const entry = try enter(lane, .readToolSetHead, .none);
+        const entry = try enterFixture(lane, .none);
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -894,7 +894,7 @@ pub const Store = struct {
     }
 
     fn readToolWindow(self: *Store, id: u64, start: usize, into: []u8) !void {
-        var job: LaneRead = .{ .query = .{ .raw = .{ .id = id, .start = start, .into = into } } };
+        var job: LaneRead = .{ .query = .{ .raw = .{ .id = id, .start = start, .into = into, .point = .readHostToolSetText } } };
         const posted = self.bind().post(&job.loan, "", .direct) catch |err|
             return if (err == error.SessionDamaged) fence(self, error.CorruptStore) else err;
         if (posted) return;
@@ -1982,6 +1982,7 @@ pub const Store = struct {
         defer entry.release();
         const generation = self.commitGeneration();
         if (self.unchangedSessionHeld(since, generation)) |token| {
+            entry.answering();
             out.* = .{ .not_modified = token };
             return;
         }
@@ -2056,7 +2057,7 @@ pub const Store = struct {
         const entry = try enter(lane, .activityPage, .none);
         defer entry.release();
         var scratch: reads_domain.ActivityQuery.Scratch = undefined;
-        var query = lane.activityQuery(job, &scratch) orelse return;
+        var query = lane.activityQuery(job, &scratch) orelse return entry.answering();
         defer query.deinit();
         try entry.finishSessionRead(Ordinary.page, "activity read", transition.run(&entry, reads_domain.ActivityQuery, &query, .{}));
         lane.host.completeActivity(query.request, query.page, job.query.activity_page.generation);
@@ -2260,7 +2261,7 @@ pub const Store = struct {
     fn SessionListHeld(comptime Visitor: type) type {
         return struct {
             fn readSessionListHeld(lane: *Lane, request: *const session_list.ListSessions, pages: *session_list_read.Scratch, watched: *session_list_read.Watched(Visitor)) !void {
-                const entry = try enter(lane, if (request.window != null) .readArchivedWindow else if (request.since != null) .readChangedSessionList else .readSessionList, .none);
+                const entry = try enter(lane, LaneRead.listPoint(request), .none);
                 defer entry.release();
                 var access: EdgeReadAccess = .open(&entry);
                 defer access.deinit();
@@ -2297,7 +2298,10 @@ pub const Store = struct {
     fn actionContentHeld(lane: *Lane, session_ref: []const u8, action_id: u64, field: tool_proposal.Field) !ContentReference {
         const entry = try enter(lane, .actionContent, .none);
         defer entry.release();
-        if (action_id == 0 or action_id > std.math.maxInt(i64)) return error.ActionNotFound;
+        if (action_id == 0 or action_id > std.math.maxInt(i64)) {
+            entry.answering();
+            return error.ActionNotFound;
+        }
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finishSessionRead(Ordinary.action_content, "Action content read", action_domain.actionContent(&access, session_ref, action_id, field));
@@ -2422,12 +2426,14 @@ pub const Store = struct {
             };
             slot.fallback = !lane.current();
             if (slot.fallback) {
+                slot.entry.answering();
                 slot.entry.release();
                 return false;
             }
             slot.starting = lane.requestStarting(start);
             const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, null, preparation, if (slot.starting) |*value| value else null, slot.picks[0..width], &slot.inputs, &slot.contexts);
             if (members.len == 0) {
+                slot.entry.answering();
                 slot.entry.release();
                 return false;
             }
@@ -3057,6 +3063,7 @@ pub const Store = struct {
         const entry = try enter(lane, .withActionDispatchHandoff, .none);
         defer entry.release();
         if (watch) |known| {
+            entry.answering();
             try handoffDurable(lane, ticket, .action_handoff);
             if (lane.watchHolds(known, &.{ .control, .message })) return known;
         }
@@ -3886,17 +3893,7 @@ pub const Store = struct {
 
     fn readPublicHeld(lane: *Lane, job: *LaneRead) !void {
         try settleDeferred(lane);
-        const entry = try enter(lane, switch (job.query) {
-            .activity => |read| switch (read.input) {
-                .search => .searchActivity,
-                .body => .openActivityBody,
-            },
-            .parts => |read| switch (read.target) {
-                .list => .readPublicParts,
-                .part => .openPublicPart,
-            },
-            else => unreachable,
-        }, .none);
+        const entry = try enter(lane, job.point(), .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -4045,6 +4042,7 @@ pub const Store = struct {
         const entry = try enter(lane, .withDispatchHandoff, .none);
         defer entry.release();
         if (watch) |known| {
+            entry.answering();
             try handoffDurable(lane, ticket, .model_handoff);
             if (lane.watchHolds(known, &.{.control})) return;
         }
@@ -4619,11 +4617,55 @@ pub const LaneRead = struct {
         parts: *@import("domain/public_parts.zig").Reading,
         corpus: struct { request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page },
         activity_page: struct { request: *const activity_read.ActivityPage, out: *activity_facts.Page, generation: u64 = undefined },
-        raw: struct { id: u64, start: u64, into: []u8 },
+        raw: struct { id: u64, start: u64, into: []u8, point: EntryPoint },
         tool_head: struct { digest: [32]u8, head: tool_set_domain.SavedHostToolSet = null },
         records: struct { set: u64, ordinal: usize, batch: tool_set_domain.RecordBatch },
         prefixes: struct { prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row },
     },
+
+    pub fn point(job: *const LaneRead) EntryPoint {
+        return switch (job.query) {
+            .action_page => .readAction,
+            .saved_content => |read| switch (read.source) {
+                .result => .commandResult,
+                .action => .actionContent,
+            },
+            .publication => .publishActionValue,
+            .held_call => .heldAppCall,
+            .import_home => .sealHistoryImport,
+            .hint, .exists => .commandExists,
+            .permission => .permissionTarget,
+            .inspect => .inspectSession,
+            .list => |*read| listPoint(read.request),
+            .observe => .observeCommand,
+            .diagnostics => .readDiagnostics,
+            .catalog => .readModelCatalog,
+            .catalog_source => .readModelCatalogSource,
+            .fact => .modelFact,
+            .choice => .modelConnectionChoice,
+            .birth => .targetBirth,
+            .latest => .readAgentsMdLatest,
+            .skills => .readSkills,
+            .agents => .readAgentsMd,
+            .activity => |read| switch (read.input) {
+                .search => .searchActivity,
+                .body => .openActivityBody,
+            },
+            .parts => |read| switch (read.target) {
+                .list => .readPublicParts,
+                .part => .openPublicPart,
+            },
+            .raw => |read| read.point,
+            .tool_head => .readToolSetHead,
+            .records => .readHostToolSetRecords,
+            .prefixes => .readToolPrefixes,
+            .corpus, .activity_page => unreachable,
+        };
+    }
+
+    fn listPoint(request: *const session_list.ListSessions) EntryPoint {
+        return if (request.window != null) .readArchivedWindow else if (request.since != null) .readChangedSessionList else .readSessionList;
+    }
 
     pub fn restart(job: *LaneRead) void {
         switch (job.query) {
@@ -5428,7 +5470,7 @@ pub const Lane = struct {
     }
 
     pub fn readRaw(lane: *Lane, id: u64, start: u64, into: []u8) !void {
-        var job: LaneRead = .{ .query = .{ .raw = .{ .id = id, .start = start, .into = into } } };
+        var job: LaneRead = .{ .query = .{ .raw = .{ .id = id, .start = start, .into = into, .point = .readOwnedContent } } };
         _ = try lane.post(&job.loan, "", .host);
     }
 
@@ -5621,7 +5663,7 @@ pub const Lane = struct {
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
     hand_edits: readiness_domain.HandEdits = .{},
-    entry_owes: if (@import("builtin").is_test) enum { nothing, named, answer, answered } else void = if (@import("builtin").is_test) .nothing else {},
+    entry_owes: if (@import("builtin").is_test) enum { nothing, answer, answered } else void = if (@import("builtin").is_test) .nothing else {},
     entered: if (@import("builtin").is_test) std.EnumSet(EntryPoint) else void = if (@import("builtin").is_test) .empty else {},
     proof: Proof = .{},
     recorded: u64 = 0,
@@ -6575,7 +6617,16 @@ pub const Entry = struct {
     }
 };
 
-pub fn enter(lane: *Lane, point: ?EntryPoint, trace: EntryTrace) error{StoreFenced}!Entry {
+pub fn enter(lane: *Lane, point: EntryPoint, trace: EntryTrace) error{StoreFenced}!Entry {
+    return enterAs(lane, point, trace);
+}
+
+pub fn enterFixture(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
+    if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+    return enterAs(lane, null, trace);
+}
+
+fn enterAs(lane: *Lane, point: ?EntryPoint, trace: EntryTrace) error{StoreFenced}!Entry {
     const self = lane.host;
     if (self.isFenced() or !write_batch.admits(lane.shard.batch) or lane.loss.rewind_pending or (self.queue().groupedForTesting() and lane.redoPending())) return error.StoreFenced;
     if (!lane.available()) return error.StoreFenced;
@@ -6592,7 +6643,7 @@ pub fn enter(lane: *Lane, point: ?EntryPoint, trace: EntryTrace) error{StoreFenc
         return error.StoreFenced;
     }
     if (@import("builtin").is_test) {
-        lane.entry_owes = if (point == null) .nothing else .named;
+        lane.entry_owes = if (point == null) .nothing else .answer;
         if (point) |named| lane.entered.insert(named);
     }
     return entry;
@@ -7150,7 +7201,7 @@ pub fn takeEnteredForTesting(self: *Store) std.EnumSet(EntryPoint) {
 
 pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, heads: []?@import("../session_state.zig").State) !void {
     const lane = self.testingLane();
-    const entry = try enter(lane, .deriveHeads, .none);
+    const entry = try enterFixture(lane, .none);
     defer entry.release();
     var a: ReadAccess = .open(&entry);
     defer a.deinit();
@@ -7163,7 +7214,7 @@ pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, hea
 
 pub fn readSessionForTesting(self: *Store, session_ref: []const u8) !?CurrentConfiguration {
     const lane = self.testingLane();
-    const entry = try enter(lane, .inspectSession, .none);
+    const entry = try enterFixture(lane, .none);
     defer entry.release();
     var a: ReadAccess = .open(&entry);
     defer a.deinit();

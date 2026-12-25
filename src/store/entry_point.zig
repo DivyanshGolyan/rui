@@ -21,6 +21,7 @@ pub const EntryPoint = enum {
     drainResult,
     heldBinding,
     mailPreflight,
+    prepareMail,
     forgetMail,
     selectBirth,
     receiveMail,

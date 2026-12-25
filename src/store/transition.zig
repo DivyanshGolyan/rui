@@ -585,8 +585,16 @@ pub fn Run(comptime T: type) type {
             return outcome;
         }
 
-        pub fn beginUnit(r: *Self, lane: *store_core.Lane, t: *T, faults: Faults) bool {
-            r.take(store_core.enter(lane, null, .of(faults)) catch |err| {
+        pub fn beginUnit(r: *Self, lane: *store_core.Lane, point: EntryPoint, t: *T, faults: Faults) bool {
+            return r.beginEntered(store_core.enter(lane, point, .of(faults)), t, faults);
+        }
+
+        pub fn beginUnitFixture(r: *Self, lane: *store_core.Lane, t: *T, faults: Faults) bool {
+            return r.beginEntered(store_core.enterFixture(lane, .of(faults)), t, faults);
+        }
+
+        fn beginEntered(r: *Self, entered: error{StoreFenced}!store_core.Entry, t: *T, faults: Faults) bool {
+            r.take(entered catch |err| {
                 r.answer = err;
                 return false;
             }, t, faults);
@@ -830,8 +838,15 @@ fn declinedBy(comptime T: type, err: anyerror) ?T.Declined {
     return null;
 }
 
-pub fn apply(lane: *store_core.Lane, point: ?EntryPoint, comptime T: type, input: T.Input, faults: Faults) !T.Result {
-    const entry = try store_core.enter(lane, point, .of(faults));
+pub fn apply(lane: *store_core.Lane, point: EntryPoint, comptime T: type, input: T.Input, faults: Faults) !T.Result {
+    return applyEntered(try store_core.enter(lane, point, .of(faults)), T, input, faults);
+}
+
+pub fn applyFixture(lane: *store_core.Lane, comptime T: type, input: T.Input, faults: Faults) !T.Result {
+    return applyEntered(try store_core.enterFixture(lane, .of(faults)), T, input, faults);
+}
+
+fn applyEntered(entry: store_core.Entry, comptime T: type, input: T.Input, faults: Faults) !T.Result {
     var t: T = .{ .input = input };
     var r: Run(T) = undefined;
     r.take(entry, &t, faults);
@@ -1479,7 +1494,7 @@ pub fn Plan(comptime T: type) type {
 }
 
 pub fn applyGroup(lane: *store_core.Lane, comptime T: type, ready: []const T.Input, answers: []Plan(T).Answer, options: Plan(T).Options) !Selection {
-    const entry = try store_core.enter(lane, null, .fromControl(options.faults.control_trace));
+    const entry = try store_core.enterFixture(lane, .fromControl(options.faults.control_trace));
     defer entry.release();
     return entry.finish(error{}, Plan(T).run(&entry, ready, answers, options));
 }

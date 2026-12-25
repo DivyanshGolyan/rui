@@ -879,7 +879,7 @@ test "inline skills configuration validation borrows one Store-owned plan throug
                             check.checked += 1;
                         }
                     };
-                    const entry = try store_core.enter(storage.testingLane(), null, .none);
+                    const entry = try store_core.enterFixture(storage.testingLane(), .none);
                     defer entry.release();
                     var updating: TestingConfiguring(Check) = .{ .storage = &storage, .session = session.slice(), .configuration = &update.configuration };
                     try TestingScript(@TypeOf(updating)).run(&entry, &updating);

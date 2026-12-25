@@ -60,6 +60,7 @@ const Mutation = union(enum) {
     permission: Writing(commands.DecidePermission),
 };
 const transition = @import("transition.zig");
+const EntryPoint = @import("entry_point.zig").EntryPoint;
 const stderr = @import("../stderr.zig");
 const model = @import("domain/model_settlement.zig");
 const Bounded = @import("../bounded.zig").Bounded;
@@ -810,7 +811,7 @@ pub const Unit = struct {
                 u.select(.catalog_source);
                 const q = &u.work.catalog_source;
                 q.t = .{};
-                u.running(q.run.beginUnit(u.lane, &q.t, .{}));
+                u.running(q.run.beginUnit(u.lane, u.point(), &q.t, .{}));
             },
             .catalog_save => |input| {
                 assert(u.lane.index == 0);
@@ -829,7 +830,12 @@ pub const Unit = struct {
                 const lane = u.lane;
                 u.select(.survey);
                 const s = &u.work.survey;
-                s.entry = try core.enter(lane, .dispatchWork, .none);
+                s.entry = try core.enter(lane, switch (request) {
+                    .survey => .dispatchWork,
+                    .crossings => .publishRetryCrossings,
+                    .app_wait => .nextAppCallDue,
+                    else => unreachable,
+                }, .none);
                 s.reader.initResumable(&s.entry);
                 switch (request) {
                     .app_wait => {
@@ -896,7 +902,7 @@ pub const Unit = struct {
                 };
                 if (tag == .mcp_input) assert(u.lane.homes(&input.binding.session));
                 if (tag == .hosted_check) assert(u.lane.homes(&input.session));
-                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+                u.running(job.run.beginUnit(u.lane, u.point(), &job.t, .{}));
             },
             .publish => |input| {
                 assert(u.lane.homes(&input.session));
@@ -918,7 +924,7 @@ pub const Unit = struct {
                 const job = &u.work.pick_core;
                 job.scratch = .{};
                 job.t = .{ .lane = u.lane, .capacity = capacity, .scratch = &job.scratch };
-                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+                u.running(job.run.beginUnit(u.lane, u.point(), &job.t, .{}));
             },
             .skill_context => |input| {
                 u.select(.skill_context);
@@ -929,7 +935,7 @@ pub const Unit = struct {
                     list.* = .{ .arena = input.arena };
                     job.t.instructions = list;
                 }
-                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+                u.running(job.run.beginUnit(u.lane, u.point(), &job.t, .{}));
             },
             .stop => |input| {
                 assert(u.lane.homes(&input.binding.session));
@@ -943,13 +949,13 @@ pub const Unit = struct {
                 u.select(.action_read);
                 const job = &u.work.action_read;
                 job.t = .{ .page = try .init(input.arena, input.request, input.out) };
-                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+                u.running(job.run.beginUnit(u.lane, u.point(), &job.t, .{}));
             },
             .parts => |walk| {
                 u.select(.parts);
                 const job = &u.work.parts;
                 job.t = .{ .walk = walk };
-                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+                u.running(job.run.beginUnit(u.lane, u.point(), &job.t, .{}));
             },
             .transcript => |input| {
                 try input.request.validate();
@@ -958,7 +964,7 @@ pub const Unit = struct {
                 u.select(.transcript);
                 const job = &u.work.transcript;
                 job.t = .{ .io = u.lane.host.io, .request = input.request, .page = input.page, .previews = input.previews, .scratch = &input.workspace.scratch, .item_reads = &input.workspace.items };
-                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+                u.running(job.run.beginUnit(u.lane, u.point(), &job.t, .{}));
             },
             .catalog => |input| {
                 const pages = try input.arena.create(facts.Reading);
@@ -966,7 +972,7 @@ pub const Unit = struct {
                 u.select(.catalog);
                 const job = &u.work.catalog;
                 job.t = .{ .pages = pages };
-                u.running(job.run.beginUnit(u.lane, &job.t, .{}));
+                u.running(job.run.beginUnit(u.lane, u.point(), &job.t, .{}));
             },
             .core_write => |write| switch (write.input) {
                 inline else => |input, tag| {
@@ -992,7 +998,7 @@ pub const Unit = struct {
                     u.select(.prepare);
                     const q = &u.work.prepare;
                     q.task = .{ .prep = prep };
-                    u.running(q.run.beginUnit(u.lane, &q.task, .{}));
+                    u.running(q.run.beginUnit(u.lane, u.point(), &q.task, .{}));
                 }
             },
             .recover => |active| switch (u.restart.next(u.lane, active.hold_models) orelse return false) {
@@ -1290,7 +1296,7 @@ pub const Unit = struct {
         u.select(.standing);
         const s = &u.work.standing;
         s.t = .{ .check = check };
-        u.running(s.run.beginUnit(u.lane, &s.t, .{}));
+        u.running(s.run.beginUnit(u.lane, u.point(), &s.t, .{}));
         return true;
     }
 
@@ -1310,7 +1316,7 @@ pub const Unit = struct {
         const lane = u.lane;
         if (hop.writes()) Lane.startBatch(lane);
         switch (hop.work) {
-            inline else => |*job| u.running(job.run.beginUnit(lane, &job.t, hop.faults)),
+            inline else => |*job| u.running(job.run.beginUnit(lane, u.point(), &job.t, hop.faults)),
         }
     }
 
@@ -1358,12 +1364,12 @@ pub const Unit = struct {
                         u.select(.proof);
                         return lane.finishLoan(caller, {});
                     };
-                    return u.running(page.run.beginUnit(lane, &page.t, .{}));
+                    return u.running(page.run.beginUnit(lane, u.point(), &page.t, .{}));
                 }
                 u.select(.read);
                 const query = &u.work.read;
                 query.t = .{ .db = lane.host, .lane = lane, .job = job };
-                u.running(query.run.beginUnit(lane, &query.t, .{}));
+                u.running(query.run.beginUnit(lane, u.point(), &query.t, .{}));
             },
             inline else => |kind| u.beginMutation(kind, caller, others_ready),
             .permission, .preflight, .report => {
@@ -1459,7 +1465,7 @@ pub const Unit = struct {
         u.select(.page);
         if (u.work.page.init(u.lane.host, page)) {
             switch (u.work.page.unit) {
-                inline else => |*p| u.running(p.run.beginUnit(u.lane, &p.t, .{})),
+                inline else => |*p| u.running(p.run.beginUnit(u.lane, u.point(), &p.t, .{})),
             }
             return;
         }
@@ -1474,7 +1480,7 @@ pub const Unit = struct {
             u.select(.query);
             const query = &u.work.query;
             query.t = .{ .view = page, .question = question, .data = &query.scratch };
-            u.running(query.run.beginUnit(u.lane, &query.t, .{}));
+            u.running(query.run.beginUnit(u.lane, u.point(), &query.t, .{}));
         }
     }
 
@@ -1517,7 +1523,7 @@ pub const Unit = struct {
         if (Written == Writing(commands.SubmitMessage) or Written == Writing(commands.Configure) or Written == Store.OutputUnit) {
             u.lane.openWrite(u.retained.len <= 1 and u.retained.state != .replaying and !others_ready and u.lane.nextLoan() == .none);
         }
-        u.running(job.run.beginUnit(u.lane, &job.t, faults));
+        u.running(job.run.beginUnit(u.lane, u.point(), &job.t, faults));
     }
 
     fn claimResult(u: *Unit) Result {
@@ -1532,6 +1538,78 @@ pub const Unit = struct {
             Terminal.destroy(&terminal.node);
         }
         return .{ .claim = .{ .binding = claim.binding, .result = claimed } };
+    }
+
+    fn point(u: *const Unit) EntryPoint {
+        return switch (u.work) {
+            .publish => .publishActionValue,
+            .mcp_catalog => .saveHostToolSet,
+            .mcp_refuse, .unavailable => .resolveAction,
+            .hosted_admit => .admitActionAttempt,
+            .mcp_input => .readMcpExecutionInput,
+            .hosted_check => .withActionDispatchHandoff,
+            .mcp_hand => .handActionToServer,
+            .mcp_tasks => .readServerTasks,
+            .pick_core => .nextCoreWork,
+            .skill_context => .readSkills,
+            .catalog => .readModelCatalog,
+            .transcript, .activity_page => .activityPage,
+            .parts => .readPublicParts,
+            .stop => .stopAction,
+            .action_read => .readAction,
+            .resolve_core => .resolveCoreCall,
+            .find_tools => .findTools,
+            .settle_skill => .settleSkillTool,
+            .decline => .declineForMessage,
+            .catalog_source => .readModelCatalogSource,
+            .catalog_save => .saveModelFacts,
+            .expire => .expireAppCall,
+            .cut_off => .cutOffAppCall,
+            .standing => .supersededSince,
+            .promote => .backgroundAction,
+            .mail => |hop| hop.point(),
+            .mutation => |*mutation| switch (mutation.*) {
+                .import_begin => .beginHistoryImport,
+                .import_seal => .sealHistoryImport,
+                .import_tools => .saveImportedToolSet,
+                .import_open => |w| if (w.t.input.head == null) .openImportedOperation else .openImportedHead,
+                .import_settle => .settleModelSuccess,
+                .import_resolve => .resolveImportedCall,
+                .catalog => .saveModelFacts,
+                .message => |w| if (w.t.input.import_step == null) .submitMessageWithModel else .appendImportedMessage,
+                .configure => .configure,
+                .stop => .stopSession,
+                .archive => .archiveSession,
+                .session_pin => .pinSession,
+                .session_retry => .retrySession,
+                .action_background => .backgroundAction,
+                .action_stop => .stopAction,
+                .action_publish => .publishActionValue,
+                .app_claim => .claimAppCall,
+                .app_cutoff => .cutOffAppCall,
+                .app_settle => .settleActionAttempt,
+                .interrupt => .interruptModel,
+                .permission => |w| if (w.t.input.denial_reason == null) .decidePermission else .declineForMessage,
+            },
+            .read => |*q| q.t.job.point(),
+            .prepare => |*q| switch (q.task.prep.next()) {
+                .pressure => .advancePartsPressure,
+                .floor => .advanceHistoryFloor,
+                .dropped, .measure => .admitModels,
+                .idle, .freeze => unreachable,
+            },
+            .freeze => .admitModels,
+            .uncertain => .recoverOneUncertainAction,
+            .exhausted => .recoverOneExhaustedModelAttempt,
+            .page => |*page| page.question.point(),
+            .query => |*query| query.t.question.point(),
+            .seal => .recordPrefixSeal,
+            .failure => .settleModelAttemptFailurePrepared,
+            .claim => .claimModelAuthRefresh,
+            .model => |*m| if (m.t.input.bash == null) .settleModelSuccess else .settleModelSuccessForBash,
+            .action => .settleActionAttempt,
+            .survey, .preflight, .proof, .bash, .arguments, .retry, .admission => unreachable,
+        };
     }
 
     fn running(u: *Unit, began: bool) void {
@@ -1894,7 +1972,7 @@ pub const Unit = struct {
                     .skill_context => {},
                     else => job.t.restart(),
                 }
-                u.running(job.run.beginUnit(lane, &job.t, .{}));
+                u.running(job.run.beginUnit(lane, u.point(), &job.t, .{}));
             },
             .preflight => |*pre| u.startLoan(pre.caller, false),
             .activity_page => |*q| u.startLoan(&q.job.loan, false),
@@ -1911,7 +1989,7 @@ pub const Unit = struct {
             },
             .standing => |*s| {
                 s.t = .{ .check = s.t.check };
-                u.running(s.run.beginUnit(lane, &s.t, .{}));
+                u.running(s.run.beginUnit(lane, u.point(), &s.t, .{}));
             },
             .promote => |*p| {
                 p.t = .{ .input = p.t.input };
@@ -2218,7 +2296,7 @@ test "a Standing check's statements read bytes that outlive the step that queued
         .ticket = undefined,
     } };
     var run: transition.Run(Standing) = undefined;
-    try std.testing.expect(run.beginUnit(storage.testingLane(), &t, .{}));
+    try std.testing.expect(run.beginUnitFixture(storage.testingLane(), &t, .{}));
     var round: transition.Round(Standing) = .{ .core = &run.core };
     _ = try @call(.never_inline, Standing.step, .{ &t, &round, null });
     overwriteReturnedFrames();
