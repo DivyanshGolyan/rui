@@ -3501,6 +3501,104 @@ test "Request Store borrow remains in its active union payload" {
     };
 }
 
+test "every request renders as JSON with all of its optional members and with none" {
+    const text: []const u8 = "v";
+    const no_text: ?[]const u8 = null;
+    const id: u64 = 1;
+    const some_id: ?u64 = 1;
+    const no_id: ?u64 = null;
+    const reference: [session_id_bytes]u8 = @splat('a');
+    const digest: [32]u8 = @splat(0xab);
+    const instance: InstanceId = @splat(0xab);
+    const kinds = ActivityPage.Kinds.full;
+    const direction: @FieldType(ActivityPage, "direction") = .backward;
+    const owner: OwnerJson = .{ .owner = .{ .message = 1 } };
+    const page = activity_page_request;
+    const search = activity_search_request;
+    const inspect = inspect_session_request;
+    const list = list_sessions_request;
+    const message = message_request;
+    const object = .{"{}"};
+    const array = .{"[]"};
+    const string = .{"\"v\""};
+    const rows = .{
+        .{ session_stop_request, .{ text, text, text } },
+        .{ session_archive_request.all, .{ text, text, text, true } },
+        .{ session_archive_request.head ++ session_archive_request.tail, .{ text, text, text } },
+        .{ session_retry_request, .{ text, text, text, id } },
+        .{ session_pin_request.all, .{ text, text, text, true } },
+        .{ session_pin_request.head ++ session_pin_request.tail, .{ text, text, text } },
+        .{ model_interruption_request, .{ text, text, text, id, id } },
+        .{ permission_decision_request, .{ text, text, text, id, PermissionDecision.allow_once } },
+        .{ action_background_request, .{ text, text, text, id } },
+        .{ action_stop_request, .{ text, text, text, id } },
+        .{ action_publish_request, .{ text, text, text, text } },
+        .{ app_call_claim_request, .{ text, text, id, id, digest } },
+        .{ app_call_result_request, .{ text, text, std.meta.tags(AppCallOutcome)[0], text } },
+        .{ history_import_begin_request, .{ text, text, text, text, text, id } },
+        .{ history_import_item_request, .{ text, text, id, id, text } },
+        .{ history_import_seal_request, .{ text, id, id } },
+        .{ observe_command_request.all, .{ text, text, @as(?[]const u8, text) } },
+        .{ observe_command_request.all, .{ text, text, no_text } },
+        .{ observe_command_request.head ++ observe_command_request.tail, .{ text, text } },
+        .{ host_info_request, .{text} },
+        .{ host_pause_request, .{ text, true } },
+        .{ host_stop_request, .{text} },
+        .{ host_drain_request, .{ text, id } },
+        .{ skill_suggestions_session_request, .{ text, text, text } },
+        .{ skill_suggestions_workspace_request, .{ text, text, text } },
+        .{ model_list_request, .{text} },
+        .{ model_snapshot_request, .{text} },
+        .{ model_refresh_request, .{ text, text } },
+        .{ model_resolve_request, .{ text, text, text } },
+        .{ model_observe_request, .{ text, text, instance, id } },
+        .{ mcp_manage.head ++ object ++ .{"}"}, .{text} },
+        .{ tools_reload_request.all, .{text} },
+        .{ tools_reload_request.named, .{ text, text } },
+        .{ tools_status_request, .{text} },
+        .{ read_result_request, .{ text, text } },
+        .{ inspect.head ++ inspect.tail, .{ text, text } },
+        .{ inspect.head ++ inspect.since ++ inspect.tail, .{ text, text, @as(?[]const u8, text) } },
+        .{ inspect.head ++ inspect.since ++ inspect.tail, .{ text, text, no_text } },
+        .{ inspect.head ++ inspect.profile ++ inspect.tail, .{ text, text } },
+        .{ inspect.head ++ inspect.failed_response ++ inspect.tail, .{ text, text, FailedResponsePart.metadata, id, id } },
+        .{ list.all, .{ text, @as(?[]const u8, text), SessionArchiveFilter.archived, id, id, text, id, reference[0..] } },
+        .{ list.head ++ list.tail, .{ text, no_text } },
+        .{ list.head ++ list.archived_archive ++ list.cursor ++ list.window ++ list.tail, .{ text, no_text, id, id, text, id } },
+        .{ read_action_request.all, .{ text, text, id, id, id } },
+        .{ read_action_request.head ++ read_action_request.tail, .{ text, text, id } },
+        .{ read_action_arguments_request, .{ text, text, id } },
+        .{ read_action_call_id_request, .{ text, text, id } },
+        .{ diagnostics_request.one, .{ text, text, std.meta.tags(diagnostic_key.Owner)[0], id, id } },
+        .{ diagnostics_request.list, .{ text, text, @as(?[]const u8, text) } },
+        .{ diagnostics_request.list, .{ text, text, no_text } },
+        .{ session_search_request.head ++ session_search_request.start, .{ text, text, std.enums.EnumSet(session_search.Kind).full, std.meta.tags(session_search.Archive)[0], id } },
+        .{ session_search_request.head ++ session_search_request.continuation, .{ text, text } },
+        .{ search.all, .{ text, text, text, kinds, some_id, some_id, id } },
+        .{ search.all, .{ text, text, text, kinds, no_id, no_id, id } },
+        .{ search.head ++ search.tail, .{ text, text, text } },
+        .{ page.all, .{ text, text, some_id, id, some_id, direction, kinds, id, ActivityPage.View.expanded, @as(?[]const u8, text) } },
+        .{ page.head ++ page.tail, .{ text, text, no_id, id, no_id, direction, kinds, id } },
+        .{ public_parts_request, .{ text, text, owner } },
+        .{ public_part_content_request.all, .{ text, text, owner, id, id } },
+        .{ public_part_content_request.head ++ public_part_content_request.tail, .{ text, text, owner, id, id } },
+        .{ activity_content_request.all, .{ text, text, id, id, id } },
+        .{ activity_content_request.head ++ activity_content_request.tail, .{ text, text, id, id } },
+        .{ configure_request.head ++ object ++ configure_request.reload_skills ++ configure_request.require_model ++ configure_request.preset ++ configure_request.tail, .{ text, text, text, text } },
+        .{ configure_request.head ++ object ++ configure_request.tail, .{ text, text, text } },
+        .{ message.head ++ message.configuration ++ object ++ message.text ++ string ++ message.text_tail ++ message.require_model ++ message.tail, .{ text, text, text } },
+        .{ message.head ++ message.parts ++ array ++ message.require_model ++ message.tail, .{ text, text, text } },
+        .{ message.head ++ message.text ++ string ++ message.text_tail ++ message.tail, .{ text, text, text } },
+    };
+    inline for (rows, 0..) |row, index| {
+        errdefer std.debug.print("row {d}\n", .{index});
+        var buffer: [1024]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        try writeShape(&out, row[0], row[1]);
+        try std.testing.expect(try std.json.validate(std.testing.allocator, out.buffered()));
+    }
+}
+
 test "every JSON hole renders its widest value at exactly its bound" {
     const Choice = enum { no, longest };
     const max = std.math.maxInt(u64);
