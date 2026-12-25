@@ -1,6 +1,7 @@
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
+const testing_live = @import("../testing_live.zig");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
@@ -802,8 +803,8 @@ test "Activity failure details prove a sole timer publication and exclude mixed 
     try store_testing.settleItemsForTesting(&storage, &tmp, current, &.{"{\"type\":\"message\",\"id\":\"answer-item\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
     for ([_][]const u8{ "tick-3", "tick-9", "tick-12" }, 0..) |key, index| {
         const handle = input.sender_handle.slice();
-        try std.testing.expect(!(try storage.publishActionValue(handle, key, "Reminder")).accepted.replayed);
-        try std.testing.expect((try storage.publishActionValue(handle, key, "Reminder")).accepted.replayed);
+        try std.testing.expect(!(try testing_live.publishActionValue(&storage, handle, key, "Reminder")).accepted.replayed);
+        try std.testing.expect((try testing_live.publishActionValue(&storage, handle, key, "Reminder")).accepted.replayed);
         if (index == 2) try submitTestMessage(&storage, &tmp, "mixed", "mixed", session.slice(), "Reminder");
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try storage.settleModelAttemptFailure(model, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});

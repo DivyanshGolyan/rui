@@ -544,10 +544,10 @@ pub const Hop = struct {
         return hop.birth.?.request.key;
     }
 
-    pub fn send(lane: *Lane, input: commands.SendAgentMessage.Input, faults: core.Faults) !?commands.SendResult {
+    pub fn send(lane: *Lane, input: commands.SendAgentMessage.Input, faults: core.Faults) !commands.SendResult {
         var hop = sending(input, faults);
         const sender = hop.sendingSession();
-        if (!try lane.offer(&hop.loan, &sender, .direct)) return null;
+        try lane.post(&hop.loan, &sender, .direct);
         return try hop.work.send.run.answer;
     }
 
