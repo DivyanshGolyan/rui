@@ -79,11 +79,11 @@ test "an import binds one fresh Session per source, resumes there and seals once
     try store_testing.forEachEngine(importBindsOneFreshSessionPerSource);
 }
 
-test "a Session that has taken input or has an agent refuses an import" {
+fn usedSessionRefusesImport(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
-    try store_testing.testingStore(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io);
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configure(&storage, "import-used");
     try store_testing.submitTestMessage(&storage, &tmp, "import-used", "import-used-message", session.slice(), "hello");
@@ -93,6 +93,10 @@ test "a Session that has taken input or has an agent refuses an import" {
     var child = try childCommand("import-parent-child", parent.slice());
     try std.testing.expect(try storage.configure(&child, .{}) == .accepted);
     try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .session_not_fresh }, try storage.beginHistoryImport(parent.slice(), source, 1, .{}));
+}
+
+test "a Session that has taken input or has an agent refuses an import" {
+    try store_testing.forEachEngine(usedSessionRefusesImport);
 }
 
 fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !void {
@@ -420,7 +424,7 @@ fn assistantItemsOpenOneOperation(case: *store_testing.Case) !void {
     defer item.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&item, null, question, .{})) == .accepted);
 
-    const archive = @import("../tests/configuration.zig").catalogPolicy("codex", "archive.ai");
+    const archive = @import("configuration.zig").catalogPolicy("codex", "archive.ai");
     const configured = [_]@import("../../connection.zig").Connections.Entry{.{ .value = archive, .document = .empty }};
     const routes = storage.servedSet().*;
     storage.servedSet().* = .{ .configured = &configured };
