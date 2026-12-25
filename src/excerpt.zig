@@ -190,67 +190,6 @@ test "a retained file is advertised only when every cut stream has a path" {
     for (rows) |row| try std.testing.expectEqual(row.want, advertises(row.items));
 }
 
-fn compareOracle(ended: @import("mcp/result_text_legacy_test.zig").Ended, chunk_size: usize) !void {
-    const result_text = @import("mcp/result_text_legacy_test.zig");
-    const gpa = std.testing.allocator;
-    const capacity = 32_000;
-    const full = try gpa.alloc(u8, capacity);
-    defer gpa.free(full);
-    const expected = try gpa.alloc(u8, capacity);
-    defer gpa.free(expected);
-    const actual = try gpa.alloc(u8, capacity);
-    defer gpa.free(actual);
-    var full_writer: std.Io.Writer = .fixed(full);
-    try result_text.writeFull(&full_writer, ended);
-    var expected_writer: std.Io.Writer = .fixed(expected);
-    const oracle = try result_text.writeExcerpt(&expected_writer, ended);
-    var window = Window.init(result_text.excerpt_bytes);
-    var length: usize = 0;
-    const bytes = full_writer.buffered();
-    var at: usize = 0;
-    var random: u64 = 0x4d595df4d0f33173;
-    while (at < bytes.len) {
-        random = random *% 6364136223846793005 +% 1442695040888963407;
-        const width = 1 + @as(usize, @intCast(random % chunk_size));
-        const end = @min(bytes.len, at + width);
-        const fed = window.feed(bytes[at..end], actual[length..]);
-        length += fed.written;
-        at = end;
-    }
-    length += window.closeRun(actual[length..]).len;
-    try std.testing.expectEqual(oracle.omitted, window.omittedAny());
-    try std.testing.expectEqualStrings(expected_writer.buffered(), actual[0..length]);
-}
-
-test "window agrees with MCP excerpt over chunked raw and decoded outcomes" {
-    const result_text = @import("mcp/result_text_legacy_test.zig");
-    const reply = @import("mcp/reply.zig");
-    const gpa = std.testing.allocator;
-    const body = try gpa.alloc(u8, 20_100);
-    defer gpa.free(body);
-    for ([_]usize{ 1, 2, 3, 4, 7, 97, 10000, 20000 }) |chunk| {
-        for ([_][]const u8{ "é", "€", "😀", "\xff", "\xed\xa0\x80" }) |scalar| {
-            for ([_]usize{ 9962, 9965, 9966, 9967, 9999 }) |pos| {
-                @memset(body, 'x');
-                @memcpy(body[pos..][0..scalar.len], scalar);
-                const ended: result_text.Ended = .{ .server_name = "test", .ended = .{ .outcome = .{ .refused = .{ .status = 403, .body = body } } } };
-                try compareOracle(ended, chunk);
-            }
-        }
-        for ([_]usize{ 9965, 9966, 9967, 9968 }) |body_len| {
-            @memset(body, 'x');
-            try compareOracle(.{ .server_name = "test", .ended = .{ .outcome = .{ .refused = .{ .status = 403, .body = body[0..body_len] } } } }, chunk);
-        }
-        const decoded: result_text.Ended = .{ .server_name = "test", .ended = .{ .outcome = .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":\"a\\n\\ud83d\\ude00\"},{\"type\":\"text\",\"text\":\"b\"}]", .structured = null, .is_error = true } } } };
-        try compareOracle(decoded, chunk);
-        const invalid = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"\\ud800\"}]}}";
-        const outcome = reply.readCallAnswer(.{ .bytes = invalid, .id = 7 });
-        try std.testing.expect(outcome == .refused);
-        try compareOracle(.{ .server_name = "test", .ended = .{ .outcome = outcome } }, chunk);
-        try compareOracle(.{ .server_name = "test", .ended = .{ .oversized = .{ .bytes = "raw\xff\xe2\x82", .id = 7, .status = 403, .extent = .cut } } }, chunk);
-    }
-}
-
 test "window keeps UTF-8 scalar boundaries and counts omitted bytes" {
     const limit = 16;
     var content: [limit + 32]u8 = undefined;
@@ -275,6 +214,42 @@ test "window keeps UTF-8 scalar boundaries and counts omitted bytes" {
     const visible = buffer[0 .. fed.written + window.closeRun(buffer[fed.written..]).len];
     try std.testing.expectEqualStrings(exact, visible);
     try std.testing.expect(!window.omittedAny());
+}
+
+test "a window cuts chunked input at the same scalar boundary whatever the chunk size" {
+    const allowance = 10_000;
+    const Row = struct { lead: usize, scalar: []const u8, after: usize, shown: []const u8, omitted: []const u8 };
+    const rows = [_]Row{
+        .{ .lead = 9_996, .scalar = "😀", .after = 0, .shown = "😀", .omitted = "" },
+        .{ .lead = 9_997, .scalar = "€", .after = 5, .shown = "€", .omitted = "\n[5 more bytes not shown]" },
+        .{ .lead = 9_998, .scalar = "€", .after = 5, .shown = "", .omitted = "\n[8 more bytes not shown]" },
+        .{ .lead = 9_999, .scalar = "é", .after = 0, .shown = "", .omitted = "\n[2 more bytes not shown]" },
+        .{ .lead = 9_997, .scalar = "😀", .after = 100, .shown = "", .omitted = "\n[104 more bytes not shown]" },
+        .{ .lead = 9_999, .scalar = "\xff", .after = 1, .shown = "\xff", .omitted = "\n[1 more bytes not shown]" },
+    };
+    const gpa = std.testing.allocator;
+    const input = try gpa.alloc(u8, allowance + 128);
+    defer gpa.free(input);
+    const output = try gpa.alloc(u8, allowance + head_note_max);
+    defer gpa.free(output);
+    for (rows, 0..) |row, at| for ([_]usize{ 1, 2, 3, 4, 7, 97, 10_000, 20_000 }) |chunk| {
+        errdefer std.debug.print("row {d}, chunk {d}\n", .{ at, chunk });
+        const length = row.lead + row.scalar.len + row.after;
+        @memset(input, 'x');
+        @memcpy(input[row.lead..][0..row.scalar.len], row.scalar);
+        var window = Window.init(allowance);
+        var written: usize = 0;
+        var from: usize = 0;
+        while (from < length) : (from += chunk) written += window.feed(input[from..@min(length, from + chunk)], output[written..]).written;
+        written += window.closeRun(output[written..]).len;
+        try std.testing.expectEqual(row.omitted.len != 0, window.omittedAny());
+        const visible = output[0..written];
+        const tail_length = row.shown.len + row.omitted.len;
+        try std.testing.expectEqual(row.lead + tail_length, visible.len);
+        try std.testing.expectEqualSlices(u8, input[0..row.lead], visible[0..row.lead]);
+        try std.testing.expectEqualStrings(row.shown, visible[row.lead..][0..row.shown.len]);
+        try std.testing.expectEqualStrings(row.omitted, visible[row.lead + row.shown.len ..]);
+    };
 }
 
 test "window shares allowance across runs and footer describes retention" {
@@ -305,20 +280,6 @@ test "footer enforces its capacity domain" {
     try std.testing.expectError(error.FooterBufferTooSmall, footer(&.{.{ .label = "stdout", .path = null }}, true, out[0 .. not_retained.len - 1]));
     try std.testing.expectEqualStrings(not_retained, try footer(&.{.{ .label = "stdout", .path = null }}, true, &out));
     try std.testing.expectEqualStrings("", try footer(&.{valid}, false, &out));
-}
-
-test "window matches legacy excerpt for P1 diagnostic and text volume" {
-    const result_text = @import("mcp/result_text_legacy_test.zig");
-    const gpa = std.testing.allocator;
-    const content = try gpa.alloc(u8, 24_000);
-    defer gpa.free(content);
-    var writer: std.Io.Writer = .fixed(content);
-    try writer.writeAll("[{\"type\":\"text\",\"text\":\"");
-    for (0..6) |_| try writer.writeAll("[Image unavailable: invalid base64]");
-    for (0..20_000) |_| try writer.writeByte('x');
-    try writer.writeAll("\"}]");
-    const ended: result_text.Ended = .{ .server_name = "test", .ended = .{ .outcome = .{ .result = .{ .content = writer.buffered(), .structured = null, .is_error = false } } } };
-    for ([_]usize{ 1, 2, 7, 97, 10_000, 20_000 }) |chunk| try compareOracle(ended, chunk);
 }
 
 test "seekable allot shares allowance and handles empty streams" {

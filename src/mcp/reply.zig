@@ -946,11 +946,16 @@ test "a tools/call result that starts a server task reads as its handle" {
     for (malformed) |bytes| try std.testing.expectError(error.InvalidResult, callReply(.whole(bytes)));
 }
 
-test "a tools/call answer with questions ends indeterminate, and a task answer is the server's task" {
-    const questions = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"input_required\",\"requestState\":\"s\"}}";
-    const asked = readCallAnswer(.{ .bytes = questions, .id = 7 });
-    try std.testing.expectEqualStrings(questions, asked.refused.body);
-    try std.testing.expectEqual(Code.indeterminate, classify(asked));
+test "a tools/call answer with questions or an unpaired surrogate ends indeterminate, and a task answer is the server's task" {
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"input_required\",\"requestState\":\"s\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"\\ud800\"}]}}",
+    }) |bytes| {
+        const asked = readCallAnswer(.{ .bytes = bytes, .id = 7 });
+        try std.testing.expect(asked == .refused);
+        try std.testing.expectEqualStrings(bytes, asked.refused.body);
+        try std.testing.expectEqual(Code.indeterminate, classify(asked));
+    }
     const held = readCallAnswer(.{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":null,\"pollIntervalMs\":2000}}", .id = 7 });
     try std.testing.expectEqualDeep(Task{ .id = "t", .status = .working, .ttl_ms = null, .poll_interval_ms = 2000 }, held.task);
     try std.testing.expectEqual(Code.indeterminate, classify(held));

@@ -282,3 +282,19 @@ test "activity search reply bounds preserve snippets and nullable continuation" 
     try writeSearch(&out, &facts);
     try std.testing.expectEqualStrings("{\"version\":\"" ++ wire_version ++ "\",\"type\":\"activity_search\",\"items\":[],\"next\":null}", out.buffered());
 }
+
+test "a search match of widest hits fits its bound" {
+    const max = std.math.maxInt(u64);
+    var kind = std.meta.tags(activity_read.Kind)[0];
+    for (std.meta.tags(activity_read.Kind)) |other| if (@tagName(other).len > @tagName(kind).len) {
+        kind = other;
+    };
+    var match: Search.Match = .{ .position = max, .ordinal = max, .kind = kind, .count = @typeInfo(@FieldType(Search.Match, "hits")).array.len };
+    for (&match.hits) |*hit| {
+        hit.* = .{ .offset = max, .length = max, .part = std.math.maxInt(@typeInfo(@FieldType(Search.Hit, "part")).optional.child) };
+        try hit.snippet.set(&@as([160]u8, @splat(1)));
+    }
+    var buffer: [SearchMatchJson.max_json_bytes]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    try (SearchMatchJson{ .value = &match }).writeJson(&out);
+}
