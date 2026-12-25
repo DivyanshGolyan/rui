@@ -16,11 +16,6 @@ pub const Waker = struct {
         _ = std.c.send(self.pipe, "x", 1, socket_flags);
     }
 
-    fn hasLines(context: *anyopaque) bool {
-        const self: *Waker = @ptrCast(@alignCast(context));
-        return self.open.load(.seq_cst);
-    }
-
     fn notifyContext(context: *anyopaque) void {
         const self: *Waker = @ptrCast(@alignCast(context));
         self.notify();
@@ -91,7 +86,7 @@ pub const Pool = struct {
         self.waker.pipe = pipe;
         self.capacity = capacity;
         self.open_lines = open_lines;
-        self.subscriber = .{ .context = &self.waker, .notify = Waker.notifyContext, .has_lines = Waker.hasLines };
+        self.subscriber = .{ .context = &self.waker, .notify = Waker.notifyContext };
     }
 
     pub fn subscribe(self: *Pool, slot: *std.atomic.Value(?*const store.CommitSubscriber)) void {

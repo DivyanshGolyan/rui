@@ -23,10 +23,10 @@ test "query growth with neighbouring chats" {
 }
 
 const mixed_cases: []const []const u8 = &.{
-    "store.sqlite_tests.history_import.test.an imported user Message keeps its images, stored as a live Message's parts are",
     "store.tests.agent.test.configure parent refuses every widening field, missing or ended parents and parent on update",
     "store.tests.full.test.Full attributes unbound Messages to the earliest covering stop",
     "store.tests.historical.test.request settings snapshot a missing, saved or replaced prefix seal",
+    "store.tests.history_import.test.an imported user Message keeps its images, stored as a live Message's parts are",
     "store.tests.message.test.creating Message replay reads independently of Session history in rounds",
     "store.tests.model_admission.test.model admission skips Sessions of a provider the Host does not serve",
     "store.tests.model_admission.test.the dispatch work read fences a Store whose blocked Operation's calls fail the tool outcome rule",
@@ -43,9 +43,6 @@ const waiting_cases: []const []const u8 = &.{
     "store.engine_contract.test.SH-205 widths one and sixteen fit the scalar read, write and commit trips",
     "store.engine_contract.test.SH-206 a key-list read answers each listed key that has a row, in one statement, on every engine",
     "store.retry_tests.test.Session retry replays one receipt across competing commands and restart",
-    "store.sqlite_tests.history_import.test.an imported head opens one floored compaction, in the open Turn or in one pinned to the import's newest admission",
-    "store.sqlite_tests.history_import.test.an imported tool result keeps its images, stored as a live result's parts are",
-    "store.sqlite_tests.history_import.test.no model call is retried in a Session while its import runs",
     "store.tests.action.test.APV-4 publication rollback leaves no partial rows",
     "store.tests.action.test.a forwarded denial before Stop admits final input once on the Action Session",
     "store.tests.action.test.stale binding in an action settlement unit fails that item and leaves the lane usable",
@@ -63,6 +60,9 @@ const waiting_cases: []const []const u8 = &.{
     "store.tests.historical.test.a request reads its settings in one round and its history and tools in one more",
     "store.tests.historical.test.a small tool group's results arrive with its history row, and a group past sixteen results reads the rest after them",
     "store.tests.historical.test.an output item with more parts than a page holds reads the rest from its next part",
+    "store.tests.history_import.test.an imported head opens one floored compaction, in the open Turn or in one pinned to the import's newest admission",
+    "store.tests.history_import.test.an imported tool result keeps its images, stored as a live result's parts are",
+    "store.tests.history_import.test.no model call is retried in a Session while its import runs",
     "store.tests.mail.test.Session mail input completes a positioned ending without repeating Activity",
     "store.tests.model_admission.test.a request start reads the first history round from where its caller remembers the Session resuming, with the admission or after it, and a stale memory costs only that round",
     "store.tests.model_admission.test.model admission oracle deepens a failed compaction beside a continuation and inherits its accepted floor",

@@ -14,6 +14,7 @@ const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const change_ring = @import("../../change_ring.zig");
 const ready_set = @import("../../ready_set.zig");
+const readiness_rule = @import("../../readiness_rule.zig");
 const session_id = @import("../../session_id.zig");
 const app_call = @import("app_call.zig");
 const tool_defs = @import("../../tool_record.zig");
@@ -256,8 +257,20 @@ fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
 }
 
-const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ " OR " ++ runnerIs(.imported) ++ ") " ++
-    "AND (?2=1 OR NOT " ++ runnerIs(.mcp) ++ ") AND (?3=1 OR NOT " ++ runnerIs(.bash) ++ ") " ++
+fn runnerOutside(comptime lanes: []const ?ready_set.Lane) []const u8 {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        var named: []const u8 = "";
+        for (std.enums.values(tool_defs.Runner)) |runner| {
+            for (lanes) |lane| if (std.meta.eql(lane, readiness_rule.laneOf(runner))) {
+                named = named ++ (if (named.len == 0) "" else " OR ") ++ runnerIs(runner);
+            };
+        }
+        return "NOT (" ++ named ++ ")";
+    }
+}
+
+const runner_ready_sql = runnerOutside(&.{null}) ++ " AND (?2=1 OR NOT " ++ runnerIs(.mcp) ++ ") AND (?3=1 OR NOT " ++ runnerIs(.bash) ++ ") " ++
     "AND (NOT " ++ runnerIs(.core) ++ " OR " ++ stop_targets_settled_sql ++ ")";
 
 const stop_targets_settled_sql = "NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
@@ -268,7 +281,7 @@ fn laneSql(comptime lane: ready_set.Lane) []const u8 {
         .core => runnerIs(.core) ++ " AND " ++ stop_targets_settled_sql,
         .mcp => runnerIs(.mcp),
         .bash => runnerIs(.bash),
-        .local => "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ " OR " ++ runnerIs(.core) ++ " OR " ++ runnerIs(.mcp) ++ " OR " ++ runnerIs(.bash) ++ ")",
+        .local => runnerOutside(&.{ null, .core, .mcp, .bash }),
     };
 }
 
