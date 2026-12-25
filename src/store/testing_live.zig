@@ -7,9 +7,10 @@ const LaneLoan = @import("Store.zig").LaneLoan;
 const DispatchWake = @import("../DispatchWake.zig");
 const action_value = @import("domain/action_value.zig");
 
-const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, next: ?*Driven = null };
+const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
 
 var serial: std.Io.Mutex = .init;
+var freed: std.Io.Condition = .init;
 var driven: ?*Driven = null;
 threadlocal var driving = false;
 
@@ -24,7 +25,7 @@ fn attach(allocator: std.mem.Allocator, lane: *Lane) !*Driven {
     errdefer allocator.destroy(held);
     var wake = try DispatchWake.init();
     errdefer wake.deinit();
-    held.* = .{ .lane = lane, .wake = wake, .unit = try allocator.create(Unit) };
+    held.* = .{ .lane = lane, .wake = wake, .owner = std.Thread.getCurrentId(), .unit = try allocator.create(Unit) };
     held.unit.init(lane);
     lane.attachForTesting(held.unit, held.wake.sender());
     return held;
@@ -35,7 +36,10 @@ pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, sessi
     const io = lane.host.io;
     serial.lockUncancelable(io);
     defer serial.unlock(io);
-    if (linkTo(lane).* != null) @panic("Store call on a lane whose snapshot marker is held");
+    while (linkTo(lane).*) |held| {
+        if (held.owner == std.Thread.getCurrentId()) @panic("Store call on a lane whose snapshot marker this thread holds");
+        freed.waitUncancelable(io, &serial);
+    }
     if (lane.unit != null) return false;
     driving = true;
     defer driving = false;
@@ -72,6 +76,7 @@ pub fn released(allocator: std.mem.Allocator, lane: *Lane) void {
     drive(held.unit);
     link.* = held.next;
     close(allocator, held);
+    freed.broadcast(lane.host.io);
 }
 
 fn answer(lane: *Lane, request: Unit.Request) !Unit.Result {
