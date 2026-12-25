@@ -1,5 +1,6 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
+const testing_live = @import("../testing_live.zig");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const tool_defs = @import("../../tools.zig");
@@ -130,7 +131,7 @@ test "a foreign Session cannot claim or settle another Session's live model and 
             try storage.revokeActionSender(stale);
             const handle = input.sender_handle.slice();
             try std.testing.expectEqual(.unknown_handle, (try storage.publishActionValueFrom(stale.session, handle, "value", "foreign", .{})).refused);
-            try std.testing.expect((try storage.publishActionValue(handle, "value", "local")) == .accepted);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "value", "local")) == .accepted);
             try std.testing.expectEqual(.unknown_handle, (try storage.publishActionValueFrom(stale.session, handle, "value", "local", .{})).refused);
             try std.testing.expect((try storage.publishActionValueFrom(action.session, handle, "value", "local", .{})).accepted.replayed);
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttempt(stale, .failed, "foreign", .{}));
@@ -3043,8 +3044,8 @@ test "EXR-10 an Action read projects a compound Resolution as its owned parts va
                 var input: action_domain.ActionExecutionInput = undefined;
                 const binding = (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 30_000, .{}, &input)).?.permit.binding;
                 if (damage == .none) {
-                    try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "first", "starting")) == .accepted);
-                    try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "雪")) == .accepted);
+                    try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "first", "starting")) == .accepted);
+                    try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "second", "雪")) == .accepted);
                 }
                 var text: [17][24]u8 = undefined;
                 var parts: [17]store_testing.MessagePart = undefined;
@@ -3129,7 +3130,7 @@ test "an Action Resolution or value a database team deleted reads as unavailable
                     },
                     .value_page, .value_replay => id: {
                         for ([_][]const u8{ "kept", "gone", "last" }, [_][]const u8{ "kept value", "gone value", "last value" }) |key, text|
-                            try std.testing.expect((try storage.publishActionValue(handle, key, text)) == .accepted);
+                            try std.testing.expect((try testing_live.publishActionValue(&storage, handle, key, text)) == .accepted);
                         break :id try store_testing.queryU64(&storage, "SELECT content_id FROM action_value WHERE action_id=?1 AND publication_key='gone'", .{action});
                     },
                 };
@@ -3162,7 +3163,7 @@ test "an Action Resolution or value a database team deleted reads as unavailable
                             try std.testing.expectEqualStrings(text, result.values.bytes[item.start..][0..item.length]);
                         }
                     } else |err| err,
-                    .value_replay => if (storage.publishActionValue(handle, "gone", "gone value")) |replayed| {
+                    .value_replay => if (testing_live.publishActionValue(&storage, handle, "gone", "gone value")) |replayed| {
                         try std.testing.expect(replayed == .accepted and replayed.accepted.replayed);
                         try std.testing.expectEqual(@as(u64, 2), replayed.accepted.ordinal);
                     } else |err| err,
@@ -3212,7 +3213,7 @@ test "an Action whose owner rows a database team deleted reads as gone while his
                 const action = try NativePromotion.promoted(&storage, &tmp, session.slice());
                 var input: action_domain.ActionExecutionInput = undefined;
                 const effect = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
-                try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "progress", "published words")) == .accepted);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "progress", "published words")) == .accepted);
                 const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try NativePromotion.finishModel(&storage, &tmp, current);
                 _ = try storage.settleActionAttempt(effect, .succeeded, "final words", .{});
@@ -3224,7 +3225,7 @@ test "an Action whose owner rows a database team deleted reads as gone while his
                     .session_deleted => try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{session.slice()}),
                     .resolution_disagrees => try store_testing.exec(&storage, "UPDATE action_operation SET resolution_content_id=(SELECT content_id FROM action_value WHERE action_id=?1) WHERE action_id=?1", .{action}),
                 }
-                if (owner == .action_deleted) try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "progress", "published words")).accepted.replayed);
+                if (owner == .action_deleted) try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "progress", "published words")).accepted.replayed);
                 const result = try std.testing.allocator.create(action_read.Read);
                 defer std.testing.allocator.destroy(result);
                 const read = storage.readAction(&.{ .session = session, .action_id = action }, result);
@@ -3283,7 +3284,7 @@ test "APV-4 publication rollback leaves no partial rows" {
                 _ = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?;
                 const handle = input.sender_handle.slice();
                 const before_rollback = try ValueRowCounts.read(&storage);
-                try std.testing.expectError(error.InjectedCommitFailure, storage.publishActionValueForTesting(handle, "rollback", "rollback payload", .{ .before_commit = true }));
+                try std.testing.expectError(error.InjectedCommitFailure, testing_live.publishActionValueFaulted(&storage, handle, "rollback", "rollback payload", .{ .before_commit = true }));
                 try std.testing.expectEqual(before_rollback, try ValueRowCounts.read(&storage));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1", .{action_id}));
             }
@@ -3305,33 +3306,33 @@ test "APV-5 publication keys replay or conflict across sender lifecycle" {
                 var input: action_domain.ActionExecutionInput = undefined;
                 const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
                 const handle = input.sender_handle.slice();
-                const first = try storage.publishActionValue(handle, "first", "one");
+                const first = try testing_live.publishActionValue(&storage, handle, "first", "one");
                 try std.testing.expect(first == .accepted);
                 const before_replay = try ValueRowCounts.read(&storage);
-                const replay = try storage.publishActionValue(handle, "first", "one");
+                const replay = try testing_live.publishActionValue(&storage, handle, "first", "one");
                 try std.testing.expect(replay == .accepted and replay.accepted.replayed);
                 try std.testing.expectEqual(action_id, replay.accepted.action_id);
                 try std.testing.expectEqual(first.accepted.ordinal, replay.accepted.ordinal);
                 try std.testing.expectEqual(first.accepted.admission_id, replay.accepted.admission_id);
                 try std.testing.expectEqual(before_replay, try ValueRowCounts.read(&storage));
-                try std.testing.expect((try storage.publishActionValue(handle, "first", "different")).refused == .conflict);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "first", "different")).refused == .conflict);
                 try std.testing.expectEqual(before_replay, try ValueRowCounts.read(&storage));
                 if (background) {
                     for (1..32) |index| {
                         var key_buffer: [32]u8 = undefined;
                         const key = try std.fmt.bufPrint(&key_buffer, "value-{d}", .{index});
-                        try std.testing.expect((try storage.publishActionValue(handle, key, "pending")) == .accepted);
+                        try std.testing.expect((try testing_live.publishActionValue(&storage, handle, key, "pending")) == .accepted);
                     }
                 }
                 var stop = try completeSessionStop("values-stop", session.slice());
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                 const stopped_counts = try ValueRowCounts.read(&storage);
-                try std.testing.expect((try storage.publishActionValue(handle, "first", "one")).accepted.replayed);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "first", "one")).accepted.replayed);
                 try std.testing.expectEqual(stopped_counts, try ValueRowCounts.read(&storage));
                 try storage.revokeActionSender(binding);
                 const retired_counts = try ValueRowCounts.read(&storage);
-                try std.testing.expect((try storage.publishActionValue(handle, "first", "one")).accepted.replayed);
-                try std.testing.expect((try storage.publishActionValue(handle, "first", "different")).refused == .conflict);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "first", "one")).accepted.replayed);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "first", "different")).refused == .conflict);
                 try std.testing.expectEqual(retired_counts, try ValueRowCounts.read(&storage));
             }
             {
@@ -3345,11 +3346,11 @@ test "APV-5 publication keys replay or conflict across sender lifecycle" {
                 var input: action_domain.ActionExecutionInput = undefined;
                 const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
                 const handle = input.sender_handle.slice();
-                const first = try storage.publishActionValue(handle, "saved", "value");
+                const first = try testing_live.publishActionValue(&storage, handle, "saved", "value");
                 try std.testing.expect(first == .accepted);
                 _ = try storage.settleActionAttempt(binding, .succeeded, "done", .{});
                 const resolved_counts = try ValueRowCounts.read(&storage);
-                const replay = try storage.publishActionValue(handle, "saved", "value");
+                const replay = try testing_live.publishActionValue(&storage, handle, "saved", "value");
                 try std.testing.expect(replay == .accepted and replay.accepted.replayed);
                 try std.testing.expectEqual(first.accepted.action_id, replay.accepted.action_id);
                 try std.testing.expectEqual(first.accepted.ordinal, replay.accepted.ordinal);
@@ -3374,7 +3375,7 @@ test "APV-12 publication receipts identify foreground and background values" {
                 var input: action_domain.ActionExecutionInput = undefined;
                 _ = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?;
                 const handle = input.sender_handle.slice();
-                const first = try storage.publishActionValue(handle, "first", "one");
+                const first = try testing_live.publishActionValue(&storage, handle, "first", "one");
                 try std.testing.expect(first == .accepted);
                 try std.testing.expectEqual(action_id, first.accepted.action_id);
                 try std.testing.expectEqual(@as(u64, 1), first.accepted.ordinal);
@@ -3398,7 +3399,7 @@ test "a publication never finishes the Action or changes its Resolution" {
             const action_id = try NativePromotion.propose(&storage, &tmp, session.slice());
             var input: action_domain.ActionExecutionInput = undefined;
             const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
-            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "saved", "value")) == .accepted);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "saved", "value")) == .accepted);
             var read: @import("../../action_read.zig").Read = undefined;
             try storage.readAction(&.{ .session = session, .action_id = action_id }, &read);
             try std.testing.expect(read.status == .pending and read.status.pending == .attempted);
@@ -3424,10 +3425,10 @@ test "APV-6 oversized values leave no partial rows" {
                 var input: action_domain.ActionExecutionInput = undefined;
                 _ = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?;
                 const handle = input.sender_handle.slice();
-                try std.testing.expect((try storage.publishActionValue(handle, "first", "one")) == .accepted);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "first", "one")) == .accepted);
                 const before_oversized = try ValueRowCounts.read(&storage);
                 const oversized: [16 * 1024 + 1]u8 = @splat('x');
-                try std.testing.expect((try storage.publishActionValue(handle, "oversized", &oversized)).refused == .too_large);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "oversized", &oversized)).refused == .too_large);
                 try std.testing.expectEqual(before_oversized, try ValueRowCounts.read(&storage));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1", .{action_id}));
             }
@@ -3448,14 +3449,14 @@ test "APV-7 background backlog refuses overflow without partial rows" {
             var input: action_domain.ActionExecutionInput = undefined;
             _ = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?;
             const handle = input.sender_handle.slice();
-            try std.testing.expect((try storage.publishActionValue(handle, "first", "one")) == .accepted);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "first", "one")) == .accepted);
             for (1..32) |index| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "value-{d}", .{index});
-                try std.testing.expect((try storage.publishActionValue(handle, key, "pending")) == .accepted);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, key, "pending")) == .accepted);
             }
             const before_overflow = try ValueRowCounts.read(&storage);
-            try std.testing.expect((try storage.publishActionValue(handle, "overflow", "overflow payload")).refused == .backlog_full);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "overflow", "overflow payload")).refused == .backlog_full);
             try std.testing.expectEqual(before_overflow, try ValueRowCounts.read(&storage));
             try std.testing.expectEqual(@as(u64, 32), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1", .{action_id}));
         }
@@ -3476,24 +3477,24 @@ test "APV-8 stopped and retired senders reject new values" {
                 var input: action_domain.ActionExecutionInput = undefined;
                 const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
                 const handle = input.sender_handle.slice();
-                try std.testing.expect((try storage.publishActionValue(handle, "first", "one")) == .accepted);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "first", "one")) == .accepted);
                 if (background) {
                     for (1..32) |index| {
                         var key_buffer: [32]u8 = undefined;
                         const key = try std.fmt.bufPrint(&key_buffer, "value-{d}", .{index});
-                        try std.testing.expect((try storage.publishActionValue(handle, key, "pending")) == .accepted);
+                        try std.testing.expect((try testing_live.publishActionValue(&storage, handle, key, "pending")) == .accepted);
                     }
                 }
                 const before_stop = try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1", .{action_id});
                 var stop = try completeSessionStop("values-stop", session.slice());
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                 const stopped_counts = try ValueRowCounts.read(&storage);
-                try std.testing.expect((try storage.publishActionValue(handle, "after-stop", "stopped payload")).refused == .stopped);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "after-stop", "stopped payload")).refused == .stopped);
                 try std.testing.expectEqual(stopped_counts, try ValueRowCounts.read(&storage));
                 try std.testing.expectEqual(before_stop, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1", .{action_id}));
                 try storage.revokeActionSender(binding);
                 const retired_counts = try ValueRowCounts.read(&storage);
-                try std.testing.expect((try storage.publishActionValue(handle, "new", "unknown payload")).refused == .unknown_handle);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "new", "unknown payload")).refused == .unknown_handle);
                 try std.testing.expectEqual(retired_counts, try ValueRowCounts.read(&storage));
             }
         }
@@ -3513,12 +3514,12 @@ test "APV-9 resolved Actions reject fresh publications" {
             var input: action_domain.ActionExecutionInput = undefined;
             const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
             const handle = input.sender_handle.slice();
-            try std.testing.expect((try storage.publishActionValue(handle, "saved", "value")) == .accepted);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "saved", "value")) == .accepted);
             _ = try storage.settleActionAttempt(binding, .succeeded, "done", .{});
-            try std.testing.expect((try storage.publishActionValue(handle, "fresh", "value")).refused == .unknown_handle);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "fresh", "value")).refused == .unknown_handle);
             try store_testing.exec(&storage, "UPDATE action_operation SET sender_handle=?1 WHERE action_id=?2", .{ handle, action_id });
             const resolved_counts = try ValueRowCounts.read(&storage);
-            try std.testing.expect((try storage.publishActionValue(handle, "fresh", "resolved payload")).refused == .resolved);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "fresh", "resolved payload")).refused == .resolved);
             try std.testing.expectEqual(resolved_counts, try ValueRowCounts.read(&storage));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1", .{action_id}));
         }
@@ -3544,7 +3545,7 @@ test "action value pages preserve delivery state" {
                     var text: [32]u8 = undefined;
                     const k = try std.fmt.bufPrint(&key, "key-{d}", .{index});
                     const t = try std.fmt.bufPrint(&text, "value-{d}", .{index});
-                    try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), k, t)) == .accepted);
+                    try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), k, t)) == .accepted);
                 }
                 const before = try ValueRowCounts.read(&storage);
                 const pending = try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN admission a ON a.admission_id=v.admission_id WHERE v.action_id=?1 AND a.turn_id IS NULL", .{action_id});
@@ -3576,9 +3577,9 @@ test "action value pages preserve delivery state" {
                 const big = try std.testing.allocator.alloc(u8, action_read.page_bytes);
                 defer std.testing.allocator.free(big);
                 @memset(big, 'x');
-                try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "large", big)) == .accepted);
-                try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "unicode", "雪")) == .accepted);
-                try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "empty", "")) == .accepted);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "large", big)) == .accepted);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "unicode", "雪")) == .accepted);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "empty", "")) == .accepted);
                 try storage.readAction(&.{ .session = session, .action_id = action_id, .after = 20 }, result);
                 try std.testing.expectEqual(@as(usize, 1), result.values.count);
                 try std.testing.expect(result.values.more);
@@ -3624,7 +3625,7 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
             for (0..20) |index| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "value-{d}", .{index});
-                try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), key, "hidden value")) == .accepted);
+                try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), key, "hidden value")) == .accepted);
             }
             for (0..20) |index| {
                 var key_buffer: [32]u8 = undefined;
@@ -3918,35 +3919,17 @@ fn publishRoutes(case: *store_testing.Case, lanes: bool) !void {
     var input: action_domain.ActionExecutionInput = undefined;
     const action = (try storage.admitNextBash(.fromFree(1, true), 1000, .{}, &input)).?.permit.binding;
     const handle = input.sender_handle.slice();
-    const lane = storage.testingLane();
-    if (!real) lane.count = 2;
-    defer if (!real) {
-        lane.count = 1;
-    };
     const values = "SELECT count(*) FROM action_value WHERE action_id=?1";
 
-    const foreign = try storage.publishActionValuePassForTesting(handle, "value", "routed", .{});
-    try std.testing.expect(foreign == .routed);
-    try std.testing.expect(std.mem.eql(u8, &foreign.routed, &session_id));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, values, .{action.action_id}));
-
-    if (real) {
-        const accepted = try storage.publishActionValue(handle, "value", "routed");
-        try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
-    } else {
-        try std.testing.expectError(error.SessionOutsideLane, storage.publishActionValue(handle, "value", "routed"));
-        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, values, .{action.action_id}));
-        lane.count = 1;
-        const accepted = try storage.publishActionValue(handle, "value", "routed");
-        try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
-    }
+    const accepted = try testing_live.publishActionValue(&storage, handle, "value", "routed");
+    try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, values, .{action.action_id}));
-    try std.testing.expect((try storage.publishActionValue(handle, "value", "routed")).accepted.replayed);
+    try std.testing.expect((try testing_live.publishActionValue(&storage, handle, "value", "routed")).accepted.replayed);
     try std.testing.expect((try storage.publishActionValueFrom(session_id, handle, "value", "routed", .{})).accepted.replayed);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, values, .{action.action_id}));
 
     try std.testing.expectEqual(.unknown_handle, (try storage.publishActionValueFrom(other_id, handle, "value", "routed", .{})).refused);
-    try std.testing.expectEqual(.unknown_handle, (try storage.publishActionValue("missing-handle", "value", "routed")).refused);
+    try std.testing.expectEqual(.unknown_handle, (try testing_live.publishActionValue(&storage, "missing-handle", "value", "routed")).refused);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, values, .{action.action_id}));
 }
 

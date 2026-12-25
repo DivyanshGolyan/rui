@@ -3244,7 +3244,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try meter.stop(.admitBash);
     _ = replies.keep(&input);
     meter.start();
-    try std.testing.expect((try replies.keep(storage.publishActionValue(input.sender_handle.slice(), "budget-value", "value"))) == .accepted);
+    try std.testing.expect((try replies.keep(unit_calls.publishActionValue(storage, input.sender_handle.slice(), "budget-value", "value"))) == .accepted);
     try meter.stop(.publishActionValue);
     meter.start();
     try storage.withActionDispatchHandoff(action, {}, Launch.run);

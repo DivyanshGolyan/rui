@@ -1631,19 +1631,17 @@ pub const Store = struct {
     }
 
     pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
-        return self.queue().write(retrySessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
-    }
-
-    fn retrySessionHeld(lane: *Lane, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
-        return transition.apply(lane, command_domain.SaveSessionControl(.session_retry), .{ .command = command }, faults) catch |err| commandFailure(SessionRetryReply, err);
+        var job: Mutation(command_domain.SaveSessionControl(.session_retry)) = .{ .input = .{ .command = command }, .faults = faults };
+        const session = command.session.slice();
+        self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionRetryReply, err);
+        return job.reply;
     }
 
     pub fn pinSession(self: *Store, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return self.queue().write(pinSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
-    }
-
-    fn pinSessionHeld(lane: *Lane, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return transition.apply(lane, command_domain.SaveSessionControl(.session_pin), .{ .command = command }, faults) catch |err| commandFailure(SessionPinReply, err);
+        var job: Mutation(command_domain.SaveSessionControl(.session_pin)) = .{ .input = .{ .command = command }, .faults = faults };
+        const session = command.session.slice();
+        self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionPinReply, err);
+        return job.reply;
     }
 
     pub fn archiveSession(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
@@ -1708,37 +1706,18 @@ pub const Store = struct {
         }
     }
 
-    pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
-        return self.publishActionValueFrom(null, handle, key, payload, .{});
-    }
-
-    pub fn publishActionValueForTesting(self: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        return self.publishActionValueFrom(null, handle, key, payload, faults);
-    }
-
     pub fn publishActionValueFrom(self: *Store, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        const known = session orelse return self.routeScan(publishActionValueHeld, .{ session, handle, key, payload, faults });
-        return switch (try self.queue().write(publishActionValueHeld, self.bindTo(&known), .{ session, handle, key, payload, faults })) {
-            .done => |result| result,
-            .routed => error.SessionOutsideLane,
-        };
-    }
-
-    pub fn publishActionValuePassForTesting(self: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
-        comptime std.debug.assert(@import("builtin").is_test);
-        return self.queue().write(publishActionValueHeld, self.bind(), .{ @as(?change_ring.Id, null), handle, key, payload, faults });
-    }
-
-    fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
-        const entry = try enter(lane, .fromControl(faults.control_trace));
-        defer entry.release();
-        const publication = try entry.finishSessionRead(Ordinary.none, "Action value publication", entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload }));
-        var publish: action_value.Publish = .{ .input = switch (publication) {
-            .answered => |result| return .{ .done = result },
+        var read: LaneRead = .{ .query = .{ .publication = .{ .input = .{ .known = session, .handle = handle, .key = key, .bytes = payload } } } };
+        const lane = if (session) |*known| self.bindTo(known) else self.bind();
+        try lane.post(&read.loan, "", .direct);
+        const found = &read.query.publication;
+        const input = switch (try if (session == null) found.forHome() else found.result()) {
+            .answered => |answer| return answer,
             .publish => |input| input,
-        } };
-        if (!lane.homes(&publish.input.session)) return .{ .routed = publish.input.session };
-        return .{ .done = try entry.finishRequest(action_value.Publish.Ordinary, faults, "Action value publication", transition.run(&entry, action_value.Publish, &publish, faults)) };
+        };
+        var job: Mutation(action_value.Publish) = .{ .input = input, .faults = faults };
+        try self.bindTo(&input.session).post(&job.loan, &input.session, .direct);
+        return job.reply;
     }
 
     pub fn backgroundAction(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {

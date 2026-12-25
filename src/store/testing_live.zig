@@ -5,6 +5,7 @@ const Faults = @import("Store.zig").Faults;
 const Unit = @import("lane_unit.zig").Unit;
 const LaneLoan = @import("Store.zig").LaneLoan;
 const DispatchWake = @import("../DispatchWake.zig");
+const action_value = @import("domain/action_value.zig");
 
 const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, next: ?*Driven = null };
 
@@ -99,4 +100,12 @@ pub fn nextAppCallDue(storage: *Store) !?u64 {
 pub fn expireAppCall(storage: *Store, now_ms: u64, faults: Faults) !bool {
     const first = try firstAppWait(storage) orelse return false;
     return (try answer(first.lane, .{ .expire = .{ .action_id = first.due.action_id, .now_ms = now_ms, .faults = faults } })).expire;
+}
+
+pub fn publishActionValue(storage: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
+    return storage.publishActionValueFrom(null, handle, key, payload, .{});
+}
+
+pub fn publishActionValueFaulted(storage: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
+    return storage.publishActionValueFrom(null, handle, key, payload, faults);
 }

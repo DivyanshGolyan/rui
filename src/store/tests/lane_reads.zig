@@ -1,4 +1,5 @@
 const std = @import("std");
+const testing_live = @import("../testing_live.zig");
 const protocol = @import("../../protocol.zig");
 const tool_defs = @import("../../tools.zig");
 const change_ring = @import("../../change_ring.zig");
@@ -534,9 +535,9 @@ test "a damaged app call answers SessionDamaged and leaves other Sessions workin
             const handle = storage.appClaimant(1).handle(1);
             const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
             const call = (try storage.claimAppCall(session.slice(), &served, &handle, due - 1, .{})).?;
-            try std.testing.expect((try storage.publishActionValue(&handle, "value-key", "value")) == .accepted);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, &handle, "value-key", "value")) == .accepted);
             try damageAppCall(&storage, call.binding.action_id);
-            try std.testing.expectError(error.SessionDamaged, storage.publishActionValue(&handle, "value-key", "value"));
+            try std.testing.expectError(error.SessionDamaged, testing_live.publishActionValue(&storage, &handle, "value-key", "value"));
             try std.testing.expectError(error.SessionDamaged, storage.heldAppCall(&handle));
             try std.testing.expect(!storage.isFenced());
             const other = try sessionHomedOn(&storage, 0, "healthy", true);
