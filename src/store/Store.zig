@@ -2127,7 +2127,7 @@ pub const Store = struct {
             if (!began) return;
             slot.run.deinit();
             var admissions: ModelAdmissions = .{ .out = slot.admitted[0..] };
-            var stale: T.Stale = .{};
+            var stale: ?change_ring.Id = null;
             var result: anyerror!usize = 0;
             var deferred = false;
             if (slot.run.outcome) |selected| {
@@ -2137,14 +2137,8 @@ pub const Store = struct {
                 result = err;
             }
             if (result) |_| {
-                if (stale.len != 0 and slot.entry.lane.unit != null) {
-                    slot.entry.lane.readAgainOrLeaveOut(.of(slot.inputs[0].kind), stale.sessions[0], "AdmitModel");
-                    slot.fallback = deferred;
-                } else if (refreshStaleModels(&slot.entry, &stale)) |_| {
-                    slot.fallback = deferred or admissions.len == 0;
-                } else |err| {
-                    result = err;
-                }
+                if (stale) |session| slot.entry.lane.readAgainOrLeaveOut(.of(slot.inputs[0].kind), session, "AdmitModel");
+                slot.fallback = deferred or (stale == null and admissions.len == 0);
             } else |_| {}
             slot.result = slot.entry.finish(error{}, result);
             slot.n = admissions.len;
@@ -2258,15 +2252,6 @@ pub const Store = struct {
             watch.staged = stamp.staged;
         }
         return admission;
-    }
-
-    fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
-        const ready = &entry.lane.ready;
-        if (!ready.trusted() or stale.len == 0) return;
-        var reader = ReadAccess.open(entry);
-        defer reader.deinit();
-        errdefer ready.distrust();
-        for (stale.sessions[0..stale.len], 0..) |session, i| try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());
     }
 
     pub fn admitNextActionAttempt(
@@ -4772,7 +4757,7 @@ pub const Lane = struct {
                 return err;
             },
             .declined => {},
-            .gone => if (lane.unit != null) lane.readAgainOrLeaveOut(.bash, input.session, "AdmitBash"),
+            .gone => lane.readAgainOrLeaveOut(.bash, input.session, "AdmitBash"),
             .failed => |err| if (!lane.leaveOutFailed(input.session, err, "AdmitBash")) return err,
         }
     }
