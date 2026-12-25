@@ -975,6 +975,16 @@ pub fn queryU64(storage: *Store, comptime sql: [:0]const u8, args: anytype) !u64
     return sqliteQueryU64(storage.sqliteDatabase(), sql, args);
 }
 
+pub fn queryText(comptime max: usize, storage: *Store, comptime sql: [:0]const u8, args: anytype) !Bounded(max) {
+    _ = fixtureText(sql);
+    if (storage.kind() == .mysql) return mysql_testing.queryValue(Bounded(max), storage, sql, args);
+    const statement = try sqlite.prepare(storage.sqliteDatabase(), sql);
+    defer _ = sqlite.c.sqlite3_finalize(statement);
+    try bindFixtureArgs(statement, args);
+    if (sqlite.c.sqlite3_step(statement) != sqlite.c.SQLITE_ROW) return error.QueryFailed;
+    return .from(try sqlite.columnText(statement, 0));
+}
+
 pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
     const foreign_keys = try sqlite.pragmaInt(database, "PRAGMA foreign_keys");
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF");

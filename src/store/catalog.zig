@@ -674,6 +674,7 @@ const written_tables = blk: {
                 .{ .name = "outcome_report_code_cut", .type = .flag, .default = "0", .sqlite_added = true },
                 .{ .name = "outcome_report_message_cut", .type = .flag, .default = "0", .sqlite_added = true },
                 .{ .name = "imported", .type = .flag, .nullable = true },
+                .{ .name = "outcome_report", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = @import("../failure_report.zig").json.max_bytes } }, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"turn_id"},
             .foreign_keys = &.{
@@ -864,6 +865,7 @@ const written_tables = blk: {
                 .{ .name = "import_ordinal", .type = .int, .nullable = true, .after_stamps = true },
                 .{ .name = "starting_effort", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
                 .{ .name = "returned_effort", .type = .{ .tag = &.{ "none", "low", "medium", "high", "xhigh", "max", "persistent", "other" } }, .nullable = true, .after_stamps = true },
+                .{ .name = "refusal_report", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = @import("../failure_report.zig").json.max_bytes } }, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"operation_id"},
             .uniques = &.{&.{ "operation_id", "session_ref" }},
