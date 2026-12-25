@@ -5162,6 +5162,7 @@ pub const Lane = struct {
     }
 
     fn releaseMarker(lane: *Lane) void {
+        defer if (@import("builtin").is_test) @import("testing_live.zig").released(lane);
         const inbox = &lane.inbox;
         inbox.mutex.lockUncancelable(lane.host.io);
         defer inbox.mutex.unlock(lane.host.io);
@@ -5474,6 +5475,12 @@ pub const Lane = struct {
     }
 
     pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
+        if (@import("builtin").is_test and dispatch == .direct) {
+            if (try @import("testing_live.zig").serve(lane, client, session)) {
+                try client.wait(lane.host.io);
+                return true;
+            }
+        }
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         try client.wait(lane.host.io);
         return true;

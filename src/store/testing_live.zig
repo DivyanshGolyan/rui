@@ -3,6 +3,74 @@ const Lane = @import("Store.zig").Lane;
 const Store = @import("Store.zig").Store;
 const Faults = @import("Store.zig").Faults;
 const Unit = @import("lane_unit.zig").Unit;
+const LaneLoan = @import("Store.zig").LaneLoan;
+const DispatchWake = @import("../DispatchWake.zig");
+
+const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake };
+
+var serial: std.Io.Mutex = .init;
+var driven: [8]?*Driven = @splat(null);
+threadlocal var driving = false;
+
+fn find(lane: *const Lane) ?*?*Driven {
+    for (&driven) |*slot| if (slot.*) |held| {
+        if (held.lane == lane) return slot;
+    };
+    return null;
+}
+
+pub fn serve(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
+    if (driving) return false;
+    const io = lane.host.io;
+    serial.lockUncancelable(io);
+    defer serial.unlock(io);
+    if (find(lane) != null) @panic("Store call on a lane whose snapshot marker is held");
+    if (lane.unit != null) return false;
+    driving = true;
+    defer driving = false;
+    const held = try std.heap.page_allocator.create(Driven);
+    held.lane = lane;
+    held.wake = try DispatchWake.init();
+    held.unit = try std.heap.page_allocator.create(Unit);
+    held.unit.init(lane);
+    const noticed = lane.mail_notice.load(.acquire);
+    held.unit.attach(held.wake.sender());
+    lane.mail_notice.store(noticed, .release);
+    defer if (lane.snapshotHeld()) {
+        for (&driven) |*slot| if (slot.* == null) {
+            slot.* = held;
+            break;
+        };
+    } else close(held);
+    std.debug.assert(try lane.enqueue(client, session, .fixture));
+    drive(held.unit);
+    std.debug.assert(client.returned());
+    return true;
+}
+
+fn drive(unit: *Unit) void {
+    while (unit.receive(false)) unit.settleForTesting();
+}
+
+fn close(held: *Driven) void {
+    held.unit.stop();
+    held.unit.detach();
+    held.wake.deinit();
+    std.heap.page_allocator.destroy(held.unit);
+    std.heap.page_allocator.destroy(held);
+}
+
+pub fn released(lane: *Lane) void {
+    serial.lockUncancelable(lane.host.io);
+    defer serial.unlock(lane.host.io);
+    const slot = find(lane) orelse return;
+    const held = slot.*.?;
+    driving = true;
+    defer driving = false;
+    drive(held.unit);
+    slot.* = null;
+    close(held);
+}
 
 fn answer(lane: *Lane, request: Unit.Request) !Unit.Result {
     var unit: Unit = .{ .lane = lane };
