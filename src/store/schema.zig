@@ -35,7 +35,7 @@ pub const migrations = numbered: {
             if (step.sqlite_strict_only and !addsColumn(statement)) continue;
             plain = plain ++ .{if (from < first_formed_step) statement else plainStatement(statement)};
         }
-        migration.* = .{ .from = from, .sqlite = step.sqlite, .sqlite_plain = plain, .mysql = step.mysql };
+        migration.* = .{ .from = from, .sqlite = step.sqlite, .sqlite_plain = step.sqlite_plain orelse plain, .mysql = step.mysql };
     }
     const result = numbered;
     break :numbered result;
@@ -1616,7 +1616,6 @@ const references_without_lookup = [_]struct { table: []const u8, keys: []const [
     .{ .table = "conversation_entry", .keys = &.{ "call_arguments_content_id", "call_id_content_id", "call_name_content_id", "catalog_content_id", "content_id", "item_extras_content_id", "source_admission_id,source_kind", "turn_id" } },
     .{ .table = "model_call", .keys = &.{ "resolution_content_id", "session_ref,settings_revision", "tool_set_id" } },
     .{ .table = "model_output_item", .keys = &.{ "arguments_content_id", "call_id_content_id", "extras_content_id", "hosted_pattern_content_id", "message_content_id", "name_content_id", "operation_id,session_ref", "rejection_content_id" } },
-    .{ .table = "model_output_part", .keys = &.{ "extras_content_id", "text_content_id" } },
     .{ .table = "pending_child_result", .keys = &.{"frame_content_id"} },
     .{ .table = "session", .keys = &.{ "app_tool_set_id", "instructions_content_id", "loaded_tool_set_id", "output_schema_content_id", "pin_command_key", "tool_set_id" } },
     .{ .table = "session_inbox", .keys = &.{"frame_content_id"} },
@@ -1663,17 +1662,15 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "context_capture", .step = 118 },
     .{ .name = "action_value", .step = 118 },
     .{ .name = "turn", .step = 141 },
-    .{ .name = "session", .step = 173 },
+    .{ .name = "session", .step = 186 },
     .{ .name = "session_revision", .step = 154 },
     .{ .name = "conversation_entry", .step = 182 },
     .{ .name = "model_call", .step = 154 },
     .{ .name = "model_output_item", .step = 182 },
-    .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 157 },
     .{ .name = "session_inbox", .step = 176 },
     .{ .name = "session_child", .step = 176 },
     .{ .name = "store", .step = 168 },
-    .{ .name = "model_fact", .step = 154 },
     .{ .name = "session_state", .step = 154 },
 };
 
@@ -2049,13 +2046,13 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
         try sqlite.bindText(statement, 1, ascii_overlong[0..101]);
         try std.testing.expectEqual(c.SQLITE_CONSTRAINT, c.sqlite3_step(statement));
     }
-    inline for (.{ "model_output_item", "model_tool_call", "model_output_part", "action_operation", "conversation_entry" }) |name| {
+    inline for (.{ "model_output_item", "model_tool_call", "action_operation", "conversation_entry" }) |name| {
         try sqlite.exec(database, "CREATE TEMP TABLE original_" ++ name ++ " AS SELECT * FROM " ++ name);
     }
     try openExisting(std.testing.io, database, root, null, null);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "SELECT format FROM store"));
-    inline for (.{ "model_output_item", "model_tool_call", "model_output_part", "action_operation", "conversation_entry" }) |name| {
+    inline for (.{ "model_output_item", "model_tool_call", "action_operation", "conversation_entry" }) |name| {
         const columns_read = try sqlite.prepare(database, "SELECT group_concat('\"'||replace(name,'\"','\"\"')||'\"',',') FROM pragma_table_info('original_" ++ name ++ "')");
         defer _ = c.sqlite3_finalize(columns_read);
         try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(columns_read));
@@ -2101,7 +2098,6 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
     }
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item WHERE operation_id=2 AND call_ordinal=0 AND length(CAST(call_label AS BLOB))=200 AND call_label='" ++ utf8_line ++ "'"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item WHERE operation_id=2 AND item_ordinal=2 AND hosted_action=0 AND hosted_pattern_content_id IS NULL"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_part WHERE part_array=3"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
     try openExisting(std.testing.io, database, root, null, null);
 }
@@ -2582,13 +2578,14 @@ fn droppedAfter(later: []const Migration, engine: Engine, table: []const u8, lin
         .mysql => step.mysql,
     }) |statement| {
         const prefix = "ALTER TABLE ";
-        if (!std.mem.startsWith(u8, statement, prefix) or !std.mem.startsWith(u8, statement[prefix.len..], table) or
-            statement.len <= prefix.len + table.len or statement[prefix.len + table.len] != ' ') continue;
-        var clauses = std.mem.splitSequence(u8, statement[prefix.len + table.len ..], ",");
+        const altered = statement[std.mem.indexOf(u8, statement, prefix) orelse continue ..];
+        if (!std.mem.startsWith(u8, altered[prefix.len..], table) or
+            altered.len <= prefix.len + table.len or altered[prefix.len + table.len] != ' ') continue;
+        var clauses = std.mem.splitSequence(u8, altered[prefix.len + table.len ..], ",");
         while (clauses.next()) |clause| {
             const trimmed = std.mem.trim(u8, clause, " ");
             if (!std.mem.startsWith(u8, trimmed, clause_prefix)) continue;
-            if (std.mem.eql(u8, std.mem.sliceTo(trimmed[clause_prefix.len..], ' '), column)) return true;
+            if (std.mem.eql(u8, std.mem.sliceTo(std.mem.sliceTo(trimmed[clause_prefix.len..], ' '), '\''), column)) return true;
         }
     };
     return false;

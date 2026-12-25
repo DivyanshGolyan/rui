@@ -2908,8 +2908,8 @@ const projection_sequence = "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT
 fn seedProjectionRows(storage: *Store, session: []const u8, turn: u64, first: u64, count: u64) !void {
     try store_testing.withoutForeignKeys(storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++ projection_sequence ++
         "SELECT ?2+i-1,?3,?2+i,?4,instructions_content_id,100+i,1,1 FROM seq JOIN session s ON s.session_ref=?3", .{ count, first, session, turn });
-    try store_testing.withoutForeignKeys(storage, "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,codec_options,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,compaction_trigger) " ++ projection_sequence ++
-        "SELECT session_ref,i+1,?2+i,workspace,provider,codec,codec_options,model,instructions_content_id,1,tool_set_id,permission_mode,compaction_trigger FROM seq JOIN session_revision r ON r.session_ref=?3 AND r.revision=1", .{ count, first, session });
+    try store_testing.withoutForeignKeys(storage, "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,compaction_trigger) " ++ projection_sequence ++
+        "SELECT session_ref,i+1,?2+i,workspace,provider,codec,model,instructions_content_id,1,tool_set_id,permission_mode,compaction_trigger FROM seq JOIN session_revision r ON r.session_ref=?3 AND r.revision=1", .{ count, first, session });
     try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id,recorded_at) " ++ projection_sequence ++
         "SELECT ?2,i,'agents_md','/repo',zeroblob(32),instructions_content_id,1 FROM seq JOIN session s ON s.session_ref=?2", .{ count, session });
 }
@@ -4069,10 +4069,10 @@ test "a Turn never continues for a queued message whose row is gone or taken" {
 
 test "a connection leaves out damaged chats instead of picking them forever, and still starts a healthy one" {
     try store_testing.forEachEngine(struct {
-        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, huge_history, reused_position, last_position, endless_pending, zero_context, last_version };
+        const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, huge_history, reused_position, last_position, endless_pending, zero_context };
 
         fn run(case: *store_testing.Case) !void {
-            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{.numberless_turn}, &.{.endless_pending}, &.{.zero_context}, &.{.huge_history}, &.{.last_version}, &.{.reused_position}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
+            for ([_][]const Chat{ &.{.lost_open_turn}, &.{.lost_answered_turn}, &.{.last_position}, &.{.numberless_turn}, &.{.endless_pending}, &.{.zero_context}, &.{.huge_history}, &.{.reused_position}, &.{ .lost_continuation, .lost_open_turn }, std.enums.values(Chat) }) |chats| try check(case, chats);
         }
 
         const Opened = struct { session: Session, binding: ?AttemptBinding };
@@ -4080,7 +4080,7 @@ test "a connection leaves out damaged chats instead of picking them forever, and
         fn open(storage: *Store, tmp: *std.testing.TmpDir, chat: Chat) !Opened {
             const name = @tagName(chat);
             const session = if (chat == .huge_history) try configureCompacting(storage, name) else try configureTestSessionAsk(storage, name);
-            if (chat == .last_position or chat == .last_version or chat == .zero_context or chat == .endless_pending) return .{ .session = session, .binding = null };
+            if (chat == .last_position or chat == .zero_context or chat == .endless_pending) return .{ .session = session, .binding = null };
             try ModelOracle.submit(storage, tmp, session, "first", @backingInt(chat));
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try std.testing.expectEqualStrings(session.slice(), &binding.session);
@@ -4114,7 +4114,6 @@ test "a connection leaves out damaged chats instead of picking them forever, and
         fn damage(storage: *Store, session: Session, chat: Chat) !void {
             switch (chat) {
                 .lost_open_turn, .lost_answered_turn => try store_testing.handDelete(storage, "DELETE FROM turn WHERE session_ref=?1", .{session.slice()}),
-                .last_version => try store_testing.handDelete(storage, "UPDATE session_state SET state_version=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
                 .reused_position => try store_testing.handDelete(storage, "UPDATE session_state SET next_position=?2 WHERE session_ref=?1", .{ session.slice(), try store_testing.queryU64(storage, "SELECT min(session_position) FROM conversation_entry WHERE session_ref=?1", .{session.slice()}) }),
                 .zero_context => try store_testing.handDelete(storage, "UPDATE session_state SET context=?2 WHERE session_ref=?1", .{ session.slice(), "{\"base\":{\"position\":0,\"floor\":0,\"provider\":\"openai\",\"codec\":\"openai-responses/2\",\"model\":\"model-a\",\"host\":0}}" }),
                 .huge_history => try store_testing.handDelete(storage, "UPDATE session_state SET history_entry_bytes=9223372036854775807,history_item_bytes=9223372036854775807 WHERE session_ref=?1", .{session.slice()}),
