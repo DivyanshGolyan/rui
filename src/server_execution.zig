@@ -656,6 +656,19 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
             .mcp_servers = host.mcp_servers,
         };
     }
+
+    pub fn runOf(host: *Fixture, execution_state: *execution_owner.Execution) Run {
+        return .{ .shared = sharedOf(host), .settings = settingsOf(host), .execution = execution_state, .slots = .{ .pool = &execution_state.custody } };
+    }
+
+    pub fn startRun(host: *Fixture, execution_state: *execution_owner.Execution, records: []execution.CustodyRecord) Run {
+        execution_state.init(records, null, host.lifecycle, &host.scratch_used, null);
+        return runOf(host, execution_state);
+    }
+
+    pub fn dispatchOf(host: *Fixture) Run {
+        return .{ .shared = sharedOf(host), .settings = settingsOf(host), .execution = undefined, .slots = .{ .pool = undefined } };
+    }
 } else struct {};
 
 fn testAttempt(shared: Shared, custody: *execution.CustodyPool, token: execution.CustodyToken, binding: store_module.ActionAttemptBinding) action_attempt.Attempt {
@@ -3601,7 +3614,7 @@ test "start_agent retries allocation failure and missing parent without fencing 
     var parts: TestParts = undefined;
     var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
     parts.attach(&host, undefined);
-    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+    var dispatch: Run = testing_parts.dispatchOf(&host);
     for ([_]anyerror{ error.OutOfMemory, error.SessionNotFound }) |err| {
         try std.testing.expectEqual(.retry_later, startAgentReadFailure(&dispatch, err));
         try std.testing.expect(host.lifecycle.launchAllowed());
@@ -3652,7 +3665,7 @@ test "start_agent preserves the first canonical read fault" {
         var writer = try HostDiagnostics.open(io, tmp.dir, HostDiagnostics.default_cap_bytes);
         defer writer.close();
         host.lifecycle.attachDiagnostics(&writer);
-        var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+        var dispatch: Run = testing_parts.dispatchOf(&host);
         try std.testing.expectEqual(.retry_later, runStartAgent(&dispatch, &action));
         try std.testing.expect(storage.isFenced());
         try std.testing.expect(host.lifecycle.stopping());
@@ -5773,8 +5786,8 @@ test "cancelled authentication holds custody until the worker answers" {
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody }, .auth_worker = &worker };
+        var run: Run = testing_parts.startRun(&host, &execution_state, &records);
+        run.auth_worker = &worker;
         const token = execution_state.custody.reserve().?;
         var permit = store_module.DispatchPermit{ .binding = .{
             .session = "abcdef".*,
@@ -5848,7 +5861,7 @@ test "definite signed-out listing and usage authentication drops only that conne
         defer host.model_lists.deinit();
         var parts: TestParts = undefined;
         parts.attach(&host, undefined);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+        var run: Run = testing_parts.dispatchOf(&host);
         run.credentials = .{ .allocator = std.testing.allocator, .io = io };
         defer run.credentials.deinit();
         var states: turn_states_module.PerConnection = undefined;
@@ -6076,8 +6089,8 @@ test "a leased model list waits behind every model slot, and its lease always go
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody }, .auth_worker = &worker };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
+    run.auth_worker = &worker;
     defer host.model_lists.deinit();
     var used: std.atomic.Value(u64) = .init(0);
     var urls: listing_slot.ListingArray(?[]const u8) = .initFill(null);
@@ -6179,9 +6192,9 @@ test "credential work frees a cancelled claim once the worker is idle and routes
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
     var worker = AuthWorker{ .io = io };
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody }, .auth_worker = &worker };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
+    run.auth_worker = &worker;
     var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
     var reactor: provider.Reactor = undefined;
     var slot_entries: [1]Slots.Entry = undefined;
@@ -6340,9 +6353,10 @@ test "each authentication claim signs with its own lane's request" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
     var worker = AuthWorker{ .io = io };
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody }, .auth_worker = &worker, .lane_count = 2 };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
+    run.auth_worker = &worker;
+    run.lane_count = 2;
 
     const sessions = sessionsOnBothLanes();
     var permits: [2]store_module.DispatchPermit = .{
@@ -6387,9 +6401,10 @@ test "authentication on a nonzero lane takes and abandons its own request while 
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
     var worker = AuthWorker{ .io = io };
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody }, .auth_worker = &worker, .lane_count = 2 };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
+    run.auth_worker = &worker;
+    run.lane_count = 2;
     run.scratch_budget = .{ .used = &host.scratch_used, .limit = 16 };
     var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
     var reactor: provider.Reactor = undefined;
@@ -6488,8 +6503,7 @@ test "HTTP error capture retires before execution custody" {
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+        var run: Run = testing_parts.startRun(&host, &execution_state, &records);
         host_parts.probes.hooks = .{ .phase_trace = true };
         const token = execution_state.custody.reserve().?;
         var permit = store_module.DispatchPermit{ .binding = .{
@@ -6897,8 +6911,7 @@ test "cleanup publication follows complete execution retirement" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
     host_parts.probes.hooks = .{ .phase_trace = true };
     var slot_entries: [1]Slots.Entry = undefined;
     run.slots.table = Slots.testSlots(&slot_entries, &.{.free});
@@ -7104,8 +7117,7 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, &lease);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+        var run: Run = testing_parts.startRun(&host, &execution_state, &records);
         var entries: [2]output_retention.Entry = @splat(.{});
         var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &host.scratch_used, .limit = 1024 * 1024 }, &entries);
         defer retention.cleanupAll();
@@ -7270,8 +7282,7 @@ test "named scratch retry releases custody through the shutdown owner path" {
     host.lifecycle.dispatch_wake = try DispatchWake.init();
     defer host.lifecycle.dispatch_wake.deinit();
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
     const token = execution_state.custody.reserve().?;
     var permit = store_module.DispatchPermit{ .binding = .{
         .session = "abcdef".*,
@@ -7366,8 +7377,7 @@ test "compound admission preflight releases transient custody and cancels its re
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, &lease);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+        var run: Run = testing_parts.startRun(&host, &execution_state, &records);
         run.scratch_budget = .{ .used = &host.scratch_used, .limit = 1024 * 1024 };
         const mapped = try pages.Mapped(Workspace).map();
         defer mapped.unmap();
@@ -7447,7 +7457,7 @@ test "model admission retires each saved permit and releases unused credit even 
         parts.attach(&host, undefined);
         var state: execution_owner.Execution = undefined;
         state.init(&records, null, &parts.lifecycle, &host.scratch_used, null);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &state, .slots = .{ .pool = &state.custody } };
+        var run: Run = testing_parts.runOf(&host, &state);
         var entries: [3]Slots.Entry = undefined;
         run.slots.table = Slots.testSlots(&entries, &.{ .free, .free, .free });
         var lanes: AdmissionLanes = .{ .open = 3, .width = 3 };
@@ -7493,8 +7503,7 @@ test "no-work admission restores only its temporary custody reservation" {
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, undefined);
             var execution_state: execution_owner.Execution = undefined;
-            execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-            var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+            var run: Run = testing_parts.startRun(&host, &execution_state, &records);
             var slots_entries: [3]Slots.Entry = undefined;
             run.slots.table = Slots.testSlots(&slots_entries, &.{ .free, .free, .free });
             run.bash_scan = .fixed((&test_places)[0..1]);
@@ -7633,7 +7642,7 @@ test "message_agent live delivery drains the older pair head and the pump resume
     var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
-    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+    var dispatch: Run = testing_parts.dispatchOf(&host);
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     const second = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
@@ -7675,7 +7684,7 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
-    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+    var dispatch: Run = testing_parts.dispatchOf(&host);
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
@@ -7730,7 +7739,7 @@ test "Session mail owner exit reports a failed parked round through the delivery
     var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
-    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+    var dispatch: Run = testing_parts.dispatchOf(&host);
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
@@ -7784,7 +7793,7 @@ fn checkCorpusFailure(fault: enum { checkpoint, statement }) !void {
     var writer = try HostDiagnostics.open(io, tmp.dir, HostDiagnostics.default_cap_bytes);
     defer writer.close();
     host.lifecycle.attachDiagnostics(&writer);
-    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+    var dispatch: Run = testing_parts.dispatchOf(&host);
     const detail: []const u8 = switch (fault) {
         .checkpoint => blk: {
             try testing.exec(&storage, "UPDATE store SET corpus_indexed=-1", .{});
@@ -7825,7 +7834,7 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
-    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+    var dispatch: Run = testing_parts.dispatchOf(&host);
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     host.lifecycle.dispatch_wake = try DispatchWake.init();
     defer host.lifecycle.dispatch_wake.deinit();
@@ -7893,7 +7902,8 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     var owner: execution_owner.Execution = undefined;
     owner.init(&records, null, host.lifecycle, &host.scratch_used, null);
     var entries: [1]Slots.Entry = undefined;
-    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &owner, .slots = .{ .pool = &owner.custody, .table = Slots.testSlots(&entries, &.{}) } };
+    var dispatch: Run = testing_parts.runOf(&host, &owner);
+    dispatch.slots.table = Slots.testSlots(&entries, &.{});
     const slot = dispatch.slots.at(0);
     try std.testing.expectEqual(slot, try dispatch.slots.attachSlot(dispatch.slots.take().?, &admitted.permit));
     slot.model_preparing.queued = true;
@@ -7945,7 +7955,7 @@ fn expectDeliveryLeftOut(storage: *store_module.Store) !void {
     var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
-    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+    var dispatch: Run = testing_parts.dispatchOf(&host);
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     while (try native.pollMail()) {}
     try std.testing.expect(host.lifecycle.launchAllowed());
@@ -8018,8 +8028,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, undefined);
             var execution_state: execution_owner.Execution = undefined;
-            execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-            var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+            var run: Run = testing_parts.startRun(&host, &execution_state, &records);
             host_parts.probes.hooks = .{ .failures = if (kind == .message) .initOne(.attempt_before_commit) else .empty };
             var slots_entries: [3]Slots.Entry = undefined;
             run.slots.table = Slots.testSlots(&slots_entries, &.{ .free, .free, .free });
@@ -8122,8 +8131,7 @@ test "while a call prepares, one admission queues every ready chat without a req
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
     run.scratch_budget = .{ .used = &host.scratch_used, .limit = 1024 * 1024 };
     var slots_entries: [4]Slots.Entry = undefined;
     run.slots.table = Slots.testSlots(&slots_entries, &.{ .free, .free, .free, .free });
@@ -8198,8 +8206,7 @@ test "closed Bash delivery retains its payload with detached custody" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
     const token = execution_state.custody.reserve().?;
     var permit = store_module.ActionDispatchPermit{ .binding = .{
         .session = "abcdef".*,
@@ -8665,8 +8672,7 @@ test "retained named scratch blocks its slot until the same owner reclaims" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &records);
     const token = execution_state.custody.reserve().?;
     var permit = store_module.DispatchPermit{ .binding = .{
         .session = "abcdef".*,
@@ -8799,8 +8805,7 @@ test "Host fences dispose admitted preparation without touching canonical state"
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+        var run: Run = testing_parts.startRun(&host, &execution_state, &records);
         const token = execution_state.custody.reserve().?;
         var permit = store_module.DispatchPermit{ .binding = .{
             .session = "abcdef".*,
@@ -9057,8 +9062,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, &lease);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+        var run: Run = testing_parts.startRun(&host, &execution_state, &records);
         run.scratch_budget = .{ .used = &host.scratch_used, .limit = if (ordered_limit) 2 * 1024 * 1024 else 1024 * 1024 };
         var counted: CountedEndpoint = undefined;
         if (ordered_limit) {
@@ -9175,8 +9179,7 @@ test "Host fences dispose a sealed request before native transfer construction" 
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+        var run: Run = testing_parts.startRun(&host, &execution_state, &records);
         const token = execution_state.custody.reserve().?;
         var permit = store_module.DispatchPermit{ .binding = .{
             .session = "abcdef".*,
@@ -9239,8 +9242,7 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, &lease);
             var execution_state: execution_owner.Execution = undefined;
-            execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-            var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+            var run: Run = testing_parts.startRun(&host, &execution_state, &records);
             const token = execution_state.custody.reserve().?;
             var permit = store_module.ActionDispatchPermit{ .binding = .{
                 .session = "abcdef".*,
@@ -9419,8 +9421,7 @@ test "Host resolves MCP calls without Bash admission and continues the Turn" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&custody, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &custody);
     var slot_entries: [custody.len]Slots.Entry = undefined;
     run.slots.table = Slots.testSlots(&slot_entries, &.{});
     run.bash_scan = .fixed((&test_places)[0..1]);
@@ -9477,8 +9478,7 @@ test "a skill tool reload under heap exhaustion runs again later without fencing
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &.{});
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
@@ -9708,7 +9708,7 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.runOf(&host, &execution_state);
 
     try std.testing.expectEqual(@as(u64, 1), owner.rows[0].ask_generation.load(.acquire));
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
@@ -9779,7 +9779,7 @@ test "a reload while a list is in flight folds into the next list, one extra lis
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.runOf(&host, &execution_state);
 
     _ = owner.ask(0);
     var failure: ?anyerror = null;
@@ -9839,7 +9839,7 @@ test "a reload does not hold back a later core Action in another Session" {
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.runOf(&host, &execution_state);
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &reload));
 
     const next = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
@@ -9875,8 +9875,7 @@ test "a reload with no MCP server configured says so and asks nothing" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.startRun(&host, &execution_state, &.{});
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings("No MCP servers are configured, so nothing was reloaded.\nNo tools matched. 0 tools are still not loaded.", try reloadText(&storage, session, input.binding.action_id, &text));
@@ -9922,7 +9921,7 @@ test "a find_tools reload with words reports the asks, then the loaded tools, an
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.runOf(&host, &execution_state);
     const revisions = try testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()});
 
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
@@ -9970,7 +9969,7 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.runOf(&host, &execution_state);
     const revisions = "SELECT count(*) FROM session_revision WHERE session_ref=?1";
     const before = try testing.queryU64(&storage, revisions, .{session.slice()});
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
@@ -10018,7 +10017,7 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.runOf(&host, &execution_state);
     var failing_snapshot: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, findToolsReload(&run, failing_snapshot.allocator()));
     try std.testing.expectEqual(@as(u64, 1), owner.rows[0].ask_generation.load(.acquire));
@@ -11245,7 +11244,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
-    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .slots = .{ .pool = &execution_state.custody } };
+    var run: Run = testing_parts.runOf(&host, &execution_state);
 
     try owner.startup(io, &storage, null, null);
     try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "beta")));
@@ -12269,7 +12268,10 @@ const HostSchedule = struct {
         var owner: execution_owner.Execution = undefined;
         const capacity: usize = if (self.scenario == .cohort) 8 else 4;
         owner.init(records[0..capacity], null, host.lifecycle, &host.scratch_used, null);
-        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &owner, .slots = .{ .pool = &owner.custody }, .lane_count = store_module.compiled_lanes, .scratch_budget = budget, .credentials = .{ .allocator = allocator, .io = io } };
+        var run: Run = testing_parts.runOf(&host, &owner);
+        run.lane_count = store_module.compiled_lanes;
+        run.scratch_budget = budget;
+        run.credentials = .{ .allocator = allocator, .io = io };
         defer run.credentials.deinit();
         try reserveCallTables(&run);
         defer releaseCallTables(&run);
@@ -12287,7 +12289,7 @@ const HostSchedule = struct {
         try file.sync(io);
         self.client = .{
             .wake = host.lifecycle.dispatchSender(),
-            .service = replies.Replies.init(replies.testing_parts.sharedOf(&host), replies.testing_parts.factsOf(&host), &owner),
+            .service = replies.testing_parts.repliesOf(&host, &owner),
             .request = .{ .message = try store_module.testing.completeMessage("client-follow-up", &self.sessions[0].id, file, "follow up") },
         };
         defer self.client.request.message.removeTemporaryContent(io) catch unreachable;
@@ -12502,7 +12504,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         defer host.model_lists.deinit();
         var parts: TestParts = undefined;
         parts.attach(&host, undefined);
-        var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+        var dispatch: Run = testing_parts.dispatchOf(&host);
         var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
         const home = &homes[0];
         home.* = .{ .link = .{ .unit = .{ .lane = caller } }, .scratch = undefined };
@@ -12664,7 +12666,7 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     }
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
-    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
+    var dispatch: Run = testing_parts.dispatchOf(&host);
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     const homes = try std.testing.allocator.alloc(Home, count);
     var drained = false;
