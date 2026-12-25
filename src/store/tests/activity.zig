@@ -7,7 +7,7 @@ const content_value = @import("../../content_value.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const content_domain = @import("../domain/content.zig");
-const old_format = @import("../history.zig");
+const old_store = @import("../old_store.zig");
 const historical_domain = @import("../domain/historical.zig");
 const skills_domain = @import("../domain/skills.zig");
 const store_testing = @import("../testing.zig");
@@ -1351,9 +1351,9 @@ test "a hosted action outside the four kinds cannot be saved" {
     }.run);
 }
 
-fn hostedBefore96() old_format.Start {
+fn hostedBefore96() old_store.Start {
     @setEvalBranchQuota(100_000);
-    return .{ .format = 95, .sql = old_format.FormatSql.neutral(
+    return .{ .format = 95, .sql = old_store.FormatSql.neutral(
         "UPDATE session SET next_position=8 WHERE session_ref='d8mv7p';" ++
             "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,phase,extras_content_id,part_count,description,call_failed) " ++
             "VALUES(1,1,'d8mv7p',6,5,1,X'0000000000000000000000000000000000000000000000000000000000000001',0,0,4,0,'Search the old sentence',0)," ++
@@ -1368,7 +1368,7 @@ test "the step to format 96 reads a search saved as a sentence as a search with 
             defer tmp.cleanup();
             var storage: Store = undefined;
             const start = comptime hostedBefore96();
-            try old_format.openAt(case, &storage, &tmp, std.testing.io, &start);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT hosted_action FROM model_output_item WHERE item_kind=5", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE (hosted_action IS NOT NULL)<>(item_kind=5)", .{}));
@@ -1394,7 +1394,7 @@ test "the step to format 96 reads a search saved as a sentence as a search with 
     }.run);
 }
 
-fn callLines97() old_format.Start {
+fn callLines97() old_store.Start {
     return .{ .format = 97, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(100,X'2d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c8',13,0,X'6d6573736167655f6167656e74'),(101,X'0d38ecfd3259949a32faa2b7729ae39148750e83cca4a0477d1499c5f439c5b5',15,0,X'726561645f7472616e736372697074'),(102,X'59bdea1dc6d57f7e3449c2e9e2d80fcc83236681969ac401ccec2e5adbb99c9e',10,0,X'66657463685f70616765'),(103,X'19def275b4f6517f179272b70ba3c7bc3fd56069c4f50b04c0b8811d1d9693dd',10,0,X'66696e645f746f6f6c73'),(104,X'504f3efb93f8334c0c667ca164d6be548cc14d583d8f04cd037eb5e8861310ab',6,0,X'63616c6c2d30'),(105,X'6eb3318760b251c70e4da6f829f65508c756e4932ac1fb77c884210f43d3274c',6,0,X'63616c6c2d31'),(106,X'9f183c02ba21bb6312bfb58c5372fc8784e96e4e3904abf11d80e7e05d0ab92b',6,0,X'63616c6c2d32'),(107,X'a65a971eb71791a3de3c80887dbbe37a100a8870d66ab594eab25acc90b2858a',6,0,X'63616c6c2d33'),(108,X'960fb5898e77f51790604f705eacbde5f1a1b90a7539515906d737b62085a751',6,0,X'63616c6c2d34'),(109,X'ae305eb6f9697fbb744602086e4ca27648b6e090cff0db9602922d9dfa20381e',6,0,X'63616c6c2d35');" ++
             "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(110,X'261cbf342cfe9ed87658daa6c6414c02739fab9be8f85bc18a3cf0b30d8e1b92',6,0,X'63616c6c2d36');" ++
@@ -1420,7 +1420,7 @@ test "the step to format 98 keeps a Bash or MCP call's saved line as its label a
             defer tmp.cleanup();
             var storage: Store = undefined;
             const start = comptime callLines97();
-            try old_format.openAt(case, &storage, &tmp, std.testing.io, &start);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             const Row = struct { ordinal: u64, label: ?[]const u8, subject: ?[]const u8 };
             const rows = [_]Row{
@@ -1452,7 +1452,7 @@ test "the step to format 98 keeps a Bash or MCP call's saved line as its label a
     }.run);
 }
 
-fn messageLine97() old_format.Start {
+fn messageLine97() old_store.Start {
     return .{ .format = 97, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(100,X'2d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c8',13,0,X'6d6573736167655f6167656e74'),(101,X'0d38ecfd3259949a32faa2b7729ae39148750e83cca4a0477d1499c5f439c5b5',15,0,X'726561645f7472616e736372697074'),(102,X'59bdea1dc6d57f7e3449c2e9e2d80fcc83236681969ac401ccec2e5adbb99c9e',10,0,X'66657463685f70616765'),(103,X'19def275b4f6517f179272b70ba3c7bc3fd56069c4f50b04c0b8811d1d9693dd',10,0,X'66696e645f746f6f6c73'),(104,X'504f3efb93f8334c0c667ca164d6be548cc14d583d8f04cd037eb5e8861310ab',6,0,X'63616c6c2d30'),(105,X'6eb3318760b251c70e4da6f829f65508c756e4932ac1fb77c884210f43d3274c',6,0,X'63616c6c2d31'),(106,X'9f183c02ba21bb6312bfb58c5372fc8784e96e4e3904abf11d80e7e05d0ab92b',6,0,X'63616c6c2d32'),(107,X'a65a971eb71791a3de3c80887dbbe37a100a8870d66ab594eab25acc90b2858a',6,0,X'63616c6c2d33'),(108,X'960fb5898e77f51790604f705eacbde5f1a1b90a7539515906d737b62085a751',6,0,X'63616c6c2d34'),(109,X'ae305eb6f9697fbb744602086e4ca27648b6e090cff0db9602922d9dfa20381e',6,0,X'63616c6c2d35');" ++
             "UPDATE model_tool_call SET name_content_id=100,description='Message d8mv7p',field_metadata=X'0d000000000000002d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c806000000000000002424a1124da95105ad0cae02f8974290bcdfa6b8f722ab0a9010a03d85dc70aa4200000000000000218db1eed2b15d82d37c2be4440ff39e46365886bd914326b0bf6fceee17f4d1' WHERE operation_id=2 AND call_ordinal=1;",
@@ -1469,7 +1469,7 @@ test "TPR-4 a call saved before format 98 reads its line from what the step kept
             defer tmp.cleanup();
             var storage: Store = undefined;
             const start = comptime messageLine97();
-            try old_format.openAt(case, &storage, &tmp, std.testing.io, &start);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             var request: protocol.ActivityPage = .{};
             try request.session.set("brhkcj");
@@ -2903,7 +2903,7 @@ test "Activity reports missing publication payloads in a migrated Store" {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try old_format.openBeforeMail(case, &storage, &tmp);
+            try old_store.openBeforeMail(case, &storage, &tmp);
             defer storage.close() catch unreachable;
             const session = try settleHostedItems(&storage, &tmp, &.{"{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"query\":\"zig\"}}"});
             var workspace: [protocol.max_workspace_bytes]u8 = undefined;

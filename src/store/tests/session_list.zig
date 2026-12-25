@@ -1177,7 +1177,7 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            if (converted) try @import("../history.zig").openBeforeMail(case, &storage, &tmp) else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            if (converted) try @import("../old_store.zig").openBeforeMail(case, &storage, &tmp) else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
@@ -2168,6 +2168,30 @@ test "a session list keeps a healthy parent of a damaged child" {
             const listing = try TestingListing.read(&storage, &tmp, .{});
             try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
             try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
+        }
+    }.run);
+}
+
+test "a session list leaves out a session that holds another session's approval" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const healthy = try configureTestSessionAsk(&storage, "misplaced-healthy");
+            const damaged = try configureTestSessionAsk(&storage, "misplaced-damaged");
+            try submitTestMessage(&storage, &tmp, "misplaced-input", "misplaced-message", healthy.slice(), "propose");
+            const proposing = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, proposing, "misplaced-calls", &.{
+                .{ .item_id = "ask", .name = "bash", .encoded_call_id = "ask", .decoded_call_id = "ask", .encoded_arguments = "{\\\"description\\\":\\\"Ask\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Ask\",\"cmd\":\"true\",\"timeout_ms\":null}" },
+            });
+            try std.testing.expectEqual(@as(usize, 2), (try TestingListing.read(&storage, &tmp, .{})).count);
+            try store_testing.handDelete(&storage, "UPDATE action_operation SET session_ref=?1 WHERE session_ref=?2", .{ damaged.slice(), healthy.slice() });
+            const listing = try TestingListing.read(&storage, &tmp, .{});
+            try std.testing.expectEqual(@as(usize, 1), listing.count);
+            try std.testing.expectEqualStrings(healthy.slice(), &listing.references[0]);
         }
     }.run);
 }

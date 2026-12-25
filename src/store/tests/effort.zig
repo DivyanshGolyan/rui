@@ -13,7 +13,7 @@ const configuration_domain = @import("../domain/configuration.zig");
 const operation_effort = @import("../domain/operation_effort.zig");
 const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
-const history = @import("../history.zig");
+const old_store = @import("../old_store.zig");
 const AttemptBinding = store_core.AttemptBinding;
 const CurrentConfiguration = configuration_domain.CurrentConfiguration;
 const HistoricalSettings = historical_domain.HistoricalSettings;
@@ -682,9 +682,9 @@ test "sparse creation and default reset replay keep admitted catalog defaults" {
     }.run);
 }
 
-fn savedRefusal100() history.Start {
+fn savedRefusal100() old_store.Start {
     @setEvalBranchQuota(100_000);
-    return .{ .format = 100, .sql = history.FormatSql.neutral(
+    return .{ .format = 100, .sql = old_store.FormatSql.neutral(
         "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) SELECT 'refusal-config',1,'d8mv7p',input_digest,1,'',2,0,100 FROM core_command WHERE command_key='fixture-answer-config';" ++
             "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,codec_options,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label) " ++
             "SELECT session_ref,2,'refusal-config',workspace,provider,codec,codec_options,model,instructions_content_id,0,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,'high',label FROM session_revision WHERE session_ref='d8mv7p' AND revision=1;" ++
@@ -702,7 +702,7 @@ test "the step to format 101 carries a saved effort refusal line into its report
             defer tmp.cleanup();
             var storage: Store = undefined;
             const start = comptime savedRefusal100();
-            try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             var request: protocol.ActivityPage = .{ .kinds = .initOne(.session_changed) };
             try request.session.set("d8mv7p");

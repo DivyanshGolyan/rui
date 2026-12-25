@@ -825,12 +825,10 @@ const settings_columns = "session.session_ref,session.archive_seq,session.parent
     archive_membership.stateSql("session") ++ " AS archive_state," ++
     "(SELECT pin_command.command_seq FROM command pin_command WHERE pin_command.command_key=session.pin_command_key) AS pin_order," ++
     "(" ++ report_domain.personMessageSql("session.session_ref") ++ ") AS from_person_at," ++
-    "awaiting.action_id AS first_awaiting_action," ++ clockColumnsSql("session.session_ref") ++ ",";
-
-const awaiting_join = " LEFT JOIN action_operation awaiting ON awaiting.action_id=(" ++ report_domain.firstApprovalSql("session.session_ref") ++ ") ";
+    clockColumnsSql("session.session_ref") ++ ",";
 
 pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.first_pick_columns ++ " FROM session @mysql_primary(session_ref)" ++ report_domain.first_admission_join ++
-    report_domain.first_pick_content_join ++ awaiting_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND session.created_seq>0";
+    report_domain.first_pick_content_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND session.created_seq>0";
 
 pub const list_rows = rsql.Read(.{
     .sql = page_slots.statement(list_rows_source),
@@ -856,7 +854,6 @@ const ListRow = struct {
     archive_state: session_archive.State,
     pin_order: ?rsql.Positive,
     from_person_at: ?rsql.Positive,
-    first_awaiting_action: ?rsql.Positive,
     clock_started_at: ?rsql.Positive,
     clock_approval_entered_at: ?rsql.Positive,
     clock_approval_left_at: ?rsql.Positive,
@@ -946,7 +943,6 @@ fn rowValues(reference: *const change_ring.Id, read: *const WorkRead, rollup: *c
     const names = try report_domain.sortedToolNames(if (row.tools) |*tools| tools.slice() else null, sorted);
     row.label = saved_label.labelWords(row.label);
     const work = try read.work(row.created_at.get(), now_ms);
-    if ((if (row.first_awaiting_action) |id| id.get() else null) != work.first_action) return error.CorruptStore;
     const permission_mode = try configuration_domain.permissionMode(row.permission_mode);
     const first_message = try report_domain.firstMessage(row);
     const clock = try stateChangeAt(.of(row), read, work);

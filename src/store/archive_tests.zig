@@ -1563,7 +1563,7 @@ test "Session mail archive waits with ending ahead of clear then restores and ad
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try @import("history.zig").openBeforeMail(case, &storage, &tmp);
+            try @import("old_store.zig").openBeforeMail(case, &storage, &tmp);
             defer storage.close() catch unreachable;
             const receiver = try runningBash(&storage, &tmp, "mail-archive");
             const parent = receiver.session.slice();
