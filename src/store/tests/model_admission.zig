@@ -2769,16 +2769,11 @@ const ModelOracle = struct {
         var expected: [max_width]Admission = undefined;
         _ = try storage.dispatchWork(false, .fromFree(max_width, true));
         const generation = storage.commitGeneration();
-        const reconnects = if (case.engine == .mysql) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
         const progress = try drain(&storage, .message, &actual, max_width);
-        if (case.rerun) {
-            try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
-        } else {
-            try std.testing.expectEqual(Store.AdmissionUnit.limit, progress.first);
-            try std.testing.expect(progress.stayed_trusted);
-            try std.testing.expectEqual(generation + try std.math.divCeil(u64, max_width, Store.AdmissionUnit.limit), storage.commitGeneration());
-            try std.testing.expectEqual(if (case.engine == .mysql) @as(usize, 2) else 0, progress.started);
-        }
+        try std.testing.expectEqual(Store.AdmissionUnit.limit, progress.first);
+        try std.testing.expect(progress.stayed_trusted);
+        try std.testing.expectEqual(generation + try std.math.divCeil(u64, max_width, Store.AdmissionUnit.limit), storage.commitGeneration());
+        try std.testing.expectEqual(if (case.engine == .mysql) @as(usize, 2) else 0, progress.started);
         _ = try drain(&serial, .message, &expected, 1);
         try expectSameStore(&serial, &storage);
         for (actual, expected, positions, sessions, 0..) |many, one, start, session, i| {
