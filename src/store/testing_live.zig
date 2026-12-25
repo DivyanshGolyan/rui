@@ -141,10 +141,7 @@ const Borrowed = struct {
             b.unit.stop();
             b.unit.detach();
             wake.deinit();
-        } else if (lane.unit == null and lane.inbox.protected.count() == 0) {
-            lane.inbox.protected.deinit(std.heap.page_allocator);
-            lane.inbox.protected = .empty;
-        }
+        } else lane.releaseProtectionForTesting();
         b.allocator.destroy(b.unit);
         serial.unlock(lane.host.io);
     }

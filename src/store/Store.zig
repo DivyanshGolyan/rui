@@ -4899,6 +4899,12 @@ pub const Lane = struct {
         lane.testing_driven = true;
     }
 
+    pub fn releaseProtectionForTesting(lane: *Lane) void {
+        if (lane.unit != null or lane.inbox.protected.count() != 0) return;
+        lane.inbox.protected.deinit(std.heap.page_allocator);
+        lane.inbox.protected = .empty;
+    }
+
     pub fn detach(lane: *Lane) void {
         const inbox = &lane.inbox;
         lane.awaitAnswers();

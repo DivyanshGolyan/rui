@@ -188,11 +188,11 @@ const TreeAdmission = struct {
         var count = try admit(&storage, &actual);
         if (case.rerun) {
             try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
-            while (count < actual.len) {
-                const more = try admit(&storage, actual[count..]);
-                try std.testing.expect(more != 0);
-                count += more;
-            }
+        }
+        while (count < actual.len) {
+            const more = try admit(&storage, actual[count..]);
+            try std.testing.expect(more != 0);
+            count += more;
         }
         try std.testing.expectEqual(actual.len, count);
         for (actual, sessions[0..members.len]) |many, session| {

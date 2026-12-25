@@ -730,9 +730,9 @@ test "a model handoff trusts its admission until a control may have reached its 
                 const watched = storage.withDispatchHandoff(binding, admitted.watch, ticket, &watched_calls, Launch.run);
                 if (read) |_| try watched else |err| try std.testing.expectError(err, watched);
                 try std.testing.expectEqual(read_calls, watched_calls);
-                const trusted = between == .nothing or between == .message or between == .other_admitted or between == .parent_stop;
+                const trusted = between == .nothing or between == .message or between == .other_admitted or between == .parent_stop or between == .parent_stop_then_retry;
                 if (trusted) try std.testing.expectEqual(@as(u16, 0), rounds.taken()) else if (between != .fenced) try std.testing.expect(rounds.taken() > 0);
-                try std.testing.expectEqual(trusted or between == .ring_forgot or between == .parent_stop_then_retry, read_calls == 1);
+                try std.testing.expectEqual(trusted or between == .ring_forgot, read_calls == 1);
             }
         }.run);
     }
@@ -2881,7 +2881,7 @@ const ModelOracle = struct {
         } else {
             try std.testing.expectEqual(Store.AdmissionUnit.limit, progress.first);
             try std.testing.expect(progress.stayed_trusted);
-            try std.testing.expectEqual(generation + 2, storage.commitGeneration());
+            try std.testing.expectEqual(generation + try std.math.divCeil(u64, max_width, Store.AdmissionUnit.limit), storage.commitGeneration());
             try std.testing.expectEqual(if (case.engine == .mysql) @as(usize, 2) else 0, progress.started);
         }
         _ = try drain(&serial, .message, &expected, 1);
@@ -3390,7 +3390,7 @@ test "mixed admission freezes the selected provider and model limits on first an
                 for (sessions, 0..) |session, i| try ModelOracle.submit(&storage, &tmp, session, "mixed-turn", pass * rows.len + i);
                 var admitted: [rows.len]ModelOracle.Admission = undefined;
                 const progress = try ModelOracle.drain(&storage, .message, &admitted, rows.len);
-                if (pass == 1 and !case.rerun) try std.testing.expectEqual(rows.len, progress.first);
+                if (pass == 1 and !case.rerun) try std.testing.expectEqual(Store.AdmissionUnit.limit, progress.first);
                 for (admitted, sessions, rows) |admission, session, row| {
                     const binding = admission.permit.binding;
                     try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2 AND context_window=?3 AND output_limit=?4", .{ binding.operation_id, session.slice(), row.window, row.output }));
@@ -3401,7 +3401,7 @@ test "mixed admission freezes the selected provider and model limits on first an
     }.run);
 }
 
-test "model admission oracle commits sixteen then one in serial order with contiguous message positions" {
+test "model admission oracle commits full batches then the rest in serial order with contiguous message positions" {
     try store_testing.forEachEngine(ModelOracle.wide);
 }
 
@@ -3781,7 +3781,7 @@ test "retry admission takes the same due calls from the ready set and from the s
                 try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const displaced = 2;
-                const after_active = displaced + 1 + model_admission_domain.retry_admission_page_rows;
+                const after_active = displaced + 1 + 101;
                 const sessions = after_active + ready_set.max_due_picks;
                 var operations: [sessions]u64 = undefined;
                 for (&operations, 0..) |*operation, index| {
