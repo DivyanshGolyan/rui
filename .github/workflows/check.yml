@@ -695,7 +695,7 @@ jobs:
           unset TMPDIR
           if [ -n "$RUI_POLICY_TMPDIR" ]; then export TMPDIR="$RUI_POLICY_TMPDIR"; fi
           bash .github/actions/policy/beside.sh -- bash -euo pipefail -c '
-            TMPDIR="$RUI_ACCEPTANCE_TMPDIR" RUI_QUERY_GROWTH=sqlite python3 -B tests/ci/run_selected.py "$TARGETS" --in-place --quarantine "$QUARANTINE"
+            TMPDIR="$RUI_ACCEPTANCE_TMPDIR" RUI_QUERY_GROWTH=sqlite python3 -B tests/ci/run_selected.py "$TARGETS" --in-place --quarantine "$QUARANTINE" --stop-at-first-failure
             zig build --fetch=all'
           if ! grep -qx 'policy=success' "$GITHUB_OUTPUT"; then
             echo '::error::Policy checks did not pass for the combined build and acceptance.'
@@ -718,7 +718,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -B tests/ci/run_selected.py "$TARGETS" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE"
+          python3 -B tests/ci/run_selected.py "$TARGETS" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" --stop-at-first-failure
       - name: Require that the live MySQL migration check ran
         if: ${{ !cancelled() && steps.selected.outcome != 'skipped' && needs.plan.outputs.pr_mysql_migration == 'true' }}
         run: |
