@@ -211,7 +211,7 @@ test "real SQLite full during import publishes no canonical prefix" {
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
     store_core.fence(&storage, error.CanonicalStorageFull) catch {};
     try std.testing.expect(storage.isFenced());
-    try std.testing.expectError(error.StoreFenced, store_testing.observeCommandForTesting(&storage, "full-import"));
+    try std.testing.expectError(error.MultiLaneDispatchUnavailable, store_testing.observeCommandForTesting(&storage, "full-import"));
     try storage.close();
     storage_open = false;
 

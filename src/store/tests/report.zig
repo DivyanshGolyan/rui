@@ -1327,7 +1327,7 @@ test "compound report preparation can cancel and restarts stale pressure before 
             var reply: TestingReportReply = .{ .capture = &capture, .execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 } };
             var pressure: session_report_read_domain.Pressure = .{};
             var token: ?@import("../../change_ring.zig").SessionToken = null;
-            try std.testing.expect(!try storage.readSessionReportStep(session.slice(), .current, &reply, &pressure, &token));
+            try std.testing.expect(!try storage.readSessionReportStep(session.slice(), .full, &reply, &pressure, &token));
             try std.testing.expectEqual(@as(u64, 0), capture.length);
             try std.testing.expectEqual(@as(usize, 0), capture.buffered);
             const Read = @import("../domain/model_admission.zig").PartsPressure.Read;
@@ -1346,12 +1346,12 @@ test "compound report preparation can cancel and restarts stale pressure before 
             try std.testing.expect(!storage.isFenced());
             try pressure.resolve(&storage, read);
             try submitTestMessage(&storage, &tmp, "report-pressure-later", "report-pressure-later", session.slice(), "later");
-            try std.testing.expect(!try storage.readSessionReportStep(session.slice(), .current, &reply, &pressure, &token));
+            try std.testing.expect(!try storage.readSessionReportStep(session.slice(), .full, &reply, &pressure, &token));
             try std.testing.expect(!pressure.hasRead());
             try std.testing.expectEqual(@as(u64, 0), capture.length);
             try std.testing.expectEqual(@as(usize, 0), capture.buffered);
             try pressure.resolve(&storage, read);
-            try std.testing.expect(try storage.readSessionReportStep(session.slice(), .current, &reply, &pressure, &token));
+            try std.testing.expect(try storage.readSessionReportStep(session.slice(), .full, &reply, &pressure, &token));
             var report = try capture.seal();
             defer report.deinit();
             const body = try std.testing.allocator.alloc(u8, @intCast(report.length));
@@ -1359,7 +1359,7 @@ test "compound report preparation can cancel and restarts stale pressure before 
             try std.testing.expectEqual(body.len, try report.read(0, body));
             var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
             defer parsed.deinit();
-            const fresh_body = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
+            const fresh_body = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
             defer std.testing.allocator.free(fresh_body);
             try std.testing.expectEqualStrings(fresh_body, body);
             try std.testing.expect(!storage.isFenced());

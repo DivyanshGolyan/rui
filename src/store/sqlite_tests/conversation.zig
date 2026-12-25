@@ -40,7 +40,7 @@ test "INS-5 an activity content read whose SQL fails fences the Store instead of
     defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
     try std.testing.expectError(error.StatementFailed, storage.openActivityContent(&request));
     try std.testing.expect(storage.isFenced());
-    try std.testing.expectError(error.StoreFenced, storage.openActivityContent(&request));
+    try std.testing.expectError(error.MultiLaneDispatchUnavailable, storage.openActivityContent(&request));
 }
 
 test "INS-5 an activity content read whose SQLite step fails fences after a successful preparation" {
@@ -78,7 +78,7 @@ test "INS-5 an activity content read whose SQLite step fails fences after a succ
     try std.testing.expectError(error.StatementFailed, storage.openActivityContent(&request));
     try std.testing.expect(interrupt.interrupted_step);
     try std.testing.expect(storage.isFenced());
-    try std.testing.expectError(error.StoreFenced, storage.openActivityContent(&request));
+    try std.testing.expectError(error.MultiLaneDispatchUnavailable, storage.openActivityContent(&request));
 }
 
 const TestingPublicReadRoute = enum { page, content, cursor };

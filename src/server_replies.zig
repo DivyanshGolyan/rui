@@ -1531,6 +1531,15 @@ pub const testing_parts = if (builtin.is_test) struct {
             .bash_home = host.bash_facts.home,
         };
     }
+
+    pub fn repliesOf(host: *Fixture, execution_state: *execution_owner.Execution) Replies {
+        return Replies.init(sharedOf(host), testing_parts.factsOf(host), execution_state);
+    }
+
+    pub fn startReplies(host: *Fixture, execution_state: *execution_owner.Execution) Replies {
+        execution_state.init(&.{}, null, host.lifecycle, &host.scratch_used, null);
+        return repliesOf(host, execution_state);
+    }
 } else struct {};
 
 fn controlSubject(comptime kind: command_spec.CommandKind, command: *const @FieldType(wire_request.Request, @tagName(kind))) host_reply.MutationSubject(kind) {
@@ -1700,8 +1709,7 @@ test "damaged content refuses only the affected read or ends its started body" {
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, &lease);
             var execution_state: execution_owner.Execution = undefined;
-            execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-            var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+            var replies = testing_parts.startReplies(&host, &execution_state);
             var retained: ?named_scratch.Owner = null;
             var reply: Reply = undefined;
             reply.init(host.io, host.allocator, null);
@@ -1829,7 +1837,7 @@ test "INS-5 activity content stream native delivery reads each byte once and clo
             std.debug.assert(std.c.write(returned[1], "r", 1) == 1);
             thread.join();
         }
-        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        var replies = testing_parts.repliesOf(&host, &execution_state);
         try deliverActivityContentForTesting(&replies, sockets[0], command);
     }
     try std.testing.expectEqual(@as(u64, expected.len), storage.testing_content_work.read.load(.monotonic));
@@ -1839,7 +1847,7 @@ test "INS-5 activity content stream native delivery reads each byte once and clo
     const body_start = (std.mem.indexOf(u8, peer.received[0..peer.used], "\r\n\r\n") orelse return error.MissingHeaders) + 4;
     try std.testing.expectEqualStrings(expected, peer.received[body_start..peer.used]);
     storage.testing_content_work = .{};
-    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var replies = testing_parts.repliesOf(&host, &execution_state);
     try deliverActivityContentForTesting(&replies, -1, command);
     try std.testing.expectEqual(@as(u64, protocol.content_window_bytes), storage.testing_content_work.read.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), storage.testing_content_work.closes.load(.monotonic));
@@ -1867,7 +1875,6 @@ test "presets seed configure before Store validation and idempotency" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     const create = try arena.create(wire_request.ConfigureCommand);
     create.* = .{ .preset = .{} };
     try create.preset.?.set("review");
@@ -1877,16 +1884,16 @@ test "presets seed configure before Store validation and idempotency" {
     const reload = try arena.create(wire_request.ConfigureCommand);
     reload.* = .{ .preset = create.preset, .reload_skills = true };
     try reload.key.set("skills-reload-preset-empty");
-    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var replies = testing_parts.startReplies(&host, &execution_state);
     const reload_refused = try Replies.submitConfigure(&replies, reload, null);
     try std.testing.expect(reload_refused == .rejected);
     try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_session, reload_refused.rejected.code);
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     try std.testing.expect((try Replies.submitConfigure(&replies, reload, null)).rejected.replayed);
     reload.reload_skills = false;
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     try std.testing.expect(try Replies.submitConfigure(&replies, reload, null) == .conflict);
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const first = try Replies.submitConfigure(&replies, create, null);
     try std.testing.expect(first == .accepted);
     try std.testing.expect(!first.accepted.replayed);
@@ -1898,7 +1905,7 @@ test "presets seed configure before Store validation and idempotency" {
     try std.testing.expectEqualStrings("ask", observed.permission_mode.slice());
     try std.testing.expectEqualSlices(u8, &protocol.contentDigest("Preset instructions"), &observed.instructions.digest);
     try std.testing.expect(observed.output_schema != null);
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const replay = try Replies.submitConfigure(&replies, create, null);
     try std.testing.expect(replay == .accepted and replay.accepted.replayed);
     try std.testing.expectEqualStrings(session.slice(), replay.accepted.session.slice());
@@ -1927,7 +1934,7 @@ test "presets seed configure before Store validation and idempotency" {
         .length = "Overridden instructions".len,
         .digest = protocol.contentDigest("Overridden instructions"),
     };
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const overridden = try Replies.submitConfigure(&replies, override, null);
     try std.testing.expect(overridden == .accepted);
     try storage.inspectSession(overridden.accepted.session.slice(), &observed);
@@ -1947,11 +1954,11 @@ test "presets seed configure before Store validation and idempotency" {
     , .{})).object;
     const edited_presets = [_]core_tools.Preset{.{ .name = "review", .spec = edited_spec }};
     host.presets = &edited_presets;
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const same = try Replies.submitConfigure(&replies, override, null);
     try std.testing.expect(same == .accepted and same.accepted.replayed);
     try std.testing.expectEqualStrings(overridden.accepted.session.slice(), same.accepted.session.slice());
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     try std.testing.expect(try Replies.submitConfigure(&replies, create, null) == .conflict);
     try storage.inspectSession(session.slice(), &observed);
     try std.testing.expectEqualStrings("gpt-6.1-sol", observed.model.slice());
@@ -1963,32 +1970,32 @@ test "presets seed configure before Store validation and idempotency" {
     try invalid.configuration.workspace.value.set(root);
     invalid.configuration.compaction_trigger.state = .value;
     try invalid.configuration.compaction_trigger.value.set("0");
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const refused = try Replies.submitConfigure(&replies, invalid, null);
     try std.testing.expect(refused == .rejected);
     try std.testing.expectEqual(protocol.ConfigurationRejection.invalid_compaction_trigger, refused.rejected.code);
     host.presets = &.{};
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     try std.testing.expect(try Replies.submitConfigure(&replies, create, null) == .conflict);
     const missing = try arena.create(wire_request.ConfigureCommand);
     missing.* = .{ .preset = create.preset };
     try missing.key.set("preset-missing");
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const unknown = try Replies.submitConfigure(&replies, missing, null);
     try std.testing.expect(unknown == .rejected);
     try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_preset, unknown.rejected.code);
     host.presets = &presets;
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const refused_again = try Replies.submitConfigure(&replies, missing, null);
     try std.testing.expect(refused_again == .rejected and refused_again.rejected.replayed);
     try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_preset, refused_again.rejected.code);
     invalid.session = session;
     try invalid.key.set("preset-on-update");
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const update = try Replies.submitConfigure(&replies, invalid, null);
     try std.testing.expect(update == .rejected);
     try std.testing.expectEqual(protocol.ConfigurationRejection.preset_on_update, update.rejected.code);
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const update_replay = try Replies.submitConfigure(&replies, invalid, null);
     try std.testing.expect(update_replay == .rejected and update_replay.rejected.replayed);
     try std.testing.expectEqual(protocol.ConfigurationRejection.preset_on_update, update_replay.rejected.code);
@@ -2017,7 +2024,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
         defer reply.deinit();
-        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        var replies = testing_parts.repliesOf(&host, &execution_state);
         try Replies.replyToolsReload(&replies, &reply, &request);
         const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
@@ -2033,7 +2040,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         reply.init(io, std.testing.allocator, null);
         defer reply.deinit();
         request.server = null;
-        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        var replies = testing_parts.repliesOf(&host, &execution_state);
         try Replies.replyToolsReload(&replies, &reply, &request);
         const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
@@ -2049,7 +2056,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
         defer reply.deinit();
-        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        var replies = testing_parts.repliesOf(&host, &execution_state);
         try Replies.replyToolsReload(&replies, &reply, &request);
         const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
@@ -2066,7 +2073,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
         defer reply.deinit();
-        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        var replies = testing_parts.repliesOf(&host, &execution_state);
         try Replies.replyToolsReload(&replies, &reply, &request);
         const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
@@ -2078,7 +2085,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
         defer reply.deinit();
-        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        var replies = testing_parts.repliesOf(&host, &execution_state);
         try Replies.replyToolsStatus(&replies, &reply);
         const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
@@ -2094,7 +2101,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
         defer reply.deinit();
-        var bare_replies = Replies.init(testing_parts.sharedOf(&bare), testing_parts.factsOf(&bare), &bare_execution);
+        var bare_replies = testing_parts.repliesOf(&bare, &bare_execution);
         try Replies.replyToolsReload(&bare_replies, &reply, &.{});
         const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
@@ -2104,7 +2111,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
         defer reply.deinit();
-        var bare_replies = Replies.init(testing_parts.sharedOf(&bare), testing_parts.factsOf(&bare), &bare_execution);
+        var bare_replies = testing_parts.repliesOf(&bare, &bare_execution);
         try Replies.replyToolsStatus(&bare_replies, &reply);
         const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
@@ -2134,7 +2141,6 @@ test "configure parent inherits the Host environment only after a fresh creation
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var create = try store_module.testing.completeConfiguration("env-parent", "", root, "model-a");
     create.configuration.tools = try .of(&.{"bash"});
     const parent_reply = try storage.configure(&create, .{});
@@ -2152,7 +2158,7 @@ test "configure parent inherits the Host environment only after a fresh creation
     try child.configuration.permission_mode.value.set("ask");
     child.configuration.parent.state = .value;
     try child.configuration.parent.value.set(parent.slice());
-    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var replies = testing_parts.startReplies(&host, &execution_state);
     const result = try Replies.submitConfigure(&replies, &child, null);
     try std.testing.expect(result == .accepted);
     const session = result.accepted.session;
@@ -2164,7 +2170,7 @@ test "configure parent inherits the Host environment only after a fresh creation
     defer newer.deinit(allocator);
     @memcpy(newer.room(), "B=2\x00");
     environments.offer(parent.slice(), .{ .origin = .person, .admission = 2 }, &newer);
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const replay = try Replies.submitConfigure(&replies, &child, null);
     try std.testing.expect(replay == .accepted and replay.accepted.replayed);
     const retained = (try environments.copy(session.slice(), allocator)).?;
@@ -2173,7 +2179,7 @@ test "configure parent inherits the Host environment only after a fresh creation
     try child.key.set("env-child-refused");
     child.configuration.provider.state = .value;
     try child.configuration.provider.value.set("codex");
-    replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    replies = testing_parts.repliesOf(&host, &execution_state);
     const refusal = try Replies.submitConfigure(&replies, &child, null);
     try std.testing.expect(refusal == .rejected);
     try std.testing.expectEqual(protocol.ConfigurationRejection.parent_provider_forbidden, refusal.rejected.code);
@@ -2244,10 +2250,9 @@ test "every accepted control is traced exactly once before reply handling" {
                     var host_parts: TestParts = undefined;
                     host_parts.attach(&host, undefined);
                     var execution_state: execution_owner.Execution = undefined;
-                    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
                     host_parts.probes.hooks = .{ .phase_trace = true };
                     host_parts.probes.observation = observation;
-                    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+                    var replies = testing_parts.startReplies(&host, &execution_state);
                     var result = initial;
                     switch (result) {
                         .accepted => |*value| value.replayed = replayed,
@@ -2312,7 +2317,6 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var used: std.atomic.Value(u64) = .init(0);
     const spool = try tmp.dir.createFile(std.testing.io, "parts-spool", .{ .read = true });
     const index = try tmp.dir.createFile(std.testing.io, "parts-index", .{ .read = true });
@@ -2333,7 +2337,7 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     var command: wire_request.MessageCommand = .{ .session = configured.accepted.session };
     try command.key.set("parts-host-message");
     var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
-    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var replies = testing_parts.startReplies(&host, &execution_state);
     const result = try Replies.submitMessageInput(&replies, &command, &offer, loan, null);
     try std.testing.expect(result == .accepted);
     const content = result.accepted.content;
@@ -2533,8 +2537,7 @@ test "a request naming another Host instance is refused host_instance_changed be
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var replies = testing_parts.startReplies(&host, &execution_state);
     var request: wire_request.Request = .{ .host_info = .{} };
     var retained: ?named_scratch.Owner = null;
     var reply: Reply = undefined;
@@ -2617,7 +2620,7 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
         host.allocator = if (row.heap_fails) failing.allocator() else std.testing.allocator;
         defer host.allocator = std.testing.allocator;
         host_parts.attach(&host, &lease);
-        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        var replies = testing_parts.repliesOf(&host, &execution_state);
         var request: wire_request.Request = .{ .inspect_session = inspect };
         if (row.part) |part| {
             try request.inspect_session.session.set(session);
@@ -2808,7 +2811,7 @@ test "IMP-4 an import item whose parts pass the capture's limits refuses the req
 
         fn landed(owner: *Fixture, state: *execution_owner.Execution, retention: *output_retention.Queue, session: []const u8, import_id: u64, ordinal: u64, item: Item) ![]u8 {
             owner.retention = retention;
-            var replies = Replies.init(testing_parts.sharedOf(owner), testing_parts.factsOf(owner), state);
+            var replies = testing_parts.repliesOf(owner, state);
             var request: wire_request.Request = .{ .history_import_item = .{ .import_id = import_id, .ordinal = ordinal, .item = .{ .state = .value, .file = item.file, .length = item.length } } };
             try request.history_import_item.store.set(owner.lease.paths.store_identity.slice());
             try request.history_import_item.session.set(session);
@@ -2877,7 +2880,7 @@ test "MCP management refuses a Host without a manager" {
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
-    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var replies = testing_parts.repliesOf(&host, &execution_state);
     var reply: Reply = undefined;
     reply.init(io, std.testing.allocator, null);
     defer reply.deinit();
@@ -2916,7 +2919,7 @@ const UnchangedList = struct {
         host.retention = &retention;
         host_parts.attach(&host, &lease);
         var execution_state: execution_owner.Execution = undefined;
-        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        var replies = testing_parts.repliesOf(&host, &execution_state);
         replies.serveStore();
         var request: wire_request.Request = .{ .list_sessions = .{ .since = .{ .instance = storage.instance, .generation = storage.commitGeneration() } } };
         var reply: Reply = undefined;
@@ -3017,10 +3020,9 @@ const MissingSession = struct {
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, &lease);
         var execution_state: execution_owner.Execution = undefined;
-        execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
         var retention = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 8 << 20 }, &.{});
         host.retention = &retention;
-        var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+        var replies = testing_parts.startReplies(&host, &execution_state);
         replies.serveStore();
         var wake = try @import("DispatchWake.zig").init();
         defer wake.deinit();
@@ -3142,10 +3144,9 @@ test "history import inbox resumes user, instructions, recorded calls and head b
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var retention = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 8 << 20 }, &.{});
     host.retention = &retention;
-    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var replies = testing_parts.startReplies(&host, &execution_state);
     replies.serveStore();
     var wake = try @import("DispatchWake.zig").init();
     defer wake.deinit();

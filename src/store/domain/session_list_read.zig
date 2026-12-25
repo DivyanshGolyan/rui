@@ -18,6 +18,7 @@ const store_core = @import("../Store.zig");
 const rsql = @import("../rsql.zig");
 const store_access = @import("../access.zig");
 const page_slots = @import("../page_slots.zig");
+const pass_plan = @import("../pass_plan.zig");
 const archive_membership = @import("archive_membership.zig");
 const content_domain = @import("content.zig");
 const content_parts = @import("content_parts.zig");
@@ -417,6 +418,7 @@ pub const Reading = struct {
     mode: session_list.ListSessions.Read = undefined,
     workspace: WorkspaceKey = .{},
     candidates: ChangedCandidates = .{},
+    seeds: []const Id = &.{},
     changed_refs: []const Id = &.{},
     now: u64 = undefined,
     alone: bool = false,
@@ -460,6 +462,7 @@ pub const Reading = struct {
             .workspace => return if (self.workspace.failed) self.full(a) else self.changed(a, db, self.workspace.key),
             .candidates => {
                 if (self.candidates.failed or self.candidates.ids.count() > delta_limit) return self.full(a);
+                if (self.seeds.len != 0) return try self.queueAncestors(a);
                 self.settleCandidates();
             },
             .page => {
@@ -498,7 +501,6 @@ pub const Reading = struct {
     }
 
     fn changed(self: *Reading, a: anytype, db: anytype, workspace: ?u64) !?Stage {
-        const request = self.request;
         const since = self.mode.changed.since;
         const through = self.mode.changed.through;
         const copied = capture: {
@@ -516,11 +518,18 @@ pub const Reading = struct {
             copied[count] = seed;
             count += 1;
         }
-        const scope: ?[]const u8 = if (request.workspace) |*workspace_scope| workspace_scope.slice() else null;
-        var first: usize = 0;
-        while (first < count) : (first += session_list.session_list_page_size) {
-            const batch = copied[first..@min(count, first + session_list.session_list_page_size)];
-            a.readEach(changed_ancestors, try changedAncestorArgs(batch, scope, request.archive), std.math.maxInt(u64), candidates);
+        self.seeds = copied[0..count];
+        return try self.queueAncestors(a);
+    }
+
+    fn queueAncestors(self: *Reading, a: anytype) !Stage {
+        const request = self.request;
+        const scope: ?[]const u8 = if (request.workspace) |*workspace| workspace.slice() else null;
+        for (0..pass_plan.capacity(.read)) |_| {
+            const batch = self.seeds[0..@min(self.seeds.len, session_list.session_list_page_size)];
+            if (batch.len == 0) break;
+            a.readEach(changed_ancestors, try changedAncestorArgs(batch, scope, request.archive), std.math.maxInt(u64), &self.candidates);
+            self.seeds = self.seeds[batch.len..];
         }
         return .candidates;
     }
