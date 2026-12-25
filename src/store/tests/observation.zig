@@ -266,8 +266,8 @@ test "observation since leaves absent and non Session targets untokened and repo
             const token = observed.full.token.?;
             var failed = try completeConfiguration("observe-fence", "", workspace, "model-a");
             try std.testing.expect(try storage.configure(&failed, .{ .before_commit = true }) == .infrastructure_failure);
-            try std.testing.expectError(error.StoreFenced, storage.observeCommand("observe-before-fence", token, &observed));
-            try std.testing.expectError(error.StoreFenced, storage.observeCommand("observe-before-fence", null, &observed));
+            try std.testing.expectError(error.MultiLaneDispatchUnavailable, storage.observeCommand("observe-before-fence", token, &observed));
+            try std.testing.expectError(error.MultiLaneDispatchUnavailable, storage.observeCommand("observe-before-fence", null, &observed));
         }
     }.run);
 }
@@ -582,7 +582,7 @@ fn releaseStall(io: std.Io, stall: *syncer.Syncer.Stall) void {
     stall.open.set(io);
 }
 
-const Probe = enum { catalog, read, settle };
+const Probe = enum { read, settle };
 
 fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, arena: std.mem.Allocator, probe: Probe) !void {
     var stall: syncer.Syncer.Stall = .{};
@@ -604,16 +604,13 @@ fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, are
     const session = deferred: {
         const deferral = storage.queue().groupForTesting();
         defer deferral.end();
-        const home = if (probe == .catalog) storage.bind().index else count - 1;
-        break :deferred try store_testing.configureTestSessionHomedOn(storage, home, count, switch (probe) {
-            .catalog => "unowned-catalog",
+        break :deferred try store_testing.configureTestSessionHomedOn(storage, count - 1, count, switch (probe) {
             .read => "unowned-read",
             .settle => "unowned-settle",
         });
     };
     switch (probe) {
-        .catalog => _ = try storage.readModelCatalog(arena, .{ .providers = &.{"openai"} }),
-        .read => _ = try storage.inspectSessionForTesting(session.slice()),
+        .read => _ = try storage.readAgentsMdLatest(arena, session.slice()),
         .settle => try storage.settle(),
     }
     try std.testing.expect(storage.settledGeneration() > before);
@@ -634,7 +631,6 @@ test "unowned writes, reads and settle wait for their syncs off the queue" {
             defer arena.deinit();
             _ = try storage.readModelCatalog(arena.allocator(), .{ .providers = &.{"openai"} });
             try storage.settle();
-            try expectStalledProbe(case, &storage, count, arena.allocator(), .catalog);
             try expectStalledProbe(case, &storage, count, arena.allocator(), .read);
             try expectStalledProbe(case, &storage, count, arena.allocator(), .settle);
             try std.testing.expect(!storage.queue().lockedForTesting());

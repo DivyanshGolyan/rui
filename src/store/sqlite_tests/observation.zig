@@ -175,6 +175,8 @@ test "a non-deferring read whose sync fails answers StoreFenced and leaks no ans
     try fault.arm(&storage);
     defer fault.disarm();
     try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO read_fail VALUES (1)");
-    try std.testing.expectError(error.StoreFenced, storage.readSkills(std.testing.allocator, session.slice()));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.StoreFenced, storage.readAgentsMdLatest(arena.allocator(), session.slice()));
     try std.testing.expect(storage.isFenced());
 }

@@ -148,7 +148,7 @@ fn Producer(comptime T: type) type {
             const lane = try destination(db, input, submission);
             if (T != commands.StartAgent and submission == null) {
                 var client: core.Mutation(T) = .{ .input = forHost(db, input), .faults = faults };
-                if (try lane.post(&client.loan, input.command.session.slice(), dispatch)) return;
+                if (try lane.offer(&client.loan, input.command.session.slice(), dispatch)) return;
             }
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
             var birth = makeBirth(db, T, pending, input, faults);

@@ -1104,7 +1104,7 @@ pub const WorkRead = struct {
                 .actions => feed(w, &count, actionsRow(row)),
                 .oldest => if (row.running_action != null) feed(w, &count, oldestRow(row)),
                 .cutoff => {
-                    if (w.cutoffApprovalDue()) w.takeApproval(try optionalPositive(row.first_action));
+                    w.takeApproval(try optionalPositive(row.first_action));
                     if (row.stop_cutoff) |cutoff| feed(w, &count, @as(error{CorruptStore}!command_domain.stop_cutoff.Row, .{ .admission_cutoff = cutoff }));
                 },
                 .queued => if (row.queued_at != null) feed(w, &count, queuedRow(row)),

@@ -120,7 +120,7 @@ pub const Reply = struct {
 
     pub fn read(saved: Saved) error{CorruptStore}!Reply {
         const text = if (saved) |*bytes| bytes.slice() else return none;
-        var scratch: [2 * max_bytes]u8 = undefined;
+        var scratch: stored_json.Scratch(max_bytes) = undefined;
         return stored_json.decode(Reply, text, &scratch) orelse error.CorruptStore;
     }
 };

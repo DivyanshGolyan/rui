@@ -149,7 +149,7 @@ const Page = struct {
 };
 
 fn opened(row: *const open_tasks.Row) error{CorruptStore}!Open {
-    var scratch: [2 * max_stored_bytes]u8 = undefined;
+    var scratch: stored_json.Scratch(max_stored_bytes) = undefined;
     const task = stored_json.decode(Stored, row.task.slice(), &scratch) orelse return error.CorruptStore;
     if (!validHandle(.{ .server = task.server, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_ms })) return error.CorruptStore;
     var open: Open = .{

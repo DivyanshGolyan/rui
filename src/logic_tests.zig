@@ -210,6 +210,7 @@ const cores = .{
     .{ "failed_response_record.zig", @import("failed_response_record.zig") },
     .{ "failure_class.zig", @import("failure_class.zig") },
     .{ "failure_presentation.zig", @import("failure_presentation.zig") },
+    .{ "stored_json.zig", @import("stored_json.zig") },
     .{ "failure_report.zig", @import("failure_report.zig") },
     .{ "failure_settlement.zig", @import("failure_settlement.zig") },
     .{ "feed_drag.zig", @import("feed_drag.zig") },

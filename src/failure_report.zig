@@ -123,7 +123,7 @@ pub const json = struct {
 
     pub fn decode(text: []const u8) ?Report {
         if (text.len > max_bytes) return null;
-        var scratch: [2 * max_bytes]u8 = undefined;
+        var scratch: stored_json.Scratch(max_bytes) = undefined;
         const stored = stored_json.decode(Stored, text, &scratch) orelse return null;
         const report = Report.restore(stored.code, stored.code_cut orelse false, stored.message, stored.message_cut orelse false) catch return null;
         return if (report.isEmpty()) null else report;
@@ -200,6 +200,9 @@ test "every report survives its JSON, and text of another version or shape is no
         "{\"v\":2,\"message\":\"m\"}",
         "{\"v\":1,\"message\":\"m\",\"extra\":1}",
         "{\"v\":1,\"message\":1}",
+        "{\"v\":\"1\",\"message\":\"m\"}",
+        "{\"v\":1,\"message\":[109]}",
+        "{\"v\":1,\"message\":\"m\",\"message_cut\":2}",
         "{\"v\":1,\"message\":\"\"}",
         "{\"v\":1,\"message\":\"a\\nb\"}",
         "{\"v\":1,\"message\":\"\xff\"}",

@@ -54,7 +54,7 @@ pub const Queue = struct {
         finish: *const fn (*anyopaque, may_hold: bool) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
-        request: *const fn (*anyopaque, ?*anyopaque) Proof,
+        request: *const fn (*anyopaque) Proof,
         wait: *const fn (*anyopaque, u64) Settlement,
     };
 
@@ -132,10 +132,6 @@ pub const Queue = struct {
     }
 
     pub noinline fn run(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) ReadAnswer(body) {
-        return self.runFollowed(body, context, args, null);
-    }
-
-    pub noinline fn runFollowed(self: *Queue, comptime body: anytype, context: Context(body), args: anytype, follow: ?*anyopaque) ReadAnswer(body) {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
         self.hold();
@@ -147,8 +143,7 @@ pub const Queue = struct {
             defer self.release();
             return @call(.auto, body, .{context} ++ args);
         }
-        const handle = context;
-        const proof = self.batch.request(handle, follow);
+        const proof = self.batch.request(context);
         switch (proof) {
             .settled => |settlement| if (settlement != .durable) {
                 self.release();
@@ -161,7 +156,7 @@ pub const Queue = struct {
         switch (proof) {
             .settled => return answer,
             .pending => |serial| {
-                if (self.batch.wait(handle, serial) != .durable) return error.StoreFenced;
+                if (self.batch.wait(context, serial) != .durable) return error.StoreFenced;
                 return answer;
             },
         }
@@ -173,7 +168,7 @@ pub const Queue = struct {
         self.hold();
         defer self.release();
         if (!self.offline(context)) return error.StoreFenced;
-        if (!self.groupedForTesting() and self.resolveHeld(context, self.batch.request(context, null)) != .durable) return error.StoreFenced;
+        if (!self.groupedForTesting() and self.resolveHeld(context, self.batch.request(context)) != .durable) return error.StoreFenced;
         return @call(.auto, body, .{context} ++ args);
     }
 
@@ -208,7 +203,7 @@ pub const Queue = struct {
             ok = self.batch.finish(context, false);
         }
         self.observed = false;
-        const proof = if (ok and observed) self.batch.request(context, null) else null;
+        const proof = if (ok and observed) self.batch.request(context) else null;
         self.release();
         const resolved: Completion = if (!ok) .rejected else .{ .accepted = if (proof) |known| self.resolve(context, known) else null };
         if (completion) |dest| dest.* = resolved;
@@ -389,7 +384,7 @@ const Batches = struct {
         return &probe.batches;
     }
 
-    fn request(context: *anyopaque, _: ?*anyopaque) Queue.Proof {
+    fn request(context: *anyopaque) Queue.Proof {
         const self = of(context);
         self.requests += 1;
         if (self.queue) |queue| {
