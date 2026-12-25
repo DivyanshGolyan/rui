@@ -210,6 +210,7 @@ test {
     _ = @import("store/tests/effort.zig");
     _ = @import("store/tests/fixtures.zig");
     _ = @import("store/tests/full.zig");
+    _ = @import("store/tests/history_import.zig");
     _ = @import("store/tests/historical.zig");
     _ = @import("store/tests/mail.zig");
     _ = @import("store/mail_upgrade.zig");
@@ -263,7 +264,6 @@ test {
     _ = @import("store/sqlite_tests/historical.zig");
     _ = @import("store/sqlite_tests/inbox_gone.zig");
     _ = @import("store/sqlite_tests/mcp.zig");
-    _ = @import("store/sqlite_tests/history_import.zig");
     _ = @import("store/sqlite_tests/message.zig");
     _ = @import("store/sqlite_tests/migration.zig");
     _ = @import("store/sqlite_tests/model_admission.zig");
