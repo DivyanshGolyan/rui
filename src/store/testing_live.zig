@@ -54,6 +54,42 @@ pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, sessi
     return true;
 }
 
+pub fn yielded(io: std.Io, lane: *Lane) bool {
+    if (driving) return false;
+    serial.lockUncancelable(io);
+    defer serial.unlock(io);
+    while (linkTo(lane).*) |held| {
+        if (held.owner == std.Thread.getCurrentId()) return false;
+        freed.waitUncancelable(io, &serial);
+    }
+    return lane.detachedForTesting();
+}
+
+pub fn whileDriven(allocator: std.mem.Allocator, lane: *Lane, comptime call: fn (*Store) anyerror!void, storage: *Store) !void {
+    const Caller = struct {
+        answer: anyerror!void = undefined,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn run(caller: *@This(), db: *Store) void {
+            caller.answer = call(db);
+            caller.returned.store(true, .release);
+        }
+    };
+    var caller: Caller = .{};
+    const thread = blk: {
+        const io = lane.host.io;
+        serial.lockUncancelable(io);
+        defer serial.unlock(io);
+        const held = try attach(allocator, lane);
+        defer close(allocator, held);
+        const thread = try std.Thread.spawn(.{}, Caller.run, .{ &caller, storage });
+        while (serial.state.load(.acquire) != .contended and !caller.returned.load(.acquire)) std.Thread.yield() catch {};
+        break :blk thread;
+    };
+    thread.join();
+    try caller.answer;
+}
+
 fn drive(unit: *Unit) void {
     while (unit.receive(false)) unit.settleForTesting();
 }

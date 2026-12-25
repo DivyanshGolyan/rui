@@ -4851,3 +4851,21 @@ test "a core call that is gone or cannot be read gives way at once, and another 
         }
     }.run);
 }
+
+test "a Store call waits while another thread's call drives its lane" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            try testing_live.whileDriven(std.testing.allocator, storage.bind(), struct {
+                fn call(db: *Store) !void {
+                    try std.testing.expect(try db.nextAction(.bash, .{ .free_credit = .one, .mcp_open = false }) == null);
+                }
+            }.call, &storage);
+        }
+    }.run);
+}
