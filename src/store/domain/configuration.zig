@@ -258,8 +258,7 @@ pub const Applied = struct {
     output_schema_id: ?u64,
     instructions_updated: bool,
     changes: std.EnumSet(session_settings.SessionField) = .empty,
-    beside: *const CurrentConfiguration,
-    carries_beside: bool = true,
+    settings: union(enum) { whole: *const CurrentConfiguration, tools: struct { set: u64, loaded: ?u64 } },
 
     fn changedFields(applied: *const Applied) ?u64 {
         var fields: u64 = 0;
@@ -1802,8 +1801,7 @@ fn accept(reads: *ConfigurationReads, head: rsql.SessionHead, target: []const u8
     applied.revision = reads.next.revision;
     applied.instructions_updated = created or reads.configuration.instructions.state == .value;
     applied.changes = if (reads.validated.before) |*saved| saved.changed(&reads.next) else .empty;
-    applied.beside = &reads.next;
-    applied.carries_beside = true;
+    applied.settings = .{ .whole = &reads.next };
 }
 
 pub noinline fn queueConfiguredCommand(
@@ -1819,27 +1817,36 @@ pub noinline fn queueConfiguredCommand(
     try command_domain.queueCommand(a, key, kind, applied.session.slice(), digest, primary_content_id, secondary_content_id, answer, .{});
     const changed_fields = applied.changedFields();
     const change_position = if (changed_fields != null) try (try a.positions(applied.head)).take(1) else null;
+    const kept: CurrentConfiguration = .{};
+    const whole = switch (applied.settings) {
+        .whole => |current| current,
+        .tools => &kept,
+    };
+    const tools = switch (applied.settings) {
+        .whole => |current| .{ .set = current.tool_set_id, .loaded = current.loaded_tool_set_id },
+        .tools => |tools| tools,
+    };
     a.write(insert_revision, .{
         .session = applied.head,
         .command_key = key,
         .instructions_updated = applied.instructions_updated,
         .effort_choice = applied.changes.contains(.model) or applied.changes.contains(.reasoning_effort),
         .codec = if (applied.codec) |codec| @tagName(codec) else null,
-        .carries_beside = applied.carries_beside,
-        .compaction_instructions_id = applied.beside.compaction_instructions_id,
-        .metadata_id = applied.beside.metadata_id,
+        .carries_beside = applied.settings == .whole,
+        .compaction_instructions_id = whole.compaction_instructions_id,
+        .metadata_id = whole.metadata_id,
         .changed_fields = changed_fields,
         .change_position = change_position,
-        .tool_set_id = applied.beside.tool_set_id,
-        .loaded_tool_set_id = applied.beside.loaded_tool_set_id,
-        .model = applied.beside.model.slice(),
-        .instructions_id = applied.beside.instructions_id,
-        .app_tool_set_id = applied.beside.app_tool_set_id,
-        .permission_mode = applied.beside.permission_mode,
-        .output_schema_id = applied.beside.output_schema_id,
-        .compaction_trigger = applied.beside.compaction_trigger,
-        .output_reservation = applied.beside.output_reservation,
-        .reasoning_effort = applied.beside.reasoning_effort,
+        .tool_set_id = tools.set,
+        .loaded_tool_set_id = tools.loaded,
+        .model = whole.model.slice(),
+        .instructions_id = whole.instructions_id,
+        .app_tool_set_id = whole.app_tool_set_id,
+        .permission_mode = whole.permission_mode,
+        .output_schema_id = whole.output_schema_id,
+        .compaction_trigger = whole.compaction_trigger,
+        .output_reservation = whole.output_reservation,
+        .reasoning_effort = whole.reasoning_effort,
         .prior_revision = @max(applied.revision, 2) - 1,
     });
 }

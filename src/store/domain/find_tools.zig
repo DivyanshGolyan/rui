@@ -431,18 +431,15 @@ pub const FindTools = struct {
             .separate => try tool_set.finishSelection(r, &t.allowed.?.selection.selected, t.configured(), t.discoverySet(), null),
         };
         r.write(advance_revision, .{ .session = found.session, .revision = revision });
-        const tools_held = try t.input.arena.create(configuration.CurrentConfiguration);
-        tools_held.* = .{
-            .tool_set_id = configured_set,
-            .loaded_tool_set_id = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set,
-        };
         const applied = try t.input.arena.create(configuration.Applied);
         applied.* = .{
             .session = .{},
             .head = found.session,
             .revision = revision,
-            .beside = tools_held,
-            .carries_beside = false,
+            .settings = .{ .tools = .{
+                .set = configured_set,
+                .loaded = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set,
+            } },
             .instructions_id = null,
             .output_schema_id = null,
             .instructions_updated = false,

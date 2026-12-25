@@ -1594,7 +1594,7 @@ pub const FrozenInstall = struct {
             .instructions_id = if (request.supplied_instructions) request.settings.instructions_id.? else null,
             .output_schema_id = request.settings.output_schema_id,
             .instructions_updated = true,
-            .beside = &request.settings,
+            .settings = .{ .whole = &request.settings },
         };
         return .{ .applied = applied };
     }
