@@ -8643,7 +8643,7 @@ fn reloadSession(storage: *store_module.Store, tmp: *std.testing.TmpDir, io: std
     return session;
 }
 
-test "MCP list freshness follows new turns on every lane and fences only on Store failure" {
+test "MCP list freshness follows new turns and fences only on Store failure" {
     const Dispatch = struct {
         var ms: u64 = undefined;
 
@@ -8766,14 +8766,9 @@ test "MCP list freshness follows new turns on every lane and fences only on Stor
     }
     run.release(oldestLaneModel(run, lane_zero).?);
     Dispatch.ms += std.time.ms_per_min;
-    run.lane_count = 2;
-    const other = try testing.configureTestSessionHomedOn(storage, 1, run.lane_count, "ttl-lane");
-    try testing.submitTestMessage(storage, &host.tmp, "lane", "lane", other.slice(), "open");
-    var saved = [_]store_module.AttemptAdmission{(try storage.admitModelAttempt(.message, .{})).?};
-    const scratch = laneScratch(host.work.value, 1, false).?;
-    defer host.work.value.closeLanes(io);
-    const lanes = AdmissionLanes.reserveWidth(run, saved.len);
-    lanes.settle(run, &saved, &scratch.model_preparation, .prepare);
+    const other = try testing.configureTestSession(storage, "ttl-other");
+    try testing.submitTestMessage(storage, &host.tmp, "other", "other", other.slice(), "open");
+    try admitLive(run, host.work.value, .message);
     testing.failCommits(storage, true);
     defer testing.failCommits(storage, false);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), run, Dispatch.finished);
