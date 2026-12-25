@@ -2295,6 +2295,42 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
     }.run);
 }
 
+test "the lane timer passes an app call whose chat lost a row and expires the next wait" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            inline for (.{
+                "DELETE FROM session WHERE session_ref=?1",
+                "DELETE FROM session_state WHERE session_ref=?1",
+                "DELETE FROM model_call WHERE session_ref=?1",
+            }) |damage| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var buffers: [2][128]u8 = undefined;
+                const orphan = try appCall(&storage, &tmp, "orphan-app", "bypass", two_app_tools, &buffers[0]);
+                const healthy = try appCall(&storage, &tmp, "healthy-app", "bypass", two_app_tools, &buffers[1]);
+                const latest = (try waitUntil(&storage, healthy.action_id)).?;
+                session_facts.HeadOracle.damaged = orphan.root[0..change_ring.id_bytes].*;
+                defer session_facts.HeadOracle.damaged = null;
+                try store_testing.handDelete(&storage, damage, .{orphan.root});
+                var unit: @import("../lane_unit.zig").Unit = .{ .lane = &storage.lanes()[0] };
+                for (0..2) |_| {
+                    try std.testing.expect(try unit.submit(.app_wait));
+                    while (!unit.advance()) unit.awaitForTesting();
+                    const due = (try unit.completion().app_wait) orelse break;
+                    try std.testing.expect(try unit.submit(.{ .expire = .{ .now_ms = latest, .action_id = due.action_id, .faults = .{} } }));
+                    while (!unit.advance()) unit.awaitForTesting();
+                    _ = try unit.completion().expire;
+                }
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{healthy.action_id}));
+                try std.testing.expect(!storage.isFenced());
+            }
+        }
+    }.run);
+}
+
 test "L1 T02b app call waits on every home expire once each through their home lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -2947,6 +2983,7 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
 
 const app_call_domain = @import("../domain/app_call.zig");
 const app_call_steps = @import("../domain/app_call_steps.zig");
+const session_facts = @import("../domain/session_facts.zig");
 
 fn askDigest() [32]u8 {
     return tool_record.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" });
