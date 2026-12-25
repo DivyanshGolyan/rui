@@ -2432,6 +2432,7 @@ const strict_rebuilds: []const Object = blk: {
             for (step.sqlite) |sql| {
                 if (createsTable(sql, table.name)) break;
             } else continue;
+            if (recreatedAfter(migrations[index + 1 ..], .sqlite, table.name)) continue;
             var rebuilt = table;
             rebuilt.columns = &.{};
             columns: for (table.columns) |column| {
