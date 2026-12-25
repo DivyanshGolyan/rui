@@ -41,7 +41,7 @@ const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
 const entering_fixtures = [_][]const u8{ "attemptHeadForTesting", "deriveHeadsForTesting", "loadClaimForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting", "writeClaimForTesting" };
-const dispatched_points = [_]EntryPoint{ .deriveHeads, .nextAppCallDue, .expireAppCall, .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .declineForMessage };
+const dispatched_points = [_]EntryPoint{ .activityPage, .saveModelFacts, .readModelCatalogSource, .readModelCatalog, .modelConnectionChoice, .modelFact, .commandExists, .messagePreflight, .readSkills, .readAgentsMd, .stopSession, .archiveSession, .interruptModel, .permissionTarget, .decidePermission, .observeCommand, .inspectSession, .targetBirth, .openActivityBody, .searchActivity, .readPublicParts, .openPublicPart, .deriveHeads, .nextAppCallDue, .expireAppCall, .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .declineForMessage };
 
 test "every function that enters the Store has a round budget" {
     var found: std.EnumSet(EntryPoint) = .empty;
@@ -134,11 +134,11 @@ test "every function that enters the Store has a round budget" {
         }
     };
     try std.testing.expectEqual(7, asynchronous.count());
-    try std.testing.expect(asynchronous.subsetOf(found));
     for (dispatched_points) |point| {
         try std.testing.expect(!found.contains(point));
         found.insert(point);
     }
+    try std.testing.expect(asynchronous.subsetOf(found));
     try std.testing.expectEqual(std.enums.values(EntryPoint).len, found.count());
     for (fixtures) |seen| try std.testing.expect(seen);
 }
