@@ -9,6 +9,7 @@ const action_value = @import("domain/action_value.zig");
 const action_domain = @import("domain/action.zig");
 const admission = @import("domain/model_admission.zig");
 const historical = @import("domain/historical.zig");
+const DispatchWork = admission.DispatchWork;
 
 const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
 
@@ -189,14 +190,42 @@ const Borrowed = struct {
     }
 };
 
-fn surveyStale(allocator: std.mem.Allocator, storage: *Store, width: usize) !void {
+fn borrowedRun(allocator: std.mem.Allocator, lane: *Lane, request: Unit.Request) !Unit.Result {
+    var borrowed: Borrowed = undefined;
+    try borrowed.init(allocator, lane);
+    defer borrowed.deinit();
+    return (try borrowed.run(request)).?;
+}
+
+fn surveyStale(allocator: std.mem.Allocator, storage: *Store, paused: bool, capacity: action_domain.Capacity) !void {
     for (storage.lanes()) |*lane| {
         if (lane.currentForTesting()) continue;
-        var borrowed: Borrowed = undefined;
-        try borrowed.init(allocator, lane);
-        defer borrowed.deinit();
-        try (try borrowed.run(.{ .survey = .{ .paused = false, .capacity = .fromFree(width, true) } })).?.survey;
+        try (try borrowedRun(allocator, lane, .{ .survey = .{ .paused = paused, .capacity = capacity } })).survey;
     }
+}
+
+pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+    if (storage.isFenced()) return error.StoreFenced;
+    try surveyStale(allocator, storage, paused, capacity);
+    var work: DispatchWork = .{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
+    for (storage.lanes()) |*lane| {
+        try lane.checkSurveyForTesting(paused, capacity);
+        work = work.merge(lane.surveyedWork(paused, capacity));
+    }
+    return work;
+}
+
+pub fn pickCore(allocator: std.mem.Allocator, lane: *Lane, capacity: action_domain.Capacity) !?action_domain.CoreWork {
+    try surveyStale(allocator, lane.host, false, capacity);
+    return (try borrowedRun(allocator, lane, .{ .pick_core = capacity })).core_pick;
+}
+
+pub fn coreWrite(allocator: std.mem.Allocator, lane: *Lane, faults: Faults, input: @FieldType(Unit.CoreWrite, "input")) !void {
+    return (try borrowedRun(allocator, lane, .{ .core_write = .{ .faults = faults, .input = input } })).core_done;
+}
+
+pub fn stopAction(allocator: std.mem.Allocator, lane: *Lane, source: action_domain.ActionAttemptBinding, target: u64, faults: Faults) !@import("domain/action_stop.zig").Outcome {
+    return (try borrowedRun(allocator, lane, .{ .stop = .{ .binding = source, .target = target, .faults = faults } })).stopped;
 }
 
 pub fn prepareModels(allocator: std.mem.Allocator, storage: *Store, preparation: *admission.AdmissionPreparation) !void {
@@ -216,7 +245,7 @@ pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admissio
         .dropped, .measure, .freeze => try prepareModels(allocator, storage, preparation),
         .idle => {
             const width = @min(out.len, Store.AdmissionUnit.limit);
-            try surveyStale(allocator, storage, width);
+            try surveyStale(allocator, storage, false, .fromFree(width, true));
             const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else try storage.pickTurn(.model);
             var fallback = false;
             const count = admitted: {
@@ -266,7 +295,7 @@ pub fn admitNextModelAttempt(allocator: std.mem.Allocator, storage: *Store, faul
 pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, active: action_domain.ActiveOperationFilter, faults: Faults, scheduled: ?*?u64) !?admission.AttemptAdmission {
     const now_ms: u64 = @intCast(std.Io.Timestamp.now(storage.io, .real).toMilliseconds());
     for (0..2) |_| {
-        try surveyStale(allocator, storage, 1);
+        try surveyStale(allocator, storage, false, .fromFree(1, true));
         if (scheduled) |next| {
             next.* = null;
             for (storage.lanes()) |*lane| if (lane.nextAdmittedRetry(now_ms)) |due| {
@@ -293,7 +322,7 @@ pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, act
 }
 
 pub fn admitNextBash(allocator: std.mem.Allocator, storage: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *action_domain.ActionExecutionInput) !?action_domain.ActionAttemptAdmission {
-    try surveyStale(allocator, storage, 1);
+    try surveyStale(allocator, storage, false, .fromFree(1, true));
     const lane = try storage.pickTurn(.bash);
     const admitted = admitted: {
         var borrowed: Borrowed = undefined;

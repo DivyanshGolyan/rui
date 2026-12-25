@@ -299,7 +299,6 @@ pub const Store = struct {
         if (serial) self.queue().hold();
         defer if (serial) self.queue().release();
         owned.pauses = next;
-        if (serial) self.bind().survey.kept = .none;
     }
 
     pub fn modelTimingSource(self: *Store) *@import("../model_timing.zig").Source {
@@ -1255,7 +1254,6 @@ pub const Store = struct {
     }
 
     fn invalidateReadiness(lane: *Lane) void {
-        lane.survey.kept = .none;
         lane.forgetEmptyMail();
         lane.ready.distrust();
     }
@@ -2265,7 +2263,6 @@ pub const Store = struct {
     fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
         const ready = &entry.lane.ready;
         if (!ready.trusted() or stale.len == 0) return;
-        entry.lane.survey.kept = .none;
         var reader = ReadAccess.open(entry);
         defer reader.deinit();
         errdefer ready.distrust();
@@ -2701,63 +2698,7 @@ pub const Store = struct {
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        return self.queue().runSettled(surveyLanesHeld, self.bind(), .{ paused, capacity });
-    }
-
-    fn surveyLanesHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        var work = DispatchWork{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
-        for (lane.host.lanes()) |*each| work = work.merge(try dispatchWorkHeld(each, paused, capacity));
-        return work;
-    }
-
-    pub fn dispatchWorkHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        const self = lane.host;
-        defer lane.ready.arrive();
-        const survey = lane.survey;
-        const asked: @FieldType(Survey, "asked") = if (paused) .paused else .running;
-        lane.survey.kept = .none;
-        lane.survey.asked = asked;
-        lane.survey.capacity = capacity;
-        if (survey.answers(asked, capacity, self.isFenced())) |work| return work;
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: store_access.Access(.survey, error{}) = .open(&entry);
-        defer access.deinit();
-        const ready = &lane.ready;
-        var queued = catchUpReady(lane, &access, false, null);
-        defer queued.discard();
-        var oracle: readiness_domain.Oracle = .{};
-        defer if (@import("builtin").is_test) oracle.deinit();
-        if (@import("builtin").is_test) if (self.testing_oracles) {
-            oracle.queue(&access, self.servedSet(), paused, capacity, lane.home());
-            oracle.queueChecks(&access, &queued);
-        };
-        const work = entry.finish(Ordinary.none, concludeSurvey(lane, &access, &queued, &oracle, paused, capacity)) catch |err| {
-            ready.distrust();
-            return err;
-        };
-        if (@import("builtin").is_test) if (self.testing_oracles and ready.matchesSurvey())
-            oracle.expectWork(ready, work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| {
-                oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity);
-                std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
-            };
-        return work;
-    }
-
-    fn concludeSurvey(lane: *Lane, access: anytype, queued: *readiness_domain.Ready.Queued, oracle: *const readiness_domain.Oracle, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        const self = lane.host;
-        try store_access.runAs(access, error.TurnReadFailed);
-        if (@import("builtin").is_test) if (self.testing_oracles)
-            oracle.expectConsistent(queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        lane.destination().settle(queued, self.servedSet());
-        return model_admission_domain.dispatchWork(readyKept(lane, paused, capacity));
-    }
-
-    fn readyKept(lane: *Lane, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
-        const self = lane.host;
-        const ready = &lane.ready;
-        if (!ready.trusted()) return .unknown;
-        return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
+        return @import("testing_live.zig").dispatchWork(std.testing.allocator, self, paused, capacity);
     }
 
     fn catchUpReady(lane: *Lane, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) readiness_domain.Ready.Queued {
@@ -2769,22 +2710,15 @@ pub const Store = struct {
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
-        comptime std.debug.assert(@import("builtin").is_test);
         const order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.core});
         for (order.lanes[0..order.len]) |index| {
             const lane = &self.lanes()[index];
-            if (try self.queue().run(nextCoreWorkHeld, lane, .{capacity})) |work| {
+            if (try @import("testing_live.zig").pickCore(std.testing.allocator, lane, capacity)) |work| {
                 try self.markTurnServed(lane);
                 return work;
             }
         }
         return null;
-    }
-
-    fn nextCoreWorkHeld(lane: *Lane, capacity: action_domain.Capacity) !?CoreWork {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        return entry.finish(Ordinary.none, readPicked(&entry, capacity, .core));
     }
 
     fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime runner: tool_record.Runner) !PickWork(runner).Result {
@@ -2858,24 +2792,17 @@ pub const Store = struct {
     }
 
     pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
-        return self.queue().write(findToolsHeld, self.bindTo(&binding.session), .{ binding, arena, words, refusal, faults });
-    }
-
-    fn findToolsHeld(lane: *Lane, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
-        return transition.apply(lane, @import("domain/find_tools.zig").FindTools, .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal }, faults);
+        try @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&binding.session), faults, .{ .find_tools = .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal } });
+        return true;
     }
 
     pub fn settleSkillTool(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
-        return self.queue().write(settleSkillToolHeld, self.bindTo(&binding.session), .{ binding, allocator, captured, faults });
-    }
-
-    fn settleSkillToolHeld(lane: *Lane, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
-        return transition.apply(lane, skills_domain.SettleTool, .{ .binding = binding, .allocator = allocator, .captured = captured }, faults);
+        try @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&binding.session), faults, .{ .settle_skill = .{ .binding = binding, .allocator = allocator, .captured = captured } });
+        return true;
     }
 
     pub fn stopAction(self: *Store, source: ActionAttemptBinding, target: u64, faults: Faults) !@import("domain/action_stop.zig").Outcome {
-        const result = try self.queue().write(stopActionHeld, self.bindTo(&source.session), .{ @as(@import("domain/action_stop.zig").Source, .{ .model = .{ .binding = source, .target = target } }), faults });
-        return result.model;
+        return @import("testing_live.zig").stopAction(std.testing.allocator, self.bindTo(&source.session), source, target, faults);
     }
 
     pub fn requestActionStop(self: *Store, request: *const @import("../command_input.zig").ActionStopCommand, faults: Faults) @import("domain/action_stop.zig").Reply {
@@ -2929,11 +2856,8 @@ pub const Store = struct {
         });
     }
     pub fn resolveAction(self: *Store, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
-        return self.queue().write(resolveActionHeld, self.bindTo(&selected.session), .{ selected, code, text, faults });
-    }
-    fn resolveActionHeld(lane: *Lane, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
         if (text.len == 0) return error.InvalidActionResult;
-        return transition.apply(lane, action_domain.ResolveSelected, .{ .selected = selected, .code = code, .text = text }, faults);
+        return @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&selected.session), faults, .{ .unavailable = .{ .selected = selected, .code = code, .text = text } });
     }
 
     pub fn recoverOneUncertainAction(self: *Store, active: ActiveOperationFilter) !bool {
@@ -4804,6 +4728,28 @@ pub const Lane = struct {
         if (!lane.ready.trusted()) return error.OutOfMemory;
     }
 
+    pub fn surveyedWork(lane: *Lane, paused: bool, capacity: action_domain.Capacity) DispatchWork {
+        if (!lane.ready.trusted()) return model_admission_domain.dispatchWork(.unknown);
+        return model_admission_domain.dispatchWork(lane.ready.answers(lane.admissionGate(), paused, capacity).kept());
+    }
+
+    pub fn checkSurveyForTesting(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        if (!lane.host.testing_oracles or !lane.ready.matchesSurvey()) return;
+        const entry = try enter(lane, .none);
+        defer entry.release();
+        var access: store_access.Access(.survey, error{}) = .open(&entry);
+        defer access.deinit();
+        var oracle: readiness_domain.Oracle = .{};
+        defer oracle.deinit();
+        oracle.queue(&access, lane.host.servedSet(), paused, capacity, lane.home());
+        try access.run();
+        oracle.expectWork(&lane.ready, lane.surveyedWork(paused, capacity), lane.admissionGate(), capacity) catch |err| {
+            oracle.report(&lane.ready, lane.admissionGate(), capacity);
+            std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+        };
+    }
+
     pub fn parkTranscript(lane: *Lane, entry: *ready_set.Parked, caller: *const action_domain.CoreActionInput) void {
         std.debug.assert(lane.available() and lane.homes(&caller.binding.session));
         lane.ready.park(entry, caller.binding.session);
@@ -4852,7 +4798,6 @@ pub const Lane = struct {
     pub fn reclaim(lane: *Lane) !?Mysql.Proof {
         const proof = try lane.engine.mysql.stepRecovery(lane, lane.stopping()) orelse return null;
         if (proof == .saved) {
-            lane.survey.kept = .none;
             if (@import("builtin").is_test) lane.hand_edits.left(lane.engine.totalChanges());
         }
         return proof;
@@ -4955,7 +4900,6 @@ pub const Lane = struct {
     }
 
     pub fn leaveOut(lane: *Lane, session: change_ring.Id) void {
-        lane.survey.kept = .none;
         lane.ready.leaveOut(session);
     }
 
@@ -5638,7 +5582,6 @@ pub const Entry = struct {
             self.lane.staged += 1;
             self.lane.outbox.stage(&self.lane.shard.touched, self.lane.staged);
             if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
-            self.lane.survey.kept = if (self.lane.survey.kept == .fresh) .ready else .none;
             if (!self.lane.ready.acceptLocal(&self.lane.shard.touched)) self.lane.ready.hold();
             if (write_batch.confirmed(self.lane.shard.batch) and (self.lane.unit == null or self.lane.shard.batch != .saved)) self.lane.publish();
         }
@@ -6036,7 +5979,6 @@ pub const GroupCommit = struct {
         closing.survey.complete(closing.executor.failure != null, @as(?*store_access.Unfollowed, null));
         if (closing.executor.failure) |err| return err;
         if (@import("builtin").is_test and lane.unit != null) lane.hand_edits.left(lane.engine.totalChanges());
-        if (lane.survey.kept == .fresh) lane.survey.kept = .ready;
     }
 };
 
@@ -6084,7 +6026,6 @@ pub const SurveyPass = struct {
         };
         if (!surveyed and follow == null) return;
         pass.carried = .carried;
-        kept.kept = .none;
         lane.engine.markTail();
         if (follow) |after| after.queue(&pass.reads);
         const ready = &lane.ready;
@@ -6121,24 +6062,13 @@ pub const SurveyPass = struct {
         if (@import("builtin").is_test) if (pass.oracle_fits_tail)
             pass.oracle.expectConsistent(&pass.queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
         if (ready.trusted()) pass.lane.destination().settle(&pass.queued, self.servedSet());
-        const answered = Store.readyKept(pass.lane, kept.asked == .paused, kept.capacity);
-        if (pass.oracle_fits_tail and ready.trusted()) {
-            if (@import("builtin").is_test)
-                pass.oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| {
-                    pass.oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity);
-                    std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
-                };
-        }
-        if (!ready.trusted()) return;
-        const found = model_admission_domain.dispatchWork(answered);
-        kept.core = found.core;
-        kept.mcp = found.mcp;
-        kept.bash = found.bash;
-        kept.message = found.message;
-        kept.tool_continuation = found.tool_continuation;
-        kept.retry = found.retry;
-        kept.retry_waiting = found.retry_waiting;
-        kept.kept = .fresh;
+        if (@import("builtin").is_test) if (pass.oracle_fits_tail and ready.trusted()) {
+            const gate = pass.lane.admissionGate();
+            pass.oracle.expectWork(ready, pass.lane.surveyedWork(kept.asked == .paused, kept.capacity), gate, kept.capacity) catch |err| {
+                pass.oracle.report(ready, gate, kept.capacity);
+                std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+            };
+        };
     }
 
     pub fn deinit(pass: *SurveyPass) void {
@@ -6298,24 +6228,9 @@ const HostValues = struct {
     app_call_waits: std.atomic.Value(u64) = .init(1),
 };
 
-const Survey = packed struct(u16) {
-    asked: enum(u2) { never, running, paused } = .never,
-    kept: enum(u2) { none, fresh, ready } = .none,
-    core: bool = false,
-    mcp: bool = false,
-    bash: bool = false,
-    message: bool = false,
-    tool_continuation: bool = false,
-    retry: bool = false,
-    retry_waiting: bool = false,
+const Survey = struct {
+    asked: enum { never, running, paused } = .never,
     capacity: action_domain.Capacity = .{ .free_credit = .none, .mcp_open = false },
-    _: u1 = 0,
-
-    fn answers(survey: Survey, asked: @FieldType(Survey, "asked"), capacity: action_domain.Capacity, fenced: bool) ?DispatchWork {
-        if (survey.kept != .ready or survey.asked != asked or fenced) return null;
-        if (!std.meta.eql(survey.capacity.workInput(), capacity.workInput())) return null;
-        return .{ .core = survey.core, .mcp = survey.mcp, .bash = survey.bash, .message = survey.message, .tool_continuation = survey.tool_continuation, .retry = survey.retry, .retry_waiting = survey.retry_waiting };
-    }
 };
 
 test "damaged content distinguishes missing stored bytes from engine failures" {
@@ -6846,33 +6761,6 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     try std.testing.expectEqualStrings("second", &second.shard.touched.listed()[0].session);
     b.announce();
     try std.testing.expectEqual(1, notice.calls);
-}
-
-test "a kept survey answers dispatch again only when it is ready, was asked the same way with the same work capacity, and the Store is not fenced" {
-    const one: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
-    const kept: Survey = .{ .asked = .running, .kept = .ready, .core = true, .retry_waiting = true, .capacity = one };
-    const work: DispatchWork = .{ .core = true, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = true };
-    var fresh = kept;
-    fresh.kept = .fresh;
-    var unkept = kept;
-    unkept.kept = .none;
-    var never = kept;
-    never.asked = .never;
-    var broke = kept;
-    broke.capacity = .{ .free_credit = .none, .mcp_open = true };
-    const Row = struct { survey: Survey, asked: @FieldType(Survey, "asked") = .running, capacity: action_domain.Capacity = one, fenced: bool = false, want: ?DispatchWork };
-    for ([_]Row{
-        .{ .survey = kept, .want = work },
-        .{ .survey = broke, .capacity = .{ .free_credit = .none, .mcp_open = false, .bash_open = false }, .want = work },
-        .{ .survey = kept, .capacity = .{ .free_credit = .multiple, .mcp_open = true }, .want = null },
-        .{ .survey = kept, .capacity = .{ .free_credit = .one, .mcp_open = false }, .want = null },
-        .{ .survey = kept, .capacity = .{ .free_credit = .one, .mcp_open = true, .bash_open = false }, .want = null },
-        .{ .survey = kept, .asked = .paused, .want = null },
-        .{ .survey = kept, .fenced = true, .want = null },
-        .{ .survey = fresh, .want = null },
-        .{ .survey = unkept, .want = null },
-        .{ .survey = never, .want = null },
-    }) |row| try std.testing.expectEqual(row.want, row.survey.answers(row.asked, row.capacity, row.fenced));
 }
 
 const Admitted = struct {
