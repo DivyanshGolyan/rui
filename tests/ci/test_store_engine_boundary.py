@@ -15,7 +15,7 @@ ALLOWED = {
     "engine/Sqlite.zig",
     "schema.zig",
     "testing.zig",
-    "history.zig",
+    "old_store.zig",
     "loop_plans.zig",
     "sqlite_tests.zig",
     "rsql.zig",
@@ -44,7 +44,7 @@ DOMAIN_REACH = {
 
 FORMAT_SOURCES = "src"
 FORMAT_SUFFIXES = (".zig", ".sql")
-FORMAT_OWNERS = {"src/store/history.zig", "src/store/schema.zig", "src/store/migrations.zig"}
+FORMAT_OWNERS = {"src/store/old_store.zig", "src/store/schema.zig", "src/store/migrations.zig"}
 FORMAT_GENERATED = {"src/store/rsql_table.zig"}
 FORMAT_WRITE = {
     "user_version": re.compile(r"PRAGMA\s+user_version\s*="),
@@ -53,8 +53,8 @@ FORMAT_WRITE = {
     "format insert": re.compile(r"(?:INSERT|REPLACE)\s+INTO\s+store_meta\b(?:(?!;).)*?\(\s*'format'\s*,"),
     "drop column": re.compile(r"\bDROP\s+COLUMN\b"),
 }
-FORMAT_RULE = ("only src/store/history.zig, src/store/schema.zig and src/store/migrations.zig write the Store format; build an old format with "
-               "history.openAt or history.build (src/store/history.zig)")
+FORMAT_RULE = ("only src/store/old_store.zig, src/store/schema.zig and src/store/migrations.zig write the Store format; build an old format with "
+               "old_store.openAt or old_store.build (src/store/old_store.zig)")
 FORMAT_WRITERS = {
     ("src/store/mysql_dialect_check.zig", "format insert"): 9,
     ("src/store/mysql_testing.zig", "format update"): 1,
@@ -114,7 +114,7 @@ def format_violations(root=ROOT, writers=None):
 
 
 BASELINE_NAMES = {"baseline_sqlite_ddl", "baseline_mysql_ddl", "baseline_mysql_rows", "baseline_rows"}
-BASELINE_OWNERS = {"src/store/history.zig", "src/store/testing.zig"}
+BASELINE_OWNERS = {"src/store/old_store.zig", "src/store/testing.zig"}
 BASELINE_REFERENCES = {
     "src/store/mysql_dialect_check.zig": 30,
     "src/store/sqlite_tests/archive_membership.zig": 6,
@@ -124,7 +124,7 @@ BASELINE_REFERENCES = {
     "src/store/sqlite_tests/tool_record_hint.zig": 2,
     "src/store/sqlite_tests/tool_set_migration.zig": 2,
 }
-BASELINE_RULE = ("hand-built old-format Stores are built through history.build (src/store/history.zig), "
+BASELINE_RULE = ("hand-built old-format Stores are built through old_store.build (src/store/old_store.zig), "
                  "not from the baseline fixtures")
 
 

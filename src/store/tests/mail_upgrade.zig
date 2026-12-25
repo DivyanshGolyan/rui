@@ -5,15 +5,15 @@ const count = testing.queryU64;
 const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
 
-const history = @import("../history.zig");
+const old_store = @import("../old_store.zig");
 const digest = @import("../../content_string.zig").digest;
 const outbox = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) VALUES";
 const edge = "UPDATE session SET parent_ref='rhvzwc',parent_seq=3 WHERE session_ref='d8mv7p';";
 const tree = edge ++ "UPDATE session SET parent_ref='brhkcj',parent_seq=2 WHERE session_ref='rhvzwc';";
 const fixed_id = "UPDATE store SET store_id='11111111111111111111111111111111';";
 
-fn open(case: *testing.Case, db: *Store, tmp: *std.testing.TmpDir, sql: history.FormatSql) !void {
-    try history.openAt(case, db, tmp, std.testing.io, &.{ .format = 175, .sql = sql });
+fn open(case: *testing.Case, db: *Store, tmp: *std.testing.TmpDir, sql: old_store.FormatSql) !void {
+    try old_store.openAt(case, db, tmp, std.testing.io, &.{ .format = 175, .sql = sql });
 }
 
 test "mail upgrade accepts empty format 175 and preserves all lane floors" {
@@ -22,7 +22,7 @@ test "mail upgrade accepts empty format 175 and preserves all lane floors" {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var db: Store = undefined;
-            try history.openAt(case, &db, &tmp, std.testing.io, &.{ .format = 175, .baseline_rows = false, .sql = .neutral("UPDATE store_lane SET outbox_id_mark=4321,birth_id_mark=7654;") });
+            try old_store.openAt(case, &db, &tmp, std.testing.io, &.{ .format = 175, .baseline_rows = false, .sql = .neutral("UPDATE store_lane SET outbox_id_mark=4321,birth_id_mark=7654;") });
             defer db.close() catch unreachable;
             try equal(4321, try count(&db, "SELECT min(outbox_id_mark) FROM store_lane", .{}));
             try equal(7654, try count(&db, "SELECT last_seq FROM session_publication", .{}));
@@ -83,7 +83,7 @@ fn messageTrace(case: *testing.Case, cut: MessageCut) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var db: Store = undefined;
-    const sql: history.FormatSql = switch (cut) {
+    const sql: old_store.FormatSql = switch (cut) {
         inline else => |c| .{ .per_engine = .{ .sqlite = comptime messageRows("payload", c), .mysql = comptime messageRows("head", c) } },
     };
     try open(case, &db, &tmp, sql);
@@ -181,7 +181,7 @@ test "mail upgrade recognizes a committed Stop and encodes its outstanding succe
             for (0..2) |_| {
                 try db.close();
                 opened = false;
-                try history.reopen(case, &db, &tmp, std.testing.io);
+                try old_store.reopen(case, &db, &tmp, std.testing.io);
                 opened = true;
                 try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop'", .{}));
                 try equal(2, try count(&db, "SELECT count(*) FROM command WHERE parent_caused=1 AND session_ref=?1", .{"d8mv7p"}));
@@ -232,13 +232,13 @@ test "mail upgrade fails closed on experimental creation, holes, cycles and id e
             for (std.enums.values(enum { create, hole, cycle, exhausted })) |damage| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
-                const sql: history.FormatSql = switch (damage) {
+                const sql: old_store.FormatSql = switch (damage) {
                     .create => .neutral(outbox ++ "('rhvzwc',3,'d8mv7p',1,1,'rhvzwc',3,1,'create');"),
                     .hole => .neutral(prefix ++ owed("3,3,12,0")),
                     .cycle => .neutral(prefix ++ "UPDATE session SET parent_ref='d8mv7p',parent_seq=1 WHERE session_ref='brhkcj';"),
                     .exhausted => .neutral(prefix ++ "UPDATE store_lane SET outbox_id_mark=9223372036854775806;"),
                 };
-                var built = try history.build(std.testing.io, case.engine, &tmp, &.{ .format = 175, .sql = sql });
+                var built = try old_store.build(std.testing.io, case.engine, &tmp, &.{ .format = 175, .sql = sql });
                 defer built.deinit();
                 const expected = switch (damage) {
                     .create => error.OutstandingSessionCreate,

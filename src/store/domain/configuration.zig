@@ -1558,7 +1558,7 @@ fn receiptSettings(next: *const CurrentConfiguration, out: *command_reply.Creati
     out.reasoning_effort = next.reasoning_effort;
     out.workspace = next.workspace;
     out.permission_mode = try permissionMode(next.permission_mode);
-    out.compaction_trigger = next.compaction_trigger orelse 115200;
+    out.compaction_trigger = next.compaction_trigger orelse model_capability.default_compaction_trigger;
 }
 
 pub fn applyStep(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads, ran: ?ApplyRound) !Applying {

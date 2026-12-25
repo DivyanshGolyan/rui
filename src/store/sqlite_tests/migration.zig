@@ -577,7 +577,7 @@ test "a Store at the maximum path backs itself up before a migration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const baseline = store_schema.migration_baseline;
-    var fixture = try @import("../history.zig").build(io, .sqlite, &tmp, &.{ .format = baseline });
+    var fixture = try @import("../old_store.zig").build(io, .sqlite, &tmp, &.{ .format = baseline });
     defer fixture.deinit();
     var store_buffer: [protocol.max_store_bytes]u8 = undefined;
     const store_path = try createMaximumCanonicalStore(&tmp, &store_buffer);
@@ -865,7 +865,7 @@ test "a migration requires a complete durable backup and can retry after backup 
     for (std.enums.values(Failure.Phase)) |phase| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
-        var fixture = try @import("../history.zig").build(io, .sqlite, &tmp, &.{ .format = baseline });
+        var fixture = try @import("../old_store.zig").build(io, .sqlite, &tmp, &.{ .format = baseline });
         defer fixture.deinit();
         const journal = sqlite.diagnosticTextPragma(fixture.raw.?, "PRAGMA journal_mode=WAL") orelse return error.PragmaReadFailed;
         try std.testing.expectEqualStrings("wal", journal.slice());
@@ -944,7 +944,7 @@ test "a migration preserves a previous backup and sidecars that occupy the publi
     for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        var fixture = try @import("../history.zig").build(io, .sqlite, &tmp, &.{ .format = baseline });
+        var fixture = try @import("../old_store.zig").build(io, .sqlite, &tmp, &.{ .format = baseline });
         defer fixture.deinit();
         fixture.deinit();
 

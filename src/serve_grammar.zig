@@ -88,7 +88,6 @@ const serve_test = &[_]Option{
     hiddenValue("test-bash-cleanup-gate-path"),
     hiddenValue("test-control-gate-keys"),
     hiddenValue("test-control-gate-path"),
-    hiddenFlag("test-sqlite-diagnostics"),
     hiddenFlag("test-sqlite-cache-spill-off"),
     hiddenNumber("test-sqlite-cache-kib", 1, 4096),
     hiddenNumber("test-request-scratch-limit", 0, std.math.maxInt(u64)),

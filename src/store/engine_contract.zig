@@ -3435,7 +3435,7 @@ fn compactedTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, 
 fn openCrashStore(storage: *mt.Store, tmp: *std.testing.TmpDir, converted: bool) !void {
     if (!converted) return mt.openLive(storage, tmp);
     if (!try mt.available()) return error.SkipZigTest;
-    try @import("history.zig").openBeforeMail(&.{ .engine = .mysql }, storage, tmp);
+    try @import("old_store.zig").openBeforeMail(&.{ .engine = .mysql }, storage, tmp);
 }
 
 fn sh2_store_mysql_live_a_connection_lost_around(converted: bool) !void {
@@ -3464,7 +3464,7 @@ fn sh2_store_mysql_live_a_connection_lost_around(converted: bool) !void {
         try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
         try std.testing.expect(state.connection_id != old_connection);
         var second: mt.Store = undefined;
-        try std.testing.expectError(error.StoreLocked, if (converted) @import("history.zig").reopen(&.{ .engine = .mysql }, &second, &tmp, std.testing.io) else testing.openMysql(&second, &tmp, std.testing.io, .{}));
+        try std.testing.expectError(error.StoreLocked, if (converted) @import("old_store.zig").reopen(&.{ .engine = .mysql }, &second, &tmp, std.testing.io) else testing.openMysql(&second, &tmp, std.testing.io, .{}));
         if (drop == .after_commit) {
             try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
             try std.testing.expect(!storage.isFenced());
@@ -3770,7 +3770,7 @@ fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case, 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
-    if (converted) try @import("history.zig").openBeforeMail(case, &storage, &tmp) else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    if (converted) try @import("old_store.zig").openBeforeMail(case, &storage, &tmp) else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-refused-commit");
     const before: TestingDatingState = try .of(&storage);
@@ -4596,7 +4596,7 @@ test "SH-110 mail upgrade rehearses plain, compound and compacted Turns on the c
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try @import("history.zig").openBeforeMail(case, &storage, &tmp);
+            try @import("old_store.zig").openBeforeMail(case, &storage, &tmp);
             defer storage.close() catch unreachable;
             var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
             var replies: store_testing.ReplyDigest = .init(std.testing.allocator);

@@ -31,13 +31,13 @@ test "Store entry points queue and fence only through canonical access" {
     const access = store_sources.file("access.zig");
     const content = store_sources.file("domain/content.zig");
     const runner = store_sources.file("transition.zig");
-    const unit = store_sources.file("unit.zig");
+    const write_owners = store_sources.file("write_owners.zig");
     const held_to_production_rules = store_sources.production ++ [_]store_sources.File{
         store_sources.file("column_rules_tests.zig"),
         store_sources.file("rule_probe_tests.zig"),
     };
     for (store_sources.production ++ store_sources.tests) |file| {
-        if (std.mem.eql(u8, file.name, access.name) or std.mem.eql(u8, file.name, unit.name)) continue;
+        if (std.mem.eql(u8, file.name, access.name) or std.mem.eql(u8, file.name, write_owners.name)) continue;
         const source = file.source;
         var at: usize = 0;
         while (std.mem.indexOfPos(u8, source, at, "Access" ++ "(")) |index| : (at = index + 1) {
