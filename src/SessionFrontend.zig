@@ -5602,6 +5602,23 @@ test "a read lost to the Host's transport or its fence loses the Host and keeps 
     try std.testing.expectEqual(0, host.lost);
 }
 
+test "a history page or a copy that cannot be prepared says so and keeps the chat open" {
+    const Worker = struct {
+        fn local(_: *anyopaque, _: *Task) !void {
+            return error.AccessDenied;
+        }
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.size.width = 120;
+    try held.read(readOf(&held.self, .fill), Worker.local);
+    try std.testing.expect(try rowWith(held, "Messages unavailable; scroll to retry.") != null);
+    held.self.inspection.update(.{ .chose = .{ .copy = .file } });
+    try held.read(.{ .inspection = .{ .copy_answer = .file } }, Worker.local);
+    try std.testing.expect(try rowWith(held, "This directory is not writable.") != null);
+    try std.testing.expect(held.left == null);
+}
+
 fn applyReader(self: *Self, end: ReadEnd) !void {
     const request = &self.job.request;
     const asked = request.read.activityOrIdle();
@@ -9444,6 +9461,11 @@ test "App Session retains Permission Decision state past a key and five seconds"
     try std.testing.expect(ChromeFixture.find(&unconfirmed, "! Decision not confirmed") != null);
     try std.testing.expect(std.mem.endsWith(u8, unconfirmed[22], "ctrl+r retries original ─╯"));
     try std.testing.expectEqualStrings("ctrl+r retries original", self.chrome.status.key.label);
+    var code: protocol.Bounded(protocol.max_code_bytes) = .{};
+    try code.set("x\x1b");
+    self.submission.core.progress.state = .rejected;
+    try self.presentAdmission(.{ .rejected = .{ .kind = .decision, .code = code } });
+    try std.testing.expect(ChromeFixture.find(&try fixture.rows(), "! Decision rejected: x\\x1b") != null);
 }
 
 test "SessionFrontend names the unserved provider when the Host refuses a chat Message" {
@@ -12535,6 +12557,41 @@ test "chat info retains the Session stop binding in full-page and standalone cho
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
         try std.testing.expect(held.self.submission.core.intent == null);
     };
+}
+
+test "chat info typed configure supersedes every cancellable read without making cancellation fatal" {
+    const Configure = struct {
+        var calls: usize = 0;
+        fn run(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
+            try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, attempt.edit);
+            calls += 1;
+            return .{ .outcome = .rejected };
+        }
+        fn settled(self: *Self) !bool {
+            _ = try self.update(.allow_margin);
+            return self.reader.thread == null and !self.inspectionQueued() and !self.inspection.running();
+        }
+    };
+    for ([_]ReadPhase{ .activity, .permission, .fill }) |phase| {
+        errdefer std.debug.print("superseded read: {s}\n", .{@tagName(phase)});
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        try captureInfo(held, "Fix retry deadline");
+        self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "configure-cancel", .{ .read = true });
+        defer self.files.inspection.close(std.testing.io);
+        self.app_hooks.configure = Configure.run;
+        Configure.calls = 0;
+        try self.launchWith(self.freeze(readOf(self, phase)), CancelledRead.cancelled);
+        const backend = self.infoBackend();
+        try backend.configure(backend.context, .{ .permission = .ask });
+        try std.testing.expect(self.pending.command() == null);
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), self, Configure.settled);
+        try std.testing.expectEqual(@as(usize, 1), Configure.calls);
+        try std.testing.expectEqual(.failed, self.panel.saveEffect());
+        try std.testing.expect(self.presence == .here and held.left == null);
+        try std.testing.expect(self.submission.core.intent == null);
+    }
 }
 
 test "repair details rewrite from byte zero on first repeated and changed held failures" {
