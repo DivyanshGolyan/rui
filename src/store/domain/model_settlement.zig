@@ -789,7 +789,7 @@ fn SettleFacts(comptime offered: bool) type {
             open_call_sql ++ " AS turn_open," ++
             "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
             history_import.importOpenSql("s") ++ " AS importing," ++
-            "head.permission_mode,s.revision," ++
+            "coalesce(head.permission_mode,0) AS permission_mode,s.revision," ++
             (if (offered) "head.workspace," ++
                 action_domain.messageCutoffSql("s.session_ref") ++ " AS message_cutoff," ++
                 rules.render(action_domain.turnStopped(rules.of("s.session_ref", .{}), rules.of("o.turn_id", .{}))) ++ " AS stopped," else "'' AS workspace,0 AS message_cutoff,0 AS stopped,") ++
