@@ -249,6 +249,8 @@ pub noinline fn configureDigest(
     digest.* = command.semanticDigest();
 }
 
+pub const ToolSets = struct { set: u64, loaded: ?u64 };
+
 pub const Applied = struct {
     session: Bounded(session_id.max_reference_bytes),
     head: rsql.SessionHead,
@@ -258,7 +260,7 @@ pub const Applied = struct {
     output_schema_id: ?u64,
     instructions_updated: bool,
     changes: std.EnumSet(session_settings.SessionField) = .empty,
-    settings: union(enum) { whole: *const CurrentConfiguration, tools: struct { set: u64, loaded: ?u64 } },
+    settings: union(enum) { whole: *const CurrentConfiguration, tools: *const ToolSets },
 
     fn changedFields(applied: *const Applied) ?u64 {
         var fields: u64 = 0;
@@ -1822,9 +1824,9 @@ pub noinline fn queueConfiguredCommand(
         .whole => |current| current,
         .tools => &kept,
     };
-    const tools = switch (applied.settings) {
+    const tools: ToolSets = switch (applied.settings) {
         .whole => |current| .{ .set = current.tool_set_id, .loaded = current.loaded_tool_set_id },
-        .tools => |tools| tools,
+        .tools => |sets| sets.*,
     };
     a.write(insert_revision, .{
         .session = applied.head,
