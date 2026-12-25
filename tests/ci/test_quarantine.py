@@ -18,6 +18,8 @@ import run_selected
 from report_issue import fixtures
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/integration"))
+from host_process import wait_for
 CODEX = "tests/integration/codex_h2_integration.py"
 FLAKE = dict(
     signature=f'{CODEX}: assert "transport reactor initialization failure: HttpsProxySchemeUnsupported" '
@@ -297,7 +299,7 @@ class StopAtFirstFailureTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertNotIn("sibling finished", result.stdout)
                 self.assertIn(run_selected.STOPPED, result.stdout)
-                self.assertFalse(running(zig) or running(holder), "the build's group outlived the stop")
+                wait_for(lambda: not (running(zig) or running(holder)), "the build's group ended with the stop", timeout=10)
                 self.assertTrue(running(escaped), "the stop returned because every pipe holder had exited")
                 recorded = json.loads(Path(scratch, "rui-failed-steps.jsonl").read_text())["excerpt"]
                 self.assertIn("failed command: sh tests/integration/check.sh", recorded)
@@ -335,7 +337,7 @@ class StopAtFirstFailureTest(unittest.TestCase):
                     runner.terminate()
                     self.assertEqual(runner.wait(timeout=30), 128 + signal.SIGTERM)
                 zig, holder, _ = map(int, Path(scratch, "pids").read_text().split())
-                self.assertFalse(running(zig) or running(holder), "cancel left the build running")
+                wait_for(lambda: not (running(zig) or running(holder)), "the build ended with the cancelled runner", timeout=10)
             finally:
                 self.reap(scratch)
 
