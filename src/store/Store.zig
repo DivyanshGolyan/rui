@@ -1869,7 +1869,7 @@ pub const Store = struct {
     }
 
     fn decidePermissionHeld(lane: *Lane, input: command_domain.DecidePermission.Input, faults: Faults) PermissionDecisionReply {
-        return noteControl(lane, transition.apply(lane, .decidePermission, command_domain.DecidePermission, input, faults) catch |err| commandFailure(PermissionDecisionReply, err));
+        return noteControl(lane, transition.apply(lane, if (input.denial_reason == null) .decidePermission else .declineForMessage, command_domain.DecidePermission, input, faults) catch |err| commandFailure(PermissionDecisionReply, err));
     }
 
     pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
@@ -2260,7 +2260,7 @@ pub const Store = struct {
     fn SessionListHeld(comptime Visitor: type) type {
         return struct {
             fn readSessionListHeld(lane: *Lane, request: *const session_list.ListSessions, pages: *session_list_read.Scratch, watched: *session_list_read.Watched(Visitor)) !void {
-                const entry = try enter(lane, .readSessionList, .none);
+                const entry = try enter(lane, if (request.window != null) .readArchivedWindow else if (request.since != null) .readChangedSessionList else .readSessionList, .none);
                 defer entry.release();
                 var access: EdgeReadAccess = .open(&entry);
                 defer access.deinit();
@@ -3886,7 +3886,17 @@ pub const Store = struct {
 
     fn readPublicHeld(lane: *Lane, job: *LaneRead) !void {
         try settleDeferred(lane);
-        const entry = try enter(lane, .readPublicParts, .none);
+        const entry = try enter(lane, switch (job.query) {
+            .activity => |read| switch (read.input) {
+                .search => .searchActivity,
+                .body => .openActivityBody,
+            },
+            .parts => |read| switch (read.target) {
+                .list => .readPublicParts,
+                .part => .openPublicPart,
+            },
+            else => unreachable,
+        }, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -4298,7 +4308,7 @@ pub const Store = struct {
         reservation: ?action_domain.BashReservation,
     ) !?ActionAttemptAdmission {
         var settlement_scratch: model_settlement_domain.SettlementScratch = undefined;
-        return transition.apply(lane, .settleModelSuccess, model_settlement_domain.SettleSuccess, .{
+        return transition.apply(lane, if (reservation == null) .settleModelSuccess else .settleModelSuccessForBash, model_settlement_domain.SettleSuccess, .{
             .io = lane.host.io,
             .binding = binding,
             .output = output,
@@ -4871,7 +4881,12 @@ pub const LaneLoan = struct {
             pre.raw = null;
             pre.full = null;
             pre.caller = caller;
-            pre.entry = try enter(lane, .messagePreflight, .none);
+            pre.entry = try enter(lane, switch (caller.kind) {
+                .permission => .permissionTarget,
+                .report => .readSessionReport,
+                .preflight => .messagePreflight,
+                else => unreachable,
+            }, .none);
             pre.reader.initResumable(&pre.entry);
             if (caller.kind == .permission) {
                 const decision: *Mutation(command_domain.DecidePermission) = @fieldParentPtr("loan", caller);
@@ -5606,7 +5621,8 @@ pub const Lane = struct {
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
     hand_edits: readiness_domain.HandEdits = .{},
-    entry_owes: if (@import("builtin").is_test) enum { nothing, named, answer } else void = if (@import("builtin").is_test) .nothing else {},
+    entry_owes: if (@import("builtin").is_test) enum { nothing, named, answer, answered } else void = if (@import("builtin").is_test) .nothing else {},
+    entered: if (@import("builtin").is_test) std.EnumSet(EntryPoint) else void = if (@import("builtin").is_test) .empty else {},
     proof: Proof = .{},
     recorded: u64 = 0,
     loss: LaneLoss = .{},
@@ -6436,11 +6452,11 @@ pub const Entry = struct {
     }
 
     pub fn reading(self: Entry) void {
-        if (@import("builtin").is_test and self.lane.entry_owes == .named) self.lane.entry_owes = .answer;
+        if (@import("builtin").is_test and self.lane.entry_owes != .nothing) self.lane.entry_owes = .answer;
     }
 
     pub fn answering(self: Entry) void {
-        if (@import("builtin").is_test) self.lane.entry_owes = .nothing;
+        if (@import("builtin").is_test and self.lane.entry_owes != .nothing) self.lane.entry_owes = .answered;
     }
 
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {
@@ -6575,7 +6591,10 @@ pub fn enter(lane: *Lane, point: ?EntryPoint, trace: EntryTrace) error{StoreFenc
         entry.release();
         return error.StoreFenced;
     }
-    if (@import("builtin").is_test and point != null) lane.entry_owes = .named;
+    if (@import("builtin").is_test) {
+        lane.entry_owes = if (point == null) .nothing else .named;
+        if (point) |named| lane.entered.insert(named);
+    }
     return entry;
 }
 
@@ -7118,6 +7137,15 @@ fn clearTouchOracleForTesting(lane: *Lane) void {
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     self.launchGate().fail();
     return err;
+}
+
+pub fn takeEnteredForTesting(self: *Store) std.EnumSet(EntryPoint) {
+    var entered: std.EnumSet(EntryPoint) = .empty;
+    for (self.lanes()) |*lane| {
+        entered.setUnion(lane.entered);
+        lane.entered = .empty;
+    }
+    return entered;
 }
 
 pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, heads: []?@import("../session_state.zig").State) !void {

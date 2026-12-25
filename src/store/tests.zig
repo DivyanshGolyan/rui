@@ -1601,13 +1601,17 @@ pub const RoundMeter = struct {
     };
 
     pub fn start(meter: *RoundMeter) void {
+        _ = store_core.takeEnteredForTesting(meter.storage);
         meter.rounds_before = meter.storage.testing_content_work.rounds;
         meter.content_before = meter.storage.testing_content_work.content_rounds;
         meter.shape_before = QueryShape.snapshot(meter.storage);
     }
 
-    pub fn stop(meter: *RoundMeter, point: EntryPoint) error{ WindowRepeated, CounterWentBack }!void {
+    pub fn stop(meter: *RoundMeter, point: EntryPoint) error{ WindowRepeated, CounterWentBack, PointNotEntered }!void {
         if (meter.measured.get(point) != null) return error.WindowRepeated;
+        const entered = store_core.takeEnteredForTesting(meter.storage);
+        const none_needed = entered.count() == 0 and meter.storage.testing_content_work.rounds == meter.rounds_before;
+        if (!none_needed and !entered.contains(if (point == .deriveHeads) .readPage else point)) return error.PointNotEntered;
         const shape = QueryShape.snapshot(meter.storage);
         if (meter.checked) {
             if (meter.storage.testing_content_work.rounds < meter.rounds_before) return error.CounterWentBack;

@@ -1321,7 +1321,17 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
 }
 
 fn readHistoricalQuestionHeld(lane: *store_core.Lane, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
-    const entry = try store_core.enter(lane, .readHistoricalParts, .none);
+    const entry = try store_core.enter(lane, switch (question) {
+        .turn_start, .prefix_seal => .readAttemptField,
+        .outputs_step => .validateHistoricalOutputsStep,
+        .parts, .corrupt => .readHistoricalParts,
+        .message_part => .readHistoricalMessagePart,
+        .tool_result => .readHistoricalToolResult,
+        .tools => .readTools,
+        .provider_tool => .readProviderTool,
+        .content => .readOwnedContent,
+        .settings, .entry, .record_seal => unreachable,
+    }, .none);
     defer entry.release();
     var scratch: PageQuery.Scratch = undefined;
     var query: PageQuery = .{ .view = page, .question = question, .data = &scratch };
