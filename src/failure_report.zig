@@ -121,10 +121,31 @@ pub const json = struct {
         try w.writeAll("}");
     }
 
+    const Version = struct {
+        pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !Version {
+            const number = std.fmt.comptimePrint("{d}", .{version});
+            return switch (try source.next()) {
+                .number => |digits| if (std.mem.eql(u8, digits, number)) .{} else error.UnexpectedToken,
+                else => error.UnexpectedToken,
+            };
+        }
+    };
+
+    const Text = struct {
+        bytes: []const u8 = "",
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !Text {
+            return switch (try source.nextAlloc(allocator, .alloc_if_needed)) {
+                inline .string, .allocated_string => |bytes| .{ .bytes = bytes },
+                else => error.UnexpectedToken,
+            };
+        }
+    };
+
     const Stored = struct {
-        v: u64,
-        code: ?[]const u8 = null,
-        message: ?[]const u8 = null,
+        v: Version,
+        code: ?Text = null,
+        message: ?Text = null,
         code_cut: bool = false,
         message_cut: bool = false,
     };
@@ -134,8 +155,7 @@ pub const json = struct {
         var scratch: [2 * max_bytes]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
         const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
-        if (stored.v != version) return null;
-        const report = Report.restore(stored.code, stored.code_cut, stored.message, stored.message_cut) catch return null;
+        const report = Report.restore(if (stored.code) |code| code.bytes else null, stored.code_cut, if (stored.message) |message| message.bytes else null, stored.message_cut) catch return null;
         return if (report.isEmpty()) null else report;
     }
 };
@@ -210,6 +230,9 @@ test "every report survives its JSON, and text of another version or shape is no
         "{\"v\":2,\"message\":\"m\"}",
         "{\"v\":1,\"message\":\"m\",\"extra\":1}",
         "{\"v\":1,\"message\":1}",
+        "{\"v\":\"1\",\"message\":\"m\"}",
+        "{\"v\":1,\"message\":[109]}",
+        "{\"v\":1,\"message\":\"m\",\"message_cut\":2}",
         "{\"v\":1,\"message\":\"\"}",
         "{\"v\":1,\"message\":\"a\\nb\"}",
         "{\"v\":1,\"message\":\"\xff\"}",
