@@ -408,11 +408,13 @@ test "measurement Store can force a smaller SQLite cache without changing produc
 }
 
 test "a damaged chat neither stops the Store opening nor hides a healthy chat that sorts after a page of them" {
-    const damages = [_][:0]const u8{
-        "UPDATE session SET workspace_key=0 WHERE session_ref<>?1",
-        "UPDATE session_state SET effort_override='damaged' WHERE session_ref<>?1",
+    const damages = [_][]const [:0]const u8{
+        &.{"UPDATE session SET workspace_key=0 WHERE session_ref<>?1"},
+        &.{"UPDATE session_state SET effort_override='damaged' WHERE session_ref<>?1"},
+        &.{ "UPDATE session SET session_ref=session_ref||'0' WHERE session_ref<>?1", "UPDATE session_state SET session_ref=session_ref||'0' WHERE session_ref<>?1" },
+        &.{ "UPDATE session SET session_ref=substr(session_ref,1,5)||'~' WHERE session_ref<>?1", "UPDATE session_state SET session_ref=substr(session_ref,1,5)||'~' WHERE session_ref<>?1" },
     };
-    inline for (damages) |damage| {
+    for (damages) |damage| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -427,8 +429,9 @@ test "a damaged chat neither stops the Store opening nor hides a healthy chat th
             const session = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(&key, "chat-{d}", .{at}));
             if (std.mem.lessThan(u8, healthy.slice(), session.slice())) healthy = session;
         }
-        try store_testing.handDelete(&storage, damage, .{healthy.slice()});
-        try store_testing.handDelete(&storage, "UPDATE session_state SET detail=NULL", .{});
+        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
+        for (damage) |sql| try store_testing.sqlite_only.withoutForeignKeys(&storage, sql, .{healthy.slice()});
+        try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE session_state SET detail=NULL", .{});
         try storage.close();
         try opening.openTarget(&storage, std.testing.io, .{ .sqlite = path }, root, .{ .testing_oracles = false });
         defer storage.close() catch unreachable;

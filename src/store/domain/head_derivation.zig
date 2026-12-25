@@ -4,6 +4,7 @@ const rsql = @import("../rsql.zig");
 const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 const change_ring = @import("../../change_ring.zig");
+const session_id = @import("../../session_id.zig");
 const session_state = @import("../../session_state.zig");
 const store_slice = @import("../../store_slice.zig");
 const session_facts = @import("session_facts.zig");
@@ -12,7 +13,7 @@ const per_access = @import("../access.zig").max_claims;
 
 const unchecked = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE s.session_ref>?1 AND (s_state.detail IS NULL OR s_state.detail<>?2 OR s_state.context_base_position<>0 OR " ++
+        "WHERE s.session_ref>?1 AND @octets(s.session_ref)=" ++ std.fmt.comptimePrint("{d}", .{change_ring.id_bytes}) ++ " AND @charset(s.session_ref,'" ++ session_id.alphabet ++ "') AND (s_state.detail IS NULL OR s_state.detail<>?2 OR s_state.context_base_position<>0 OR " ++
         "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_at=0) OR " ++
         "EXISTS(SELECT 1 FROM session_revision r WHERE " ++ session_facts.unappliedInstructionsSql("s.session_ref") ++ ") OR " ++
         agents_md.pendingCountSql("s.session_ref") ++ ">0) ORDER BY s.session_ref LIMIT " ++
@@ -31,7 +32,7 @@ pub const Page = struct {
     decoded: unchecked.Row = undefined,
 
     pub fn unreadable(page: *Page) bool {
-        if (page.decoded.session.ref[0] != 0) page.last = page.decoded.session.ref;
+        page.last = page.decoded.session.ref;
         return true;
     }
 
@@ -190,7 +191,6 @@ pub const ReadPage = struct {
         if (ran != null) return .{ .done = {} };
         t.input.page.count = 0;
         t.input.page.last = null;
-        t.input.page.decoded.session.ref = @splat(0);
         r.readEach(unchecked, .{ .after = t.input.after, .idle = session_state.detail.idle_text }, Page.capacity, t.input.page);
         return .{ .round = .unchecked };
     }
