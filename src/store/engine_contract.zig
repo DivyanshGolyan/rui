@@ -3065,7 +3065,7 @@ fn skillTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_test
     try meter.stop(.messagePreflight);
     try std.testing.expectEqualStrings(create.configuration.workspace.value.slice(), preflight_workspace.slice());
     try std.testing.expectEqual(Store.MessagePreflight.replay, try replies.keep(storage.messagePreflight("budget-skill", session.slice(), &preflight_workspace)));
-    try std.testing.expectEqual(Store.MessagePreflight.session_gone, try replies.keep(storage.messagePreflight("budget-message", "no-such-session", &preflight_workspace)));
+    try std.testing.expectEqual(Store.MessagePreflight.session_gone, try replies.keep(storage.messagePreflight("budget-message", "zzzzzz", &preflight_workspace)));
     meter.start();
     const saved = try replies.keep(storage.readSkills(arena.allocator(), session.slice()));
     try meter.stop(.readSkills);

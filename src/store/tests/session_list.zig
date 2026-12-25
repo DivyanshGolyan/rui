@@ -225,6 +225,7 @@ test "SUI-58 host_retry_work_version" {
             const crossing = try storage.publishRetryCrossings(due - 1, due);
             try std.testing.expectEqual(@as(usize, 0), commits.count);
             try std.testing.expectEqual(baseline + 1, crossing);
+            try storage.settle();
             const delta = try TestingListing.read(&storage, &tmp, .{ .since = full.since });
             try std.testing.expectEqual(@as(usize, 1), commits.count);
             try std.testing.expectEqual(protocol.ListDelta.changed, delta.delta);

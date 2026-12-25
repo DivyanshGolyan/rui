@@ -576,13 +576,13 @@ const Intake = struct {
         }
     };
 
-    fn init(self: *Intake, shared: server_replies.Shared, facts: server_replies.Facts, send_buffer_bytes: ?u32, replies: *Replies, wake: [2]std.posix.fd_t) !void {
+    fn init(self: *Intake, shared: server_replies.Shared, facts: server_replies.Facts, send_buffer_bytes: ?u32, replies: *Replies, wake: [2]std.posix.fd_t, worker_stack_bytes: usize) !void {
         self.* = parts(shared, facts, send_buffer_bytes, replies);
         self.wake = wake;
         errdefer self.stopWorkers();
         for (&self.workers, &self.threads) |*worker, *thread| {
             worker.* = .{ .owner = self };
-            thread.* = try signal_stack.spawn(.{ .stack_size = intake_worker_stack_bytes }, Worker.run, .{worker});
+            thread.* = try signal_stack.spawn(.{ .stack_size = worker_stack_bytes }, Worker.run, .{worker});
             self.started += 1;
         }
     }
@@ -1309,7 +1309,7 @@ fn serveOpened(
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
     replies.serveStore();
     var intake: Intake = undefined;
-    try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
+    try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake, intake_worker_stack_bytes);
     defer intake.deinit(.host);
     intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value, &open_lines);
     intake.lines.subscribe(storage.commitSubscriber());
@@ -3156,7 +3156,7 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
     const wake = try Intake.openIntakeWake();
     var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
     var intake: Intake = undefined;
-    intake.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies, wake) catch |err| {
+    intake.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies, wake, intake_worker_stack_bytes) catch |err| {
         for (wake) |fd| _ = std.c.close(fd);
         return err;
     };
@@ -3411,7 +3411,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         host.retention = &retention;
         var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
         var intake: Intake = undefined;
-        intake.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies, wake) catch |err| {
+        intake.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies, wake, std.Thread.SpawnConfig.default_stack_size) catch |err| {
             for (wake) |fd| _ = std.c.close(fd);
             return err;
         };
@@ -5586,7 +5586,7 @@ test "store.mysql intake finishes a committed Configure and a queued refusal onc
     unit.attach(wake.sender());
     defer unit.detach();
     var intake: Intake = undefined;
-    try intake.init(shared, facts, null, &replies, try Intake.openIntakeWake());
+    try intake.init(shared, facts, null, &replies, try Intake.openIntakeWake(), intake_worker_stack_bytes);
     defer intake.deinit(.intake);
     errdefer unit.stop();
     for ([_][]const u8{ "committed", "refused" }, 1..) |key, number| {

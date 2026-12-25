@@ -1788,10 +1788,10 @@ pub const Store = struct {
             out.* = .{ .not_modified = token };
             return;
         }
-        if (self.unchangedSessionHeld(since, self.settledGeneration())) |token| {
+        if (!self.isFenced()) if (self.unchangedSessionHeld(since, self.settledGeneration())) |token| {
             out.* = .{ .not_modified = token };
             return;
-        }
+        };
         out.* = .{ .full = .{ .token = null } };
         var read: command_domain.Observe = .{ .key = key, .observation = &out.full.observation };
         var job: LaneRead = .{ .query = .{ .observe = .{ .read = &read } } };
@@ -5206,7 +5206,7 @@ pub const Lane = struct {
     }
 
     pub fn offer(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
-        if (@import("builtin").is_test and dispatch == .direct) {
+        if (@import("builtin").is_test and dispatch == .direct and !lane.host.queue().groupedForTesting()) {
             if (try lane.serveForTesting(client, session)) {
                 try client.wait(lane.host.io);
                 return true;
