@@ -5254,10 +5254,11 @@ pub const Lane = struct {
         inbox.stopping = false;
     }
 
-    pub fn attachUnnoticed(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) void {
+    pub fn attachForTesting(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) void {
         const noticed = lane.mail_notice.load(.acquire);
         unit.attach(wake);
         lane.mail_notice.store(noticed, .release);
+        lane.testing_driven = true;
     }
 
     pub fn detach(lane: *Lane) void {
@@ -5279,6 +5280,7 @@ pub const Lane = struct {
         lane.ready.orderAdmissions(null);
         inbox.recovery.deinit(std.heap.page_allocator);
         if (lane.engine == .mysql) lane.engine.mysql.state.independent = null;
+        if (@import("builtin").is_test) lane.testing_driven = false;
         lane.unit = null;
     }
 
@@ -5290,6 +5292,7 @@ pub const Lane = struct {
     shard: Shard = .{},
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
+    testing_driven: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     hand_edits: readiness_domain.HandEdits = .{},
     proof: Proof = .{},
     recorded: u64 = 0,
@@ -6436,7 +6439,7 @@ pub const BatchExecutor = struct {
         };
         try lane.engine.finishPass();
         const next = &lane.host.identities().next;
-        if (lane.unit != null and !(@import("builtin").is_test and @import("testing_live.zig").driving)) {
+        if (lane.unit != null and !(@import("builtin").is_test and lane.testing_driven)) {
             for (std.enums.values(Identity)) |column| _ = @atomicRmw(u64, next.getPtr(column), .Max, read.get(column), .monotonic);
         } else {
             for (std.enums.values(Identity)) |column| if (!columns.contains(column)) {

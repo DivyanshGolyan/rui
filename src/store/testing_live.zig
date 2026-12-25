@@ -10,7 +10,7 @@ const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, next: ?*Dr
 
 var serial: std.Io.Mutex = .init;
 var driven: ?*Driven = null;
-pub threadlocal var driving = false;
+threadlocal var driving = false;
 
 fn linkTo(lane: *const Lane) *?*Driven {
     var link = &driven;
@@ -25,7 +25,7 @@ fn attach(allocator: std.mem.Allocator, lane: *Lane) !*Driven {
     errdefer wake.deinit();
     held.* = .{ .lane = lane, .wake = wake, .unit = try allocator.create(Unit) };
     held.unit.init(lane);
-    lane.attachUnnoticed(held.unit, held.wake.sender());
+    lane.attachForTesting(held.unit, held.wake.sender());
     return held;
 }
 
