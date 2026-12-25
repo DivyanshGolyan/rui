@@ -746,6 +746,7 @@ pub const Probes = struct {
         for (0..attempts) |attempt| {
             if (attempt != 0) self.io.sleep(.fromMicroseconds(100), .awake) catch return false;
             if (stderr.tryAcquire()) return true;
+            if (stderr.isDisabled()) return false;
         }
         return false;
     }
@@ -1678,6 +1679,25 @@ test "a trace line waits for another writer to let go of stderr" {
         ReleasingSleep.remaining = held;
         try withTraceSink(io, .control, .{}, tmp.dir, contendedCase);
     }
+}
+
+fn disabledCase(probes: *Probes, _: c_int, _: std.Io.Dir) anyerror!void {
+    stderr.disableForTesting();
+    defer stderr.enableForTesting();
+    probes.traceSubject("disabled", "path", "lost");
+    try std.testing.expect(probes.trace_lost.load(.acquire));
+}
+
+test "a trace line never waits for a stderr that is disabled for good" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var vtable = std.testing.io.vtable.*;
+    vtable.sleep = ReleasingSleep.sleep;
+    var io = std.testing.io;
+    io.vtable = &vtable;
+    ReleasingSleep.remaining = 20;
+    try withTraceSink(io, .control, .{}, tmp.dir, disabledCase);
+    try std.testing.expectEqual(20, ReleasingSleep.remaining);
 }
 
 test "SH-124 Host phases only move forward and the phase readers follow them" {
