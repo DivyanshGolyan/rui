@@ -262,7 +262,7 @@ pub const Store = struct {
     mail: struct {
         configure: *const fn (*Store, command_domain.Configure.Input, Faults, MessageDispatch) anyerror!void,
         submit_message: *const fn (*Store, MessageDispatch, command_domain.SubmitMessage.Input, Faults) anyerror!void,
-        send: *const fn (*Lane, command_domain.SendAgentMessage.Input, Faults) anyerror!?command_domain.SendResult,
+        send: *const fn (*Lane, command_domain.SendAgentMessage.Input, Faults) anyerror!command_domain.SendResult,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
         finish_parked: *const fn (*Store) anyerror!void,
@@ -1618,19 +1618,17 @@ pub const Store = struct {
     }
 
     pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
-        return self.queue().write(retrySessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
-    }
-
-    fn retrySessionHeld(lane: *Lane, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
-        return transition.apply(lane, command_domain.SaveSessionControl(.session_retry), .{ .command = command }, faults) catch |err| commandFailure(SessionRetryReply, err);
+        var job: Mutation(command_domain.SaveSessionControl(.session_retry)) = .{ .input = .{ .command = command }, .faults = faults };
+        const session = command.session.slice();
+        self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionRetryReply, err);
+        return job.reply;
     }
 
     pub fn pinSession(self: *Store, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return self.queue().write(pinSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
-    }
-
-    fn pinSessionHeld(lane: *Lane, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return transition.apply(lane, command_domain.SaveSessionControl(.session_pin), .{ .command = command }, faults) catch |err| commandFailure(SessionPinReply, err);
+        var job: Mutation(command_domain.SaveSessionControl(.session_pin)) = .{ .input = .{ .command = command }, .faults = faults };
+        const session = command.session.slice();
+        self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionPinReply, err);
+        return job.reply;
     }
 
     pub fn archiveSession(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
@@ -1695,37 +1693,18 @@ pub const Store = struct {
         }
     }
 
-    pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
-        return self.publishActionValueFrom(null, handle, key, payload, .{});
-    }
-
-    pub fn publishActionValueForTesting(self: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        return self.publishActionValueFrom(null, handle, key, payload, faults);
-    }
-
     pub fn publishActionValueFrom(self: *Store, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        const known = session orelse return self.routeScan(publishActionValueHeld, .{ session, handle, key, payload, faults });
-        return switch (try self.queue().write(publishActionValueHeld, self.bindTo(&known), .{ session, handle, key, payload, faults })) {
-            .done => |result| result,
-            .routed => error.SessionOutsideLane,
+        const input: action_value.Request = if (session) |home| .{ .session = home, .handle = handle, .key = key, .bytes = payload } else input: {
+            var read: LaneRead = .{ .query = .{ .publication = .{ .input = .{ .known = null, .handle = handle, .key = key, .bytes = payload } } } };
+            try self.bind().post(&read.loan, "", .direct);
+            switch (try read.query.publication.forHome()) {
+                .answered => |answer| return answer,
+                .publish => |found| break :input found,
+            }
         };
-    }
-
-    pub fn publishActionValuePassForTesting(self: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
-        comptime std.debug.assert(@import("builtin").is_test);
-        return self.queue().write(publishActionValueHeld, self.bind(), .{ @as(?change_ring.Id, null), handle, key, payload, faults });
-    }
-
-    fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
-        const entry = try enter(lane, .fromControl(faults.control_trace));
-        defer entry.release();
-        const publication = try entry.finishSessionRead(Ordinary.none, "Action value publication", entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload }));
-        var publish: action_value.Publish = .{ .input = switch (publication) {
-            .answered => |result| return .{ .done = result },
-            .publish => |input| input,
-        } };
-        if (!lane.homes(&publish.input.session)) return .{ .routed = publish.input.session };
-        return .{ .done = try entry.finishRequest(action_value.Publish.Ordinary, faults, "Action value publication", transition.run(&entry, action_value.Publish, &publish, faults)) };
+        var job: Mutation(action_value.Publish) = .{ .input = input, .faults = faults };
+        try self.bindTo(&input.session).post(&job.loan, &input.session, .direct);
+        return job.reply;
     }
 
     pub fn backgroundAction(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
@@ -3221,9 +3200,7 @@ pub const Store = struct {
 
     pub fn postAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !command_domain.SendResult {
         const birth = try self.targetBirth(target);
-        const lane = self.bindTo(&binding.session);
-        if (try self.mail.send(lane, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults)) |result| return result;
-        return self.queue().write(sendAgentMessageHeld, lane, .{ binding, target, birth, text, faults });
+        return self.mail.send(self.bindTo(&binding.session), .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
     }
 
     pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
@@ -3233,10 +3210,6 @@ pub const Store = struct {
             try self.bindToRef(target).post(&job.loan, target, .direct);
             return if (job.query.birth.answer) |found| found.birth_id else null;
         }
-    }
-
-    fn sendAgentMessageHeld(lane: *Lane, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, text: []const u8, faults: Faults) !command_domain.SendResult {
-        return transition.apply(lane, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {
@@ -5206,6 +5179,16 @@ pub const Lane = struct {
         return true;
     }
 
+    pub fn detachedForTesting(lane: *Lane) bool {
+        lane.inbox.mutex.lockUncancelable(std.testing.io);
+        defer lane.inbox.mutex.unlock(std.testing.io);
+        return lane.unit == null;
+    }
+
+    fn yieldedForTesting(context: *anyopaque) bool {
+        return @import("testing_live.zig").yielded(std.testing.io, fromContext(context));
+    }
+
     fn releasedForTesting(lane: *Lane) void {
         @import("testing_live.zig").released(std.testing.allocator, lane);
     }
@@ -5330,7 +5313,7 @@ pub const Lane = struct {
         return if (lane.unit) |phase| phase.* == .idle and !lane.snapshotHeld() else true;
     }
 
-    const batch: Queue.Batch = .{ .offline = offline, .start = startBatch, .finish = finishBatch, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
+    const batch: Queue.Batch = .{ .offline = offline, .yielded = if (@import("builtin").is_test) yieldedForTesting else {}, .start = startBatch, .finish = finishBatch, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
 
     pub fn beginSurvey(lane: *Lane, reader: anytype, paused: bool, capacity: action_domain.Capacity) readiness_domain.Ready.Queued {
         lane.survey = .{ .asked = if (paused) .paused else .running, .capacity = capacity };
