@@ -423,7 +423,7 @@ test "skills reload out of memory in configure or the skill tool rolls back with
                 const settled = storage.settleSkillTool(input.binding, memory.allocator(), &tool, .{});
                 try std.testing.expect(!storage.isFenced());
                 if (!failing.has_induced_failure) {
-                    try std.testing.expect(try settled);
+                    try settled;
                     break;
                 }
                 try std.testing.expectError(error.OutOfMemory, settled);
@@ -940,8 +940,8 @@ test "find_tools and the skill tool can settle until the child receives its pare
             const invocation: skills_fixture_domain.Capture = .{ .invocation = "a skill's body" };
             switch (timing) {
                 .before_receipt => {
-                    try std.testing.expect(try storage.findTools(find.binding, arena.allocator(), &words, null, .{}));
-                    try std.testing.expect(try storage.settleSkillTool(skill, arena.allocator(), &invocation, .{}));
+                    try storage.findTools(find.binding, arena.allocator(), &words, null, .{});
+                    try storage.settleSkillTool(skill, arena.allocator(), &invocation, .{});
                     try store_testing.drainPeerMail(&storage);
                 },
                 .after_receipt => {
@@ -1000,7 +1000,7 @@ test "the skill tool resolves an invocation or a failed capture with its text, a
                     opened = true;
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{pending.binding.action_id}));
                 }
-                try std.testing.expect(try storage.settleSkillTool(pending.binding, arena.allocator(), expected.captured, .{}));
+                try storage.settleSkillTool(pending.binding, arena.allocator(), expected.captured, .{});
                 const result_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ pending.binding.action_id, expected.code });
                 try expectContent(&storage, try testingContentReference(&storage, result_id), expected.text);
             }
@@ -1088,7 +1088,7 @@ test "compaction instructions survive the revision a find_tools load makes" {
             defer arena.deinit();
             var words: @import("../../find_tools_words.zig").FindTools = .{ .count = 1 };
             words.words[0] = "bash";
-            _ = try storage.findTools(find.binding, arena.allocator(), &words, null, .{});
+            try storage.findTools(find.binding, arena.allocator(), &words, null, .{});
             const after = (try store_core.readSessionForTesting(&storage, session.slice())).?;
             try std.testing.expectEqual(before.revision + 1, after.revision);
             try std.testing.expectEqual(before.compaction_instructions_id, after.compaction_instructions_id);
@@ -1154,7 +1154,7 @@ test "skills creation and both reloads page fresh catalogs across MySQL queue an
                     const calls = [_]TestingCall{.{ .item_id = "reload-item", .name = "skill", .encoded_call_id = "reload-call", .decoded_call_id = "reload-call", .encoded_arguments = "{\\\"operation\\\":\\\"reload\\\"}", .decoded_arguments = "{\"operation\":\"reload\"}" }};
                     try settleCallsForTesting(&storage, &tmp, model, "calls", &calls);
                     const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-                    try std.testing.expect(try storage.settleSkillTool(input.binding, allocator, &candidate, .{}));
+                    try storage.settleSkillTool(input.binding, allocator, &candidate, .{});
                 },
             }
             const actual = try storage.readSkills(allocator, session.slice());
@@ -1195,7 +1195,7 @@ test "variable core, skill and find_tools outcomes page across MySQL queue and p
             switch (index) {
                 0 => {
                     const words: @import("../../find_tools_words.zig").FindTools = .{ .count = 0, .report = text };
-                    try std.testing.expect(try storage.findTools(input.binding, arena.allocator(), &words, null, .{}));
+                    try storage.findTools(input.binding, arena.allocator(), &words, null, .{});
                 },
                 1 => try std.testing.expect(try storage.settleSkillTool(input.binding, arena.allocator(), &.{ .invocation = text }, .{})),
                 2 => try std.testing.expect(try storage.succeedCoreCall(input.binding, text, .{})),

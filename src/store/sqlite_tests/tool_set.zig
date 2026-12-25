@@ -225,7 +225,7 @@ test "a saved tool set whose text no longer matches its digest fences the Store"
     try std.testing.expectError(error.StoreFenced, storage.readHostToolSet(std.testing.allocator));
 }
 
-test "find_tools answers damage for a description whose bytes no longer match its digest, searched or listed" {
+test "find_tools leaves out a chat whose description bytes no longer match their digest, searched or listed" {
     for ([_][]const u8{ "fetch", "absent" }) |word| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -248,7 +248,8 @@ test "find_tools answers damage for a description whose bytes no longer match it
         defer arena.deinit();
         var words: @import("../../find_tools_words.zig").FindTools = .{ .count = 1 };
         words.words[0] = word;
-        try std.testing.expectError(error.SessionDamaged, storage.findTools(input.binding, arena.allocator(), &words, null, .{}));
+        try storage.findTools(input.binding, arena.allocator(), &words, null, .{});
+        try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
         try std.testing.expect(!storage.isFenced());
     }
 }

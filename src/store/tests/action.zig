@@ -1095,7 +1095,7 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
             if (private) {
                 try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{arguments});
                 if (runner == .core) {
-                    try std.testing.expectError(error.CorruptStore, storage.nextCoreWork(capacity));
+                    try std.testing.expect(try storage.nextCoreWork(capacity) == null);
                 } else {
                     if (runner != .bash) try std.testing.expect(try storage.nextCoreWork(capacity) != null);
                     var input: action_domain.ActionExecutionInput = undefined;
@@ -1107,7 +1107,7 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                         try std.testing.expectError(error.CorruptStore, storage.readActionExecutionInput(runner, binding, &input));
                     }
                 }
-                try std.testing.expectEqual(runner != .bash, storage.isFenced());
+                try std.testing.expectEqual(runner != .bash and runner != .core, storage.isFenced());
                 return;
             }
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});

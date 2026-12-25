@@ -2791,14 +2791,12 @@ pub const Store = struct {
         }, faults)).?;
     }
 
-    pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
+    pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !void {
         try @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&binding.session), faults, .{ .find_tools = .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal } });
-        return true;
     }
 
-    pub fn settleSkillTool(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
+    pub fn settleSkillTool(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !void {
         try @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&binding.session), faults, .{ .settle_skill = .{ .binding = binding, .allocator = allocator, .captured = captured } });
-        return true;
     }
 
     pub fn stopAction(self: *Store, source: ActionAttemptBinding, target: u64, faults: Faults) !@import("domain/action_stop.zig").Outcome {
@@ -4743,7 +4741,7 @@ pub const Lane = struct {
         var oracle: readiness_domain.Oracle = .{};
         defer oracle.deinit();
         oracle.queue(&access, lane.host.servedSet(), paused, capacity, lane.home());
-        try access.run();
+        try entry.finish(error{}, access.run());
         oracle.expectWork(&lane.ready, lane.surveyedWork(paused, capacity), lane.admissionGate(), capacity) catch |err| {
             oracle.report(&lane.ready, lane.admissionGate(), capacity);
             std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});

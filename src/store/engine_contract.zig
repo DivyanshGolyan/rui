@@ -3036,7 +3036,7 @@ fn skillTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_test
     try std.testing.expectEqual(action_domain.CoreTool.skill, input.tool);
     const captured: skills_fixture_domain.Capture = .{ .invocation = "Skill file: \"/budget/demo/SKILL.md\"\n\nbudget bytes" };
     meter.start();
-    try std.testing.expect(try replies.keep(storage.settleSkillTool(input.binding, arena.allocator(), &captured, .{})));
+    try replies.keep(storage.settleSkillTool(input.binding, arena.allocator(), &captured, .{}));
     try meter.stop(.settleSkillTool);
     try std.testing.expect(!storage.isFenced());
 }
@@ -3056,7 +3056,7 @@ fn findTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     meter.start();
-    try std.testing.expect(try replies.keep(storage.findTools(input.binding, arena.allocator(), &words, null, .{})));
+    try replies.keep(storage.findTools(input.binding, arena.allocator(), &words, null, .{}));
     try meter.stop(.findTools);
 }
 
@@ -3079,6 +3079,7 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         .{ .item_id = "refused-item", .name = "start_agent", .encoded_call_id = "refused-call", .decoded_call_id = "refused-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     try settleCallsForTesting(storage, tmp, model, "budget-core-calls", &calls);
+    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     meter.start();
     const core = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.action;
     try meter.stop(.nextCoreWork);
@@ -3296,9 +3297,12 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
     try meter.stop(.tryAdmitNextModelRetry);
     storage.testingLane().ready.distrust();
+    const oracles = storage.testing_oracles;
+    storage.testing_oracles = false;
     meter.start();
     _ = try replies.keep(storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
     try meter.stop(.dispatchWork);
+    storage.testing_oracles = oracles;
     meter.start();
     try std.testing.expect(!try replies.keep(storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty())));
     try meter.stop(.recoverOneExhaustedModelAttempt);

@@ -1921,7 +1921,7 @@ test "MCP discovery respects the saved protocol before and after a Host refresh"
                     defer arena.deinit();
                     var words: @import("../../find_tools_words.zig").FindTools = .{ .count = 1 };
                     words.words[0] = "chronometer";
-                    try std.testing.expect(try storage.findTools(find.binding, arena.allocator(), &words, null, .{}));
+                    try storage.findTools(find.binding, arena.allocator(), &words, null, .{});
                     const persistent = std.mem.eql(u8, effort, "persistent");
                     const saved = (try store_core.readSessionForTesting(&storage, session.slice())).?;
                     for ([_]u64{ saved.tool_set_id, saved.loaded_tool_set_id orelse saved.tool_set_id }) |set| {

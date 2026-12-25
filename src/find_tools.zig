@@ -41,5 +41,5 @@ pub fn writeReload(out: *std.Io.Writer, asked: []const relist.Asked) !void {
 pub fn settle(store: *storage.Store, input: *const storage.CoreActionInput, call: *const Call, report: ?[]const u8, arena: std.mem.Allocator, faults: storage.Faults) !void {
     var words = call.words;
     words.report = report;
-    _ = try store.findTools(input.binding, arena, &words, call.refusal, faults);
+    try store.findTools(input.binding, arena, &words, call.refusal, faults);
 }
