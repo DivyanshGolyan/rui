@@ -771,6 +771,17 @@ const TestText = struct {
     }
 };
 
+test "the widest tool name reaches the bound of a tool name and a reported tool" {
+    const name: [tool_name.max_bytes]u8 = @splat('n');
+    var buffer: [ReportedTool.max_json_bytes]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    try (ToolName{ .name = &name }).writeJson(&out);
+    try std.testing.expectEqual(ToolName.max_json_bytes, out.end);
+    out = std.Io.Writer.fixed(&buffer);
+    try (ReportedTool{ .name = &name }).writeJson(&out);
+    try std.testing.expectEqual(ReportedTool.max_json_bytes, out.end);
+}
+
 test "CM-84 report lists put a comma between rows, none before a list's first row, and none before revision contents" {
     const execution: session_report.Execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 };
     const recent: session_report.Row = .{ .recent_messages = .{ .turn = 1, .message = "m", .outcome = "o" } };

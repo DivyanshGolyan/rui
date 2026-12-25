@@ -393,7 +393,7 @@ AssertionError
     def test_ci_40_logic_core_replay_uses_its_owner_for_each_reporting_binary(self):
         graph = prepush.tree_graph()
         cases = (
-            ("src/host_reply.zig", "host_reply.test.every reply renders its exact worst-case bound from the shape it writes",
+            ("src/host_reply.zig", "host_reply.test.the widest activity page renders at exactly its bound",
              ("test-logic_tests", "unit-native-tests", ""), "test-logic-only"),
             ("src/HostDiagnostics.zig", "HostDiagnostics.test.startup diagnostics rotate before growth, repair tails and retain failures",
              ("unit-native-tests", ""), "test-native"),

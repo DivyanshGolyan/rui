@@ -2751,7 +2751,6 @@ pub const activity_search_request = struct {
     pub const tail = .{"}"};
     pub const all = head ++ kinds ++ before_position ++ before_ordinal ++ limit ++ tail;
 };
-pub const max_activity_search_request_bytes = shapeBytes(activity_search_request.all);
 pub const activity_page_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"activity_page\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"end\":", Hole.optional_id, ",\"position\":\"", Hole.decimal, "\",\"ordinal\":", Hole.optional_id, ",\"direction\":\"", Hole{ .tag = @FieldType(ActivityPage, "direction") }, "\",\"kinds\":", Hole{ .tag_set = ActivityItem.Kind }, ",\"limit\":\"", Hole.decimal, "\"" };
     pub const view = .{ ",\"view\":\"", Hole{ .tag = ActivityPage.View }, "\"" };
@@ -2955,7 +2954,6 @@ pub const configure_request = struct {
     pub const require_model = .{",\"require_model\":true"};
     pub const preset = .{ ",\"preset\":", Hole{ .string = max_preset_name_bytes } };
     pub const tail = .{"}"};
-    pub const max_metadata_bytes = shapeBytes(head ++ reload_skills ++ require_model ++ preset ++ tail);
 };
 pub const message_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"message\",\"store\":", store_hole, ",\"key\":", key_hole, ",\"session\":", session_hole };
@@ -2967,34 +2965,12 @@ pub const message_request = struct {
     pub const tail = .{"}"};
 };
 
-pub const max_session_stop_request_bytes = command_spec.spec(.session_stop).Request.maxBytes(Protocol).?;
-pub const max_session_archive_request_bytes = command_spec.spec(.session_archive).Request.maxBytes(Protocol).?;
-pub const max_session_pin_request_bytes = command_spec.spec(.session_pin).Request.maxBytes(Protocol).?;
-pub const max_model_interruption_request_bytes = command_spec.spec(.model_interruption).Request.maxBytes(Protocol).?;
-pub const max_permission_decision_request_bytes = command_spec.spec(.permission_decision).Request.maxBytes(Protocol).?;
-pub const max_action_background_request_bytes = command_spec.spec(.action_background).Request.maxBytes(Protocol).?;
-pub const max_control_request_bytes = blk: {
-    var bytes: usize = 0;
-    for (std.meta.tags(CommandKind)) |kind| {
-        const facts = command_spec.spec(kind);
-        if (facts.is_control) bytes = @max(bytes, facts.Request.maxBytes(Protocol).?);
-    }
-    break :blk bytes;
-};
-pub const max_observe_command_request_bytes = shapeBytes(observe_command_request.all);
 pub const max_host_info_request_bytes = shapeBytes(host_info_request);
 pub const max_host_stop_request_bytes = @max(shapeBytes(host_stop_request), shapeBytes(host_drain_request));
 pub const max_host_pause_request_bytes = shapeBytes(host_pause_request);
-pub const max_model_list_request_bytes = maxShapeBytes(.{ model_list_request, model_snapshot_request, model_refresh_request, model_observe_request, model_resolve_request });
 pub const max_tools_reload_request_bytes = tools_reload_request.max_bytes;
 pub const max_tools_status_request_bytes = shapeBytes(tools_status_request);
-pub const max_read_result_request_bytes = shapeBytes(read_result_request);
 pub const max_inspect_session_request_bytes = inspect_session_request.max_bytes;
-pub const max_list_sessions_request_bytes = shapeBytes(list_sessions_request.all);
-pub const max_read_action_arguments_request_bytes = shapeBytes(read_action_arguments_request);
-pub const max_read_action_call_id_request_bytes = shapeBytes(read_action_call_id_request);
-pub const max_activity_page_request_bytes = shapeBytes(activity_page_request.all);
-pub const max_activity_content_request_bytes = shapeBytes(activity_content_request.all);
 pub const max_session_search_request_bytes = maxShapeBytes(.{ session_search_request.all, session_search_request.head ++ session_search_request.continuation });
 pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, diagnostics_request.max_bytes, max_session_search_request_bytes, maxShapeBytes(.{
     observe_command_request.all,     host_info_request,                 host_stop_request,
@@ -3367,6 +3343,10 @@ pub const host_stop_ack = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"ho
 pub const host_drain_reply = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"host_stop_reply\",\"status\":\"draining\",\"until_unix_ms\":\"", Hole.decimal, "\"}" };
 pub const host_pause_reply = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"host_pause_reply\",\"paused\":", Hole.boolean, "}" };
 pub const max_response_bytes = @max(@max(max_mutation_response_bytes, max_host_info_response_bytes), @max(@max(host_stop_ack.len, shapeBytes(host_drain_reply)), shapeBytes(host_pause_reply)));
+comptime {
+    std.debug.assert(configuration_reply.max_bytes <= max_response_bytes);
+    std.debug.assert(message_reply.max_bytes <= max_response_bytes);
+}
 
 pub const max_diagnostic_buffer_bytes = blk: {
     var bytes: usize = max_control_error_response_bytes;
@@ -3519,6 +3499,69 @@ test "Request Store borrow remains in its active union payload" {
             try std.testing.expectEqualStrings("y", borrowed);
         },
     };
+}
+
+test "every JSON hole renders its widest value at exactly its bound" {
+    const Choice = enum { no, longest };
+    const max = std.math.maxInt(u64);
+    const nested: WorkInterruptJson = .{ .turn = max, .operation = max };
+    const rows = .{
+        .{ Hole.boolean, false },
+        .{ Hole.decimal, @as(u64, max) },
+        .{ Hole.optional_id, @as(?u64, max) },
+        .{ Hole{ .tag = Choice }, Choice.longest },
+        .{ Hole{ .optional_tag = Choice }, @as(?Choice, .longest) },
+        .{ Hole{ .tag_set = Choice }, std.enums.EnumSet(Choice).full },
+        .{ Hole{ .string = 3 }, "\x01\x01\x01" },
+        .{ Hole{ .optional_string = 3 }, @as(?[]const u8, "\x01\x01\x01") },
+        .{ Hole{ .text = 3 }, "abc" },
+        .{ Hole{ .hex = 2 }, [2]u8{ 0xff, 0xff } },
+        .{ Hole{ .json = WorkInterruptJson }, nested },
+        .{ Hole{ .optional_json = WorkInterruptJson }, @as(?WorkInterruptJson, nested) },
+    };
+    comptime for (std.meta.tags(std.meta.Tag(Hole))) |kind| {
+        for (rows) |row| {
+            if (row[0] == kind) break;
+        } else @compileError("no widest value for JSON hole " ++ @tagName(kind));
+    };
+    inline for (rows) |row| {
+        var buffer: [256]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        try writeShape(&out, .{row[0]}, .{row[1]});
+        try std.testing.expectEqual(comptime Hole.maxBytes(row[0]), out.end);
+    }
+}
+
+fn expectWidest(value: anytype) !void {
+    const T = @TypeOf(value);
+    var buffer: [T.max_json_bytes]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try value.writeJson(&out);
+    try std.testing.expectEqual(T.max_json_bytes, out.end);
+}
+
+test "tool lines, hosted actions and left-out lists fit their hand-written bounds" {
+    const max = std.math.maxInt(u64);
+    var line: ToolLine = .{ .link = .{ .at = 1, .peer = .{ .session = .{}, .label = .{} } } };
+    try line.words.set(&@as([max_tool_description_bytes]u8, @splat(1)));
+    try line.link.?.peer.session.set(&@as([max_session_bytes]u8, @splat(1)));
+    try line.link.?.peer.label.set(&@as([max_label_bytes]u8, @splat(1)));
+    try expectWidest(ToolLineJson{ .value = line });
+
+    const text: content_value.Reference = .{ .length = max, .digest = @splat(0xff) };
+    const Action = @import("hosted_action.zig").HostedAction;
+    var longest = std.meta.tags(Action)[0];
+    for (std.meta.tags(Action)) |kind| if (@tagName(kind).len > @tagName(longest).len) {
+        longest = kind;
+    };
+    var hosted: ActivityItem.HostedAction = .{ .kind = longest, .targets_total = max, .pattern = .{ .text = text } };
+    while (hosted.targets.len < HostedActionJson.max_served) try hosted.targets.append(.{ .text = text });
+    try expectWidest(HostedActionJson{ .value = hosted });
+
+    const references: [session_list_page_size]change_ring.Id = @splat(@splat('z'));
+    var buffer: [LeftOutJson.max_json_bytes]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try (LeftOutJson{ .references = &references }).writeJson(&out);
 }
 
 test "fixed JSON buffers preserve control bytes and enforce capacity" {
