@@ -33,9 +33,7 @@ pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, sessi
     held.wake = try DispatchWake.init();
     held.unit = try allocator.create(Unit);
     held.unit.init(lane);
-    const noticed = lane.mail_notice.load(.acquire);
-    held.unit.attach(held.wake.sender());
-    lane.mail_notice.store(noticed, .release);
+    lane.attachUnnoticed(held.unit, held.wake.sender());
     defer if (lane.snapshotHeld()) {
         for (&driven) |*slot| if (slot.* == null) {
             slot.* = held;

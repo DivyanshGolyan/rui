@@ -5267,6 +5267,12 @@ pub const Lane = struct {
         inbox.stopping = false;
     }
 
+    pub fn attachUnnoticed(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) void {
+        const noticed = lane.mail_notice.load(.acquire);
+        unit.attach(wake);
+        lane.mail_notice.store(noticed, .release);
+    }
+
     pub fn detach(lane: *Lane) void {
         const inbox = &lane.inbox;
         lane.awaitAnswers();
