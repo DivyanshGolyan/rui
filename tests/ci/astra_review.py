@@ -29,13 +29,16 @@ def review(number, rui, run, out):
     run(["git", "worktree", "add", "-q", "--detach", str(tree), head])
     receipt = json.loads(run([rui, "session", "start", "--model", MODEL, "--tools", TOOLS,
                               "--label", f"Review PR #{number}"],
-                             input=f"Review PR #{number}. Follow .claude/agents/pr-reviewer.md.", cwd=tree))
+                             input=f"Review PR #{number}. Follow .claude/agents/pr-reviewer.md. Work alone: start no other chats.", cwd=tree))
     session, key = receipt["context"]["session"], receipt["context"]["key"]
     try:
         run([rui, "request", "wait", key, "--timeout-seconds", str(WAIT_SECONDS)])
-        print(run([rui, "request", "read-result", key]), file=out, flush=True)
-    except (subprocess.CalledProcessError, KeyboardInterrupt) as error:
-        raise RuntimeError(f"The result was not read, so {session} stays active and {tree} stays in place. "
+        answer = run([rui, "request", "read-result", key])
+        print(answer, file=out, flush=True)
+        if "Verdict:" not in answer:
+            raise ValueError("the answer has no verdict")
+    except (subprocess.CalledProcessError, ValueError, KeyboardInterrupt) as error:
+        raise RuntimeError(f"The review did not finish, so {session} stays active and {tree} stays in place. "
                            f"Request key {key}: {error}") from error
     run([rui, "session", "archive", "--session", session])
     run(["git", "worktree", "remove", "--force", str(tree)])
