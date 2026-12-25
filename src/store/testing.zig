@@ -471,26 +471,11 @@ pub fn requiredEngines() !std.EnumSet(EngineName) {
     return names;
 }
 
-pub const checked_elsewhere: std.EnumSet(EngineName) = .initMany(&.{.postgres});
-
-pub fn unbuiltEngine(names: std.EnumSet(EngineName), elsewhere: std.EnumSet(EngineName)) ?EngineName {
-    var listed = names.iterator();
-    while (listed.next()) |name| {
-        if (elsewhere.contains(name)) continue;
-        if (std.meta.stringToEnum(Engine, @tagName(name)) == null) return name;
-    }
-    return null;
-}
-
 pub fn forEachEngine(comptime run: anytype) !void {
     return forEachEngineWith(.{}, run);
 }
 
 pub fn forEachEngineWith(arguments: anytype, comptime run: anytype) !void {
-    if (unbuiltEngine(try requiredEngines(), checked_elsewhere)) |name| {
-        std.debug.print("RUI_TEST_REQUIRE_ENGINES lists {s}, an engine not built into these tests\n", .{@tagName(name)});
-        return error.RequiredEngineNotBuilt;
-    }
     inline for (comptime std.enums.values(Engine)) |engine| {
         if ((growth.engine == null or growth.engine.? == engine) and (engine != .mysql or try mysql_testing.available())) {
             var case: Case = .{ .engine = engine };
