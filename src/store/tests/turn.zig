@@ -203,9 +203,12 @@ test "INS-22 the step to format 99 moves a saved failure line into the message, 
                 .{ .turn = 4, .message = "provider_http_400: truncated", .cut = true },
                 .{ .turn = 5, .message = "…", .cut = false },
             };
-            for (reports) |report| {
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND outcome_report->>'$.message'=?2 AND (outcome_report->>'$.message_cut' IS NOT NULL)=?3 " ++
-                    "AND outcome_report->>'$.code' IS NULL AND outcome_report->>'$.code_cut' IS NULL", .{ report.turn, report.message, @as(u64, @intFromBool(report.cut)) }));
+            for (reports) |expected| {
+                const saved = try store_testing.queryText(failure_report.json.max_bytes, &storage, "SELECT outcome_report FROM turn WHERE turn_id=?1", .{expected.turn});
+                const report = failure_report.json.decode(saved.slice()).?;
+                try std.testing.expectEqualStrings("", report.code.text.slice());
+                try std.testing.expectEqualStrings(expected.message, report.message.text.slice());
+                try std.testing.expectEqual([2]bool{ false, expected.cut }, [2]bool{ report.code.cut, report.message.cut });
             }
             try std.testing.expectEqual(@as(u64, reports.len), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_report IS NOT NULL", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_content_id IS NOT NULL", .{}));
