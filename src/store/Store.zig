@@ -2179,7 +2179,7 @@ pub const Store = struct {
         }
     };
 
-    pub const TurnRequest = enum { model, bash, core, action, retry };
+    pub const TurnRequest = enum { message, open_turn_message, tool_continuation, bash, core, action, retry };
     pub const TurnOrder = struct { lanes: [store_slice.max_count]u8 = undefined, len: u8 = 0 };
 
     fn turnLane(self: *Store, request: TurnRequest) *Lane {
@@ -4811,10 +4811,11 @@ pub const Lane = struct {
         return lane.host.lossOf().redo.stateFor(RecoveryGate.bit(lane.index)) == .recovering;
     }
 
-    pub fn eligible(lane: *const Lane, request: Store.TurnRequest) bool {
+    pub fn eligible(lane: *Lane, request: Store.TurnRequest) bool {
         if (!lane.ready.trusted() or !lane.current()) return true;
+        var one: [1]ready_set.Pick = undefined;
         return switch (request) {
-            .model => lane.ready.modelsReady() != 0,
+            inline .message, .open_turn_message, .tool_continuation => |kind| lane.ready.oldestModels(lane.admissionGate(), @field(model_admission_domain.ModelAdmissionKind, @tagName(kind)), &one).len != 0,
             .bash => lane.ready.actionsReady(.bash) != 0,
             .core, .action => lane.ready.coreWorkReady(),
             .retry => true,
@@ -6563,14 +6564,14 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
 }
 
 const TurnWant = struct {
-    model: bool,
+    message: bool,
     bash: bool,
     core: bool,
     action: bool,
     retry: bool,
 
-    fn expect(want: TurnWant, lane: *const Lane) !void {
-        try std.testing.expectEqual(want.model, lane.eligible(.model));
+    fn expect(want: TurnWant, lane: *Lane) !void {
+        try std.testing.expectEqual(want.message, lane.eligible(.message));
         try std.testing.expectEqual(want.bash, lane.eligible(.bash));
         try std.testing.expectEqual(want.core, lane.eligible(.core));
         try std.testing.expectEqual(want.action, lane.eligible(.action));
@@ -6619,13 +6620,13 @@ test "L1 W2a eligible answers each request from a trusted and current lane's rea
     const lane = storage.bind();
     const session: change_ring.Id = "w2aone".*;
     const cases = [_]struct { row: ?ready_set.Readiness, want: TurnWant }{
-        .{ .row = null, .want = .{ .model = false, .bash = false, .core = false, .action = false, .retry = true } },
-        .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .model = true, .bash = false, .core = false, .action = false, .retry = true } },
-        .{ .row = turnRow(.bash), .want = .{ .model = false, .bash = true, .core = false, .action = false, .retry = true } },
-        .{ .row = turnRow(.core), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = turnRow(.local), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = turnRow(.mcp), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = .{ .provider = 0, .declined = 1 }, .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = null, .want = .{ .message = false, .bash = false, .core = false, .action = false, .retry = true } },
+        .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .message = true, .bash = false, .core = false, .action = false, .retry = true } },
+        .{ .row = turnRow(.bash), .want = .{ .message = false, .bash = true, .core = false, .action = false, .retry = true } },
+        .{ .row = turnRow(.core), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = turnRow(.local), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = turnRow(.mcp), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = .{ .provider = 0, .declined = 1 }, .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
     };
     for (cases) |case| {
         lane.ready.through = lane.recorded;
@@ -6642,7 +6643,7 @@ test "L1 W2a an untrusted or stale lane is eligible for every request" {
     const lane = storage.bind();
     defer lane.ready.deinit();
     const session: change_ring.Id = "w2atwo".*;
-    const all: TurnWant = .{ .model = true, .bash = true, .core = true, .action = true, .retry = true };
+    const all: TurnWant = .{ .message = true, .bash = true, .core = true, .action = true, .retry = true };
     try lane.ready.set.apply(std.testing.allocator, session, turnRow(.bash));
     try all.expect(lane);
     lane.ready.through = lane.recorded;

@@ -246,7 +246,9 @@ pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admissio
         .idle => {
             const width = @min(out.len, Store.AdmissionUnit.limit);
             try surveyStale(allocator, storage, false, .fromFree(width, true));
-            const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else try storage.pickTurn(.model);
+            const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else try storage.pickTurn(switch (kind) {
+                inline else => |tag| @field(Store.TurnRequest, @tagName(tag)),
+            });
             var fallback = false;
             const count = admitted: {
                 var borrowed: Borrowed = undefined;
