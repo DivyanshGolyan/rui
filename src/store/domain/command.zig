@@ -28,6 +28,7 @@ const mutation_answer = @import("../../mutation_answer.zig");
 const configuration_admission = @import("../../configuration_admission.zig");
 const provider_name = @import("../../provider_name.zig");
 const provider_route = @import("../../provider_route.zig");
+const model_capability = @import("../../model_capability.zig");
 const session_pin = @import("../../session_pin.zig");
 const session_archive = @import("../../session_archive.zig");
 const archive_membership = @import("archive_membership.zig");
@@ -227,7 +228,7 @@ fn replayedReceipt(row: *const creation_receipt_read.Row, out: *command_reply.Cr
     try configuration_domain.receiptNames(row.tools, row.tools_count, &out.tools);
     try configuration_domain.receiptNames(row.loaded_tools, row.loaded_count, &out.loaded_tools);
     out.permission_mode = try configuration_domain.permissionMode(row.permission_mode);
-    out.compaction_trigger = row.compaction_trigger orelse 115200;
+    out.compaction_trigger = row.compaction_trigger orelse model_capability.default_compaction_trigger;
 }
 
 fn admitPerson(
