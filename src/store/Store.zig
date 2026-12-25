@@ -5628,7 +5628,7 @@ pub const Lane = struct {
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
     hand_edits: readiness_domain.HandEdits = .{},
-    entry_owes: if (@import("builtin").is_test) Owes else void = if (@import("builtin").is_test) .nothing else {},
+    entry_owes: if (@import("builtin").is_test) Owes else void = if (@import("builtin").is_test) .free else {},
     entered: if (@import("builtin").is_test) Entered else void = if (@import("builtin").is_test) .{} else {},
     proof: Proof = .{},
     recorded: u64 = 0,
@@ -6424,7 +6424,7 @@ pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     };
 }
 
-const Owes = enum { nothing, answer, answered };
+const Owes = enum { free, nothing, answer, answered };
 
 pub const Entered = struct { points: std.EnumSet(EntryPoint) = .empty, transition: bool = false };
 
@@ -6541,6 +6541,7 @@ pub const Entry = struct {
 
     pub fn release(self: Entry) void {
         if (@import("builtin").is_test and self.lane.entry_owes == .answer) @panic("an entry read the Store and was released without finishing or leaving");
+        if (@import("builtin").is_test) self.lane.entry_owes = .free;
         self.lane.engine.releaseEntry();
         self.lane.releaseScratch();
         const reruns = self.lane.unit == null and self.lane.engine == .mysql and self.lane.engine.mysql.defersFence();
@@ -6585,9 +6586,7 @@ pub fn enter(lane: *Lane, point: EntryPoint, trace: EntryTrace) error{StoreFence
 }
 
 pub fn enterTransition(comptime T: type, lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
-    comptime {
-        _ = T.round_budget;
-    }
+    comptime transition.check(T);
     const entry = try enterAs(lane, .answer, trace);
     if (@import("builtin").is_test) lane.entered.transition = true;
     return entry;
@@ -6600,6 +6599,7 @@ pub fn enterFixture(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
 
 fn enterAs(lane: *Lane, owes: Owes, trace: EntryTrace) error{StoreFenced}!Entry {
     const self = lane.host;
+    if (@import("builtin").is_test and lane.entry_owes != .free) @panic("a lane was entered again before its last entry was released");
     if (self.isFenced() or !write_batch.admits(lane.shard.batch) or lane.loss.rewind_pending or (self.queue().groupedForTesting() and lane.redoPending())) return error.StoreFenced;
     if (!lane.available()) return error.StoreFenced;
     lane.shard.touched = .{};

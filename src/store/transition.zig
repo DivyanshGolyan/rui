@@ -382,7 +382,7 @@ fn Core(comptime R: type, comptime commit: Commit, comptime Guards: type, compti
     };
 }
 
-fn check(comptime T: type) void {
+pub fn check(comptime T: type) void {
     const commits: comptime_int = @intFromBool(T.commit != .none);
     if (T.round_budget != round_order.budget(&T.rounds.kinds, T.commit)) @compileError(std.fmt.comptimePrint(
         "{s}.round_budget is {d}, but it declares {d} .always rounds and {d} commit",

@@ -820,7 +820,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.lane.engine.batches() and a.failure == null)
                 for (a.slotsOf()[0..a.queued]) |*entry| entry.borrowed.check();
             if (a.queued != 0 and a.failure == null) {
-                a.lane.owesAnswer();
                 if (@import("builtin").is_test) a.lane.host.testingAccessPasses().* += 1;
                 a.sendMessage();
             }
@@ -1581,6 +1580,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (@import("builtin").is_test) _ = @import("work_meter.zig").Inventory(S.text);
             if (comptime path == .loop and !@import("builtin").is_test) if (comptime rsql.loopError(S)) |message| @compileError(message);
             if (comptime S.kind == .write) a.checkOwners(S, args);
+            a.lane.owesAnswer();
             a.ensureOpen();
             if (a.failure != null) return false;
             const one = @TypeOf(args.*) != S.Args;
