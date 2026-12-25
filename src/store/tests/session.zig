@@ -453,7 +453,7 @@ test "L1 a Host-wide write on a lane other than lane 0 fences the Host and saves
             const entries = [_]model_catalog.Entry{.{ .id = "host-wide-lane", .context_window = 1, .efforts = .{}, .provider = "openai" }};
             const save = struct {
                 fn run(lane: *store_core.Lane, saved: []const model_catalog.Entry) !void {
-                    return transition.applyFixture(lane, model_facts_domain.Save, .{ .entries = saved, .etag = @as(?[]const u8, "\"lane\"") }, .{});
+                    return transition.apply(lane, model_facts_domain.Save, .{ .entries = saved, .etag = @as(?[]const u8, "\"lane\"") }, .{});
                 }
             }.run;
             try std.testing.expectError(error.HostOutsideLane, storage.queue().write(save, &storage.lanes()[1], .{entries[0..]}));

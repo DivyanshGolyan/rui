@@ -751,7 +751,7 @@ fn planTrips(case: *store_testing.Case) !void {
     defer seed.close();
     const storage = &seed.storage;
     const before = RoundMeter.QueryShape.snapshot(storage);
-    _ = try transition.applyFixture(storage.testingLane(), TestingDating, .{ .session = &seed.sessions[0], .revision = 1, .finish = .commit }, .{});
+    _ = try transition.apply(storage.testingLane(), TestingDating, .{ .session = &seed.sessions[0], .revision = 1, .finish = .commit }, .{});
     const scalar = RoundMeter.QueryShape.snapshot(storage).since(before);
     var inputs: [transition.cohort_max]T.Input = undefined;
     for (&inputs, seed.sessions[0..inputs.len]) |*input, session| input.* = .{ .session = session };
@@ -1219,7 +1219,7 @@ const TestingFollow = struct {
     }
 
     fn held(lane: *store_core.Lane, session: []const u8, follows: bool) !Result {
-        return transition.applyFixture(lane, TestingFollow, .{ .session = session, .follow = follows }, .{});
+        return transition.apply(lane, TestingFollow, .{ .session = session, .follow = follows }, .{});
     }
 };
 
@@ -1344,7 +1344,7 @@ fn sh103_a_transition_s_commit_lands_its_writes(case: *store_testing.Case) !void
     const session = try configureTestSession(&storage, "transition-commit");
     const before: TestingDatingState = try .of(&storage);
     const rounds = storage.testing_content_work.rounds;
-    const result = try transition.applyFixture(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
+    const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
     try std.testing.expectEqual(TestingDating.Result{ .committed = before.next_position }, result);
     if (!case.rerun) try std.testing.expectEqual(rounds + 2, storage.testing_content_work.rounds);
     const after: TestingDatingState = try .of(&storage);
@@ -1361,7 +1361,7 @@ fn sh103_a_transition_that_ends_done_leaves_nothing(case: *store_testing.Case) !
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-done");
     const before: TestingDatingState = try .of(&storage);
-    const result = try transition.applyFixture(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .done }, .{});
+    const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .done }, .{});
     try std.testing.expectEqual(TestingDating.Result.done, result);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     try std.testing.expect(!storage.isFenced());
@@ -1375,7 +1375,7 @@ fn sh103_a_transition_s_declined_guard_answers_declined(case: *store_testing.Cas
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-declined");
     const before: TestingDatingState = try .of(&storage);
-    const result = try transition.applyFixture(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 99, .finish = .commit }, .{});
+    const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 99, .finish = .commit }, .{});
     try std.testing.expectEqual(TestingDating.Result.declined, result);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     try std.testing.expect(!storage.isFenced());
@@ -1390,14 +1390,14 @@ fn sh103_a_transition_s_failure_hook_runs_when(case: *store_testing.Case) !void 
     const session = try configureTestSession(&storage, "transition-failing");
     const before: TestingDatingState = try .of(&storage);
     var failed = false;
-    try std.testing.expectError(error.TestingGuard, transition.applyFixture(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 99, .fail_step = false, .failed = &failed }, .{}));
+    try std.testing.expectError(error.TestingGuard, transition.apply(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 99, .fail_step = false, .failed = &failed }, .{}));
     try std.testing.expect(failed);
     failed = false;
-    try std.testing.expectError(error.TestingStep, transition.applyFixture(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = true, .failed = &failed }, .{}));
+    try std.testing.expectError(error.TestingStep, transition.apply(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = true, .failed = &failed }, .{}));
     try std.testing.expect(failed);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     failed = false;
-    try transition.applyFixture(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = false, .failed = &failed }, .{});
+    try transition.apply(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = false, .failed = &failed }, .{});
     try std.testing.expect(!failed);
     try std.testing.expect(!storage.isFenced());
 }
@@ -1410,7 +1410,7 @@ fn sh103_a_transition_s_guard_that_it_does(case: *store_testing.Case) !void {
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-guard");
     const before: TestingDatingState = try .of(&storage);
-    try std.testing.expectError(error.TestingGuard, transition.applyFixture(storage.testingLane(), TestingBegin, .{ .lane = storage.testingLane(), .session = session.slice(), .revision = 99 }, .{}));
+    try std.testing.expectError(error.TestingGuard, transition.apply(storage.testingLane(), TestingBegin, .{ .lane = storage.testingLane(), .session = session.slice(), .revision = 99 }, .{}));
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
     try std.testing.expect(!storage.isFenced());
@@ -1789,9 +1789,9 @@ fn sh105_a_transition_s_round_names_the_failed(case: *store_testing.Case) !void 
         try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         const session = try configureTestSession(&storage, "transition-named");
-        try transition.applyFixture(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{});
+        try transition.apply(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{});
         try store_testing.failReadsOf(&storage, failing[0]);
-        try std.testing.expectError(failing[1], transition.applyFixture(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{}));
+        try std.testing.expectError(failing[1], transition.apply(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{}));
         try std.testing.expect(!storage.isFenced());
     }
 }
@@ -1858,7 +1858,7 @@ fn sh106_a_transition_with_a_wide_pass_steps(case: *store_testing.Case) !void {
     inline for (.{ transition.Pass.wide, transition.Pass.ordinary }, &passes) |width, *taken| {
         const before = RoundMeter.QueryShape.snapshot(&storage);
         const rounds = storage.testing_content_work.rounds;
-        try transition.applyFixture(storage.testingLane(), TestingPassWidth(width), .{}, .{});
+        try transition.apply(storage.testingLane(), TestingPassWidth(width), .{}, .{});
         taken.* = RoundMeter.QueryShape.snapshot(&storage).since(before).access_passes;
         if (!case.rerun) try std.testing.expectEqual(rounds + (if (width == .wide) 1 else 2), storage.testing_content_work.rounds);
     }
@@ -1876,9 +1876,9 @@ fn sh106_a_step_sees_its_transaction_open_once(case: *store_testing.Case) !void 
     const session = try configureTestSession(&storage, "transition-open");
     const taken = try store_testing.queryU64(&storage, "SELECT min(content_id) FROM content", .{});
     const input: TestingTransactionOpen(.inside).Input = .{ .session = session.slice(), .taken = taken };
-    try std.testing.expectEqual([3]bool{ false, true, true }, try transition.applyFixture(storage.testingLane(), TestingTransactionOpen(.inside), input, .{}));
-    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.applyFixture(storage.testingLane(), TestingTransactionOpen(.outside), input, .{}));
-    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.applyFixture(storage.testingLane(), TestingTransactionOpen(.failed), input, .{}));
+    try std.testing.expectEqual([3]bool{ false, true, true }, try transition.apply(storage.testingLane(), TestingTransactionOpen(.inside), input, .{}));
+    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.apply(storage.testingLane(), TestingTransactionOpen(.outside), input, .{}));
+    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.apply(storage.testingLane(), TestingTransactionOpen(.failed), input, .{}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -1891,7 +1891,7 @@ fn sh106_a_transition_s_paged_round_runs_again(case: *store_testing.Case) !void 
     for ([_][]const u8{ "pages-a", "pages-b", "pages-c" }) |key| _ = try configureTestSession(&storage, key);
     const sessions = try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{});
     const rounds = storage.testing_content_work.rounds;
-    try std.testing.expectEqual(sessions, try transition.applyFixture(storage.testingLane(), TestingSessionPages, .{}, .{}));
+    try std.testing.expectEqual(sessions, try transition.apply(storage.testingLane(), TestingSessionPages, .{}, .{}));
     try std.testing.expectEqual(rounds + sessions + 1, storage.testing_content_work.rounds);
 }
 
@@ -1921,7 +1921,7 @@ fn sh106_a_transition_s_rounds_before_begin_read(case: *store_testing.Case) !voi
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-begin");
-    const open = try transition.applyFixture(storage.testingLane(), TestingBegin, .{ .lane = storage.testingLane(), .session = session.slice(), .revision = 1 }, .{});
+    const open = try transition.apply(storage.testingLane(), TestingBegin, .{ .lane = storage.testingLane(), .session = session.slice(), .revision = 1 }, .{});
     try std.testing.expectEqual([2]bool{ false, true }, open);
     try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
 }
@@ -3787,7 +3787,7 @@ fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case, 
     const session = try configureTestSession(&storage, "transition-refused-commit");
     const before: TestingDatingState = try .of(&storage);
     store_testing.failCommits(&storage, true);
-    const result = transition.applyFixture(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
+    const result = transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
     store_testing.failCommits(&storage, false);
     try std.testing.expectError(error.SqliteExecFailed, result);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
@@ -3930,11 +3930,11 @@ fn sh206_a_key_list_read_answers_each_listed_key_that_has_a_row(case: *store_tes
     const second = try configureTestSession(&storage, "keyed-second");
     var json: [128]u8 = undefined;
     const keys = try std.fmt.bufPrint(&json, "[[7,\"{s}\"],[5,\"nosuch\"],[3,\"{s}\"]]", .{ second.slice(), first.slice() });
-    const both = try transition.applyFixture(storage.testingLane(), TestingKeyed, .{ .keys = keys }, .{});
+    const both = try transition.apply(storage.testingLane(), TestingKeyed, .{ .keys = keys }, .{});
     try std.testing.expectEqual(@as(u16, 2), both.len);
     try std.testing.expectEqual(@as(u64, 3), both.items[0].id);
     try std.testing.expectEqual(@as(u64, 7), both.items[1].id);
-    try std.testing.expectEqual((try transition.applyFixture(storage.testingLane(), TestingKeyed, .{ .keys = "[]" }, .{})).len, 0);
+    try std.testing.expectEqual((try transition.apply(storage.testingLane(), TestingKeyed, .{ .keys = "[]" }, .{})).len, 0);
 }
 
 test "SH-206 a key-list read answers each listed key that has a row, in one statement, on every engine" {

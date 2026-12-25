@@ -3456,7 +3456,7 @@ test "store.mysql live single commit ownership loss refuses its write and fences
 }
 
 fn singleTouchHeld(lane: *store_core.Lane, id: u64) !void {
-    return transition.applyFixture(lane, LiveSingle, .{ .lane = lane, .write = .{ .touch = id } }, .{});
+    return transition.apply(lane, LiveSingle, .{ .lane = lane, .write = .{ .touch = id } }, .{});
 }
 
 test "store.mysql live lone single writes send their COMMIT in their write message, and payload lowering keeps it batched" {
@@ -4438,7 +4438,7 @@ fn raceToolSetClaims(rollback: bool) !void {
         } };
         const driver = &drivers[index];
         store_core.Lane.startBatch(unit.lane);
-        try std.testing.expect(driver.beginUnitFixture(unit.lane, &configurations[index], .{ .before_commit = rollback and index == 0 }));
+        try driver.enter(unit.lane, &configurations[index], .{ .before_commit = rollback and index == 0 });
         while (true) {
             try std.testing.expect(!driver.settled());
             if (driver.waiting == .round and driver.waiting.round == .tool_claims) break;
@@ -5170,7 +5170,7 @@ test "store.mysql Activity loans return page, search, part metadata and bytes th
     var selected: parts.Reading = .{ .session = session.slice(), .owner = reader.owner, .target = .{ .part = .{ .ordinal = 1, .start = 0 } } };
     try publicLoan(&unit, .snapshot, .{ .parts = &selected });
     var bytes: [6]u8 = undefined;
-    try publicLoan(&unit, .read, .{ .raw = .{ .id = selected.target.part.stored.content_id, .start = 0, .into = &bytes, .point = .readOwnedContent } });
+    try publicLoan(&unit, .read, .{ .raw = .{ .id = selected.target.part.stored.content_id, .start = 0, .into = &bytes } });
     try std.testing.expectEqualStrings("needle", &bytes);
     selected.target.part.start = bytes.len + 1;
     try std.testing.expectError(error.RangeOutOfBounds, publicLoan(&unit, .snapshot, .{ .parts = &selected }));

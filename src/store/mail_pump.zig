@@ -1,5 +1,4 @@
 const std = @import("std");
-const capture = @import("domain/mail_capture.zig");
 const core = @import("Store.zig");
 const Store = core.Store;
 const Lane = core.Lane;
@@ -90,7 +89,7 @@ fn forHost(db: *Store, original: anytype) @TypeOf(original) {
 }
 
 fn configureHeld(lane: *Lane, input: commands.Configure.Input, faults: core.Faults) !commands.Configure.Result {
-    return transition.apply(lane, .configure, commands.Configure, forHost(lane.host, input), faults);
+    return transition.apply(lane, commands.Configure, forHost(lane.host, input), faults);
 }
 
 fn submitMessage(db: *Store, dispatch: Store.MessageDispatch, input: commands.SubmitMessage.Input, faults: core.Faults) !void {
@@ -98,11 +97,11 @@ fn submitMessage(db: *Store, dispatch: Store.MessageDispatch, input: commands.Su
 }
 
 fn submitMessageWithModelHeld(lane: *Lane, input: commands.SubmitMessage.Input, faults: core.Faults) !commands.SubmitMessage.Result {
-    return transition.apply(lane, .submitMessageWithModel, commands.SubmitMessage, forHost(lane.host, input), faults);
+    return transition.apply(lane, commands.SubmitMessage, forHost(lane.host, input), faults);
 }
 
 fn startAgentHeld(lane: *Lane, input: commands.StartAgent.Input, faults: core.Faults) !commands.StartAgent.Result {
-    return transition.apply(lane, .startAgent, commands.StartAgent, forHost(lane.host, input), faults);
+    return transition.apply(lane, commands.StartAgent, forHost(lane.host, input), faults);
 }
 
 fn makeBirth(db: *Store, comptime T: type, pending: Submission, input: T.Input, faults: core.Faults) mail_round.Birth {
@@ -201,17 +200,6 @@ pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: 
     meter.start();
     try db.queue().run(mail_round.mailPreflightHeld, db.bindTo(&keys[0].target), .{ &keys, scratch, &preview, &bindings, arena.allocator() });
     try meter.stop(.mailPreflight);
-    var input: capture.Input = .{ .io = db.io, .files = undefined, .source = .{ .held = pair.to } };
-    input.start(&pair.to.ref);
-    defer input.deinit();
-    var prepare: capture.Prepare = .{ .input = &input };
-    var run: transition.Run(capture.Prepare) = undefined;
-    meter.start();
-    try std.testing.expect(run.beginUnit(db.bindTo(&pair.to.ref), .prepareMail, &prepare, .{}));
-    while (!run.settled()) run.awaitAnswer();
-    run.finishUnit();
-    try run.answer;
-    try meter.stop(.prepareMail);
     meter.start();
     const results = try mail_round.receiveWrite(db, @TypeOf(hook.*), &keys, hook, .{});
     try db.settle();

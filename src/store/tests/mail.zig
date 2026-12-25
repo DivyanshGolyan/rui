@@ -61,7 +61,7 @@ fn postHeld(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) !
 
 fn post(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![ready.credit]protocol.Address {
     var send: Send = .{ .letters = letters };
-    try transition.applyFixture(lane, fixtures.TestingScript(Send), &send, .{});
+    try transition.apply(lane, fixtures.TestingScript(Send), &send, .{});
     return send.sent;
 }
 
@@ -121,11 +121,11 @@ const Hook = struct {
 
 fn receive(storage: *Store, hook: *Hook, keys: []const Key) !mail.Results {
     var scratch: mail.Scratch = undefined;
-    return transition.applyFixture(storage.testingLane(), mail.Receive(Hook), .{ .keys = keys, .hook = hook, .scratch = &scratch }, .{});
+    return transition.apply(storage.testingLane(), mail.Receive(Hook), .{ .keys = keys, .hook = hook, .scratch = &scratch }, .{});
 }
 
 fn forget(storage: *Store, tokens: []const mail.DeliveryToken) !void {
-    try transition.applyFixture(storage.testingLane(), mail.Forget, tokens, .{});
+    try transition.apply(storage.testingLane(), mail.Forget, tokens, .{});
 }
 
 fn drainMail(storage: *Store) !void {
@@ -279,7 +279,7 @@ test "Session mail replays a lost token and forgets only the exact address befor
             const other: protocol.Pair = .{ .from = sender, .to = vacant };
             const sent = try post(storage.testingLane(), &.{ letter(pair, .event), letter(other, .input), letter(pair, .stop) });
             try std.testing.expect(sent[0].id < sent[1].id and sent[1].id < sent[2].id);
-            const page = try transition.applyFixture(storage.testingLane(), mail.Discover, null, .{});
+            const page = try transition.apply(storage.testingLane(), mail.Discover, null, .{});
             try std.testing.expectEqual(2, page.len);
             const keys = [_]Key{Key.of(pair)};
             var hook: Hook = .{ .reply = true };
@@ -386,7 +386,7 @@ pub const Driver = struct {
         var cursor: ?mail.Cursor = null;
         var total: usize = 0;
         while (true) {
-            const page = try transition.applyFixture(self.storage.testingLane(), mail.Discover, cursor, .{});
+            const page = try transition.apply(self.storage.testingLane(), mail.Discover, cursor, .{});
             for (page.keys[0..page.len]) |key| try self.queue.notice(std.testing.allocator, key);
             total += page.len;
             cursor = page.after orelse return total;
@@ -406,7 +406,7 @@ pub const Driver = struct {
         const Job = struct {
             fn commit(lane: *@import("../Store.zig").Lane, input: Receive.Input, initial: @TypeOf(hook.*), injected: @import("../Store.zig").Faults) !mail.Results {
                 input.hook.* = initial;
-                return transition.applyFixture(lane, Receive, input, injected);
+                return transition.apply(lane, Receive, input, injected);
             }
         };
         var scratch: mail.Scratch = undefined;
@@ -625,7 +625,7 @@ test "Session mail retains private bytes and multipart handles across post, rece
             const parts = try count(&storage, "SELECT primary_content_id FROM command WHERE command_key='parts'", .{});
             const bytes: [4096]u8 = @splat('x');
             var secret: Private = .{ .bytes = &bytes, .value = .ofBytes(&bytes, true) };
-            try transition.applyFixture(storage.testingLane(), fixtures.TestingScript(Private), &secret, .{});
+            try transition.apply(storage.testingLane(), fixtures.TestingScript(Private), &secret, .{});
             const create: protocol.Pair = .{ .from = sender, .to = vacant };
             const input: protocol.Pair = .{ .from = sender, .to = target };
             _ = try post(storage.testingLane(), &.{
@@ -795,7 +795,7 @@ fn sendBody(storage: *Store, binding: @import("../domain/action.zig").ActionAtte
     const birth = try storage.targetBirth(target);
     const Job = struct {
         fn commit(lane: *@import("../Store.zig").Lane, args: send.Input) !send.Result {
-            return transition.applyFixture(lane, send, args, .{});
+            return transition.apply(lane, send, args, .{});
         }
     };
     const result = try storage.queue().write(Job.commit, storage.testingLane(), .{send.Input{ .target = target, .birth = birth, .binding = binding, .message = text }});
@@ -806,7 +806,7 @@ fn drain(storage: *Store, target: protocol.Birth, faults: @import("../Store.zig"
     const Drain = @import("../domain/tree_mail.zig").Drain;
     const Job = struct {
         fn commit(lane: *@import("../Store.zig").Lane, input: Drain.Input, inject: @import("../Store.zig").Faults) !Drain.Result {
-            return transition.applyFixture(lane, Drain, input, inject);
+            return transition.apply(lane, Drain, input, inject);
         }
     };
     return storage.queue().write(Job.commit, storage.testingLane(), .{ Drain.Input{ .target = target }, faults });
@@ -1044,7 +1044,7 @@ test "Session mail discovery and head lookup stay flat behind ten thousand deliv
             var counter: testing.ReadWork = .{};
             try counter.begin(case, db);
             errdefer counter.cancel();
-            const page = try transition.applyFixture(db.testingLane(), mail.Discover, null, .{});
+            const page = try transition.apply(db.testingLane(), mail.Discover, null, .{});
             try std.testing.expectEqual(1, page.len);
             {
                 const entry = try @import("../Store.zig").enterFixture(db.testingLane(), .none);

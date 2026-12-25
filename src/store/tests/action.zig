@@ -390,7 +390,7 @@ test "stopped action attempt through transition keeps the caller's saving and st
             const source = saving.source;
             var stopped: content_parts.Saving = undefined;
             var captures: agents_md_domain.Saving = .{ .candidates = &.{} };
-            const settled = try transition.applyFixture(storage.testingLane(), action_domain.SettleAttempt, .{
+            const settled = try transition.apply(storage.testingLane(), action_domain.SettleAttempt, .{
                 .binding = action,
                 .code = .succeeded,
                 .result = "The tool finished.",

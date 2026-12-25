@@ -309,9 +309,7 @@ pub const RequestPage = struct {
                 .tools => .readTools,
                 .provider_tool => .readProviderTool,
                 .content => .readOwnedContent,
-                .settings => .readHistoricalSettings,
-                .entry => .readHistoricalEntry,
-                .record_seal => .recordPrefixSeal,
+                .settings, .entry, .record_seal => unreachable,
             };
         }
     };

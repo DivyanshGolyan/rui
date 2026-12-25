@@ -1,5 +1,4 @@
 const std = @import("std");
-const EntryPoint = @import("entry_point.zig").EntryPoint;
 const builtin = @import("builtin");
 const core = @import("Store.zig");
 const Store = core.Store;
@@ -363,7 +362,7 @@ pub fn finishParked(db: *Store) !void {
 pub fn discoverMailHeld(lane: *Lane, cursor: ?mail.Cursor) !mail.Discover.Result {
     const empty = if (cursor == null) lane.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.pairs)) return .{};
-    const page = try transition.apply(lane, .discoverMail, mail.Discover, cursor, .{});
+    const page = try transition.apply(lane, mail.Discover, cursor, .{});
     if (empty) |indexes| if (page.len == 0 and page.after == null) indexes.insert(.pairs);
     return page;
 }
@@ -371,7 +370,7 @@ pub fn discoverMailHeld(lane: *Lane, cursor: ?mail.Cursor) !mail.Discover.Result
 fn discoverResultsHeld(lane: *Lane, cursor: ?Ref) !tree.DiscoverHeld.Result {
     const empty = if (cursor == null) lane.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.results)) return .{ .len = 0 };
-    const page = try transition.apply(lane, .discoverResults, tree.DiscoverHeld, cursor, .{});
+    const page = try transition.apply(lane, tree.DiscoverHeld, cursor, .{});
     if (empty) |indexes| if (page.len == 0 and page.after == null) indexes.insert(.results);
     return page;
 }
@@ -381,7 +380,7 @@ pub fn discoverResults(self: *Store, cursor: ?Ref) !tree.DiscoverHeld.Result {
 }
 
 pub fn drainResultHeld(lane: *Lane, target: protocol.Birth, captured: ?*const Capture, faults: core.Faults) !tree.Drain.Result {
-    return transition.apply(lane, .drainResult, tree.Drain, .{ .target = target, .captured = captured }, faults);
+    return transition.apply(lane, tree.Drain, .{ .target = target, .captured = captured }, faults);
 }
 
 pub fn heldBindingHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Allocator) !?Store.MailBinding {
@@ -446,7 +445,7 @@ pub fn receiveWrite(db: *Store, comptime Hook: type, keys: []const ready.Key, ho
     const Job = struct {
         fn receiveMailHeld(lane: *Lane, input: Receive.Input, initial: Hook, inject: core.Faults) !mail.Results {
             input.hook.* = initial;
-            return transition.apply(lane, .receiveMail, Receive, input, inject);
+            return transition.apply(lane, Receive, input, inject);
         }
     };
     var scratch: mail.Scratch = undefined;
@@ -454,7 +453,7 @@ pub fn receiveWrite(db: *Store, comptime Hook: type, keys: []const ready.Key, ho
 }
 
 pub fn forgetMailHeld(lane: *Lane, tokens: []const mail.DeliveryToken) !void {
-    return transition.apply(lane, .forgetMail, mail.Forget, tokens, .{});
+    return transition.apply(lane, mail.Forget, tokens, .{});
 }
 
 fn forgetWrite(db: *Store, tokens: []const mail.DeliveryToken) !void {
@@ -617,22 +616,6 @@ pub const Hop = struct {
         switch (hop.work) {
             inline else => |*job| job.t = .{ .input = job.t.input },
         }
-    }
-
-    pub fn point(hop: *const Hop) EntryPoint {
-        return switch (hop.work) {
-            .prepare => .prepareMail,
-            .pairs => .discoverMail,
-            .held => .discoverResults,
-            .drain => .drainResult,
-            .receive => .receiveMail,
-            .forget => .forgetMail,
-            .select => .selectBirth,
-            .configure => .configure,
-            .message => .submitMessageWithModel,
-            .agent => .startAgent,
-            .send => .sendAgentMessage,
-        };
     }
 
     pub fn writes(hop: *const Hop) bool {

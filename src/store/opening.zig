@@ -35,7 +35,7 @@ pub fn retireOne(self: *Store, input: action.RetireOne.Input) !?u64 {
 }
 
 fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !transition.Routed(?u64) {
-    return transition.apply(lane, .retireOne, action.RetireOne, input, .{});
+    return transition.apply(lane, action.RetireOne, input, .{});
 }
 
 pub fn deriveHeads(self: *Store) !void {
@@ -75,7 +75,7 @@ fn readPageHeld(lane: *store_core.Lane, after: []const u8, page: *head_derivatio
 
 fn deriveSelectedHeld(lane: *store_core.Lane, selected: []const rsql.SessionHead, derived: *head_derivation.Scratch) !void {
     for (selected) |*head| if (!lane.homes(&head.ref)) return error.SessionOutsideLane;
-    return transition.apply(lane, .deriveSelected, head_derivation.RepairPage, .{ .selected = selected, .derived = derived }, .{});
+    return transition.apply(lane, head_derivation.RepairPage, .{ .selected = selected, .derived = derived }, .{});
 }
 
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
@@ -105,7 +105,7 @@ pub fn validateImportedToolSet(offered: *const tool_record.HostToolSet) !void {
 }
 
 fn saveImportedToolSetHeld(lane: *store_core.Lane, _: void, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
-    return transition.apply(lane, .saveImportedToolSet, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
+    return transition.apply(lane, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
 }
 
 fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype, summary: anytype) !u64 {
@@ -119,7 +119,7 @@ fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime h
 
 fn saveHostToolSetHeld(lane: *store_core.Lane, host: *store_core.HostTools, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
     const self = lane.host;
-    const set_id = (try transition.apply(lane, .saveHostToolSet, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start }, .{})) orelse return null;
+    const set_id = (try transition.apply(lane, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start }, .{})) orelse return null;
     host.set_id = set_id;
     self.adoptHostTools(host.*);
     return set_id;
