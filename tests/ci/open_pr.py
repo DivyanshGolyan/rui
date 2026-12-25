@@ -342,8 +342,7 @@ def main():
                 if not args.ready:
                     print("Run `python3 tests/ci/open_pr.py ready` once the review is clean.")
             else:
-                print(f"echo 'Review PR #{pr['number']}. Follow .claude/agents/pr-reviewer.md.' | "
-                      f"rui session start --model gpt-6.3-astra --label 'Review PR #{pr['number']}'")
+                print(f"python3 tests/ci/astra_review.py {pr['number']}")
             print(f"Now call subscribe_pr_activity for PR #{pr['number']}: a failed required check reaches you as an event.")
             print("Merge requires current-candidate admission and review evidence; "
                   "after a push, follow docs/agents/landing.md#review-evidence.")

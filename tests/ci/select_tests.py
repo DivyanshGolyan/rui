@@ -675,7 +675,7 @@ VERIFY_RUI_INPUTS = (*MODEL_FIXTURE_INPUTS, ".claude/skills/*",
 
 POLICY_SELF_CHECK_GROUPS = (
     (CI_CODE_INPUTS, (
-        "test_caller_errors.TrustedPending", "test_comments", "test_conflict_alert", "test_deep_modules_allowance",
+        "test_astra_review", "test_caller_errors.TrustedPending", "test_comments", "test_conflict_alert", "test_deep_modules_allowance",
         "test_docs_only", "test_flake_sources.FlakeSourcesTest", "test_fresh_candidate",
         "test_historical_upgrade_artifact", "test_mac_runner", "test_release_under_test", "test_screens_cleanup",
         "test_sparse_checkouts", "test_typescript_policy")),
