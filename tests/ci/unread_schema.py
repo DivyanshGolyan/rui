@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 NEXT = 'to be dropped in the next format step'
+REPLACED = 'superseded by the JSON report beside it, to be dropped a release later'
 STRICT = 'backs a foreign key of the strict schema, which only tests create'
 PAYLOAD = "MySQL's rendering of @payload reads it, src/store/rsql.zig"
 ALLOWED = {
@@ -12,6 +13,14 @@ ALLOWED = {
     'context_capture.recorded_at': NEXT,
     'model_output_item.replay_omits_reasoning_text': NEXT,
     'model_output_item.part_count': NEXT,
+    'turn.outcome_report_code': REPLACED,
+    'turn.outcome_report_message': REPLACED,
+    'turn.outcome_report_code_cut': REPLACED,
+    'turn.outcome_report_message_cut': REPLACED,
+    'model_call.refusal_report_code': REPLACED,
+    'model_call.refusal_report_message': REPLACED,
+    'model_call.refusal_report_code_cut': REPLACED,
+    'model_call.refusal_report_message_cut': REPLACED,
     'action_operation.tool_kind': STRICT,
     'index turn_outcome_unpositioned': NEXT,
     'index content_part_by_part': STRICT,
