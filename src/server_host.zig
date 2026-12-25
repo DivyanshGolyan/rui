@@ -61,7 +61,6 @@ pub const Hooks = struct {
     observation_fd: ?c_int = null,
     observation_state_fd: ?c_int = null,
     observation_plan: ?TestObservation.Plan = null,
-    sqlite_diagnostics: bool = false,
 
     pub const Failure = enum {
         content_acquire,
@@ -201,7 +200,6 @@ pub const Tuning = struct {
         hooks.bash_reclaim_gate_path = parsed.get("test-bash-cleanup-gate-path");
         const control_gate_keys = parsed.get("test-control-gate-keys");
         const control_gate_path = parsed.get("test-control-gate-path");
-        if (parsed.has("test-sqlite-diagnostics")) hooks.sqlite_diagnostics = true;
         if (parsed.has("test-sqlite-cache-spill-off")) limits.sqlite_cache_spill = false;
         if (try parsed.number(u32, "test-sqlite-cache-kib")) |kib| limits.sqlite_cache_kib = kib;
         if (try parsed.number(u64, "test-request-scratch-limit")) |limit| limits.request_scratch_limit_bytes = limit;
@@ -1196,57 +1194,6 @@ pub const Probes = struct {
         }) catch unreachable;
         self.writeTrace(&trace, &publication);
     }
-
-    pub inline fn traceSqliteDiagnostic(self: *Probes, store: *store_module.Store, subject: []const u8) void {
-        if (self.hooks.phase_trace and self.hooks.sqlite_diagnostics) self.writeSqliteDiagnosticTrace(store, subject);
-    }
-
-    noinline fn writeSqliteDiagnosticTrace(self: *Probes, store: *store_module.Store, subject: []const u8) void {
-        var publication = self.beginObservation("sqlite_diagnostic", subject);
-        defer if (publication) |*value| value.finish();
-        switch (store.diagnostic() catch return) {
-            .sqlite => |*value| self.renderSqliteDiagnosticTrace(subject, value, &publication),
-            .mysql => {},
-        }
-    }
-
-    noinline fn renderSqliteDiagnosticTrace(self: *Probes, subject: []const u8, value: *const @FieldType(store_module.Diagnostic, "sqlite"), publication: *?TestObservation.Publication) void {
-        var trace: protocol.DiagnosticBuffer = .{};
-        trace.append("{\"rui_test_phase\":\"sqlite_diagnostic\",\"at_ns\":\"") catch return;
-        trace.appendFmt("{d}", .{nowNs(self.io)}) catch return;
-        trace.append("\",\"subject\":") catch return;
-        trace.appendJsonString(subject) catch return;
-        trace.append(",\"process_memory_scope\":\"SQLite process-global allocator; one Store per Host\",") catch return;
-        appendOptionalUnsigned(&trace, "process_memory_current_bytes", value.process_memory_current_bytes) catch return;
-        trace.append(",") catch return;
-        appendOptionalUnsigned(&trace, "process_memory_highwater_bytes", value.process_memory_highwater_bytes) catch return;
-        trace.append(",") catch return;
-        appendOptionalUnsigned(&trace, "cache_used_bytes", value.cache_used_bytes) catch return;
-        trace.append(",\"cache_used_scope\":\"connection-current approximate pager bytes\",") catch return;
-        appendOptionalUnsigned(&trace, "cache_spills", value.cache_spills) catch return;
-        trace.append(",\"cache_spills_scope\":\"connection cumulative mid-transaction spills\",") catch return;
-        appendOptionalUnsigned(&trace, "hard_heap_limit_bytes", value.hard_heap_limit_bytes) catch return;
-        trace.append(",") catch return;
-        appendOptionalUnsigned(&trace, "page_size_bytes", value.page_size_bytes) catch return;
-        trace.append(",") catch return;
-        appendOptionalSigned(&trace, "cache_size_setting", value.cache_size_setting) catch return;
-        trace.append(",\"cache_size_setting_scope\":\"raw PRAGMA cache_size; negative magnitude is suggested KiB, positive value is suggested pages\",") catch return;
-        appendOptionalSigned(&trace, "cache_spill_threshold", value.cache_spill_threshold) catch return;
-        trace.append(",") catch return;
-        appendOptionalUnsigned(&trace, "mmap_size_bytes", value.mmap_size_bytes) catch return;
-        trace.append(",") catch return;
-        appendOptionalSigned(&trace, "synchronous", value.synchronous) catch return;
-        trace.append(",") catch return;
-        appendOptionalSigned(&trace, "temp_store", value.temp_store) catch return;
-        trace.append(",") catch return;
-        appendOptionalUnsigned(&trace, "busy_timeout_ms", value.busy_timeout_ms) catch return;
-        trace.append(",\"journal_mode\":") catch return;
-        if (value.journal_mode) |mode| {
-            trace.appendJsonString(mode.slice()) catch return;
-        } else trace.append("null") catch return;
-        trace.append("}") catch return;
-        self.writeTrace(&trace, publication);
-    }
 };
 
 pub fn nowNs(io: std.Io) u64 {
@@ -1347,30 +1294,6 @@ pub fn testGateActive(path: []const u8) bool {
     const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch return false;
     _ = std.c.close(fd);
     return true;
-}
-
-fn appendOptionalUnsigned(
-    trace: *protocol.DiagnosticBuffer,
-    name: []const u8,
-    value: ?u64,
-) !void {
-    try trace.appendJsonString(name);
-    try trace.append(":");
-    if (value) |present| {
-        try trace.appendFmt("{d}", .{present});
-    } else try trace.append("null");
-}
-
-fn appendOptionalSigned(
-    trace: *protocol.DiagnosticBuffer,
-    name: []const u8,
-    value: ?i64,
-) !void {
-    try trace.appendJsonString(name);
-    try trace.append(":");
-    if (value) |present| {
-        try trace.appendFmt("{d}", .{present});
-    } else try trace.append("null");
 }
 
 pub const SettlementTrace = struct {

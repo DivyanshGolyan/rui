@@ -62,7 +62,7 @@ class CostTest(unittest.TestCase):
         legacy = run(mysql_cost=cost, commits=100, added_rtt_ms=0.5)
 
         def measured(count):
-            causes = {"queue_observation": count, "pass_end": 100 - count}
+            causes = {"queue_observation": count, "group_idle": 100 - count}
             return legacy | {"mysql_cost": cost | {"commit_causes": causes}}
 
         current = [measured(20), measured(40)]
