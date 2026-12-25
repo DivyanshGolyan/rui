@@ -2110,7 +2110,6 @@ fn settleAnswerForTesting(
         .answer_length = decoded_length,
         .answer_digest = digest.finalResult(),
         .ending = .whole,
-        .response_id = .{},
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
     };
@@ -2162,7 +2161,6 @@ pub fn settleStreamForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding
         .answer_length = result.answer_length,
         .answer_digest = result.answer_digest,
         .ending = result.ending,
-        .response_id = result.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = .{},
     }, .{});
@@ -2251,7 +2249,6 @@ fn settleSelectedItemsAndUsageForTesting(storage: *Store, tmp: *std.testing.TmpD
         .answer_length = answer.len,
         .answer_digest = protocol.contentDigest(answer),
         .ending = .whole,
-        .response_id = .{},
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
     }, .{});

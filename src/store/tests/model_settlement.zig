@@ -282,7 +282,6 @@ fn settleStreamForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: At
         .answer_length = validated.answer_length,
         .answer_digest = validated.answer_digest,
         .ending = validated.ending,
-        .response_id = validated.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = .{},
     }, .{});
@@ -476,7 +475,6 @@ const OversizedItem = struct {
             .answer_length = answer.written().len,
             .answer_digest = protocol.contentDigest(answer.written()),
             .ending = .whole,
-            .response_id = .{},
             .model_evidence = testing_absent_model_evidence,
             .request_id = .{},
         }, .{});

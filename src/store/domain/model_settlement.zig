@@ -162,7 +162,6 @@ pub const ValidatedOutput = struct {
     answer_length: u64,
     answer_digest: [32]u8,
     ending: codec_abi.Ending,
-    response_id: Bounded(256),
     model_evidence: Bounded(775),
     request_id: Bounded(256),
 
@@ -2658,7 +2657,6 @@ test "only the answer item carries the answer, as the empty content or its own t
             .answer_length = case.answer_length,
             .answer_digest = case.answer_digest,
             .ending = .whole,
-            .response_id = .{},
             .model_evidence = .{},
             .request_id = .{},
         };
