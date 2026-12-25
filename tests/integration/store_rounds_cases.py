@@ -23,8 +23,8 @@ IDLE_AFTER = 2
 IDLE_SECONDS = 5
 
 BUDGET = {
-    "statements": 92,
-    "derived_statements": 42,
+    "statements": 53,
+    "derived_statements": 14,
     "first_commits": 4,
     "first_write_round_trips": 10,
     "commits": 3,
