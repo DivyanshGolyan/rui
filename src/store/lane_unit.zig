@@ -277,8 +277,8 @@ const Bash = struct {
     fn gather(b: *Bash) !?action.ActionAttemptAdmission {
         const selected = try b.run.outcome;
         if (selected.slice().len == 0) return null;
-        var result: Store.BashAdmissions.Answer = null;
-        _ = try b.entry.lane.resolveBash(b.input[0], b.answer[0], b.reservation.out, &result);
+        var result: Store.BashAnswer = null;
+        try b.entry.lane.resolveBash(b.input[0], b.answer[0], b.reservation.out, &result);
         return result;
     }
 
@@ -539,7 +539,7 @@ pub const Unit = struct {
         pub const capacity = 2 * response_limit;
 
         pub const Member = union(enum) {
-            model: struct { input: Store.SettleItem, answer: ?Store.BashAdmissions.Answer = null },
+            model: struct { input: Store.SettleItem, answer: ?Store.BashAnswer = null },
             action: struct { input: Store.ActionSettleItem, answer: ?(anyerror!action.ActionSettlement) = null },
             message: struct { input: *core.LaneMessage, answer: ?transition.Run(commands.SubmitMessage).Answer = null },
 
@@ -577,7 +577,7 @@ pub const Unit = struct {
             return &g.entries[if (g.state == .replaying) g.proved else g.len - 1];
         }
 
-        fn answerModel(g: *Group, answer: Store.BashAdmissions.Answer) bool {
+        fn answerModel(g: *Group, answer: Store.BashAnswer) bool {
             g.current().model.answer = answer;
             _ = answer catch return false;
             if (g.state == .collecting) g.responses += 1;
@@ -1074,8 +1074,8 @@ pub const Unit = struct {
         recovery: anyerror!bool,
         admission: struct { saved: []admission.AttemptAdmission, result: anyerror!usize, fallback: bool },
         page,
-        model: struct { binding: core.AttemptBinding, result: Store.BashAdmissions.Answer },
-        bash: Store.BashAdmissions.Answer,
+        model: struct { binding: core.AttemptBinding, result: Store.BashAnswer },
+        bash: Store.BashAnswer,
         action: struct { binding: action.ActionAttemptBinding, result: anyerror!action.ActionSettlement },
     };
 

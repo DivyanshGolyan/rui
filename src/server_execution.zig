@@ -2854,7 +2854,7 @@ fn completeTransferNow(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, c
     }
 }
 
-fn settleSuccess(store: *store_module.Store, item: store_module.Store.SettleItem) store_module.BashAdmissions.Answer {
+fn settleSuccess(store: *store_module.Store, item: store_module.Store.SettleItem) store_module.BashAnswer {
     if (item.bash) |offer| return store.settleModelSuccessForBash(item.binding, item.output, item.faults, offer.capacity, offer.timeout_ms, offer.out, offer.head);
     try store.settleModelSuccess(item.binding, item.output, item.faults);
     return null;
@@ -4941,7 +4941,7 @@ fn bashReservationOf(run: *Run, workspace: *Workspace, entry: *SettleEntry) @Fie
     };
 }
 
-fn finishSettled(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAdmissions.Answer) void {
+fn finishSettled(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAnswer) void {
     const outcome = settledOutcome(run, workspace, entry, result);
     entry.close();
     recordModelOutcome(run.shared, entry.routed, entry.owner.model, outcome);
@@ -4949,7 +4949,7 @@ fn finishSettled(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: 
     run.release(run.slots.at(entry.slot));
 }
 
-fn settledOutcome(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAdmissions.Answer) ModelOutcome {
+fn settledOutcome(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAnswer) ModelOutcome {
     const attempt = bashSettled(run, entry, result) catch |err| return settlementFailed(run, entry, err);
     run.shared.probes.traceOperation("model_settlement_committed", entry.owner.binding);
     if (attempt) |queued| {
@@ -4959,7 +4959,7 @@ fn settledOutcome(run: *Run, workspace: *Workspace, entry: *SettleEntry, result:
     return .served;
 }
 
-fn bashSettled(run: *Run, entry: *SettleEntry, result: store_module.BashAdmissions.Answer) !?action_attempt.Attempt {
+fn bashSettled(run: *Run, entry: *SettleEntry, result: store_module.BashAnswer) !?action_attempt.Attempt {
     const token = entry.bash orelse {
         _ = try result;
         return null;

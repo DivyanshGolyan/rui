@@ -303,21 +303,6 @@ pub const ready_call_from_sql = "FROM action_operation action @index(action_oper
 
 const slot_sql = "?1=1";
 
-const ReadyActionRow = struct {
-    action_id: rsql.Positive,
-    parent_operation_id: rsql.Positive,
-    turn_id: rsql.Positive,
-    session: rsql.SessionHead,
-    background: bool,
-    bash_timeout_override_ms: ?rsql.Positive,
-    runner: tool_defs.Runner,
-    name: Bounded(tool_defs.max_name_bytes),
-    server: Bounded(tool_defs.max_server_bytes),
-    arguments_gone: bool,
-    calling_connection: connection_name,
-    calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
-};
-
 const CertifiedReadyRow = struct {
     action_id: rsql.Positive,
     parent_operation_id: rsql.Positive,
@@ -396,39 +381,23 @@ fn ReadyRead(comptime query: ReadyQuery, comptime Args: type, comptime Row: type
 
 const permission_join = "LEFT JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision ";
 
-const Certified = enum { plain, certified };
-
-fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime certified: Certified) type {
+fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return ReadyRead(.{
         .key = "action.action_id",
         .fields = "action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++
             " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++
-            if (certified == .certified) ",permission.revision IS NOT NULL AS permitted,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) else "",
+            ",permission.revision IS NOT NULL AS permitted,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
         .source = "action_operation action" ++ from,
         .offer = "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++ callOfferJoinsSql("operation") ++
-            if (certified == .certified) permission_join ++ content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") else "",
+            permission_join ++ content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id"),
         .scope = scope,
         .guard = offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " ORDER BY action.action_id LIMIT 1",
-    }, Args, if (certified == .certified) CertifiedReadyRow else ReadyActionRow, .optional);
+    }, Args, CertifiedReadyRow, .optional);
 }
 
-const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool }, .certified);
-const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 }, .certified);
+const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
+const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 });
 pub const next_ready_action_sql = next_ready_action.sql;
-const oldest_ready_bash = NextReadyAction(" @index(action_operation_ready)", runnerIs(.bash) ++ " AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool }, .plain);
-
-pub const OldestBash = oldest_ready_bash.Result;
-
-pub fn queueOldestBash(a: anytype, capacity: Capacity, oldest: *OldestBash) void {
-    const work = capacity.workInput();
-    a.read(oldest_ready_bash, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open }, oldest);
-}
-
-pub fn oldestBashPick(oldest: *const OldestBash) ?ready_set.ActionPick {
-    const found = &(oldest.* orelse return null);
-    if (found.arguments_gone) return null;
-    return .{ .session = found.session.ref, .key = found.action_id.get(), .lane = .bash, .gone = false };
-}
 fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Result) void {
     const work = capacity.workInput();
     a.read(next_ready_action, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open }, next);

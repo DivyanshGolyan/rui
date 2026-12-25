@@ -2262,21 +2262,6 @@ pub const Store = struct {
         return admission;
     }
 
-    fn mustSurvey(entry: *const Entry) !bool {
-        if (!entry.lane.current() and entry.lane.ready.leavesAnyOut()) try refreshSelection(entry);
-        return !entry.lane.current();
-    }
-
-    fn refreshSelection(entry: *const Entry) !void {
-        var reader = ReadAccess.open(entry);
-        defer reader.deinit();
-        errdefer entry.lane.ready.distrust();
-        var queued = catchUpReady(entry.lane, &reader, false, null);
-        defer queued.discard();
-        try reader.run();
-        entry.lane.destination().settle(&queued, entry.lane.host.servedSet());
-    }
-
     fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
         const ready = &entry.lane.ready;
         if (!ready.trusted() or stale.len == 0) return;
@@ -2285,20 +2270,6 @@ pub const Store = struct {
         defer reader.deinit();
         errdefer ready.distrust();
         for (stale.sessions[0..stale.len], 0..) |session, i| try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());
-    }
-
-    fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {
-        const store = entry.lane.host;
-        const ready = &entry.lane.ready;
-        var access: ReadAccess = .open(entry);
-        defer access.deinit();
-        var queued = entry.lane.destination().queueStale(&entry.lane.reading, &access, session);
-        defer queued.discard();
-        store_access.runNamed(&access, .{}, error.TurnReadFailed) catch |err| {
-            ready.distrust();
-            return err;
-        };
-        entry.lane.destination().settle(&queued, store.servedSet());
     }
 
     pub fn admitNextActionAttempt(
@@ -2312,81 +2283,10 @@ pub const Store = struct {
     }
 
     pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
-        const outs = [_]*ActionExecutionInput{out};
-        var admissions: BashAdmissions = .{ .outs = &outs };
-        try self.admitBash(capacity, timeout_ms, faults, &admissions);
-        return admissions.answers[0];
+        return @import("testing_live.zig").admitNextBash(std.testing.allocator, self, capacity, timeout_ms, faults, out);
     }
 
-    pub const BashAdmissions = struct {
-        pub const Answer = anyerror!?ActionAttemptAdmission;
-
-        outs: []const *ActionExecutionInput,
-        testing: if (@import("builtin").is_test) ?struct {
-            context: *anyopaque,
-            beforePick: ?*const fn (*anyopaque) anyerror!void = null,
-            afterRead: ?*const fn (*anyopaque, []const action_domain.AdmitNextBash.Input) anyerror!void = null,
-        } else void = if (@import("builtin").is_test) null else {},
-        answers: [transition.cohort_max]Answer = undefined,
-        chosen: ?ready_set.ActionPick = null,
-        routed: ?ready_set.ActionPick = null,
-
-        pub fn answered(admissions: *const BashAdmissions) []const Answer {
-            return admissions.answers[0..admissions.outs.len];
-        }
-    };
-
-    pub fn bashDemand(self: *Store, capacity: action_domain.Capacity, most: usize) usize {
-        return self.queue().run(bashDemandHeld, self.bind(), .{ capacity, most }) catch @min(most, 1);
-    }
-
-    fn bashDemandHeld(first: *Lane, capacity: action_domain.Capacity, most: usize) error{}!usize {
-        var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-        var demand: usize = 0;
-        for (first.host.lanes()) |*lane| {
-            if (demand == most) break;
-            const remaining: usize = most - demand;
-            const count: usize = if (!lane.current()) @min(remaining, 1) else lane.ready.oldestBash(capacity, picks[0..@min(remaining, picks.len)]).len;
-            demand += count;
-        }
-        return demand;
-    }
-
-    pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        comptime std.debug.assert(@import("builtin").is_test);
-        std.debug.assert(admissions.outs.len != 0 and admissions.outs.len <= transition.cohort_max);
-        defer admissions.chosen = null;
-        while (true) {
-            admissions.routed = null;
-            const lane = if (admissions.chosen) |pick| self.bindTo(&pick.session) else try self.pickTurn(.bash);
-            try self.queue().write(admitBashWatched, lane, .{ capacity, timeout_ms, faults, admissions });
-            const next = admissions.routed orelse {
-                for (admissions.answered()) |answer| if ((answer catch null) != null) {
-                    try self.markTurnServed(lane);
-                    break;
-                };
-                return;
-            };
-            admissions.chosen = next;
-        }
-    }
-
-    pub fn admitBashPassForTesting(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        comptime std.debug.assert(@import("builtin").is_test);
-        return self.queue().write(admitBashWatched, self.bind(), .{ capacity, timeout_ms, faults, admissions });
-    }
-
-    fn admitBashWatched(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
-        try action_domain.validateTimeout(timeout_ms);
-        if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
-        const held = admitBashHeld(lane, capacity, timeout_ms, faults, admissions);
-        for (admissions.answers[0..admissions.outs.len]) |*answer| {
-            const result = answer.* catch continue;
-            answer.* = actionWatchedFrom(lane, result);
-        }
-        return held;
-    }
+    pub const BashAnswer = anyerror!?ActionAttemptAdmission;
 
     pub fn actionWatchedFrom(lane: *Lane, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
         var admission = result orelse return null;
@@ -2395,113 +2295,6 @@ pub const Store = struct {
         watch.generation = stamp.generation;
         watch.staged = stamp.staged;
         return admission;
-    }
-
-    fn admitBashHeld(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        return entry.finish(Ordinary.none, admitBashPicked(&entry, capacity, timeout_ms, faults, admissions));
-    }
-
-    fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        const store = entry.lane.host;
-        const ready = &entry.lane.ready;
-        const T = action_domain.AdmitNextBash;
-        const Group = transition.Plan(T);
-        var free: [transition.cohort_max]u8 = undefined;
-        var free_len: usize = admissions.outs.len;
-        for (free[0..free_len], 0..) |*at, i| at.* = @intCast(i);
-        var reread: [transition.cohort_max]change_ring.Id = undefined;
-        var reread_len: usize = 0;
-        while (free_len != 0) {
-            var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-            const cold = try mustSurvey(entry);
-            const surveyed = cold or admissions.chosen != null;
-            const run = if (admissions.chosen) |pick| chosen_run: {
-                picks[0] = pick;
-                break :chosen_run picks[0..1];
-            } else if (cold) cold_run: {
-                const found = try oldestBash(entry, capacity, &picks);
-                if (found.len == 1 and !entry.lane.homes(&found[0].session)) {
-                    admissions.routed = found[0];
-                    return;
-                }
-                break :cold_run found;
-            } else ready.oldestBash(capacity, picks[0..free_len]);
-            if (run.len == 0) return;
-            var inputs: [transition.cohort_max]T.Input = undefined;
-            var answers: [transition.cohort_max]Group.Answer = undefined;
-            for (run, free[0..run.len], 0..) |pick, at, i| {
-                const offer: action_domain.BashOffer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms };
-                inputs[i] = .{ .id = pick.key, .session = pick.session, .capacity = capacity, .timeout_ms = timeout_ms, .handle = try action_domain.BashOffer.sender(store.io), .workspace = offer.workspace() };
-            }
-            var options: Group.Options = .{
-                .faults = faults,
-                .credit = free_len,
-                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
-            };
-            if (@import("builtin").is_test) if (admissions.testing) |hook| {
-                if (hook.afterRead) |after| options.testing = .{ .context = hook.context, .afterRead = after };
-            };
-            const selected = try Group.run(entry, inputs[0..run.len], &answers, options);
-            var missed: usize = 0;
-            var left: usize = 0;
-            var failure: ?anyerror = null;
-            for (selected.slice()) |i| {
-                const at = free[i];
-                const selection = entry.lane.resolveBash(inputs[i], answers[i], admissions.outs[at], &admissions.answers[at]) catch |err| {
-                    failure = failure orelse err;
-                    continue;
-                };
-                if (selection == .current) continue;
-                if (selection == .left) left += 1;
-                free[missed] = at;
-                missed += 1;
-            }
-            if (failure) |err| return err;
-            if (left != 0 and left == selected.len and !cold and ready.trusted()) {
-                admissions.chosen = null;
-                continue;
-            }
-            if (missed == left or surveyed or !ready.trusted()) return;
-            for (free[selected.len..free_len]) |at| {
-                free[missed] = at;
-                missed += 1;
-            }
-            free_len = missed;
-            if (reread_len != 0) {
-                var dropped = false;
-                for (selected.slice()) |i| {
-                    if (answers[i].verdict != .gone or !contains(reread[0..reread_len], &inputs[i].session)) continue;
-                    entry.lane.dropDamaged(inputs[i].session, error.CorruptStore, "AdmitBash");
-                    dropped = true;
-                }
-                if (!dropped) ready.distrust();
-                continue;
-            }
-            for (selected.slice()) |i| {
-                if (answers[i].verdict != .gone) continue;
-                try refreshStale(entry, inputs[i].session);
-                if (!ready.trusted()) return;
-                reread[reread_len] = inputs[i].session;
-                reread_len += 1;
-            }
-        }
-    }
-
-    fn contains(sessions: []const change_ring.Id, wanted: *const change_ring.Id) bool {
-        for (sessions) |*session| if (std.mem.eql(u8, session, wanted)) return true;
-        return false;
-    }
-
-    fn oldestBash(entry: *const Entry, capacity: action_domain.Capacity, into: []ready_set.ActionPick) ![]ready_set.ActionPick {
-        var access: ReadAccess = .open(entry);
-        defer access.deinit();
-        var oldest: action_domain.OldestBash = undefined;
-        action_domain.queueOldestBash(&access, capacity, &oldest);
-        try access.run();
-        into[0] = action_domain.oldestBashPick(&oldest) orelse return into[0..0];
-        return into[0..1];
     }
 
     pub fn admitActionAttempt(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
@@ -3544,7 +3337,7 @@ pub const Store = struct {
         faults: Faults,
         bash: ?action_domain.BashReservation = null,
 
-        pub fn resolve(item: *const SettleItem, lane: *Lane, answer: BashAdmissions.Answer, ticket: ?Ticket) BashAdmissions.Answer {
+        pub fn resolve(item: *const SettleItem, lane: *Lane, answer: BashAnswer, ticket: ?Ticket) BashAnswer {
             const admitted = answer catch |err| {
                 if (err == error.SupersededByControl) lane.finishAttempt(.of(item.binding), null);
                 return err;
@@ -3565,7 +3358,7 @@ pub const Store = struct {
             slot.run.finishUnit();
         }
 
-        pub fn answer(slot: *const OutputUnit, lane: *Lane) BashAdmissions.Answer {
+        pub fn answer(slot: *const OutputUnit, lane: *Lane) BashAnswer {
             const saved = try slot.run.answer;
             return if (lane.engine.batches()) saved else actionWatchedFrom(lane, saved);
         }
@@ -5027,7 +4820,7 @@ pub const Lane = struct {
         return lane.ready.current(lane.recorded);
     }
 
-    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone, left } {
+    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAnswer) !void {
         switch (answer.verdict) {
             .deferred => unreachable,
             .committed => |launch| result.* = launch.admit(input, out) catch |err| {
@@ -5035,15 +4828,9 @@ pub const Lane = struct {
                 return err;
             },
             .declined => {},
-            .gone => {
-                if (lane.unit != null) lane.readAgainOrLeaveOut(.bash, input.session, "AdmitBash");
-                return .gone;
-            },
-            .failed => |err| {
-                return if (lane.leaveOutFailed(input.session, err, "AdmitBash")) .left else err;
-            },
+            .gone => if (lane.unit != null) lane.readAgainOrLeaveOut(.bash, input.session, "AdmitBash"),
+            .failed => |err| if (!lane.leaveOutFailed(input.session, err, "AdmitBash")) return err,
         }
-        return .current;
     }
 
     pub fn canStartBash(lane: *const Lane, capacity: action_domain.Capacity) bool {
