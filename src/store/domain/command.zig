@@ -3331,13 +3331,6 @@ fn Replay(comptime Rejection: type) type {
 }
 
 const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,missing_settings,0 AS claimed_key FROM command WHERE command_key=?1";
-const target_command = rsql.Read(.{
-    .sql = command_by_key ++ " AND target=?2",
-    .Args = struct { key: []const u8, target: []const u8 },
-    .Row = saved_command.Row,
-    .cardinality = .optional,
-});
-
 pub const saved_command = rsql.Read(.{
     .sql = command_by_key,
     .Args = struct { key: []const u8 },

@@ -224,13 +224,6 @@ pub const SavedResolution = struct {
     }
 };
 
-fn readMetadata(a: anytype, session: []const u8, action_id: u64) !metadata.Result {
-    var selected: metadata.Result = null;
-    a.read(metadata, .{ .session = session, .action_id = action_id }, &selected);
-    try a.run();
-    return selected;
-}
-
 pub fn savedResolution(selected: metadata.Result) !?SavedResolution {
     const row = selected orelse return null;
     return try resolution(row) orelse error.CorruptStore;

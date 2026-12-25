@@ -889,7 +889,6 @@ pub const Replies = struct {
         const report = state.capture.seal() catch |err| return self.reportFailure(fd, err);
         const gated = try fd.start(.{ .report = .{ .status = 200, .content_type = "application/json", .value = report } }, .{ .hold = self.probes.hooks.inspection_reply });
         self.probes.traceSubject("inspection_captured", "session", request_value.session.slice());
-        self.probes.traceSqliteDiagnostic(self.store, request_value.session.slice());
         if (gated) self.probes.traceSubject("test_gate_waiting", "path", self.probes.hooks.inspection_reply.gate_path.?);
     }
 
