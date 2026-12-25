@@ -2773,7 +2773,7 @@ const ModelOracle = struct {
         try std.testing.expectEqual(Store.AdmissionUnit.limit, progress.first);
         try std.testing.expect(progress.stayed_trusted);
         try std.testing.expectEqual(generation + try std.math.divCeil(u64, max_width, Store.AdmissionUnit.limit), storage.commitGeneration());
-        try std.testing.expectEqual(if (case.engine == .mysql) @as(usize, 2) else 0, progress.started);
+        try std.testing.expectEqual(if (case.engine == .mysql) try std.math.divCeil(usize, max_width, Store.AdmissionUnit.limit) else 0, progress.started);
         _ = try drain(&serial, .message, &expected, 1);
         try expectSameStore(&serial, &storage);
         for (actual, expected, positions, sessions, 0..) |many, one, start, session, i| {

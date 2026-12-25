@@ -4909,8 +4909,10 @@ pub const Lane = struct {
         lane.testing_driven = true;
     }
 
-    pub fn releaseProtectionForTesting(lane: *Lane) void {
-        if (lane.unit != null or lane.inbox.protected.count() != 0) return;
+    pub fn returnedForTesting(lane: *Lane) void {
+        if (lane.unit != null) return;
+        lane.hand_edits.left(lane.engine.totalChanges());
+        if (lane.inbox.protected.count() != 0) return;
         lane.inbox.protected.deinit(std.heap.page_allocator);
         lane.inbox.protected = .empty;
     }

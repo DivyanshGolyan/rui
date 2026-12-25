@@ -178,7 +178,7 @@ const Borrowed = struct {
             b.unit.stop();
             b.unit.detach();
             wake.deinit();
-        } else lane.releaseProtectionForTesting();
+        } else lane.returnedForTesting();
         b.allocator.destroy(b.unit);
         serial.unlock(lane.host.io);
     }
