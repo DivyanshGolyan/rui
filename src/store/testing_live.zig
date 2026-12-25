@@ -321,17 +321,20 @@ pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, act
 }
 
 pub fn admitNextBash(allocator: std.mem.Allocator, storage: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *action_domain.ActionExecutionInput) !?action_domain.ActionAttemptAdmission {
-    try surveyStale(allocator, storage, false, .fromFree(1, true));
-    const lane = try storage.pickTurn(.bash);
-    const admitted = admitted: {
-        var borrowed: Borrowed = undefined;
-        try borrowed.init(allocator, lane);
-        defer borrowed.deinit();
-        const done = try borrowed.run(.{ .bash = .{ .reservation = .{ .out = out, .capacity = capacity, .timeout_ms = timeout_ms }, .faults = faults } }) orelse return null;
-        const saved = try done.bash orelse return null;
-        lane.finishAttempt(.of(saved.permit.binding), null);
-        break :admitted saved;
-    };
-    try storage.markTurnServed(lane);
-    return admitted;
+    for (0..16) |_| {
+        try surveyStale(allocator, storage, false, capacity);
+        const lane = try storage.pickTurn(.bash);
+        const admitted = admitted: {
+            var borrowed: Borrowed = undefined;
+            try borrowed.init(allocator, lane);
+            defer borrowed.deinit();
+            const done = try borrowed.run(.{ .bash = .{ .reservation = .{ .out = out, .capacity = capacity, .timeout_ms = timeout_ms }, .faults = faults } }) orelse return null;
+            const saved = try done.bash orelse break :admitted null;
+            lane.finishAttempt(.of(saved.permit.binding), null);
+            break :admitted saved;
+        } orelse continue;
+        try storage.markTurnServed(lane);
+        return admitted;
+    }
+    return null;
 }
