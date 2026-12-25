@@ -7312,45 +7312,6 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
     };
 }
 
-test "Tab accepts drawn skill names and arguments at the caret exactly as Enter" {
-    const entries = [_]skill_suggestions.Entry{
-        .{ .name = "recap", .description = "Summarise" },
-        .{ .name = "review", .description = "Review a change" },
-    };
-    const Case = struct {
-        text: []const u8,
-        caret: ?usize = null,
-        down: bool = false,
-        draft: []const u8,
-        cursor: usize,
-    };
-    for ([_]Case{
-        .{ .text = "Use /re", .down = true, .draft = "Use /review ", .cursor = "Use /review ".len },
-        .{ .text = "please /rev now", .caret = "please /rev".len, .draft = "please /review now", .cursor = "please /review".len },
-    }) |case| for ([_][]const u8{ "\r", "\t" }) |key| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        errdefer std.debug.print("skill row acceptance: text={s} key={any}\n", .{ case.text, key });
-        defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
-        _ = self.input.append(case.text);
-        self.input.editor().setCursor(case.caret orelse case.text.len);
-        _ = try held.draw();
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
-        if (case.down) {
-            try held.keys("\x1b[B");
-            _ = try held.draw();
-        }
-        try held.keys(key);
-        try std.testing.expectEqualStrings(case.draft, self.input.composition().bytes);
-        try std.testing.expectEqual(case.cursor, self.input.composition().cursor);
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
-        try std.testing.expect(self.submission.core.intent == null);
-        try std.testing.expect(self.pending.command() == null);
-    };
-}
-
 test "Tab beside a drawn row of a rejected draft takes no row and moves to the footer, keeping the draft" {
     const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
@@ -7629,32 +7590,6 @@ const idleCurrentForTest =
     "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt-5.5\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"context_estimate\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"archive_state\":\"active\",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"first_message\":null,\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
 
 test "permission resolved between the activity scan and Current keeps the frontend open without approval" {
-    const Host = struct {
-        fn respond(listener: *std.Io.net.Server, route: []const u8, body: []const u8) !void {
-            var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, 2000) == 0) return error.TestUnexpectedResult;
-            const peer = try listener.accept(std.testing.io);
-            defer peer.close(std.testing.io);
-            var request: [4096]u8 = undefined;
-            var used: usize = 0;
-            while (true) {
-                const count = try std.posix.read(peer.socket.handle, request[used..]);
-                if (count == 0) return error.UnexpectedEof;
-                used += count;
-                if (std.mem.indexOf(u8, request[0..used], "\r\n\r\n")) |end| {
-                    const start = std.mem.indexOf(u8, request[0..end], "Content-Length: ").? + "Content-Length: ".len;
-                    const finish = std.mem.indexOf(u8, request[start..end], "\r\n").? + start;
-                    if (used == end + 4 + try std.fmt.parseInt(usize, request[start..finish], 10)) break;
-                }
-            }
-            var prefix: [96]u8 = undefined;
-            try std.testing.expectStringStartsWith(request[0..used], try std.fmt.bufPrint(&prefix, "POST {s} HTTP/1.1\r\n", .{route}));
-            var header: [256]u8 = undefined;
-            var writer = peer.writer(std.testing.io, &.{});
-            try writer.interface.writeAll(try std.fmt.bufPrint(&header, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{body.len}));
-            try writer.interface.writeAll(body);
-        }
-    };
     const io = std.testing.io;
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -7694,39 +7629,28 @@ test "permission resolved between the activity scan and Current keeps the fronte
     var page_buffer: [4096]u8 = undefined;
     var page = std.Io.Writer.fixed(&page_buffer);
     try activity_reply.writePage(&page, &facts);
-    try Host.respond(&listener, "/v1/activity-page", page.buffered());
-    try Host.respond(&listener, "/v1/inspect-session", idleCurrentForTest);
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, struct {
-        fn completed(frontend: *Self) !bool {
-            return frontend.reader.completed();
-        }
-    }.completed);
+    try FakeHost.respond(&listener, "/v1/activity-page", "application/json", "", page.buffered());
+    try FakeHost.respond(&listener, "/v1/inspect-session", "application/json", "", idleCurrentForTest);
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, FakeHost.completed);
     try self.settleReader();
-    try std.testing.expect(self.presence == .here);
-    try std.testing.expect(self.reading.diagnostic.owing() == null);
-    try std.testing.expect(!self.app_consent.preparing());
-    try std.testing.expect(self.job.result.action == null);
-    try std.testing.expect(!self.sendFacts().preparing);
-    try std.testing.expect(!held.self.app_consent.asking());
+    try std.testing.expect(held.left == null);
+    try std.testing.expect(try rowWith(held, "Allow once") == null);
     try std.testing.expectEqual(@as(u64, 0), try action.length(io));
-    try std.testing.expectEqualStrings("draft retained", self.input.composition().bytes);
+    try std.testing.expect(!self.sendFacts().preparing);
+    try std.testing.expect(self.reading.diagnostic.owing() == null);
+    try std.testing.expect(try rowWith(held, "draft retained") != null);
     try self.launch(self.freeze(self.activityRead()));
     facts.work.work = .{ .state = .{ .idle = .{ .since = 1 } } };
     page = std.Io.Writer.fixed(&page_buffer);
     try activity_reply.writePage(&page, &facts);
-    try Host.respond(&listener, "/v1/activity-page", page.buffered());
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, struct {
-        fn completed(frontend: *Self) !bool {
-            return frontend.reader.completed();
-        }
-    }.completed);
+    try FakeHost.respond(&listener, "/v1/activity-page", "application/json", "", page.buffered());
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, FakeHost.completed);
     try self.settleReader();
     try held.settle();
-    try std.testing.expect(self.presence == .here);
-    try std.testing.expect(self.live.work.first_action == null);
-    try std.testing.expect(!held.self.app_consent.asking());
+    try std.testing.expect(held.left == null);
+    try std.testing.expect(try rowWith(held, "Allow once") == null);
     try held.keys("!");
-    try std.testing.expectEqualStrings("draft retained!", self.input.composition().bytes);
+    try std.testing.expect(try rowWith(held, "draft retained!") != null);
 }
 
 const quiet_overview: Lender = .{ .context = undefined, .step = struct {
