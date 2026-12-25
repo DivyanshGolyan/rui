@@ -630,6 +630,12 @@ fn addPinnedPaths(b: *std.Build, target: std.Build.ResolvedTarget, pinned: Pinne
 fn linkOpenSsl(b: *std.Build, module: *std.Build.Module, pinned: PinnedTransport) void {
     module.addObjectFile(pinned.output.path(b, "lib/libssl.a"));
     module.addObjectFile(pinned.output.path(b, "lib/libcrypto.a"));
+    const target = module.resolved_target.?.result;
+    if (target.cpu.arch == .x86_64 and target.os.tag == .linux) {
+        module.addIncludePath(b.dependency("openssl", .{}).path("include"));
+        module.addIncludePath(pinned.output.path(b, "include"));
+        module.addCSourceFile(.{ .file = b.path("src/openssl_cpu_capabilities.c"), .flags = native_c_flags });
+    }
 }
 
 fn linkNghttp2(b: *std.Build, module: *std.Build.Module, pinned: PinnedTransport) void {
