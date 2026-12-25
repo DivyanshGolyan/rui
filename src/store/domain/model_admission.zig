@@ -1496,7 +1496,7 @@ const prepared_bytes = rsql.Read(.{
 });
 
 const pressure_oracle = rsql.Write(.{
-    .sql = "UPDATE session_state SET state_version=state_version FROM @rows(?1) batch WHERE session_state.session_ref=batch.session AND EXISTS(SELECT 1 FROM session touched_oracle WHERE touched_oracle.session_ref=batch.session) AND @same(" ++
+    .sql = "UPDATE session_state SET next_position=next_position FROM @rows(?1) batch WHERE session_state.session_ref=batch.session AND EXISTS(SELECT 1 FROM session touched_oracle WHERE touched_oracle.session_ref=batch.session) AND @same(" ++
         uncoveredBytesUsingSql("batch.session", "batch.covered", "batch.frontier", "batch.results", "batch.cutoff", "batch.first", true) ++ ",batch.uncovered)",
     .Args = rsql.RowList(struct { session: change_ring.Id, covered: u64, frontier: u64, results: u64, uncovered: ?u64, cutoff: u64, first: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
