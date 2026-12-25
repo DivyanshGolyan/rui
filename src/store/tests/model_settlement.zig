@@ -537,10 +537,10 @@ const OversizedItem = struct {
             if (item == .reasoning and count == parts) try std.testing.expectEqual(parts - 2, summaries.count());
             switch (item) {
                 .reasoning => try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content b ON b.content_id=i.extras_content_id " ++
-                    "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.part_count=?3 AND i.message_content_id IS NULL AND i.hosted_action IS NULL AND b.private=1", .{ operation, ordinal, part_count })),
+                    "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.message_content_id IS NULL AND i.hosted_action IS NULL AND b.private=1", .{ operation, ordinal })),
                 .find_in_page, .failed_search => {
                     try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content b ON b.content_id=i.extras_content_id " ++
-                        "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.part_count=0 AND i.message_content_id IS NULL AND i.hosted_action=?3 AND i.call_failed=?4 AND b.private=1", .{
+                        "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.message_content_id IS NULL AND i.hosted_action=?3 AND i.call_failed=?4 AND b.private=1", .{
                         operation,
                         ordinal,
                         @as(u64, if (item == .find_in_page) 3 else 1),
@@ -557,7 +557,7 @@ const OversizedItem = struct {
                     try wholeText(item, &whole.writer);
                     const digest = protocol.contentDigest(whole.written());
                     try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id JOIN content b ON b.content_id=i.extras_content_id " ++
-                        "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.part_count=?3 AND c.digest=?4 AND c.byte_length=?5 AND c.private=0 AND b.private=1", .{ operation, ordinal, part_count, store_testing.Blob{ .bytes = &digest }, whole.written().len }));
+                        "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND c.digest=?3 AND c.byte_length=?4 AND c.private=0 AND b.private=1", .{ operation, ordinal, store_testing.Blob{ .bytes = &digest }, whole.written().len }));
                     var reader: ContentReader = undefined;
                     reader.open(try storage.openContent(storage.bind(), .{ .digest = digest, .length = whole.written().len }));
                     defer reader.close();

@@ -2066,6 +2066,13 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
             break :dropped try std.mem.replaceOwned(u8, std.testing.allocator, read_columns, "\"source_catalog_position\",", "");
         } else try std.testing.allocator.dupe(u8, read_columns);
         defer std.testing.allocator.free(columns);
+        var kept: []u8 = try std.testing.allocator.dupe(u8, columns);
+        defer std.testing.allocator.free(kept);
+        for ([_][]const u8{ ",\"response_id\"", ",\"replay_omits_reasoning_text\"", ",\"part_count\"" }) |dropped_since| {
+            const next = try std.mem.replaceOwned(u8, std.testing.allocator, kept, dropped_since, "");
+            std.testing.allocator.free(kept);
+            kept = next;
+        }
         const current_columns = if (comptime std.mem.eql(u8, name, "action_operation")) columns: {
             try std.testing.expect(std.mem.indexOf(u8, columns, "\"bash_timeout_ms\"") != null);
             const renamed = try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"bash_timeout_ms\"", "\"attempt_timeout_ms\"");
@@ -2075,12 +2082,12 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
             const labelled = try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"label\"", "\"call_label\"");
             defer std.testing.allocator.free(labelled);
             break :columns try std.mem.replaceOwned(u8, std.testing.allocator, labelled, "\"subject\"", "\"call_subject\"");
-        } else try std.testing.allocator.dupe(u8, columns);
+        } else try std.testing.allocator.dupe(u8, kept);
         defer std.testing.allocator.free(current_columns);
         const current_table = if (comptime std.mem.eql(u8, name, "model_tool_call")) "model_output_item WHERE call_ordinal IS NOT NULL" else if (comptime std.mem.eql(u8, name, "conversation_entry")) "conversation_entry WHERE entry_kind<>6" else name;
-        const forward = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM original_{s} EXCEPT SELECT {s} FROM {s})", .{ columns, name, current_columns, current_table }, 0);
+        const forward = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM original_{s} EXCEPT SELECT {s} FROM {s})", .{ kept, name, current_columns, current_table }, 0);
         defer std.testing.allocator.free(forward);
-        const reverse = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM {s} EXCEPT SELECT {s} FROM original_{s})", .{ current_columns, current_table, columns, name }, 0);
+        const reverse = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM {s} EXCEPT SELECT {s} FROM original_{s})", .{ current_columns, current_table, kept, name }, 0);
         defer std.testing.allocator.free(reverse);
         try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, forward));
         try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, reverse));
