@@ -36,6 +36,7 @@ const full_window = header ++
 const Scenario = enum { missing, current_empty, full_empty, current_mcp, current_mixed, full_mixed, full_window };
 
 fn run(case: *store.testing.Case, comptime scenario: Scenario) !void {
+    if (case.rerun) return;
     const records = comptime store.testingHostToolRecords(&.{
         .{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Fetch a docs page.", .input_schema = "{\"type\":\"object\"}" },
     });

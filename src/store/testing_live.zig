@@ -6,17 +6,27 @@ const Unit = @import("lane_unit.zig").Unit;
 const LaneLoan = @import("Store.zig").LaneLoan;
 const DispatchWake = @import("../DispatchWake.zig");
 
-const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake };
+const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, next: ?*Driven = null };
 
 var serial: std.Io.Mutex = .init;
-var driven: [8]?*Driven = @splat(null);
+var driven: ?*Driven = null;
 threadlocal var driving = false;
 
-fn find(lane: *const Lane) ?*?*Driven {
-    for (&driven) |*slot| if (slot.*) |held| {
-        if (held.lane == lane) return slot;
-    };
-    return null;
+fn linkTo(lane: *const Lane) *?*Driven {
+    var link = &driven;
+    while (link.*) |held| : (link = &held.next) if (held.lane == lane) break;
+    return link;
+}
+
+fn attach(allocator: std.mem.Allocator, lane: *Lane) !*Driven {
+    const held = try allocator.create(Driven);
+    errdefer allocator.destroy(held);
+    var wake = try DispatchWake.init();
+    errdefer wake.deinit();
+    held.* = .{ .lane = lane, .wake = wake, .unit = try allocator.create(Unit) };
+    held.unit.init(lane);
+    lane.attachUnnoticed(held.unit, held.wake.sender());
+    return held;
 }
 
 pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
@@ -24,21 +34,14 @@ pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, sessi
     const io = lane.host.io;
     serial.lockUncancelable(io);
     defer serial.unlock(io);
-    if (find(lane) != null) @panic("Store call on a lane whose snapshot marker is held");
+    if (linkTo(lane).* != null) @panic("Store call on a lane whose snapshot marker is held");
     if (lane.unit != null) return false;
     driving = true;
     defer driving = false;
-    const held = try allocator.create(Driven);
-    held.lane = lane;
-    held.wake = try DispatchWake.init();
-    held.unit = try allocator.create(Unit);
-    held.unit.init(lane);
-    lane.attachUnnoticed(held.unit, held.wake.sender());
+    const held = try attach(allocator, lane);
     defer if (lane.snapshotHeld()) {
-        for (&driven) |*slot| if (slot.* == null) {
-            slot.* = held;
-            break;
-        };
+        held.next = driven;
+        driven = held;
     } else close(allocator, held);
     std.debug.assert(try lane.enqueue(client, session, .fixture));
     drive(held.unit);
@@ -61,12 +64,12 @@ fn close(allocator: std.mem.Allocator, held: *Driven) void {
 pub fn released(allocator: std.mem.Allocator, lane: *Lane) void {
     serial.lockUncancelable(lane.host.io);
     defer serial.unlock(lane.host.io);
-    const slot = find(lane) orelse return;
-    const held = slot.*.?;
+    const link = linkTo(lane);
+    const held = link.* orelse return;
     driving = true;
     defer driving = false;
     drive(held.unit);
-    slot.* = null;
+    link.* = held.next;
     close(allocator, held);
 }
 
