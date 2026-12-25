@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 NEXT = 'to be dropped in the next format step'
+STRICT = 'backs a foreign key of the strict schema, which only tests create'
 PAYLOAD = "MySQL's rendering of @payload reads it, src/store/rsql.zig"
 ALLOWED = {
     'session_state.open_action_count': NEXT,
@@ -11,11 +12,11 @@ ALLOWED = {
     'context_capture.recorded_at': NEXT,
     'model_output_item.replay_omits_reasoning_text': NEXT,
     'model_output_item.part_count': NEXT,
-    'action_operation.tool_kind': NEXT,
+    'action_operation.tool_kind': STRICT,
     'index turn_outcome_unpositioned': NEXT,
-    'index content_part_by_part': NEXT,
-    'index session_obligation_parent': NEXT,
-    'index session_revision_refused_operation': NEXT,
+    'index content_part_by_part': STRICT,
+    'index session_obligation_parent': STRICT,
+    'index session_revision_refused_operation': STRICT,
     'store.epoch': 'the MySQL writer fence reads it in raw SQL, src/store/engine/mysql_open.zig and Mysql.zig',
     'store_lane.commit_seq': 'MySQL settles a lost COMMIT from it in raw SQL, src/store/engine/mysql_open.zig',
     'content.head': PAYLOAD,
