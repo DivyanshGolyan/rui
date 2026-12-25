@@ -278,7 +278,7 @@ AssertionError
 
     def test_ambiguous_live_root_cannot_be_replaced_by_local_subset(self):
         cause = report_issue.Cause("TLS failed", paths=["src/tls_client/tls_client.zig"], zig_test="tls.test.foo")
-        for matrix in ("test-native+test-pg", "test-pg+test-native"):
+        for matrix in ("test-native+mysql-wire-integration", "mysql-wire-integration+test-native"):
             self.assertIsInstance(prepush.red_command(job(f"linux suites ({matrix})"), cause, AVAILABLE), prepush.Skipped)
 
     def test_cancelled_test_step_is_classified_and_rerun(self):
@@ -369,23 +369,18 @@ AssertionError
     def test_composed_and_packed_parts_preserve_each_failed_binary(self):
         roots = (("unit-native-tests", "codex_auth.test.refresh", "test-native"),
                  ("unit-store-tests", "store.tests.test.previous Store root failure", "test-store"),
-                 ("test-http", "tests.test.a read cap defers expiry only for streams on that connection", "test-http"),
-                 ("test-pg", "pg.test.live query", None))
-        for matrix in ("check", "check-full", "full-execution", "check+test-logic", "test-native+test-store+test-http+test-pg"):
+                 ("test-http", "tests.test.a read cap defers expiry only for streams on that connection", "test-http"))
+        for matrix in ("check", "check-full", "full-execution", "check+test-logic", "test-native+test-store+test-http"):
             for index, (binary, test, target) in enumerate(roots):
                 with self.subTest(matrix=matrix, binary=binary):
                     self.configure(jobs=[job(f"linux suites ({matrix})")], run=dict(RUN, run_attempt=len(matrix) * 10 + index),
                                    log=f"error: '{test}' failed\nfailed command: ./.zig-cache/o/ci-compiled/{binary} --listen=-\n")
                     checks = self.plan()[1]
                     commands = [command for _, command in checks if not isinstance(command, prepush.Skipped)]
-                    if target is None:
-                        self.assertFalse(commands)
-                        self.assertIn("Postgres", checks[0][1].reason)
-                    else:
-                        self.assertEqual(len(commands), 1)
-                        start = commands[0].index("zig")
-                        self.assertEqual(commands[0][start + 3], target)
-                        self.assertIn(f"-Dtest-filter={test}", commands[0])
+                    self.assertEqual(len(commands), 1)
+                    start = commands[0].index("zig")
+                    self.assertEqual(commands[0][start + 3], target)
+                    self.assertIn(f"-Dtest-filter={test}", commands[0])
         for binary, test, _ in roots:
             cause = report_issue.Cause("a red", zig_test=test, zig_binary=binary)
             self.assertIsInstance(prepush.red_command(job("linux suites (full-callers)"), cause, AVAILABLE), prepush.Skipped)
@@ -393,7 +388,7 @@ AssertionError
     def test_ci_40_logic_core_replay_uses_its_owner_for_each_reporting_binary(self):
         graph = prepush.tree_graph()
         cases = (
-            ("src/host_reply.zig", "host_reply.test.every reply renders its exact worst-case bound from the shape it writes",
+            ("src/host_reply.zig", "host_reply.test.the widest activity page renders at exactly its bound",
              ("test-logic_tests", "unit-native-tests", ""), "test-logic-only"),
             ("src/HostDiagnostics.zig", "HostDiagnostics.test.startup diagnostics rotate before growth, repair tails and retain failures",
              ("unit-native-tests", ""), "test-native"),
@@ -484,7 +479,6 @@ AssertionError
             "parser-fuzz-parser_fuzz_tests": ("fuzz-parsers", {"test-logic"}),
             "parser-fuzz-llvm-parser_fuzz_tests": ("fuzz-parsers", {"fuzz-parsers"}),
             "test-http": ("test-http", {"test-http", "check", "check-full", "full-execution"}),
-            "test-pg": ("test-pg", {"test-pg", "check", "check-full", "full-execution"}),
             "rui-mysql-wire-test-mysql_wire_test": ("mysql-wire-integration", {"mysql-wire-integration"}),
         }
         graph = prepush.tree_graph()
@@ -515,9 +509,9 @@ AssertionError
         self.assertIsNone(prepush.unit_target([("test-logic", "all")], cause, graph))
 
     def test_live_and_upgrade_checks_are_skipped(self):
-        for name in ("linux suites (test-pg)", "previous_release_upgrade"):
+        for name in ("linux suites (mysql-wire-integration)", "previous_release_upgrade"):
             with self.subTest(name=name):
-                command = prepush.red_command(job(name), report_issue.Cause("a red", zig_test="pg.test.foo"), AVAILABLE)
+                command = prepush.red_command(job(name), report_issue.Cause("a red", zig_test="mysql_wire_test.test.foo"), AVAILABLE)
                 self.assertIsInstance(command, prepush.Skipped)
 
 

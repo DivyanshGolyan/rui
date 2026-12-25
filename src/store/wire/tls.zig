@@ -8,8 +8,6 @@ pub const HostKind = shared.HostKind;
 
 pub const max_record_bytes = 16 * 1024 + 2048 + 5;
 
-pub const ChannelBinding = @import("scram.zig").ChannelBinding;
-
 pub const Wire = struct {
     in: []const u8,
     in_used: usize = 0,
@@ -118,20 +116,6 @@ pub const Session = struct {
         var count: usize = 0;
         if (c.SSL_read_ex(self.ssl, plain.ptr, plain.len, &count) == 1) return .{ .bytes = count };
         return self.status();
-    }
-
-    pub fn channelBinding(self: *const Session) ?ChannelBinding {
-        const cert = c.SSL_get0_peer_certificate(self.ssl) orelse return null;
-        var digest_nid: c_int = c.NID_undef;
-        if (c.OBJ_find_sigid_algs(c.X509_get_signature_nid(cert), &digest_nid, null) != 1) return null;
-        if (digest_nid == c.NID_md5 or digest_nid == c.NID_sha1) digest_nid = c.NID_sha256;
-        const digest = c.EVP_get_digestbynid(digest_nid) orelse return null;
-        var binding: ChannelBinding = .{ .buffer = undefined, .len = 0 };
-        comptime std.debug.assert(binding.buffer.len >= c.EVP_MAX_MD_SIZE);
-        var len: c_uint = 0;
-        if (c.X509_digest(cert, digest, &binding.buffer, &len) != 1) return null;
-        binding.len = @intCast(len);
-        return binding;
     }
 
     fn attach(self: *Session, wire: *Wire) void {

@@ -16,7 +16,7 @@ SUBJECTS = (
     "SQLite", "MySQL", "InnoDB", "OpenSSL", "SecTrust", "nghttp2", "libyaml", "curl", "libvaxis", "vxfw",
     "pi-durable",
     "GitHub", "actions/cache", "OpenAI", "ChatGPT", "Open Responses", "gh", "npm", "pip",
-    "HTTP/1.1", "HTTP/2", "TLS", "SSE", "OAuth", "OpenID", "MCP", "SCRAM", "WHATWG", "terminfo",
+    "HTTP/1.1", "HTTP/2", "TLS", "SSE", "OAuth", "OpenID", "MCP", "WHATWG", "terminfo",
     "Terminals", "Ghostty", "Kitty", "tmux", "screen", "Windows Terminal", "Apple Terminal",
 )
 GENERATED = (

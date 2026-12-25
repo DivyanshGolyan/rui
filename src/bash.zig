@@ -2816,7 +2816,3 @@ test "Bash capture reclaims MCP output from the same scratch budget" {
     try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), retention.occupied());
 }
-
-test {
-    _ = @import("bash_result_legacy_test.zig");
-}

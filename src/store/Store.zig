@@ -1042,14 +1042,6 @@ pub const Store = struct {
         return owned.settled_generation.load(.acquire);
     }
 
-    pub fn requestSyncForLines(self: *Store) error{StoreFenced}!void {
-        if (self.redoPending()) return;
-        const subscriber = self.commitSubscriber().load(.acquire) orelse return;
-        const has_lines = subscriber.has_lines orelse return;
-        if (!has_lines(subscriber.context) or self.settledGeneration() == self.commitGeneration()) return;
-        _ = try self.durableTicket();
-    }
-
     const SettleAsk = struct {
         proofs: [compiled_lanes]Queue.Proof = undefined,
         count: usize = 0,
@@ -3949,10 +3941,6 @@ pub const Store = struct {
         return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.load(.acquire);
     }
 
-    pub fn stagedWrites(self: *const Store) u64 {
-        return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).staged_writes.load(.acquire);
-    }
-
     fn controlCommitted(self: *Store) void {
         _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
     }
@@ -4523,7 +4511,6 @@ comptime {
 pub const CommitSubscriber = struct {
     context: *anyopaque,
     notify: *const fn (context: *anyopaque) void,
-    has_lines: ?*const fn (context: *anyopaque) bool = null,
 };
 
 const Proof = struct {
@@ -6224,7 +6211,6 @@ const OutOfLine = struct {
     ids: HostValues,
     tools: HostTools,
     control_generation: std.atomic.Value(u64),
-    staged_writes: std.atomic.Value(u64) = .init(0),
     command_keys: Guarded([K]?CommandClaim),
     commit_wakes: Guarded(?*Store.DispatchRegistration),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
@@ -6305,7 +6291,6 @@ fn createRing(count: u8) error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.pump = .{ .pairs = .init(count) };
     owned.model_timings = .{};
     owned.control_generation = .init(0);
-    owned.staged_writes = .init(0);
     owned.command_keys = .init(@splat(null));
     owned.commit_wakes = .init(null);
     owned.commit_subscriber = .init(null);
@@ -6556,7 +6541,6 @@ pub const Entry = struct {
 
     pub fn release(self: Entry) void {
         if (@import("builtin").is_test and self.lane.entry_owes == .answer) @panic("an entry read the Store and was released without finishing or leaving");
-        const store = self.lane.host;
         self.lane.engine.releaseEntry();
         self.lane.releaseScratch();
         const reruns = self.lane.unit == null and self.lane.engine == .mysql and self.lane.engine.mysql.defersFence();
@@ -6566,7 +6550,6 @@ pub const Entry = struct {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             self.lane.staged += 1;
-            _ = @as(*OutOfLine, @fieldParentPtr("ring", store.changes)).staged_writes.fetchAdd(1, .release);
             self.lane.outbox.stage(&self.lane.shard.touched, self.lane.staged);
             if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
             self.lane.survey.kept = if (self.lane.survey.kept == .fresh) .ready else .none;

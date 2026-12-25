@@ -13,7 +13,7 @@ class MatrixIdentityTest(unittest.TestCase):
 
     def test_every_unit_gate_round_trips_standalone_and_packed(self):
         gates = ("test", "test-native", "test-store", "test-full", "test-logic", "test-logic-only",
-                 "fuzz-parsers", "test-http", "test-pg", "mysql-wire-integration", "check", "check-full")
+                 "fuzz-parsers", "test-http", "mysql-wire-integration", "check", "check-full")
         for gate in gates:
             for targets in ([gate], [gate, "test-logic", "test-http", "test-store"]):
                 with self.subTest(targets=targets):
@@ -46,7 +46,7 @@ class MatrixIdentityTest(unittest.TestCase):
         self.assertIn("full-callers", [group["name"] for group in packed["groups"]])
         self.assertIn("full-execution", [row["name"] for row in standalone])
         self.assertEqual(result[:-1], standalone)
-        self.assertTrue(all(not row["live_mysql"] and not row["live_postgres"] for row in original["include"]
+        self.assertTrue(all(not row["live_mysql"] for row in original["include"]
                             if row not in standalone))
         self.assertCountEqual(matrix_targets(packed["name"]),
                               [(target, group["part"]) for group in packed["groups"] for target in group["targets"]])
@@ -100,7 +100,7 @@ class MatrixIdentityTest(unittest.TestCase):
 
     def test_promotion_pairs_only_the_proven_live_engine_and_process_lanes(self):
         targets = ["check-full", "host-status-integration", "settings-integration", "transport-h2-integration"]
-        for extra, paired in (([], True), (["mysql-wire-integration"], False), (["test-pg"], False),
+        for extra, paired in (([], True), (["mysql-wire-integration"], False),
                               (["upgrade-integration"], False)):
             with self.subTest(extra=extra):
                 original = shards([*targets, *extra], limit=2, mysql_suites={"host-status-integration"})

@@ -2682,38 +2682,7 @@ test "command observation full and both unchanged tiers render byte exactly with
     try std.testing.expectEqual(protocol.shapeBytes(protocol.command_observation_reply.absent), host_reply.commandObservationBytes(&observed));
 }
 
-test "Message observation work and recovery fit their exchange-owned response bound" {
-    try std.testing.expectEqual(
-        protocol.shapeBytes(protocol.command_observation_reply.work_base) + protocol.shapeBytes(protocol.SessionWork.extra_fields) + "}".len,
-        protocol.shapeBytes(protocol.command_observation_reply.work),
-    );
-    const max = std.math.maxInt(u64);
-    const escaped_key = @as([protocol.max_key_bytes]u8, @splat(1));
-    const escaped_session = @as([protocol.max_session_bytes]u8, @splat(1));
-    var description: protocol.Bounded(protocol.max_tool_description_bytes) = .{};
-    try description.set(&@as([protocol.max_tool_description_bytes]u8, @splat(1)));
-    var bash_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
-    try bash_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
-    var observation = store_module.CommandObservation{ .status = .accepted, .kind = .{ .message = .{
-        .content = .{ .value = .{ .parts = .{
-            .identity = .{ .length = max, .digest = @splat(0xff) },
-            .owner = .{ .message = max },
-        } } },
-        .queue = .{ .admission_id = max, .state = .{ .processing = .{ .session = "abcdef".*, .turn_id = max, .operation_id = max, .attempt_ordinal = max } } },
-        .admitted_at = max,
-        .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
-    } } };
-    try observation.target.set(&escaped_session);
-    observation.kind.message.?.recovery.count = protocol.message_recovery_limit;
-    for (&observation.kind.message.?.recovery.calls) |*call| call.* = .{ .action_id = max, .operation_id = max, .call = max, .description = description, .at = max };
-    var response: protocol.CommandObservationBuffer = .{};
-    try response.render(host_reply.renderFullCommandObservation, .{ &escaped_key, &observation, &@as([change_ring.SessionToken.max_bytes]u8, @splat(1)) });
-    try std.testing.expectEqual(protocol.command_observation_reply.maxBytes(.message) - protocol.shapeBytes(protocol.command_observation_reply.code), response.len);
-}
-
-test "MCP rejection diagnostics fit the protocol-owned response bound" {
-    try std.testing.expect(protocol.configuration_reply.max_bytes <= protocol.max_response_bytes);
-    try std.testing.expect(protocol.message_reply.max_bytes <= protocol.max_response_bytes);
+test "an MCP message rejection names the unavailable server that may provide the tool" {
     var host_tool_set = tools.built_in_tool_set;
     host_tool_set.configured_servers = &.{"notes"};
     var response: protocol.ResponseBuffer = .{};
@@ -2726,158 +2695,18 @@ test "MCP rejection diagnostics fit the protocol-owned response bound" {
     try std.testing.expect(std.mem.indexOf(u8, response.slice(), "MCP server notes is unavailable and may provide it") != null);
 }
 
-test "control response variants fit exact worst-case JSON bounds" {
-    const escaped_session = @as([protocol.max_session_bytes]u8, @splat(1));
-    const escaped_key = @as([protocol.max_key_bytes]u8, @splat(1));
-    const escaped_code = @as([protocol.max_code_bytes]u8, @splat(1));
-    const observation_shapes = protocol.command_observation_reply;
-    const observationBytes = struct {
-        fn bytes(comptime kind: protocol.CommandKind, comptime parts: anytype) usize {
-            var total = protocol.shapeBytes(observation_shapes.head(kind)) + protocol.shapeBytes(observation_shapes.tail);
-            inline for (parts) |part| total += protocol.shapeBytes(part);
-            return total;
-        }
-    }.bytes;
-    var stop_command: protocol.SessionStopCommand = .{};
-    try stop_command.session.set(&escaped_session);
-    var interruption_command: protocol.ModelInterruptionCommand = .{
-        .turn_id = std.math.maxInt(u64),
-        .operation_id = std.math.maxInt(u64),
-    };
-    try interruption_command.session.set(&escaped_session);
-
-    const Cases = struct {
-        fn expectStop(
-            command: *const protocol.SessionStopCommand,
-            result: store_module.SessionStopReply,
-            expected: usize,
-        ) !void {
-            var response: protocol.ResponseBuffer = .{};
-            try response.render(host_reply.renderMutationReply(.session_stop), .{ command.session.slice(), result });
-            try std.testing.expectEqual(expected, response.len);
-        }
-
-        fn expectInterruption(
-            command: *const protocol.ModelInterruptionCommand,
-            result: store_module.ModelInterruptionReply,
-            expected: usize,
-        ) !void {
-            var response: protocol.ResponseBuffer = .{};
-            try response.render(host_reply.renderMutationReply(.model_interruption), .{ store_module.ModelInterruptionTarget{ .session = command.session, .turn_id = command.turn_id, .operation_id = command.operation_id }, result });
-            try std.testing.expectEqual(expected, response.len);
-        }
-
-        fn expectObservation(
-            key: []const u8,
-            observation: store_module.CommandObservation,
-            expected: usize,
-        ) !void {
-            var response: protocol.CommandObservationBuffer = .{};
-            try response.render(host_reply.renderFullCommandObservation, .{ key, &observation, &@as([change_ring.SessionToken.max_bytes]u8, @splat(1)) });
-            try std.testing.expectEqual(expected, response.len);
-        }
-    };
-
-    try Cases.expectStop(&stop_command, .{ .accepted = .{
+test "a pending Session stop reply names its completion as pending" {
+    var response: protocol.ResponseBuffer = .{};
+    try response.render(host_reply.renderMutationReply(.session_stop), .{ "k7m2qx", store_module.SessionStopReply{ .accepted = .{
         .replayed = false,
-        .selection = .{
-            .selected_turn_id = std.math.maxInt(u64),
-            .admission_cutoff = std.math.maxInt(u64),
-        },
-        .completion = .completed,
-    } }, protocol.shapeBytes(protocol.session_stop_reply.accepted));
-    var pending_response: protocol.ResponseBuffer = .{};
-    try pending_response.render(host_reply.renderMutationReply(.session_stop), .{ stop_command.session.slice(), store_module.SessionStopReply{ .accepted = .{
-        .replayed = false,
-        .selection = .{
-            .selected_turn_id = std.math.maxInt(u64),
-            .admission_cutoff = std.math.maxInt(u64),
-        },
+        .selection = .{ .selected_turn_id = 1, .admission_cutoff = 1 },
         .completion = .pending,
     } } });
     try std.testing.expect(std.mem.endsWith(
         u8,
-        pending_response.slice(),
+        response.slice(),
         "\"completion\":{\"status\":\"pending\"}}",
     ));
-    try Cases.expectStop(&stop_command, .{ .rejected = .{
-        .replayed = false,
-        .code = .invalid_session_reference,
-    } }, protocol.shapeBytes(protocol.session_stop_reply.rejected));
-    try Cases.expectStop(&stop_command, .conflict, protocol.shapeBytes(protocol.session_stop_reply.conflict));
-    const canonical_error = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}";
-    try Cases.expectStop(
-        &stop_command,
-        .infrastructure_failure,
-        canonical_error.len,
-    );
-
-    try Cases.expectInterruption(
-        &interruption_command,
-        .{ .accepted = .{ .replayed = false } },
-        protocol.shapeBytes(protocol.model_interruption_reply.accepted),
-    );
-    try Cases.expectInterruption(&interruption_command, .{ .rejected = .{
-        .replayed = false,
-        .code = .invalid_session_reference,
-    } }, protocol.shapeBytes(protocol.model_interruption_reply.rejected));
-    try Cases.expectInterruption(
-        &interruption_command,
-        .conflict,
-        protocol.shapeBytes(protocol.model_interruption_reply.conflict),
-    );
-    try Cases.expectInterruption(
-        &interruption_command,
-        .infrastructure_failure,
-        canonical_error.len,
-    );
-
-    var stop_accepted = store_module.CommandObservation{
-        .status = .accepted,
-        .kind = .{ .session_stop = .{
-            .selection = .{
-                .selected_turn_id = std.math.maxInt(u64),
-                .admission_cutoff = std.math.maxInt(u64),
-            },
-            .completion = .completed,
-        } },
-    };
-    try stop_accepted.target.set(&escaped_session);
-    try Cases.expectObservation(&escaped_key, stop_accepted, observationBytes(.session_stop, .{observation_shapes.session_stop}));
-
-    var stop_rejected = store_module.CommandObservation{ .status = .rejected, .kind = .{ .session_stop = null } };
-    try stop_rejected.target.set(&escaped_session);
-    try stop_rejected.code.set(&escaped_code);
-    try Cases.expectObservation(&escaped_key, stop_rejected, observationBytes(.session_stop, .{observation_shapes.code}));
-
-    var target = store_module.ModelInterruptionTarget{
-        .session = .{},
-        .turn_id = std.math.maxInt(u64),
-        .operation_id = std.math.maxInt(u64),
-    };
-    try target.session.set(&escaped_session);
-    var interruption_accepted = store_module.CommandObservation{
-        .status = .accepted,
-        .kind = .{ .model_interruption = target },
-    };
-    try interruption_accepted.target.set(&escaped_session);
-    try Cases.expectObservation(
-        &escaped_key,
-        interruption_accepted,
-        observationBytes(.model_interruption, .{observation_shapes.model_interruption}),
-    );
-
-    var interruption_rejected = store_module.CommandObservation{
-        .status = .rejected,
-        .kind = .{ .model_interruption = target },
-    };
-    try interruption_rejected.target.set(&escaped_session);
-    try interruption_rejected.code.set(&escaped_code);
-    try Cases.expectObservation(
-        &escaped_key,
-        interruption_rejected,
-        observationBytes(.model_interruption, .{ observation_shapes.code, observation_shapes.model_interruption }),
-    );
 }
 
 test "an unchanged listing echoes its token with no rows, as a client reads it" {

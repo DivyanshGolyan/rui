@@ -17,7 +17,7 @@ import live_engines
 import live_engine_step
 import mysql_server
 
-ENGINE_NAME = re.compile(r"\bRUI_TEST_(?:MYSQL|PG)_[A-Z_]+|\bRUI_TEST_REQUIRE_ENGINES\b")
+ENGINE_NAME = re.compile(r"\bRUI_TEST_MYSQL_[A-Z_]+|\bRUI_TEST_REQUIRE_ENGINES\b")
 
 
 class ProxyConfigTest(unittest.TestCase):
@@ -205,11 +205,6 @@ class NamesTest(unittest.TestCase):
 
 class ExportTest(unittest.TestCase):
     def test_export_appends_the_engine_and_names_each_value(self):
-        lines = live_engines.export_lines("postgres", ["5432", "secret", "/ca.crt"], {live_engines.REQUIRE: "mysql"})
-        self.assertEqual(lines, [
-            "RUI_TEST_REQUIRE_ENGINES=mysql,postgres", "RUI_TEST_PG_PORT=5432",
-            "RUI_TEST_PG_PASSWORD=secret", "RUI_TEST_PG_CA_FILE=/ca.crt",
-        ])
         self.assertEqual(live_engines.export_lines("mysql", ["s", "p", "r"], {})[0], "RUI_TEST_REQUIRE_ENGINES=mysql")
         with self.assertRaises(ValueError):
             live_engines.export_lines("mysql", ["s", "p"], {})
@@ -218,10 +213,10 @@ class ExportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             github_env = Path(directory, "env")
             github_env.write_text("EARLIER=1\n")
-            environ = {"GITHUB_ENV": str(github_env), live_engines.REQUIRE: "postgres"}
+            environ = {"GITHUB_ENV": str(github_env), live_engines.REQUIRE: "sqlite"}
             self.assertEqual(live_engine_step.main(["export", "mysql", "/s.sock", "pw", "/record"], environ), 0)
             self.assertEqual(github_env.read_text().splitlines(), [
-                "EARLIER=1", "RUI_TEST_REQUIRE_ENGINES=postgres,mysql", "RUI_TEST_MYSQL_SOCKET=/s.sock",
+                "EARLIER=1", "RUI_TEST_REQUIRE_ENGINES=sqlite,mysql", "RUI_TEST_MYSQL_SOCKET=/s.sock",
                 "RUI_TEST_MYSQL_ROOT_PASSWORD=pw", "RUI_TEST_MYSQL_RECORD=/record",
             ])
 

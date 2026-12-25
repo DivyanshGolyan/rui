@@ -4,7 +4,7 @@ import re
 import unittest
 
 from infra_cause import INFRA_ACTIONS, INFRA_STEPS
-from failure_cause import (AGGREGATES, PINNED, PROMOTE_AGGREGATES, cause, causes,
+from failure_cause import (AGGREGATES, PROMOTE_AGGREGATES, cause, causes,
                            retry_refusal)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -124,11 +124,6 @@ class CauseTest(unittest.TestCase):
         found = causes(verdicts + [unacquired], lambda job: [], lambda job: None)
         self.assertEqual(found, [("qualify / selected / macos suites (check)", "unassigned", "cancelled before any step ran")])
 
-    def test_a_job_routed_to_the_personal_mac_says_so(self):
-        lost = job("macos_build", conclusion="cancelled", labels=("self-hosted", "macOS", "ARM64", "rui-mac"))
-        self.assertEqual(causes([lost], lambda job: [], lambda job: None),
-                         [("macos_build", "unassigned", "cancelled before any step ran" + PINNED)])
-
     def test_infra_steps_name_steps_that_exist(self):
         text = "\n".join(path.read_text() for path in WORKFLOWS)
         names = set(re.findall(r"(?m)^      - name: (.+)$", text))
@@ -237,7 +232,6 @@ class RetryTest(unittest.TestCase):
             ([dict(waiting, runner_id=7)], True, False),
             ([dict(waiting, runner_name="hosted")], True, False),
             ([dict(waiting, steps=[step("Set up job", "cancelled")])], True, False),
-            ([dict(waiting, labels=["rui-mac"])], False, False),
             ([], False, False),
         )
         for run, attempt, newer, (jobs, first, later) in product(
@@ -280,7 +274,6 @@ class RetryTest(unittest.TestCase):
             "the PR moved on": (self.RUN, self.INFRA, "b" * 40),
             "no open PR": (self.RUN, self.INFRA, None),
             "a diagnostic dispatch": (dict(self.RUN, event="workflow_dispatch"), self.INFRA, "a" * 40),
-            "a job on the personal Mac": (self.RUN, [("macos_build", "infra", "lost" + PINNED)], "a" * 40),
             "a promotion's check failed": (self.PROMOTION, self.INFRA + [("qualify / selected / linux suites (check)",
                                                                           "check", "failure")], 7),
             "a promotion's verdict alone failed": (self.PROMOTION, [], 7),
@@ -292,8 +285,6 @@ class RetryTest(unittest.TestCase):
                                                      self.INFRA + [("qualify / selected / linux suites (check)",
                                                                     "check", "failure")], 7),
             "no promotion listed": (self.PROMOTION, self.INFRA, None),
-            "a promotion on the personal Mac": (self.PROMOTION, [("selected / macos_build", "infra", "lost" + PINNED)],
-                                                7),
             "Promote's name on another event": (dict(self.PROMOTION, event="push"), self.INFRA, 7),
             "another workflow's dispatch": (dict(self.PROMOTION, name="Renderer contracts"), self.INFRA, 7),
         }

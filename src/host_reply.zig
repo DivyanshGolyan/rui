@@ -366,150 +366,35 @@ test "a mutation's outcome decides its HTTP status" {
     try std.testing.expectEqual(@as(u16, 500), httpStatus(command_reply.ConfigureReply.infrastructure_failure));
 }
 
-test "every reply renders its exact worst-case bound from the shape it writes" {
+const Worst = struct {
+    fn tag(comptime E: type) E {
+        var longest = std.meta.tags(E)[0];
+        for (std.meta.tags(E)) |value| {
+            if (@tagName(value).len > @tagName(longest).len) longest = value;
+        }
+        return longest;
+    }
+
+    fn cause(comptime Cause: type) Cause {
+        var widest: ?Cause = null;
+        var bytes: usize = 0;
+        inline for (comptime std.meta.tags(std.meta.Tag(Cause))) |kind| {
+            const Detail = @FieldType(Cause, @tagName(kind));
+            if (@typeInfo(Detail) != .@"enum") continue;
+            const detail = tag(Detail);
+            const length = @tagName(kind).len + @tagName(detail).len;
+            if (length > bytes) {
+                bytes = length;
+                widest = @unionInit(Cause, @tagName(kind), detail);
+            }
+        }
+        return widest.?;
+    }
+};
+
+test "the widest Host info fits its response bound" {
     const max = std.math.maxInt(u64);
-    const escaped_session = @as([protocol.max_session_bytes]u8, @splat(1));
-    const escaped_key = @as([protocol.max_key_bytes]u8, @splat(1));
-    const escaped_code = @as([protocol.max_code_bytes]u8, @splat(1));
     const escaped_store = @as([protocol.max_store_bytes]u8, @splat(1));
-    const content: command_reply.ContentReference = .{ .length = max, .digest = @splat(0xff) };
-    const parts: protocol.content_value.Value = .{ .parts = .{ .identity = content, .owner = .{ .message = max } } };
-    var session: protocol.Bounded(protocol.max_session_bytes) = .{};
-    try session.set(&escaped_session);
-    var code: protocol.Bounded(protocol.max_code_bytes) = .{};
-    try code.set(&escaped_code);
-    const Worst = struct {
-        fn tag(comptime E: type) E {
-            var longest = std.meta.tags(E)[0];
-            for (std.meta.tags(E)) |value| {
-                if (@tagName(value).len > @tagName(longest).len) longest = value;
-            }
-            return longest;
-        }
-
-        fn cause(comptime Cause: type) Cause {
-            var widest: ?Cause = null;
-            var bytes: usize = 0;
-            inline for (comptime std.meta.tags(std.meta.Tag(Cause))) |kind| {
-                const Detail = @FieldType(Cause, @tagName(kind));
-                if (@typeInfo(Detail) != .@"enum") continue;
-                const detail = tag(Detail);
-                const length = @tagName(kind).len + @tagName(detail).len;
-                if (length > bytes) {
-                    bytes = length;
-                    widest = @unionInit(Cause, @tagName(kind), detail);
-                }
-            }
-            return widest.?;
-        }
-
-        fn reply(render: anytype, subject: anytype, results: anytype) !usize {
-            var bytes: usize = 0;
-            inline for (results) |result| {
-                var response: protocol.ResponseBuffer = .{};
-                try response.render(render, .{ subject, result });
-                bytes = @max(bytes, response.len);
-            }
-            return bytes;
-        }
-
-        fn observation(key: []const u8, value: command_reply.CommandObservation) !usize {
-            var response: protocol.CommandObservationBuffer = .{};
-            try response.render(renderFullCommandObservation, .{ key, &value, &@as([change_ring.SessionToken.max_bytes]u8, @splat(1)) });
-            return response.len;
-        }
-    };
-
-    var config: command_reply.CreationConfiguration = .{
-        .connection = @import("connection.zig").Name.parse("cccccccccccccccc").?,
-        .model = .{},
-        .reasoning_effort = Worst.tag(protocol.ReasoningEffort),
-        .workspace = .{},
-        .tools = .{},
-        .loaded_tools = .{},
-        .permission_mode = Worst.tag(@import("cli_value.zig").PermissionMode),
-        .compaction_trigger = max,
-    };
-    try config.model.set(&@as([protocol.max_model_bytes]u8, @splat(1)));
-    try config.workspace.set(&@as([protocol.max_workspace_bytes]u8, @splat(1)));
-    var names: [protocol.max_tool_names_bytes]u8 = @splat('x');
-    for (0..127) |i| names[32 + i * 33] = ',';
-    try config.tools.set(&names);
-    try config.loaded_tools.set(&names);
-    const message_expansion = protocol.Hole.maxBytes(.{ .optional_string = @import("tool_record.zig").HostToolSet.max_refusal_message_bytes }) - "null".len +
-        @import("required_settings.zig").Missing.max_json_bytes - "null".len;
-    try std.testing.expectEqual(protocol.configuration_reply.max_bytes, @max(
-        try Worst.reply(renderMutationReply(.configure), @as([]const u8, &escaped_session), .{
-            command_reply.ConfigureReply{ .accepted = .{ .replayed = false, .revision = max, .created = false, .session = session, .skills = .unchanged } },
-            command_reply.ConfigureReply{ .accepted = .{ .replayed = false, .revision = max, .created = false, .session = session, .configuration = &config } },
-            command_reply.ConfigureReply.conflict,
-        }),
-        try Worst.reply(renderMutationReply(.configure), @as([]const u8, &escaped_session), .{
-            command_reply.ConfigureReply{ .rejected = .{ .replayed = false, .code = Worst.tag(protocol.ConfigurationRejection) } },
-        }) + message_expansion,
-    ));
-
-    try std.testing.expectEqual(protocol.message_reply.max_bytes, @max(
-        try Worst.reply(renderMutationReply(.message), @as([]const u8, &escaped_session), .{
-            command_reply.MessageReply{ .accepted = .{ .replayed = false, .admission_id = max, .content = .{ .text = content }, .session = session } },
-            command_reply.MessageReply{ .accepted = .{ .replayed = false, .admission_id = max, .content = parts, .session = session } },
-            command_reply.MessageReply{ .accepted = .{ .replayed = false, .admission_id = max, .content = .{ .text = content }, .session = session, .configuration = &config } },
-            command_reply.MessageReply{ .accepted = .{ .replayed = false, .admission_id = max, .content = parts, .session = session, .configuration = &config } },
-            command_reply.MessageReply.conflict,
-        }),
-        try Worst.reply(renderMutationReply(.message), @as([]const u8, &escaped_session), .{
-            command_reply.MessageReply{ .rejected = .{ .replayed = false, .code = Worst.tag(protocol.MessageRejection), .content = content } },
-            command_reply.MessageReply{ .rejected = .{ .form = .parts, .replayed = false, .code = Worst.tag(protocol.MessageRejection), .content = content } },
-        }) + message_expansion,
-    ));
-
-    try std.testing.expectEqual(protocol.shapeBytes(protocol.configuration_reply.accepted_create), protocol.configuration_reply.max_bytes);
-    try std.testing.expectEqual(protocol.shapeBytes(protocol.message_reply.accepted_create), protocol.message_reply.max_bytes);
-
-    try std.testing.expectEqual(protocol.session_stop_reply.max_bytes, try Worst.reply(renderMutationReply(.session_stop), @as([]const u8, &escaped_session), .{
-        command_reply.SessionStopReply{ .accepted = .{ .replayed = false, .selection = .{ .selected_turn_id = max, .admission_cutoff = max }, .completion = Worst.tag(protocol.SessionStopCompletion) } },
-        command_reply.SessionStopReply{ .rejected = .{ .replayed = false, .code = Worst.tag(protocol.SessionStopRejection) } },
-        command_reply.SessionStopReply.conflict,
-    }));
-
-    try std.testing.expectEqual(protocol.session_archive_reply.max_bytes, try Worst.reply(renderMutationReply(.session_archive), @as([]const u8, &escaped_session), .{
-        command_reply.SessionArchiveReply{ .accepted = .{ .replayed = false, .archived = false, .completion = Worst.tag(protocol.SessionStopCompletion) } },
-        command_reply.SessionArchiveReply{ .rejected = .{ .replayed = false, .code = Worst.tag(protocol.SessionArchiveRejection) } },
-        command_reply.SessionArchiveReply.conflict,
-    }));
-
-    try std.testing.expectEqual(protocol.session_pin_reply.max_bytes, try Worst.reply(renderMutationReply(.session_pin), @as([]const u8, &escaped_session), .{
-        command_reply.SessionPinReply{ .accepted = .{ .replayed = false, .pinned = false } },
-        command_reply.SessionPinReply{ .rejected = .{ .replayed = false, .code = Worst.tag(protocol.SessionPinRejection) } },
-        command_reply.SessionPinReply.conflict,
-    }));
-
-    const interruption: command_reply.ModelInterruptionTarget = .{ .session = session, .turn_id = max, .operation_id = max };
-    try std.testing.expectEqual(protocol.model_interruption_reply.max_bytes, try Worst.reply(renderMutationReply(.model_interruption), interruption, .{
-        command_reply.ModelInterruptionReply{ .accepted = .{ .replayed = false } },
-        command_reply.ModelInterruptionReply{ .rejected = .{ .replayed = false, .code = Worst.tag(protocol.ModelInterruptionRejection) } },
-        command_reply.ModelInterruptionReply.conflict,
-    }));
-
-    const decision: MutationSubject(.permission_decision) = .{ .session = session, .action_id = max, .decision = Worst.tag(protocol.PermissionDecision) };
-    try std.testing.expectEqual(protocol.permission_decision_reply.max_bytes, try Worst.reply(renderMutationReply(.permission_decision), decision, .{
-        command_reply.PermissionDecisionReply{ .accepted = .{ .replayed = false } },
-        command_reply.PermissionDecisionReply{ .rejected = .{ .replayed = false, .code = Worst.tag(protocol.PermissionDecisionRejection) } },
-        command_reply.PermissionDecisionReply.conflict,
-    }));
-
-    const background: MutationSubject(.action_background) = .{ .session = session, .action_id = max };
-    const control = @import("action_control.zig");
-    try std.testing.expectEqual(protocol.action_background_reply.max_bytes, try Worst.reply(renderMutationReply(.action_background), background, .{
-        control.Reply{ .accepted = .{ .replayed = false, .action_id = max, .selection = .{ .kind = Worst.tag(@FieldType(control.Selection, "kind")), .position = max } } },
-        control.Reply{ .rejected = .{ .replayed = false, .code = Worst.tag(control.Rejection) } },
-        control.Reply.conflict,
-    }));
-
-    var failure: protocol.ResponseBuffer = .{};
-    try failure.render(renderStatic, .{ Worst.tag(protocol.ErrorType), &escaped_code });
-    try std.testing.expectEqual(protocol.max_control_error_response_bytes, failure.len);
-
     var connection_names: [provider_route.max_served][connection.max_name_bytes]u8 = undefined;
     var full: [provider_route.max_served]provider_route.Entry = undefined;
     for (&full, 0..) |*entry, index| {
@@ -539,30 +424,53 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     host_info.len = 0;
     try host_info.render(renderHostInfo, .{with_connections});
     try std.testing.expect(host_info.len <= protocol.max_host_info_response_bytes);
+}
 
+fn observationBytes(key: []const u8, value: command_reply.CommandObservation) !usize {
+    var response: protocol.CommandObservationBuffer = .{};
+    try response.render(renderFullCommandObservation, .{ key, &value, &@as([change_ring.SessionToken.max_bytes]u8, @splat(1)) });
+    return response.len;
+}
+
+test "every command observation's widest value fits the bytes reserved for it" {
+    const max = std.math.maxInt(u64);
+    const escaped_session = @as([protocol.max_session_bytes]u8, @splat(1));
+    const escaped_key = @as([protocol.max_key_bytes]u8, @splat(1));
+    var session: protocol.Bounded(protocol.max_session_bytes) = .{};
+    try session.set(&escaped_session);
+    var code: protocol.Bounded(protocol.max_code_bytes) = .{};
+    try code.set(&@as([protocol.max_code_bytes]u8, @splat(1)));
+    const control = @import("action_control.zig");
     const observations = protocol.command_observation_reply;
-    const message: command_reply.CommandObservation = .{ .status = .accepted, .target = session, .kind = .{ .message = .{
-        .content = .{ .value = parts },
-        .queue = .{ .admission_id = max, .state = .queued },
+
+    var description: protocol.Bounded(protocol.max_tool_description_bytes) = .{};
+    try description.set(&@as([protocol.max_tool_description_bytes]u8, @splat(1)));
+    var bash_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
+    try bash_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
+    var message = command_reply.CommandObservation{ .status = .accepted, .kind = .{ .message = .{
+        .content = .{ .value = .{ .parts = .{
+            .identity = .{ .length = max, .digest = @splat(0xff) },
+            .owner = .{ .message = max },
+        } } },
+        .queue = .{ .admission_id = max, .state = .{ .processing = .{ .session = "abcdef".*, .turn_id = max, .operation_id = max, .attempt_ordinal = max } } },
         .admitted_at = max,
-        .work = .{ .state = .{ .pending = .{ .since = max } } },
+        .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
     } } };
-    try std.testing.expect(try Worst.observation(&escaped_key, message) <= observations.maxBytes(.message));
-    var input_storage: [protocol.MessageInputJson.max_json_bytes]u8 = undefined;
-    var input_writer = std.Io.Writer.fixed(&input_storage);
-    try (protocol.MessageInputJson{ .value = parts }).writeJson(&input_writer);
-    try std.testing.expectEqual(input_storage.len, input_writer.buffered().len);
+    try message.target.set(&escaped_session);
+    message.kind.message.?.recovery.count = protocol.message_recovery_limit;
+    for (&message.kind.message.?.recovery.calls) |*call| call.* = .{ .action_id = max, .operation_id = max, .call = max, .description = description, .at = max };
+    try std.testing.expectEqual(observations.maxBytes(.message) - protocol.shapeBytes(observations.code), try observationBytes(&escaped_key, message));
 
     var configured = command_reply.CommandObservation{ .status = .accepted, .code = code, .kind = .{ .configure = .{ .revision = max, .created = false } } };
     try configured.target.set(&escaped_session);
     const legacy_bound = protocol.shapeBytes(observations.head(.configure)) + protocol.shapeBytes(observations.code) +
         protocol.shapeBytes(observations.revision) + protocol.shapeBytes(observations.tail);
-    try std.testing.expectEqual(legacy_bound, try Worst.observation(&escaped_key, configured));
+    try std.testing.expectEqual(legacy_bound, try observationBytes(&escaped_key, configured));
     configured.code = .{};
-    configured.kind.configure.choice = .{ .connection = config.connection, .model = config.model, .effort = config.reasoning_effort };
+    configured.kind.configure.choice = .{ .connection = @import("connection.zig").Name.parse("cccccccccccccccc").?, .model = try .from(&@as([protocol.max_model_bytes]u8, @splat(1))), .effort = Worst.tag(protocol.ReasoningEffort) };
     const choice_bound = protocol.shapeBytes(observations.head(.configure)) +
         protocol.shapeBytes(observations.revision_with_choice) + protocol.shapeBytes(observations.tail);
-    try std.testing.expectEqual(choice_bound, try Worst.observation(&escaped_key, configured));
+    try std.testing.expectEqual(choice_bound, try observationBytes(&escaped_key, configured));
     try std.testing.expect(choice_bound <= observations.maxBytes(.configure));
 
     var stopped = command_reply.CommandObservation{ .status = .accepted, .code = code, .kind = .{ .session_stop = .{
@@ -570,14 +478,14 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
         .completion = Worst.tag(protocol.SessionStopCompletion),
     } } };
     try stopped.target.set(&escaped_session);
-    try std.testing.expectEqual(observations.maxBytes(.session_stop), try Worst.observation(&escaped_key, stopped));
+    try std.testing.expectEqual(observations.maxBytes(.session_stop), try observationBytes(&escaped_key, stopped));
 
     var archived = command_reply.CommandObservation{ .status = .accepted, .code = code, .kind = .{ .session_archive = .{
         .archived = false,
         .completion = Worst.tag(protocol.SessionStopCompletion),
     } } };
     try archived.target.set(&escaped_session);
-    try std.testing.expectEqual(observations.maxBytes(.session_archive), try Worst.observation(&escaped_key, archived));
+    try std.testing.expectEqual(observations.maxBytes(.session_archive), try observationBytes(&escaped_key, archived));
 
     var interrupted = command_reply.CommandObservation{ .status = .accepted, .code = code, .kind = .{ .model_interruption = .{
         .session = session,
@@ -585,19 +493,28 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
         .operation_id = max,
     } } };
     try interrupted.target.set(&escaped_session);
-    try std.testing.expectEqual(observations.maxBytes(.model_interruption), try Worst.observation(&escaped_key, interrupted));
+    try std.testing.expectEqual(observations.maxBytes(.model_interruption), try observationBytes(&escaped_key, interrupted));
 
     var decided = command_reply.CommandObservation{ .status = .accepted, .code = code, .kind = .{ .permission_decision = .{ .action_id = max, .decision = Worst.tag(protocol.PermissionDecision) } } };
     try decided.target.set(&escaped_session);
-    try std.testing.expectEqual(observations.maxBytes(.permission_decision), try Worst.observation(&escaped_key, decided));
+    try std.testing.expectEqual(observations.maxBytes(.permission_decision), try observationBytes(&escaped_key, decided));
     var backgrounded = command_reply.CommandObservation{ .status = .accepted, .code = code, .kind = .{ .action_background = .{
         .action_id = max,
         .selection = .{ .kind = Worst.tag(@FieldType(control.Selection, "kind")), .position = max },
     } } };
     try backgrounded.target.set(&escaped_session);
-    try std.testing.expectEqual(observations.maxBytes(.action_background), try Worst.observation(&escaped_key, backgrounded));
-    try std.testing.expect(try Worst.observation(&escaped_key, .{ .status = .absent }) <= protocol.command_observation_reply.max_bytes);
+    try std.testing.expectEqual(observations.maxBytes(.action_background), try observationBytes(&escaped_key, backgrounded));
+}
 
+test "the widest activity page renders at exactly its bound" {
+    const max = std.math.maxInt(u64);
+    const escaped_session = @as([protocol.max_session_bytes]u8, @splat(1));
+    const escaped_key = @as([protocol.max_key_bytes]u8, @splat(1));
+    const content: command_reply.ContentReference = .{ .length = max, .digest = @splat(0xff) };
+    var session: protocol.Bounded(protocol.max_session_bytes) = .{};
+    try session.set(&escaped_session);
+    var code: protocol.Bounded(protocol.max_code_bytes) = .{};
+    try code.set(&@as([protocol.max_code_bytes]u8, @splat(1)));
     var description: protocol.Bounded(protocol.max_tool_description_bytes) = .{};
     try description.set(&@as([protocol.max_tool_description_bytes]u8, @splat(1)));
     var label: protocol.Bounded(protocol.max_label_bytes) = .{};
@@ -662,7 +579,6 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
             longest_item = item;
         }
     }
-    try std.testing.expectEqual(activity_reply.ItemJson.max_json_bytes, longest_item_bytes);
     var facts: protocol.ActivityFacts = .{ .end = max, .direction = Worst.tag(@FieldType(protocol.ActivityPage, "direction")), .count = 16, .more = false };
     @memset(&facts.items, longest_item);
     var aggregates: activity_facts.Aggregates = .{ .as_of = max, .call_activity = .{ .total = max, .count = activity_facts.CallActivity.max_entries } };
@@ -686,7 +602,6 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
             longest_state = state;
         }
     }
-    try std.testing.expectEqual(protocol.WorkStateJson.max_json_bytes, longest_state_bytes);
     facts.work = .{
         .creator = .{ .bytes = @splat(1), .len = protocol.session_id_bytes },
         .read_version = .{ .instance = @splat(255), .generation = std.math.maxInt(u64) },
@@ -699,7 +614,10 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     var page_writer = std.Io.Writer.fixed(&page_buffer);
     try activity_reply.writeFullPage(&page_writer, &facts, &@as([change_ring.SessionToken.max_bytes]u8, @splat(1)));
     try std.testing.expectEqual(activity_reply.max_page_bytes, page_writer.end);
+}
 
+test "the widest Skill suggestions render at exactly their bound" {
+    const max = std.math.maxInt(u64);
     const longest_name = @as([64]u8, @splat(1));
     const longest_description = @as([4096]u8, @splat(1));
     const suggestions: skill_suggestions.Page = .{

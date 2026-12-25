@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const EngineName = enum { sqlite, mysql, postgres };
+pub const EngineName = enum { sqlite, mysql };
 
 pub fn parse(list: []const u8) error{UnknownRequiredEngine}!std.EnumSet(EngineName) {
     var names: std.EnumSet(EngineName) = .empty;

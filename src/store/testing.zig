@@ -12,6 +12,7 @@ const change_ring = @import("../change_ring.zig");
 const store_slice = @import("../store_slice.zig");
 const session_state = @import("../session_state.zig");
 const wire_request = @import("../wire_request.zig");
+const command_input = @import("../command_input.zig");
 const output_format = @import("../output_format.zig");
 const output_decode = @import("../output_decode.zig");
 const store_core = @import("Store.zig");
@@ -471,26 +472,12 @@ pub fn requiredEngines() !std.EnumSet(EngineName) {
     return names;
 }
 
-pub const checked_elsewhere: std.EnumSet(EngineName) = .initMany(&.{.postgres});
-
-pub fn unbuiltEngine(names: std.EnumSet(EngineName), elsewhere: std.EnumSet(EngineName)) ?EngineName {
-    var listed = names.iterator();
-    while (listed.next()) |name| {
-        if (elsewhere.contains(name)) continue;
-        if (std.meta.stringToEnum(Engine, @tagName(name)) == null) return name;
-    }
-    return null;
-}
-
 pub fn forEachEngine(comptime run: anytype) !void {
     return forEachEngineWith(.{}, run);
 }
 
 pub fn forEachEngineWith(arguments: anytype, comptime run: anytype) !void {
-    if (unbuiltEngine(try requiredEngines(), checked_elsewhere)) |name| {
-        std.debug.print("RUI_TEST_REQUIRE_ENGINES lists {s}, an engine not built into these tests\n", .{@tagName(name)});
-        return error.RequiredEngineNotBuilt;
-    }
+    _ = try requiredEngines();
     inline for (comptime std.enums.values(Engine)) |engine| {
         if ((growth.engine == null or growth.engine.? == engine) and (engine != .mysql or try mysql_testing.available())) {
             var case: Case = .{ .engine = engine };
@@ -532,6 +519,19 @@ pub const TestingStoreOptions = struct {
 pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
 pub const LaneMessage = store_core.LaneMessage;
+
+pub const LaneStop = struct {
+    command: command_input.SessionStopCommand = .{},
+    cancelled: command_domain.CancellationBatch = undefined,
+    job: store_core.Mutation(command_domain.StopSession) = undefined,
+
+    pub fn enqueue(self: *LaneStop, lane: *store_core.Lane, session: []const u8) !void {
+        try self.command.key.set("arriving-stop");
+        try self.command.session.set(session);
+        self.job = .{ .input = .ofStop(&self.command, &self.cancelled), .faults = .{}, .reply = .conflict };
+        try std.testing.expect(try lane.enqueue(&self.job.loan, session, .fixture));
+    }
+};
 
 pub fn openLiveMysqlLanes(storage: *Store, tmp: *std.testing.TmpDir) !void {
     if (store_core.compiled_lanes < 2 or !try mysql_testing.available()) return error.SkipZigTest;

@@ -58,6 +58,12 @@ fn checkReceiptNamesRoundTrip() !void {
     var writer = std.Io.Writer.fixed(&bytes);
     try (NamesJson{ .value = parsed.value.value.slice() }).writeJson(&writer);
     try std.testing.expectEqualStrings("[\"bash\",\"find_tools\"]", writer.buffered());
+    const length = names.max_list_name_bytes / names.max_tools;
+    var widest: [names.max_tools * (length + 1)]u8 = @splat('n');
+    for (0..names.max_tools) |index| widest[index * (length + 1) + length] = ',';
+    writer = std.Io.Writer.fixed(&bytes);
+    try (NamesJson{ .value = widest[0 .. widest.len - 1] }).writeJson(&writer);
+    try std.testing.expectEqual(names.max_names_json_bytes, writer.end);
     try std.testing.expectError(error.InvalidCharacter, std.json.parseFromSlice(Names, std.testing.allocator, "[\"bad name\"]", .{}));
     const empty = try std.json.parseFromSlice(Names, std.testing.allocator, "[]", .{});
     defer empty.deinit();

@@ -61,7 +61,6 @@
     "test-logic": ["pele", "translate_c", "vaxis"],
     "test-logic-only": ["pele", "translate_c", "vaxis"],
     "test-native": ["nghttp2", "openssl", "pele", "sqlite", "translate_c", "vaxis", "yaml"],
-    "test-pg": ["nghttp2", "openssl", "translate_c"],
     "test-store": ["nghttp2", "openssl", "pele", "sqlite", "translate_c", "vaxis", "yaml"],
     "test-vaxis-clipboard": ["vaxis"],
     "transport-h2-integration": ["nghttp2", "openssl", "pele", "sqlite", "translate_c", "vaxis", "yaml"],

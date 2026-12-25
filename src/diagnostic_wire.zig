@@ -336,6 +336,51 @@ test "diagnostics page fits a full set of populated evidence rows" {
     try std.testing.expectEqualDeep(page.rows, decoded.rows);
 }
 
+test "the widest diagnostic evidence reaches its hand-written bounds" {
+    var widest: diagnostic.Cause = .unknown;
+    var bytes: usize = 0;
+    const variants = @typeInfo(diagnostic.Cause).@"union";
+    inline for (variants.field_names, variants.field_types) |name, Payload| {
+        const causes: []const diagnostic.Cause = comptime switch (Payload) {
+            void => &.{@unionInit(diagnostic.Cause, name, {})},
+            u16 => &.{@unionInit(diagnostic.Cause, name, std.math.maxInt(u16))},
+            else => blk: {
+                var all: []const diagnostic.Cause = &.{};
+                for (std.meta.tags(Payload)) |detail| all = all ++ .{@unionInit(diagnostic.Cause, name, detail)};
+                break :blk all;
+            },
+        };
+        for (causes) |cause| {
+            var buffer: [CauseJson.max_json_bytes]u8 = undefined;
+            var out = std.Io.Writer.fixed(&buffer);
+            try (CauseJson{ .value = cause }).writeJson(&out);
+            if (out.end > bytes) {
+                bytes = out.end;
+                widest = cause;
+            }
+        }
+    }
+    try std.testing.expectEqual(CauseJson.max_json_bytes, bytes);
+    const Longest = struct {
+        fn tag(comptime E: type) E {
+            var longest = std.meta.tags(E)[0];
+            for (std.meta.tags(E)) |value| if (@tagName(value).len > @tagName(longest).len) {
+                longest = value;
+            };
+            return longest;
+        }
+    };
+    const fact: diagnostic.Fact = .{ .cause = widest, .effect = Longest.tag(diagnostic.Effect), .status = std.math.maxInt(u16), .declaration = std.math.maxInt(u16) };
+    var fact_buffer: [FactJson.max_json_bytes]u8 = undefined;
+    var fact_out = std.Io.Writer.fixed(&fact_buffer);
+    try (FactJson{ .value = fact }).writeJson(&fact_out);
+    try std.testing.expectEqual(FactJson.max_json_bytes, fact_out.end);
+    var buffer: [EvidenceJson.max_json_bytes]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    try (EvidenceJson{ .value = .{ .primary = fact, .renewal = fact, .cleanup = widest, .capture = Longest.tag(diagnostic.Capture), .dropped = std.math.maxInt(u16) } }).writeJson(&out);
+    try std.testing.expectEqual(EvidenceJson.max_json_bytes, out.end);
+}
+
 test "decoder reasons require an answered HTTP 200 on a settled model attempt" {
     var page: read.Page = .{ .count = read.Page.capacity };
     for (&page.rows, 1..) |*row, operation| row.* = .{

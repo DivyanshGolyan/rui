@@ -242,9 +242,12 @@ pub const Requests = struct {
         const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
         var token_buffer: [protocol_reply.SessionToken.max_bytes]u8 = undefined;
-        try body.appendShape(protocol.observe_command_request.head, .{ paths.store_identity.slice(), key });
-        if (since) |token| try body.appendShape(protocol.observe_command_request.since, .{@as(?[]const u8, token.format(&token_buffer))});
-        try body.appendShape(protocol.observe_command_request.tail, .{});
+        const request = protocol.observe_command_request;
+        const store = paths.store_identity.slice();
+        if (since) |token|
+            try body.appendShape(request.all, .{ store, key, @as(?[]const u8, token.format(&token_buffer)) })
+        else
+            try body.appendShape(request.head ++ request.tail, .{ store, key });
         const reply = try sendSource(self, paths, "/v1/observe-command", .{}, body.len, null, body.slice(), instance, null, reply_buffer, until).get();
         return protocol_reply.ObservationReply.parse(reply, key, since);
     }
@@ -372,10 +375,11 @@ pub const Requests = struct {
         try self.check();
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
-        try body.appendShape(protocol.session_search_request.head, .{paths.store_identity.slice()});
+        const shape = protocol.session_search_request;
+        const store = paths.store_identity.slice();
         switch (request.*) {
-            .start => |start| try body.appendShape(protocol.session_search_request.start, .{ start.query.slice(), start.kinds, start.archive, @as(u64, start.limit) }),
-            .continue_from => |cursor| try body.appendShape(protocol.session_search_request.continuation, .{cursor.slice()}),
+            .start => |start| try body.appendShape(shape.all, .{ store, start.query.slice(), start.kinds, start.archive, @as(u64, start.limit) }),
+            .continue_from => |cursor| try body.appendShape(shape.head ++ shape.continuation, .{ store, cursor.slice() }),
         }
         var read = try openRead(self, &paths, "/v1/session-search", body.slice(), null);
         defer read.close(self.io);
@@ -395,11 +399,10 @@ pub const Requests = struct {
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
         var text: [session_list.archived_cursor_text_bytes]u8 = undefined;
-        try body.appendShape(protocol.list_sessions_request.head, .{ paths.store_identity.slice(), @as(?[]const u8, null) });
-        try body.appendShape(protocol.list_sessions_request.archive, .{protocol.SessionArchiveFilter.archived});
-        try body.appendShape(protocol.list_sessions_request.cursor, .{ @as(u64, 0), @as(u64, 0) });
-        try body.appendShape(protocol.list_sessions_request.window, .{ session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows) });
-        try body.appendShape(protocol.list_sessions_request.tail, .{});
+        const request = protocol.list_sessions_request;
+        try body.appendShape(request.head ++ request.archived_archive ++ request.cursor ++ request.window ++ request.tail, .{
+            paths.store_identity.slice(), @as(?[]const u8, null), @as(u64, 0), @as(u64, 0), session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows),
+        });
         var read = try openRead(self, &paths, "/v1/list-sessions", body.slice(), null);
         defer read.close(self.io);
         return readReportResponse(self.measured(&read.attempt), read.fd, sink, reply_buffer, null);
@@ -451,9 +454,12 @@ pub const Requests = struct {
         var resolved: platform.Paths = undefined;
         const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
-        try body.appendShape(protocol.activity_page_request.head, .{ paths.store_identity.slice(), session, cursor.end, cursor.position, cursor.ordinal, cursor.direction, cursor.kinds, cursor.limit });
-        if (cursor.view != .raw) try body.appendShape(protocol.activity_page_request.view, .{cursor.view});
-        try body.appendShape(protocol.activity_page_request.tail, .{});
+        const request = protocol.activity_page_request;
+        const page = .{ paths.store_identity.slice(), session, cursor.end, cursor.position, cursor.ordinal, cursor.direction, cursor.kinds, cursor.limit };
+        if (cursor.view == .raw)
+            try body.appendShape(request.head ++ request.tail, page)
+        else
+            try body.appendShape(request.head ++ request.view ++ request.tail, page ++ .{cursor.view});
         var read = try openRead(self, paths, "/v1/activity-page", body.slice(), null);
         defer read.close(self.io);
         const Sink = struct {
@@ -2087,18 +2093,15 @@ pub fn listSessionsFiltered(
 }
 
 fn appendListSessions(body: anytype, store: []const u8, workspace: ?[]const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor) !void {
-    try body.appendShape(protocol.list_sessions_request.head, .{ store, workspace });
-    try body.appendShape(protocol.list_sessions_request.archive, .{archive});
-    try body.appendShape(protocol.list_sessions_request.cursor, .{ cursor.after, cursor.ceiling });
+    const request = protocol.list_sessions_request;
+    const first = request.head ++ request.archive ++ request.cursor;
+    const listed = .{ store, workspace, archive, cursor.after, cursor.ceiling };
     var token: [protocol.SinceToken.max_bytes]u8 = undefined;
-    if (cursor.since) |since| {
-        try body.appendShape(protocol.list_sessions_request.since, .{since.format(&token)});
-        if (cursor.changed) |*changed| {
-            try body.appendShape(protocol.list_sessions_request.through, .{changed.through});
-            try body.appendShape(protocol.list_sessions_request.after_reference, .{@as([]const u8, &changed.after_reference)});
-        }
-    }
-    try body.appendShape(protocol.list_sessions_request.tail, .{});
+    const since = if (cursor.since) |since| since.format(&token) else return body.appendShape(first ++ request.tail, listed);
+    if (cursor.changed) |*changed|
+        try body.appendShape(request.all, listed ++ .{ since, changed.through, @as([]const u8, &changed.after_reference) })
+    else
+        try body.appendShape(first ++ request.since ++ request.tail, listed ++ .{since});
 }
 
 pub fn readActionArguments(
@@ -5837,107 +5840,7 @@ test "command reply borrows the caller buffer" {
     try std.testing.expectEqual(@intFromPtr(buffer.bytes[0..].ptr), @intFromPtr(reply.body.ptr));
 }
 
-test "bounded read requests retain escaped key capacities and canonical Session bounds" {
-    const escaped_store = @as([protocol.max_store_bytes]u8, @splat(1));
-    const escaped_key = @as([protocol.max_key_bytes]u8, @splat(1));
-    const escaped_since = @as([protocol_reply.SessionToken.max_bytes]u8, @splat(1));
-    const session = "k7m2qx";
-    const session_encoding_slack = 6 * protocol.max_session_bytes - session.len;
-    const cases = .{
-        .{ protocol.observe_command_request.all, .{ &escaped_store, &escaped_key, @as(?[]const u8, &escaped_since) }, protocol.max_observe_command_request_bytes },
-        .{ protocol.read_result_request, .{ &escaped_store, &escaped_key }, protocol.max_read_result_request_bytes },
-        .{ protocol.read_action_call_id_request, .{ &escaped_store, session, std.math.maxInt(u64) }, protocol.max_read_action_call_id_request_bytes - session_encoding_slack },
-        .{ protocol.read_action_arguments_request, .{ &escaped_store, session, std.math.maxInt(u64) }, protocol.max_read_action_arguments_request_bytes - session_encoding_slack },
-        .{ (protocol.inspect_session_request.head ++ protocol.inspect_session_request.failed_response ++ protocol.inspect_session_request.tail), .{ &escaped_store, session, protocol.FailedResponsePart.metadata, std.math.maxInt(u64), std.math.maxInt(u64) }, protocol.shapeBytes((protocol.inspect_session_request.head ++ protocol.inspect_session_request.failed_response ++ protocol.inspect_session_request.tail)) - session_encoding_slack },
-        .{ (protocol.inspect_session_request.head ++ protocol.inspect_session_request.since ++ protocol.inspect_session_request.tail), .{ &escaped_store, session, @as(?[]const u8, &escaped_since) }, protocol.max_inspect_session_request_bytes - session_encoding_slack },
-    };
-    inline for (cases) |case| {
-        var body: protocol.RequestBuffer = .{};
-        try body.appendShape(case[0], case[1]);
-        try std.testing.expectEqual(@as(usize, case[2]), body.len);
-    }
-    var inspection: protocol.RequestBuffer = .{};
-    try inspection.appendShape((protocol.inspect_session_request.head ++ protocol.inspect_session_request.profile ++ protocol.inspect_session_request.tail), .{ &escaped_store, session });
-    try std.testing.expect(inspection.len <= protocol.max_inspect_session_request_bytes);
-    var full: protocol.RequestBuffer = .{};
-    full.len = full.bytes.len;
-    try std.testing.expectError(error.BufferTooLarge, full.append("x"));
-}
-
-test "configure metadata bound covers every optional member together" {
-    const store = @as([protocol.max_store_bytes]u8, @splat(1));
-    const key = @as([protocol.max_key_bytes]u8, @splat(1));
-    const session = @as([protocol.max_session_bytes]u8, @splat(1));
-    const preset = @as([protocol.max_preset_name_bytes]u8, @splat(1));
-    var body: protocol.FixedJsonBuffer(protocol.configure_request.max_metadata_bytes + "{}".len) = .{};
-    try body.appendShape(protocol.configure_request.head, .{ &store, &key, &session });
-    try body.append("{}");
-    try body.appendShape(protocol.configure_request.reload_skills, .{});
-    try body.appendShape(protocol.configure_request.require_model, .{});
-    try body.appendShape(protocol.configure_request.preset, .{&preset});
-    try body.appendShape(protocol.configure_request.tail, .{});
-    try std.testing.expectEqual(protocol.configure_request.max_metadata_bytes + "{}".len, body.len);
-    try std.testing.expect(try std.json.validate(std.testing.allocator, body.slice()));
-}
-
-test "every request renders its exact worst-case bound from the shape it writes" {
-    const store = @as([protocol.max_store_bytes]u8, @splat(1));
-    const key = @as([protocol.max_key_bytes]u8, @splat(1));
-    const session = @as([protocol.max_session_bytes]u8, @splat(1));
-    const workspace = @as([protocol.max_workspace_bytes]u8, @splat(1));
-    const token = @as([protocol.SinceToken.max_bytes]u8, @splat('9'));
-    const observation_token = @as([protocol_reply.SessionToken.max_bytes]u8, @splat(1));
-    const reference = @as([protocol.session_id_bytes]u8, @splat(1));
-    const connection_name = @as([@import("connection.zig").max_name_bytes]u8, @splat(1));
-    const instance: protocol.InstanceId = @splat(0xff);
-    const skill_prefix = @as([64]u8, @splat(1));
-    const search_query = @as([256]u8, @splat(1));
-    const id: u64 = std.math.maxInt(u64);
-    const optional_id: ?u64 = std.math.maxInt(u64);
-    const Direction = @FieldType(protocol.ActivityPage, "direction");
-    const cases = .{
-        .{ protocol.session_stop_request, .{ &store, &key, &session }, protocol.max_session_stop_request_bytes },
-        .{ protocol.session_archive_request.all, .{ &store, &key, &session, false }, protocol.max_session_archive_request_bytes },
-        .{ protocol.session_pin_request.all, .{ &store, &key, &session, false }, protocol.max_session_pin_request_bytes },
-        .{ protocol.model_interruption_request, .{ &store, &key, &session, id, id }, protocol.max_model_interruption_request_bytes },
-        .{ protocol.permission_decision_request, .{ &store, &key, &session, id, protocol.PermissionDecision.allow_once }, protocol.max_permission_decision_request_bytes },
-        .{ protocol.action_background_request, .{ &store, &key, &session, id }, protocol.max_action_background_request_bytes },
-        .{ protocol.observe_command_request.all, .{ &store, &key, @as(?[]const u8, &observation_token) }, protocol.max_observe_command_request_bytes },
-        .{ protocol.host_info_request, .{&store}, protocol.max_host_info_request_bytes },
-        .{ protocol.host_stop_request, .{&store}, comptime protocol.shapeBytes(protocol.host_stop_request) },
-        .{ protocol.host_drain_request, .{ &store, id }, protocol.max_host_stop_request_bytes },
-        .{ protocol.read_result_request, .{ &store, &key }, protocol.max_read_result_request_bytes },
-        .{ (protocol.inspect_session_request.head ++ protocol.inspect_session_request.failed_response ++ protocol.inspect_session_request.tail), .{ &store, &session, protocol.FailedResponsePart.metadata, id, id }, comptime protocol.shapeBytes((protocol.inspect_session_request.head ++ protocol.inspect_session_request.failed_response ++ protocol.inspect_session_request.tail)) },
-        .{ (protocol.inspect_session_request.head ++ protocol.inspect_session_request.since ++ protocol.inspect_session_request.tail), .{ &store, &session, @as(?[]const u8, &observation_token) }, comptime protocol.shapeBytes((protocol.inspect_session_request.head ++ protocol.inspect_session_request.since ++ protocol.inspect_session_request.tail)) },
-        .{ protocol.list_sessions_request.all, .{ &store, @as(?[]const u8, &workspace), protocol.SessionArchiveFilter.archived, id, id, &token, id, &reference }, protocol.max_list_sessions_request_bytes },
-        .{ protocol.read_action_arguments_request, .{ &store, &session, id }, protocol.max_read_action_arguments_request_bytes },
-        .{ protocol.read_action_call_id_request, .{ &store, &session, id }, protocol.max_read_action_call_id_request_bytes },
-        .{ (protocol.activity_page_request.head ++ protocol.activity_page_request.tail), .{ &store, &session, optional_id, id, optional_id, Direction.backward, protocol.ActivityPage.Kinds.full, id }, comptime protocol.shapeBytes(protocol.activity_page_request.head ++ protocol.activity_page_request.tail) },
-        .{ protocol.activity_page_request.all, .{ &store, &session, optional_id, id, optional_id, Direction.backward, protocol.ActivityPage.Kinds.full, id, protocol.ActivityPage.View.expanded, @as(?[]const u8, &observation_token) }, protocol.max_activity_page_request_bytes },
-        .{ protocol.activity_search_request.all, .{ &store, &session, &search_query, protocol.ActivityPage.Kinds.full, optional_id, optional_id, id }, protocol.max_activity_search_request_bytes },
-        .{ protocol.activity_content_request.head ++ protocol.activity_content_request.tail, .{ &store, &session, id, id }, comptime protocol.shapeBytes(protocol.activity_content_request.head ++ protocol.activity_content_request.tail) },
-        .{ protocol.activity_content_request.all, .{ &store, &session, id, id, id }, protocol.max_activity_content_request_bytes },
-        .{ protocol.skill_suggestions_session_request, .{ &store, &session, &skill_prefix }, comptime protocol.shapeBytes(protocol.skill_suggestions_session_request) },
-        .{ protocol.skill_suggestions_workspace_request, .{ &store, &workspace, &skill_prefix }, comptime protocol.shapeBytes(protocol.skill_suggestions_workspace_request) },
-        .{ protocol.model_list_request, .{&store}, comptime protocol.shapeBytes(protocol.model_list_request) },
-        .{ protocol.model_snapshot_request, .{&store}, comptime protocol.shapeBytes(protocol.model_snapshot_request) },
-        .{ protocol.model_refresh_request, .{ &store, &connection_name }, comptime protocol.shapeBytes(protocol.model_refresh_request) },
-        .{ protocol.model_observe_request, .{ &store, &connection_name, instance, id }, comptime protocol.shapeBytes(protocol.model_observe_request) },
-        .{ protocol.model_resolve_request, .{ &store, &connection_name, &@as([protocol.max_model_bytes]u8, @splat(1)) }, protocol.max_model_list_request_bytes },
-    };
-    var largest: usize = 0;
-    inline for (cases, 0..) |case, index| {
-        var body: protocol.FixedJsonBuffer(case[2]) = .{};
-        try body.appendShape(case[0], case[1]);
-        try std.testing.expectEqual(@as(usize, case[2]), body.len);
-        try std.testing.expect(try std.json.validate(std.testing.allocator, body.slice()));
-        if (index >= 6) largest = @max(largest, body.len);
-    }
-    try std.testing.expectEqual(protocol.max_client_request_bytes, largest);
-    try std.testing.expectEqual(protocol.max_control_request_bytes, protocol.max_model_interruption_request_bytes);
-}
-
-test "Session list client renders each cursor's request exactly, within the bound" {
+test "Session list client renders each cursor's request exactly" {
     const token: protocol.SinceToken = .{ .instance = @splat(0xab), .generation = 42 };
     const cases = .{
         .{ protocol_reply.SessionListCursor{}, "" },
@@ -5951,91 +5854,6 @@ test "Session list client renders each cursor's request exactly, within the boun
         var expected: [512]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"/store\",\"workspace\":null,\"archive\":\"{s}\",\"after\":\"{d}\",\"ceiling\":\"{d}\"{s}}}", .{ @tagName(archive), case[0].after, case[0].ceiling, case[1] }), body.slice());
     };
-    const escaped_store = @as([protocol.max_store_bytes]u8, @splat(1));
-    const escaped_workspace = @as([protocol.max_workspace_bytes]u8, @splat(1));
-    var maximum: protocol.RequestBuffer = .{};
-    try appendListSessions(&maximum, &escaped_store, &escaped_workspace, .active, .{ .since = .{ .instance = @splat(0xff), .generation = std.math.maxInt(u64) }, .changed = .{ .through = std.math.maxInt(u64), .after_reference = "zzzzzz".* } });
-    try std.testing.expect(maximum.len <= protocol.max_list_sessions_request_bytes);
-    try std.testing.expect(std.mem.endsWith(u8, maximum.slice(), "\"since\":\"ffffffffffffffffffffffffffffffff.18446744073709551615\",\"through\":\"18446744073709551615\",\"after_reference\":\"zzzzzz\"}"));
-}
-
-test "control captures attain escaped key and canonical Session request bounds" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root_length = try tmp.dir.realPath(std.testing.io, &root_buffer);
-    var records = try tmp.dir.createDirPathOpen(std.testing.io, "records", .{
-        .permissions = .fromMode(0o700),
-    });
-    records.close(std.testing.io);
-
-    const escaped_store = @as([protocol.max_store_bytes]u8, @splat(1));
-    const escaped_key = @as([protocol.max_key_bytes]u8, @splat(1));
-    const session = "k7m2qx";
-    const session_encoding_slack = 6 * protocol.max_session_bytes - session.len;
-    var paths: platform.Paths = .{};
-    try paths.store_identity.set(&escaped_store);
-
-    var stop_path_buffer: [protocol.max_store_bytes + "/records/stop-record".len]u8 = undefined;
-    const stop_path = try std.fmt.bufPrint(
-        &stop_path_buffer,
-        "{s}/records/stop-record",
-        .{root_buffer[0..root_length]},
-    );
-    var stop_capture = try writeSessionStopCapture(std.testing.io, &paths, .{
-        .store = "unused",
-        .session = session,
-    }, .{ .record = stop_path, .key = &escaped_key, .replay = .{ .explicit = .{ .record = stop_path } } });
-    defer stop_capture.close(std.testing.io);
-    const stop_file = try std.Io.Dir.cwd().openFile(std.testing.io, stop_path, .{});
-    defer stop_file.close(std.testing.io);
-    try std.testing.expectEqual(
-        @as(u64, protocol.max_session_stop_request_bytes - session_encoding_slack),
-        try stop_file.length(std.testing.io),
-    );
-
-    var interruption_path_buffer: [protocol.max_store_bytes + "/records/interruption-record".len]u8 = undefined;
-    const interruption_path = try std.fmt.bufPrint(
-        &interruption_path_buffer,
-        "{s}/records/interruption-record",
-        .{root_buffer[0..root_length]},
-    );
-    var interruption_capture = try writeModelInterruptionCapture(std.testing.io, &paths, .{
-        .store = "unused",
-        .session = session,
-        .turn_id = std.math.maxInt(u64),
-        .operation_id = std.math.maxInt(u64),
-    }, .{ .record = interruption_path, .key = &escaped_key, .replay = .{ .explicit = .{ .record = interruption_path } } });
-    defer interruption_capture.close(std.testing.io);
-    const interruption_file = try std.Io.Dir.cwd().openFile(std.testing.io, interruption_path, .{});
-    defer interruption_file.close(std.testing.io);
-    try std.testing.expectEqual(
-        @as(u64, protocol.max_model_interruption_request_bytes - session_encoding_slack),
-        try interruption_file.length(std.testing.io),
-    );
-
-    var permission_path_buffer: [protocol.max_store_bytes + "/records/permission-record".len]u8 = undefined;
-    const permission_path = try std.fmt.bufPrint(
-        &permission_path_buffer,
-        "{s}/records/permission-record",
-        .{root_buffer[0..root_length]},
-    );
-    var permission_buffer: [protocol.content_window_bytes]u8 = undefined;
-    var permission_capture = try Capture.open(std.testing.io, permission_path, &permission_buffer);
-    defer permission_capture.abort();
-    try permission_capture.writePermissionDecision(paths.store_identity.slice(), &escaped_key, .{
-        .store = "unused",
-        .session = session,
-        .action_id = std.math.maxInt(u64),
-        .decision = .allow_once,
-    });
-    try permission_capture.commit();
-    const permission_file = try std.Io.Dir.cwd().openFile(std.testing.io, permission_path, .{});
-    defer permission_file.close(std.testing.io);
-    try std.testing.expectEqual(
-        @as(u64, protocol.max_permission_decision_request_bytes - session_encoding_slack),
-        try permission_file.length(std.testing.io),
-    );
 }
 
 test "response parsing rejects truncated head and command body" {

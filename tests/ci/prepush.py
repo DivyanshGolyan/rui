@@ -311,8 +311,6 @@ def red_command(job, cause, available, *, compile_targets=(), graph=None):
             return Skipped("unit root is not uniquely registered for the failed binary/source and selected targets")
         if target not in available:
             return Skipped("the registered filtered target is unavailable in this checkout")
-        if target == "test-pg":
-            return Skipped("test-pg requires CI's live TLS Postgres server")
         if target == "mysql-wire-integration":
             return Skipped("mysql-wire-integration requires CI's live MySQL server")
         command = [*zig, target, f"-Dtest-filter={cause.zig_test}", "--summary", "line"]

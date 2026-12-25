@@ -283,19 +283,19 @@ class CauseTest(unittest.TestCase):
     def test_zig_binary_identity_stays_with_each_failed_root(self):
         [h2] = report_issue.failure_causes(ZIG_CRASH, self.cases)
         self.assertEqual(h2.zig_binary, "test-http")
-        log = ZIG_CRASH + ZIG_CRASH.replace("test-http", "test-pg")
+        log = ZIG_CRASH + ZIG_CRASH.replace("test-http", "unit-native-tests")
         causes = report_issue.failure_causes(log, self.cases)
-        self.assertEqual([cause.zig_binary for cause in causes], ["test-http", "test-pg"])
+        self.assertEqual([cause.zig_binary for cause in causes], ["test-http", "unit-native-tests"])
         numbered = logged("1/2 tests.test.shared...FAIL (TestUnexpectedResult)",
                           "failed command: ./.zig-cache/o/ci-compiled/test-http --listen=-")
         self.assertEqual(report_issue.failure_causes(numbered, self.cases)[0].zig_binary, "test-http")
-        separated = ZIG_FAIL + logged("failed command: ./.zig-cache/o/ci-compiled/test-pg --listen=-")
+        separated = ZIG_FAIL + logged("failed command: ./.zig-cache/o/ci-compiled/unit-native-tests --listen=-")
         self.assertEqual(report_issue.failure_causes(separated, self.cases)[0].zig_binary, "")
 
     def test_interleaved_unit_diagnostics_cannot_borrow_a_peer_binary(self):
-        for first, second in (("test-pg", "unit-native-tests"), ("unit-native-tests", "test-pg")):
+        for first, second in (("test-http", "unit-native-tests"), ("unit-native-tests", "test-http")):
             log = logged("error: 'tests.test.native failure' failed",
-                         "error: 'tests.test.pg failure' failed",
+                         "error: 'tests.test.h2 failure' failed",
                          f"failed command: /tmp/{first} --listen=-",
                          f"failed command: /tmp/{second} --listen=-")
             causes = report_issue.failure_causes(log, self.cases)

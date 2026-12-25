@@ -28,10 +28,6 @@ pub const TurnOutcome = union(enum) {
         };
     }
 
-    pub fn confirmsParentSql(comptime alias: []const u8) []const u8 {
-        return "(" ++ alias ++ ".outcome_code='" ++ fixedCode(.cancelled).? ++ "' AND EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=" ++ alias ++ ".turn_id AND st.parent_caused=1))";
-    }
-
     pub fn code(outcome: TurnOutcome) []const u8 {
         return fixedCode(outcome) orelse outcome.failed;
     }

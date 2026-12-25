@@ -1,5 +1,6 @@
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
+const change_ring = @import("../../change_ring.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const history_import = @import("../domain/history_import.zig");
@@ -79,11 +80,11 @@ test "an import binds one fresh Session per source, resumes there and seals once
     try store_testing.forEachEngine(importBindsOneFreshSessionPerSource);
 }
 
-test "a Session that has taken input or has an agent refuses an import" {
+fn usedSessionRefusesImport(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
-    try store_testing.testingStore(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io);
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configure(&storage, "import-used");
     try store_testing.submitTestMessage(&storage, &tmp, "import-used", "import-used-message", session.slice(), "hello");
@@ -93,6 +94,10 @@ test "a Session that has taken input or has an agent refuses an import" {
     var child = try childCommand("import-parent-child", parent.slice());
     try std.testing.expect(try storage.configure(&child, .{}) == .accepted);
     try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .session_not_fresh }, try storage.beginHistoryImport(parent.slice(), source, 1, .{}));
+}
+
+test "a Session that has taken input or has an agent refuses an import" {
+    try store_testing.forEachEngine(usedSessionRefusesImport);
 }
 
 fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !void {
@@ -420,7 +425,7 @@ fn assistantItemsOpenOneOperation(case: *store_testing.Case) !void {
     defer item.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&item, null, question, .{})) == .accepted);
 
-    const archive = @import("../tests/configuration.zig").catalogPolicy("codex", "archive.ai");
+    const archive = @import("configuration.zig").catalogPolicy("codex", "archive.ai");
     const configured = [_]@import("../../connection.zig").Connections.Entry{.{ .value = archive, .document = .empty }};
     const routes = storage.servedSet().*;
     storage.servedSet().* = .{ .configured = &configured };
@@ -562,7 +567,9 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND authorized=1", .{opened.operation_id}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{session.slice()}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE app_wait_ms IS NOT NULL", .{}));
+    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
+    try std.testing.expect(!storage.leavesOut(session.slice()[0..change_ring.id_bytes]));
     try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
     const page = try store_core.activityPageForTesting(&storage, .{ .session = session });
     const lines = page.aggregates.?.call_activity;
