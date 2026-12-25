@@ -4740,7 +4740,10 @@ const LaunchRace = struct {
         defer std.testing.allocator.free(history);
         const superseded = std.mem.find(u8, history, if (race.permit == .model) "superseded" else "Superseded by a newer Message");
         try std.testing.expectEqual(winner != .stop, superseded != null);
-        const next = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+        const next = (try storage.admitModelAttempt(.message, .{}) orelse {
+            for (storage.lanes()) |*l| std.debug.print("DBG lane {d} current {} trusted {} models {d} left {d}\n", .{ l.index, l.current(), l.ready.trusted(), l.ready.modelsReady(), l.ready.left.count() });
+            return error.TestNoNext;
+        }).permit.binding;
         try std.testing.expectEqualSlices(u8, session, &next.session);
         const expected: u64 = switch (winner) {
             .person => 3,
@@ -4756,6 +4759,7 @@ test "store.mysql independent lane launch arbitration saves the winner across re
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
     for (std.enums.values(LaunchRace.Work)) |work| {
         for (std.enums.values(LaunchRace.Winner)) |winner| {
+            errdefer std.debug.print("DBG {t} {t}\n", .{ work, winner });
             try LaunchRace.run(work, winner);
         }
     }

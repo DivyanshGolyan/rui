@@ -693,6 +693,14 @@ pub const Ready = struct {
             return homes.queueRebuild(reading, reader, served, issued);
         }
 
+        pub fn queueStale(homes: Homes, reading: *Reading, reader: anytype, session: change_ring.Id) Queued {
+            if (!homes.owns(&session)) return .none;
+            reading.use(true);
+            reading.sessions[0] = session;
+            reading.actions[0] = .unknown;
+            return queue(reading, reader, reading.sessions[0..1], null, null);
+        }
+
         fn queueRebuild(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, targets: Targets) Queued {
             for (homes.readies[0..homes.len]) |ready| {
                 ready.set.clear();
@@ -1582,6 +1590,16 @@ test "L1 S2a a cold row another home owns is skipped and a count of one applies 
     try std.testing.expect(all.visit(&foreign_row));
     try std.testing.expect(all.visit(&owned_row));
     try std.testing.expectEqual(@as(usize, 2), whole.modelsReady());
+}
+
+test "L1 S2b a refresh for a session another home owns reads nothing" {
+    var ready: Ready = .{};
+    defer ready.deinit();
+    const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
+    var reading: Reading = .{};
+    var rows: PendingRows = .{};
+    const queued = local.queueStale(&reading, &rows, "000001".*);
+    try std.testing.expectEqual(std.meta.Tag(Ready.Queued).none, std.meta.activeTag(queued));
 }
 
 test "L1 S2c a split-home oracle certifies a global winner only when its home owns the winner" {

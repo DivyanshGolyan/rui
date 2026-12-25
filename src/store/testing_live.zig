@@ -185,8 +185,7 @@ const Borrowed = struct {
 
     fn run(b: *Borrowed, request: Unit.Request) !?Unit.Result {
         if (!try b.unit.submit(request)) return null;
-        while (!b.unit.idle() and !b.unit.advance()) b.unit.awaitForTesting();
-        b.unit.lane.awaitUngroupedForTesting();
+        b.unit.settleUngroupedForTesting();
         return b.unit.completion();
     }
 };
