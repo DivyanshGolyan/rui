@@ -12,6 +12,18 @@ pub fn tryExclude() bool {
     return previous == null or previous == .disabled;
 }
 
+pub fn isDisabled() bool {
+    return state.load(.acquire) == .disabled;
+}
+
+pub fn disableForTesting() void {
+    state.store(.disabled, .release);
+}
+
+pub fn enableForTesting() void {
+    state.store(.available, .release);
+}
+
 pub fn release() void {
     _ = state.cmpxchgStrong(.borrowed, .available, .release, .monotonic);
 }
