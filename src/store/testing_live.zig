@@ -57,6 +57,19 @@ pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, sessi
     return true;
 }
 
+pub fn yielded(io: std.Io, lane: *Lane) bool {
+    if (driving) return false;
+    serial.lockUncancelable(io);
+    defer serial.unlock(io);
+    while (linkTo(lane).*) |held| {
+        if (held.owner == std.Thread.getCurrentId()) return false;
+        freed.waitUncancelable(io, &serial);
+    }
+    lane.inbox.mutex.lockUncancelable(io);
+    defer lane.inbox.mutex.unlock(io);
+    return lane.unit == null;
+}
+
 fn drive(unit: *Unit) void {
     while (unit.receive(false)) unit.settleForTesting();
 }
