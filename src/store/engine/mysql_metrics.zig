@@ -7,8 +7,7 @@ const prefix = @import("build_options").store_metrics_prefix;
 
 pub const enabled = @import("../wire/mysql_connection.zig").metrics_enabled;
 
-pub const Width = enum { model_completion, model_admission, bash_admission };
-pub const width_buckets = 18;
+pub const cohort_buckets = 18;
 pub const transition_slots = 64;
 pub const name_bytes = 56;
 pub const hold_buckets = 32;
@@ -17,9 +16,7 @@ pub const Transition = extern struct {
     name: [name_bytes]u8 = @splat(0),
     runs: u64 = 0,
     trips: u64 = 0,
-    in_pass: u64 = 0,
-    passes: [width_buckets]u64 = @splat(0),
-    cohorts: [width_buckets]u64 = @splat(0),
+    cohorts: [cohort_buckets]u64 = @splat(0),
     wait_ns: u64 = 0,
 };
 
@@ -75,7 +72,7 @@ pub fn homeSpread(touched: *const change_ring.Touched) Homes {
 }
 
 pub const Counters = extern struct {
-    version: u64 = 10,
+    version: u64 = 11,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -86,8 +83,6 @@ pub const Counters = extern struct {
     causes: [std.enums.values(Cause).len]u64 = @splat(0),
     rewinds: u64 = 0,
     group_rollbacks: u64 = 0,
-    passes: u64 = 0,
-    widths: [std.enums.values(Width).len][width_buckets]u64 = @splat(@splat(0)),
     transitions: [transition_slots]Transition = @splat(.{}),
     homes: Homes = .{},
     lane: u64 = 0,
@@ -107,7 +102,6 @@ pub const Counters = extern struct {
         const slot = self.slotOf(name);
         slot.runs += 1;
         slot.trips += trips;
-        slot.in_pass += 1;
         slot.wait_ns += wait_ns;
     }
 
@@ -115,8 +109,7 @@ pub const Counters = extern struct {
         const slot = self.slotOf(name);
         slot.runs += members;
         slot.trips += trips;
-        slot.in_pass += members;
-        slot.cohorts[bucket(members)] += 1;
+        slot.cohorts[@min(members, cohort_buckets - 1)] += 1;
         slot.wait_ns += wait_ns;
     }
 
@@ -138,20 +131,6 @@ pub const Counters = extern struct {
             }
             if (std.mem.eql(u8, current, kept)) break slot;
         } else &self.transitions[transition_slots - 1];
-    }
-
-    pub fn passed(self: *Counters, widths: std.enums.EnumArray(Width, usize)) void {
-        self.passes += 1;
-        for (std.enums.values(Width)) |width| self.widths[@backingInt(width)][bucket(widths.get(width))] += 1;
-        for (&self.transitions) |*slot| {
-            if (slot.in_pass == 0) continue;
-            slot.passes[bucket(slot.in_pass)] += 1;
-            slot.in_pass = 0;
-        }
-    }
-
-    fn bucket(count: usize) usize {
-        return @min(count, width_buckets - 1);
     }
 
     pub fn create(io: std.Io, lane: u8, lanes: u8) !*Counters {
@@ -218,8 +197,8 @@ pub fn transitionName(comptime T: type) []const u8 {
 test "MySQL metrics name a transition by its declaration, keeping a generic's arguments" {
     const Plain = struct {};
     try std.testing.expectEqualStrings("Plain", transitionName(Plain));
-    try std.testing.expectEqualStrings("Width", transitionName(Width));
-    const name = transitionName(std.EnumArray(Width, usize));
+    try std.testing.expectEqualStrings("CommitCause", transitionName(Cause));
+    const name = transitionName(std.EnumArray(Cause, usize));
     try std.testing.expect(std.mem.startsWith(u8, name, "EnumArray("));
 }
 
@@ -259,44 +238,27 @@ test "MySQL metrics classify a commit by the lane homes its Sessions span" {
 
 test "MySQL metrics count a cohort's members as runs, its trips once, and its size" {
     var counters: Counters = .{};
-    const widths: std.enums.EnumArray(Width, usize) = .init(.{ .model_completion = 0, .model_admission = 0, .bash_admission = 5 });
     counters.ranCohort("AdmitNextBash", 5, 2, 0);
     counters.ranCohort("AdmitNextBash", 1, 2, 0);
-    counters.passed(widths);
     counters.ranCohort("AdmitNextBash", 16, 3, 0);
-    counters.passed(widths);
     const admit = counters.transitions[0];
     try std.testing.expectEqual(22, admit.runs);
     try std.testing.expectEqual(7, admit.trips);
-    try std.testing.expectEqual(1, admit.passes[6]);
-    try std.testing.expectEqual(1, admit.passes[16]);
     try std.testing.expectEqual(1, admit.cohorts[1]);
     try std.testing.expectEqual(1, admit.cohorts[5]);
     try std.testing.expectEqual(1, admit.cohorts[16]);
 }
 
-test "MySQL metrics count runs and trips per transition and how many of each ran in one pass" {
+test "MySQL metrics count runs and trips per transition" {
     var counters: Counters = .{};
-    const widths: std.enums.EnumArray(Width, usize) = .init(.{ .model_completion = 0, .model_admission = 3, .bash_admission = 40 });
-    counters.ran("SettleAttempt", 2, 0);
     counters.ran("SettleAttempt", 2, 0);
     counters.ran("Admit", 1, 0);
-    counters.passed(widths);
-    counters.passed(widths);
     counters.ran("SettleAttempt", 3, 0);
-    counters.passed(widths);
     const settle = counters.transitions[0];
     try std.testing.expectEqualStrings("SettleAttempt", std.mem.sliceTo(&settle.name, 0));
-    try std.testing.expectEqual(3, settle.runs);
-    try std.testing.expectEqual(7, settle.trips);
-    try std.testing.expectEqual(0, settle.in_pass);
-    try std.testing.expectEqual(1, settle.passes[1]);
-    try std.testing.expectEqual(1, settle.passes[2]);
-    try std.testing.expectEqual(1, counters.transitions[1].passes[1]);
-    try std.testing.expectEqual(3, counters.passes);
-    try std.testing.expectEqual(3, counters.widths[@backingInt(Width.model_completion)][0]);
-    try std.testing.expectEqual(3, counters.widths[@backingInt(Width.model_admission)][3]);
-    try std.testing.expectEqual(3, counters.widths[@backingInt(Width.bash_admission)][width_buckets - 1]);
+    try std.testing.expectEqual(2, settle.runs);
+    try std.testing.expectEqual(5, settle.trips);
+    try std.testing.expectEqual(1, counters.transitions[1].runs);
 }
 
 test "MySQL metrics fold transitions past the last slot into it and cut long names" {
@@ -433,9 +395,9 @@ test "MySQL metrics add the wait a transition spends on the wire to its slot and
     try std.testing.expectEqual(7, sampled.wait_ns);
 }
 
-test "MySQL metrics lay out version 10 as the counted words of its fields" {
-    const transition_words = name_bytes / 8 + 3 + 2 * width_buckets + 1;
-    const words = 7 + 66 + std.enums.values(Cause).len + 3 + std.enums.values(Width).len * width_buckets + transition_slots * transition_words + 7 + 3 + hold_buckets;
+test "MySQL metrics lay out version 11 as the counted words of its fields" {
+    const transition_words = name_bytes / 8 + 2 + cohort_buckets + 1;
+    const words = 7 + 66 + std.enums.values(Cause).len + 2 + transition_slots * transition_words + 7 + 3 + hold_buckets;
     try std.testing.expectEqual(transition_words * 8, @sizeOf(Transition));
     try std.testing.expectEqual(words * 8, @sizeOf(Counters));
 }

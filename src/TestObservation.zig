@@ -8,7 +8,7 @@ const TestHold = struct {
     var before_sealed_loss: ?*const fn () void = null;
 };
 
-pub const Plan = enum { control, control_peers, status, stop, list, transport, dispatch, interrupt, recovery, managed, bash_cleanup, bash_pipes, execution, sqlite, request_wait, mixed_timing };
+pub const Plan = enum { control, control_peers, status, stop, list, transport, dispatch, interrupt, recovery, managed, bash_cleanup, bash_pipes, execution, request_wait, mixed_timing };
 // POSIX: PIPE_BUF is at least 512, the largest write every system keeps atomic on a pipe.
 pub const record_bytes = 512;
 const header_bytes = 28;
@@ -247,7 +247,6 @@ fn selected(self: *Self, phase: []const u8, subject: ?[]const u8) bool {
     if (self.plan == .request_wait) return std.mem.eql(u8, phase, "request_observation_full") or
         std.mem.eql(u8, phase, "request_observation_tier1") or
         std.mem.eql(u8, phase, "request_observation_tier2");
-    if (self.plan == .sqlite) return std.mem.eql(u8, phase, "sqlite_diagnostic");
     if (self.plan == .execution) {
         inline for (.{ "lifecycle_boundary", "preparation_started", "preparation_completed", "preparation_advance_started", "preparation_advance_completed", "preparation_advance_failed", "validation_started", "validation_completed", "validation_failed", "settlement_lock_requested", "settlement_complete" }) |name| {
             if (std.mem.eql(u8, phase, name)) return true;
@@ -445,7 +444,6 @@ test "private owner observations preserve selected custody through SIGKILL" {
             .recovery => "prepared_before_handoff",
             .managed => "codex_transfer",
             .execution => "settlement_complete",
-            .sqlite => "sqlite_diagnostic",
             .mixed_timing => "model_admitted",
             .request_wait => "request_observation_tier2",
             .list, .transport, .status, .stop => "connection_resources_released",
@@ -514,7 +512,6 @@ test "private owner observations seal admission without forgiving held or late p
             .recovery => "prepared_before_handoff",
             .managed => "codex_transfer",
             .execution => "settlement_complete",
-            .sqlite => "sqlite_diagnostic",
             .mixed_timing => "model_admitted",
             .request_wait => "request_observation_tier2",
             .list, .transport, .status, .stop => "connection_resources_released",

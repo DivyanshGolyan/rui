@@ -16,7 +16,7 @@ on:
         default: bench
         options: [bench, mixed, mixed-2x, mixed-trace, mixed-2x-trace, isolated-trace]
       mysql_added_rtt_ms:
-        description: MySQL-only metrics with added RTT in ms (both commits must support store-metrics-prefix)
+        description: MySQL-only metrics with added RTT in ms (both commits must use the counter layout this revision reads)
         type: choice
         default: 'off'
         options: ['off', '0', '0.1', '0.15', '0.2', '0.5', '1']

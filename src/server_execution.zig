@@ -234,10 +234,6 @@ fn reachAction(run: *Run, point: test_pause.Point, binding: store_module.ActionA
     });
 }
 
-fn reachModel(run: *Run, point: test_pause.Point, binding: store_module.AttemptBinding) void {
-    run.shared.probes.reach(point, .{ .operation = binding.operation_id, .attempt = binding.attempt_ordinal });
-}
-
 fn pauseHolds(run: *Run, point: test_pause.Point, context: test_pause.Context) bool {
     const owner = run.shared.probes.pause_owner orelse return false;
     const work = std.hash.Wyhash.hash(0, std.mem.asBytes(&[4]u64{ @backingInt(point), context.operation.?, context.action orelse 0, context.attempt.? }));

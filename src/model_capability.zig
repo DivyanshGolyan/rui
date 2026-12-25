@@ -22,6 +22,8 @@ const ids = blk: {
     break :blk values;
 };
 
+pub const default_compaction_trigger = product_defaults.unlisted_context_window * product_defaults.compaction_trigger_percent / 100;
+
 pub const CompactionPolicy = struct {
     compaction_trigger: ?u64,
     output_reservation: u64,
@@ -125,7 +127,7 @@ pub fn limits(facts: []const catalog.Entry, model: []const u8) Limits {
 pub fn compactionPolicy(model: []const u8, compacts: bool, trigger_override: ?u64, reservation_override: ?u64) CompactionPolicy {
     _ = model;
     return .{
-        .compaction_trigger = if (!compacts) null else trigger_override orelse product_defaults.unlisted_context_window * product_defaults.compaction_trigger_percent / 100,
+        .compaction_trigger = if (!compacts) null else trigger_override orelse default_compaction_trigger,
         .output_reservation = reservation_override orelse product_defaults.output_reservation,
     };
 }
