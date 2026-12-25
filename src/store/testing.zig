@@ -476,6 +476,7 @@ pub fn forEachEngine(comptime run: anytype) !void {
 }
 
 pub fn forEachEngineWith(arguments: anytype, comptime run: anytype) !void {
+    _ = try requiredEngines();
     inline for (comptime std.enums.values(Engine)) |engine| {
         if ((growth.engine == null or growth.engine.? == engine) and (engine != .mysql or try mysql_testing.available())) {
             var case: Case = .{ .engine = engine };
