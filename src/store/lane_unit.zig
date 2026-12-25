@@ -514,7 +514,7 @@ pub const Unit = struct {
                 const f = &u.work.failure;
                 f.t = .{ .input = .{
                     .entry = &f.run.entry,
-                    .scratch = u.lane.reportScratch(model.SettleFailure.Scratch),
+                    .floor = u.lane.reportScratch(@import("domain/history_floor.zig").FloorSearch),
                     .io = u.lane.host.io,
                     .binding = m.binding,
                     .failure = &m.failure,
