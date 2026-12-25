@@ -52,7 +52,7 @@ const insert = rsql.Write(.{
 
 const PublishResult = Result;
 
-const Request = struct { session: Id, handle: []const u8, key: []const u8, bytes: []const u8 };
+pub const Request = struct { session: Id, handle: []const u8, key: []const u8, bytes: []const u8 };
 
 pub const Publication = struct {
     pub const path: transition.Path = .loop;

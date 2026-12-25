@@ -1694,13 +1694,13 @@ pub const Store = struct {
     }
 
     pub fn publishActionValueFrom(self: *Store, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        var read: LaneRead = .{ .query = .{ .publication = .{ .input = .{ .known = session, .handle = handle, .key = key, .bytes = payload } } } };
-        const lane = if (session) |*known| self.bindTo(known) else self.bind();
-        try lane.post(&read.loan, "", .direct);
-        const found = &read.query.publication;
-        const input = switch (try if (session == null) found.forHome() else found.result()) {
-            .answered => |answer| return answer,
-            .publish => |input| input,
+        const input: action_value.Request = if (session) |home| .{ .session = home, .handle = handle, .key = key, .bytes = payload } else input: {
+            var read: LaneRead = .{ .query = .{ .publication = .{ .input = .{ .known = null, .handle = handle, .key = key, .bytes = payload } } } };
+            try self.bind().post(&read.loan, "", .direct);
+            switch (try read.query.publication.forHome()) {
+                .answered => |answer| return answer,
+                .publish => |found| break :input found,
+            }
         };
         var job: Mutation(action_value.Publish) = .{ .input = input, .faults = faults };
         try self.bindTo(&input.session).post(&job.loan, &input.session, .direct);

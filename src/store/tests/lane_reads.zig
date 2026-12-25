@@ -538,6 +538,7 @@ test "a damaged app call answers SessionDamaged and leaves other Sessions workin
             try std.testing.expect((try testing_live.publishActionValue(&storage, &handle, "value-key", "value")) == .accepted);
             try damageAppCall(&storage, call.binding.action_id);
             try std.testing.expectError(error.SessionDamaged, testing_live.publishActionValue(&storage, &handle, "value-key", "value"));
+            try std.testing.expectError(error.SessionDamaged, storage.publishActionValueFrom(session.slice()[0..@import("../../session_id.zig").bytes].*, &handle, "value-key", "value", .{}));
             try std.testing.expectError(error.SessionDamaged, storage.heldAppCall(&handle));
             try std.testing.expect(!storage.isFenced());
             const other = try sessionHomedOn(&storage, 0, "healthy", true);
