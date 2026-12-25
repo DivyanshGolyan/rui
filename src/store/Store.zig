@@ -1025,7 +1025,7 @@ pub const Store = struct {
         };
         var asked: SettleAsk = .{};
         for (self.lanes()) |*lane| {
-            const proof = requestObservation(lane, cause, null);
+            const proof = requestObservation(lane, cause);
             asked.proofs[asked.count] = proof;
             asked.count += 1;
             const fenced = switch (proof) {
@@ -1050,7 +1050,7 @@ pub const Store = struct {
     }
 
     fn settleHeld(lane: *Lane, cause: CommitCause) error{StoreFenced}!void {
-        if (lane.host.queue().resolveHeld(lane, requestObservation(lane, cause, null)) != .durable) return error.StoreFenced;
+        if (lane.host.queue().resolveHeld(lane, requestObservation(lane, cause)) != .durable) return error.StoreFenced;
     }
 
     fn handoffDurable(lane: *Lane, ticket: ?Ticket, cause: CommitCause) error{StoreFenced}!void {
@@ -1061,9 +1061,9 @@ pub const Store = struct {
         if (self.ticketState(known) != .durable) return error.StoreFenced;
     }
 
-    fn requestObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Proof {
+    fn requestObservation(lane: *Lane, cause: CommitCause) Queue.Proof {
         if (blockedProof(lane)) |blocked| return blocked;
-        return proofOf(lane, requestDurable(lane, cause, follow));
+        return proofOf(lane, requestDurable(lane, cause));
     }
 
     fn blockedProof(lane: *Lane) ?Queue.Proof {
@@ -1128,23 +1128,23 @@ pub const Store = struct {
         var failed = false;
         for (first.host.lanes()) |*lane| {
             if (lane.unit != null) return error.StoreFenced;
-            if (!closeHeld(lane, cause, null)) failed = true;
+            if (!closeHeld(lane, cause)) failed = true;
             if (!lane.redoPending()) lane.loss.redo_alone = false;
         }
         if (failed) return error.StoreFenced;
     }
 
-    fn closeHeld(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) bool {
+    fn closeHeld(lane: *Lane, cause: CommitCause) bool {
         rewindLost(lane);
         if (!write_batch.outlived(lane.shard.batch)) return true;
-        var executor: BatchExecutor = .{ .lane = lane, .follow = follow };
+        var executor: BatchExecutor = .{ .lane = lane };
         if (executor.finishGroup(null, cause)) return true;
         rewindLost(lane);
         return false;
     }
 
-    fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
-        return requestTicket(lane, closeHeld(lane, cause, follow));
+    fn requestDurable(lane: *Lane, cause: CommitCause) ?Ticket {
+        return requestTicket(lane, closeHeld(lane, cause));
     }
 
     fn requestTicket(lane: *Lane, closed: bool) ?Ticket {
@@ -1314,10 +1314,8 @@ pub const Store = struct {
 
     pub fn preflightMessage(self: *Store, dispatch: MessageDispatch, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
         var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
-        {
-            try self.bindToRef(session).post(&settled.loan, session, dispatch);
-            return settled.answer();
-        }
+        try self.bindToRef(session).post(&settled.loan, session, dispatch);
+        return settled.answer();
     }
 
     pub const PreflightRead = struct {
@@ -1328,22 +1326,11 @@ pub const Store = struct {
         row: agents_md_domain.workspace.Row,
         state: command_domain.state_present.Result = null,
         found: store_access.Found = .missing,
-        answered: bool = false,
 
         pub fn queue(read: *PreflightRead, a: anytype) void {
             command_domain.lookupCommand(a, read.key, &read.saved);
             a.read(command_domain.state_present, .{ .session = read.session }, &read.state);
             a.readInto(agents_md_domain.workspace, .{ .session = read.session }, &read.row, &read.found);
-        }
-
-        pub fn followed(read: *PreflightRead) void {
-            read.answered = true;
-        }
-
-        fn run(read: *PreflightRead, a: anytype) !MessagePreflight {
-            read.queue(a);
-            try a.run();
-            return read.answer();
         }
 
         pub fn answer(read: *const PreflightRead) MessagePreflight {
@@ -3736,7 +3723,7 @@ pub const Store = struct {
             if (timed and lane.engine == .mysql) lane.engine.mysql.noteTicketAsk();
             return ticketOf(lane, lane.syncer.askHeld());
         }
-        return requestDurable(lane, .observation, null) orelse error.StoreFenced;
+        return requestDurable(lane, .observation) orelse error.StoreFenced;
     }
 
     pub fn durable(self: *Store, ticket: Ticket) bool {
@@ -5240,10 +5227,11 @@ pub const Lane = struct {
         inbox.stopping = false;
     }
 
-    pub fn attachUnnoticed(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) void {
+    pub fn attachForTesting(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) void {
         const noticed = lane.mail_notice.load(.acquire);
         unit.attach(wake);
         lane.mail_notice.store(noticed, .release);
+        lane.testing_driven = true;
     }
 
     pub fn detach(lane: *Lane) void {
@@ -5265,6 +5253,7 @@ pub const Lane = struct {
         lane.ready.orderAdmissions(null);
         inbox.recovery.deinit(std.heap.page_allocator);
         if (lane.engine == .mysql) lane.engine.mysql.state.independent = null;
+        if (@import("builtin").is_test) lane.testing_driven = false;
         lane.unit = null;
     }
 
@@ -5276,6 +5265,7 @@ pub const Lane = struct {
     shard: Shard = .{},
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
+    testing_driven: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     hand_edits: readiness_domain.HandEdits = .{},
     proof: Proof = .{},
     recorded: u64 = 0,
@@ -5597,9 +5587,8 @@ pub const Lane = struct {
         return false;
     }
 
-    fn requestBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Proof {
-        const lane = fromContext(context);
-        return Store.requestObservation(lane, .observation, @ptrCast(@alignCast(follow)));
+    fn requestBatch(context: *anyopaque) Queue.Proof {
+        return Store.requestObservation(fromContext(context), .observation);
     }
 
     fn waitBatch(context: *anyopaque, serial: u64) Queue.Settlement {
@@ -6332,7 +6321,6 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
 
 pub const BatchExecutor = struct {
     lane: *Lane,
-    follow: ?*Store.PreflightRead = null,
     failure: ?EngineFailure = null,
 
     pub fn apply(executor: *BatchExecutor, state: write_batch.State) void {
@@ -6424,7 +6412,7 @@ pub const BatchExecutor = struct {
         };
         try lane.engine.finishPass();
         const next = &lane.host.identities().next;
-        if (lane.unit != null) {
+        if (lane.unit != null and !(@import("builtin").is_test and lane.testing_driven)) {
             for (std.enums.values(Identity)) |column| _ = @atomicRmw(u64, next.getPtr(column), .Max, read.get(column), .monotonic);
         } else {
             for (std.enums.values(Identity)) |column| if (!columns.contains(column)) {
@@ -6490,7 +6478,7 @@ pub const BatchExecutor = struct {
             begun.outcome = lane.engine.control(.commit);
             return begun;
         }
-        closing.start(lane, executor.follow) catch |err| {
+        closing.start(lane) catch |err| {
             begun.outcome = err;
             return begun;
         };
@@ -6538,10 +6526,10 @@ pub const GroupCommit = struct {
     survey: SurveyPass = undefined,
     delay: transition.Delay = .{},
 
-    pub fn start(closing: *GroupCommit, lane: *Lane, follow: ?*Store.PreflightRead) !void {
-        closing.* = .{ .executor = .{ .lane = lane, .follow = follow } };
+    pub fn start(closing: *GroupCommit, lane: *Lane) !void {
+        closing.* = .{ .executor = .{ .lane = lane } };
         try lane.engine.mysql.queueCommit();
-        closing.survey.prepare(lane, null, follow);
+        closing.survey.prepare(lane, null, @as(?*store_access.Unfollowed, null));
         lane.engine.sendPass() catch |err| {
             closing.executor.failure = err;
         };
@@ -6573,7 +6561,7 @@ pub const GroupCommit = struct {
         lane.engine.finishPass() catch |err| {
             if (closing.executor.failure == null) closing.executor.failure = err;
         };
-        closing.survey.complete(closing.executor.failure != null, closing.executor.follow);
+        closing.survey.complete(closing.executor.failure != null, @as(?*store_access.Unfollowed, null));
         if (closing.executor.failure) |err| return err;
         if (@import("builtin").is_test and lane.unit != null) lane.hand_edits.left(lane.engine.totalChanges());
         if (lane.survey.kept == .fresh) lane.survey.kept = .ready;

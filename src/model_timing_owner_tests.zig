@@ -210,8 +210,9 @@ test "model resolution owner captures timings for success failure interruption s
                 if (call.first_event_ms) |first| try std.testing.expect(first <= (call.latency_ms orelse return error.MissingSend));
                 try std.testing.expectEqual(@as(usize, if (raced) 1 else 0), Clock.callbacks);
                 const settlement: usize = if (case.rerun) 2 else 1;
-                const ending = if (outcome == .success or outcome == .failure) settlement else 1;
-                try std.testing.expectEqual(ending + @as(usize, if (phase == .backoff_attached) settlement else 0), capture.reads);
+                const retrying: usize = if (phase == .backoff_attached or phase == .backoff_retired) settlement else 0;
+                const ending: usize = if (phase == .backoff_retired) 0 else if (outcome == .success or outcome == .failure) settlement else 1;
+                try std.testing.expectEqual(retrying + ending, capture.reads);
                 if (raced) try std.testing.expectEqual(@as(?u64, 28), transfer.timing.?.firstEventMs());
                 const expected_status = switch (outcome) {
                     .success => "answer",

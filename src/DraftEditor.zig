@@ -580,9 +580,9 @@ test "unknown terminal sequences add no event and do not reject typed text" {
 test "marked paste rejects encoded controls without releasing paste custody" {
     var storage: [64]u8 = undefined;
     for ([_][]const u8{
-        "\x1b[123;4~", "\x1b[0;1:3u", "\x1b[97;1;98u",  "\x1b[200~",
-        "\x1b[201x",   "\x1b[20~",    "\x1b]title\x07", "\x1bOQ",
-        "\x1b_print",  "\x1bx",
+        "\x1b[123;4~",      "\x1b[0;1:3u", "\x1b[97;1;98u",  "\x1b[200~",
+        "\x1b[201x",        "\x1b[20~",    "\x1b]title\x07", "\x1bOQ",
+        "\x1b_print\x1b\\", "\x1bx",
     }) |sequence| {
         var editor: Editor = .init(&storage);
         var stream: Typing = .{};

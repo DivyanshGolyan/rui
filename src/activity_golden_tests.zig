@@ -33,7 +33,6 @@ const every_kind = header ++
 const Scenario = enum { mixed, unchanged, search };
 
 fn run(case: *store.testing.Case, comptime scenario: Scenario) !void {
-    if (case.rerun) return;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store.Store = undefined;

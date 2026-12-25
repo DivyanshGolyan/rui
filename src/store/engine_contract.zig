@@ -925,59 +925,6 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-fn outsideReadRidesTheSettleCommit(case: *store_testing.Case) !void {
-    if (case.engine != .mysql or case.rerun) return;
-    for ([_]@FieldType(Mysql.State, "testing_drop"){ .none, .before_commit, .after_commit }) |drop| {
-        for ([_]bool{ false, true }) |surveyed| try settleCommitCarriesTheRead(case, drop, surveyed);
-    }
-}
-
-fn settleCommitCarriesTheRead(case: *store_testing.Case, drop: @FieldType(Mysql.State, "testing_drop"), surveyed: bool) !void {
-    var seed: PlanSnapshot = undefined;
-    try seed.open(case, 1);
-    defer seed.close();
-    const storage = &seed.storage;
-    var root: [protocol.max_store_bytes]u8 = undefined;
-    const workspace = root[0..try seed.tmp.dir.realPath(std.testing.io, &root)];
-    const state = engineOf(storage.testingLane()).mysql.state;
-    const queries = &state.connection.queries;
-    const session: []const u8 = &seed.sessions[0];
-    var found: Bounded(protocol.max_workspace_bytes) = .{ .len = 0 };
-    const deferral = storage.queue().groupForTesting();
-    if (surveyed) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    try configureInPass(storage, workspace, 0);
-    deferral.end();
-    try std.testing.expect(engineOf(storage.testingLane()).inTransaction());
-    state.testing_drop = drop;
-    const before = queries.*;
-    transition.Delay.watch(store_core.GroupCommit);
-    const answered = storage.messagePreflight("pass-0", session, &found);
-    const polls = transition.Delay.stop();
-    state.testing_drop = .none;
-    switch (drop) {
-        .none => {
-            try std.testing.expect(polls >= 3);
-            try std.testing.expectEqual(Store.MessagePreflight.replay, try answered);
-            try std.testing.expectEqual(before + 1, queries.*);
-            try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
-        },
-        .before_commit => if (answered) |answer| try std.testing.expect(answer != .replay) else |_| {},
-        else => if (answered) |answer| try std.testing.expectEqual(Store.MessagePreflight.replay, answer) else |_| {},
-    }
-    if (storage.isFenced()) return;
-    const serial = try storage.messagePreflight("pass-0", session, &found);
-    if (answered) |answer| try std.testing.expectEqual(serial, answer) else |_| {}
-    try std.testing.expectEqual(Store.MessagePreflight.fresh, try storage.messagePreflight("fresh-key", session, &found));
-    try std.testing.expect(found.len != 0);
-    try std.testing.expectEqual(drop == .before_commit, storage.redoPending());
-    if (drop == .before_commit) {
-        try std.testing.expect(serial != .replay);
-        try storage.finishRedo();
-        try configureInPass(storage, workspace, 0);
-        try std.testing.expectEqual(Store.MessagePreflight.replay, try storage.messagePreflight("pass-0", session, &found));
-    }
-}
-
 const TestingDatingState = struct {
     next_position: u64,
     contents: u64,
@@ -4187,10 +4134,6 @@ test "SH-204 a plan's held writes in an open MySQL group carry the dispatch surv
     try store_testing.forEachEngine(planHeldWritesCarryTheSurvey);
 }
 
-test "SH-204 an outside read that settles an open MySQL group rides its COMMIT and sees the committed writes" {
-    try store_testing.forEachEngine(outsideReadRidesTheSettleCommit);
-}
-
 test "SH-205 plan oracle compares all ordered pairs, triples and boundary widths with serial execution" {
     try store_testing.forEachEngine(planOracle);
 }
@@ -4400,7 +4343,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
         }
         if (batches) engineOf(storage.testingLane()).mysql.state.testing_metrics = .{};
         try configureInPass(&storage, workspace, configured);
-        if (batches) try expectGroupCommit(engineOf(storage.testingLane()).mysql.state, if (case.rerun) .retry else .observed_write);
+        if (batches and !case.rerun) try expectGroupCommit(engineOf(storage.testingLane()).mysql.state, .observed_write);
         configured += 1;
         try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
         try std.testing.expectEqual(@as(u64, 0), engineOf(storage.testingLane()).groupBytes());

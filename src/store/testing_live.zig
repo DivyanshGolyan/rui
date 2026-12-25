@@ -26,7 +26,7 @@ fn attach(allocator: std.mem.Allocator, lane: *Lane) !*Driven {
     errdefer wake.deinit();
     held.* = .{ .lane = lane, .wake = wake, .unit = try allocator.create(Unit) };
     held.unit.init(lane);
-    lane.attachUnnoticed(held.unit, held.wake.sender());
+    lane.attachForTesting(held.unit, held.wake.sender());
     return held;
 }
 

@@ -89,14 +89,10 @@ test "model fact refresh reads existence once before batched writes" {
                 const pages: u16 = if (case.engine == .mysql) count / @import("../pass_plan.zig").capacity(.write) else 0;
                 try std.testing.expectEqual(2 + pages, rounds.taken());
                 if (case.engine == .mysql) {
-                    const fact_and_source_writes = count + 1;
-                    const write_passes = (fact_and_source_writes + 11) / 12;
-                    const read_passes = 1;
-                    const fence_and_commit_passes: u64 = @intFromBool(fact_and_source_writes % 12 == 0);
-                    const expected_passes: u64 = read_passes + write_passes + fence_and_commit_passes;
-                    try std.testing.expectEqual(expected_passes, shape.access_passes);
-                    try std.testing.expectEqual(@as(u64, 0), shape.controls);
-                    try std.testing.expectEqual(expected_passes, shape.queries);
+                    const writes = count + 1;
+                    const passes: u64 = 1 + try std.math.divCeil(u64, writes, 12);
+                    try std.testing.expectEqual(passes, shape.access_passes);
+                    try std.testing.expectEqual(@as(u64, 1), shape.controls);
                     try std.testing.expectEqual(shape.expected(), shape.queries);
                 }
                 try std.testing.expectEqual(@as(u64, refresh + 1), (try storage.readModelCatalogSource()).?.generation);
