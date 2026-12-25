@@ -5602,9 +5602,13 @@ test "a read lost to the Host's transport or its fence loses the Host and keeps 
         var host: HostLink = .{};
         host.link(held);
         const key: feed_window.Key = .{ .position = 41, .ordinal = 1 };
-        held.self.asks.reading = .{ .target = .{ .tool = .{ .key = key, .open = true } }, .asked = held.self.pageAsked() };
-        try held.read(readOf(&held.self, .tool), Worker.fenced);
-        try std.testing.expect(held.self.asks.reading == null);
+        held.self.toggleTool(key);
+        try held.read(.{ .tool = (try held.self.nextRead(.allow_margin)).?.open.target }, Worker.fenced);
+        host.stopped = false;
+        held.self.toggleTool(key);
+        const again = (try held.self.nextRead(.allow_margin)).?.open.target;
+        try std.testing.expectEqual(key, again.tool.key);
+        try held.read(.{ .tool = again }, Worker.fenced);
         host.stopped = false;
         held.self.revealActivity(key);
         try held.read(.{ .reveal = .{ .key = (try held.self.nextRead(.allow_margin)).?.reveal } }, Worker.fenced);
@@ -6089,7 +6093,7 @@ const HeldFrontend = struct {
 
     fn read(held: *HeldFrontend, what: reads.Read, worker: Task.Run) !void {
         try held.self.launchWith(held.self.freeze(what), worker);
-        while (!held.self.reader.completed()) std.Thread.yield() catch {};
+        try awaitReader(held);
         try held.settle();
     }
 
@@ -6755,13 +6759,17 @@ fn armActivityRead(held: *HeldFrontend) void {
     held.self.job.result.page = page;
 }
 
-fn startReader(held: *HeldFrontend, worker: Task.Run) !void {
-    try held.self.reader.start(std.testing.io, &held.self.job, worker);
+fn awaitReader(held: *HeldFrontend) !void {
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self.reader, struct {
         fn done(reader: *Task) bool {
             return reader.completed();
         }
     }.done);
+}
+
+fn startReader(held: *HeldFrontend, worker: Task.Run) !void {
+    try held.self.reader.start(std.testing.io, &held.self.job, worker);
+    try awaitReader(held);
 }
 
 fn finishReader(held: *HeldFrontend, ctx: *vxfw.EventContext, worker: Task.Run) !void {
@@ -6774,11 +6782,7 @@ fn settleFollowUps(held: *HeldFrontend) !void {
     var settled: usize = 0;
     while (held.self.reader.thread != null) : (settled += 1) {
         if (settled == 8) return error.TestUnexpectedResult;
-        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self.reader, struct {
-            fn done(reader: *Task) bool {
-                return reader.completed();
-            }
-        }.done);
+        try awaitReader(held);
         try held.deliver(&scratch, .tick);
     }
 }
