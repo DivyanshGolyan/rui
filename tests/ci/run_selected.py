@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Execute the existing selected DAGs; the plan alone decides what a PR carries instead."""
 import argparse
-import contextlib
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import time
@@ -18,7 +16,6 @@ from steps import record_failure
 
 RETRIED = "one automatic retry"
 TEST_TIMEOUT = "5m"
-STOP_GRACE_SECONDS = 5
 STOPPED = ("::warning::Stopped the rest of this build at its first failed step. "
            "Other steps may also be failing.")
 
@@ -45,12 +42,11 @@ def main():
                         help="Rerun a batch that failed only on listed flakes (quarantine.json); admission "
                              "then passes a second such failure, promotion fails it")
     parser.add_argument("--stop-at-first-failure", action="store_true",
-                        help="End a batch once a step's process fails; ignored with --retry or any "
-                             "quarantine.json entry, which need the whole batch")
+                        help="End a batch once a step's process fails, leaving its other processes for the "
+                             "hosted runner to clean up; ignored with --retry or any quarantine.json "
+                             "entry, which need the whole batch")
     args = parser.parse_args()
     args.stop_at_first_failure = args.stop_at_first_failure and not args.retry and not quarantine.entries()
-    if args.stop_at_first_failure:
-        signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
     targets = json.loads(args.targets)
     if args.runtime_plan and (not args.ci_artifacts or targets != ["check-full"] or
                               args.check_part not in {"callers", "processes"}):
@@ -157,16 +153,6 @@ def command(batch, ci_artifacts=None, *, in_place=False, build_options=(), proce
     return [*phase, "zig", "build", *batch, *mode, *artifacts, *build_options, "--summary", "all", "--test-timeout", TEST_TIMEOUT]
 
 
-def end_group(process):
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.communicate(timeout=STOP_GRACE_SECONDS)
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
 def execute(batch, ci_artifacts, *, in_place=False, build_options=(), process_phase=None, runtime=None,
             stop_at_first_failure=False):
     print("Executing: " + " ".join(batch), flush=True)
@@ -177,24 +163,19 @@ def execute(batch, ci_artifacts, *, in_place=False, build_options=(), process_ph
     stopped = False
     with subprocess.Popen(argv, env=dict(os.environ, RUI_UNIT_TEST_TIMEOUT=TEST_TIMEOUT),
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, errors="replace", start_new_session=stop_at_first_failure) as process:
-        try:
-            previous = ""
-            for line in process.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                output.append(line)
-                if stop_at_first_failure and COMMAND.search(previous + line):
-                    print(STOPPED, flush=True)
-                    output.append(STOPPED + "\n")
-                    end_group(process)
-                    stopped = True
-                    break
-                previous = line
-        except BaseException:
-            if stop_at_first_failure:
-                end_group(process)
-            raise
+                          text=True, errors="replace") as process:
+        previous = ""
+        for line in process.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            output.append(line)
+            if stop_at_first_failure and COMMAND.search(previous + line):
+                print(STOPPED, flush=True)
+                output.append(STOPPED + "\n")
+                process.kill()
+                stopped = True
+                break
+            previous = line
     returncode = 1 if stopped else process.returncode
     print(f"Completed {' '.join(batch)}: {time.monotonic() - start:.3f}s; exit {returncode}", flush=True)
     return returncode, "".join(output)
