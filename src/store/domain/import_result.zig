@@ -95,7 +95,7 @@ pub const ResolveImported = struct {
         const content_id = saved.content_id;
         const binding: action_domain.ActionAttemptBinding = .{ .session = found.session.ref, .action_id = found.action_id.get(), .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() };
         try action_domain.queueResolution(r, binding, found.session, code(input.outcome), content_id, saved.sized(), .call_line, found.background);
-        input.step.queueAdvance(r, found.session, .{ .operation = binding.parent_operation_id, .lost_calls = @intFromBool(input.outcome == .lost) });
+        input.step.queueAdvance(r, found.session, binding.parent_operation_id);
         return .commit;
     }
 

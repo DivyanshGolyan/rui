@@ -6293,7 +6293,7 @@ fn queueRecoveryTool(storage: *Store, tmp: *std.testing.TmpDir, home: u8, compti
     }});
 }
 
-pub fn holdLoss(unit: *LaneUnit) !void {
+fn holdLoss(unit: *LaneUnit) !void {
     engineOf(unit.lane).mysql.state.testing_hold_recovery = true;
     while (unit.phase != .reclaiming) {
         try std.testing.expect(!unit.advance());

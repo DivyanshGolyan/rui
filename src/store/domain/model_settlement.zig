@@ -1545,7 +1545,6 @@ fn validateCandidate(io: std.Io, output: *const ValidatedOutput, candidate: turn
 pub const ImportedItem = struct {
     session: []const u8,
     step: history_import.Step,
-    dropped_reasoning: u64,
 };
 
 pub const SettleSuccess = struct {
@@ -1734,7 +1733,7 @@ pub const SettleSuccess = struct {
             const answer = s.answer_id orelse return error.CorruptOutputMetadata;
             try turn_domain.queueCloseOr(r, s.positions, binding.turn_id, .{ .completed = @intCast(answer) }, &failure_report.Report.empty, error.StaleAttemptBinding);
         } else try turn_domain.queueContinuation(r, binding.turn_id, row.session);
-        if (t.input.imported) |item| item.step.queueAdvance(r, row.session, .{ .operation = binding.operation_id, .dropped_reasoning = item.dropped_reasoning });
+        if (t.input.imported) |item| item.step.queueAdvance(r, row.session, binding.operation_id);
         if (s.faults.output_commit) return error.InjectedOutputCommitFailure;
         return .commit;
     }

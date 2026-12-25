@@ -2191,8 +2191,12 @@ const Independent = struct {
         const loan = &unit.work.mail.loan;
         const state = engineOf(unit.lane).mysql.state;
         state.testing_drop = drop;
-        try @import("../mysql_testing.zig").holdLoss(unit);
+        state.testing_hold_recovery = true;
         defer state.testing_hold_recovery = false;
+        while (unit.phase != .reclaiming) {
+            try std.testing.expect(!unit.advance());
+            if (unit.phase != .reclaiming) unit.awaitForTesting();
+        }
         try std.testing.expectEqual(.none, state.testing_drop);
         const sibling = &self.units[1 - unit.lane.index];
         var probe: store_core.LaneLoan = .{ .kind = .proof };

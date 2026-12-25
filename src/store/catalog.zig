@@ -142,7 +142,6 @@ pub fn references(comptime column: []const u8, comptime table: []const u8, compt
 
 const provider_column: Column = .{ .name = "provider", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 16 } }, .check = r.of("@initial(provider,'a-z') AND @charset(provider,'a-z0-9_-')", .{}) };
 const codec_column: Column = .{ .name = "codec", .text_role = .exact, .type = .{ .text = .{ .min = 3, .max = 40 } } };
-const codec_options_column: Column = .{ .name = "codec_options", .type = .{ .bytes = .{ .min = 1, .max = 512 } }, .nullable = true };
 const tool_set_column: Column = .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } };
 const permission_mode_column: Column = .{ .name = "permission_mode", .type = .int, .range = .{ .min = 0, .max = 1 } };
 const compaction_trigger_column: Column = .{ .name = "compaction_trigger", .type = .int, .nullable = true, .range = .{ .min = 1 } };
@@ -389,19 +388,6 @@ const written_tables = blk: {
             .without_rowid = true,
         },
         .{
-            .name = "model_fact",
-            .class = .config,
-            .columns = &.{
-                .{ .name = "model_id", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
-                .{ .name = "context_window", .type = .int, .nullable = true },
-                .{ .name = "efforts", .type = .int, .range = .{ .min = 0, .max = 127 } },
-                .{ .name = "openai_listed", .type = .flag },
-                .{ .name = "generation", .type = .int },
-                .{ .name = "output_limit", .type = .int, .nullable = true, .range = .{ .min = 0, .max = 4294967295 } },
-            },
-            .primary_key = &.{"model_id"},
-        },
-        .{
             .name = "provider_model_fact",
             .class = .config,
             .columns = &.{
@@ -451,9 +437,6 @@ const written_tables = blk: {
                 .{ .name = "import_source_id", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = history_import.max_source_id_bytes } }, .nullable = true },
                 .{ .name = "import_transcript_version", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "import_next_ordinal", .type = .int, .nullable = true, .range = .{ .min = 0 } },
-                .{ .name = "import_lost_calls", .type = .int, .nullable = true, .range = .{ .min = 0 } },
-                .{ .name = "import_dropped_reasoning", .type = .int, .nullable = true, .range = .{ .min = 0 } },
-                .{ .name = "import_begun_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "import_sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "discover_mcp", .type = .flag, .nullable = true, .after_stamps = true },
                 .{ .name = "parent_seq", .type = .int, .nullable = true, .range = .{ .min = 0 }, .after_stamps = true },
@@ -464,8 +447,8 @@ const written_tables = blk: {
             .checks = &.{
                 r.of("workspace_key>0 AND workspace_key<=created_seq", .{}),
                 r.of("parent_ref IS NULL OR parent_ref<>session_ref", .{}),
-                r.of("(import_id IS NULL AND import_source_system IS NULL AND import_source_version IS NULL AND import_source_id IS NULL AND import_transcript_version IS NULL AND import_next_ordinal IS NULL AND import_lost_calls IS NULL AND import_dropped_reasoning IS NULL AND import_begun_at IS NULL AND import_sealed_at IS NULL) OR " ++
-                    "(import_id IS NOT NULL AND import_source_system IS NOT NULL AND import_source_version IS NOT NULL AND import_source_id IS NOT NULL AND import_transcript_version IS NOT NULL AND import_next_ordinal IS NOT NULL AND import_lost_calls IS NOT NULL AND import_dropped_reasoning IS NOT NULL AND import_begun_at IS NOT NULL)", .{}),
+                r.of("(import_id IS NULL AND import_source_system IS NULL AND import_source_version IS NULL AND import_source_id IS NULL AND import_transcript_version IS NULL AND import_next_ordinal IS NULL AND import_sealed_at IS NULL) OR " ++
+                    "(import_id IS NOT NULL AND import_source_system IS NOT NULL AND import_source_version IS NOT NULL AND import_source_id IS NOT NULL AND import_transcript_version IS NOT NULL AND import_next_ordinal IS NOT NULL)", .{}),
             },
             .foreign_keys = &.{
                 references("instructions_content_id", "content", content_reference),
@@ -495,7 +478,6 @@ const written_tables = blk: {
             .name = "session_state",
             .columns = &.{
                 .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = .{ .min = 6, .max = 6 } } },
-                .{ .name = "state_version", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "next_position", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "open_turn_id", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "open_call_id", .type = .int, .range = .{ .min = 0 } },
@@ -580,7 +562,6 @@ const written_tables = blk: {
                 .{ .name = "workspace", .text_role = .exact, .type = .{ .text = null } },
                 provider_column,
                 codec_column,
-                codec_options_column,
                 .{ .name = "model", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "instructions_content_id", .type = .int },
                 .{ .name = "instructions_updated", .type = .flag },
@@ -1044,29 +1025,6 @@ const written_tables = blk: {
                 r.of("call_ordinal IS NOT NULL OR (call_label IS NULL AND call_subject IS NULL AND rejection_code IS NULL AND rejection_content_id IS NULL AND acceptance_position IS NULL AND action_kind IS NULL)", .{}),
                 r.of("call_ordinal IS NULL OR (rejection_code IS NULL AND rejection_content_id IS NULL AND acceptance_position IS NULL AND @same(action_kind,1)) OR " ++
                     "(rejection_code IS NOT NULL AND rejection_content_id IS NOT NULL AND acceptance_position IS NOT NULL AND action_kind IS NULL)", .{}),
-            },
-            .without_rowid = true,
-        },
-        .{
-            .name = "model_output_part",
-            .columns = &.{
-                .{ .name = "operation_id", .type = .int },
-                .{ .name = "item_ordinal", .type = .int },
-                .{ .name = "part_ordinal", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "part_array", .type = .int, .check = r.of("part_array IN (1,2,3)", .{}) },
-                .{ .name = "part_kind", .type = .int, .check = r.of("part_kind=0 OR (part_kind IN (1,2,4) AND part_array=1) OR (part_kind=3 AND part_array=2)", .{}) },
-                .{ .name = "text_length", .type = .int, .nullable = true, .range = .{ .min = 0 } },
-                .{ .name = "text_content_id", .type = .int, .nullable = true },
-                .{ .name = "extras_content_id", .type = .int },
-            },
-            .primary_key = &.{ "operation_id", "item_ordinal", "part_ordinal" },
-            .owned_through = &.{references("operation_id", "model_call", &.{"operation_id"})},
-            .foreign_keys = &.{
-                references("text_content_id", "content", content_reference),
-                references("extras_content_id", "content", content_reference),
-            },
-            .checks = &.{
-                r.of("(text_length IS NOT NULL)=(part_kind IN (1,2)) AND (text_content_id IS NOT NULL)=(part_kind IN (3,4))", .{}),
             },
             .without_rowid = true,
         },
