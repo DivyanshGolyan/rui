@@ -2072,10 +2072,6 @@ test "store.mysql live an Access pass sent, then received once answered, reads w
     }
 }
 
-pub fn handlerReads(storage: *Store) !u64 {
-    return connectionReads(&engineOf(storage.testingLane()).mysql.state.connection);
-}
-
 pub fn connectionReads(source: *wire.Connection) !u64 {
     try source.query("SHOW SESSION STATUS LIKE 'Handler_read%'");
     return @import("engine/Mysql.zig").readHandlerStatus(source);
@@ -6297,7 +6293,7 @@ fn queueRecoveryTool(storage: *Store, tmp: *std.testing.TmpDir, home: u8, compti
     }});
 }
 
-fn holdLoss(unit: *LaneUnit) !void {
+pub fn holdLoss(unit: *LaneUnit) !void {
     engineOf(unit.lane).mysql.state.testing_hold_recovery = true;
     while (unit.phase != .reclaiming) {
         try std.testing.expect(!unit.advance());
