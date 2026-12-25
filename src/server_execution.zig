@@ -10508,58 +10508,178 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
     }
 }
 
-test "stopping after any request read releases the request once" {
-    const io = std.testing.io;
-    var reads: usize = 0;
-    while (true) : (reads += 1) {
-        try std.testing.expect(reads < 64);
-        errdefer std.debug.print("stopped after {d} reads\n", .{reads});
-        const mapped = try pages.Mapped(PendingOverflowFixture).map();
-        defer mapped.unmap();
-        const fixture = mapped.value;
-        fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-        try fixture.init();
-        defer fixture.deinit();
-        const owner = try fixture.admit(0, "stopped-read", false);
-        const run = &fixture.run;
-        const slot = run.slots.at(0);
-        const peer = try http.testing.Peer.start(std.testing.allocator, .{});
-        defer peer.stop();
-        var served: providers.Providers = .{};
-        try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(peer.url()), .credential = .none });
-        run.settings.providers = &served;
-        run.scratch_budget = fixture.budget();
-        run.credentials = .{ .allocator = std.testing.allocator, .io = io };
-        defer run.credentials.deinit();
-        var reactor: provider.Reactor = undefined;
-        try reactor.initForTesting(std.testing.allocator, io, .{ .credentials = &run.credentials, .endpoints = provider.builtInEndpoints(.{ .codex = peer.url(), .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
-        defer reactor.deinit();
-        const workspace = fixture.work.value;
-        var home: Home = .{ .link = .{ .unit = .{ .lane = fixture.storage.bind() } }, .scratch = &workspace.lane0 };
-        const unit = &home.link.unit;
-        unit.attach(run.shared.lifecycle.dispatchSender());
-        defer {
-            unit.stop();
-            unit.detach();
-        }
-        const preparation = &workspace.lane0.model_preparation;
-        preparation.page.open(owner.binding);
-        initModelPreparation(run, slot, owner.binding, preparation);
-        var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = &reactor, .hosted = undefined, .measurement = undefined, .attempts = undefined };
-        var finished: usize = 0;
-        while (finished < reads and slot.* == .model_preparing) {
-            try std.testing.expect(try home.prepare(&native));
-            if (unit.idle()) continue;
+const Arrival = enum { host_stop, session_stop, new_message };
+
+const ModelPath = enum { admission, retry };
+
+test "an event after any step of a model admission or retry leaves nothing held" {
+    for (std.enums.values(ModelPath)) |path| for (std.enums.values(Arrival)) |arrival| {
+        var steps: usize = 0;
+        errdefer std.debug.print("path {t}, {t} after {d} steps\n", .{ path, arrival, steps });
+        while (try interruptedRun(path, arrival, steps)) : (steps += 1) try std.testing.expect(steps < 64);
+        try std.testing.expect(steps > 1);
+    };
+}
+
+const Schedule = struct {
+    native: *NativeTurn,
+    home: *Home,
+    session: []const u8,
+    observed_ms: u64,
+
+    fn step(self: Schedule) !bool {
+        const unit = &self.home.link.unit;
+        if (!unit.idle()) {
             try LaunchHost.finish(unit);
-            try home.finish(&native, false);
-            finished += 1;
+            try self.home.finish(self.native, false);
+            return true;
         }
-        const handed_over = slot.* != .model_preparing;
-        shutdownExecution(run, workspace);
-        try fixture.expectReleased();
-        if (handed_over) break;
+        if (unit.receive(false)) return true;
+        if (try store_module.MailLoop.advance(self.home.mail.?)) return true;
+        if (unit.lane.available() and try self.home.start(self.native, self.observed_ms)) return true;
+        return self.native.advanceDurableLaunches();
     }
-    try std.testing.expect(reads > 1);
+
+    fn handedOver(self: Schedule) usize {
+        var count: usize = 0;
+        var walk = self.native.run.slots.each(.provider);
+        while (walk.next()) |slot| {
+            if (slot.provider.awaiting_sync == null and std.mem.eql(u8, &slot.provider.owner.binding.session, self.session)) count += 1;
+        }
+        return count;
+    }
+
+    fn runningRequest(self: Schedule) ?store_module.AttemptBinding {
+        inline for (.{ .provider, .launching }) |kind| {
+            var walk = self.native.run.slots.each(kind);
+            while (walk.next()) |slot| {
+                if (std.mem.eql(u8, &slot.provider.owner.binding.session, self.session)) return slot.provider.owner.binding;
+            }
+        }
+        return null;
+    }
+};
+
+fn settleArrival(schedule: Schedule, arrival: Arrival, stop: *store_module.testing.LaneStop, message: *LaunchHost.Message) !void {
+    var handed_over: ?usize = null;
+    var answered = false;
+    for (0..256) |_| {
+        if (!try schedule.step()) {
+            if (answered) break;
+            answered = true;
+            try if (arrival == .session_stop) stop.job.loan.wait(std.testing.io) else message.job.loan.wait(std.testing.io);
+        } else if (arrival == .session_stop and schedule.home.link.unit.idle() and stop.job.reply == .accepted) {
+            if (handed_over) |before| try std.testing.expect(schedule.handedOver() <= before) else handed_over = schedule.handedOver();
+        }
+    } else return error.NeverSettled;
+    if (arrival == .new_message) return std.testing.expect(message.reply == .accepted);
+    try std.testing.expect(handed_over != null);
+    try std.testing.expectEqual(0, schedule.handedOver());
+}
+
+fn expectHomeIdle(home: *Home) !void {
+    try std.testing.expect(home.link.unit.idle());
+    try std.testing.expect(home.core_call == null);
+    try std.testing.expect(home.round == null);
+    try std.testing.expect(home.link.bash == null);
+    try std.testing.expect(home.messages.next() == .idle);
+    try std.testing.expect(home.continuations.next() == .idle);
+}
+
+fn messageQueued(storage: *store_module.Store) !bool {
+    const observed = try std.testing.allocator.create(store_module.Observed);
+    defer std.testing.allocator.destroy(observed);
+    try storage.observeCommand("arriving-message", null, observed);
+    return observed.full.observation.kind.message.?.queue.?.state == .queued;
+}
+
+fn expectArrivedMessage(storage: *store_module.Store, running: ?store_module.AttemptBinding) !void {
+    if (try messageQueued(storage)) {
+        try storage.settleModelAttemptFailure(running orelse return error.NoRunningRequest, .{ .uncorrelated = "temporary" }, .ordinary, .{});
+        _ = try storage.admitNextModelAttempt(.{});
+    }
+    try std.testing.expect(!try messageQueued(storage));
+}
+
+fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const run = &fixture.run;
+    const storage = &fixture.storage;
+    const configured = try store_module.testing.configureTestSession(storage, "interrupted");
+    const session = configured.slice();
+    try store_module.testingSubmitMessage(storage, &fixture.tmp, "task", "task", session, "work");
+    const peer = try http.testing.Peer.start(gpa, .{});
+    defer peer.stop();
+    var served: providers.Providers = .{};
+    try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(peer.url()), .credential = .none });
+    run.settings.providers = &served;
+    run.scratch_budget = fixture.budget();
+    run.credentials = .{ .allocator = gpa, .io = io };
+    defer run.credentials.deinit();
+    var memo_entries: [fixture.records.len]model_adapter.HistoryMemos.Entry = undefined;
+    run.history_memos = .of(&memo_entries, "");
+    defer run.history_memos.deinit(io);
+    var reactor: provider.Reactor = undefined;
+    try reactor.initForTesting(gpa, io, .{ .credentials = &run.credentials, .endpoints = provider.builtInEndpoints(.{ .codex = peer.url(), .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    defer reactor.deinit();
+    if (path == .retry) {
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+    }
+    var measurement: lifecycle_measurement.Measurement = .{};
+    var hosted: HostedActions = .{};
+    var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, &hosted, fixture.execution.attempts(storage, run.shared.probes, 30_000));
+    const homes = try heap_unfilled.allocUnfilled(run.shared.allocator, Home, 1);
+    const home = &homes[0];
+    home.init(&storage.lanes()[0], &fixture.work.value.lane0);
+    const unit = &home.link.unit;
+    var links = [_]*LaneLink{&home.link};
+    run.homes = &links;
+    run.lane_count = 1;
+    unit.attach(run.shared.lifecycle.dispatchSender());
+    home.startMail(storage, .{});
+    run.shared.lifecycle.finishHomeStartup();
+    var drained = false;
+    defer if (!drained) drainHomes(&native, homes);
+    while (unit.discovering()) {
+        try std.testing.expect(try unit.submit(.{ .recover = .{ .actions = .empty(), .models = .empty() } }));
+        try LaunchHost.finish(unit);
+        _ = try unit.completion().recovery;
+    }
+    const now = native.unixMilliseconds().?;
+    const schedule: Schedule = .{ .native = &native, .home = home, .session = session, .observed_ms = if (path == .retry) now + 600_000 else now };
+    const reached = for (0..after) |_| {
+        if (!try schedule.step()) break false;
+    } else true;
+
+    var stop: store_module.testing.LaneStop = .{};
+    var message: LaunchHost.Message = undefined;
+    switch (arrival) {
+        .host_stop => _ = run.shared.lifecycle.advance(.ending),
+        .session_stop => try stop.enqueue(unit.lane, session),
+        .new_message => try message.enqueue(fixture, unit, session, "arriving-message"),
+    }
+    defer if (arrival == .new_message) message.command.removeTemporaryContent(io) catch unreachable;
+    if (arrival != .host_stop) {
+        try settleArrival(schedule, arrival, &stop, &message);
+        try std.testing.expect(run.shared.lifecycle.launchAllowed());
+        try expectHomeIdle(home);
+    }
+    drained = true;
+    drainHomes(&native, homes);
+    const running = schedule.runningRequest();
+    shutdownExecution(run, fixture.work.value);
+    try std.testing.expect(!fixture.work.value.lane0.model_preparation.state.active);
+    try fixture.expectReleased();
+    if (arrival == .new_message) try expectArrivedMessage(storage, running);
+    return reached;
 }
 
 test "prepared requests require the saved family before authentication or dispatch" {
