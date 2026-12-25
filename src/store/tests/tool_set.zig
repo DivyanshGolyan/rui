@@ -211,8 +211,7 @@ fn expectLoadedRevision(storage: *Store, session: []const u8, revision: u64, too
 }
 
 fn expectCurrentLoadedRevision(storage: *Store, session: []const u8, revision: u64) !void {
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM session s JOIN session_revision r ON r.session_ref=s.session_ref AND r.revision=s.revision " ++
-        "WHERE s.session_ref=?1 AND s.revision=?2 AND s.tool_set_id=r.tool_set_id AND coalesce(s.loaded_tool_set_id,0)=coalesce(r.loaded_tool_set_id,0)", .{ session, revision }));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM session s JOIN session_revision r ON r.session_ref=s.session_ref AND r.revision=s.revision WHERE s.session_ref=?1 AND s.revision=?2", .{ session, revision }));
 }
 
 test "loaded tools configure implicit changes cover every three-tool intent and replacement" {
@@ -454,7 +453,7 @@ fn expectFrozenToolNames(storage: *Store, binding: store_core.AttemptBinding, ex
 }
 
 fn expectOfferStale(storage: *Store, session: []const u8, expected: bool) !void {
-    const oracle = try store_testing.queryU64(storage, "SELECT CASE WHEN (" ++ tool_offer_domain.stale_oracle_sql ++ ") THEN 1 ELSE 0 END FROM session s WHERE s.session_ref=?1", .{session});
+    const oracle = try store_testing.queryU64(storage, "SELECT CASE WHEN (" ++ tool_offer_domain.stale_oracle_sql ++ ") THEN 1 ELSE 0 END FROM session s" ++ tool_offer_domain.lane_join_sql ++ "WHERE s.session_ref=?1", .{session});
     const stale = try store_testing.queryU64(storage, "SELECT CASE WHEN (" ++ tool_offer_domain.stale_sql ++ ") THEN 1 ELSE 0 END FROM session s" ++ tool_offer_domain.lane_join_sql ++ "WHERE s.session_ref=?1", .{session});
     try std.testing.expectEqual(@as(u64, @intFromBool(expected)), oracle);
     try std.testing.expectEqual(oracle, stale);

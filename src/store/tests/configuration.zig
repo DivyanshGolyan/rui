@@ -537,9 +537,9 @@ test "format 104 compaction values remain unchanged until reset" {
             const old_store = @import("../old_store.zig");
             const start: old_store.Start = .{ .format = 104, .sql = old_store.FormatSql.neutral(
                 "UPDATE session SET model='claude-opus-5-5',reasoning_effort='low',compaction_trigger=244800 WHERE session_ref='d8mv7p';" ++
-                    "UPDATE session_revision SET model='claude-opus-5-5',codec='openai-responses/2',compaction_trigger=244800 WHERE session_ref='d8mv7p';" ++
+                    "UPDATE session_revision SET model='claude-opus-5-5',reasoning_effort='low',codec='openai-responses/2',compaction_trigger=244800 WHERE session_ref='d8mv7p';" ++
                     "UPDATE session SET model='claude-opus-5-5',reasoning_effort='low',compaction_trigger=12345 WHERE session_ref='brhkcj';" ++
-                    "UPDATE session_revision SET model='claude-opus-5-5',codec='openai-responses/2',compaction_trigger=12345 WHERE session_ref='brhkcj'",
+                    "UPDATE session_revision SET model='claude-opus-5-5',reasoning_effort='low',codec='openai-responses/2',compaction_trigger=12345 WHERE session_ref='brhkcj'",
             ) };
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
