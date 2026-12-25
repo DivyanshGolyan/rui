@@ -63,10 +63,11 @@ def assert_reaped(source, description, *, timeout=0.2, required_fields=None, obs
             timeout=timeout,
             required_fields=required_fields,
             observations=observations,
+            waits=lambda: "asleep",
         )
     except HostStartError as error:
         elapsed = time.monotonic() - started
-        assert elapsed < timeout + 10, description
+        assert elapsed < timeout + 2, description
         assert error.pid > 0, description
         try:
             os.kill(error.pid, 0)
@@ -231,7 +232,7 @@ def main():
     prove_required_receipts()
     prove_caller_disposal()
     silent, _ = assert_reaped("time.sleep(10)", "silent alive")
-    assert f"\nHost {silent.pid} waits:\n" in str(silent), silent
+    assert "asleep" in str(silent), silent
     assert_reaped("sys.stdout.write('rea'); sys.stdout.flush(); time.sleep(10)", "partial line")
     assert_reaped("print('not-ready'); time.sleep(10)", "malformed readiness")
     assert_reaped("sys.exit(7)", "early exit")

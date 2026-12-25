@@ -1467,7 +1467,7 @@ def isolated_host_arguments(args):
     return args
 
 
-def start_ready_process(args, *, timeout=30, required_fields=None, env=None, stderr_pipe=None, observations=None, isolate_settings=True, pause=None):
+def start_ready_process(args, *, timeout=30, required_fields=None, env=None, stderr_pipe=None, observations=None, isolate_settings=True, pause=None, waits=host_waits):
     args = list(map(str, args))
     if isolate_settings:
         args = isolated_host_arguments(args)
@@ -1545,7 +1545,7 @@ def start_ready_process(args, *, timeout=30, required_fields=None, env=None, std
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise _start_error(f"Host readiness timed out after {timeout}s{host_waits()}", process, stdout, stderr_tail)
+                raise _start_error(f"Host readiness timed out after {timeout}s{waits()}", process, stdout, stderr_tail)
             for key, _ in selector.select(min(remaining, 0.1)):
                 try:
                     read_limit = (
