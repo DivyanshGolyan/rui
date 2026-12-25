@@ -50,6 +50,7 @@ pub const Queue = struct {
 
     pub const Batch = struct {
         offline: ?*const fn (*anyopaque) bool = null,
+        yielded: if (builtin.is_test) ?*const fn (*anyopaque) bool else void = if (builtin.is_test) null else {},
         start: *const fn (*anyopaque) void,
         finish: *const fn (*anyopaque, may_hold: bool) bool,
         arm: *const fn (*anyopaque, bool) void,
@@ -102,9 +103,19 @@ pub const Queue = struct {
         };
     }
 
-    fn offline(self: *Queue, context: *anyopaque) bool {
-        const check = self.batch.offline orelse return true;
-        return check(context);
+    fn holdOffline(self: *Queue, context: *anyopaque) bool {
+        const offline = self.batch.offline orelse {
+            self.hold();
+            return true;
+        };
+        while (true) {
+            self.hold();
+            if (offline(context)) return true;
+            self.release();
+            if (!builtin.is_test) return false;
+            const yielded = self.batch.yielded orelse return false;
+            if (!yielded(context)) return false;
+        }
     }
 
     pub fn lockedForTesting(self: *Queue) bool {
@@ -134,11 +145,7 @@ pub const Queue = struct {
     pub noinline fn run(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) ReadAnswer(body) {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
-        self.hold();
-        if (!self.offline(context)) {
-            self.release();
-            return error.StoreFenced;
-        }
+        if (!self.holdOffline(context)) return error.StoreFenced;
         if (self.groupedForTesting()) {
             defer self.release();
             return @call(.auto, body, .{context} ++ args);
@@ -165,9 +172,8 @@ pub const Queue = struct {
     pub noinline fn runSettled(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) ReadAnswer(body) {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
-        self.hold();
+        if (!self.holdOffline(context)) return error.StoreFenced;
         defer self.release();
-        if (!self.offline(context)) return error.StoreFenced;
         if (!self.groupedForTesting() and self.resolveHeld(context, self.batch.request(context)) != .durable) return error.StoreFenced;
         return @call(.auto, body, .{context} ++ args);
     }
@@ -181,10 +187,9 @@ pub const Queue = struct {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
         if (builtin.is_test) _ = self.testing.waiting.fetchAdd(1, .monotonic);
-        self.hold();
+        const held = self.holdOffline(context);
         if (builtin.is_test) _ = self.testing.waiting.fetchSub(1, .monotonic);
-        if (!self.offline(context)) {
-            self.release();
+        if (!held) {
             if (completion) |dest| dest.* = .rejected;
             return switch (@typeInfo(Answer(body))) {
                 .error_union => error.StoreFenced,
@@ -225,11 +230,7 @@ pub const Queue = struct {
     pub noinline fn callHeld(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
-        self.hold();
-        if (!self.offline(context)) {
-            self.release();
-            return error.StoreFenced;
-        }
+        if (!self.holdOffline(context)) return error.StoreFenced;
         const answer = @call(.auto, body, .{context} ++ args);
         if (answer) |_| {} else |_| self.release();
         return answer;

@@ -1,5 +1,6 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
+const testing_live = @import("../testing_live.zig");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
@@ -1607,8 +1608,8 @@ test "Current lists each unresolved background Action with its start, value coun
                 .{ .action = waiting, .attempted = false, .values = 0, .latest = null },
             });
 
-            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "first", "one")) == .accepted);
-            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "\r\n  second value\nmore detail")) == .accepted);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "first", "one")) == .accepted);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "second", "\r\n  second value\nmore detail")) == .accepted);
             try check.report(&storage, &tmp, session.slice(), &.{
                 .{ .action = running.action_id, .attempted = true, .values = 2, .latest = "\r\n  second value\nmore detail", .line = "second value" },
                 .{ .action = waiting, .attempted = false, .values = 0, .latest = null },
@@ -1616,7 +1617,7 @@ test "Current lists each unresolved background Action with its start, value coun
 
             const long_bytes: [2 * 700]u8 = @bitCast(@as([700][2]u8, @splat("é".*)));
             const long: []const u8 = &long_bytes;
-            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "third", long)) == .accepted);
+            try std.testing.expect((try testing_live.publishActionValue(&storage, input.sender_handle.slice(), "third", long)) == .accepted);
             const first_line = @import("../../first_line.zig");
             const shown = first_line.cut(first_line.max_line_bytes, long);
             const cut = shown.slice();

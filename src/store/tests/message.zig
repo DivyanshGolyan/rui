@@ -1,5 +1,6 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
+const testing_live = @import("../testing_live.zig");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
@@ -1293,12 +1294,12 @@ test "background Action publication replay damages its Session on compound conte
             const handle = input.sender_handle.slice();
             const key = "compound-guard";
             const payload = "ordinary text";
-            const first = try storage.publishActionValue(handle, key, payload);
+            const first = try testing_live.publishActionValue(&storage, handle, key, payload);
             try std.testing.expect(first == .accepted and first.accepted.action_id == action_id and first.accepted.admission_id != null);
-            const replay = try storage.publishActionValue(handle, key, payload);
+            const replay = try testing_live.publishActionValue(&storage, handle, key, payload);
             try std.testing.expect(replay == .accepted and replay.accepted.replayed);
             try store_testing.exec(&storage, "UPDATE action_value SET content_id=?1 WHERE action_id=?2 AND publication_key=?3", .{ content_id, action_id, key });
-            try std.testing.expectError(error.SessionDamaged, storage.publishActionValue(handle, key, payload));
+            try std.testing.expectError(error.SessionDamaged, testing_live.publishActionValue(&storage, handle, key, payload));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
