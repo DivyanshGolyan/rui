@@ -39,16 +39,16 @@ test "format 159 packs sparse output pages and retains orphan targets" {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            const history = @import("../history.zig");
-            const start: history.Start = comptime blk: {
+            const old_store = @import("../old_store.zig");
+            const start: old_store.Start = comptime blk: {
                 @setEvalBranchQuota(10_000);
                 break :blk .{
                     .format = 158,
-                    .sql = history.FormatSql.neutral("INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_content_id,extras_content_id) VALUES" ++
+                    .sql = old_store.FormatSql.neutral("INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_content_id,extras_content_id) VALUES" ++
                         "(1,0,64,1,4,5,3),(1,0,63,2,3,5,2),(1,0,32,1,4,5,3),(2,0,0,3,0,NULL,2),(99,1,0,3,0,NULL,2)"),
                 };
             };
-            try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE (source_operation_id=1 AND source_item_ordinal=0 AND item_parts='[[0,1,1,11,null,3]]' AND item_part_bytes=11+11+11+5+11) " ++
                 "OR (source_operation_id=2 AND source_item_ordinal=0 AND item_parts='[[0,3,0,null,null,2]]' AND item_part_bytes=0)", .{}));

@@ -13,7 +13,7 @@ const command_domain = @import("../domain/command.zig");
 const content_domain = @import("../domain/content.zig");
 const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
-const history = @import("../history.zig");
+const old_store = @import("../old_store.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ContentReader = content_domain.ContentReader;
 const Faults = store_core.Faults;
@@ -938,9 +938,9 @@ fn endingRows66(comptime forward: LegacyForward, comptime suppress_message: bool
     });
 }
 
-fn endingStart66(comptime forward: LegacyForward, comptime suppress_message: bool) history.Start {
+fn endingStart66(comptime forward: LegacyForward, comptime suppress_message: bool) old_store.Start {
     @setEvalBranchQuota(200_000);
-    return .{ .format = 66, .sql = history.FormatSql.neutral(endingRows66(forward, suppress_message)) };
+    return .{ .format = 66, .sql = old_store.FormatSql.neutral(endingRows66(forward, suppress_message)) };
 }
 
 test "ending migration delivers only missing Activity and input once regardless of historical suppression" {
@@ -952,7 +952,7 @@ test "ending migration delivers only missing Activity and input once regardless 
                     defer tmp.cleanup();
                     const start = comptime endingStart66(forward, suppress_message);
                     var storage: Store = undefined;
-                    try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+                    try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
                     var opened = true;
                     defer if (opened) {
                         storage.close() catch unreachable;
@@ -965,7 +965,7 @@ test "ending migration delivers only missing Activity and input once regardless 
                     try store_testing.drainPeerMail(&storage);
                     try storage.close();
                     opened = false;
-                    try history.reopen(case, &storage, &tmp, std.testing.io);
+                    try old_store.reopen(case, &storage, &tmp, std.testing.io);
                     opened = true;
                     try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
                     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref='parent'", .{}));
@@ -977,9 +977,9 @@ test "ending migration delivers only missing Activity and input once regardless 
     }.run);
 }
 
-fn outcomeBackfill94() history.Start {
+fn outcomeBackfill94() old_store.Start {
     @setEvalBranchQuota(100_000);
-    return .{ .format = 94, .sql = history.FormatSql.neutral(
+    return .{ .format = 94, .sql = old_store.FormatSql.neutral(
         "UPDATE action_operation SET resolution_code='succeeded',resolution_content_id=2,acceptance_position=20,resolved_at=1793781720 WHERE action_id=1;" ++
             "UPDATE action_operation SET resolution_code='succeeded',resolution_content_id=2,acceptance_position=21,resolved_at=1793781720 WHERE action_id=2;" ++
             "UPDATE session SET next_position=22 WHERE session_ref='brhkcj';" ++
@@ -997,7 +997,7 @@ test "the step to format 95 gives a call that already sent or started the line i
             defer tmp.cleanup();
             var storage: Store = undefined;
             const start = comptime outcomeBackfill94();
-            try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             try expectOutcomeLine(&storage, 1, "Messaged ", "k7m2qx");
             try expectOutcomeLine(&storage, 2, "Started ", "p4t9vw");
@@ -1005,9 +1005,9 @@ test "the step to format 95 gives a call that already sent or started the line i
     }.run);
 }
 
-fn senderRecord95() history.Start {
+fn senderRecord95() old_store.Start {
     @setEvalBranchQuota(100_000);
-    return .{ .format = 95, .sql = history.FormatSql.neutral(
+    return .{ .format = 95, .sql = old_store.FormatSql.neutral(
         "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) " ++
             "SELECT 'sent-peer',kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,30 FROM core_command WHERE command_key='fixture-answer-key';" ++
             "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,turn_id,admitted_at,sender_session_ref,sender_position,source_kind) " ++
@@ -1026,7 +1026,7 @@ test "the step to format 97 drops the sender-side record and keeps the sender of
             defer tmp.cleanup();
             var storage: Store = undefined;
             const start = comptime senderRecord95();
-            try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission m WHERE m.command_key='sent-peer' AND m.session_ref='d8mv7p' AND m.sender_session_ref='brhkcj' AND m.source_kind=2 AND m.admission_position=6", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key='sent-refused' AND accepted=0 AND code='unknown_session'", .{}));
@@ -1624,9 +1624,9 @@ test "TPR-4 every reader refuses a call whose subject is no Session ID or whose 
     inline for (comptime std.meta.tags(CallDamage)) |damage| inline for (comptime std.meta.tags(CallReader)) |reader| try store_testing.forEachEngine(Damaged(damage, reader).run);
 }
 
-fn stopRelay163() history.Start {
+fn stopRelay163() old_store.Start {
     @setEvalBranchQuota(100_000);
-    return .{ .format = 163, .sql = history.FormatSql.neutral(
+    return .{ .format = 163, .sql = old_store.FormatSql.neutral(
         "UPDATE session SET parent_ref='d8mv7p' WHERE session_ref='rhvzwc';" ++
             "UPDATE session SET parent_ref='rhvzwc' WHERE session_ref='brhkcj';" ++
             "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position,applied_at,outcome) VALUES" ++
@@ -1643,7 +1643,7 @@ test "schema 164 stop delivery preserves the broadcast selection and applies the
             defer tmp.cleanup();
             const start = comptime stopRelay163();
             var storage: Store = undefined;
-            try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop' AND delivered IS NULL", .{}));
             try store_testing.drainPeerMail(&storage);

@@ -11,7 +11,7 @@ const obligation_rule = @import("../../obligation_rule.zig");
 const rsql = @import("../rsql.zig");
 const report_domain = @import("../domain/report.zig");
 const store_testing = @import("../testing.zig");
-const history = @import("../history.zig");
+const old_store = @import("../old_store.zig");
 const TestingAnswerPart = store_testing.TestingAnswerPart;
 const answerTestTurn = store_testing.answerTestTurn;
 const canonicalCwd = store_testing.canonicalCwd;
@@ -709,7 +709,7 @@ fn obligationText(comptime rows: []const ObligationRow, comptime engine: store_t
     }
 }
 
-pub fn obligationStart72(comptime ending: ObligationEnding, comptime multi_hop: bool) history.Start {
+pub fn obligationStart72(comptime ending: ObligationEnding, comptime multi_hop: bool) old_store.Start {
     @setEvalBranchQuota(4_000_000);
     const bit = comptime obligationConfig(ending, multi_hop);
     const sqlite = comptime obligation_shared_sqlite ++ obligationText(&obligation_rows, .sqlite, bit);
@@ -717,7 +717,7 @@ pub fn obligationStart72(comptime ending: ObligationEnding, comptime multi_hop: 
     return .{ .format = 72, .sql = .{ .per_engine = .{ .sqlite = sqlite, .mysql = mysql } }, .baseline_rows = false };
 }
 
-pub fn obligationForwardedStart72(comptime ending: ObligationEnding, comptime multi_hop: bool) history.Start {
+pub fn obligationForwardedStart72(comptime ending: ObligationEnding, comptime multi_hop: bool) old_store.Start {
     @setEvalBranchQuota(4_000_000);
     const bit = comptime obligationConfig(ending, multi_hop);
     const sqlite = comptime obligation_shared_sqlite ++ obligationText(&obligation_rows, .sqlite, bit) ++ obligationText(&obligation_forwarded_rows, .sqlite, bit);
@@ -746,7 +746,7 @@ fn ObligationFrontier(comptime ending: ObligationEnding) type {
                     defer tmp.cleanup();
                     var storage: Store = undefined;
                     const start = comptime if (positioned) obligationForwardedStart72(ending, multi_hop) else obligationStart72(ending, multi_hop);
-                    try history.openAt(engine, &storage, &tmp, std.testing.io, &start);
+                    try old_store.openAt(engine, &storage, &tmp, std.testing.io, &start);
                     defer storage.close() catch unreachable;
                     try checkReceipt(&storage, &tmp, multi_hop, positioned);
                 }
