@@ -3896,7 +3896,7 @@ test "SH-205 plan fits the Store scratch reservation" {
     try std.testing.expectEqual(7800, @sizeOf(Admission));
     try std.testing.expectEqual(10454, Admission.groupBytes(2));
     try std.testing.expectEqual(83534, Admission.groupBytes(transition.cohort_max));
-    try std.testing.expectEqual(6768, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
+    try std.testing.expectEqual(6744, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(2320, @sizeOf(transition.Plan(TestingCohortDating)));
 }
 
