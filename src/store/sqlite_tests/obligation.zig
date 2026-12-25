@@ -61,7 +61,7 @@ fn expectDescendantHistoryCost(kind: DescendantHistory) !void {
         }
         for (0..2) |pass| {
             _ = statementWorkSince(storage.sqliteDatabase());
-            const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+            const entry = try store_core.enter(storage.testingLane(), null, .none);
             defer entry.release();
             var a: reads_domain.ReadAccess = .open(&entry);
             defer a.deinit();
@@ -136,7 +136,7 @@ test "obligation frontier read cost is flat in finished children" {
         try std.testing.expect(writer_measured);
         for (0..2) |pass| {
             _ = statementWorkSince(storage.sqliteDatabase());
-            const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+            const entry = try store_core.enter(storage.testingLane(), null, .none);
             defer entry.release();
             var a: reads_domain.ReadAccess = .open(&entry);
             defer a.deinit();
@@ -195,7 +195,7 @@ test "obligation reconciliation cost is flat in completed background Actions" {
         try std.testing.expectEqual(history, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE background_position IS NOT NULL AND resolution_code IS NOT NULL", .{}));
         for (0..2) |pass| {
             {
-                const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+                const entry = try store_core.enter(storage.testingLane(), null, .none);
                 defer entry.release();
                 var a: reads_domain.ReadAccess = .open(&entry);
                 defer a.deinit();

@@ -6559,15 +6559,7 @@ pub const Entry = struct {
     }
 };
 
-pub fn enter(lane: *Lane, _: EntryPoint, trace: EntryTrace) error{StoreFenced}!Entry {
-    const entry = try admit(lane, trace);
-    if (@import("builtin").is_test) lane.entry_owes = .named;
-    return entry;
-}
-
-pub const enterUnnamed = admit;
-
-fn admit(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
+pub fn enter(lane: *Lane, point: ?EntryPoint, trace: EntryTrace) error{StoreFenced}!Entry {
     const self = lane.host;
     if (self.isFenced() or !write_batch.admits(lane.shard.batch) or lane.loss.rewind_pending or (self.queue().groupedForTesting() and lane.redoPending())) return error.StoreFenced;
     if (!lane.available()) return error.StoreFenced;
@@ -6583,6 +6575,7 @@ fn admit(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
         entry.release();
         return error.StoreFenced;
     }
+    if (@import("builtin").is_test and point != null) lane.entry_owes = .named;
     return entry;
 }
 

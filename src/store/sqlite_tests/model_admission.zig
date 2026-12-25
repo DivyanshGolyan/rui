@@ -189,7 +189,7 @@ test "dispatch reads one Session in constant work as other Sessions wait for Bas
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&key, "calls-{d}", .{count}));
         }
-        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+        const entry = try store_core.enter(storage.testingLane(), null, .none);
         defer entry.release();
         var reader: @import("../domain/reads.zig").ReadAccess = .open(&entry);
         defer reader.deinit();

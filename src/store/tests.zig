@@ -171,7 +171,7 @@ pub fn testingBytesContent(tmp: *std.testing.TmpDir, name: []const u8, bytes: []
 }
 
 pub fn testingContentReference(storage: *Store, content_id: u64) !ContentReference {
-    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+    const entry = try store_core.enter(storage.testingLane(), null, .none);
     defer entry.release();
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();
@@ -827,7 +827,7 @@ pub fn expectActiveWalk(case: *store_testing.Case, storage: *Store, total: usize
         }
     };
     const ceiling = try store_testing.queryU64(storage, "SELECT max(created_seq) FROM session", .{});
-    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+    const entry = try store_core.enter(storage.testingLane(), null, .none);
     defer entry.release();
     var access: reads_domain.ReadAccess = .open(&entry);
     defer access.deinit();
@@ -1125,7 +1125,7 @@ pub fn refreshFrontiersForTesting(storage: *Store, sessions: []const []const u8)
             return .commit;
         }
     };
-    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+    const entry = try store_core.enter(storage.testingLane(), null, .none);
     defer entry.release();
     var refresh: Refresh = .{ .refs = sessions };
     return entry.finishTransaction(store_core.Ordinary.none, .{}, TestingScript(Refresh).run(&entry, &refresh));
@@ -1375,7 +1375,7 @@ pub fn testingFullHistory(storage: *Store, tmp: *std.testing.TmpDir, session: []
     try capture.create(root[0..length], 1, false);
     defer capture.deinit();
     {
-        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+        const entry = try store_core.enter(storage.testingLane(), null, .none);
         defer entry.release();
         var a: reads_domain.EdgeReadAccess = .open(&entry);
         defer a.deinit();
@@ -1759,7 +1759,7 @@ fn readOneWork(a: *reads_domain.ReadAccess, out: *report_domain.WorkRead) !void 
 }
 
 pub fn compareWorkForTesting(storage: *Store, session: []const u8) !CompareWork {
-    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+    const entry = try store_core.enter(storage.testingLane(), null, .none);
     defer entry.release();
     var result: CompareWork = .{ .staged = .{ .session = session }, .one = .{ .session = session }, .status = {} };
     {

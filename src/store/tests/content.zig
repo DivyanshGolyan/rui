@@ -404,8 +404,8 @@ test "sealed Content ranges import original binary bytes once without taking cap
             try std.testing.expect(first.range.offset != 0 and first.range.offset != second.range.offset);
             const before = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
             const charged = used.load(.acquire);
-            const id = try transition.applyUnnamed(storage.testingLane(), ImportRange, .{ .range = first.range }, .{});
-            try std.testing.expectEqual(id, try transition.applyUnnamed(storage.testingLane(), ImportRange, .{ .range = second.range }, .{}));
+            const id = try transition.apply(storage.testingLane(), null, ImportRange, .{ .range = first.range }, .{});
+            try std.testing.expectEqual(id, try transition.apply(storage.testingLane(), null, ImportRange, .{ .range = second.range }, .{}));
             try std.testing.expectEqual(before + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
             try std.testing.expectEqual(charged, used.load(.acquire));
             _ = try cursor.next();
@@ -447,7 +447,7 @@ test "sealed Content range failures roll back raw rows and leave descriptor cust
                     try tmp.dir.deleteFile(std.testing.io, "range");
                     try file.writePositionalAll(std.testing.io, original, 0);
                     var range: custody.Range = .{ .file = file, .offset = 7, .length = selected.len, .digest = protocol.contentDigest(selected), .sealed_length = original.len };
-                    if (existing) _ = try transition.applyUnnamed(storage.testingLane(), ImportRange, .{ .range = range }, .{});
+                    if (existing) _ = try transition.apply(storage.testingLane(), null, ImportRange, .{ .range = range }, .{});
                     var faults: store_core.Faults = .{};
                     switch (damage) {
                         .offset => range.offset += 1,
@@ -463,7 +463,7 @@ test "sealed Content range failures roll back raw rows and leave descriptor cust
                         .write_failure => error.InjectedContentImportFailure,
                         else => error.ContentChanged,
                     };
-                    try std.testing.expectError(expected, transition.applyUnnamed(storage.testingLane(), ImportRange, .{ .range = range, .faults = faults }, .{}));
+                    try std.testing.expectError(expected, transition.apply(storage.testingLane(), null, ImportRange, .{ .range = range, .faults = faults }, .{}));
                     try std.testing.expectEqual(before, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
                     try std.testing.expect(storage.isFenced());
                     try std.testing.expectEqual(@as(u64, original.len), try file.length(std.testing.io));
@@ -540,7 +540,7 @@ test "sequential Content ranges exceed the small import memo and deduplicate wit
             const loan = try capture.seal();
             const before = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
             const charged = used.load(.acquire);
-            try std.testing.expectEqual(@as(u64, bytes.len), try transition.applyUnnamed(storage.testingLane(), ImportSequence, loan, .{}));
+            try std.testing.expectEqual(@as(u64, bytes.len), try transition.apply(storage.testingLane(), null, ImportSequence, loan, .{}));
             try std.testing.expectEqual(before + 8, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
             try std.testing.expectEqual(charged, used.load(.acquire));
             capture.close();
@@ -615,14 +615,14 @@ fn checkCompoundCorruption(case: *store_testing.Case, wrong_form: bool) !void {
     }
     const loan = try captured.seal();
     var saving: compound.Saving = undefined;
-    const saved = try transition.applyUnnamed(storage.testingLane(), CompoundSave, .{ .source = .{ .captured = loan }, .saving = &saving }, .{});
+    const saved = try transition.apply(storage.testingLane(), null, CompoundSave, .{ .source = .{ .captured = loan }, .saving = &saving }, .{});
     try std.testing.expect(saved.reference == .parts);
-    const again = try transition.applyUnnamed(storage.testingLane(), CompoundSave, .{ .source = .{ .captured = loan }, .saving = &saving }, .{});
+    const again = try transition.apply(storage.testingLane(), null, CompoundSave, .{ .source = .{ .captured = loan }, .saving = &saving }, .{});
     try std.testing.expectEqual(saved.content_id, again.content_id);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1 AND form=1", .{saved.content_id}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part WHERE content_id=?1", .{saved.content_id}));
     {
-        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+        const entry = try store_core.enter(storage.testingLane(), null, .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
@@ -641,7 +641,7 @@ fn checkCompoundCorruption(case: *store_testing.Case, wrong_form: bool) !void {
         try std.testing.expectError(error.CorruptStore, reader.read(0, &buffer));
     } else {
         try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id=?1 AND ordinal=1", .{saved.content_id});
-        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+        const entry = try store_core.enter(storage.testingLane(), null, .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();

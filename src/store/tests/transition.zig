@@ -74,11 +74,11 @@ test "a Run entered by hand commits what apply commits and releases its lane ent
             try std.testing.expectEqual(@as(u64, 1), (try storage.readModelCatalogSource()).?.generation);
             try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact(.{ .provider = "openai", .id = "unit-by-hand" })).?.context_window);
 
-            var second = try store_core.enterUnnamed(lane, .none);
+            var second = try store_core.enter(lane, null, .none);
             second.release();
 
             const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after", .context_window = 200, .efforts = .{}, .provider = "openai" }};
-            try transition.applyUnnamed(lane, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
+            try transition.apply(lane, null, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
             try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
             try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact(.{ .provider = "openai", .id = "apply-after" })).?.context_window);
         }

@@ -30,7 +30,8 @@ test "the Store prepares only typed statements, its transaction control and test
 test "content is written and entries go unnamed only where the Store allows it" {
     for (store_sources.production) |file| {
         if (std.mem.eql(u8, file.name, "transition.zig")) continue;
-        try std.testing.expect(std.mem.indexOf(u8, file.source, "Unnamed" ++ "(") == null);
+        try std.testing.expect(std.mem.indexOf(u8, file.source, "enter(lane, " ++ "null") == null);
+        try std.testing.expect(std.mem.indexOf(u8, file.source, "apply(lane, " ++ "null") == null);
         if (std.mem.eql(u8, file.name, "domain/content.zig")) continue;
         try std.testing.expect(std.mem.indexOf(u8, file.source, ".writeContent" ++ "(") == null);
         try std.testing.expect(std.mem.indexOf(u8, file.source, ".contentSink" ++ "(") == null);

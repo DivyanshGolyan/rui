@@ -316,7 +316,7 @@ test "Current pending count skips excluded Message history by indexed cutoff" {
         try sqlite.exec(storage.sqliteDatabase(), insert);
         var counted: reads_domain.First(command_domain.pending_messages.Row) = .{};
         {
-            const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+            const entry = try store_core.enter(storage.testingLane(), null, .none);
             defer entry.release();
             var a: reads_domain.ReadAccess = .open(&entry);
             defer a.deinit();

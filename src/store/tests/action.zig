@@ -390,7 +390,7 @@ test "stopped action attempt through transition keeps the caller's saving and st
             const source = saving.source;
             var stopped: content_parts.Saving = undefined;
             var captures: agents_md_domain.Saving = .{ .candidates = &.{} };
-            const settled = try transition.applyUnnamed(storage.testingLane(), action_domain.SettleAttempt, .{
+            const settled = try transition.apply(storage.testingLane(), null, action_domain.SettleAttempt, .{
                 .binding = action,
                 .code = .succeeded,
                 .result = "The tool finished.",
@@ -1537,7 +1537,7 @@ const NativePromotion = struct {
     fn uncoveredBytes(storage: *Store, session: []const u8, covered: u64) !u64 {
         const admission = @import("../domain/model_admission.zig");
         const Query = admission.compaction_failures[3][0];
-        const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+        const entry = try store_core.enter(storage.testingLane(), null, .none);
         defer entry.release();
         var access: @import("../domain/reads.zig").ReadAccess = .open(&entry);
         defer access.deinit();

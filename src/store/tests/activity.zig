@@ -2939,7 +2939,7 @@ test "Activity reports missing publication payloads in a migrated Store" {
                     const conversation = @import("../../activity_read.zig").conversation;
                     if (view == .grouped and (kind == .session_changed or !conversation.contains(kind))) continue;
                     const reads = @import("../domain/reads.zig");
-                    const entry = try store_core.enterUnnamed(storage.testingLane(), .none);
+                    const entry = try store_core.enter(storage.testingLane(), null, .none);
                     defer entry.release();
                     const request: protocol.ActivityPage = .{ .session = session, .view = view, .kinds = if (view == .raw) .initOne(kind) else conversation };
                     var page: protocol.ActivityFacts = undefined;
