@@ -125,7 +125,7 @@ test "canonical report and Action read failures damage their Session, and dispat
     try testingStore(&report_store, &report_tmp, std.testing.io);
     defer report_store.close() catch unreachable;
     const allocated_session_0 = try configureTestSession(&report_store, "report-corrupt-config");
-    const instructions = try store_testing.sqlite_only.queryU64(&report_store, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{allocated_session_0.slice()});
+    const instructions = try store_testing.sqlite_only.queryU64(&report_store, "SELECT instructions_content_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{allocated_session_0.slice()});
     try store_testing.sqlite_only.exec(&report_store, "UPDATE content SET private=1 WHERE content_id=?1", .{instructions});
     var report_root: [protocol.max_store_bytes]u8 = undefined;
     const report_root_length = try report_tmp.dir.realPath(std.testing.io, &report_root);
@@ -357,7 +357,7 @@ test "canonical observation failure damages its Session and leaves later admissi
     const created_session_0 = created_session_0_reply.accepted.session;
 
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET instructions_content_id=9223372036854775807 WHERE session_ref=?1", .{created_session_0.slice()});
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session_revision SET instructions_content_id=9223372036854775807 WHERE session_ref=?1", .{created_session_0.slice()});
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
     try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(created_session_0.slice()));
     try std.testing.expect(!storage.isFenced());

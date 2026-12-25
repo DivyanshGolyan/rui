@@ -47,7 +47,7 @@ test "loaded tools configure defaults equality membership and reachability, and 
             const created = try storage.configure(&initial, .{});
             try std.testing.expect(created == .accepted);
             const session = created.accepted.session;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
 
             var update: wire_request.ConfigureCommand = .{};
@@ -86,7 +86,7 @@ test "loaded tools configure defaults equality membership and reachability, and 
             update.configuration.loaded_tools.state = .omitted;
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
             try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL AND revision=3", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL AND revision=3", .{session.slice()}));
 
             var equal = try completeConfiguration("loaded-create-equal", "", workspace, "model-a");
             equal.configuration.tools = try .of(&.{"bash"});
@@ -133,7 +133,7 @@ test "loaded tools preserve and intersect a saved subset through the tool set" {
             const created = try storage.configure(&initial, .{});
             try std.testing.expect(created == .accepted);
             const session = created.accepted.session;
-            const loaded_id = try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id FROM session WHERE session_ref=?1", .{session.slice()});
+            const loaded_id = try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{session.slice()});
             try std.testing.expect(loaded_id > 0);
 
             var update: wire_request.ConfigureCommand = .{};
@@ -142,36 +142,36 @@ test "loaded tools preserve and intersect a saved subset through the tool set" {
             update.configuration.label.state = .value;
             try update.configuration.label.value.set("same loaded subset");
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try std.testing.expectEqual(loaded_id, try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id FROM session WHERE session_ref=?1", .{session.slice()}));
+            try std.testing.expectEqual(loaded_id, try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{session.slice()}));
 
             try update.key.set("loaded-subset-intersect");
             update.configuration.tools = try .of(&.{ "find_tools", "web_search" });
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session s JOIN tool_set_member m ON m.tool_set_id=s.loaded_tool_set_id " ++
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " s JOIN tool_set_member m ON m.tool_set_id=s.loaded_tool_set_id " ++
                 "JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name='find_tools'", .{session.slice()}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT member_count FROM session s JOIN tool_set t ON t.tool_set_id=s.loaded_tool_set_id WHERE s.session_ref=?1", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT member_count FROM " ++ store_testing.head_settings ++ " s JOIN tool_set t ON t.tool_set_id=s.loaded_tool_set_id WHERE s.session_ref=?1", .{session.slice()}));
 
             try update.key.set("loaded-subset-grow-tools");
             update.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT member_count FROM session s JOIN tool_set t ON t.tool_set_id=s.loaded_tool_set_id WHERE s.session_ref=?1", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT member_count FROM " ++ store_testing.head_settings ++ " s JOIN tool_set t ON t.tool_set_id=s.loaded_tool_set_id WHERE s.session_ref=?1", .{session.slice()}));
 
             try update.key.set("loaded-subset-fallback");
             update.configuration.tools = try .of(&.{"bash"});
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
 
             try update.key.set("loaded-subset-clear");
             update.configuration.tools = try .of(&.{});
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
 
             try update.key.set("loaded-subset-equal");
             update.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
             update.configuration.loaded_tools = try .of(&.{ "bash", "find_tools", "web_search" });
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
-            const source = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{session.slice()});
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
+            const source = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{session.slice()});
             try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=3 WHERE tool_set_id=?1 AND ordinal=0", .{source});
             try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=0 WHERE tool_set_id=?1 AND ordinal=2", .{source});
             try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=2 WHERE tool_set_id=?1 AND ordinal=3", .{source});
@@ -179,14 +179,14 @@ test "loaded tools preserve and intersect a saved subset through the tool set" {
             update.configuration.tools.state = .omitted;
             update.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try std.testing.expectEqual(loaded_id, try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id FROM session WHERE session_ref=?1", .{session.slice()}));
+            try std.testing.expectEqual(loaded_id, try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{session.slice()}));
             try std.testing.expect((try storage.configure(&update, .{})).accepted.replayed);
 
             try update.key.set("loaded-subset-empty");
             update.configuration.tools = try .of(&.{});
             update.configuration.loaded_tools.state = .omitted;
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
         }
     }.run);
 }
@@ -973,7 +973,7 @@ test "a model admission freezes an offer the Host's tool set no longer holds, an
             const two = (try storage.configure(&configure, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "stale-offer-input-one", "stale-offer-message-one", one.slice(), "one");
             try submitTestMessage(&storage, &tmp, "stale-offer-input-two", "stale-offer-message-two", two.slice(), "two");
-            const offered = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{one.slice()});
+            const offered = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{one.slice()});
             const kept = comptime testingHostToolRecords(&.{
                 .{ .name = "read_page", .owner = .mcp, .server = "docs", .description = "Read a page.", .input_schema = "{\"type\":\"object\"}" },
             });
@@ -1240,7 +1240,7 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
             declareAppTools(&create.configuration, declaration);
             const reply = try storage.configure(&create, .{});
             try std.testing.expect(reply == .accepted);
-            const app_set = try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{reply.accepted.session.slice()});
+            const app_set = try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{reply.accepted.session.slice()});
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record WHERE owner='app' AND name='ask' AND replay='safe' AND restart_limit=2 AND wait_ms=5000", .{}));
 
             const decl_arena = try std.testing.allocator.alloc(u8, app_tools.arena_bytes);
@@ -1507,7 +1507,7 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             const root_reply = try storage.configure(&create, .{});
             try std.testing.expect(root_reply == .accepted);
             const root = root_reply.accepted.session.slice();
-            const first_set = try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{root});
+            const first_set = try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{root});
             try std.testing.expect(first_set > 0);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT member_count FROM tool_set WHERE tool_set_id=?1", .{first_set}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record WHERE owner='app' AND name='ask' AND replay='safe' AND restart_limit=2 AND wait_ms=5000", .{}));
@@ -1525,14 +1525,14 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection(&scratch_detail)).digest);
             const replay = try storage.configure(&create, .{});
             try std.testing.expect(replay.accepted.replayed);
-            try std.testing.expectEqual(first_set, try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{root}));
+            try std.testing.expectEqual(first_set, try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{root}));
 
             var replace: wire_request.ConfigureCommand = .{};
             try replace.key.set("app-root-replace");
             try replace.session.set(root);
             declareAppTools(&replace.configuration, second);
             try std.testing.expect((try storage.configure(&replace, .{})) == .accepted);
-            const second_set = try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{root});
+            const second_set = try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{root});
             try std.testing.expect(second_set != first_set);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='app_tools'", .{root}));
 
@@ -1541,7 +1541,7 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             try clear.session.set(root);
             declareAppTools(&clear.configuration, "[]");
             try std.testing.expect((try storage.configure(&clear, .{})) == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND app_tool_set_id IS NULL", .{root}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1 AND app_tool_set_id IS NULL", .{root}));
 
             const oversized = try std.testing.allocator.alloc(u8, app_tools.max_document_bytes + 1);
             defer std.testing.allocator.free(oversized);
@@ -1587,7 +1587,7 @@ fn writeAppDeclaration(buffer: []u8, count: usize, tag: []const u8, wait_ms: u32
 }
 
 fn expectAppSetReadsBack(storage: *Store, root: []const u8, document: []const u8, count: usize) !void {
-    const set = try store_testing.queryU64(storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{root});
+    const set = try store_testing.queryU64(storage, "SELECT app_tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{root});
     try std.testing.expect(set > 0);
     try std.testing.expectEqual(@as(u64, count), try store_testing.queryU64(storage, "SELECT member_count FROM tool_set WHERE tool_set_id=?1", .{set}));
     const decl_arena = try std.testing.allocator.alloc(u8, app_tools.arena_bytes);
@@ -1770,7 +1770,7 @@ test "SH-162 a lane root that declares no app tools offers none, as a Host witho
             try offerOf(&storage, try admitMessage(&storage, &tmp, "sh149-message", root), &offer);
             try std.testing.expect(offer.owner("ask") == null);
             try std.testing.expect(offer.owner("bash") != null);
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND app_tool_set_id IS NOT NULL", .{root}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1 AND app_tool_set_id IS NOT NULL", .{root}));
         }
     }.run);
 }
@@ -3454,7 +3454,7 @@ test "model requests follow product defaults across Host restart within child an
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const old_names: []const []const u8 = &.{ "bash", "find_tools", "former_default" };
             const former = try configureMembership(&storage, old_names, null);
-            const old_set = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{former.slice()});
+            const old_set = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{former.slice()});
             const retry_names: []const []const u8 = &.{ "bash", "find_tools" };
             var retry_create = try completeConfiguration("defaults-retry", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
             retry_create.configuration.tools = try .of(retry_names);
@@ -3479,7 +3479,6 @@ test "model requests follow product defaults across Host restart within child an
             const restricted = (try storage.configure(&create, .{})).accepted.session;
 
             for ([_][]const u8{ root, child, legacy, loaded.slice() }) |session| {
-                try store_testing.exec(&storage, "UPDATE session SET tool_set_id=?2 WHERE session_ref=?1", .{ session, old_set });
                 try store_testing.exec(&storage, "UPDATE session_revision SET tool_set_id=?2 WHERE session_ref=?1", .{ session, old_set });
             }
             try store_testing.exec(&storage, "UPDATE session SET follow_defaults=NULL WHERE session_ref=?1", .{legacy});

@@ -17,7 +17,7 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 
 const settings = rsql.Read(.{
-    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id,discover_mcp," ++ tool_set.modeSql("s") ++ " AS tool_mode FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT s.revision,head.tool_set_id,head.loaded_tool_set_id,s.discover_mcp," ++ tool_set.modeSql("s") ++ " AS tool_mode FROM session s" ++ rsql.headRevisionSql("s", "head") ++ "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive, discover_mcp: ?bool, tool_mode: u64 },
     .cardinality = .one,
@@ -102,9 +102,9 @@ const SearchScratch = struct {
     matchers: [8]word_search.Matcher = undefined,
 };
 
-const update_loaded = rsql.Write(.{
-    .sql = "UPDATE session SET loaded_tool_set_id=?2,revision=?3,tool_set_id=?4 WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, loaded: ?u64, revision: u64, configured: u64 },
+const advance_revision = rsql.Write(.{
+    .sql = "UPDATE session SET revision=?2 WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, revision: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -420,12 +420,19 @@ pub const FindTools = struct {
             .same_as_loaded => selected_set,
             .separate => try tool_set.finishSelection(r, &t.allowed.?.selection.selected, t.configured(), t.discoverySet(), null),
         };
-        r.write(update_loaded, .{ .session = found.session, .configured = configured_set, .loaded = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set, .revision = revision });
+        r.write(advance_revision, .{ .session = found.session, .revision = revision });
+        const tools_held = try t.input.arena.create(configuration.CurrentConfiguration);
+        tools_held.* = .{
+            .tool_set_id = configured_set,
+            .loaded_tool_set_id = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set,
+        };
         const applied = try t.input.arena.create(configuration.Applied);
         applied.* = .{
             .session = .{},
             .head = found.session,
             .revision = revision,
+            .beside = tools_held,
+            .carries_beside = false,
             .instructions_id = null,
             .output_schema_id = null,
             .instructions_updated = false,

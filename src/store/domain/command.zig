@@ -2959,7 +2959,7 @@ const MessageSelection = struct {
 };
 
 const selected_model = rsql.Read(.{
-    .sql = "SELECT provider,model FROM session WHERE session_ref=?1",
+    .sql = "SELECT session.provider,head.model FROM session" ++ rsql.headRevisionSql("session", "head") ++ "WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { provider: connection.Name, model: Bounded(@import("../../model_capability.zig").max_model_bytes) },
     .cardinality = .optional,

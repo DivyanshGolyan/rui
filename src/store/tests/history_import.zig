@@ -320,7 +320,7 @@ fn importedInstructions(key: []const u8, session: []const u8, text: []const u8) 
 fn holdsInstructions(storage: *Store, session: []const u8, text: []const u8) !bool {
     return 1 == try store_testing.queryU64(
         storage,
-        "SELECT EXISTS(SELECT 1 FROM session s JOIN content c ON c.content_id=s.instructions_content_id WHERE s.session_ref=?1 AND c.digest=?2 AND c.byte_length=?3)",
+        "SELECT EXISTS(SELECT 1 FROM " ++ store_testing.head_settings ++ " s JOIN content c ON c.content_id=s.instructions_content_id WHERE s.session_ref=?1 AND c.digest=?2 AND c.byte_length=?3)",
         .{ session, store_testing.Blob{ .bytes = &protocol.contentDigest(text) }, text.len },
     );
 }
@@ -477,7 +477,7 @@ fn assistantItemsContinueOnlyContinuableTurns(case: *store_testing.Case) !void {
     defer question.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&question, null, stepAt(import.import_id, 0), .{})) == .accepted);
 
-    const live_tools = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{session.slice()});
+    const live_tools = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{session.slice()});
     try std.testing.expectEqual(import_open.Answer{ .refused = .tools_not_imported }, try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 1), live_tools, .{}));
     try std.testing.expectEqual(import_open.Answer{ .refused = .tools_not_imported }, try storage.openImportedOperation(session.slice(), stepAt(import.import_id, 1), tools + 1000, .{}));
 
@@ -546,7 +546,7 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     defer request.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&request, null, first, .{})) == .accepted);
     const opened = (try storage.openImportedOperation(session.slice(), .{ .import_id = import.import_id, .ordinal = 1 }, tools, .{})).opened;
-    try store_testing.exec(&storage, "UPDATE session SET permission_mode=0 WHERE session_ref=?1", .{session.slice()});
+    try store_testing.exec(&storage, "UPDATE session_revision SET permission_mode=0 WHERE session_ref=?1", .{session.slice()});
     const calls = [_]fixtures.TestingCall{.{
         .item_id = "item-1",
         .name = "read_file",
@@ -922,7 +922,7 @@ fn headItemsOpenOneFlooredCompaction(case: *store_testing.Case) !void {
     const asked = try latestAdmission(&storage, s);
 
     try std.testing.expectEqual(import_open.Answer{ .refused = .not_next }, try storage.openImportedHead(s, stepAt(id, 3), empty, 0, .{}));
-    const live_tools = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{s});
+    const live_tools = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM " ++ store_testing.head_settings ++ " session WHERE session_ref=?1", .{s});
     try std.testing.expectEqual(import_open.Answer{ .refused = .tools_not_imported }, try storage.openImportedHead(s, stepAt(id, 2), live_tools, 0, .{}));
 
     const head = (try storage.openImportedHead(s, stepAt(id, 2), empty, 2, .{})).opened;
