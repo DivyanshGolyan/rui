@@ -1485,6 +1485,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn ensureOpen(a: *Self) void {
             std.debug.assert(a.phase != .ended);
+            a.lane.owesAnswer();
             if (a.phase == .opened or a.failure != null) return;
             a.phase = .opened;
             if (a.transactional()) store_core.begin(a.lane) catch |err| {
@@ -1581,7 +1582,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (@import("builtin").is_test) _ = @import("work_meter.zig").Inventory(S.text);
             if (comptime path == .loop and !@import("builtin").is_test) if (comptime rsql.loopError(S)) |message| @compileError(message);
             if (comptime S.kind == .write) a.checkOwners(S, args);
-            a.lane.owesAnswer();
             a.ensureOpen();
             if (a.failure != null) return false;
             const one = @TypeOf(args.*) != S.Args;
