@@ -293,10 +293,10 @@ fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptim
 }
 
 pub fn queryU64(storage: *Store, comptime sql: []const u8, args: anytype) !u64 {
-    return query(u64, storage, sql, args);
+    return queryValue(u64, storage, sql, args);
 }
 
-pub fn query(comptime Value: type, storage: *Store, comptime sql: []const u8, args: anytype) !Value {
+pub fn queryValue(comptime Value: type, storage: *Store, comptime sql: []const u8, args: anytype) !Value {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);

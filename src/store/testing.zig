@@ -977,7 +977,7 @@ pub fn queryU64(storage: *Store, comptime sql: [:0]const u8, args: anytype) !u64
 
 pub fn queryText(comptime max: usize, storage: *Store, comptime sql: [:0]const u8, args: anytype) !Bounded(max) {
     _ = fixtureText(sql);
-    if (storage.kind() == .mysql) return mysql_testing.query(Bounded(max), storage, sql, args);
+    if (storage.kind() == .mysql) return mysql_testing.queryValue(Bounded(max), storage, sql, args);
     const statement = try sqlite.prepare(storage.sqliteDatabase(), sql);
     defer _ = sqlite.c.sqlite3_finalize(statement);
     try bindFixtureArgs(statement, args);
