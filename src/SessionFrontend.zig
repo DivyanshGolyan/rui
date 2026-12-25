@@ -5608,6 +5608,7 @@ test "a read lost to the Host's transport or its fence loses the Host and keeps 
         held.self.toggleTool(key);
         const again = (try held.self.nextRead(.allow_margin)).?.open.target;
         try std.testing.expectEqual(key, again.tool.key);
+        try std.testing.expect(again.tool.open);
         try held.read(.{ .tool = again }, Worker.fenced);
         host.stopped = false;
         held.self.revealActivity(key);
