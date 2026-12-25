@@ -5,6 +5,7 @@ const Faults = @import("Store.zig").Faults;
 const Unit = @import("lane_unit.zig").Unit;
 const LaneLoan = @import("Store.zig").LaneLoan;
 const DispatchWake = @import("../DispatchWake.zig");
+const action_value = @import("domain/action_value.zig");
 
 const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
 
@@ -51,6 +52,42 @@ pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, sessi
     drive(held.unit);
     std.debug.assert(client.returned());
     return true;
+}
+
+pub fn yielded(io: std.Io, lane: *Lane) bool {
+    if (driving) return false;
+    serial.lockUncancelable(io);
+    defer serial.unlock(io);
+    while (linkTo(lane).*) |held| {
+        if (held.owner == std.Thread.getCurrentId()) return false;
+        freed.waitUncancelable(io, &serial);
+    }
+    return lane.detachedForTesting();
+}
+
+pub fn whileDriven(allocator: std.mem.Allocator, lane: *Lane, comptime call: fn (*Store) anyerror!void, storage: *Store) !void {
+    const Caller = struct {
+        answer: anyerror!void = undefined,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn run(caller: *@This(), db: *Store) void {
+            caller.answer = call(db);
+            caller.returned.store(true, .release);
+        }
+    };
+    var caller: Caller = .{};
+    const thread = blk: {
+        const io = lane.host.io;
+        serial.lockUncancelable(io);
+        defer serial.unlock(io);
+        const held = try attach(allocator, lane);
+        defer close(allocator, held);
+        const thread = try std.Thread.spawn(.{}, Caller.run, .{ &caller, storage });
+        while (serial.state.load(.acquire) != .contended and !caller.returned.load(.acquire)) std.Thread.yield() catch {};
+        break :blk thread;
+    };
+    thread.join();
+    try caller.answer;
 }
 
 fn drive(unit: *Unit) void {
@@ -104,4 +141,12 @@ pub fn nextAppCallDue(storage: *Store) !?u64 {
 pub fn expireAppCall(storage: *Store, now_ms: u64, faults: Faults) !bool {
     const first = try firstAppWait(storage) orelse return false;
     return (try answer(first.lane, .{ .expire = .{ .action_id = first.due.action_id, .now_ms = now_ms, .faults = faults } })).expire;
+}
+
+pub fn publishActionValue(storage: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
+    return storage.publishActionValueFrom(null, handle, key, payload, .{});
+}
+
+pub fn publishActionValueFaulted(storage: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
+    return storage.publishActionValueFrom(null, handle, key, payload, faults);
 }
