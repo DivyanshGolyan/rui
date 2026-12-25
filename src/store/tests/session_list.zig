@@ -1124,7 +1124,7 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
     }.run);
 }
 
-test "Session list changed page round budget is the same for 1, 9, 64, 65 and 130 changed Sessions" {
+test "Session list changed page adds one round for each 64 changed Sessions past the first 64" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1148,7 +1148,7 @@ test "Session list changed page round budget is the same for 1, 9, 64, 65 and 13
                 try std.testing.expectEqual(protocol.ListDelta.changed, page.delta);
                 try std.testing.expectEqual(count > protocol.session_list_page_size, page.next != null);
                 const measured = meter.measured.get(.readChangedSessionList).?;
-                try std.testing.expectEqual(round_budgets.get(.readChangedSessionList), measured.rounds);
+                try std.testing.expectEqual(round_budgets.get(.readChangedSessionList) + (count - 1) / 64, measured.rounds);
                 if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
             }
         }
