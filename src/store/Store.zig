@@ -4800,8 +4800,7 @@ pub const Lane = struct {
         return switch (request) {
             inline .message, .open_turn_message, .tool_continuation => |kind| lane.ready.oldestModels(lane.admissionGate(), @field(model_admission_domain.ModelAdmissionKind, @tagName(kind)), &one).len != 0,
             .bash => lane.ready.actionsReady(.bash) != 0,
-            .core => lane.ready.coreWorkReady(),
-            .action, .retry => true,
+            .core, .action, .retry => true,
         };
     }
 

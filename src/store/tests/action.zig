@@ -1111,6 +1111,8 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                 return;
             }
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});
+            var input: action_domain.ActionExecutionInput = undefined;
+            if (runner == .bash) try std.testing.expect(try storage.admitNextBash(capacity, 1234, .{}, &input) == null);
             const selected = (try storage.nextCoreWork(capacity)).?.unavailable_arguments;
             try std.testing.expectEqual(action, selected.action_id);
             try std.testing.expectEqual(runner, selected.runner);
