@@ -44,37 +44,37 @@ class TypescriptPolicyTest(unittest.TestCase):
             self.assertFalse(owner.clean_inputs())
 
     def test_verified_source_skips_npm_only_for_readable_unchanged_inputs(self):
-        with TemporaryDirectory() as directory, chdir(directory):
-            git_command.git("init", "-q")
-            git_command.git("config", "status.showUntrackedFiles", "no")
-            Path(".gitignore").write_text("node_modules/\n")
-            git_command.git("add", ".gitignore")
-            git_command.git("-c", "user.name=Policy", "-c", "user.email=policy@example.invalid", "commit", "-qm", "base")
-            client = Path("clients/ts")
-            client.mkdir(parents=True)
-            npm = Path("npm")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            git_command.git("init", "-q", cwd=root)
+            git_command.git("config", "status.showUntrackedFiles", "no", cwd=root)
+            (root / ".gitignore").write_text("node_modules/\n")
+            git_command.git("add", ".gitignore", cwd=root)
+            git_command.git("-c", "user.name=Policy", "-c", "user.email=policy@example.invalid", "commit", "-qm", "base", cwd=root)
+            client = root / "clients" / "ts"
+            src = client / "src"
+            src.mkdir(parents=True)
+            npm = root / "npm"
             npm.write_text("#!/bin/sh\nexit 23\n")
             npm.chmod(0o755)
-            environment = dict(PATH=f"{directory}:{os.defpath}", GITHUB_EVENT_NAME="pull_request",
-                               RUI_VERIFIED_TYPESCRIPT_SOURCE=git_command.git("rev-parse", "HEAD"))
+            environment = dict(PATH=f"{root}:{os.defpath}", GITHUB_EVENT_NAME="pull_request",
+                               RUI_VERIFIED_TYPESCRIPT_SOURCE=git_command.git("rev-parse", "HEAD", cwd=root))
 
             def check(expected):
-                result = subprocess.run([sys.executable, "-B", owner.__file__], env=environment,
+                result = subprocess.run([sys.executable, "-B", owner.__file__], cwd=root, env=environment,
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 return result
 
             check(0)
-            for path, expected in (("node_modules/pkg/index.js", 0), ("src/added.ts", 23), ("test/added.test.ts", 23)):
-                added = client / path
-                added.parent.mkdir(parents=True)
+            for added, expected in ((client / "node_modules/pkg/index.js", 0),
+                                    (src / "added.ts", 23), (client / "test/added.test.ts", 23)):
+                added.parent.mkdir(parents=True, exist_ok=True)
                 added.touch()
-                with self.subTest(path=path):
+                with self.subTest(path=added):
                     check(expected)
                 added.unlink()
             with self.subTest(failure="unreadable untracked source"):
-                src = client / "src"
-                src.mkdir(exist_ok=True)
                 mode = src.stat().st_mode
                 hidden = src / "hidden.ts"
                 hidden.touch()
@@ -83,17 +83,17 @@ class TypescriptPolicyTest(unittest.TestCase):
                     if os.access(src, os.R_OK):
                         self.skipTest("requires directory read restrictions")
                     result = check(23)
-                    self.assertIn("clients/ts/src", result.stdout + result.stderr)
+                    self.assertIn(src.relative_to(root).as_posix(), result.stdout + result.stderr)
                 finally:
                     src.chmod(mode)
                     hidden.unlink()
-            index = Path(".git/index")
+            index = root / ".git/index"
             saved = index.read_bytes()
             index.write_bytes(b"invalid index")
             with self.subTest(failure="status"):
                 check(23)
             index.write_bytes(saved)
-            git_command.git("symbolic-ref", "HEAD", "refs/heads/unborn")
+            git_command.git("symbolic-ref", "HEAD", "refs/heads/unborn", cwd=root)
             with self.subTest(failure="HEAD"):
                 check(23)
 
