@@ -342,8 +342,8 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		this.#host = host;
 		this.#child = host.child;
 		this.#backoff = FIRST_RESTART_MS;
-		for (const waiter of this.#waiters) waiter.resolve(host);
 		void host.fenced.then((cause) => this.#latchStoreFailed(cause));
+		for (const waiter of this.#waiters) waiter.resolve(host);
 		void host.exited.then(async (exit) => {
 			await waitForObservation(host.outputObserved, OUTPUT_GRACE_MS);
 			if (this.#closing || this.#host !== host) return;
@@ -477,12 +477,16 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 			if (this.#closing) return;
 			const error = failure instanceof AttemptFailed ? failure.error : (failure as Error);
 			const exit = failure instanceof AttemptFailed ? failure.exit : undefined;
-			const retryable =
-				error instanceof RuiUnavailableError || (error instanceof RuiStartError && RETRYABLE_START_CODES.has(error.code));
+			if (error instanceof RuiStartError && error.code === "store_fenced") this.#latchStoreFailed(error);
+			const retryable = !this.#storeFailed && (
+				error instanceof RuiUnavailableError || (error instanceof RuiStartError && RETRYABLE_START_CODES.has(error.code))
+			);
 			if (exit) this.emit("exit", { ...exit, restarting: retryable });
-			this.#fail(new RuiUnavailableError(`the Rui Host could not restart: ${error.message}`, { cause: error }));
-			if (retryable) return this.#scheduleRestart();
-			this.#dead = new RuiUnavailableError(`the Rui Host cannot restart: ${error.message}`, { cause: error });
+			if (!this.#storeFailed) {
+				this.#fail(new RuiUnavailableError(`the Rui Host could not restart: ${error.message}`, { cause: error }));
+				if (retryable) return this.#scheduleRestart();
+				this.#dead = new RuiUnavailableError(`the Rui Host cannot restart: ${error.message}`, { cause: error });
+			}
 			await this.#profile?.close();
 			disposeLaunch(this.#launch);
 		}
@@ -535,25 +539,26 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 			outputBytes += chunk.length;
 		} else chunk.fill(0);
 	};
-	child.stdout?.on("data", capture);
+	let capturing = true;
+	let fence!: (cause: RuiStartError) => void;
+	const fenced = new Promise<RuiStartError>((done) => (fence = done));
 	const decoder = new StringDecoder("utf8");
 	let pending = "";
 	const fenceIn = (line: string) => {
 		const refusal = line.includes("store_fenced") ? startError(line) : undefined;
 		if (refusal?.code === "store_fenced") fence(refusal);
 	};
-	const watch = (chunk: Buffer) => {
+	child.stdout?.on("data", (chunk: Buffer) => {
 		const lines = (pending + decoder.write(chunk)).split("\n");
-		chunk.fill(0);
+		if (capturing) capture(chunk);
+		else chunk.fill(0);
 		pending = lines.pop() ?? "";
 		if (pending.length > MAX_LINE_CHARS) pending = "";
 		for (const line of lines) fenceIn(line);
-	};
+	});
 	const outputEnded = new Promise<void>((done) => child.stdout?.once("close", done));
+	void outputEnded.then(() => fenceIn(pending + decoder.end()));
 	const launchError = new Promise<Error>((done) => child.once("error", done));
-	let fence!: (cause: RuiStartError) => void;
-	const fenced = new Promise<RuiStartError>((done) => (fence = done));
-	let ready = false;
 	const exited = exitOf(child);
 	child.unref();
 	(child.stdout as Socket | null)?.unref();
@@ -579,10 +584,6 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 				throw new AttemptFailed(error as Error, await exitHoldingLoop(child, exited));
 			});
 			if (info) {
-				child.stdout?.off("data", capture);
-				child.stdout?.on("data", watch);
-				void outputEnded.then(() => fenceIn(pending));
-				ready = true;
 				return {
 					child, instance: info.instance, info, exited, fenced,
 					exitObserved: observe(exited), outputObserved: observe(outputEnded),
@@ -606,10 +607,7 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 			ended,
 		);
 	} finally {
-		if (!ready) {
-			child.stdout?.off("data", capture);
-			child.stdout?.on("data", (chunk: Buffer) => chunk.fill(0));
-		}
+		capturing = false;
 		receipt.fill(0);
 		for (const chunk of stdout) chunk.fill(0);
 		stdout.length = 0;
