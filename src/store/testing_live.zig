@@ -259,7 +259,14 @@ pub fn birth(allocator: std.mem.Allocator, storage: *Store, pending: *mail_round
         const homes = try Homes.open(allocator, storage, no_files, .{}, false) orelse return false;
         defer homes.deinit(storage);
         std.debug.assert(try pending.enqueue(storage));
-        while (!pending.returned()) if (!try homes.sweep()) for (homes.all) |*home| home.lane.awaitAnswers();
+        while (!pending.returned()) {
+            var moved = false;
+            for (homes.all) |*home| {
+                home.noticed = home.lane.takeMailNotice() or home.noticed;
+                moved = try home.step() or moved;
+            }
+            if (!moved) for (homes.all) |*home| home.lane.awaitAnswers();
+        }
     }
     try pending.wait(storage);
     return true;
