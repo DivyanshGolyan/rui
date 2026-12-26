@@ -75,7 +75,7 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
             signature: [8]u8 = magic,
             generation: u64 = 0,
             enabled: u64 = 0,
-            limit: u64 = default_bytes,
+            limit: u64 = if (Item == MemoryRecord) min_bytes else default_bytes,
             first: u64 = 0,
             count: u64 = 0,
             evicted: u64 = 0,
@@ -114,15 +114,30 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
                 try file.writePositionalAll(io, std.mem.asBytes(h), 0);
             }
 
-            fn observed(h: Header, io: Io, file: Io.File, old: Header) Changes.Outcome {
-                const actual = load(io, file) catch return .uncertain;
+            fn observed(h: Header, io: Io, file: Io.File, old: Header) error{InvalidProfile}!Changes.Outcome {
+                const actual = load(io, file) catch |err| switch (err) {
+                    error.InvalidProfile => return error.InvalidProfile,
+                    else => return .uncertain,
+                };
                 if (std.meta.eql(actual, old)) return .unchanged;
                 return if (std.meta.eql(actual, h)) .committed else .uncertain;
             }
 
+            fn restore(h: Header, io: Io, file: Io.File, old: Header, outcome: *Changes.Outcome) !void {
+                var saved = old;
+                saved.commit(io, file) catch |err| {
+                    outcome.* = h.observed(io, file, saved) catch .uncertain;
+                    return err;
+                };
+                outcome.* = .unchanged;
+            }
+
             fn publish(h: *Header, io: Io, file: Io.File, old: Header, outcome: *Changes.Outcome) !void {
                 h.commit(io, file) catch |err| {
-                    outcome.* = h.observed(io, file, old);
+                    outcome.* = h.observed(io, file, old) catch {
+                        try h.restore(io, file, old, outcome);
+                        return err;
+                    };
                     return err;
                 };
                 outcome.* = .committed;
@@ -243,14 +258,9 @@ const MemoryChange = struct {
     old: Memory.Header,
     next: Memory.Header,
 
-    fn restore(self: *MemoryChange, io: Io, changes: *Changes) !void {
+    fn restore(self: MemoryChange, io: Io, changes: *Changes) !void {
         if (changes.timings != .unchanged or changes.memory == .unchanged) return;
-        self.old.limit = min_bytes;
-        self.old.commit(io, self.file) catch |err| {
-            changes.memory = self.next.observed(io, self.file, self.old);
-            return err;
-        };
-        changes.memory = .unchanged;
+        try self.next.restore(io, self.file, self.old, &changes.memory);
     }
 };
 
@@ -277,7 +287,6 @@ fn configuredMemory(previous: Memory.Header, old: Timing.Header, next: Timing.He
     if (recording and h.enabled == 0) h.host = 0;
     h.generation = next.generation;
     h.enabled = @intFromBool(recording);
-    h.limit = min_bytes;
     return h;
 }
 
@@ -342,6 +351,14 @@ fn createsHistory(action: Action) !bool {
     return action == .enable or action == .timings or action == .memory;
 }
 
+fn requireMissingTimings(io: Io, path: []const u8) !void {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    return error.ProfileBusy;
+}
+
 pub fn configure(io: Io, path: []const u8, action: Action, changes: *Changes) !Status {
     changes.* = .{};
     const create = try createsHistory(action);
@@ -363,9 +380,12 @@ pub fn configure(io: Io, path: []const u8, action: Action, changes: *Changes) !S
         break :blk null;
     };
     defer if (side) |m| m.file.close(io);
-    if (side) |*m| m.next.publish(io, m.file, m.old, &changes.memory) catch |err| {
-        failure = err;
-    };
+    if (side) |*m| {
+        if (file == null) try requireMissingTimings(io, path);
+        m.next.publish(io, m.file, m.old, &changes.memory) catch |err| {
+            failure = err;
+        };
+    }
     if (file) |f| {
         if (failure == null or action == .disable) {
             if (failure != null and changes.memory != .committed) h.generation = old.generation;
@@ -374,7 +394,7 @@ pub fn configure(io: Io, path: []const u8, action: Action, changes: *Changes) !S
             };
         }
         if (changes.timings != .committed) {
-            if (side) |*m| try m.restore(io, changes);
+            if (side) |m| try m.restore(io, changes);
             return failure.?;
         }
         h.trim(io, f, &changes.timings) catch |err| {

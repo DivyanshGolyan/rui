@@ -271,6 +271,7 @@ pub fn writeMemory(io: Io, home: []const u8, allocator: std.mem.Allocator, max_r
 
 pub fn advice(err: anyerror) []const u8 {
     return switch (err) {
+        error.WriteFailed => "Could not write profile output. Check the destination and run rui profile status.",
         error.ProfileClearRequired => "Changing the limit requires empty history. To discard it, run rui profile disable and rui profile clear first.",
         error.InvalidProfile => "The recording is damaged. Run rui profile clear to discard its history.",
         error.ProfileBusy => "Another client is using the recording. Try again shortly.",
@@ -282,17 +283,29 @@ pub fn advice(err: anyerror) []const u8 {
 pub const Action = storage.Action;
 pub const Changes = storage.Changes;
 
-pub fn outcome(comptime prefix: []const u8, publication: ?Changes) []const u8 {
-    const changes = publication orelse return prefix;
+pub fn outcome(comptime view: enum { cli, settings }, publication: ?Changes) []const u8 {
+    const changes = publication orelse return "";
     return switch (changes.timings) {
         inline else => |timings| switch (changes.memory) {
-            inline else => |mem| comptime prefix ++ " Timings " ++ outcomeText(timings) ++ ", memory " ++ outcomeText(mem) ++ ".",
+            inline else => |mem| comptime switch (view) {
+                .cli => " Timings " ++ outcomeText(timings) ++ ", memory " ++ outcomeText(mem) ++ ".",
+                .settings => " Time " ++ compactOutcome(timings) ++ " Mem " ++ compactOutcome(mem),
+            },
         },
     };
 }
 
 fn outcomeText(comptime value: anytype) []const u8 {
     return if (value == .cleanup_uncertain) "committed (cleanup uncertain)" else @tagName(value);
+}
+
+fn compactOutcome(comptime value: anytype) []const u8 {
+    return switch (value) {
+        .unchanged => "same",
+        .committed => "saved",
+        .uncertain => "?",
+        .cleanup_uncertain => "trim?",
+    };
 }
 
 pub fn setMode(io: Io, home: []const u8, mode: Mode, changes: *Changes) !void {

@@ -867,35 +867,42 @@ noinline fn runProfile(init: std.process.Init, request: cli_invocation.Profile) 
     var changes: ?profile.Changes = null;
     profileCommand(init.io, home, init.arena.allocator(), request, &output.interface, &changes) catch |err| {
         if (err == error.InvalidInvocation or err == error.Reported) return err;
-        stderr.diagnostic("rui: profile {s} failed.{s} {s}\n", .{ @tagName(request), profile.outcome("", changes), profile.advice(err) });
+        stderr.diagnostic("rui: profile {s} failed.{s} {s}\n", .{ @tagName(request), profile.outcome(.cli, changes), profile.advice(err) });
         return error.Reported;
     };
-    try output.interface.flush();
 }
 
 fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, request: cli_invocation.Profile, writer: *std.Io.Writer, changes: *?@import("profile.zig").Changes) !void {
     const profile = @import("profile.zig");
-    const action: profile.Action = switch (request) {
+    const action: ?profile.Action = switch (request) {
         .help, .invalid => unreachable,
-        .status => return profile.writeStatus(io, home, allocator, writer),
         .enable => |limit| .{ .enable = limit },
         .enable_memory => .memory,
-        .memory => |count| return profile.writeMemory(io, home, allocator, count, writer),
         .disable => .disable,
         .clear => .clear,
-        .record => {
-            switch (try recordProfile(io, home, writer)) {
-                .finished => return,
-                .disabled => stderr.diagnosticBytes("rui: run rui profile enable before connecting the SDK.\n"),
-                .malformed => stderr.diagnosticBytes("rui: invalid timing stream. Use the matching Rui SDK.\n"),
-            }
-            return error.InvalidInvocation;
-        },
-        .read => |count| return profile.writeRecent(io, home, allocator, count, writer),
+        .status, .read, .memory, .record => null,
     };
-    changes.* = .{};
-    try profile.configure(io, home, action, &changes.*.?);
-    try profile.writeStatus(io, home, allocator, writer);
+    if (action) |update| {
+        changes.* = .{};
+        try profile.configure(io, home, update, &changes.*.?);
+    }
+    switch (request) {
+        .read => |count| try profile.writeRecent(io, home, allocator, count, writer),
+        .memory => |count| try profile.writeMemory(io, home, allocator, count, writer),
+        .record => switch (try recordProfile(io, home, writer)) {
+            .finished => {},
+            .disabled => {
+                stderr.diagnosticBytes("rui: run rui profile enable before connecting the SDK.\n");
+                return error.InvalidInvocation;
+            },
+            .malformed => {
+                stderr.diagnosticBytes("rui: invalid timing stream. Use the matching Rui SDK.\n");
+                return error.InvalidInvocation;
+            },
+        },
+        else => try profile.writeStatus(io, home, allocator, writer),
+    }
+    try writer.flush();
 }
 
 const RecordingResult = enum { finished, disabled, malformed };

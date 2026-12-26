@@ -353,7 +353,15 @@ fn setProfile(self: *Self, mode: profile.Mode) void {
     var changes: profile.Changes = .{};
     const result = profile.setMode(local.io, local.home, mode, &changes);
     self.readProfile();
-    result catch self.failures.set(.profiling, profile.outcome(" · change failed.", changes));
+    result catch {
+        if (self.profile_mode == null and (changes.timings == .committed or changes.timings == .cleanup_uncertain)) self.profile_mode = mode;
+        self.profile_text = if (self.profile_mode) |saved| switch (saved) {
+            .off => "Off",
+            .timings => "Time",
+            .timings_memory => "Both",
+        } else "?";
+        self.failures.set(.profiling, profile.outcome(.settings, changes));
+    };
 }
 
 pub fn refresh(self: *Self) !void {
@@ -435,7 +443,7 @@ fn bind(self: *Self) void {
             .mcp => Mcp.heading,
             .version => "Version",
             .memory => "Memory",
-            .profiling => "Profiling",
+            .profiling => if (self.failures.get(.profiling) != null) "Profiling error" else "Profiling",
             .keys => "Keys",
         },
         .value = self.value(row),
