@@ -713,7 +713,7 @@ pub fn attach(self: *Self, hooks: AppHooks) Root.Attachment {
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
-    self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .tools = chromeClick(.tools), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .connection = chromeClick(.{ .footer = .connection }), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
+    self.chrome = .init(.{ .userdata = self, .recovery = .init(.{ .retry = chromeClick(.{ .recovery = .retry }), .discard = chromeClick(.{ .recovery = .discard }), .status = chromeClick(.{ .recovery = .status }) }), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .tools = chromeClick(.tools), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .connection = chromeClick(.{ .footer = .connection }), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
     return self.rootAttachment();
 }
 
@@ -979,7 +979,7 @@ const Click = union(enum) {
     footer_pick,
     footer_close,
     details,
-    needs,
+    recovery: session_notice.Key,
     tools,
 };
 
@@ -1007,7 +1007,7 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
                     try self.showSubmissionFailure();
                     try self.app_hooks.root.focusInput(ctx);
                 },
-                .needs => if (self.heldOriginal()) |held| if (session_notice.key(held)) |key| switch (key) {
+                .recovery => |drawn| if (self.heldOriginal()) |held| if (session_notice.key(held) == drawn) switch (drawn) {
                     .retry => try self.perform(.recover),
                     .discard => try self.clickCommand(ctx, "/discard"),
                     .status => {
@@ -2044,6 +2044,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .new_entries = self.unseen.rows(),
         .needs = send.needs,
         .needs_key = original_presentation.action_words,
+        .recovery = original_presentation.action,
         .progress = if (self.upgradePhase() == .reobserving) Say.quiet(session_upgrade.rereading) else send.progress,
         .stoppable = said.stoppable,
         .details = original_presentation.details,
@@ -9653,6 +9654,32 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     for (changed_state) |line| try std.testing.expect(std.mem.indexOf(u8, line, "message_too_long") == null);
 }
 
+test "SessionFrontend recovery chip does only what it drew when the held Decision changes before the click" {
+    var fixture: ChromeFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const self = fixture.self;
+    self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .decision = .{ .action = 19, .choice = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .unconfirmed } } };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+    const chip = self.chrome.status.key.widget();
+    const press: vaxis.Mouse = .{ .col = 0, .row = 0, .button = .left, .mods = .{}, .type = .press };
+    var release = press;
+    release.type = .release;
+    _ = try fixture.rows();
+    try std.testing.expectEqualStrings("ctrl+r retries original", self.chrome.status.key.label);
+    self.submission.core.progress.state = .rejected;
+    try chip.handleEvent(&fixture.ctx, .{ .mouse = press });
+    try chip.handleEvent(&fixture.ctx, .{ .mouse = release });
+    try std.testing.expectEqual(19, self.submission.core.intent.?.decision.action);
+    try std.testing.expectEqual(Submission.State.rejected, self.submission.facts().view.?.state);
+    try std.testing.expect(self.submission.core.retry == null and self.submission.task.thread == null);
+    _ = try fixture.rows();
+    try std.testing.expectEqualStrings("/discard", self.chrome.status.key.label);
+    try chip.handleEvent(&fixture.ctx, .{ .mouse = press });
+    try chip.handleEvent(&fixture.ctx, .{ .mouse = release });
+    try std.testing.expect(self.submission.facts().view == null);
+}
+
 test "SessionFrontend actionable repair details remain drawn beside a folder at both widths" {
     const Locate = struct {
         const Point = struct { row: i16, col: i16 };
@@ -9815,6 +9842,7 @@ test "App Session info opens while commands wait and refused originals keep thei
     const original = self.input.submitText("original model input");
     self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session }, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
+    _ = try fixture.rows();
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
     try std.testing.expectEqualStrings("/requests", self.pending.command().?);
     try std.testing.expectEqual(Submission.State.rejected, self.submission.facts().view.?.state);
@@ -9823,6 +9851,7 @@ test "App Session info opens while commands wait and refused originals keep thei
     self.holdFailure(.{ .too_large = null });
     self.files.details = try fixture.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
     defer self.files.details.close(std.testing.io);
+    _ = try fixture.rows();
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
     try std.testing.expect(self.pending.command() == null);
     try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
