@@ -2550,7 +2550,7 @@ class UpgradeFramesTest(unittest.TestCase):
     def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
         journey = self.helper["frame_upgrade_journey"]
         events, specimens, driven = [], [], []
-        gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: "clicked Update failed" in events),
+        gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: "archive requested" in events),
                                      release=types.SimpleNamespace(set=lambda: events.append("released")))
         releases = types.SimpleNamespace(status={"/releases/latest": 403}, gate_archive=lambda: gate)
         with tempfile.TemporaryDirectory() as directory:
@@ -2559,8 +2559,9 @@ class UpgradeFramesTest(unittest.TestCase):
                 rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
             def wait(predicate, *_args, **_kwargs):
                 if "retry-updating" not in events:
-                    self.assertTrue(predicate(None), "waited for an archive request nothing had asked for")
+                    self.assertFalse(predicate(None), "went on before the server saw the archive request")
                     events.append("archive requested")
+                    self.assertTrue(predicate(None))
             terminal = types.SimpleNamespace(capture=types.SimpleNamespace(generation=3), mouse=lambda event: events.append(f"clicked {event['at']}"),
                                              wait=wait)
             def drive(_run, _terminal, steps):
