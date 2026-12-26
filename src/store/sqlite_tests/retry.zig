@@ -215,7 +215,7 @@ test "a refresh claim whose UPDATE changes no row answers false and does not fen
         }
     };
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var interposed: Interposed = .{
             .inner = .{ .input = .{

@@ -656,3 +656,44 @@ test "settle on a fenced Store returns StoreFenced and stays fenced" {
         }
     }.run);
 }
+
+test "command replies and server tasks saved before format 190 read the same after the upgrade" {
+    const old_store = @import("../old_store.zig");
+    const columns = "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,action_id,pinned,selection,selection_position) VALUES";
+    const digest = "',X'0000000000000000000000000000000000000000000000000000000000000000',1,'',0,0,";
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 189, .sql = .neutral("INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('old-incomplete',1,'',X'e983bd4a7dce4a1ec777d065815928f654ac824dc57a57b397b8f78e7a4ede3a',0,'missing_settings',0,0,905,5);" ++ columns ++
+                "('old-pin',7,'brhkcj" ++ digest ++ "900,NULL,1,NULL,NULL),('old-unpin',7,'brhkcj" ++ digest ++ "901,NULL,0,NULL,NULL)," ++
+                "('old-background',8,'brhkcj" ++ digest ++ "902,1,NULL,'background',5),('old-final',8,'brhkcj" ++ digest ++ "903,1,NULL,'final',4)," ++
+                "('old-refused',8,'brhkcj" ++ digest ++ "904,1,NULL,NULL,NULL);" ++
+                "UPDATE action_operation SET task_server='docs',task_id='a\"b',task_ttl_ms=60000,task_poll_interval_ms=2500,task_handed_at=1793781720,attempt_ordinal=1 WHERE action_id=2") });
+            defer storage.close() catch unreachable;
+            var incomplete: wire_request.ConfigureCommand = .{};
+            try incomplete.key.set("old-incomplete");
+            const refused = try storage.configure(&incomplete, .{});
+            try std.testing.expect(refused.rejected.replayed);
+            try std.testing.expectEqual(.missing_settings, refused.rejected.code);
+            try std.testing.expectEqual(5, refused.rejected.missing.?.stored());
+            for ([_][]const u8{ "old-pin", "old-unpin" }, [_]bool{ true, false }) |key, pinned| {
+                try std.testing.expectEqual(pinned, (try store_testing.observeCommandForTesting(&storage, key)).kind.session_pin.?.pinned);
+            }
+            try std.testing.expectEqual(.allow_once, (try store_testing.observeCommandForTesting(&storage, "fixture-allow")).kind.permission_decision.decision);
+            const Selection = @import("../../action_control.zig").Selection;
+            for ([_][]const u8{ "old-background", "old-final", "old-refused" }, [_]?Selection{ .{ .kind = .background, .position = 5 }, .{ .kind = .final, .position = 4 }, null }) |key, selection| {
+                try std.testing.expectEqualDeep(selection, (try store_testing.observeCommandForTesting(&storage, key)).kind.action_background.selection);
+            }
+            var open: [2]@import("../domain/action_task.zig").Open = undefined;
+            try std.testing.expectEqual(1, try storage.readServerTasks(0, &open));
+            try std.testing.expectEqual(2, open[0].binding.action_id);
+            try std.testing.expectEqualStrings("docs", open[0].server.slice());
+            try std.testing.expectEqualStrings("a\"b", open[0].task_id.slice());
+            try std.testing.expectEqual(60000, open[0].ttl_ms);
+            try std.testing.expectEqual(2500, open[0].poll_interval_ms);
+            try std.testing.expectEqual(1793781720, open[0].handed_at);
+        }
+    }.run);
+}

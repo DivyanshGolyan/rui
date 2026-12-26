@@ -2,6 +2,7 @@ const std = @import("std");
 const outcome_code = @import("outcome_code.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const utf8_validation = @import("utf8_validation.zig");
+const stored_json = @import("stored_json.zig");
 
 pub const max_part_bytes = outcome_code.max_report_part_bytes;
 pub const max_stored_bytes = outcome_code.max_report_bytes;
@@ -97,65 +98,34 @@ pub const Report = struct {
 };
 
 pub const json = struct {
-    pub const version = 1;
     // MySQL: JSON text it builds has a space after each colon and comma.
     const widest_framing = "{\"v\": 1, \"code\": \"\", \"message\": \"\", \"code_cut\": true, \"message_cut\": true}";
     pub const max_bytes = 2 * max_stored_bytes + widest_framing.len;
 
-    pub fn encode(report: *const Report, out: *[max_bytes]u8) ?[]const u8 {
-        if (report.isEmpty()) return null;
-        var writer: std.Io.Writer = .fixed(out);
-        write(report, &writer) catch unreachable;
-        return writer.buffered();
-    }
-
-    fn write(report: *const Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("{{\"v\":{d}", .{version});
-        for ([_]*const Part{ &report.code, &report.message }, [_][]const u8{ "code", "message" }) |part, name| {
-            if (part.text.len == 0) continue;
-            try w.print(",\"{s}\":", .{name});
-            try std.json.Stringify.encodeJsonString(part.text.slice(), .{}, w);
-        }
-        if (report.code.cut) try w.writeAll(",\"code_cut\":true");
-        if (report.message.cut) try w.writeAll(",\"message_cut\":true");
-        try w.writeAll("}");
-    }
-
-    const Version = struct {
-        pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !Version {
-            const number = std.fmt.comptimePrint("{d}", .{version});
-            return switch (try source.next()) {
-                .number => |digits| if (std.mem.eql(u8, digits, number)) .{} else error.UnexpectedToken,
-                else => error.UnexpectedToken,
-            };
-        }
-    };
-
-    const Text = struct {
-        bytes: []const u8 = "",
-
-        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !Text {
-            return switch (try source.nextAlloc(allocator, .alloc_if_needed)) {
-                inline .string, .allocated_string => |bytes| .{ .bytes = bytes },
-                else => error.UnexpectedToken,
-            };
-        }
-    };
-
     const Stored = struct {
-        v: Version,
-        code: ?Text = null,
-        message: ?Text = null,
+        v: u64,
+        code: ?[]const u8 = null,
+        message: ?[]const u8 = null,
         code_cut: bool = false,
         message_cut: bool = false,
     };
 
+    pub fn encode(report: *const Report, out: *[max_bytes]u8) ?[]const u8 {
+        if (report.isEmpty()) return null;
+        return stored_json.encode(Stored{
+            .v = stored_json.version,
+            .code = if (report.code.text.len == 0) null else report.code.text.slice(),
+            .message = if (report.message.text.len == 0) null else report.message.text.slice(),
+            .code_cut = report.code.cut,
+            .message_cut = report.message.cut,
+        }, out);
+    }
+
     pub fn decode(text: []const u8) ?Report {
         if (text.len > max_bytes) return null;
-        var scratch: [2 * max_bytes]u8 = undefined;
-        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
-        const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
-        const report = Report.restore(if (stored.code) |code| code.bytes else null, stored.code_cut, if (stored.message) |message| message.bytes else null, stored.message_cut) catch return null;
+        var scratch: stored_json.Scratch(max_bytes) = undefined;
+        const stored = stored_json.decode(Stored, text, &scratch) orelse return null;
+        const report = Report.restore(stored.code, stored.code_cut, stored.message, stored.message_cut) catch return null;
         return if (report.isEmpty()) null else report;
     }
 };
@@ -233,6 +203,8 @@ test "every report survives its JSON, and text of another version or shape is no
         "{\"v\":\"1\",\"message\":\"m\"}",
         "{\"v\":1,\"message\":[109]}",
         "{\"v\":1,\"message\":\"m\",\"message_cut\":2}",
+        "{\"v\":1,\"message\":\"m\",\"message_cut\":null}",
+        "{\"v\":1,\"code\":\"c\",\"code_cut\":null}",
         "{\"v\":1,\"message\":\"\"}",
         "{\"v\":1,\"message\":\"a\\nb\"}",
         "{\"v\":1,\"message\":\"\xff\"}",

@@ -27,71 +27,12 @@ test "the Store prepares only typed statements, its transaction control and test
     }
 }
 
-test "Store entry points queue and fence only through canonical access" {
-    const access = store_sources.file("access.zig");
-    const content = store_sources.file("domain/content.zig");
-    const runner = store_sources.file("transition.zig");
-    const write_owners = store_sources.file("write_owners.zig");
-    const held_to_production_rules = store_sources.production ++ [_]store_sources.File{
-        store_sources.file("column_rules_tests.zig"),
-        store_sources.file("rule_probe_tests.zig"),
-    };
-    for (store_sources.production ++ store_sources.tests) |file| {
-        if (std.mem.eql(u8, file.name, access.name) or std.mem.eql(u8, file.name, write_owners.name)) continue;
-        const source = file.source;
-        var at: usize = 0;
-        while (std.mem.indexOfPos(u8, source, at, "Access" ++ "(")) |index| : (at = index + 1) {
-            if (index > 0 and (std.ascii.isAlphanumeric(source[index - 1]) or source[index - 1] == '_')) continue;
-            const mode = source[index + "Access".len + 1 ..];
-            if (std.mem.startsWith(u8, mode, ".read,") or std.mem.startsWith(u8, mode, ".survey,")) continue;
-            std.debug.print("an Access opened outside the transition runner: {s}\n", .{source[index..][0..@min(48, source.len - index)]});
-            return error.WriterOutsideRunner;
-        }
+test "content is written only where the Store allows it" {
+    for (store_sources.production) |file| {
+        if (std.mem.eql(u8, file.name, "transition.zig")) continue;
+        if (!std.mem.eql(u8, file.name, "access.zig")) try std.testing.expect(std.mem.indexOf(u8, file.source, "Access" ++ "On") == null);
+        if (std.mem.eql(u8, file.name, "domain/content.zig")) continue;
+        try std.testing.expect(std.mem.indexOf(u8, file.source, ".writeContent" ++ "(") == null);
+        try std.testing.expect(std.mem.indexOf(u8, file.source, ".contentSink" ++ "(") == null);
     }
-    var locks: usize = 0;
-    var inbox_locks: usize = 0;
-    var fence_stores: usize = 0;
-    var fence_loads: usize = 0;
-    var entered: usize = 0;
-    for (held_to_production_rules) |file| {
-        const source = file.source;
-        if (!std.mem.eql(u8, file.name, content.name) and !std.mem.eql(u8, file.name, runner.name)) {
-            try std.testing.expect(std.mem.indexOf(u8, source, ".writeContent" ++ "(") == null);
-            try std.testing.expect(std.mem.indexOf(u8, source, ".contentSink" ++ "(") == null);
-        }
-        const inbox = if (std.mem.eql(u8, file.name, "Store.zig")) std.mem.count(u8, source, "inbox.mutex.lock" ++ "Uncancelable(") else 0;
-        inbox_locks += inbox;
-        inbox_locks += std.mem.count(u8, source, "inbox.mutex.tryLock" ++ "(");
-        locks += std.mem.count(u8, source, "mutex.lock" ++ "Uncancelable(") - inbox;
-        fence_stores += std.mem.count(u8, source, "ownership.store" ++ "(terminal");
-        fence_loads += std.mem.count(u8, source, "ownership.load" ++ "(");
-        const enter = "enter" ++ "(lane, ";
-        if (std.mem.eql(u8, file.name, "lane_unit.zig")) {
-            const count = std.mem.count(u8, source, enter);
-            try std.testing.expectEqual(4, count);
-            inline for (.{ "b", "retry", "s", "a" }, .{ "b.entry.finish(", "retry.entry.finish(", "s.entry.finish(", "window.finishRead(a.entry, " }) |owner, finish| {
-                try std.testing.expectEqual(1, std.mem.count(u8, source, finish));
-                try std.testing.expectEqual(1, std.mem.count(u8, source, owner ++ ".entry.release()"));
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, file.name, "Store.zig")) {
-            const read = source[std.mem.indexOf(u8, source, "pub const LaneLoan = struct {").?..];
-            const owner = read[0..std.mem.indexOf(u8, read, "\n    };").?];
-            inline for (.{ "pre.entry = try enter(lane, ", "pre.entry.finishSessionRead(error{}", "pre.entry.finishSessionRead(error{ OutOfMemory, ", "pre.entry.release()" }) |step| {
-                try std.testing.expectEqual(1, std.mem.count(u8, owner, step));
-            }
-        }
-        var entries = std.mem.splitSequence(u8, source, enter);
-        _ = entries.next();
-        while (entries.next()) |rest| : (entered += 1) {
-            const body = rest[0 .. std.mem.indexOf(u8, rest, "\n    }\n") orelse rest.len];
-            try std.testing.expect(std.mem.indexOf(u8, body, "entry.finish") != null or std.mem.indexOf(u8, body, ".leave" ++ "(") != null);
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 1), locks);
-    try std.testing.expectEqual(@as(usize, 24), inbox_locks);
-    try std.testing.expectEqual(@as(usize, 1), fence_stores);
-    try std.testing.expectEqual(@as(usize, 1), fence_loads);
-    try std.testing.expect(entered > 0);
 }

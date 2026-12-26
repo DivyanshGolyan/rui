@@ -21,7 +21,7 @@ fn issueBirth(storage: *store.Store) !u64 {
             return .commit;
         }
     };
-    const entry = try store.enter(storage.testingLane(), .none);
+    const entry = try store.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var issue: Issue = .{};
     try fixtures.TestingScript(Issue).run(&entry, &issue);
@@ -175,7 +175,7 @@ test "creation publication counts a range once and rejects exhaustion" {
                     return .commit;
                 }
             };
-            const entry = try store.enter(storage.testingLane(), .none);
+            const entry = try store.enterFixture(storage.testingLane(), .none);
             defer entry.release();
             var batch: Batch = .{ .count = count };
             try fixtures.TestingScript(Batch).run(&entry, &batch);
@@ -201,7 +201,7 @@ const Submission = struct {
     }
 
     fn retry(input: Submission, storage: *store.Store) !birth_claim.Selection {
-        const entry = try store.enter(storage.testingLane(), .none);
+        const entry = try store.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         return input.select(&entry, storage.io);
     }
@@ -212,7 +212,7 @@ const Submission = struct {
             plan: ?commands.CreatePlan = null,
 
             fn commit(lane: *store.Lane, job: *@This(), submission: Submission, original: T.Input) !Address {
-                const entry = try store.enter(lane, .none);
+                const entry = try store.enterFixture(lane, .none);
                 defer entry.release();
                 if (job.plan == null) job.plan = .{ .selected = (try submission.select(&entry, lane.host.io)).fresh };
                 var t: T = .{ .input = original };

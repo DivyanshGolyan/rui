@@ -45,6 +45,7 @@ const settleMessagesForTesting = shared_fixtures.settleMessagesForTesting;
 const shared_fixtures = @import("tests.zig");
 const skills_fixture_domain = @import("domain/skills.zig");
 const std = @import("std");
+const lane_unit = @import("lane_unit.zig");
 const store_access = @import("access.zig");
 const store_core = @import("Store.zig");
 const store_schema = @import("schema.zig");
@@ -1263,7 +1264,7 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
             return .commit;
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var counted: Counted = .{ .session = session, .at = at, .revision = revision, .rows = rows };
     return entry.finishTransaction(error{TestingGuard}, .{}, TestingScript(Counted).run(&entry, &counted));
@@ -1272,7 +1273,6 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
 fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
-        .tryAdmitNextModelRetry => if (engine == .sqlite) round_budgets.get(point) else 0,
         else => round_budgets.get(point),
     };
 }
@@ -1648,7 +1648,7 @@ fn sh105_a_queued_read_s_destination_holds_poison(case: *store_testing.Case) !vo
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "poison");
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
@@ -1681,7 +1681,7 @@ fn sh105_a_queued_readinto_s_found_is_pending(case: *store_testing.Case) !void {
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "found-pending");
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
@@ -1787,7 +1787,7 @@ fn sh105_store_mysql_live_first_access_guard_survives() !void {
         }
     };
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var guarded: Guarded = .{ .lane = entry.lane, .duplicate = duplicate };
         try std.testing.expectError(error.LiveGuard, TestingScript(Guarded).run(&entry, &guarded));
@@ -1938,7 +1938,7 @@ fn sh107_buffered_payload_boundaries_and_streamed_payloads_preserve(case: *store
     };
     for ([_]usize{ 0, 1, chunk - 1, chunk, chunk + 1, 3 * chunk + 17, source.len }) |length| {
         const bytes = source[0..length];
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var import: Import = .{ .bytes = bytes };
         try TestingScript(Import).run(&entry, &import);
@@ -2004,7 +2004,7 @@ fn sh107_a_content_sink_opens_only_on_a(case: *store_testing.Case) !void {
             return .round;
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var sinks: Sinks = .{ .lane = entry.lane, .existing = existing };
     try TestingScript(Sinks).run(&entry, &sinks);
@@ -2161,7 +2161,7 @@ fn sh108_every_round_of_a_write_access_dates(case: *store_testing.Case) !void {
             }
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var dating: Dating = .{ .lane = entry.lane, .io = io, .sessions = .{ first.slice(), second.slice() } };
     try TestingScript(Dating).run(&entry, &dating);
@@ -2283,7 +2283,7 @@ fn sh109_more_touches_than_fit(case: *store_testing.Case) !void {
         }
     };
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var overflow: Overflow = .{ .all = &sessions };
         try entry.finishTransaction(error{TestingGuard}, .{}, TestingScript(Overflow).run(&entry, &overflow));
@@ -2305,7 +2305,7 @@ fn sh109_the_touch_oracle_names_a_session_whose(case: *store_testing.Case) !void
     const session = configured.accepted.session.slice();
     const generation = storage.commit_generation.load(.acquire);
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         try std.testing.expect(store_core.untouchedForTesting(storage.testingLane()) == null);
         try store_testing.exec(&storage, "UPDATE session SET label='forgot' WHERE session_ref=?1", .{session});
@@ -2366,7 +2366,7 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     const session = try testing.configureTestSession(&storage, "oracle-uncommitted");
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     const Head = @import("tests.zig").TestingRound.head;
     var head: Head.Row = undefined;
@@ -2400,6 +2400,56 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
 const SqliteDigests = struct { plain: [32]u8, masked: [32]u8, replies: [32]u8, replies_masked: [32]u8 };
 var sh110_sqlite_digest: ?SqliteDigests = null;
 
+fn unitWithinBudget(outer: *const RoundMeter, point: EntryPoint, request: lane_unit.Unit.Request) !lane_unit.Unit.Result {
+    var meter: RoundMeter = .{ .storage = outer.storage, .checked = outer.checked };
+    var unit: lane_unit.Unit = .{ .lane = meter.storage.testingLane() };
+    meter.start();
+    try std.testing.expect(try unit.submit(request));
+    while (!unit.advance()) unit.awaitForTesting();
+    const result = unit.completion();
+    try stopWithinBudget(&meter, point);
+    return result;
+}
+
+fn stopWithinBudget(meter: *RoundMeter, point: EntryPoint) !void {
+    try meter.stop(point);
+    if (meter.checked and !withinBudget(if (meter.storage.kind() == .sqlite) .sqlite else .mysql, point, meter.measured.get(point).?)) return error.RoundBudgetExceeded;
+}
+
+fn withinBudget(engine: store_testing.Engine, point: EntryPoint, measured: RoundMeter.Measured) bool {
+    var within = measured.rounds == roundBudget(engine, point) and measured.content_rounds == contentRoundBudget(engine, point);
+    if (engine == .mysql) std.testing.expectEqual(measured.shape.expected(), measured.shape.queries) catch {
+        std.debug.print("{s}: COM_QUERY shape differs\n", .{@tagName(point)});
+        within = false;
+    };
+    if (!shared_fixtures.keepsPassBudget(point, measured.shape)) {
+        std.debug.print("{s}: Access passes {d}, budget {d}\n", .{ @tagName(point), measured.shape.access_passes, pass_budgets.get(point).? });
+        within = false;
+    }
+    return within;
+}
+
+fn failedResponseOnLoan(outer: *const RoundMeter, session: []const u8, attempt: store_core.AttemptBinding) !store_core.AttemptBinding {
+    const Ignored = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var meter: RoundMeter = .{ .storage = outer.storage, .checked = outer.checked };
+    var wake = try @import("../DispatchWake.zig").init();
+    defer wake.deinit();
+    var unit: lane_unit.Unit = .{ .lane = meter.storage.testingLane() };
+    unit.attach(wake.sender());
+    defer unit.detach();
+    defer unit.stop();
+    var request: @import("client_request.zig") = .{ .store = meter.storage, .fixture = true, .memory = .init(std.testing.allocator), .wake = .{ .context = &wake, .notify = Ignored.notify } };
+    defer request.deinit();
+    try request.submitRead(.{ .report = .{ .session = session, .failed = .{ .operation = attempt.operation_id, .attempt = attempt.attempt_ordinal } } });
+    meter.start();
+    try std.testing.expect(unit.receive(false));
+    while (!unit.advance()) unit.awaitForTesting();
+    try stopWithinBudget(&meter, .failedResponseBinding);
+    return (try request.collect()).report.?;
+}
+
 fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2419,6 +2469,8 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
     var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
     defer replies.deinit();
+    var clock: lane_unit.Unit.Crossings = .{};
+    try (try unitWithinBudget(&meter, .publishRetryCrossings, .{ .crossings = .{ .clock = &clock, .now = 1 } })).survey;
     meter.start();
     _ = try storage.publishRetryCrossings(0, 1);
     try meter.stop(.publishRetryCrossings);
@@ -2514,18 +2566,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
             failed = true;
             continue;
         };
-        if (!case.rerun and measured.rounds != roundBudget(case.engine, point)) failed = true;
-        if (!case.rerun and measured.content_rounds != contentRoundBudget(case.engine, point)) failed = true;
-        if (case.engine == .mysql and !case.rerun) {
-            std.testing.expectEqual(measured.shape.expected(), measured.shape.queries) catch {
-                std.debug.print("{s}: COM_QUERY shape differs\n", .{@tagName(point)});
-                failed = true;
-            };
-        }
-        if (!case.rerun and !shared_fixtures.keepsPassBudget(point, measured.shape)) {
-            std.debug.print("{s}: Access passes {d}, budget {d}\n", .{ @tagName(point), measured.shape.access_passes, pass_budgets.get(point).? });
-            failed = true;
-        }
+        if (!case.rerun and !withinBudget(case.engine, point, measured)) failed = true;
     }
     if (failed) {
         for (std.enums.values(EntryPoint)) |point| {
@@ -2671,9 +2712,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     _ = try replies.keep(store_testing.observeCommandForTesting(storage, "budget-plain-key"));
     try meter.stop(.observeCommand);
-    meter.start();
     const binding = (try replies.keep(storage.admitModelAttempt(.message, .{}))).?.permit.binding;
-    try meter.stop(.admitModels);
     meter.start();
     _ = try replies.keep(storage.modelOperationKind(binding));
     try meter.stop(.checkAttempt);
@@ -2738,6 +2777,11 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
 
     try submitTestMessage(storage, tmp, "budget-again-input", "budget-again-key", session.slice(), "again");
     const running = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
+    _ = try storage.dispatchWork(false, .fromFree(1, true));
+    meter.start();
+    const retried = (try replies.keep(storage.tryAdmitNextModelRetry(.empty(), .{}, null))).?.permit.binding;
+    try meter.stop(.admitRetries);
+    try std.testing.expectEqual(running.operation_id, retried.operation_id);
     var interrupt: protocol.ModelInterruptionCommand = .{ .turn_id = running.turn_id, .operation_id = running.operation_id };
     try interrupt.key.set("budget-interrupt");
     try interrupt.session.set(session.slice());
@@ -3300,9 +3344,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     try std.testing.expect(try replies.keep(storage.settleModelAttemptFailurePrepared(continuation, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{}, null)));
     try meter.stop(.settleModelAttemptFailurePrepared);
-    meter.start();
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
-    try meter.stop(.tryAdmitNextModelRetry);
     storage.testingLane().ready.distrust();
     const oracles = storage.testing_oracles;
     storage.testing_oracles = false;
@@ -3344,6 +3386,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     const binding = try replies.keep(storage.failedResponseBinding(session.slice(), continuation.operation_id, continuation.attempt_ordinal));
     try meter.stop(.failedResponseBinding);
     try std.testing.expectEqualDeep(continuation, binding);
+    try std.testing.expectEqualDeep(continuation, try failedResponseOnLoan(meter, session.slice(), continuation));
     try std.testing.expect(try store_testing.deliverChildEnding(storage, continuation.turn_id, .{}));
     const cancel = try completeSessionStop("budget-tools-parent-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&cancel, .{}) == .accepted);
@@ -3772,7 +3815,7 @@ const cardinality_each = rsql.Read(.{
 });
 
 fn runCardinalityRead(storage: *Store, comptime S: type, destination: *S.Result) !void {
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
@@ -3806,7 +3849,7 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
     try runCardinalityRead(&storage, cardinality_at_most, &at_most);
     try std.testing.expectEqual(@as(usize, 0), at_most.len);
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
@@ -3829,7 +3872,7 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
     try std.testing.expectEqual(@as(usize, 2), at_most.len);
     visitor = .{};
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
@@ -4001,7 +4044,7 @@ test "survey tails keep their handed heads and declarations when the second lane
             _ = try storage.dispatchWork(false, .fromFree(1, true));
             var heads: [1]?@import("../session_state.zig").State = undefined;
             try store_core.deriveHeadsForTesting(storage, &.{self.id}, &heads);
-            self.entry = try store_core.enter(storage.testingLane(), .none);
+            self.entry = try store_core.enterFixture(storage.testingLane(), .none);
             errdefer self.entry.release();
             const lane = self.entry.lane;
             lane.resetDeclarations();
@@ -4264,7 +4307,7 @@ fn sh200_a_transaction_counts_the_bytes_it_sent(case: *store_testing.Case) !void
         .values = .{ .ofBytes(&payloads[0], false), .ofBytes(&payloads[1], false) },
     };
     {
-        const entry = try store_core.enter(importing.lane, .none);
+        const entry = try store_core.enterFixture(importing.lane, .none);
         defer entry.release();
         try TestingScript(Importing).run(&entry, &importing);
     }
@@ -4665,7 +4708,7 @@ test "a Store never issues an identity again after a database team deletes each 
         };
 
         fn issue(storage: *Store, refuse: bool) !Issued {
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterFixture(storage.testingLane(), .none);
             defer entry.release();
             var body: Issue = .{ .refuse = refuse };
             try entry.finishTransaction(error{Refused}, .{}, TestingScript(Issue).run(&entry, &body));

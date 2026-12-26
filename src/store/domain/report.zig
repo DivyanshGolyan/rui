@@ -2341,13 +2341,13 @@ const full_decisions = rsql.Page(.{
         .on = .{ .index = "command_target_order" },
         .alias = "command",
         .fixed = &.{.{ .column = "kind", .value = "5" }},
-        .columns = "command.command_key,command.action_id,command.decision,command.accepted,command.code",
+        .columns = "command.command_key,command.action_id,command.reply,command.accepted,command.code",
     }},
     .Row = struct {
         command_seq: rsql.Positive,
         command_key: Bounded(128),
         action_id: ?i64,
-        decision: ?mutation_answer.PermissionDecision,
+        reply: @import("command.zig").Reply.Saved,
         accepted: bool,
         code: Bounded(96),
     },
@@ -2362,14 +2362,14 @@ const Decisions = struct {
     pub const State = struct { action: [20]u8 = undefined };
 
     pub fn check(_: *State, row: *const S.Row) error{CorruptStore}!void {
-        if (row.action_id == null or row.decision == null) return error.CorruptStore;
+        if (row.action_id == null or (try @import("command.zig").Reply.read(row.reply)).decision == null) return error.CorruptStore;
     }
 
     pub fn values(_: *EdgeReadAccess, row: *const S.Row, state: *State) error{}!session_report.FullRow {
         return .{ .decision = .{
             .command_key = row.command_key.slice(),
             .action = idText(&state.action, row.action_id.?),
-            .decision = row.decision.?,
+            .decision = (@import("command.zig").Reply.read(row.reply) catch unreachable).decision.?,
             .accepted = row.accepted,
             .code = row.code.slice(),
         } };
