@@ -1599,6 +1599,15 @@ while True:
         self.assertTrue(self.initially_ready(listed + " Ready", "Ready"))
         self.assertTrue(self.initially_ready(listed + " + New Session", "+ New chat"))
 
+    def test_fixture_summary_reads_current_and_historical_bash_sections(self):
+        for label in ("stdout:", "stdout tail:"):
+            with self.subTest(label=label):
+                result = {"output": f"Bash succeeded. Exit code: 0.\n{label}\nprinted\nstdout:\nstdout tail:\n"}
+                before = result.copy()
+                self.assertEqual(self.helper["fixture_bash_stdout"](result), "printed\nstdout:\nstdout tail:")
+                self.assertEqual(result, before)
+        self.assertEqual(self.helper["fixture_bash_stdout"]({}), "")
+
     def test_steps_start_only_after_the_opening_screen_is_ready(self):
         screens = ["Overview", COMPOSER + "\nOpening…", COMPOSER]
         calls, records = self.run_frames_scenario(
