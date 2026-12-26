@@ -5364,6 +5364,196 @@ fn sui4NestedKeys() !void {
     }
 }
 
+const Wheel = struct {
+    fn scroll(rig: *Rig, button: @FieldType(vaxis.Mouse, "button"), presses: usize) !void {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 12 }, .cell_size = .{} };
+        const root = rig.overview.root.widget();
+        const frame = try root.draw(draw);
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        for (0..presses) |_| try app_events.mouse(&ctx, frame, .{ .col = 4, .row = 4, .button = button, .type = .press, .mods = .{} });
+        _ = try root.draw(draw);
+    }
+
+    fn tick(rig: *Rig) !void {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        rig.overview.release_watch.settle();
+        try rig.overview.root.widget().handleEvent(&ctx, .tick);
+    }
+
+    fn expectChat(rig: *Rig, name: []const u8) !void {
+        var shown = try rig.shown(80, 12);
+        defer shown.deinit();
+        const text = try shown.text();
+        try std.testing.expect(std.mem.indexOf(u8, text, name) != null);
+    }
+
+    fn list(_: *Self, _: client.Requests, cursor: protocol_reply.SessionListCursor, _: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+        if (cursor.before == 0) Seen.now.lists += 1;
+        const total = view.max_rows + 8;
+        const end = @min(cursor.before + view.max_page_rows, total);
+        page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = end - cursor.before, .delta = .full, .next = if (end == total) null else .{ .before = end } };
+        for (page.rows[0..page.count], cursor.before..) |*row, at| {
+            var reference: view.Reference = undefined;
+            _ = try std.fmt.bufPrint(&reference, "m{d:0>5}", .{at});
+            const since = test_now_s - 10 - at;
+            row.* = .{
+                .read_version = page.since,
+                .label = try .from(&reference),
+                .state_change_at = since,
+                .subtree_state_change_at = since,
+                .work = fixtureSessionWork(.{ .state = .{ .finished = .{ .since = since } } }),
+            };
+            try row.reference.set(&reference);
+            row.first_message = .{ .position = 1, .admission = 4, .admitted_at = since, .sender = null, .content = .{ .value = .{ .text = .{ .length = 27, .digest = @splat(0) } } } };
+        }
+        return null;
+    }
+};
+
+test "Overview wheel pages both ways with the highlight still at the first chat" {
+    var ops = fake_operations;
+    ops.list = Wheel.list;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
+    _ = try rig.settle();
+    _ = try rig.press("\x1b[H\x1b[B\x1b[B");
+    try Wheel.expectChat(rig, "m00000");
+    try Wheel.scroll(rig, .wheel_down, view.max_rows);
+    try Wheel.expectChat(rig, "m01023");
+    try Wheel.tick(rig);
+    _ = try rig.settle();
+    try std.testing.expectEqual(2, Seen.now.lists);
+    try Wheel.scroll(rig, .wheel_down, 4);
+    try Wheel.expectChat(rig, "m01031");
+    try Wheel.tick(rig);
+    try Wheel.scroll(rig, .wheel_up, view.max_rows);
+    try Wheel.tick(rig);
+    _ = try rig.settle();
+    try std.testing.expectEqual(3, Seen.now.lists);
+    try Wheel.expectChat(rig, "m00001");
+    try std.testing.expectEqualStrings("m00000", &rig.overview.state.selection().session);
+}
+
+test "Overview wheel requests more only for the search results it showed" {
+    for ([_]enum { same, edited, retained }{ .same, .edited, .retained }) |query| {
+        const rig = try openOverview();
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try rig.press("\x13old");
+        const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 1 }, .label = try .from("Old result"), .snippet = try .from("item"), .archived = false };
+        try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{row}, .next = try .from("old-page"), .catching_up = false }));
+        if (query == .retained) _ = try rig.press("x");
+        try Wheel.scroll(rig, .wheel_down, 1);
+        try Wheel.expectChat(rig, "Old result");
+        if (query != .same) {
+            if (query == .edited) _ = try rig.press("x");
+            var other = row;
+            other.label = try .from("New result");
+            try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{other}, .next = try .from("new-page"), .catching_up = false }));
+            try Wheel.expectChat(rig, "New result");
+        }
+        try Wheel.tick(rig);
+        if (query == .same) try std.testing.expectEqualStrings("old-page", overview.takeSearchWork().?.request.next.slice());
+        try std.testing.expect(overview.takeSearchWork() == null);
+    }
+}
+
+test "Overview wheel counts new results past the last drawn match when the indexing notice changes" {
+    for ([_]usize{ 4, 5 }) |count| {
+        const rig = try openOverview();
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try rig.press("\x13match");
+        var rows: [6]overview_search.Row = undefined;
+        for (&rows, 0..) |*row, i| {
+            var ref: view.Reference = undefined;
+            _ = try std.fmt.bufPrint(&ref, "s{d:0>5}", .{i});
+            row.* = .{ .target = .{ .session = ref, .position = 1, .ordinal = 0 }, .label = null, .snippet = try .from(&ref), .kind = .label, .archived = false };
+        }
+        try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = rows[0..1], .next = try .from("second"), .catching_up = count == 5 }));
+        _ = try rig.press("\x1b[B");
+        const second = overview.takeSearchWork().?;
+        try Wheel.scroll(rig, .wheel_down, 1);
+        try Wheel.expectChat(rig, "s00000");
+        try std.testing.expect(overview.acceptSearchPage(second, .{ .rows = rows[1..][0..count], .next = try .from("third"), .catching_up = count == 4 }));
+        try Wheel.tick(rig);
+        const next = overview.takeSearchWork();
+        try std.testing.expectEqual(count == 4, next != null);
+        if (next) |asked| try std.testing.expectEqualStrings("third", asked.request.next.slice());
+    }
+}
+
+test "Overview wheel keeps the drawn chats when a held Archived reply inserts a page above" {
+    const Archive = struct {
+        var requests: usize = 0;
+
+        fn window(_: *Self, _: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
+            const total = 400;
+            const start: usize = switch (asked.cursor) {
+                .head => 0,
+                .below => |seq| total + 1 - seq,
+                .above => |seq| total - seq -| asked.rows,
+                .tail => unreachable,
+            };
+            requests += 1;
+            const end = @min(start + asked.rows, total);
+            page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = end - start, .first = total - start, .last = total - end + 1, .more_above = start != 0, .more_below = end != total };
+            for (page.rows[0..page.count], start..) |*row, at| {
+                var ref: view.Reference = undefined;
+                _ = try std.fmt.bufPrint(&ref, "x{d:0>5}", .{at});
+                row.* = .{
+                    .reference = .{ .value = try .from(&ref) },
+                    .archive_seq = total - at,
+                    .stopped_at = test_now_s - at,
+                    .label = .{ .value = try .from(&ref) },
+                    .first = .{ .position = 1, .admission = 4, .admitted_at = test_now_s - at, .sender = null, .content = .{ .value = .{ .text = .{ .length = 27, .digest = @splat(0) } } } },
+                    .first_prefix = null,
+                    .unreadable = false,
+                };
+            }
+            return null;
+        }
+    };
+    var ops = fake_operations;
+    ops.window = Archive.window;
+    Archive.requests = 0;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    _ = try rig.settle();
+    _ = try overview.event(.{ .clicked = .{ .target = .archived } });
+    _ = try rig.settle();
+    for ([_][]const u8{ "x00039", "x00079", "x00119", "x00159", "x00199", "x00239" }) |name| {
+        try Wheel.scroll(rig, .wheel_down, 40);
+        try Wheel.expectChat(rig, name);
+        try Wheel.tick(rig);
+        _ = try rig.settle();
+    }
+    try Wheel.scroll(rig, .wheel_up, 100);
+    try Wheel.tick(rig);
+    try overview.dispatch(.all);
+    try rig.answered();
+    try Wheel.scroll(rig, .wheel_down, 1);
+    try Wheel.expectChat(rig, "x00156");
+    try Wheel.tick(rig);
+    _ = try rig.settle();
+    try Wheel.expectChat(rig, "x00156");
+    try std.testing.expectEqual(8, Archive.requests);
+    try Wheel.scroll(rig, .wheel_up, 40);
+    try Wheel.expectChat(rig, "x00113");
+    try Wheel.tick(rig);
+    _ = try rig.settle();
+    try std.testing.expectEqual(9, Archive.requests);
+}
+
 test "the Overview tick reports a wheel viewport once even if the list has left the frame" {
     const Window = struct {
         fn window(self: *Self, requests: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
