@@ -11705,6 +11705,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                 unit.stop();
                 unit.detach();
             };
+            errdefer if (multiple_lanes and target != null) {
+                drained = true;
+                drainHomes(&native, homes);
+            };
             if (multiple_lanes) {
                 if (target) |other| try std.testing.expect(try testing.pickHomeTool(other) == null);
                 const work = (try testing.pickHomeTool(unit)) orelse return error.MissingCoreCall;
