@@ -1093,11 +1093,6 @@ pub const Store = struct {
         _ = @errorName(fence(self, err));
     }
 
-    fn invalidateReadiness(lane: *Lane) void {
-        lane.host.peerCommitted();
-        lane.ready.distrust();
-    }
-
     fn loss(self: *Store) *HostLoss {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.loss;
@@ -4641,7 +4636,8 @@ pub const Lane = struct {
         var executor: BatchExecutor = .{ .lane = lane };
         executor.apply(.none);
         executor.endTransaction();
-        Store.invalidateReadiness(lane);
+        lane.host.peerCommitted();
+        lane.ready.distrust();
         lane.outbox.discard();
         lane.syncer.giveUpAsked() catch |err| Store.syncFailed(lane.host, err);
     }
