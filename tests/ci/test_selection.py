@@ -608,20 +608,22 @@ class SelectionTest(unittest.TestCase):
         graph = self.graph({
             "tests/integration/one.py": 'import os, helper\nfrom other import thing\n# src/commented.txt\n'
                                         'read("src/named.txt")\npath = root / "src" / "joined.txt"\n',
-            "tests/integration/two.py": "",
+            "tests/integration/two.py": "import other\n",
             "tests/integration/helper.py": "from nested import value\n",
             "tests/integration/nested.py": "",
             "tests/integration/other.py": "",
             "src/commented.txt": "", "src/named.txt": "", "src/joined.txt": "",
         }, fixtures)
-        for path in ("tests/integration/helper.py", "tests/integration/nested.py", "tests/integration/other.py",
-                     "src/named.txt", "src/joined.txt"):
+        for path in ("tests/integration/helper.py", "tests/integration/nested.py", "src/named.txt", "src/joined.txt"):
             with self.subTest(path=path):
                 result = self.select(graph, path)
                 for family in ("targets", "native_targets"):
                     self.assertIn("one-integration", result[family])
                     self.assertNotIn("two-integration", result[family])
         self.assertEqual(self.select(graph, "tests/integration/nested.py")["fast_targets"], ["one-integration"])
+        shared = self.select(graph, "tests/integration/other.py")
+        for family in ("targets", "native_targets", "fast_targets"):
+            self.assertLessEqual(fixtures.keys(), set(shared[family]), family)
         self.assertIn("check", self.select(graph, "src/commented.txt")["targets"])
 
     def test_unit_roots_follow_imports_test_imports_and_embedded_files(self):
@@ -837,10 +839,16 @@ class SelectionTest(unittest.TestCase):
             for phase in ("review", "development"):
                 with self.subTest(phase=phase, path=path):
                     self.assertEqual(self.select(graph, path, phase=phase)["mac_required"], phase == "review")
+
+    def test_an_ordinary_file_asks_for_no_special_job(self):
+        graph = self.graph({})
         for path in ("src/unnamed_probe.zig", "tests/integration/unnamed_probe.py", "build/unnamed_probe.zig",
                      "clients/ts/src/unnamed_probe.ts", "docs/unnamed_probe.md"):
-            with self.subTest(path=path):
-                self.assertFalse(self.select(graph, path)["mac_required"])
+            result = self.select(graph, path)
+            for job in ("mac_required", "upgrade_required", "unit_compile_required", "cache_execution_checks",
+                        "linux_memory_checks", "manual_checks", "loadgen", "mysql_migration", "mysql_tests"):
+                with self.subTest(path=path, job=job):
+                    self.assertFalse(result[job])
 
     def test_a_fixture_table_edit_selects_the_rows_it_changed_or_everything_the_table_builds(self):
         linux = min(LINUX_ONLY & FIXTURES.keys())
