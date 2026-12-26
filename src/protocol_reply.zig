@@ -5095,6 +5095,35 @@ test "approval and ending activity require a valid explicit child session" {
     }
 }
 
+test "Configure observations preserve successful skill reload codes only on existing sessions" {
+    var observation = @import("command_reply.zig").CommandObservation{
+        .status = .accepted,
+        .kind = .{ .configure = .{ .revision = 3, .created = false } },
+    };
+    try observation.target.set("k7m2qx");
+    for ([_][]const u8{ "skills_reloaded", "skills_unchanged" }) |code| {
+        try observation.code.set(code);
+        var response: protocol.CommandObservationBuffer = .{};
+        try response.render(@import("host_reply.zig").renderFullCommandObservation, .{ "k", &observation, null });
+        const observed = try CommandObservation.parse(.{ .status = 200, .body = response.slice() }, "k");
+        try std.testing.expectEqual(.accepted, observed.status);
+        try std.testing.expectEqual(.configure, observed.kind.?);
+        try std.testing.expectEqual(3, observed.revision.?);
+        try std.testing.expect(!observed.created.?);
+        try std.testing.expectEqual(null, observed.choice);
+        try std.testing.expectEqualStrings(code, observed.code.?.slice());
+        try std.testing.expectEqual(null, observed.failureCode());
+    }
+    const accepted = testing_observation_prefix ++ "{\"status\":\"accepted\",\"kind\":\"configure\",\"target\":\"k7m2qx\",\"code\":";
+    inline for (.{
+        "\"skills_reloaded\",\"revision\":\"3\",\"created\":true",
+        "\"skills_unchanged\"",
+        "\"unknown_session\",\"revision\":\"3\",\"created\":false",
+    }) |fields| {
+        try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = accepted ++ fields ++ "}}" }, "k"));
+    }
+}
+
 test "Configure choice is a closed object on addressed acceptances only" {
     const valid = "{\"connection\":\"marlin\",\"model\":\"example-model\",\"effort\":null}";
     const direct = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"configuration_reply\",\"answer\":{";
