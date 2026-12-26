@@ -6641,7 +6641,8 @@ test "historical accepted assistant output a database team deleted or moved read
         .{ .fault = "DELETE FROM conversation_entry WHERE source_item_ordinal=1", .failure = null },
         .{ .fault = "UPDATE conversation_entry SET session_position=session_position+100 WHERE source_item_ordinal=1; " ++
             "UPDATE session_state SET next_position=next_position+100", .failure = null },
-        .{ .fault = "UPDATE conversation_entry SET item_attempt_ordinal=item_attempt_ordinal+1 WHERE entry_kind IN (3,6)" },
+        .{ .fault = "UPDATE conversation_entry SET source_item_ordinal=source_item_ordinal+10 WHERE entry_kind IN (3,6); " ++
+            "UPDATE conversation_entry SET source_item_ordinal=11-source_item_ordinal WHERE entry_kind IN (3,6)" },
         .{ .fault = "DELETE FROM model_output_item", .failure = null },
         .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .failure = null },
         .{ .fault = "UPDATE model_output_item SET item_ordinal=9 WHERE item_ordinal=1" },
@@ -6769,7 +6770,7 @@ test "historical preparation rejects a served call that does not match its certi
     for ([_][:0]const u8{
         "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1",
         "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)",
-        "UPDATE conversation_entry SET call_arguments_content_id=call_name_content_id",
+        "PRAGMA foreign_keys=OFF; UPDATE conversation_entry SET source_item_ordinal=9 WHERE source_item_ordinal=1; PRAGMA foreign_keys=ON",
         "UPDATE model_call SET resolution_code='answer' WHERE output_item_count IS NOT NULL",
         "UPDATE model_call SET resolution_code='compacted' WHERE output_item_count IS NOT NULL",
         "UPDATE model_call SET resolution_code='failed' WHERE output_item_count IS NOT NULL",

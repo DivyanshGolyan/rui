@@ -1012,8 +1012,8 @@ const insert_item = rsql.Write(.{
 
 const insert_entry = rsql.Write(.{
     .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
-        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count,call_name_content_id,call_id_content_id,call_arguments_content_id,item_parts,item_part_bytes) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,?8,@now,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count,item_parts,item_part_bytes) " ++
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,?8,@now,?9,?10,?11,?12,?13,?14,?15,?16)",
     .Args = struct {
         session: rsql.SessionHead,
         ordinal: ?u64,
@@ -1029,9 +1029,6 @@ const insert_entry = rsql.Write(.{
         attempt_ordinal: u64,
         extras_content_id: u64,
         part_count: u64,
-        name_content_id: ?u64,
-        call_id_content_id: ?u64,
-        arguments_content_id: ?u64,
         item_parts: ?EncodedPage,
         item_part_bytes: u64,
     },
@@ -1947,9 +1944,6 @@ const Settlement = struct {
             .attempt_ordinal = s.binding.attempt_ordinal,
             .extras_content_id = neutral.bag,
             .part_count = neutral.part_count,
-            .name_content_id = call_ids[0],
-            .call_id_content_id = call_ids[1],
-            .arguments_content_id = call_ids[2],
             .item_parts = s.pages.first,
             .item_part_bytes = s.pages.bytes,
         });

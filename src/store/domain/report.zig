@@ -2051,7 +2051,7 @@ const full_conversation = rsql.Page(.{
         .alias = "e",
         .columns = "e.session_position,e.entry_kind,e.turn_id,coalesce(e.source_admission_id,e.source_skill_admission_id) AS source_admission_id,e.source_revision," ++
             "CASE WHEN e.catalog_content_id IS NOT NULL THEN e.session_position END AS source_catalog_position,e.source_skill_position,e.source_operation_id," ++
-            content_domain.Field.columns("c", "e.content_id") ++ "," ++ reads_domain.publicEntryColumns("(e.entry_kind=2 AND (e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR " ++
+            content_domain.Field.columns("c", content_domain.entryContentSql("e", "item")) ++ "," ++ reads_domain.publicEntryColumns("(e.entry_kind=2 AND (e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR " ++
             reads_domain.skill_entry_consistent ++ agents_md_domain.entry_consistent_sql),
         .joins = reads_domain.public_entry_joins,
     }},
