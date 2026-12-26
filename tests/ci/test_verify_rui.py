@@ -74,6 +74,17 @@ def committed(text, columns=100, lines=20):
     return Frame(columns, lines, Cursor(2, 3), False, rows, "121933", "d4cebf", "d4cebf")
 
 
+def sidebar_card(label, layout):
+    ascii = layout.startswith("ascii")
+    corner, edge, side = ("+", "-", "|") if ascii else ("╰", "─", "│")
+    body = side + " " * 38 + side
+    bottom = (corner + edge * 4 + " Settings " + edge * (22 - len(label)) + " " + label + " " + ("+" if ascii else "╯"))
+    if layout.endswith("chat"):
+        top = "+" + "-" * 20 + "+" if ascii else "╭" + "─" * 20 + "╮"
+        body, bottom = body + "         " + top, bottom + "         " + corner + edge * 20
+    return body + "\n" + bottom
+
+
 class VerifyRuiTest(unittest.TestCase):
     def test_resize_ignores_inflight_spinner_until_reset_frame_commits(self):
         import io
@@ -2482,9 +2493,13 @@ class UpgradeFramesTest(unittest.TestCase):
                     predicate(types.SimpleNamespace(completed=screen, frame=committed(screen))))), specimen)
                 return seen[0]
             _updating, completed, version = specimens
-            for tail, settled in (("12 MB", True), ("Update to 0.70.10000", False), ("0.70.10000", False), ("Updating…", False)):
-                with self.subTest(tail=tail):
-                    self.assertEqual(accepts(completed, f" Chats  Archived\n╰──── Settings ─ {tail} ╯"), settled)
+            screens = [(sidebar_card(tail, "overview"), tail == "12 MB")
+                       for tail in ("12 MB", "Update to 0.70.10000", "0.70.10000", "Updating…")]
+            screens += [(sidebar_card("12 MB", layout), True) for layout in ("ascii-overview", "chat", "ascii-chat")]
+            screens += [(" Settings 12 MB", False), (sidebar_card("12", "overview"), False)]
+            for screen, settled in screens:
+                with self.subTest(screen=screen):
+                    self.assertEqual(accepts(completed, screen), settled)
             self.assertTrue(accepts(version, " Version  0.70.10000 · up to date"))
             self.assertFalse(accepts(version, " Version  0.70.9999 · update available"))
             self.assertEqual(len(json.loads((root / "journeys/failure/journey.json").read_text())["records"]), 3)
