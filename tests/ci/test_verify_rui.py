@@ -606,7 +606,9 @@ class FramesTest(unittest.TestCase):
             cells=(tuple(Cell(char, None, False) for char in ("a", "界", "", "b")),)))[2]
         (glyph_class, glyph), = re.findall(r'<span class="(\w+)">([^<]+)</span>', page)
         self.assertEqual(glyph, "界")
-        self.assertRegex(page, rf"\.{glyph_class}{{[^}}]*width:2ch")
+        rule, = re.findall(rf"\.{glyph_class}\s*{{([^}}]*)}}", page)
+        self.assertEqual({tuple(map(str.strip, item.split(":"))) for item in rule.split(";") if item.strip()},
+                         {("display", "inline-block"), ("width", "2ch")})
 
     def test_mouse_withheld_repaint_fails_even_after_an_identical_commit(self):
         for target in ("Settings", [0, 0]):
@@ -1692,6 +1694,7 @@ while True:
             pasted = []
             for name in ("first", "second"):
                 env = self.helper["fake_clipboard_image"](run, name)
+                self.assertIn("WAYLAND_DISPLAY", env)
                 def paste(*args, env=env):
                     result = subprocess.run(["wl-paste", *args], env=env, capture_output=True)
                     return result.returncode, result.stdout
