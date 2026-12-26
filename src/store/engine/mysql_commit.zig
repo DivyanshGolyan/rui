@@ -43,30 +43,6 @@ test "lane recovery accepts a successor only for an unanswered COMMIT" {
     }
 }
 
-pub const Tail = enum {
-    whole,
-    lost,
-    dropped,
-
-    pub const Event = enum { sent, lost_after_answer, proved };
-
-    pub fn on(tail: Tail, event: Event, lanes: u8) Tail {
-        return switch (event) {
-            .sent => .whole,
-            .lost_after_answer => if (tailRecovers(lanes)) .lost else tail,
-            .proved => if (tail == .lost) .dropped else tail,
-        };
-    }
-
-    pub fn excuses(tail: Tail, failure: anyerror) bool {
-        return tail == .dropped and failure == error.FailedAfterCommit;
-    }
-};
-
-pub fn tailRecovers(lanes: u8) bool {
-    return lanes > 1;
-}
-
 test "SH-101 a lost COMMIT is saved, not saved or no longer ours by the owner row alone" {
     for ([_]Commit{ .open, .sent, .stood }, [_]Lost{ .connection_lost, .commit_outcome_unknown, .after_commit }) |commit, want| {
         try std.testing.expectEqual(want, lost(commit));
@@ -101,24 +77,4 @@ test "SH-101 commit sequences stop at the maximum without wrapping" {
     try std.testing.expectEqual(Settled.saved, settle(previous, last));
     try std.testing.expectEqual(Settled.not_saved, settle(last, last));
     try std.testing.expectEqual(Settled.ownership_lost, settle(last, zero));
-}
-
-test "SH-204 a lost tail is recovered only when another lane shares the store" {
-    for ([_]u8{ 1, 2, 4 }) |lanes| {
-        for ([_]Tail{ .whole, .lost, .dropped }) |tail| {
-            try std.testing.expectEqual(Tail.whole, tail.on(.sent, lanes));
-            const after_loss: Tail = if (lanes > 1) .lost else tail;
-            try std.testing.expectEqual(after_loss, tail.on(.lost_after_answer, lanes));
-            const proved: Tail = if (tail == .lost) .dropped else tail;
-            try std.testing.expectEqual(proved, tail.on(.proved, lanes));
-        }
-    }
-}
-
-test "SH-205 a dropped tail excuses only the recovered loss" {
-    const failures = [_]anyerror{ error.FailedAfterCommit, error.CorruptStore, error.StoreConnectionLost };
-    const expected = [3][3]bool{ .{ false, false, false }, .{ false, false, false }, .{ true, false, false } };
-    for ([_]Tail{ .whole, .lost, .dropped }, expected) |tail, row| {
-        for (failures, row) |failure, want| try std.testing.expectEqual(want, tail.excuses(failure));
-    }
 }

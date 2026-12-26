@@ -1180,7 +1180,7 @@ fn laneWrite(mysql: *Mysql, id: u64) !void {
     try mysql.finishPass();
 }
 
-test "L1 L18 fenceAfterCommit after a COMMIT answer still fails the pass and leaves the tail whole" {
+test "L1 L18 fenceAfterCommit after a COMMIT answer still fails the pass" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1211,7 +1211,6 @@ test "L1 L18 fenceAfterCommit after a COMMIT answer still fails the pass and lea
     try std.testing.expectEqual(seq + 1, primary.state.commit_seq);
     try std.testing.expectEqual(error.FailedAfterCommit, primary.fenceAfterCommit());
     try std.testing.expectError(error.FailedAfterCommit, primary.finishPass());
-    try std.testing.expect(primary.state.tail == .whole);
     primary.close() catch {};
 }
 

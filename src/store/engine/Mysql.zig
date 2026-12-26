@@ -49,11 +49,9 @@ pub const State = struct {
     issued: ?*const engine.Marks = null,
     independent: ?*Store.RecoveryGate = null,
     lane: Lane = 0,
-    lanes: u8 = 1,
     commit_seq: u64 = 0,
     changes: i64 = 0,
     failure: ?Failure = null,
-    tail: mysql_commit.Tail = .whole,
     pass_failure: ?Failure = null,
     last_error: ServerErrorText = .{},
     kinds: []row_decoder.Kind = &.{},
@@ -227,7 +225,6 @@ pub fn openLane(io: std.Io, options: wire.Options, selector: []const u8, store_o
     errdefer destroyState(state);
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(state));
     state.lane = spec.index;
-    state.lanes = spec.count;
     var refusal_buffer: [1024]u8 = undefined;
     var refusal = std.Io.Writer.fixed(&refusal_buffer);
     if (@import("builtin").is_test) {
@@ -363,10 +360,7 @@ fn lost(self: *Mysql) Failure {
     const err: Failure = switch (mysql_commit.lost(phase)) {
         .connection_lost => error.StoreConnectionLost,
         .commit_outcome_unknown => error.CommitOutcomeUnknown,
-        .after_commit => blk: {
-            s.tail = s.tail.on(.lost_after_answer, s.lanes);
-            break :blk error.FailedAfterCommit;
-        },
+        .after_commit => error.FailedAfterCommit,
     };
     if (s.independent) |gate| if (s.recovery == null) {
         gate.block(s.io, s.lane);
@@ -745,7 +739,6 @@ fn passFailed(self: *Mysql, err: Failure) Failure {
 fn sendMessage(self: *Mysql) Failure!void {
     try self.check();
     self.state.commit_stood = false;
-    self.state.tail = self.state.tail.on(.sent, self.state.lanes);
     if (is_test and (self.state.testing_drop == .next_pass or ((self.state.commit_result != 0 or self.state.inline_commit != .none) and
         self.state.testing_drop == .before_commit)))
     {
@@ -867,13 +860,10 @@ pub fn finishPass(self: *Mysql) Failure!void {
     }
     const prior = self.state.pass_failure;
     self.state.pass_failure = null;
-    if (self.state.tail != .lost) self.drain() catch |err| {
-        if (self.state.tail != .lost) {
-            if (fences(err)) return err;
-            return prior orelse err;
-        }
+    self.drain() catch |err| {
+        if (fences(err)) return err;
+        return prior orelse err;
     };
-    if (self.state.tail == .lost) return error.FailedAfterCommit;
     try self.check();
     if (prior) |err| return err;
 }
@@ -1184,10 +1174,6 @@ pub fn commitKeptOut(self: *const Mysql) bool {
     return self.state.commit_out;
 }
 
-pub fn excusesFailure(self: *const Mysql, failure: anyerror) bool {
-    return self.state.tail.excuses(failure);
-}
-
 pub fn keepCommitOut(self: *Mysql) void {
     self.state.commit_out = true;
 }
@@ -1294,7 +1280,6 @@ const Recovery = struct {
             conn.disconnect();
             if (r.target == .stood) {
                 db.forgetLostTransaction();
-                s.tail = s.tail.on(.proved, s.lanes);
                 return .saved;
             }
             r.phase = .discard;
@@ -1351,7 +1336,6 @@ const Recovery = struct {
                     s.changes +|= 1;
                     db.committed();
                 }
-                s.tail = s.tail.on(.proved, s.lanes);
                 if (proof == .saved) {
                     db.forgetLostTransaction();
                     return .saved;
