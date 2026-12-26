@@ -4051,6 +4051,7 @@ pub const Lane = struct {
         const inbox = &lane.inbox;
         inbox.mutex.lockUncancelable(lane.host.io);
         defer inbox.mutex.unlock(lane.host.io);
+        if (@import("builtin").is_test and lane.testing_driven and inbox.owner != std.Thread.getCurrentId()) return false;
         return inbox.wake != null and !inbox.stopping and !lane.host.isFenced();
     }
 
