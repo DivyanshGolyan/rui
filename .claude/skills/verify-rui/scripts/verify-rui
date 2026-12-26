@@ -1550,7 +1550,10 @@ def session_export_name(label):
 
 
 def cmd_evidence(args):
-    run = Run(args.run)
+    export_evidence(Run(args.run))
+
+
+def export_evidence(run):
     out = run.evidence / "export"
     out.mkdir(exist_ok=True)
     exports = {}

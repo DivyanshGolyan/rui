@@ -542,15 +542,15 @@ esac
             self.assertEqual(self.capture.exists(), not recorded)
 
     def export_with_timeout(self, resource, target):
-        execute = subprocess.run
+        class StalledRun(self.module["Run"]):
+            def rui_cmd(self, *argv, **kwargs):
+                if argv[:2] == (resource, "inspect") and target in argv:
+                    command = [str(self.rui), *map(str, argv)]
+                    raise subprocess.TimeoutExpired(command, 1, output=b"partial", stderr=b"diagnostic")
+                return super().rui_cmd(*argv, **kwargs)
 
-        def inspect(argv, **kwargs):
-            if argv[1:3] == [resource, "inspect"] and target in argv:
-                raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"partial", stderr=b"diagnostic")
-            return execute(argv, **kwargs)
-
-        with patch("subprocess.run", inspect), self.assertRaises(SystemExit) as status:
-            self.module["cmd_evidence"](self.args)
+        with self.assertRaises(SystemExit) as status:
+            self.module["export_evidence"](StalledRun(self.root))
         self.assertEqual(status.exception.code, 1)
         commands = self.module["read_jsonl"](self.evidence / "commands.jsonl")
         self.assertEqual([c["rc"] for c in commands if target in c["argv"]], [124])
