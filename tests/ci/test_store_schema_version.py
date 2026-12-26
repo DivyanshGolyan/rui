@@ -221,8 +221,14 @@ class StoreSchemaVersionTest(unittest.TestCase):
             broken = root / "broken"
             broken.mkdir()
             (broken / ".git").write_text("gitdir: missing-repository\n")
-            with self.assertRaisesRegex(subprocess.CalledProcessError, "missing-repository"):
+            probe = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=broken, capture_output=True, text=True)
+            self.assertEqual(probe.returncode, 128)
+            self.assertTrue(probe.stderr.strip())
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
                 main_base(broken)
+            self.assertEqual(failure.exception.returncode, probe.returncode)
+            self.assertEqual(failure.exception.stderr, probe.stderr)
+            self.assertIn(probe.stderr.strip(), str(failure.exception))
 
     def test_a_stacked_pr_counts_from_the_branch_it_names_and_otherwise_from_main(self):
         with tempfile.TemporaryDirectory() as directory:
