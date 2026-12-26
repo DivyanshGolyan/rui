@@ -115,8 +115,8 @@ fn classifyContent(self: *Block, line: []const u8, quote: Quote, end: End) Prefi
         return .literal;
     }
     if (Marker.parse(bytes)) |marker| {
-        if (end == .held or nested) return .literal;
-        if (quote.depth == 0 and !marker.separated and (marker.marker == '-' or marker.marker == '=')) {
+        if (end == .held or nested or quote.depth != 0) return .literal;
+        if (!marker.separated and (marker.marker == '-' or marker.marker == '=')) {
             switch (self.paragraph) {
                 .retained => return .setext,
                 .overflow => return .literal,

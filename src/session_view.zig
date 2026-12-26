@@ -1383,41 +1383,50 @@ test "answer table columns align in the viewport for every negotiated width and 
     };
 }
 
-test "answer adapters pass NO_COLOR through inline names tables and fenced code" {
+fn testAnswer(out: *std.Io.Writer, destination: Destination, colour: bool) !void {
     const Sink = struct {
         output: *std.Io.Writer,
         pub fn feed(self: *@This(), bytes: []const u8) !void {
             try self.output.writeAll(bytes);
         }
     };
+    var answer: Answer(Sink) = undefined;
+    answer.init(.{ .output = out }, "", colour, destination);
+    for ("`name`\n| A |\n| --- |\n| B |\n```zig\ncode\n\n```\n") |byte| try answer.feed(&.{byte});
+    try answer.finish();
+}
+
+test "answer adapters pass NO_COLOR through inline names tables and fenced code" {
     for ([_]Destination{ .terminal, .{ .viewport = .wcwidth } }) |destination| for ([_]bool{ false, true }) |colour| {
         var output = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer output.deinit();
-        var answer: Answer(Sink) = undefined;
-        answer.init(.{ .output = &output.writer }, "", colour, destination);
-        for ("`name`\n| A |\n| --- |\n| B |\n```zig\ncode\n\n```\n") |byte| try answer.feed(&.{byte});
-        try answer.finish();
-        try std.testing.expectEqual(destination == .terminal and colour, std.mem.indexOf(u8, output.written(), "\x1b[94m") != null);
-        try std.testing.expectEqual(colour, std.mem.indexOf(u8, output.written(), "\x1b[90m") != null);
-        try std.testing.expectEqual(destination == .viewport, std.mem.indexOf(u8, output.written(), Text.inline_code) != null);
-        try std.testing.expectEqual(destination == .viewport, std.mem.indexOf(u8, output.written(), Text.CodeTone.plain.code()) != null);
-        if (!colour and destination == .terminal) try std.testing.expectEqualStrings("name\n  A\n  B\n  code\n  \n", output.written());
-        if (destination == .terminal) {
-            try std.testing.expect(std.mem.indexOf(u8, output.written(), Text.full_width_on) == null);
-            try std.testing.expect(std.mem.indexOf(u8, output.written(), Text.full_width_off) == null);
-        } else {
-            const Viewport = @import("ConversationViewport.zig");
-            var view: Viewport.Sized(512, true) = .{};
-            try view.append(output.written());
-            try view.prepare();
-            const prefix = "name\n\tA\tB\n";
-            try std.testing.expect(std.mem.startsWith(u8, view.text(), prefix));
-            const header = view.codeHeader(prefix.len).?;
-            try std.testing.expectEqual(4, header.line.?);
-            try std.testing.expectEqualStrings("zig", header.language);
-            try std.testing.expectEqualStrings("code\n\n", view.text()[view.nextLine(prefix.len).?..]);
+        try testAnswer(&output.writer, destination, colour);
+        const bytes = output.written();
+        try std.testing.expectEqual(destination == .terminal and colour, std.mem.indexOf(u8, bytes, "\x1b[94m") != null);
+        try std.testing.expectEqual(colour, std.mem.indexOf(u8, bytes, "\x1b[90m") != null);
+        for ([_][]const u8{ Text.inline_code, Text.CodeTone.plain.code(), Text.full_width_on, Text.full_width_off }) |mark| {
+            try std.testing.expectEqual(destination == .viewport, std.mem.indexOf(u8, bytes, mark) != null);
         }
+        if (!colour and destination == .terminal) try std.testing.expectEqualStrings("name\n  A\n  B\n  code\n  \n", bytes);
     };
+}
+
+test "answer adapters keep a block's source line after a rendered table" {
+    const Viewport = @import("ConversationViewport.zig");
+    for ([_]bool{ false, true }) |colour| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        try testAnswer(&output.writer, .{ .viewport = .wcwidth }, colour);
+        var view: Viewport.Sized(512, true) = .{};
+        try view.append(output.written());
+        try view.prepare();
+        const prefix = "name\n\tA\tB\n";
+        try std.testing.expect(std.mem.startsWith(u8, view.text(), prefix));
+        const header = view.codeHeader(prefix.len).?;
+        try std.testing.expectEqual(4, header.line.?);
+        try std.testing.expectEqualStrings("zig", header.language);
+        try std.testing.expectEqualStrings("code\n\n", view.text()[view.nextLine(prefix.len).?..]);
+    }
 }
 
 fn print(sink: anytype, comptime format: []const u8, args: anytype) !void {

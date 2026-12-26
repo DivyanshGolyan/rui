@@ -1790,6 +1790,7 @@ test "an interrupted or oversized quoted fence stays literal and releases the ne
     const broken = "> > ```zig\n> > \x1b\n";
     const literal = "> > ```zig\n> > \\x1b\n";
     try expectRendered(broken, literal);
+    try expectRendered("> > Foo\n> > ---", TerminalText.quote_leader ++ TerminalText.quote_leader ++ "Foo\n" ++ TerminalText.quote_leader ++ TerminalText.quote_leader ++ "---");
     try expectRendered(broken ++ "> # Outside", literal ++ TerminalText.quote_leader ++ "\x1b[1mOutside\x1b[0m");
     try expectRendered(broken ++ "```\nok\n```", comptime literal ++ TerminalText.full_width_on ++ headerBytes(2, "") ++ Tone.plain.code() ++ "ok\n\x1b[0m" ++ TerminalText.full_width_off);
     const large = "> ~~~\n> " ++ @as([fence_limit]u8, @splat('x')) ++ "\n> ~~~\n";
@@ -2778,6 +2779,21 @@ test "tables at answer end align CJK and complete graphemes and isolate malforme
             try std.testing.expectEqualStrings(case[1], shown.written());
         }
     };
+}
+
+test "links around inline code retain their underline and restore plain prose without color" {
+    const input = "> [`x`](https://example.org) `https://example.org` end";
+    const expected = TerminalText.quote_leader ++ TerminalText.link_open ++ "https://example.org" ++ TerminalText.link_end ++
+        "\x1b[4m\x1b[0m\x1b[4m" ++ TerminalText.inline_code ++ "x\x1b[0m\x1b[4m\x1b[0m" ++ TerminalText.link_close ++
+        " " ++ TerminalText.inline_code ++ "https://example.org\x1b[0m end";
+    for ([_]bool{ false, true }) |colour| {
+        var buffer: [256]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        var renderer: Renderer = .{ .out = &out, .destination = .{ .viewport = .wcwidth }, .colour = colour };
+        for (input) |byte| try renderer.feed(&.{byte});
+        try renderer.finish();
+        try std.testing.expectEqualStrings(expected, out.buffered());
+    }
 }
 
 test "code foreground and complete fenced rows distinguish only links by underline without colour too" {
