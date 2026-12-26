@@ -151,15 +151,20 @@ func waitEnded(t *testing.T, log *hostLog) {
 	}
 }
 
-type peerClosingConn struct {
+type closeConn struct {
 	net.Conn
-	readDone <-chan struct{}
+	write func([]byte) (int, error)
 }
 
-func (c peerClosingConn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	<-c.readDone
-	return n, err
+func (c closeConn) Write(p []byte) (int, error) { return c.write(p) }
+
+func closingLine(t *testing.T, agents ...int) (*line, net.Conn) {
+	t.Helper()
+	conn, peer := net.Pipe()
+	t.Cleanup(func() { peer.Close() })
+	c := &line{conn: conn, opened: agents, wdone: make(chan struct{}), rdone: make(chan struct{})}
+	c.cond = sync.NewCond(&c.mu)
+	return c, peer
 }
 
 func TestCloseRequiresAllLinesWritten(t *testing.T) {
@@ -171,11 +176,13 @@ func TestCloseRequiresAllLinesWritten(t *testing.T) {
 		{"peer exits before last close", []int{0, 1}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			conn, peer := net.Pipe()
-			defer peer.Close()
-			c := &line{opened: tt.agents, wdone: make(chan struct{}), rdone: make(chan struct{})}
-			c.conn = peerClosingConn{conn, c.rdone}
-			c.cond = sync.NewCond(&c.mu)
+			c, peer := closingLine(t, tt.agents...)
+			conn := c.conn
+			c.conn = closeConn{conn, func(p []byte) (int, error) {
+				n, err := conn.Write(p)
+				<-c.rdone
+				return n, err
+			}}
 			go c.read()
 			go c.write()
 			done := make(chan error, 1)
@@ -193,13 +200,16 @@ func TestCloseRequiresAllLinesWritten(t *testing.T) {
 }
 
 func TestCloseRequiresWriterToDrain(t *testing.T) {
-	conn, peer := net.Pipe()
-	defer peer.Close()
-	c := &line{conn: conn, opened: []int{0, 1}, wdone: make(chan struct{}), rdone: make(chan struct{})}
-	c.cond = sync.NewCond(&c.mu)
+	c, _ := closingLine(t, 0, 1)
+	timeout := make(chan time.Time)
+	conn := c.conn
+	c.conn = closeConn{conn, func(p []byte) (int, error) {
+		close(timeout)
+		return conn.Write(p)
+	}}
 	go c.read()
 	go c.write()
-	if err := c.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
+	if err := c.closeWithTimeout(timeout); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("Close with a blocked writer = %v, want deadline exceeded", err)
 	}
 	for worker, done := range map[string]<-chan struct{}{"reader": c.rdone, "writer": c.wdone} {
