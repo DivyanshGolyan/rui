@@ -365,6 +365,15 @@ Open [sample clip](file:///tmp/sample%20clip.gif).
 
 Read [`` a]`b `` guide](/tmp/guide).
 """
+    if "Mermaid label specimen" in text:
+        return """```mermaid
+flowchart TD
+    A[Build · local] --> B[Test • CI]
+    B --> C[Deploy ☁]
+```
+
+Diagram complete.
+"""
     if "top-level fence specimen" in text:
         return """Run these lines:
 

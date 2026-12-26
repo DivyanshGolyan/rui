@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .pele = .{
-            .url = "git+https://github.com/DivyanshGolyan/pele-zig#243bdd28b236e38f9005e5aa492c3ddc727fe672",
-            .hash = "pele_zig-0.0.1-WqHh_cXkGgAOA57T7vR3wHs252xEG01kOu5wDPrq4-BJ",
+            .url = "git+https://github.com/DivyanshGolyan/pele-zig#adf1f2b90af0e0fc616c0e01419bff219e7da648",
+            .hash = "pele_zig-0.0.1-WqHh_UDwGgBJ_RlIOTcmB9E60-hRMd49yZOJ5qJXTVNI",
         },
         .yaml = .{
             .url = "https://github.com/yaml/libyaml/archive/refs/tags/0.2.5.tar.gz",

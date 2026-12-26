@@ -5285,6 +5285,26 @@
       ]
     },
     {
+      "name": "mermaid-labels",
+      "note": "A Mermaid preview keeps a middle dot, a bullet and a marker for an unavailable character in a readable label",
+      "open": "Diagram labels",
+      "cast": [
+        {
+          "label": "Diagram labels",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": ["Show the Mermaid label specimen."]
+        }
+      ],
+      "steps": [{"wait": "Diagram complete."}],
+      "expect": ["Diagram complete."],
+      "absent": ["flowchart TD", "-->"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "markdown-fence",
       "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
       "open": "Fence specimen",
