@@ -4051,6 +4051,32 @@ test "a Turn never continues for a queued message whose row is gone or taken" {
     }.run);
 }
 
+test "a first model call starts behind any number of damaged chats, and damaged chats alone start nothing" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]usize{ 17, 2 }, [_]bool{ true, false }) |damaged, healthy| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
+                defer storage.close() catch {};
+                for (0..damaged) |n| {
+                    var name: [32]u8 = undefined;
+                    const session = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "chat-{d}", .{n}));
+                    try ModelOracle.submit(&storage, &tmp, session, "first", n);
+                }
+                try store_testing.handDelete(&storage, "UPDATE session_state SET next_position=9223372036854775807", .{});
+                const last = if (healthy) try configureTestSession(&storage, "healthy") else null;
+                if (last) |session| try ModelOracle.submit(&storage, &tmp, session, "first", damaged);
+                storage.testing_oracles = false;
+                const answer = try storage.admitModelAttempt(.message, .{});
+                if (last) |session| try std.testing.expectEqualStrings(session.slice(), &answer.?.permit.binding.session) else try std.testing.expect(answer == null);
+                try std.testing.expect(!storage.isFenced());
+            }
+        }
+    }.run);
+}
+
 test "a connection leaves out damaged chats instead of picking them forever, and still starts a healthy one" {
     try store_testing.forEachEngine(struct {
         const Chat = enum { lost_continuation, numberless_turn, lost_open_turn, lost_answered_turn, huge_history, reused_position, last_position, endless_pending, zero_context };
