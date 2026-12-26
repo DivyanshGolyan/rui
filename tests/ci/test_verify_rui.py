@@ -2327,7 +2327,7 @@ class SettingsTerminal:
     def __init__(self, keys, activated, screen):
         self.names = {data: key for key, data in keys.items()}
         self.activated, self.screen = activated, screen
-        self.asked, self.open, self.row, self.waits = False, False, 0, []
+        self.asked, self.open, self.row, self.waits, self.typed = False, False, 0, [], b""
 
     @property
     def capture(self):
@@ -2335,13 +2335,17 @@ class SettingsTerminal:
         return types.SimpleNamespace(completed=text, frame=committed(text), generation=3)
 
     def mouse(self, event, repaint=True):
+        self.read_keys()
         if event["do"] == "click" and event.get("button", "left") == "left":
             self.activate(event["at"])
 
     def write(self, data):
-        while data:
-            pressed = max((name for name in self.names if data.startswith(name)), key=len, default=data)
-            data = data[len(pressed):]
+        self.typed += data
+
+    def read_keys(self):
+        while self.typed:
+            pressed = max((name for name in self.names if self.typed.startswith(name)), key=len, default=self.typed)
+            self.typed = self.typed[len(pressed):]
             self.press(self.names.get(pressed))
 
     def press(self, key):
@@ -2361,6 +2365,9 @@ class SettingsTerminal:
             self.activated.append(name)
 
     def wait(self, predicate, description, *_args, **_kwargs):
+        self.read_keys()
+        if self.open != self.asked and predicate(self.capture):
+            raise AssertionError(f"went on before the screen changed: {description}")
         self.open = self.asked
         self.waits.append((predicate, self.capture.completed))
         if not predicate(self.capture):
