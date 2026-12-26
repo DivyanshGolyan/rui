@@ -561,7 +561,7 @@ const Intake = struct {
                 },
                 .prepare => blk: {
                     const measure = self.profile_id != 0 and self.header.profile_request.memory;
-                    if (measure and self.client == null) self.owner.lifecycle.memory_profile.requestWork();
+                    if (measure and self.client == null) self.owner.lifecycle.requestMemoryWork();
                     try self.prepare();
                     if (self.client != null) break :blk .park;
                     if (measure) {
