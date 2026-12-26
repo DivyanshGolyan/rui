@@ -4179,6 +4179,15 @@ test "restoreApplied puts back the last applied settings document once" {
     try std.testing.expectEqualStrings(document, (try private_file.read(io, json_path, buffer)).?);
     try std.testing.expectEqual(Restore.unchanged, try restoreApplied(init, directory));
     try std.testing.expectEqual(Restore.no_checkpoint, try restoreApplied(init, idle_directory));
+    try std.testing.expect(restorable(init, directory));
+    try private_file.publish(io, pending.path, "truncated");
+    try std.testing.expect(!restorable(init, directory));
+    try std.testing.expectError(error.InvalidCheckpoint, restoreApplied(init, directory));
+    const file = try host.openFile(io, checkpoint.filename, .{});
+    defer file.close(io);
+    try file.setPermissions(io, .fromMode(0o644));
+    try std.testing.expectError(error.InsecureCredentialFile, restoreApplied(init, directory));
+    try std.testing.expectEqualStrings(document, (try private_file.read(io, json_path, buffer)).?);
 }
 
 test "Host start source provider intent distinguishes omission empty and exact sets in every layer" {
