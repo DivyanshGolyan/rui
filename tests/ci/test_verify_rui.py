@@ -604,7 +604,8 @@ class FramesTest(unittest.TestCase):
                 self.assertTrue(record["ok"])
                 self.assertIn("background:#345678", (root / record["files"]["html"]).read_text())
                 self.assertEqual((root / record["files"]["txt"]).read_text(), "Settings\n")
-                self.assertIn("ettings", (root / record["files"]["ansi"]).read_text())
+                self.assertEqual((root / record["files"]["ansi"]).read_bytes().decode(),
+                                 self.helper["cells_render"](hovered)[1])
 
     def test_mouse_withheld_repaint_fails_even_after_an_identical_commit(self):
         for target in ("Settings", [0, 0]):
@@ -2519,6 +2520,8 @@ class UpgradeFramesTest(unittest.TestCase):
                        for tail in ("12 MB", "Update to 0.70.10000", "0.70.10000", "Updating…")]
             screens += [(sidebar_card("12 MB", layout), True) for layout in ("ascii-overview", "chat", "ascii-chat")]
             screens += [(" Settings 12 MB", False), (sidebar_card("12", "overview"), False)]
+            screens += [(shown + "\n" + sidebar_card("12 MB", "overview"), False) for shown in (
+                "Rui 0.70.10000", "Update to 0.70.9", "Updating…", "Update failed", "Notifications")]
             for screen, settled in screens:
                 with self.subTest(screen=screen):
                     self.assertEqual(accepts(completed, screen), settled)
