@@ -480,3 +480,85 @@ test "memory profile stays bounded independently and old timing writers invalida
     try testing.expectEqual(0, empty.status.records);
     try testing.expectEqual(cleared.generation, empty.status.generation);
 }
+
+fn seedHistory(path: []const u8) !void {
+    const on = try configure(testing.io, path, .memory);
+    try append(testing.io, path, on.generation, &.{sample}, 0);
+    try appendMemory(testing.io, path, on.generation, &.{.{ .unix_ms = 2, .participant = 5, .phase = .paint, .trigger_ns = 3, .events = 1, .terminal = .{}, .attempt = 0, .host = .{} }}, 0);
+}
+
+test "profile configuration clears only existing private history even when timings are missing" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    _ = try configure(io, path, .clear);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".rui-profile", .{}));
+    try seedHistory(path);
+    try tmp.dir.deleteFile(io, ".rui-profile/profile.bin");
+    const side = try tmp.dir.openFile(io, ".rui-profile/memory.bin", .{ .mode = .read_write });
+    defer side.close(io);
+    try side.setPermissions(io, .fromMode(0o640));
+    try testing.expectError(error.InsecureCredentialFile, configure(io, path, .clear));
+    try side.setPermissions(io, .fromMode(0o600));
+    try testing.expectEqual(1, (try Memory.Header.load(io, side)).count);
+    _ = try configure(io, path, .clear);
+    try testing.expectEqual(0, (try Memory.Header.load(io, side)).count);
+    try testing.expectEqual(@sizeOf(Memory.Header), (try side.stat(io)).size);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".rui-profile/profile.bin", .{}));
+}
+
+const ConfigFault = struct {
+    threadlocal var target: Io.File.INode = undefined;
+
+    fn write(userdata: ?*anyopaque, file: Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) Io.File.WritePositionalError!usize {
+        if ((file.stat(testing.io) catch unreachable).inode == target) return error.InputOutput;
+        return testing.io.vtable.fileWritePositional(userdata, file, header, data, splat, offset);
+    }
+};
+
+fn retryConfiguration(action: Action, failed_file: []const u8) !void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    try seedHistory(path);
+    if (action == .memory or action == .enable or action == .timings) _ = try configure(io, path, .disable);
+    var vtable = io.vtable.*;
+    vtable.fileWritePositional = ConfigFault.write;
+    ConfigFault.target = (try tmp.dir.statFile(io, failed_file, .{})).inode;
+    var broken = io;
+    broken.vtable = &vtable;
+    try testing.expectError(error.InputOutput, configure(broken, path, action));
+    const before = (try memory(io, path, testing.allocator, 0)).status;
+    try testing.expectEqual(1, before.records);
+    if (action == .disable and std.mem.endsWith(u8, failed_file, "memory.bin")) {
+        try testing.expect(!(try status(io, path)).enabled and !before.enabled);
+    }
+    const timing = try configure(io, path, action);
+    const retained = try memory(io, path, testing.allocator, 1);
+    defer testing.allocator.free(retained.records);
+    try testing.expectEqual(action != .disable, timing.enabled);
+    try testing.expectEqual(action == .memory or action == .clear, retained.status.enabled);
+    try testing.expectEqual(@as(u64, if (action == .clear) 0 else 1), timing.records);
+    try testing.expectEqual(timing.records, retained.records.len);
+    if (action != .clear) try testing.expectEqual(2, retained.records[0].unix_ms);
+}
+
+test "profile configuration retries preserve both histories across mode changes" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    for ([_]Action{ .memory, .{ .enable = null }, .timings, .disable }) |action| try retryConfiguration(action, ".rui-profile/profile.bin");
+}
+
+test "profile configuration stops recording and retains history even if disabling memory fails" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    try retryConfiguration(.disable, ".rui-profile/memory.bin");
+}
+
+test "profile configuration retries preserve enabled modes across a failed clear" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    try retryConfiguration(.clear, ".rui-profile/profile.bin");
+}
