@@ -1,0 +1,54 @@
+[
+  {
+    "name": "host-settings-restore",
+    "size": "140x40",
+    "files": {
+      "png": "host-settings-restore@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "76b00d3dd6a84c02b50b7c05d00e62c335173dd6",
+    "note": "Opening Overview after the Host stops applies saved settings. Restore puts them back after invalid host.json prevents startup.",
+    "cells_sha256": "440f44c7d10753ead8078f5f9fb05ad4b606e9fa7f3f1e32ccd87cb17e73a77d"
+  },
+  {
+    "name": "host-settings-restore",
+    "size": "46x30",
+    "files": {
+      "png": "host-settings-restore@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "76b00d3dd6a84c02b50b7c05d00e62c335173dd6",
+    "note": "Opening Overview after the Host stops applies saved settings. Restore puts them back after invalid host.json prevents startup.",
+    "cells_sha256": "a8461d266533c29b73f3d3e87dbe498356a9b30d0eb642a7152eaf2e81ec6733"
+  },
+  {
+    "name": "host-settings-invalid",
+    "size": "140x40",
+    "files": {
+      "png": "host-settings-invalid@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "76b00d3dd6a84c02b50b7c05d00e62c335173dd6",
+    "note": "With an applied checkpoint and invalid host.json, the stopped Host offers retry and restore. The wide view also shows why startup failed.",
+    "cells_sha256": "cb3207d670b0c7959675e88df4ac00ad649c28815c67d8e74df866a87b955056"
+  },
+  {
+    "name": "host-settings-invalid",
+    "size": "46x30",
+    "files": {
+      "png": "host-settings-invalid@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "76b00d3dd6a84c02b50b7c05d00e62c335173dd6",
+    "note": "With an applied checkpoint and invalid host.json, the stopped Host offers retry and restore. The wide view also shows why startup failed.",
+    "cells_sha256": "00c879e7ae6e496adaec772130ce7137eb5a30e64f8eb942f1a287e7f96df067"
+  }
+]
