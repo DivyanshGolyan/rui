@@ -2235,8 +2235,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             ("changed", recipe("New"), recipe("Old"), {}, ["Old", "New"]),
             ("new screen", recipe("New"), recipe("Existing", "older"), {}, ["New"]),
             ("checkout ignored", recipe("Head"), recipe("Base"), {"checkout": recipe("Uncommitted")}, ["Base", "Head"]),
-            ("explicit", recipe("New"), recipe("Old"), {"explicit": True, "checkout": recipe("Explicit")},
-             ["Explicit", "Explicit"]),
+            ("explicit", recipe("New"), None, {"explicit": recipe("Explicit")}, ["Explicit", "Explicit"]),
             ("base fails", recipe("New"), recipe("Old"), {"fail_before": True}, ["Old", "New"]),
         ]
         for label, head, base, options, expected in cases:
@@ -2253,7 +2252,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         self.assertEqual(refused.exception.code, 2)
         self.assertIn("future", stderr.getvalue())
 
-    def compare_recipes(self, head_recipe, base_recipe, *, selected="overview", explicit=False,
+    def compare_recipes(self, head_recipe, base_recipe, *, selected="overview", explicit=None,
                         fail_before=False, checkout=None):
         command = self.helper["cmd_frames"]
         temp = tempfile.TemporaryDirectory()
@@ -2270,11 +2269,14 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         shas = {}
         later_recipe = {**head_recipe, "states": [{**state, "expect": ["Later"]} for state in head_recipe["states"]]}
         for side, committed_recipe in (("base", base_recipe), ("head", head_recipe), ("later", later_recipe)):
-            head_path.write_text(json.dumps(committed_recipe))
-            git("add", "frames.json")
+            if committed_recipe is not None:
+                head_path.write_text(json.dumps(committed_recipe))
+                git("add", "frames.json")
             git("commit", "-q", "--allow-empty", "-m", side)
             shas[git("rev-parse", "HEAD")] = side
         head_path.write_text(json.dumps(checkout or head_recipe))
+        given = root / "given.json"
+        given.write_text(json.dumps(explicit))
         base, head, _later = shas
         ran = []
 
@@ -2282,7 +2284,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             states = {state["name"]: state
                       for state in self.helper["load_scenario"](args.scenario or head_path, args.sizes)["states"]}
             records, failed = [], fail_before and args.sha == base
-            for name in args.only.split(","):
+            for name in args.only.split(",") if args.only else states:
                 ran.append((shas[args.sha], name, states[name]["steps"], states[name]["expect"]))
                 records.append(self.capture(Path(args.out), name=name, cells=states[name]["expect"][0], sha=args.sha))
                 if failed:
@@ -2292,7 +2294,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
                 raise SystemExit(1)
 
         args = types.SimpleNamespace(sha=head, before=base, out=str(root / "out"), only=selected,
-                                     sizes=None, scenario=str(head_path) if explicit else None, record=False)
+                                     sizes=None, scenario=str(given) if explicit else None, record=False)
         with patch.dict(command.__globals__, HERE=scripts / "verify-rui", run_frames=run, load_build=lambda sha: {},
                         require_screen=lambda _: None), \
                 contextlib.chdir(root / "checkout"), contextlib.redirect_stdout(io.StringIO()):
