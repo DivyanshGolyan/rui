@@ -7,6 +7,7 @@ const Self = @This();
 build: ?[]const u8 = null,
 line: @import("bounded.zig").Bounded(upgrade_status.max_line_bytes) = .{},
 report: ?std.Io.Writer.Allocating = null,
+latest_start: usize = 0,
 guidance: bool = false,
 
 pub fn keep(self: *Self, gpa: std.mem.Allocator, job: *const UpgradeJob, script: upgrade_status.Script) !void {
@@ -17,6 +18,7 @@ pub fn keep(self: *Self, gpa: std.mem.Allocator, job: *const UpgradeJob, script:
         var line: [upgrade_status.max_line_bytes]u8 = undefined;
         try self.line.set(upgrade_status.relaunchLine(job.status(), &line, script));
     }
+    self.latest_start = self.receipt().len;
     if (job.reports()) {
         if (self.report == null) self.report = .init(gpa);
         try job.writeAfter(&self.report.?.writer);
@@ -25,6 +27,11 @@ pub fn keep(self: *Self, gpa: std.mem.Allocator, job: *const UpgradeJob, script:
 
 pub fn receipt(self: *const Self) []const u8 {
     return if (self.report) |report| report.writer.buffered() else "";
+}
+
+pub fn relaunchReceipts(self: *const Self) struct { previous: []const u8, fallback: []const u8 } {
+    const bytes = self.receipt();
+    return .{ .previous = bytes[0..self.latest_start], .fallback = bytes[self.latest_start..] };
 }
 
 pub fn forget(self: *Self, gpa: std.mem.Allocator) void {
@@ -36,6 +43,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
     self.forget(gpa);
     if (self.report) |*report| report.deinit();
     self.report = null;
+    self.latest_start = 0;
 }
 
 test "nothing kept reads as no build, no report and no guidance" {
