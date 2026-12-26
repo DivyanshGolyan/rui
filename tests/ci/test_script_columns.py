@@ -20,7 +20,7 @@ const written_tables = .{
 STEPS = r"""pub const baseline: u32 = 7;
 pub const steps = [_]Step{
     .{.sqlite=&.{"ALTER TABLE gadget DROP COLUMN colour","ALTER TABLE gadget DROP COLUMN back","DROP TABLE doohickey",
-        "ALTER TABLE widget RENAME TO widget_old","DROP TABLE widget_old"},
+        "DROP TABLE temp.guard","ALTER TABLE widget RENAME TO widget_old","DROP TABLE widget_old"},
     .mysql=&.{"SET @d=CONCAT('ALTER TABLE gadget DROP COLUMN weight',x)"},},
 };
 """
@@ -33,6 +33,12 @@ class ScriptColumnsTest(unittest.TestCase):
             ("mysql.py", 'q = "UPDATE gadget SET weight=1"', ["gadget.weight"]),
             ("prefix.py", 'q = (f"SELECT g.colour "\n     f"FROM {prefix}gadget g")', ["gadget.colour"]),
             ("heredoc.sh", "python3 - <<'E'\nrows(\"SELECT colour \"\n     \"FROM gadget\")\nE\n", ["gadget.colour"]),
+            ("lower.py", 'q = "select Colour from gadget"', ["gadget.colour"]),
+            ("plain.sh", 'sqlite3 "$db" <<SQL\nSELECT size FROM gadget;\nSELECT colour FROM gadget;\nSQL\n', ["gadget.colour"]),
+            ("quoted.sh", "sqlite3 db <<'SQL'\nDELETE FROM doohickey;\nSQL\n", ["doohickey"]),
+            ("literal.py", """q = "SELECT 'colour',size AS colour FROM gadget\"""", []),
+            ("temporary.py", 'q = "SELECT * FROM temp.current_rows"', []),
+            ("docstring.py", '"""select the colour from the gadget"""', []),
             ("elsewhere.py", 'q = "SELECT w.colour FROM gadget g JOIN widget w"', []),
             ("readded.py", 'q = "SELECT back FROM gadget"', []),
             ("table.py", 'q = f"DELETE FROM {db}.doohickey"', ["doohickey"]),

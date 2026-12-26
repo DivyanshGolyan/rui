@@ -11,7 +11,9 @@ TABLE = re.compile(r'^ {12}\.name = "(\w+)",', re.MULTILINE)
 NAME = re.compile(r'\.name = "(\w+)"')
 SHARED = re.compile(r"^const (\w+_columns?)\b(.*?)(?=^(?:pub )?const |\Z)", re.MULTILINE | re.DOTALL)
 ALTER = re.compile(r"ALTER TABLE (\w+) ((?:(?!ALTER TABLE).)*)", re.DOTALL)
-SQL = re.compile(r"\bSELECT\b.*\bFROM\b|\bUPDATE\b.*\bSET\b|\bINSERT INTO\b|\bDELETE FROM\b", re.DOTALL)
+SQL = re.compile(r"\bSELECT\b.*\bFROM\b|\bUPDATE\b.*\bSET\b|\bINSERT INTO\b|\bDELETE FROM\b", re.DOTALL | re.IGNORECASE)
+NOT_READ = re.compile(r"'(?:[^']|'')*'|\bAS\s+\w+", re.IGNORECASE)
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)^\s*\2$", re.DOTALL | re.MULTILINE)
 SHELL = re.compile(r'""".*?"""|(?:"(?:[^"\\]|\\.)*"\s*)+|\'[^\']*\'', re.DOTALL)
 
 
@@ -38,7 +40,7 @@ def dropped(steps, tables):
                 for column in re.findall(r"\bDROP COLUMN (\w+)", clauses):
                     if column not in tables.get(table, ()):
                         columns[table, column] = number
-            for names in re.findall(r"\bDROP TABLE (?:IF EXISTS )?(\w+(?:\s*,\s*\w+)*)", sql):
+            for names in re.findall(r"\bDROP TABLE (?:IF EXISTS )?(?!temp\.)(\w+(?:\s*,\s*\w+)*)", sql):
                 gone.update((name, number) for name in re.findall(r"\w+", names) if name not in tables)
     return columns, {table: number for table, number in gone.items() if table not in renamed}
 
@@ -51,12 +53,14 @@ def python_strings(source):
             yield node.lineno, "".join(part.value if isinstance(part, ast.Constant) else "?" for part in node.values)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             yield node.lineno, node.value
-        else:
+        elif not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
             pending.extend(ast.iter_child_nodes(node))
 
 
 def shell_strings(source):
     code = re.sub(r"^\s*#.*", "", source, flags=re.MULTILINE)
+    for match in HEREDOC.finditer(code):
+        yield from ((code.count("\n", 0, match.start(3)) + 1, sql) for sql in match[3].split(";"))
     for match in SHELL.finditer(code):
         yield code.count("\n", 0, match.start()) + 1, re.sub(r'"\s*"', "", match[0])
 
@@ -64,12 +68,13 @@ def shell_strings(source):
 def reads(sql, tables, columns, gone):
     if not SQL.search(sql):
         return
+    sql = NOT_READ.sub(" ", sql).lower()
     words = set(re.findall(r"\w+", sql))
     for (table, column), number in columns.items():
         if {table, column} <= words and not any(column in tables.get(word, ()) for word in words - {table}):
             yield column, f"{table}.{column}", number
     for table, number in gone.items():
-        if re.search(rf"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:[\w?`]*\.)?[?`]*{table}\b", sql):
+        if re.search(rf"\b(?:from|join|into|update)\s+(?:[\w?`]*\.)?[?`]*{table}\b", sql):
             yield table, table, number
 
 
@@ -85,7 +90,7 @@ def check(root):
         for start, sql in (python_strings if path.suffix == ".py" else shell_strings)(source):
             for word, name, number in reads(sql, tables, columns, gone):
                 line = next((at for at in range(start, len(lines) + 1)
-                             if re.search(rf"\b{word}\b", lines[at - 1])), start)
+                             if re.search(rf"\b{word}\b", lines[at - 1], re.IGNORECASE)), start)
                 found.add((path.relative_to(root).as_posix(), line, name, number))
     return [f"{path}:{line}: SQL reads {name}, which format step {number} dropped. "
             "Read what replaced it, or drop the statement." for path, line, name, number in sorted(found)]
