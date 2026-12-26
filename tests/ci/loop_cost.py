@@ -563,6 +563,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                                       str(ROOT / "harness-bench/loadgen/harness/rui.json"), "--out", str(ledger),
                                       "--cpus", str(generator_cpus)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True, bufsize=1)
+        cleanup.append(generator.stdout.close)
+        cleanup.append(lambda: host_process.close_stdin(generator))
         cleanup.append(lambda: stop_generator(generator))
 
         def receive(want):
@@ -666,7 +668,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 after_threads = thread_cpu_s(host.pid)
                 send({"type": "seal"})
                 finished = receive("finished")
-                generator.stdin.close()
+                host_process.close_stdin(generator)
                 generator.wait(120)
                 run_json = json.loads((ledger / "run.json").read_text())
                 generator_health = {"verdict": finished["health"], "reasons": run_json["health"].get("reasons") or []}
