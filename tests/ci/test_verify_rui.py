@@ -2196,20 +2196,26 @@ while True:
             with self.subTest(label):
                 self.assertEqual(source(build, scenario), expected)
 
+    def run_frames_command(self, root, scenario, hooks, *, out=None, jobs=1, only=None, sizes=None):
+        command = self.helper["cmd_frames"]
+        source = root / "scenario.json"
+        source.write_text(json.dumps(scenario))
+        args = types.SimpleNamespace(sha="a" * 40, scenario=str(source), only=only, sizes=sizes,
+                                     out=out, jobs=jobs, no_png=True, keep=False, record=False)
+        replacements = {"CACHE": root, "load_build": lambda _sha: {"screen_library": "/test/library"}, **hooks}
+        with patch.dict(command.__globals__, replacements), patch.dict(os.environ), \
+                patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")):
+            command(args)
+
     def run_frames_scenario(self, scenario, sizes=None, capture_ok=True, only=None, failing_state=None,
                             initial_frames=(COMPOSER,), real_steps=False, hooks=None):
-        command = self.helper["cmd_frames"]
         calls = []
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            source = root / "scenario.json"
-            source.write_text(json.dumps(scenario))
             run = types.SimpleNamespace(root=root, home=root / "home", store=root / "store",
                                         evidence=root / "evidence", project=root, rui=Path("/pinned/rui"),
                                         sock=root / "tmux.sock", meta={"sha": "a" * 40},
                                         env=lambda **extra: extra, own=lambda *_args, **_kw: None)
-            args = types.SimpleNamespace(sha="a" * 40, scenario=str(source), only=only, sizes=sizes,
-                                         out=str(root / "out"), no_png=True, keep=False, record=False)
 
             class Terminal:
                 def __init__(self, _run, state, size):
@@ -2253,13 +2259,10 @@ while True:
                                 ("seed", [entry["label"] for entry in cast])),
                             "frame_wait": lambda _run, target, text, *a: calls.append(("wait", target.state["name"], text)),
                             "frame_ready": lambda target, state, **kw: calls.append(("ready", state["name"])), "FrameTerminal": Terminal,
-                            "load_build": lambda _sha: {"screen_library": "/test/library"},
                             "frame_steps": self.helper["frame_steps"] if real_steps else steps, "frame_capture": capture}
             replacements.update(hooks or {})
-            with patch.dict(command.__globals__, replacements), patch.dict(os.environ), \
-                    patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                command(args)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.run_frames_command(root, scenario, replacements, out=str(root / "out"), only=only, sizes=sizes)
             records = json.loads((root / "out/frames.json").read_text())
         return calls, records
 
@@ -2580,7 +2583,6 @@ while True:
         self.helper["validate_scenario"](data)
 
     def test_frames_preserve_occupied_output_before_starting_a_run_or_worker(self):
-        command = self.helper["cmd_frames"]
         parallel = self.helper["frames_in_parallel"]
 
         def unexpected(*_args, **_kwargs):
@@ -2589,37 +2591,30 @@ while True:
         for jobs, artifact in ((1, "empty@140x40.png"), (1, "pairs.json"), (1, "scenario.json"),
                                (2, ".shard-0/frames.json"), (2, ".notes")):
             with self.subTest(jobs=jobs, artifact=artifact), tempfile.TemporaryDirectory() as temp:
-                recipe = Path(temp) / "recipe.json"
-                recipe.write_text(json.dumps(self.scenario()))
                 out = Path(temp) / "out"
                 old = out / artifact
                 old.parent.mkdir(parents=True)
                 old.write_bytes(b"previous")
-                args = types.SimpleNamespace(sha="a" * 40, scenario=str(recipe), sizes=None, only=None,
-                                             out=str(out), no_png=True, keep=False, jobs=jobs)
-                with (patch.dict(command.__globals__, load_build=lambda _: {"screen_library": "/test"},
-                                 frame_run=unexpected, frames_in_parallel=lambda *a: parallel(*a, spawn=unexpected)),
-                      patch.dict(os.environ), contextlib.redirect_stderr(io.StringIO()) as err,
-                      self.assertRaises(SystemExit) as refused):
-                    command(args)
+                hooks = {"frame_run": unexpected, "frames_in_parallel": lambda *a: parallel(*a, spawn=unexpected)}
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as refused:
+                    self.run_frames_command(Path(temp), self.scenario(), hooks, out=str(out), jobs=jobs)
                 self.assertEqual(refused.exception.code, 2)
                 self.assertIn("output must be empty", err.getvalue())
                 self.assertEqual({p: p.read_bytes() for p in out.rglob("*") if p.is_file()}, {old: b"previous"})
 
     def test_default_frame_output_keeps_failed_attempts_separate_when_the_clock_repeats(self):
         parallel = self.helper["frames_in_parallel"]
-        scenario = self.helper["validate_scenario"](self.scenario())
-        args = types.SimpleNamespace(sha="a" * 40, scenario=None, sizes=None, out=None, no_png=True, keep=False)
 
         def crashed(*_args, **_kwargs):
             return types.SimpleNamespace(wait=lambda: 1)
 
-        with (tempfile.TemporaryDirectory() as temp, patch.dict(parallel.__globals__, CACHE=Path(temp)),
-              patch("time.strftime", return_value="same-second")):
+        with tempfile.TemporaryDirectory() as temp:
+            hooks = {"time": types.SimpleNamespace(strftime=lambda _fmt: "same-second"),
+                     "frames_in_parallel": lambda *a: parallel(*a, spawn=crashed)}
             outputs = []
             for _ in range(2):
                 with contextlib.redirect_stdout(io.StringIO()) as stdout, self.assertRaises(SystemExit) as failed:
-                    parallel(args, scenario, {"empty", "chat"}, 2, spawn=crashed)
+                    self.run_frames_command(Path(temp), self.scenario(), hooks, jobs=2)
                 self.assertEqual(failed.exception.code, 1)
                 outputs.append(Path(stdout.getvalue().strip()))
             self.assertNotEqual(*outputs)
