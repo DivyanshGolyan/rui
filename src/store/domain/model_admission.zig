@@ -609,13 +609,13 @@ const catalog_columns_sql = model_facts_domain.coversSql("catalog", catalog_prov
     "catalog_fact.context_window AS catalog_context_window,catalog_fact.output_limit AS catalog_output_limit";
 const catalog_join_sql = "LEFT JOIN store catalog ON catalog.slot=1 " ++
     "LEFT JOIN provider_model_fact catalog_fact ON catalog_fact.provider=" ++ catalog_provider_sql ++
-    " AND catalog_fact.model_id=s.model AND catalog_fact.generation=catalog.catalog_generation";
+    " AND catalog_fact.model_id=head.model AND catalog_fact.generation=catalog.catalog_generation";
 
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
-    return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
-        configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
+    return "s.revision,s.provider,head.codec,head.model,head.compaction_trigger,head.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("head") ++ " AS reasoning_effort," ++
+        configuration_domain.previousReasoningEffortSql("head") ++ " AS previous_reasoning_effort," ++
         compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
-        @import("tool_set.zig").modeSql("s") ++ " AS tool_mode,s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id,coalesce(catalog.host_tool_set_id,0) AS host_tool_set_id,s_state.offer_key,s_state.offer_set," ++
+        @import("tool_set.zig").modeSql("s") ++ " AS tool_mode,head.tool_set_id,head.loaded_tool_set_id,offer_head.app_tool_set_id AS app_tool_set_id,coalesce(catalog.host_tool_set_id,0) AS host_tool_set_id,s_state.offer_key,s_state.offer_set," ++
         (if (@import("builtin").is_test) tool_offer.stale_sql else "0") ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution,current.settings_revision AS latest_settings," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
@@ -1668,8 +1668,8 @@ const insert_known_operation = rsql.Write(.{
 });
 
 pub const imported_opening = rsql.Read(.{
-    .sql = queue_boundary ++ "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
-        "(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.compaction_trigger,s.output_reservation," ++
+    .sql = queue_boundary ++ "SELECT " ++ rsql.session_head_columns ++ ",s.revision,head.model," ++
+        "head.codec,head.compaction_trigger,head.output_reservation," ++
         compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ session_facts.pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
@@ -1695,7 +1695,7 @@ pub const imported_opening = rsql.Read(.{
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?2 AND tool.owner<>'imported') AS imported_tools," ++
         "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt," ++
         "s.provider," ++ catalog_columns_sql ++ " " ++
-        "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
+        "FROM session s" ++ rsql.headRevisionSql("s", "head") ++ "JOIN session_state s_state ON s_state.session_ref=s.session_ref LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
         "LEFT JOIN model_call pending ON pending.resolved_at=0 AND pending.session_ref=s.session_ref " ++ catalog_join_sql ++ " WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, tool_set_id: u64 },
     .Row = struct {
@@ -2591,7 +2591,7 @@ pub const ScopedIdleCheck = if (@import("builtin").is_test) struct {
 } else struct {};
 
 const session_binding = rsql.Read(.{
-    .sql = "SELECT s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT s.provider,head.codec,head.model FROM session s" ++ rsql.headRevisionSql("s", "head") ++ "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { provider: connection.Name, codec: provider_name.Codec, model: Bounded(model_capability.max_model_bytes) },
     .cardinality = .one,
