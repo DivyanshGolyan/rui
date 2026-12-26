@@ -1024,9 +1024,8 @@ const Walk = struct {
         self.archived = .{};
     }
 
-    fn showingDue(self: *const Walk) bool {
-        const staged = self.pending.items.len;
-        return !self.listed and !self.asksChangesOnly() and staged != 0 and staged >= 2 * self.shown;
+    fn showingDue(self: *const Walk, arrived: usize) bool {
+        return !self.listed and !self.asksChangesOnly() and arrived != 0 and arrived >= 2 * self.shown;
     }
 
     fn stage(self: *Walk, row: Row, window: Window) void {
@@ -1086,10 +1085,11 @@ const Walk = struct {
                 break :blk .{ .start = .{ .since = null, .archive = .active } };
             },
             .host_changed => blk: {
+                const partial = self.shown != 0;
                 self.clear();
                 self.token = null;
                 if (self.phase == .walking) self.phase.walking.wanted = false;
-                break :blk .{};
+                break :blk if (partial) self.goStale() else .{};
             },
         };
         if (effect.ended != null) self.phase = .idle;
@@ -1783,7 +1783,16 @@ const Multi = struct {
         child_failed: bool = false,
         retry: bool = false,
     };
-    const Operation = enum { archive, pin, unpin, stop };
+    const Operation = enum {
+        archive,
+        pin,
+        unpin,
+        stop,
+
+        fn takesDescendants(self: Operation) bool {
+            return self == .archive or self == .stop;
+        }
+    };
     roster: std.AutoHashMapUnmanaged(Reference, Member) = .empty,
     staged: std.ArrayList(struct { ref: Reference, member: Member }) = .empty,
     marked: std.AutoHashMapUnmanaged(Reference, Marked) = .empty,
@@ -1935,7 +1944,7 @@ fn batchBlock(state: *const State, batch: *const Multi.Batch) ?ArchiveBlock {
 
 fn runBatch(gpa: Allocator, state: *State, operation: Multi.Operation, root: ?Reference, preview: ?*const Multi.Batch, effects: *Effects) !void {
     if (state.multi.busy()) return state.say(.attention, "Selection action in progress.", .{});
-    if (operation != .pin and !state.listedOnce()) return state.say(.attention, "Still loading chats; try again shortly.", .{});
+    if (operation.takesDescendants() and !state.listedOnce()) return state.say(.attention, "Still loading chats; try again shortly.", .{});
     if (operation != .archive and !admitHostRequest(state)) return;
     var plan = try resolveBatch(gpa, state, operation, root);
     defer plan.targets.deinit(gpa);
@@ -1981,7 +1990,7 @@ fn resolveBatch(gpa: Allocator, state: *const State, operation: Multi.Operation,
             try plan.targets.append(gpa, .{ .ref = ref.*, .member = member });
         }
     }
-    if (operation == .stop or operation == .archive) try includeDescendants(gpa, state, &plan.targets);
+    if (operation.takesDescendants()) try includeDescendants(gpa, state, &plan.targets);
     return plan;
 }
 
@@ -3543,7 +3552,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         state.walk.stage(row, windowOf(state));
     }
     const answer = page.answer orelse {
-        if (!state.walk.showingDue()) return;
+        if (!state.walk.showingDue(state.multi.staged.items.len)) return;
         try showArrived(state);
         try readFirstLines(state, effects);
         return;
@@ -3695,7 +3704,7 @@ fn showArrived(state: *State) error{OutOfMemory}!void {
     _ = capListed(state);
     try retainRows(state);
     try arrange(state);
-    state.walk.shown = state.walk.pending.items.len;
+    state.walk.shown = state.multi.staged.items.len;
     state.presentation_revision +%= 1;
 }
 
@@ -8695,21 +8704,61 @@ test "stopping or archiving a selection waits until the opening walk has every c
     };
 }
 
-test "chats shown by a failed opening walk stay stale until a walk that omits them drops them" {
-    var rows: [max_page_rows + 1]Listed = undefined;
-    for (&rows, 0..) |*row, at| row.* = session(&.{ 'b', 'b', 'b', 'b', 'b', '0' + @as(u8, @intCast(at)) }, .{ .idle = ago(at + 1) }, .{ .label = "kept", .read_version = testToken(1) });
+test "an opening walk past the row window still shows a pinned chat before the last page" {
+    const rows = try std.testing.allocator.alloc(Listed, 2 * max_rows + max_page_rows);
+    defer std.testing.allocator.free(rows);
+    for (rows, 0..) |*row, at| {
+        var ref: Reference = undefined;
+        _ = try std.fmt.bufPrint(&ref, "g{d:0>5}", .{at});
+        row.* = session(&ref, .{ .idle = ago(at + 1) }, .{ .read_version = testToken(1) });
+    }
+    const pinned = &rows[max_rows + 1];
+    pinned.pin_order = 3;
     var state = try testState();
     defer testRelease(&state);
     _ = try testWalk(&state);
-    _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
-    const revision = state.presentation_revision;
-    _ = try step(&state, .{ .list = .failed });
-    try std.testing.expect(state.presentation_revision != revision);
-    try std.testing.expect(state.walk.stale and !state.listedOnce());
-    try std.testing.expectEqual(max_page_rows, state.order.items.len);
-    _ = try refresh(&state, .full, testToken(2), rows[1..]);
-    try std.testing.expectEqual(max_page_rows, state.order.items.len);
-    try std.testing.expect(state.find(rows[0].reference) == null);
+    var at: usize = 0;
+    while (at < 2 * max_rows) : (at += max_page_rows) _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[at..][0..max_page_rows], .answer = null } } });
+    try std.testing.expect(!state.listedOnce());
+    try std.testing.expect(state.find(pinned.reference) != null);
+    try std.testing.expectEqual(max_rows, state.rows.items.len);
+}
+
+test "pinning and unpinning a selection work while the opening walk loads" {
+    for ([_]bool{ false, true }) |pinned| {
+        var rows: [max_page_rows]Listed = undefined;
+        for (&rows, 0..) |*row, at| row.* = session(&.{ 'h', 'h', 'h', 'h', 'h', '0' + @as(u8, @intCast(at)) }, .{ .idle = ago(at + 1) }, .{ .pin_order = if (pinned) at + 1 else null, .read_version = testToken(1) });
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &rows, .answer = null } } });
+        state.cursor.selected = .{ .session = rows[0].reference };
+        _ = try press(&state, .toggle_row);
+        try expectEffects(&.{.{ .pin = .{ .reference = rows[0].reference, .pinned = !pinned } }}, try press(&state, .bulk_pin));
+    }
+}
+
+test "chats shown by an opening walk that fails or loses its Host stay stale until a walk that omits them drops them" {
+    var rows: [max_page_rows + 1]Listed = undefined;
+    for (&rows, 0..) |*row, at| row.* = session(&.{ 'b', 'b', 'b', 'b', 'b', '0' + @as(u8, @intCast(at)) }, .{ .idle = ago(at + 1) }, .{ .label = "kept", .read_version = testToken(1) });
+    for ([_]bool{ false, true }) |host_changed| {
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
+        const revision = state.presentation_revision;
+        if (host_changed) {
+            var effects: Effects = .{};
+            _ = state.walked(.host_changed, &effects);
+        } else _ = try step(&state, .{ .list = .failed });
+        try std.testing.expect(state.presentation_revision != revision);
+        try std.testing.expect(state.walk.stale and !state.listedOnce());
+        try std.testing.expectEqual(max_page_rows, state.order.items.len);
+        if (host_changed) _ = try step(&state, .{ .list = .failed });
+        _ = try refresh(&state, .full, testToken(2), rows[1..]);
+        try std.testing.expectEqual(max_page_rows, state.order.items.len);
+        try std.testing.expect(state.find(rows[0].reference) == null and !state.walk.stale);
+    }
 }
 
 test "SUI-130 Active roster walks commit one complete listing at a time" {
@@ -8726,10 +8775,10 @@ test "the roster walk owner decides every phase and freshness against every even
     const ticket: host_link.Ticket = .{ .slot = .target0, .epoch = 7 };
     const known: Token = testToken(3);
     const good: Token = testToken(9);
-    for (std.enums.values(Phase)) |phase| for (std.enums.values(Freshness)) |freshness| for (std.enums.values(Happening)) |happening| {
+    for (std.enums.values(Phase)) |phase| for (std.enums.values(Freshness)) |freshness| for (std.enums.values(Happening)) |happening| for ([_]usize{ 0, max_page_rows }) |shown| {
         const listed_before = freshness == .fresh or freshness == .stale_listed;
         const stale_before = freshness == .stale_never or freshness == .stale_listed;
-        var walk: Walk = .{ .listed = listed_before, .stale = stale_before, .token = if (phase == .since_walking) known else null };
+        var walk: Walk = .{ .listed = listed_before, .stale = stale_before, .token = if (phase == .since_walking) known else null, .shown = shown };
         switch (phase) {
             .idle => {},
             .walking, .since_walking => walk.phase = .{ .walking = .{ .since = phase == .since_walking, .wanted = true, .ticket = ticket } },
@@ -8738,7 +8787,7 @@ test "the roster walk owner decides every phase and freshness against every even
         const idle = phase == .idle;
         if (happening != .host_changed and idle != (happening == .start)) continue;
         if (happening == .restart and phase != .since_walking) continue;
-        errdefer std.debug.print("phase={s} freshness={s} happening={s}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening) });
+        errdefer std.debug.print("phase={s} freshness={s} happening={s} shown={d}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening), shown });
 
         const effect = walk.apply(switch (happening) {
             .start => .{ .start = ticket },
@@ -8784,6 +8833,7 @@ test "the roster walk owner decides every phase and freshness against every even
             .host_changed => {
                 token = null;
                 if (walking) wanted = false;
+                stale = stale or shown != 0;
             },
         }
         try std.testing.expectEqual(started, effect.start);
