@@ -172,7 +172,7 @@
     "test_double": 8
   },
   "tests/ci/test_verify_rui.py": {
-    "test_double": 79
+    "test_double": 78
   },
   "tests/ci/test_verify_rui_seed_fixture.py": {
     "test_double": 21
