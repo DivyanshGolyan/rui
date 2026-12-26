@@ -14,7 +14,13 @@ pub const Context = struct {
 
 pub fn row(context: Context, entry: picker.Entry) ?picker.Row {
     const selected = entry.offer(context.provider) orelse return null;
-    return picker.Query.parse(context.query).row(.{ .id = entry.id, .offers = &.{selected} }, .{ .model = context.current });
+    const candidate: picker.Entry = .{ .id = entry.id, .offers = &.{selected} };
+    const defaults: picker.Defaults = .{ .model = context.current };
+    const literal = if (context.accept_typed and std.mem.eql(u8, context.query, entry.id))
+        picker.Query.parse("").row(candidate, defaults)
+    else
+        null;
+    return picker.Query.parse(context.query).row(candidate, defaults) orelse literal;
 }
 
 pub const Place = struct {
@@ -101,6 +107,12 @@ fn edit(focused: ?usize, entries: []const picker.Entry, context: Context) Edit {
     return if (kept.score == place(context, entries, best).?.score) .keep else .{ .select = best };
 }
 
+pub const View = struct {
+    menu: *const picker.Menu,
+    query: []const u8,
+    filter_drawn: bool,
+};
+
 pub const State = struct {
     active: bool = false,
     accept_typed: bool = false,
@@ -128,9 +140,9 @@ pub const State = struct {
     pub const Event = union(enum) {
         cancel,
         bind: Bound,
-        edited,
+        caret,
         typed: struct { entries: []const picker.Entry, query: []const u8 },
-        move: struct { entries: []const picker.Entry, query: []const u8, hits: []const usize, down: bool },
+        move: struct { view: View, hits: []const usize, down: bool },
         tab: struct { hits: []const usize, filter_drawn: bool, reverse: bool },
         click: usize,
         noted: ?[]const u8,
@@ -145,25 +157,27 @@ pub const State = struct {
                 self.no_match = bound.no_match;
                 self.focus.select(bound.focus);
             },
-            .edited => self.focus.edit(),
-            .typed => |typed| switch (edit(self.focus.selected(), typed.entries, self.context(typed.query))) {
-                .revert => {
-                    self.no_match = true;
-                    return .revert;
-                },
-                .clear => {
-                    self.no_match = true;
-                    self.focus.select(null);
-                },
-                .keep => self.no_match = false,
-                .select => |at| {
-                    self.no_match = false;
-                    self.focus.select(at);
-                },
+            .caret => if (self.focus == .row) self.focus.edit(),
+            .typed => |typed| {
+                self.focus.edit();
+                switch (edit(self.focus.selected(), typed.entries, self.context(typed.query))) {
+                    .revert => {
+                        self.no_match = true;
+                        return .revert;
+                    },
+                    .clear => {
+                        self.no_match = true;
+                        self.focus.select(null);
+                    },
+                    .keep => self.no_match = false,
+                    .select => |at| {
+                        self.no_match = false;
+                        self.focus.select(at);
+                    },
+                }
             },
             .move => |move| {
-                self.focus.browse();
-                if (self.moved(move.entries, move.query, move.hits, move.down)) |at| self.focus = .{ .row = at };
+                if (self.moved(move.view, move.hits, move.down)) |at| self.focus = .{ .row = at };
             },
             .tab => |tab| if (tab.filter_drawn) self.focus.tab(tab.hits, tab.reverse) else if (self.focus.selected()) |current| {
                 if (app_input.tabNextValue(usize, tab.hits, current, tab.reverse)) |next| self.focus = .{ .row = next };
@@ -174,39 +188,41 @@ pub const State = struct {
         return .none;
     }
 
-    fn moved(self: *const State, entries: []const picker.Entry, query: []const u8, hits: []const usize, down: bool) ?usize {
-        const at = self.focus.selected() orelse {
+    fn moved(self: *const State, view: View, hits: []const usize, down: bool) ?usize {
+        const at = self.target(view).anchor(self.focus) orelse {
             if (self.no_match or hits.len == 0) return null;
             return if (down) hits[0] else hits[hits.len - 1];
         };
-        const from = place(self.context(query), entries, at) orelse return null;
-        return beside(self.context(query), entries, from, down);
+        const filter = self.context(view.query);
+        const from = place(filter, view.menu.entries, at) orelse return null;
+        return beside(filter, view.menu.entries, from, down) orelse at;
     }
 
     pub const Pick = union(enum) {
         none,
         refused,
         typed: []const u8,
-        entry: []const u8,
+        entry: usize,
 
-        pub fn highlights(self: Pick, id: []const u8) bool {
-            return switch (self) {
-                .typed, .entry => |chosen| std.mem.eql(u8, chosen, id),
-                .none, .refused => false,
-            };
+        pub fn anchor(self: Pick, focus: app_input.ChoiceFocus) ?usize {
+            return if (self == .entry) self.entry else focus.selected();
         }
     };
 
-    pub fn target(self: *const State, entries: []const picker.Entry, query: []const u8, filter_drawn: bool) Pick {
+    pub fn target(self: *const State, view: View) Pick {
         const selected = self.focus.selected();
-        if (self.accept_typed and filter_drawn and self.focus == .filter and (query.len != 0 or selected == null)) {
-            return if (capability.validModelSyntax(query)) .{ .typed = query } else .refused;
+        if (self.accept_typed and view.filter_drawn and self.focus == .filter and (view.query.len != 0 or selected == null)) {
+            if (!capability.validModelSyntax(view.query)) return .refused;
+            if (view.menu.find(view.query)) |at| {
+                if (row(self.context(""), view.menu.entries[at]) != null) return .{ .entry = at };
+            }
+            return .{ .typed = view.query };
         }
-        return .{ .entry = entries[selected orelse return .none].id };
+        return .{ .entry = selected orelse return .none };
     }
 
-    pub fn pick(self: *State, entries: []const picker.Entry, query: []const u8, filter_drawn: bool) Pick {
-        const choice = self.target(entries, query, filter_drawn);
+    pub fn pick(self: *State, view: View) Pick {
+        const choice = self.target(view);
         if (choice == .refused) _ = self.update(.{ .noted = " · enter a model ID" });
         return choice;
     }
@@ -311,6 +327,7 @@ test "Model choice state moves through rows best match first, ties in menu order
         .{ .id = "gpt-sol", .offers = &Fixture.offers },
         .{ .id = "sol-mini", .offers = &Fixture.offers },
     };
+    const view: View = .{ .menu = &.{ .entries = &entries }, .query = "sol", .filter_drawn = true };
     const context: Context = .{ .query = "sol", .provider = Fixture.provider, .current = "" };
     try std.testing.expectEqual(@as(?usize, 1), first(context, &entries));
     var state: State = .{ .active = true, .focus = .{ .row = 1 } };
@@ -322,7 +339,7 @@ test "Model choice state moves through rows best match first, ties in menu order
         .{ .down = false, .to = 1 },
         .{ .down = false, .to = 1 },
     }) |step| {
-        _ = state.update(.{ .move = .{ .entries = &entries, .query = "sol", .hits = &.{}, .down = step.down } });
+        _ = state.update(.{ .move = .{ .view = view, .hits = &.{}, .down = step.down } });
         try std.testing.expectEqual(@as(?usize, step.to), state.focus.selected());
     }
 }
@@ -361,6 +378,7 @@ test "Model choice state opens on the current model, else the first row, and ope
 
 test "Model choice state moves over rows only, stops at the ends, and enters the shown rows from an empty filter" {
     const entries = [_]picker.Entry{ Fixture.old[0], Fixture.home_only[0], Fixture.old[1] };
+    const view: View = .{ .menu = &.{ .entries = &entries }, .query = "", .filter_drawn = true };
     const hits = [_]usize{ 0, 2 };
     const Case = struct { from: ?usize, no_match: bool = false, down: bool, to: ?usize };
     for ([_]Case{
@@ -373,7 +391,7 @@ test "Model choice state moves over rows only, stops at the ends, and enters the
         .{ .from = null, .no_match = true, .down = true, .to = null },
     }) |case| {
         var state: State = .{ .active = true, .focus = .{ .filter = case.from }, .no_match = case.no_match };
-        try std.testing.expectEqual(State.Effect.none, state.update(.{ .move = .{ .entries = &entries, .query = "", .hits = &hits, .down = case.down } }));
+        try std.testing.expectEqual(State.Effect.none, state.update(.{ .move = .{ .view = view, .hits = &hits, .down = case.down } }));
         try std.testing.expectEqual(case.to, state.focus.selected());
         try std.testing.expectEqual(case.to == null, state.focus == .filter);
     }
@@ -390,7 +408,6 @@ test "Model choice state tabs through the filter only when it is drawn" {
     try std.testing.expectEqualDeep(app_input.ChoiceFocus{ .row = 3 }, state.focus);
     _ = state.update(.{ .tab = .{ .hits = &hits, .filter_drawn = true, .reverse = true } });
     try std.testing.expectEqualDeep(app_input.ChoiceFocus{ .filter = 3 }, state.focus);
-    _ = state.update(.edited);
     _ = state.update(.{ .click = 5 });
     try std.testing.expectEqualDeep(app_input.ChoiceFocus{ .row = 5 }, state.focus);
     _ = state.update(.cancel);
@@ -416,28 +433,32 @@ test "Model choice state picks the typed ID only from a drawn startup filter, an
     const Case = struct { accept_typed: bool, focus: app_input.ChoiceFocus, query: []const u8, drawn: bool, pick: State.Pick, failure: bool = false };
     for ([_]Case{
         .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = true, .pick = .{ .typed = "my-model" } },
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "old-b", .drawn = true, .pick = .{ .entry = 1 } },
+        .{ .accept_typed = true, .focus = .lost, .query = "old-b", .drawn = true, .pick = .none },
         .{ .accept_typed = true, .focus = .{ .filter = null }, .query = "", .drawn = true, .pick = .refused, .failure = true },
         .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "two words", .drawn = true, .pick = .refused, .failure = true },
-        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "", .drawn = true, .pick = .{ .entry = "old-a" } },
-        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = false, .pick = .{ .entry = "old-a" } },
-        .{ .accept_typed = true, .focus = .{ .row = 1 }, .query = "my-model", .drawn = true, .pick = .{ .entry = "old-b" } },
-        .{ .accept_typed = false, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = true, .pick = .{ .entry = "old-a" } },
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "", .drawn = true, .pick = .{ .entry = 0 } },
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = false, .pick = .{ .entry = 0 } },
+        .{ .accept_typed = true, .focus = .{ .row = 1 }, .query = "my-model", .drawn = true, .pick = .{ .entry = 1 } },
+        .{ .accept_typed = false, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = true, .pick = .{ .entry = 0 } },
         .{ .accept_typed = false, .focus = .{ .filter = null }, .query = "", .drawn = true, .pick = .none },
     }) |case| {
         var state: State = .{ .active = true, .accept_typed = case.accept_typed, .focus = case.focus };
-        try std.testing.expectEqualDeep(case.pick, state.target(&Fixture.old, case.query, case.drawn));
+        const view: View = .{ .menu = &.{ .entries = &Fixture.old }, .query = case.query, .filter_drawn = case.drawn };
+        try std.testing.expectEqualDeep(case.pick, state.target(view));
         try std.testing.expectEqual(@as(?[]const u8, null), state.failure);
-        try std.testing.expectEqualDeep(case.pick, state.pick(&Fixture.old, case.query, case.drawn));
+        try std.testing.expectEqualDeep(case.pick, state.pick(view));
         try std.testing.expectEqual(case.failure, state.failure != null);
     }
 }
 
 test "Model choice state moves past an entry the filter hides, and a bind sets both match states" {
     const entries = [_]picker.Entry{ Fixture.old[0], Fixture.alpha[0], Fixture.old[1] };
+    const view: View = .{ .menu = &.{ .entries = &entries }, .query = "old", .filter_drawn = true };
     var state: State = .{ .active = true, .focus = .{ .row = 0 } };
-    _ = state.update(.{ .move = .{ .entries = &entries, .query = "old", .hits = &.{ 0, 2 }, .down = true } });
+    _ = state.update(.{ .move = .{ .view = view, .hits = &.{ 0, 2 }, .down = true } });
     try std.testing.expectEqual(@as(?usize, 2), state.focus.selected());
-    _ = state.update(.{ .move = .{ .entries = &entries, .query = "old", .hits = &.{ 0, 2 }, .down = false } });
+    _ = state.update(.{ .move = .{ .view = view, .hits = &.{ 0, 2 }, .down = false } });
     try std.testing.expectEqual(@as(?usize, 0), state.focus.selected());
 
     for ([_]Bound{ .{ .focus = null, .no_match = true }, .{ .focus = 1, .no_match = false } }) |bound| {

@@ -47,7 +47,7 @@ filter_drawn: bool = false,
 scroll: usize = 0,
 query_bytes: [catalog.max_model_bytes]u8 = undefined,
 editor: Editor = .initLocked(&.{}, .line_refusals_release),
-pasting: bool = false,
+paste_start_len: ?usize = null,
 hits: []const usize = &.{},
 hover: Hover = .{},
 kept_bytes: [catalog.max_model_bytes]u8 = undefined,
@@ -108,7 +108,7 @@ fn openWith(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, c
     self.source = null;
     self.menu = menu orelse &picker.fallback;
     self.editor = .initLocked(&self.query_bytes, .line_refusals_release);
-    self.pasting = false;
+    self.paste_start_len = null;
     self.scroll = 0;
     self.state = .opened(self.menu.entries, provider, current, accept_typed);
     self.keepFocus();
@@ -142,6 +142,10 @@ pub fn validate(self: *Self) bool {
         }
     }
     return self.state.active;
+}
+
+pub fn inPaste(self: *const Self) bool {
+    return self.paste_start_len != null;
 }
 
 pub fn takesKey(key: vaxis.Key) bool {
@@ -207,19 +211,23 @@ fn row(self: *const Self, entry: picker.Entry) ?picker.Row {
     return step.row(self.context(), entry);
 }
 
+fn view(self: *const Self, editable: bool) step.View {
+    return .{ .menu = self.menu, .query = self.editor.text(), .filter_drawn = editable };
+}
+
 fn move(self: *Self, down: bool) void {
-    _ = self.state.update(.{ .move = .{ .entries = self.menu.entries, .query = self.editor.text(), .hits = self.hits, .down = down } });
+    _ = self.state.update(.{ .move = .{ .view = self.view(self.filter_drawn), .hits = self.hits, .down = down } });
 }
 
 fn pick(self: *Self, ctx: *vxfw.EventContext) !void {
     var typed: [catalog.max_model_bytes]u8 = undefined;
-    const id = switch (self.state.pick(self.menu.entries, self.editor.text(), self.filter_drawn)) {
+    const id = switch (self.state.pick(self.view(self.filter_drawn))) {
         .none, .refused => return,
         .typed => |text| blk: {
             @memcpy(typed[0..text.len], text);
             break :blk typed[0..text.len];
         },
-        .entry => |listed| listed,
+        .entry => |at| self.menu.entries[at].id,
     };
     self.cancel();
     if (self.props.on_pick) |callback| try callback(self.props.userdata.?, ctx, id);
@@ -237,7 +245,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     try self.hover.handleEvent(ctx, input);
-    if (input == .key_press and !self.pasting and !takesKey(input.key_press)) return;
+    if (input == .key_press and !self.inPaste() and !takesKey(input.key_press)) return;
     if (input == .mouse) {
         const mouse = input.mouse;
         if (@import("widgets/pointer.zig").wheelDown(mouse.button)) |down| {
@@ -252,7 +260,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.consumeAndRedraw();
         return;
     }
-    if (input == .key_press and !self.pasting) {
+    if (input == .key_press and !self.inPaste()) {
         const key = input.key_press;
         if (@import("keypress.zig").named(key)) |name| if (@import("tui_keys.zig").focus.get(name)) |direction| {
             _ = self.state.update(.{ .tab = .{ .hits = self.hits, .filter_drawn = self.filter_drawn, .reverse = direction == .previous } });
@@ -275,21 +283,20 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     @memcpy(backup[0..self.editor.text().len], self.editor.text());
     const length = self.editor.text().len;
     const cursor = self.editor.cursor();
-    if (input == .paste_start) self.pasting = true;
+    const prior_len = if (self.state.accept_typed and self.editor.pasting()) self.paste_start_len.? else length;
+    if (input == .paste_start) self.paste_start_len = length;
     defer if (input == .paste_end) {
-        self.pasting = false;
+        self.paste_start_len = null;
     };
     var note = self.state.failure;
-    const outcome = panel_editor.event(&self.editor, input, self.pasting, &note);
+    const outcome = panel_editor.event(&self.editor, input, self.inPaste(), &note);
     _ = self.state.update(.{ .noted = note });
-    if (outcome != .submit) switch (input) {
-        .key_press, .paste_start, .paste_end => _ = self.state.update(.edited),
-        else => {},
-    };
     if (outcome == .submit) {
         try self.pick(ctx);
-    } else if (outcome == .append or outcome == .redraw) {
-        if (self.state.update(.{ .typed = .{ .entries = self.menu.entries, .query = self.editor.text() } }) == .revert) self.editor.revert(backup[0..length], cursor);
+    } else if (outcome != .refused and (!self.state.accept_typed or self.editor.takesInsertion())) {
+        if (self.editor.text().len != prior_len) {
+            if (self.state.update(.{ .typed = .{ .entries = self.menu.entries, .query = self.editor.text() } }) == .revert) self.editor.revert(backup[0..length], cursor);
+        } else if (self.editor.cursor() != cursor) _ = self.state.update(.caret);
     }
     ctx.redraw = true;
     if (!focus_left) ctx.consumeEvent();
@@ -305,7 +312,7 @@ fn drawField(raw: *anyopaque, ctx: vxfw.DrawContext, width: u16) std.mem.Allocat
     if (!self.validate()) return .{ .rows = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = ctx.max.size().width, .height = 0 }) };
     const input = if (width > 0) try self.drawInput(ctx.withConstraints(.{}, .{ .width = width, .height = 1 })) else null;
     const editable = if (input) |shown| shown.editable else false;
-    const enter = self.state.target(self.menu.entries, self.editor.text(), editable);
+    const enter = self.state.target(self.view(editable));
     const rows = try self.drawRows(ctx, enter);
     self.filter_drawn = editable;
     return .{ .rows = rows, .value = if (input) |shown| shown.surface else null };
@@ -322,9 +329,10 @@ fn drawRows(self: *Self, ctx: vxfw.DrawContext, enter: step.State.Pick) std.mem.
         }
     }.lessThan);
     var indices: std.array_list.Managed(usize) = .init(ctx.arena);
+    const anchor = enter.anchor(self.state.focus);
     var selected_row: usize = 0;
     for (places.items) |found| {
-        if (self.state.focus.selected() == found.at) selected_row = indices.items.len;
+        if (anchor == found.at) selected_row = indices.items.len;
         try indices.append(found.at);
     }
     const size: vxfw.Size = .{ .width = limit.width, .height = @intCast(@min(limit.height, indices.items.len)) };
@@ -350,7 +358,7 @@ fn drawRows(self: *Self, ctx: vxfw.DrawContext, enter: step.State.Pick) std.mem.
         const picked = self.row(entry).?;
         const facts: lit.Row = .{
             .live = .{
-                .cursor = if (enter.highlights(entry.id)) .enter else .none,
+                .cursor = if (enter == .entry and enter.entry == at) .enter else .none,
                 .hovered = self.hover.contains(targets[y]),
                 .current = picked.current,
             },

@@ -102,9 +102,6 @@ pub const ChoiceFocus = union(enum) {
     pub fn edit(self: *ChoiceFocus) void {
         self.* = .{ .filter = self.selected() };
     }
-    pub fn browse(self: *ChoiceFocus) void {
-        if (self.selected()) |at| self.* = .{ .row = at };
-    }
     pub fn tab(self: *ChoiceFocus, hits: []const usize, reverse: bool) void {
         if (hits.len == 0) return;
         const at: usize = switch (self.*) {
