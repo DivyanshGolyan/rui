@@ -160,8 +160,6 @@ const Borrowed = struct {
     wake: ?DispatchWake,
 
     fn init(b: *Borrowed, allocator: std.mem.Allocator, lane: *Lane) !void {
-        serial.lockUncancelable(lane.host.io);
-        errdefer serial.unlock(lane.host.io);
         const unit = try allocator.create(Unit);
         errdefer allocator.destroy(unit);
         unit.* = .{ .lane = lane };
@@ -179,7 +177,6 @@ const Borrowed = struct {
             wake.deinit();
         } else lane.returnedForTesting();
         b.allocator.destroy(b.unit);
-        serial.unlock(lane.host.io);
     }
 
     fn run(b: *Borrowed, request: Unit.Request) !?Unit.Result {
@@ -189,25 +186,9 @@ const Borrowed = struct {
     }
 };
 
-fn current(lane: *Lane) bool {
-    serial.lockUncancelable(lane.host.io);
-    defer serial.unlock(lane.host.io);
-    return lane.currentForTesting();
-}
-
-fn nextRetryDue(storage: *Store, now_ms: u64) ?u64 {
-    serial.lockUncancelable(storage.io);
-    defer serial.unlock(storage.io);
-    var next: ?u64 = null;
-    for (storage.lanes()) |*lane| if (lane.nextAdmittedRetry(now_ms)) |due| {
-        next = @min(due, next orelse due);
-    };
-    return next;
-}
-
 fn surveyStale(allocator: std.mem.Allocator, storage: *Store, width: usize) !void {
     for (storage.lanes()) |*lane| {
-        if (current(lane)) continue;
+        if (lane.currentForTesting()) continue;
         var borrowed: Borrowed = undefined;
         try borrowed.init(allocator, lane);
         defer borrowed.deinit();
@@ -216,6 +197,12 @@ fn surveyStale(allocator: std.mem.Allocator, storage: *Store, width: usize) !voi
 }
 
 pub fn prepareModels(allocator: std.mem.Allocator, storage: *Store, preparation: *admission.AdmissionPreparation) !void {
+    serial.lockUncancelable(storage.io);
+    defer serial.unlock(storage.io);
+    return prepare(allocator, storage, preparation);
+}
+
+fn prepare(allocator: std.mem.Allocator, storage: *Store, preparation: *admission.AdmissionPreparation) !void {
     var borrowed: Borrowed = undefined;
     try borrowed.init(allocator, storage.bindTo(&preparation.owner()));
     defer borrowed.deinit();
@@ -225,19 +212,21 @@ pub fn prepareModels(allocator: std.mem.Allocator, storage: *Store, preparation:
 pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart, preparation: *admission.AdmissionPreparation, out: []admission.AttemptAdmission) !usize {
     if (out.len == 0) return 0;
     errdefer preparation.deinit();
+    serial.lockUncancelable(storage.io);
+    defer serial.unlock(storage.io);
     var opened = false;
     errdefer if (opened) start.?.view.close();
     var step: usize = 0;
     while (true) : (step += 1) switch (preparation.next()) {
         .pressure, .floor => return if (step == 0) blk: {
-            try prepareModels(allocator, storage, preparation);
+            try prepare(allocator, storage, preparation);
             break :blk 0;
         } else 0,
-        .dropped, .measure, .freeze => try prepareModels(allocator, storage, preparation),
+        .dropped, .measure, .freeze => try prepare(allocator, storage, preparation),
         .idle => {
             const width = @min(out.len, Store.AdmissionUnit.limit);
             try surveyStale(allocator, storage, width);
-            const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else try storage.pickTurn(switch (kind) {
+            const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else storage.turnLane(switch (kind) {
                 inline else => |tag| @field(Store.TurnRequest, @tagName(tag)),
             });
             var fallback = false;
@@ -255,7 +244,7 @@ pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admissio
                 fallback = done.fallback;
                 break :admitted saved;
             };
-            if (count != 0) try storage.markTurnServed(lane);
+            if (count != 0) storage.turnServed(lane);
             if (count != 0 or (!fallback and preparation.next() == .idle)) return count;
         },
     };
@@ -288,10 +277,17 @@ pub fn admitNextModelAttempt(allocator: std.mem.Allocator, storage: *Store, faul
 }
 
 pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, active: action_domain.ActiveOperationFilter, faults: Faults, scheduled: ?*?u64) !?admission.AttemptAdmission {
+    serial.lockUncancelable(storage.io);
+    defer serial.unlock(storage.io);
     const now_ms: u64 = @intCast(std.Io.Timestamp.now(storage.io, .real).toMilliseconds());
     while (true) {
         try surveyStale(allocator, storage, 1);
-        if (scheduled) |next| next.* = nextRetryDue(storage, now_ms);
+        if (scheduled) |next| {
+            next.* = null;
+            for (storage.lanes()) |*lane| if (lane.nextAdmittedRetry(now_ms)) |due| {
+                next.* = @min(due, next.* orelse due);
+            };
+        }
         var declined = false;
         for (storage.lanes()) |*lane| {
             var borrowed: Borrowed = undefined;
