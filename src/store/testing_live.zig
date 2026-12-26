@@ -371,7 +371,8 @@ pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admissio
     errdefer preparation.deinit();
     var opened = false;
     errdefer if (opened) start.?.view.close();
-    for (0..16) |step| switch (preparation.next()) {
+    var step: usize = 0;
+    while (true) : (step += 1) switch (preparation.next()) {
         .pressure, .floor => return if (step == 0) blk: {
             try prepareModels(allocator, storage, preparation);
             break :blk 0;
@@ -402,7 +403,6 @@ pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admissio
             if (count != 0 or (!fallback and preparation.next() == .idle)) return count;
         },
     };
-    return error.AdmissionDidNotSettle;
 }
 
 pub fn admitModelAttemptStep(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart, preparation: *admission.AdmissionPreparation) !admission.AdmissionProgress {
@@ -460,7 +460,7 @@ pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, act
 }
 
 pub fn admitNextBash(allocator: std.mem.Allocator, storage: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *action_domain.ActionExecutionInput) !?action_domain.ActionAttemptAdmission {
-    for (0..16) |_| {
+    while (true) {
         try surveyStale(allocator, storage, false, capacity);
         const lane = try storage.pickTurn(.bash);
         const admitted = admitted: {
@@ -475,5 +475,4 @@ pub fn admitNextBash(allocator: std.mem.Allocator, storage: *Store, capacity: ac
         try storage.markTurnServed(lane);
         return admitted;
     }
-    return null;
 }
