@@ -546,11 +546,12 @@ class RealTablesTest(unittest.TestCase):
                         self.assertIn(gate, tree_graph().targets(row["source"]))
                         self.assertTrue(covers(gate, selected))
 
-    def test_installer_and_upgrade_inputs_run_their_fixture_in_development(self):
-        for target, patterns in (("installer-integration", INSTALLER_PATHS), ("upgrade-integration", UPGRADE_PATHS)):
-            for path in named_paths(patterns):
-                with self.subTest(target=target, path=path):
-                    self.assertIn(target, select([path], "development", AVAILABLE)["targets"])
+    def test_installer_and_upgrade_inputs_run_only_their_own_fixtures_in_development(self):
+        inputs = {"installer-integration": set(named_paths(INSTALLER_PATHS)), "upgrade-integration": set(named_paths(UPGRADE_PATHS))}
+        for path in sorted(set().union(*inputs.values())):
+            with self.subTest(path=path):
+                self.assertEqual(set(select([path], "development", AVAILABLE)["targets"]) & inputs.keys(),
+                                 {target for target, paths in inputs.items() if path in paths})
 
     def test_upgrade_check_inputs_run_the_previous_release_upgrade_on_review(self):
         for path in named_paths(UPGRADE_CHECK_PATHS):
