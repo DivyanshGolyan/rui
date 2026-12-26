@@ -1,0 +1,56 @@
+from pathlib import Path
+import tempfile
+import unittest
+
+from script_columns import check
+
+ROOT = Path(__file__).resolve().parents[2]
+CATALOG = """const stamp_columns = [_][]const u8{ "created_at" };
+const written_tables = .{
+        .{
+            .name = "gadget",
+            .columns = &.{ .{ .name = "size" }, .{ .name = "back" } },
+        },
+        .{
+            .name = "widget",
+            .columns = &.{ .{ .name = "colour" } },
+        },
+};
+"""
+STEPS = r"""pub const baseline: u32 = 7;
+pub const steps = [_]Step{
+    .{.sqlite=&.{"ALTER TABLE gadget DROP COLUMN colour","ALTER TABLE gadget DROP COLUMN back","DROP TABLE doohickey",
+        "ALTER TABLE widget RENAME TO widget_old","DROP TABLE widget_old"},
+    .mysql=&.{"SET @d=CONCAT('ALTER TABLE gadget DROP COLUMN weight',x)"},},
+};
+"""
+
+
+class ScriptColumnsTest(unittest.TestCase):
+    def test_only_sql_that_reads_what_a_step_dropped_is_found(self):
+        cases = (
+            ("direct.py", 'q = "SELECT colour FROM gadget"', ["gadget.colour"]),
+            ("mysql.py", 'q = "UPDATE gadget SET weight=1"', ["gadget.weight"]),
+            ("prefix.py", 'q = (f"SELECT g.colour "\n     f"FROM {prefix}gadget g")', ["gadget.colour"]),
+            ("heredoc.sh", "python3 - <<'E'\nrows(\"SELECT colour \"\n     \"FROM gadget\")\nE\n", ["gadget.colour"]),
+            ("elsewhere.py", 'q = "SELECT w.colour FROM gadget g JOIN widget w"', []),
+            ("readded.py", 'q = "SELECT back FROM gadget"', []),
+            ("table.py", 'q = f"DELETE FROM {db}.doohickey"', ["doohickey"]),
+            ("rebuilt.py", 'q = "SELECT * FROM widget_old"', []),
+            ("prose.py", 'q = "the gadget colour and the doohickey"', []),
+        )
+        for name, source, expected in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for path, text in (("src/store/catalog.zig", CATALOG), ("src/store/migrations.zig", STEPS),
+                                   (f"tests/{name}", source)):
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text(text)
+                self.assertEqual([line.split("SQL reads ")[1].split(",")[0] for line in check(root)], expected)
+
+    def test_the_repository_is_clean(self):
+        self.assertEqual(check(ROOT), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
