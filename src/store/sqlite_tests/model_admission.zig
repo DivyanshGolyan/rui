@@ -634,9 +634,9 @@ test "runnable discovery measures eligible ineligible and history populations in
             if (ineligible != 0) {
                 try sqlite.exec(
                     database,
-                    "INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode," ++
-                        "output_schema_content_id,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
-                        "VALUES('st0ped','/','codex','model-a',1,1,0,NULL,1,1,1000000,1000000,zeroblob(32),1000000)",
+                    "INSERT INTO session(session_ref,workspace,provider," ++
+                        "revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
+                        "VALUES('st0ped','/','codex',1,1,1000000,1000000,zeroblob(32),1000000)",
                 );
                 const insert = try std.testing.allocator.printSentinel(
                     "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
@@ -652,9 +652,9 @@ test "runnable discovery measures eligible ineligible and history populations in
             }
             const eligible_insert = try std.testing.allocator.printSentinel(
                 "WITH RECURSIVE sequence(value) AS (VALUES(0) UNION ALL SELECT value+1 FROM sequence WHERE value+1<{0}) " ++
-                    "INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode," ++
-                    "output_schema_content_id,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
-                    "SELECT printf('%06d',value),'/','codex','model-a',1,1,0,NULL,1,1,value+1,value+1,zeroblob(32),value+1 FROM sequence; " ++
+                    "INSERT INTO session(session_ref,workspace,provider," ++
+                    "revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
+                    "SELECT printf('%06d',value),'/','codex',1,1,value+1,value+1,zeroblob(32),value+1 FROM sequence; " ++
                     "WITH RECURSIVE sequence(value) AS (VALUES(0) UNION ALL SELECT value+1 FROM sequence WHERE value+1<{0}) " ++
                     "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admitted_at,source_kind) " ++
                     "SELECT {1}+value,printf('%06d',value),printf('eligible-%d',value),NULL,1,1,1 FROM sequence",
@@ -663,7 +663,7 @@ test "runnable discovery measures eligible ineligible and history populations in
             );
             defer std.testing.allocator.free(eligible_insert);
             try sqlite.exec(database, eligible_insert);
-            try store_testing.fixtureRevisions(database);
+            try store_testing.fixtureRevisions(database, "model-a", "1");
             if (history != 0) {
                 const history_insert = try std.testing.allocator.printSentinel(
                     "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
