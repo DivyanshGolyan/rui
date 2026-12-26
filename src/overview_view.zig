@@ -3591,7 +3591,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
     try commitRoster(gpa, state, answer.delta);
     try readListing(state);
     _ = state.walked(.{ .answered = answer.since }, effects);
-    if (answer.delta != .not_modified) state.releaseRows(gpa);
+    state.releaseRows(gpa);
     const held = state.holdsHost();
     state.upgrade.reobserved();
     if (held != state.holdsHost()) state.presentation_revision +%= 1;
@@ -8571,13 +8571,17 @@ test "SUI-130 Active roster walks commit one complete listing at a time" {
     try activeRosterFullFallback();
 }
 
-test "a shrinking and regrowing roster keeps the selected chat and updates it without allocating" {
-    var rows: [20 * max_page_rows]Listed = undefined;
-    for (&rows, 0..) |*row, i| {
+fn fillRoster(rows: []Listed) !void {
+    for (rows, 0..) |*row, i| {
         var ref: Reference = undefined;
         _ = try std.fmt.bufPrint(&ref, "r{d:0>5}", .{i});
         row.* = session(&ref, .{ .idle = ago(i + 1) }, .{});
     }
+}
+
+test "a shrinking and regrowing roster keeps the selected chat and updates it without allocating" {
+    var rows: [20 * max_page_rows]Listed = undefined;
+    try fillRoster(&rows);
     var state = try opened(&rows);
     defer testRelease(&state);
     const picked = rows[1].reference;
@@ -8587,6 +8591,7 @@ test "a shrinking and regrowing roster keeps the selected chat and updates it wi
     for ([_]usize{ 2, rows.len, 2 }, 0..) |count, i| {
         _ = try refresh(&state, .full, testToken(2 * i + 2), rows[0..count]);
         try std.testing.expectEqual(count, state.order.items.len);
+        try std.testing.expectEqual(count > small_rows, state.rows.capacity > small_rows);
         try expectSelected(&state, &picked);
         try std.testing.expectEqual(count == rows.len, state.find(rows[rows.len - 1].reference) != null);
 
@@ -8600,6 +8605,33 @@ test "a shrinking and regrowing roster keeps the selected chat and updates it wi
         try std.testing.expect(state.find(picked).?.state == .working);
         try expectSelected(&state, &picked);
     }
+}
+
+test "an unchanged roster poll releases the large buffers after leaving an archived conversation" {
+    const remaining = small_rows / 2;
+    var rows: [small_rows + 1]Listed = undefined;
+    try fillRoster(&rows);
+    var state = try opened(&rows);
+    defer testRelease(&state);
+    const archived = rows[remaining].reference;
+    _ = try step(&state, .{ .conversation = archived });
+    for (rows[remaining..], 1..) |*row, i| {
+        row.archive_state = .archived;
+        row.archive_seq = i;
+    }
+    _ = try refresh(&state, .changed, testToken(2), rows[remaining..]);
+    try std.testing.expectEqual(remaining, state.order.items.len);
+    try std.testing.expect(state.find(archived) != null);
+    try std.testing.expectEqual(remaining + 1, state.rows.items.len);
+    try std.testing.expect(state.rows.capacity > small_rows);
+    _ = try step(&state, .{ .conversation = rows[0].reference });
+    try std.testing.expect(state.find(archived) == null);
+    _ = try refresh(&state, .not_modified, testToken(2), &.{});
+    try std.testing.expectEqual(small_rows, state.rows.capacity);
+    try std.testing.expectEqual(small_rows, state.walk.pending.capacity);
+    try std.testing.expect(state.rowStorage().expanded == null);
+    try std.testing.expectEqual(remaining, state.rows.items.len);
+    try std.testing.expect(state.find(rows[0].reference) != null);
 }
 
 test "the roster walk owner decides every phase and freshness against every event" {
