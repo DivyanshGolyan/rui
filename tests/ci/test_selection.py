@@ -756,7 +756,7 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual(set(self.select(graph, "made/gate")["targets"]), {gate} | separate)
 
     def test_the_native_and_store_roots_together_are_one_gate_that_starts_the_store_server(self):
-        rule = (("src/store/live.zig",), ("test-store",), (), "A made-up server", frozenset({"test", "test-store"}))
+        rule = (("src/store/live.zig",), ("test-store", "test-logic"), (), "A made-up server", frozenset({"test", "test-store"}))
         graph = self.graph({"src/owned.zig": "", "src/store/live.zig": ""}, live_rules=(rule,),
                            unit_roots={"test-native": ("src/owned.zig",), "test-store": ("src/store/live.zig",)})
         for phase in ("development", "review"):
@@ -844,6 +844,7 @@ class SelectionTest(unittest.TestCase):
             for phase in ("development", "review"):
                 with self.subTest(path=path, phase=phase):
                     self.assertEqual(self.select(graph, path, phase=phase)["typecheck_macos"], expected)
+                    self.assertTrue(self.select(graph, path, "made.zig", phase=phase)["typecheck_macos"])
 
     def test_qualification_code_is_checked_cheaply_and_its_evidence_selects_nothing(self):
         graph = self.graph({})
