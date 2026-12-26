@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 from contextlib import redirect_stdout
@@ -6,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 from unittest.mock import patch
@@ -16,6 +18,7 @@ import host_process
 import live_engines
 import live_engine_step
 import mysql_server
+from qualification import shards
 
 ENGINE_NAME = re.compile(r"\bRUI_TEST_MYSQL_[A-Z_]+|\bRUI_TEST_REQUIRE_ENGINES\b")
 
@@ -72,6 +75,46 @@ class LauncherTest(unittest.TestCase):
             kept = dict(os.environ)
         self.assertEqual({name: kept.get(name) for name in environ}, environ)
         self.assertNotIn("RUI_UNRELATED", kept)
+
+
+class ManualQualificationTest(unittest.TestCase):
+    def setUp(self):
+        workflow = (ROOT / ".github/workflows/qualify-macos.yml").read_text()
+        self.steps = workflow.split("\n  qualify:\n", 1)[1].split("\n      - ")
+        self.gates, = (step for step in self.steps if "id: gates\n" in step)
+
+    def test_manual_rows_select_live_setup_and_dialect_verification_independently(self):
+        start, = (step for step in self.steps if "uses: ./.github/actions/linux-live-engines" in step)
+        wait, = (step for step in self.steps if "mysql_server.py wait" in step)
+        self.assertIn("mysql: 'true'", start)
+        for step in (start, wait):
+            self.assertIn("if: ${{ matrix.live_mysql }}", step)
+        self.assertLess(self.steps.index(start), self.steps.index(wait))
+        self.assertLess(self.steps.index(wait), self.steps.index(self.gates))
+        self.assertIn("MYSQL_DIALECT: ${{ matrix.mysql_dialect }}", self.gates)
+
+    def test_successful_execution_needs_a_joined_record_only_for_dialect_rows(self):
+        execution, callers, fixture = shards(["check-full", "host-status-integration"],
+                                             mysql_suites={"host-status-integration"})["include"]
+        mac, = shards(["check-full"], "macos")["include"]
+        script = textwrap.dedent(self.gates.split("run: |\n", 1)[1])
+        cases = ((execution, "", 1), (execution, "prepares=3 migrations=1 conformance=0", 1),
+                 (execution, "prepares=3 migrations=1 conformance=1", 0),
+                 (callers, "", 0), (fixture, "", 0), (mac, "", 0))
+        for row, counts, expected in cases:
+            with self.subTest(row=row, counts=counts), tempfile.TemporaryDirectory() as directory:
+                zig = Path(directory, "zig")
+                zig.write_text('#!/bin/sh\nif [ -n "$COUNTS" ]; then echo "$COUNTS" > "$JOINED"; fi\n')
+                zig.chmod(0o755)
+                record = str(Path(directory, "record"))
+                env = dict(PATH=directory + os.pathsep + os.environ["PATH"], EVIDENCE=directory, RUNNER_TEMP=directory,
+                           GITHUB_STEP_SUMMARY=str(Path(directory, "summary")), TARGETS=json.dumps(row["targets"]),
+                           PART=row["part"], MYSQL_DIALECT=json.dumps(row["mysql_dialect"]),
+                           RUI_TEST_MYSQL_RECORD=record, JOINED=live_engines.accepted(record), COUNTS=counts)
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if counts:
+                    self.assertIn(counts, Path(directory, "gates.log").read_text())
 
 
 class LeaseTest(unittest.TestCase):
