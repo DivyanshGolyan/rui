@@ -2401,7 +2401,11 @@ fn requireInteractiveTerminal(init: std.process.Init, purpose: []const u8) !void
 fn newSession(init: std.process.Init, args: []const []const u8) !void {
     const options = try NewSessionOptions.parse(args) orelse return std.Io.File.stdout().writeStreamingAll(init.io, usage_text);
     try requireInteractiveTerminal(init, "to open the overview");
-    if (try RelaunchStartup.read(init, options.store)) |restored| {
+    const restoration = RelaunchStartup.read(init, options.store) catch |err| {
+        stderr.diagnosticBytes("rui: Could not restore the open Session and drafts after relaunch.\n");
+        return reportedFailure(err);
+    };
+    if (restoration) |restored| {
         defer restored.handoff.deinit();
         return openExistingOverview(init, restored.paths.selector(), if (restored.handoff.value.open) |id| id[0..protocol.session_id_bytes].* else null, .{
             .store = restored.paths.selector(),
@@ -2455,18 +2459,84 @@ const RelaunchStartup = struct {
     handoff: std.json.Parsed(@import("relaunch_handoff.zig").Payload),
 
     fn read(init: std.process.Init, explicit_store: ?[]const u8) !?RelaunchStartup {
-        const named = init.environ_map.get("RUI_RELAUNCH") orelse return null;
-        if (named.len == 0) return null;
-        const home = init.environ_map.get("HOME") orelse return null;
         const handoff = @import("relaunch_handoff.zig");
+        if (!handoff.pending(init.environ_map)) return null;
+        const home = init.environ_map.get("HOME") orelse return null;
         const destination = explicit_store orelse {
-            if (handoff.read(init, home, "")) |value| value.deinit();
+            if (try handoff.read(init, home, "")) |value| value.deinit();
             return null;
         };
         const paths = try preflightExistingOverview(init.io, destination);
-        return .{ .paths = paths, .handoff = handoff.read(init, home, paths.selector()) orelse return null };
+        return .{ .paths = paths, .handoff = try handoff.read(init, home, paths.selector()) orelse return null };
     }
 };
+
+test "relaunch startup consumes drafts once and reports failures to restore them" {
+    const Fault = struct {
+        fn read(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+            return error.InputOutput;
+        }
+
+        fn stat(_: ?*anyopaque, _: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            return error.SystemResources;
+        }
+    };
+    const handoff = @import("relaunch_handoff.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+    var init: std.process.Init = undefined;
+    init.gpa = gpa;
+    init.io = io;
+    init.environ_map = &environment;
+    const store = try std.fs.path.join(gpa, &.{ home, "store" });
+    defer gpa.free(store);
+    var lease = try platform.StoreLease.acquire(io, store);
+    lease.release();
+    const payload: handoff.Payload = .{
+        .v = 1,
+        .store = store,
+        .open = "aaaaaa",
+        .overview = .{ .bytes = "", .cursor = 0 },
+        .drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "draft", .cursor = 2 } }},
+        .line = "",
+    };
+    const bytes = try handoff.encode(gpa, payload);
+    defer gpa.free(bytes);
+    for (std.enums.values(enum { restore, allocation, read, stat })) |mode| {
+        const path = try handoff.writeEncoded(init, home, bytes);
+        defer gpa.free(path);
+        try environment.put("RUI_RELAUNCH", path);
+        var startup = init;
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        var table = io.vtable.*;
+        startup.io.vtable = &table;
+        switch (mode) {
+            .restore => {},
+            .allocation => startup.gpa = failing.allocator(),
+            .read => table.fileReadPositional = Fault.read,
+            .stat => table.fileStat = Fault.stat,
+        }
+        const result = RelaunchStartup.read(startup, store);
+        defer if (result) |restored| {
+            if (restored) |value| value.handoff.deinit();
+        } else |_| {};
+        try std.testing.expectEqualStrings("", environment.get("RUI_RELAUNCH").?);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
+        switch (mode) {
+            .restore => try std.testing.expectEqualDeep(payload, (try result).?.handoff.value),
+            .allocation => try std.testing.expectError(error.OutOfMemory, result),
+            .read => try std.testing.expectError(error.InputOutput, result),
+            .stat => try std.testing.expectError(error.SystemResources, result),
+        }
+    }
+}
 
 fn relaunchArguments(executable: []const u8, store: []const u8, selectors: new_session_selection.Intent, buffer: *[7][]const u8) []const []const u8 {
     buffer[0] = executable;

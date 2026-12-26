@@ -254,50 +254,82 @@ pub fn writeEncoded(init: std.process.Init, home: []const u8, bytes: []const u8)
     });
     defer file.close(init.io);
     errdefer _ = discardAt(init, directory, name, path);
-    try validateFile(init.io, file);
+    try validateFile(file);
     try file.writeStreamingAll(init.io, bytes);
     return path;
 }
 
-pub fn read(init: std.process.Init, home: []const u8, store: []const u8) ?std.json.Parsed(Payload) {
-    const slot = init.environ_map.getPtr("RUI_RELAUNCH") orelse return null;
+fn pendingSlot(environment: *std.process.Environ.Map) ?*[]const u8 {
+    const slot = environment.getPtr("RUI_RELAUNCH") orelse return null;
+    return if (slot.*.len == 0) null else slot;
+}
+
+pub fn pending(environment: *std.process.Environ.Map) bool {
+    return pendingSlot(environment) != null;
+}
+
+pub fn read(init: std.process.Init, home: []const u8, store: []const u8) !?std.json.Parsed(Payload) {
+    const slot = pendingSlot(init.environ_map) orelse return null;
     const path = slot.*;
     slot.* = "";
     defer init.environ_map.allocator.free(path);
-    if (path.len == 0) return null;
-    return readFile(init, home, path, store) catch null;
-}
-
-fn readFile(init: std.process.Init, home: []const u8, path: []const u8, store: []const u8) !std.json.Parsed(Payload) {
-    const name = try handoffName(home, path);
-    var directory = try openDirectory(init.io, home, false);
+    const name = handoffName(home, path) catch return null;
+    var directory = openDirectory(init.io, home, false) catch |err| switch (err) {
+        error.InvalidHandoffHome, error.InsecureHandoffDirectory, error.HandoffNotOwned => return null,
+        error.FileNotFound, error.NotDir, error.SymLinkLoop, error.NameTooLong, error.BadPathName => return null,
+        else => return err,
+    };
     defer directory.close(init.io);
-    const fd = std.posix.openat(directory.handle, name, .{
+    const filename = try std.posix.toPosixPath(name);
+    const fd = std.posix.openatZ(directory.handle, &filename, .{
         .ACCMODE = .RDONLY,
         .NONBLOCK = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
     }, 0) catch |err| {
-        _ = discardAt(init, directory, name, path);
+        defer _ = discardAt(init, directory, name, path);
+        switch (err) {
+            error.FileNotFound, error.SymLinkLoop, error.IsDir, error.NoDevice => return null,
+            error.AccessDenied, error.PermissionDenied => {
+                var stat: c.struct_stat = undefined;
+                if (c.fstatat(directory.handle, &filename, &stat, c.AT_SYMLINK_NOFOLLOW) == 0)
+                    validatePrivateFile(stat) catch return null;
+            },
+            else => {},
+        }
         return err;
     };
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(init.io);
-    validateFile(init.io, file) catch |err| {
+    validateFile(file) catch |err| {
         _ = discardAt(init, directory, name, path);
-        return err;
+        return switch (err) {
+            error.InsecureHandoffFile, error.HandoffNotOwned => null,
+            else => err,
+        };
     };
     if (!discardAt(init, directory, name, path)) return error.HandoffCleanupFailed;
     const stat = try file.stat(init.io);
-    if (stat.size > max_encoded_bytes) return error.HandoffTooLarge;
+    if (stat.size > max_encoded_bytes) return null;
     var buffer: [1024]u8 = undefined;
     var file_reader = file.reader(init.io, &.{});
     var limited = file_reader.interface.limited(.limited64(stat.size), &buffer);
     var source = std.json.Reader.init(init.gpa, &limited.interface);
     defer source.deinit();
-    const parsed = try parse(init.gpa, &source, store);
+    const parsed = parse(init.gpa, &source, store) catch |err| switch (err) {
+        error.ReadFailed => return file_reader.err orelse err,
+        error.OutOfMemory => return err,
+        error.SyntaxError, error.EndOfStream, error.UnexpectedEndOfInput, error.UnexpectedToken => return null,
+        error.InvalidCharacter, error.InvalidNumber, error.InvalidEnumTag, error.Overflow => return null,
+        error.ValueTooLong, error.LengthMismatch, error.DuplicateField, error.UnknownField, error.MissingField => return null,
+        error.UnsupportedHandoffVersion, error.HandoffStoreMismatch, error.InvalidHandoffSession, error.InvalidHandoffLine => return null,
+        error.InvalidHandoffDraft, error.DuplicateHandoffDraft, error.HandoffTooLarge => return null,
+    };
     errdefer parsed.deinit();
-    if ((try file.stat(init.io)).size != stat.size) return error.HandoffChanged;
+    if ((try file.stat(init.io)).size != stat.size) {
+        parsed.deinit();
+        return null;
+    }
     return parsed;
 }
 
@@ -378,25 +410,38 @@ fn openDirectory(io: std.Io, home: []const u8, create: bool) !std.Io.Dir {
         error.PathAlreadyExists => {},
         else => return err,
     };
-    const directory = try parent.openDir(io, directory_name, .{ .follow_symlinks = false });
+    const directory = parent.openDir(io, directory_name, .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.AccessDenied or err == error.PermissionDenied) {
+            var stat: c.struct_stat = undefined;
+            if (c.fstatat(parent.handle, directory_name, &stat, c.AT_SYMLINK_NOFOLLOW) == 0)
+                try validatePrivateDirectory(stat);
+        }
+        return err;
+    };
     errdefer directory.close(io);
-    const stat = try directory.stat(io);
-    if (stat.kind != .directory or stat.permissions.toMode() & 0o777 != 0o700)
-        return error.InsecureHandoffDirectory;
-    try validateOwner(directory.handle);
+    try validatePrivateDirectory(try descriptorStat(directory.handle));
     return directory;
 }
 
-fn validateFile(io: std.Io, file: std.Io.File) !void {
-    const stat = try file.stat(io);
-    if (stat.kind != .file or stat.permissions.toMode() & 0o777 != 0o600 or stat.nlink != 1)
-        return error.InsecureHandoffFile;
-    try validateOwner(file.handle);
+fn validatePrivateDirectory(stat: c.struct_stat) error{ InsecureHandoffDirectory, HandoffNotOwned }!void {
+    if (stat.st_mode & c.S_IFMT != c.S_IFDIR or stat.st_mode & 0o777 != 0o700)
+        return error.InsecureHandoffDirectory;
+    if (stat.st_uid != c.geteuid()) return error.HandoffNotOwned;
 }
 
-fn validateOwner(handle: anytype) !void {
+fn descriptorStat(handle: std.posix.fd_t) !c.struct_stat {
     var stat: c.struct_stat = undefined;
     if (c.fstat(handle, &stat) != 0) return error.HandoffStatFailed;
+    return stat;
+}
+
+fn validateFile(file: std.Io.File) !void {
+    try validatePrivateFile(try descriptorStat(file.handle));
+}
+
+fn validatePrivateFile(stat: c.struct_stat) error{ InsecureHandoffFile, HandoffNotOwned }!void {
+    if (stat.st_mode & c.S_IFMT != c.S_IFREG or stat.st_mode & 0o777 != 0o600 or stat.st_nlink != 1)
+        return error.InsecureHandoffFile;
     if (stat.st_uid != c.geteuid()) return error.HandoffNotOwned;
 }
 
@@ -578,11 +623,11 @@ test "handoff private files round trip consume once and delete" {
     try std.testing.expectEqual(@as(u32, 0o700), directory_stat.permissions.toMode() & 0o777);
     try std.testing.expectEqual(@as(u32, 0o600), file_stat.permissions.toMode() & 0o777);
     try fixture.environment.put("RUI_RELAUNCH", path);
-    const parsed = read(fixture.init(), fixture.home, "/store").?;
+    const parsed = (try read(fixture.init(), fixture.home, "/store")).?;
     defer parsed.deinit();
     try std.testing.expectEqualDeep(empty_payload, parsed.value);
     try std.testing.expectEqualStrings("", fixture.environment.get("RUI_RELAUNCH").?);
-    try std.testing.expect(read(fixture.init(), fixture.home, "/store") == null);
+    try std.testing.expect(try read(fixture.init(), fixture.home, "/store") == null);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
 }
 
@@ -591,7 +636,7 @@ test "handoff ignores malformed missing mismatched and insecure files once" {
     const gpa = std.testing.allocator;
     var fixture = try Fixture.create();
     defer fixture.deinit();
-    try std.testing.expect(read(fixture.init(), fixture.home, "/store") == null);
+    try std.testing.expect(try read(fixture.init(), fixture.home, "/store") == null);
     const encoded = try encode(gpa, empty_payload);
     defer gpa.free(encoded);
     for (0..5) |case| {
@@ -600,10 +645,39 @@ test "handoff ignores malformed missing mismatched and insecure files once" {
         if (case == 1) try std.Io.Dir.cwd().deleteFile(io, path);
         if (case == 3 or case == 4) try std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(if (case == 3) 0o644 else 0), .{});
         try fixture.environment.put("RUI_RELAUNCH", path);
-        try std.testing.expect(read(fixture.init(), fixture.home, if (case == 2) "/other" else "/store") == null);
+        try std.testing.expect(try read(fixture.init(), fixture.home, if (case == 2) "/other" else "/store") == null);
         try std.testing.expectEqualStrings("", fixture.environment.get("RUI_RELAUNCH").?);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
     }
+}
+
+test "handoff denied directory open fails only for a private directory" {
+    const Denied = struct {
+        fn openDir(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+            if (std.mem.eql(u8, path, directory_name)) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+    };
+    var fixture = try Fixture.create();
+    defer fixture.deinit();
+    const bytes = try encode(std.testing.allocator, empty_payload);
+    defer std.testing.allocator.free(bytes);
+    const path = try writeEncoded(fixture.init(), fixture.home, bytes);
+    defer std.testing.allocator.free(path);
+    var init = fixture.init();
+    var table = init.io.vtable.*;
+    table.dirOpenDir = Denied.openDir;
+    init.io.vtable = &table;
+    try fixture.environment.put("RUI_RELAUNCH", path);
+    try std.testing.expectError(error.AccessDenied, read(init, fixture.home, "/store"));
+    try std.testing.expect(!pending(&fixture.environment));
+
+    try fixture.environment.put("RUI_RELAUNCH", path);
+    try fixture.tmp.dir.setFilePermissions(std.testing.io, directory_name, .fromMode(0), .{});
+    const insecure = read(init, fixture.home, "/store");
+    try fixture.tmp.dir.setFilePermissions(std.testing.io, directory_name, .fromMode(0o700), .{});
+    try std.testing.expect(try insecure == null);
+    try std.testing.expect(!pending(&fixture.environment));
 }
 
 test "handoff refuses nonprivate directories and never follows symlinks" {
@@ -622,12 +696,12 @@ test "handoff refuses nonprivate directories and never follows symlinks" {
     defer gpa.free(relative);
     try fixture.tmp.dir.symLink(io, "../target", relative, .{});
     try fixture.environment.put("RUI_RELAUNCH", path);
-    try std.testing.expect(read(fixture.init(), fixture.home, "/store") == null);
+    try std.testing.expect(try read(fixture.init(), fixture.home, "/store") == null);
     _ = try fixture.tmp.dir.statFile(io, "target", .{});
     const outside = try std.fs.path.join(gpa, &.{ fixture.home, "target" });
     defer gpa.free(outside);
     try fixture.environment.put("RUI_RELAUNCH", outside);
-    try std.testing.expect(read(fixture.init(), fixture.home, "/store") == null);
+    try std.testing.expect(try read(fixture.init(), fixture.home, "/store") == null);
     _ = try fixture.tmp.dir.statFile(io, "target", .{});
     try fixture.tmp.dir.setFilePermissions(io, directory_name, .fromMode(0o755), .{});
     try std.testing.expectError(error.InsecureHandoffDirectory, writeEncoded(fixture.init(), fixture.home, encoded));
@@ -678,7 +752,7 @@ test "handoff descriptor checks reject wrong owner when privileged" {
     defer file.close(io);
     try file.setOwner(io, 1, null);
     try fixture.environment.put("RUI_RELAUNCH", path);
-    try std.testing.expect(read(fixture.init(), fixture.home, "/store") == null);
+    try std.testing.expect(try read(fixture.init(), fixture.home, "/store") == null);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
     var directory = try fixture.tmp.dir.openDir(io, directory_name, .{ .iterate = true });
     defer directory.close(io);
