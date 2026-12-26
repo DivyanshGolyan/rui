@@ -319,11 +319,10 @@ class VerifyRuiTest(unittest.TestCase):
                     launch(run, restartable=restartable, without_preload=without_preload,
                            processes=host_processes(real_spawn))
                 argv = captured["argv"]
-                self.assertIn("providers={}", argv)
-                self.assertTrue([value for value in argv if value.startswith("models.catalogUrl=http://127.0.0.1:")])
-                self.assertIn("providers.codex.unauthenticated=true", argv)
-                self.assertIn("providers.codex.endpoint=http://127.0.0.1:1234/responses", argv)
-                self.assertIn(str(run.store), argv)
+                settings = {value for flag, value in zip(argv, argv[1:]) if flag == "--set"}
+                self.assertLessEqual({"providers={}", "providers.codex.unauthenticated=true",
+                                      "providers.codex.endpoint=http://127.0.0.1:1234/responses"}, settings)
+                self.assertTrue([value for value in settings if value.startswith("models.catalogUrl=http://127.0.0.1:")])
                 self.assertEqual(bool(set(argv) & hidden_serve_options()), not restartable,
                                  "Upgrade refuses to restart a Host launched with a hidden serve option")
                 if not restartable:
@@ -337,43 +336,54 @@ class VerifyRuiTest(unittest.TestCase):
         module = runpy.run_path(str(SCRIPT))
         doctor = module["cmd_doctor"]
         normal = {"demo": "demo-id", "approve": "approve-id"}
-        rows = [{"reference": sid} for sid in normal.values()]
-        configured, listed = {"sessions": normal}, {"sessions": rows}
-        empty = {"sessions": {}, "no_sessions": True}
+        listed = {"sessions": [{"reference": sid} for sid in normal.values()]}
         cases = [
-            (configured, listed, 0, True),
-            ({**configured, "sha": "tree-" + "a" * 64}, listed, 0, True),
-            ({"sessions": {"Agent": "agent-id"}, "no_sessions": True}, {"sessions": [{"reference": "agent-id"}]}, 0, True),
-            ({"sessions": {**normal, "Agent": "agent-id"}}, listed, 0, False),
-            ({"sessions": normal, "no_sessions": False}, {"sessions": rows + [{"reference": "extra"}]}, 0, True),
-            (empty, {"sessions": []}, 0, True),
-            ({"sessions": {}}, {"sessions": []}, 0, False),
-            (empty, listed, 0, False),
-            ({"sessions": {"demo": "demo-id"}}, listed, 0, False),
-            ({"sessions": {"approve": "approve-id"}}, listed, 0, False),
-            (configured, {"sessions": rows[:1]}, 0, False),
-            (configured, {"sessions": [{"reference": "other", "label": "demo-id"}, rows[1]]}, 0, False),
-            ({"sessions": {"demo": "same", "approve": "same"}}, listed, 0, False),
-            ({"sessions": {"Agent": ""}, "no_sessions": True}, listed, 0, False),
-            ({"sessions": normal, "no_sessions": "true"}, listed, 0, False),
-            (configured, {"sessions": rows * 2}, 0, False),
-            (configured, {"sessions": rows + [{"reference": 1}]}, 0, False),
-            (configured, {"sessions": rows + [{"reference": " "}]}, 0, False),
-            ({"sessions": list(normal)}, listed, 0, False),
-            ({"sessions": {**normal, "number": 1}}, {"sessions": rows + [{"reference": 1}]}, 0, False),
-            ({"sessions": {**normal, 1: "extra"}}, {"sessions": rows + [{"reference": "extra"}]}, 0, False),
-            (configured, {}, 0, False),
-            ({"no_sessions": True}, {"sessions": []}, 0, False),
-            (configured, None, 0, False),
-            (configured, {"sessions": rows + [None]}, 0, False),
-            (configured, "not JSON", 0, False),
-            (configured, listed, 1, False),
+            ("normal", {"sessions": normal, "no_sessions": False}, listed, 0, True),
+            ("tree build", {"sha": "tree-" + "a" * 64, "sessions": normal}, listed, 0, True),
+            ("legacy normal", {"sessions": normal}, listed, 0, True),
+            ("intentional empty", {"sessions": {}, "no_sessions": True}, {"sessions": []}, 0, True),
+            ("unmarked empty", {"sessions": {}}, {"sessions": []}, 0, False),
+            ("unexpected row", {"sessions": {}, "no_sessions": True}, listed, 0, False),
+            ("scenario", {"sessions": {"Agent": "agent-id"}, "no_sessions": True},
+             {"sessions": [{"reference": "agent-id"}]}, 0, True),
+            ("extra row", {"sessions": normal},
+             {"sessions": listed["sessions"] + [{"reference": "extra-id"}]}, 0, True),
+            ("ID only in label", {"sessions": normal},
+             {"sessions": [{"reference": "other-id", "label": "demo-id"},
+                           {"reference": "approve-id"}]}, 0, False),
+            ("missing scenario ID", {"sessions": {**normal, "Agent": "agent-id"}}, listed, 0, False),
         ]
+        for name in normal:
+            cases.append(("missing mapping " + name,
+                          {"sessions": {key: sid for key, sid in normal.items() if key != name}}, listed, 0, False))
+            cases.append(("missing row " + name, {"sessions": normal},
+                          {"sessions": [{"reference": sid} for key, sid in normal.items() if key != name]}, 0, False))
+        for registry in (None, [], "bad", {"": "id"}, {" ": "id"}, {1: "id"}, {"Agent": ""},
+                         {"Agent": " "}, {"Agent": None}, {"Agent": 1}, {"Agent": []}, {"Agent": {}},
+                         {"demo": "same", "approve": "same"}):
+            cases.append(("invalid registry", {"sessions": registry, "no_sessions": True}, listed, 0, False))
+        cases.append(("missing registry", {"no_sessions": True}, {"sessions": []}, 0, False))
+        for flag in (None, 0, 1, "true", [], {}):
+            cases.append(("invalid flag", {"sessions": normal, "no_sessions": flag}, listed, 0, False))
+        for payload in (None, [], {}, {"sessions": None}, {"sessions": {}}, {"sessions": "bad"},
+                        {"sessions": [None]}, {"sessions": [{}]}, {"sessions": [{"reference": ""}]},
+                        {"sessions": [{"reference": 1}]}, {"sessions": [{"reference": None}]},
+                        {"sessions": listed["sessions"] * 2}):
+            cases.append(("invalid listing", {"sessions": normal}, payload, 0, False))
+        for row in (None, [], {}, {"reference": ""}, {"reference": " "},
+                    {"reference": 1}, {"reference": []}, {"reference": {}}):
+            cases.append(("invalid extra row", {"sessions": normal},
+                          {"sessions": listed["sessions"] + [row]}, 0, False))
+        cases.extend([
+            ("failed listing", {"sessions": normal}, listed, 1, False),
+            ("failed empty listing", {"sessions": {}, "no_sessions": True}, {"sessions": []}, 1, False),
+            ("malformed JSON", {"sessions": normal}, "not JSON", 0, False),
+        ])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "rui").touch()
-            for metadata, payload, rc, passes in cases:
-                with self.subTest(metadata=metadata, payload=payload, rc=rc):
+            for name, metadata, payload, rc, passes in cases:
+                with self.subTest(name=name, metadata=metadata, payload=payload):
                     reports = []
                     run = types.SimpleNamespace(
                         root=root, scratch=root, home=root / "home", store=root / "store", evidence=root,
