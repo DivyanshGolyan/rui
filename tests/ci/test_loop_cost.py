@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import os
 import ssl
@@ -8,7 +9,6 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import loop_cost
 
@@ -254,6 +254,20 @@ class HostMemoryTest(unittest.TestCase):
         self.assertIsInstance(failed.exception.__cause__, FileNotFoundError)
 
 
+@contextlib.contextmanager
+def interrupt_at(function, event):
+    def interrupt(frame, kind, arg):
+        if kind == event and frame.f_code is function.__code__:
+            raise KeyboardInterrupt(f"{function.__name__} interrupted")
+
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(interrupt)
+        yield
+    finally:
+        sys.setprofile(previous)
+
+
 class MeasurementWorkersTest(unittest.TestCase):
     def test_steady_window_requires_both_snapshots_and_keeps_the_failed_read(self):
         begun = {"begin_ns": 0, "end_ns": 0}
@@ -310,19 +324,12 @@ class MeasurementWorkersTest(unittest.TestCase):
         self.assertFalse(readings[0].is_alive())
 
     def test_interrupted_launch_cancels_the_pending_window_before_return(self):
-        launch = threading.Thread.start
-        threads = []
+        before = set(threading.enumerate())
         readings = []
-
-        def interrupt(thread):
-            launch(thread)
-            threads.append(thread)
-            raise KeyboardInterrupt("interrupted launch")
-
         pending = time.monotonic_ns() + 5 * loop_cost.NS
-        with patch.object(threading.Thread, "start", interrupt), self.assertRaisesRegex(KeyboardInterrupt, "interrupted launch"):
+        with self.assertRaisesRegex(KeyboardInterrupt, "start interrupted"), interrupt_at(threading.Thread.start, "return"):
             loop_cost.sample_window({"begin_ns": pending, "end_ns": pending}, lambda: readings.append(1), str)
-        self.assertFalse(threads[0].is_alive())
+        self.assertEqual(set(threading.enumerate()) - before, set())
         self.assertEqual(readings, [])
 
     def test_failed_stop_closes_both_readers_while_the_writer_is_alive(self):
@@ -334,10 +341,11 @@ class MeasurementWorkersTest(unittest.TestCase):
         rescue = threading.Timer(5, child.kill)
         self.addCleanup(rescue.cancel)
         rescue.start()
-        with patch.object(child, "kill", side_effect=KeyboardInterrupt("kill interrupted")):
-            with self.assertRaisesRegex(KeyboardInterrupt, "kill interrupted"):
-                with loop_cost.serving_host(child, root):
-                    pass
+        before = set(threading.enumerate())
+        with self.assertRaisesRegex(KeyboardInterrupt, "kill interrupted"), interrupt_at(subprocess.Popen.kill, "call"):
+            with loop_cost.serving_host(child, root):
+                pass
+        self.assertEqual(set(threading.enumerate()) - before, set())
         self.assertIsNone(child.poll())
         self.assertTrue(stdout.closed and stderr.closed)
 
