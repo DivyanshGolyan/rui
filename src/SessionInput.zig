@@ -846,6 +846,56 @@ test "a typed draft is stashed when browsing starts, and Down past the newest me
     try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
 }
 
+test "recall preserves whether Enter sends the original draft or refuses it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "newest", 0);
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6 };
+    const gpa = std.testing.allocator;
+    const full = try gpa.alloc(u8, capacity);
+    defer gpa.free(full);
+    @memset(full, 'x');
+    const Exit = enum { down, send, leave };
+    for (std.enums.values(Exit)) |exit| {
+        for ([_]?keymap.Refusal{ null, .invalid, .overflow }) |refusal| {
+            errdefer std.debug.print("exit={s} refusal={any}\n", .{ @tagName(exit), refusal });
+            var input: Self = undefined;
+            input.init();
+            defer input.deinit();
+            const prefix = if (refusal == .overflow) full else "abc";
+            _ = input.append(prefix);
+            if (refusal) |why| _ = input.typed(if (why == .overflow) "x" else "\xff");
+            input.press(true);
+            try std.testing.expectEqual(Landing{ .show = newest }, input.land(input.nextStep().?, newest));
+            try input.fill(io, file, newest);
+            try std.testing.expectEqualStrings("newest", input.composition().bytes);
+            switch (exit) {
+                .down => {
+                    input.press(false);
+                    try std.testing.expectEqual(Landing.emptied, input.land(input.nextStep().?, null));
+                },
+                .send => try input.release(input.typed("\r").message),
+                .leave => {
+                    const kept_draft = input.kept();
+                    const saved = try @import("session_drafts.zig").Draft.copy(gpa, kept_draft.snapshot, kept_draft.images);
+                    defer saved.deinit(gpa);
+                    input.restore(saved.snapshot);
+                },
+            }
+            try std.testing.expectEqualStrings(prefix, input.composition().bytes);
+            const event = input.typed("\r");
+            if (refusal) |why| {
+                try std.testing.expectEqual(Event(keymap.Key){ .editor = .{ .refused = why } }, event);
+            } else {
+                try std.testing.expectEqualStrings(prefix, try input.message(event.message));
+            }
+        }
+    }
+}
+
 test "sending a recalled message, or leaving while one shows, keeps the typed draft it stood in for" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
