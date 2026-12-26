@@ -186,13 +186,21 @@ class _Constants(ast.NodeTransformer):
         return ast.Constant(self.constants[node.id]) if isinstance(self.constants.get(node.id), str) else node
 
 
+class Tables(NamedTuple):
+    rules: tuple
+    live_rules: tuple
+    fixtures: dict
+    unit_roots: dict
+
+
 class Graph:
 
-    def __init__(self, names, read):
+    def __init__(self, names, read, tables=None):
         names = set(names)
+        self.tables = tables or Tables(RULES, LIVE_RULES, FIXTURES, UNIT_ROOTS)
         self.modules, self.packages = module_table(read(SELECTOR)) if SELECTOR in names else (MODULES, PACKAGES)
         self.production, self.every, self.python, self.missing = {}, {}, {}, {}
-        entries = {script for scripts, _, _ in FIXTURES.values() for script in scripts}
+        entries = {script for scripts, _, _ in self.tables.fixtures.values() for script in scripts}
         mysql_cases = set()
         for name in sorted(names):
             if name.endswith(".zig") and name.startswith(("src/", I)):
@@ -229,14 +237,14 @@ class Graph:
         for source, targets in product.items():
             for target in targets:
                 callers.setdefault(target, set()).add(source)
-        self.reached = {target: self.closure(self.every, roots) for target, roots in UNIT_ROOTS.items()}
+        self.reached = {target: self.closure(self.every, roots) for target, roots in self.tables.unit_roots.items()}
         conformance = [name for name in self.reached["test-native"]
                        if name.startswith("src/") and not name.startswith("src/store/")
                        and name.endswith(".zig") and name in names
                        and calls_engine_fixture(read(name))]
         self.live_conformance = self.closure(self.every, conformance)
         self.driven, self.owners, self.live_mysql = {}, {}, set()
-        for target, (scripts, executables, owners) in FIXTURES.items():
+        for target, (scripts, executables, owners) in self.tables.fixtures.items():
             if self.scripts(scripts) & mysql_cases:
                 self.live_mysql.add(target)
             self.owners[target] = {name for name in names if matches(name, owners)}
@@ -315,7 +323,7 @@ def fixture_literals_of(graph, read):
                      if Path(script).suffix in {".py", ".sh"} and read(script) is not None
                      for literal in script_literals(read(script), Path(script).suffix)
                      if (text := fixture_text(literal))}
-            for target, (scripts, _, _) in FIXTURES.items()}
+            for target, (scripts, _, _) in graph.tables.fixtures.items()}
 
 
 @cache
@@ -860,8 +868,8 @@ PROMOTION_EXTRA_TARGETS = frozenset({"deep-modules", "mysql-wire-integration"})
 PR_NEVER_TARGETS = PROMOTION_EXTRA_TARGETS - PR_OWN_FILE_TARGETS - PR_SELECTED_TARGETS
 
 
-def touches_own_files(target, paths):
-    return any(matches(path, own_patterns(target)) for path in paths)
+def touches_own_files(target, paths, tables):
+    return any(matches(path, own_patterns(target, tables)) for path in paths)
 
 
 BROAD_HELPER_IMPORTERS = 30
@@ -871,9 +879,9 @@ def shared_helper_importers(paths, graph):
     helpers = []
     for path in paths:
         if path.startswith(I) and path.endswith(".py"):
-            reached = {target for target in graph.targets(path) or () if target in FIXTURES}
+            reached = {target for target in graph.targets(path) or () if target in graph.tables.fixtures}
             if not reached and path in graph.missing:
-                reached = {target for target in FIXTURES if graph.reached.get(target, set()) & graph.missing[path]}
+                reached = {target for target in graph.tables.fixtures if graph.reached.get(target, set()) & graph.missing[path]}
             helpers.append(reached)
     union = set().union(*helpers)
     if not union or len(union) >= BROAD_HELPER_IMPORTERS:
@@ -881,7 +889,7 @@ def shared_helper_importers(paths, graph):
     return union - PR_OWN_FILE_TARGETS
 
 
-def fast_tier(targets, paths, bootstrap_only=False, linked=frozenset(), unclassified=False, importers=frozenset(),
+def fast_tier(targets, paths, tables, bootstrap_only=False, linked=frozenset(), unclassified=False, importers=frozenset(),
               needs=(), reach=None):
     targets = set(targets)
     fast = targets & PR_UNIT_ROOTS
@@ -892,8 +900,8 @@ def fast_tier(targets, paths, bootstrap_only=False, linked=frozenset(), unclassi
     fast |= set(linked) & PR_UNIT_ROOTS
     if unclassified:
         fast = set(PR_UNIT_ROOTS)
-    fast |= {target for target in (targets & (FIXTURES.keys() | PR_OWN_FILE_TARGETS)) - PR_UNIT_ROOTS
-             if touches_own_files(target, paths)}
+    fast |= {target for target in (targets & (tables.fixtures.keys() | PR_OWN_FILE_TARGETS)) - PR_UNIT_ROOTS
+             if touches_own_files(target, paths, tables)}
     fast |= targets & PR_SELECTED_TARGETS
     fast |= set(importers) - PR_UNIT_ROOTS
     if needs:
@@ -993,6 +1001,7 @@ MIXED_WORKLOAD_IMPORTS = tuple(f"{HARNESS_BENCH_ROOT}bench/{name}.py" for name i
 
 def select(paths, phase, available, graph=None, contents=None, fixture_literals=None, reach=None):
     graph = graph or tree_graph()
+    tables = graph.tables
     changed = list(paths)
     build_paths = [BUILD_HUB if BUILD_MODULES.get(path) == BUILD_HUB else path for path in paths]
     paths = list(dict.fromkeys([*build_paths, *(path for path in paths if path in graph.cores)]))
@@ -1041,13 +1050,13 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             reasons.add("Benchmark harness: the loadgen policy check runs its Go and Python tests")
             shortcut = True
         matched = shortcut
-        for patterns, checks, native_checks, reason in RULES:
+        for patterns, checks, native_checks, reason in tables.rules:
             if matches(path, patterns):
                 targets.update(checks)
                 native_targets.update(native_checks)
                 reasons.add(reason)
                 matched = True
-        for patterns, checks, _, reason, served_by in LIVE_RULES:
+        for patterns, checks, _, reason, served_by in tables.live_rules:
             if matches(path, patterns):
                 live_targets.update(set(checks) & served_by)
                 live_reasons.add((reason, served_by))
@@ -1124,7 +1133,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             targets |= linked
             native_targets |= linked - LINUX_ONLY
             reasons.add("Dependency: the build targets that link a changed build.zig.zon package")
-    unit_roots = targets & ({"test"} | UNIT_ROOTS.keys()) - FIXTURES.keys()
+    unit_roots = targets & ({"test"} | tables.unit_roots.keys()) - tables.fixtures.keys()
     mac_required = phase == "review" and any(mac_path(path) for path in paths)
     if mac_required:
         reasons.add("Mac-specific path: PR runs Mac Selected (tests/ci/platform_boundary.py)")
@@ -1144,7 +1153,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
     product = [path for path in changed if path not in bootstrap]
     bootstrap_only = bool(whole_suite_gates and bootstrap) and not (
         product and select(product, phase, available, graph, contents, fixture_literals)["whole_suite_gates"])
-    runnable = FIXTURES.keys() & available
+    runnable = tables.fixtures.keys() & available
     if reach is None:
         needs = []
     elif reach["fixtures"] is None:
@@ -1154,7 +1163,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
         needs = [need & runnable for need in fixture_reach.needs(paths, contents, reach)]
     if any(needs):
         reasons.add("Fixture reach: at least one fixture that ran each function this change edits (tests/ci/fixture_reach.py)")
-    fast_targets = fast_tier(targets, paths, bootstrap_only, linked or set(), unclassified,
+    fast_targets = fast_tier(targets, paths, tables, bootstrap_only, linked or set(), unclassified,
                              shared_helper_importers(paths, graph), [need for need in needs if need], reach)
     targets |= set(fast_targets) & set().union(*needs)
     mysql_legs = mysql_leg_tests(changed, contents)
@@ -1307,9 +1316,9 @@ STATEMENT_TABLE = "src/store/rsql_table.zig"
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store")
 
 
-def own_patterns(target):
-    scripts, executables, owners = FIXTURES.get(target, ((), (), ()))
-    own = [*scripts, *executables, *owners, *UNIT_ROOTS.get(target, ()), *EXTRA_OWN_FILES.get(target, ())]
+def own_patterns(target, tables):
+    scripts, executables, owners = tables.fixtures.get(target, ((), (), ()))
+    own = [*scripts, *executables, *owners, *tables.unit_roots.get(target, ()), *EXTRA_OWN_FILES.get(target, ())]
     return tuple(own)
 
 
@@ -1320,17 +1329,17 @@ def attribute(path, graph, available, contents=None, fixture_literals=None, reac
         attributes[target] = min(tier, attributes.get(target, BROAD + 1))
 
     for target in available:
-        if matches(path, own_patterns(target)):
+        if matches(path, own_patterns(target, graph.tables)):
             record(target, DIRECT)
     if reach is not None and path.startswith("src/") and path.endswith(".zig"):
         ran = (set().union(*fixture_reach.needs([path], contents or {}, reach)) if reach["fixtures"] is not None
-               else set(FIXTURES))
+               else set(graph.tables.fixtures))
         for target in ran & available:
             record(target, DIRECT)
     selected = select([path], "review", available, graph=graph, contents=contents or {},
                       fixture_literals=fixture_literals, reach=reach)["targets"]
     reached = graph.targets(path) or set()
-    rule_named = {target for patterns, checks, *_ in RULES if matches(path, patterns) for target in checks}
+    rule_named = {target for patterns, checks, *_ in graph.tables.rules if matches(path, patterns) for target in checks}
     if path in graph.host:
         record("host-memory", GRAPH)
     if path == DEPENDENCY_MANIFEST and contents and DEPENDENCY_MANIFEST in contents:

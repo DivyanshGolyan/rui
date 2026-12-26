@@ -10,6 +10,7 @@ import tempfile
 import textwrap
 import shlex
 import unittest
+from types import SimpleNamespace
 
 import build_files
 from dependency_replay import sqlite_bump, with_entry
@@ -816,6 +817,7 @@ class CandidatePlanTest(unittest.TestCase):
         class StubGraph:
             def __init__(self, targets=None, missing=None, reached=None):
                 self.table, self.missing, self.reached = targets or {}, missing or {}, reached or {}
+                self.tables = SimpleNamespace(fixtures=FIXTURES)
 
             def targets(self, path):
                 return self.table.get(path)

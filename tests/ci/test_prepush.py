@@ -351,14 +351,12 @@ class PrepushTest(unittest.TestCase):
         live = ("test_prepush.py",
                 "PrepushTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other")
         graph = {("test_selection.py", f"SelectionTest.{name}") for name in (
-            "test_bash_lifecycle_values_keep_portable_checks",
             "test_every_functional_core_selects_the_boundary_check",
             "test_native_conformance_dependencies_keep_live_mysql",
             "test_registered_cores_reach_only_unit_roots_unless_a_fixture_names_them",
             "test_store_code_imports_no_protocol",
             "test_store_tests_reach_no_client_reply_decoder",
-            "test_store_tests_reach_no_store_caller",
-            "test_unit_roots_follow_store_imports")}
+            "test_store_tests_reach_no_store_caller")}
         duplicates = ("test_selection.py", "SelectionTest.test_ci_test_methods_cannot_silently_replace_another_check")
         imported = ("test_selection.py",
                     "SelectionTest.test_each_policy_self_check_is_selected_by_every_module_it_imports")
