@@ -863,24 +863,26 @@ noinline fn runProfile(init: std.process.Init, request: cli_invocation.Profile) 
     const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    profileCommand(init.io, home, init.arena.allocator(), request, &output.interface) catch |err| {
+    const profile = @import("profile.zig");
+    var changes: ?profile.Changes = null;
+    profileCommand(init.io, home, init.arena.allocator(), request, &output.interface, &changes) catch |err| {
         if (err == error.InvalidInvocation or err == error.Reported) return err;
-        stderr.diagnostic("rui: profile {s} failed. {s}\n", .{ @tagName(request), @import("profile.zig").advice(err) });
+        stderr.diagnostic("rui: profile {s} failed.{s} {s}\n", .{ @tagName(request), profile.outcome("", changes), profile.advice(err) });
         return error.Reported;
     };
     try output.interface.flush();
 }
 
-fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, request: cli_invocation.Profile, writer: *std.Io.Writer) !void {
+fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, request: cli_invocation.Profile, writer: *std.Io.Writer, changes: *?@import("profile.zig").Changes) !void {
     const profile = @import("profile.zig");
-    switch (request) {
+    const action: profile.Action = switch (request) {
         .help, .invalid => unreachable,
-        .status => {},
-        .enable => |limit| try profile.enable(io, home, limit),
-        .enable_memory => try profile.enableMemory(io, home),
+        .status => return profile.writeStatus(io, home, allocator, writer),
+        .enable => |limit| .{ .enable = limit },
+        .enable_memory => .memory,
         .memory => |count| return profile.writeMemory(io, home, allocator, count, writer),
-        .disable => try profile.disable(io, home),
-        .clear => try profile.clear(io, home),
+        .disable => .disable,
+        .clear => .clear,
         .record => {
             switch (try recordProfile(io, home, writer)) {
                 .finished => return,
@@ -890,10 +892,10 @@ fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, re
             return error.InvalidInvocation;
         },
         .read => |count| return profile.writeRecent(io, home, allocator, count, writer),
-    }
-    const status = try profile.status(io, home, allocator);
-    try std.json.Stringify.value(status, .{ .escape_unicode = true }, writer);
-    try writer.writeByte('\n');
+    };
+    changes.* = .{};
+    try profile.configure(io, home, action, &changes.*.?);
+    try profile.writeStatus(io, home, allocator, writer);
 }
 
 const RecordingResult = enum { finished, disabled, malformed };
@@ -1000,7 +1002,9 @@ test "rui profile commands report persisted state and location in a temporary ho
         .{ .request = .clear, .enabled = false },
     }) |case| {
         var output: std.Io.Writer.Allocating = .init(allocator);
-        try profileCommand(std.testing.io, home, allocator, case.request, &output.writer);
+        var changes: ?@import("profile.zig").Changes = null;
+        try profileCommand(std.testing.io, home, allocator, case.request, &output.writer, &changes);
+        try std.testing.expectEqual(case.request != .status, changes != null);
         const Report = struct { enabled: bool, path: []const u8, limit_bytes: u64 };
         const report = try std.json.parseFromSliceLeaky(Report, allocator, output.written(), .{ .ignore_unknown_fields = true });
         try std.testing.expectEqual(case.enabled, report.enabled);

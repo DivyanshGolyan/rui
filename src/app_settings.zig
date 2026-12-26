@@ -350,9 +350,10 @@ fn readProfile(self: *Self) void {
 
 fn setProfile(self: *Self, mode: profile.Mode) void {
     const local = self.backend.?.profiling.?;
-    const result = profile.setMode(local.io, local.home, mode);
+    var changes: profile.Changes = .{};
+    const result = profile.setMode(local.io, local.home, mode, &changes);
     self.readProfile();
-    result catch self.failures.set(.profiling, " · change failed");
+    result catch self.failures.set(.profiling, profile.outcome(" · change failed.", changes));
 }
 
 pub fn refresh(self: *Self) !void {
@@ -2101,7 +2102,8 @@ test "App settings Profiling applies explicit choices locally without saving cha
     try page.show();
     page.select(.profiling);
     try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), "Off ·"));
-    try profile.enableMemory(std.testing.io, home);
+    var changes: profile.Changes = .{};
+    try profile.setMode(std.testing.io, home, .timings_memory, &changes);
     const modes = [_]profile.Mode{ .timings_memory, .timings, .off, .timings, .timings_memory };
     for (modes[0 .. modes.len - 1], modes[1..]) |before, after| {
         try press(&page, &ctx, vaxis.Key.enter);
@@ -2123,6 +2125,33 @@ test "App settings Profiling applies explicit choices locally without saving cha
         try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), prefix));
         try std.testing.expectEqual(0, fixture.save_calls);
     }
+}
+
+test "App settings Profiling shows the committed disable and stops the local writer when memory is refused" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(io, &path)];
+    var fixture: Fixture = .{};
+    var backend = fixture.backend();
+    backend.profiling = .{ .io = io, .home = home };
+    var page: Self = .{ .backend = backend };
+    try profile.start(io, home);
+    defer profile.stop();
+    page.setProfile(.timings_memory);
+    try std.testing.expect(profile.enabled());
+    const side = try tmp.dir.openFile(io, ".rui-profile/memory.bin", .{ .mode = .read_write });
+    defer side.close(io);
+    try side.setPermissions(io, .fromMode(0o640));
+    page.setProfile(.off);
+    try std.testing.expect(!profile.enabled());
+    try std.testing.expectEqualStrings(" · change failed. Timings committed, memory unchanged.", page.tail(.profiling).?);
+    try side.setPermissions(io, .fromMode(0o600));
+    page.readProfile();
+    try std.testing.expectEqual(profile.Mode.off, page.profile_mode.?);
+    try std.testing.expectEqual(0, fixture.save_calls);
 }
 
 test "App settings Keys, Connections and MCP servers are last and Keys opens by Enter or click without a backend" {
