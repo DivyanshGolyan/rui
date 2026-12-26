@@ -4546,7 +4546,7 @@ test "a core call that is gone or cannot be read gives way at once, and another 
     }.run);
 }
 
-test "a test call is refused while the lane's owner is using or has stopped it" {
+test "a test call is refused while the lane's owner is using or has stopped it, and on a fenced Store" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -4554,7 +4554,7 @@ test "a test call is refused while the lane's owner is using or has stopped it" 
             defer tmp.cleanup();
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
+            defer storage.close() catch {};
             var wake = try DispatchWake.init();
             defer wake.deinit();
             var unit: LaneUnit = undefined;
@@ -4572,6 +4572,10 @@ test "a test call is refused while the lane's owner is using or has stopped it" 
             try std.testing.expectError(error.StoreFenced, storage.admitNextModelAttempt(.{}));
             unit.detach();
             try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+            store_core.fence(&storage, error.CorruptStore) catch {};
+            var input: action_domain.ActionExecutionInput = undefined;
+            try std.testing.expectError(error.StoreFenced, storage.admitNextBash(.fromFree(1, true), 1000, .{}, &input));
+            try std.testing.expectError(error.StoreFenced, storage.tryAdmitNextModelRetry(.empty(), .{}, null));
         }
     }.run);
 }
