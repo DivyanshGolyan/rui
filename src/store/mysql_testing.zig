@@ -847,6 +847,15 @@ fn expectLockFree(name: []const u8) !void {
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
 }
 
+pub fn awaitLockFree(name: []const u8) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    _ = try connection();
+    var buffer: [256]u8 = undefined;
+    try root.query(try std.fmt.bufPrint(&buffer, "SELECT IF(GET_LOCK('{s}',60),RELEASE_LOCK('{s}'),0)", .{ name, name }));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+}
+
 fn refusesMetadata(name: []const u8, selector: []const u8, expected: anyerror) !void {
     const admission = admitMetadata(name, selector);
     if (admission) |engine| {
