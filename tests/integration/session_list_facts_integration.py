@@ -37,7 +37,7 @@ def prove_archive(root, home):
             reply = invoke("session", "configure", "--store", store,
                 "--workspace", root, "--connection", "codex", "--model", "gpt-6-sol",
                 "--label", f"Archive proof {index}")
-            references.append(reply["answer"]["session"])
+            references.insert(0, reply["answer"]["session"])
         before = listed()["since"]
         for index, reference in enumerate(references[:9]):
             reply = mutate(reference, True, f"archive-{index}")
@@ -249,8 +249,8 @@ def main():
                 assert result.returncode == 0, result
                 listed = json.loads(result.stdout)
                 assert listed["delta"] == "full" and listed["since"] == full_first["since"], listed
-                assert [row["reference"] for row in listed["sessions"]] == allocated, listed
-                assert [row["label"] for row in listed["sessions"]] == [f"Watched {index}" for index in range(len(allocated))], listed
+                assert [row["reference"] for row in listed["sessions"]] == allocated[::-1], listed
+                assert [row["label"] for row in listed["sessions"]] == [f"Watched {index}" for index in reversed(range(len(allocated)))], listed
             print("Session-list facts: actual producer, all pages, one JSON value, discarded extensions, exact scope/version/canonical cursor/duplicate rejection; synthetic busy diagnostics; "
                 "a failed later page prints nothing; a changed listing restarted as full prints each Session once")
         finally:
