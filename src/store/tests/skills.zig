@@ -1059,7 +1059,7 @@ test "SH-59 compound skills submission commits and rolls back with its callback"
     }.run);
 }
 
-test "compaction instructions survive the revision a find_tools load makes" {
+test "every other setting survives the revision a find_tools load makes" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1072,6 +1072,9 @@ test "compaction instructions survive the revision a find_tools load makes" {
             create.configuration.tools = try .of(&.{ "bash", "find_tools" });
             create.configuration.loaded_tools = try .of(&.{"find_tools"});
             create.configuration.compaction_instructions = try testingBytesContent(&tmp, "load-keeps-text", "keep the ledger");
+            create.configuration.instructions = try testingBytesContent(&tmp, "load-keeps-instructions", "work slowly");
+            create.configuration.compaction_trigger.state = .value;
+            try create.configuration.compaction_trigger.value.set("20000");
             defer create.removeTemporaryContent(std.testing.io) catch unreachable;
             const session = (try storage.configure(&create, .{})).accepted.session;
             const before = (try store_core.readSessionForTesting(&storage, session.slice())).?;
@@ -1091,7 +1094,11 @@ test "compaction instructions survive the revision a find_tools load makes" {
             _ = try storage.findTools(find.binding, arena.allocator(), &words, null, .{});
             const after = (try store_core.readSessionForTesting(&storage, session.slice())).?;
             try std.testing.expectEqual(before.revision + 1, after.revision);
-            try std.testing.expectEqual(before.compaction_instructions_id, after.compaction_instructions_id);
+            try std.testing.expect(before.instructions_id != null and before.compaction_trigger != null);
+            try std.testing.expectEqualStrings(before.model.slice(), after.model.slice());
+            inline for (.{ "instructions_id", "permission_mode", "output_schema_id", "compaction_trigger", "output_reservation", "reasoning_effort", "app_tool_set_id", "compaction_instructions_id", "metadata_id" }) |name| {
+                try std.testing.expectEqual(@field(before, name), @field(after, name));
+            }
         }
     }.run);
 }

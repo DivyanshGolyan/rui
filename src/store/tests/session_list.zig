@@ -2220,12 +2220,12 @@ test "one list row bounds summary reads across completed calls and stops" {
             try store_testing.HistoryStats.beforeSeed(&storage);
             defer store_testing.HistoryStats.restore(&storage);
             const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
-            const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session", .{});
+            const content = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT instructions_content_id FROM head_settings session", .{});
             const sequence = "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<?1) ";
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++ sequence ++
                 "SELECT value,?2,value+1000000,value,?4,?3+4*(value-1),1,1 FROM sequence", .{ history, session.slice(), start, content });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++ sequence ++
-                "SELECT value,value,?2,1,value,?3+4*(value-1),0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
+                "SELECT value,value,?2,1,value,?3+4*(value-1),0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session_revision WHERE session_ref=?2 ORDER BY revision DESC LIMIT 1),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,resolution_code,resolution_content_id,acceptance_position,resolved_at) " ++ sequence ++
                 "SELECT value,value,0,?2,1,1,0,'denied',?4,?3+4*(value-1)+1,1 FROM sequence", .{ history, session.slice(), start, content });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at) " ++ sequence ++
@@ -2281,7 +2281,7 @@ test "one pending approval stays bounded after background publications" {
             const session = try shared_fixtures.TestingWorkShape.awaiting.make(&storage, &tmp, "published");
             const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE resolved_at=0 AND authorized=0", .{});
             const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
-            const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session", .{});
+            const content = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT instructions_content_id FROM head_settings session", .{});
             const bound: store_testing.WorkBound = switch (case.engine) {
                 .sqlite => .{ .ceiling = 3000, .allowance = 300 },
                 .mysql => .{ .ceiling = 400, .allowance = 40 },

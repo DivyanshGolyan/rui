@@ -373,7 +373,6 @@ test "a Session saved with a retired built-in is offered, listed and resaved wit
         try sqlite_only.exec(&storage, "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) " ++
             "SELECT (SELECT tool_set_id FROM tool_set WHERE digest=zeroblob(32)),?1,tool_record_id FROM tool_record WHERE name=?2", .{ @as(u64, ordinal), name });
     }
-    try sqlite_only.exec(&storage, "UPDATE session SET tool_set_id=(SELECT tool_set_id FROM tool_set WHERE digest=zeroblob(32)),loaded_tool_set_id=NULL WHERE session_ref=?1", .{session.slice()});
     try sqlite_only.exec(&storage, "UPDATE session_revision SET tool_set_id=(SELECT tool_set_id FROM tool_set WHERE digest=zeroblob(32)),loaded_tool_set_id=NULL WHERE session_ref=?1", .{session.slice()});
 
     try command.key.set("retired-loaded");
