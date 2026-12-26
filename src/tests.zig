@@ -260,6 +260,7 @@ test {
     _ = @import("session_skills.zig");
     _ = @import("client.zig");
     _ = @import("cli.zig");
+    _ = @import("fixture_reach.zig");
     _ = @import("cli_args.zig");
     _ = @import("cli_grammar.zig");
     _ = @import("cli_option_names.zig");
