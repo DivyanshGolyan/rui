@@ -1374,6 +1374,16 @@ while True:
         with self.assertRaises(self.helper["FrameFailure"]):
             steps(None, terminal, [{"text": "/exit"}])
 
+    def test_a_wait_step_keeps_its_deadline_and_whether_rui_may_exit(self):
+        for step, seconds, absent in (({"wait": "x"}, 20, False), ({"gone": "x", "timeout": 0.5}, 0.5, True)):
+            for exiting in (False, True):
+                with self.subTest(step=step, exiting=exiting):
+                    waits = []
+                    def wait(predicate, _description, timeout, allow_exit):
+                        waits.append((predicate(types.SimpleNamespace(completed="x")), timeout, allow_exit))
+                    self.helper["frame_steps"](None, types.SimpleNamespace(wait=wait, status=None), [step], exiting=exiting)
+                    self.assertEqual(waits, [(not absent, seconds, exiting)])
+
     def test_frames_index_preserves_order_and_escapes_failure_text(self):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
@@ -1732,7 +1742,8 @@ while True:
                     {"sizes": ["100x30"], "states": [{"name": "initial", "open": "overview",
                                                       "steps": [{"wait": first_wait}] if first_wait else []}]},
                     initial_frames=screens)
-                started = calls[:calls.index(("steps",))]
+                own_steps = [{"wait": first_wait}] if first_wait else []
+                started = calls[:calls.index(("step-values", "initial", own_steps))]
                 self.assertEqual([call[1:] for call in started if call[0] == "initial-frame"],
                                  [(screen, may_exit) for screen in screens])
                 self.assertTrue(records[0]["ok"])
@@ -2633,6 +2644,7 @@ class UpgradeFramesTest(unittest.TestCase):
                         self.assertNotEqual(isolated.store, run.store)
                         self.assertEqual(isolated.env()["HOME"], str(isolated.home))
                         self.assertEqual(isolated.meta["store"], str(isolated.store))
+                        self.assertEqual(isolated.meta["project"], str(isolated.project))
                         self.assertEqual(fixture[0].status, {"/releases/latest": 403})
                         (root / "run.json").write_text(json.dumps(isolated.meta))
                         raise failure
@@ -2668,12 +2680,14 @@ class UpgradeFramesTest(unittest.TestCase):
                     if refused:
                         raise self.helper["FrameFailure"]("retirement unconfirmed")
 
-                with self.upgrade_fixture_stubs(lambda: None, launch_host=launch, frame_pause_owned_host=pause,
+                closed = unittest.mock.Mock()
+                with self.upgrade_fixture_stubs(closed, launch_host=launch, frame_pause_owned_host=pause,
                                                 seed_cast=seed), \
                         self.assertRaises(self.helper["FrameFailure"]) if refused else contextlib.nullcontext():
                     with frame_run(run, {"name": "chat", "upgrade": "chat", "cast": cast}, build) as (isolated, _, _):
                         self.assertEqual(isolated.meta["upgrade_previous_instance"], "clean")
                         self.assertEqual(getattr(isolated, "_upgrade_seeded", False), has_cast)
+                closed.assert_called_once_with()
                 expected = [("launch", False), "seed", "reset", "retire"] if has_cast else []
                 self.assertEqual(events, expected + ([] if refused else [("launch", True)]))
 
