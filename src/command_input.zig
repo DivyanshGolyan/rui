@@ -308,7 +308,8 @@ fn configureDigest(session: []const u8, configuration: anytype, require_model: b
     hashField(&hash, session);
     var complete_v1_content = true;
     inline for (session_settings.entries) |entry| {
-        const field = &@field(configuration, entry.field);
+        const name = entry.field;
+        const field = &@field(configuration, name);
         switch (entry.digest) {
             .always => hashSetting(&hash, entry, field),
             .v1_content => complete_v1_content = complete_v1_content and field.state != .omitted,
@@ -322,7 +323,8 @@ fn configureDigest(session: []const u8, configuration: anytype, require_model: b
             .tagged => |label| label,
             .v1_content => |label| if (complete_v1_content) session_settings.loaded_tools_label else label,
         };
-        const field = &@field(configuration, entry.field);
+        const name = entry.field;
+        const field = &@field(configuration, name);
         if (field.state != .omitted) {
             hashField(&hash, label);
             hashSetting(&hash, entry, field);
