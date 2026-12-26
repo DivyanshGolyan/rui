@@ -9,7 +9,8 @@ const tool_fold = @import("tool_fold.zig");
 
 pub const piece_bytes = 16 * 1024;
 const head_line = 1024;
-const hard_bytes = feed_window.row_capacity - 1024 - 2 * head_line - head_reset.len;
+pub const max_head_bytes = 2 * head_line + head_reset.len;
+const hard_bytes = feed_window.row_capacity - 1024 - max_head_bytes;
 comptime {
     std.debug.assert(piece_bytes + Text.grid_bytes + viewport.Resume.escapes_capacity <= hard_bytes);
 }
@@ -35,7 +36,7 @@ pub fn Pieces(comptime Row: type) type {
         row: Row = undefined,
         count: u32 = 0,
         starts: [max_pieces + 1]u64 = undefined,
-        heads: [max_pieces]u2 = undefined,
+        head_bytes: [max_pieces]u16 = undefined,
         marks: [max_marks]Mark = undefined,
         mark_count: usize = 0,
 
@@ -65,7 +66,7 @@ pub fn Pieces(comptime Row: type) type {
             row.pieces = self.count;
             row.offset = at;
             row.length = self.span(piece).length;
-            row.head_lines = self.heads[piece];
+            row.head_bytes = self.head_bytes[piece];
             const marks = self.marksIn(piece);
             const kept = marks[0..@min(marks.len, row_marks)];
             for (kept, 0..) |held, index| row.collapsed_targets[index] = held.target;
@@ -138,7 +139,6 @@ pub fn Pieces(comptime Row: type) type {
                 pieces.count = 0;
                 pieces.mark_count = 0;
                 pieces.starts[0] = 0;
-                pieces.heads[0] = 0;
                 return .{ .io = io, .file = file, .pieces = pieces, .drawn = drawn };
             }
 
@@ -162,9 +162,6 @@ pub fn Pieces(comptime Row: type) type {
                         return;
                     }
                     try self.close();
-                    self.pieces.count += 1;
-                    self.pieces.starts[self.pieces.count] = self.length;
-                    self.pieces.heads[self.pieces.count] = 0;
                     self.owed = self.headNow();
                     var escapes: [viewport.Resume.escapes_capacity]u8 = undefined;
                     try self.write(self.resume_state.escapes(&escapes));
@@ -204,6 +201,14 @@ pub fn Pieces(comptime Row: type) type {
             }
 
             fn close(self: *Writer) !void {
+                const body_end = self.length;
+                try self.writeHead();
+                self.pieces.head_bytes[self.pieces.count] = @intCast(self.length - body_end);
+                self.pieces.count += 1;
+                self.pieces.starts[self.pieces.count] = self.length;
+            }
+
+            fn writeHead(self: *Writer) !void {
                 const first = self.owed.first.kept() orelse return;
                 try self.write(head_reset);
                 var line = first;
@@ -214,15 +219,12 @@ pub fn Pieces(comptime Row: type) type {
                     line = continued[0..line.len];
                 }
                 try self.write(line);
-                self.pieces.heads[self.pieces.count] = 1;
                 if (self.owed.label.kept()) |label| {
                     const label_at = self.length;
                     try self.write(label);
                     const owed = self.owed.label;
                     if (self.labelMark(owed.at, owed.at + (owed.len - owed.resumed))) |target| self.markAt(label_at, target);
-                    self.pieces.heads[self.pieces.count] = 2;
                 }
-                self.owed = .{};
             }
 
             fn labelMark(self: *const Writer, from: u64, to: u64) ?View.Collapsed {
@@ -263,8 +265,6 @@ pub fn Pieces(comptime Row: type) type {
 
             pub fn finish(self: *Writer, row: Row) !void {
                 try self.close();
-                self.pieces.count += 1;
-                self.pieces.starts[self.pieces.count] = self.length;
                 try self.file.setLength(self.io, self.length);
                 self.pieces.drawn = self.drawn;
                 self.pieces.row = row;
@@ -279,7 +279,7 @@ const TestRow = struct {
     offset: u64 = 0,
     length: u64 = 0,
     collapsed_targets: [row_marks]View.Collapsed = undefined,
-    head_lines: u2 = 0,
+    head_bytes: u16 = 0,
     collapsed_count: usize = 0,
     ended_turn: ?u64 = 3,
     images: struct {} = .{},
@@ -365,7 +365,7 @@ test "feed_pieces carries an open tool's heading and its part's label, or a mess
         try writer.finish(.{});
         const count = pieces.of(drawn).?;
         try std.testing.expectEqual(3, count);
-        try std.testing.expectEqual(0, pieces.rowOf(0, 0).head_lines);
+        try std.testing.expectEqual(0, pieces.rowOf(0, 0).head_bytes);
         var bytes: [feed_window.row_capacity]u8 = undefined;
         for (1..count) |i| {
             const piece: u32 = @intCast(i);
@@ -377,8 +377,9 @@ test "feed_pieces carries an open tool's heading and its part's label, or a mess
                 head_reset ++ first ++ tool_fold.output_marker ++ "▾ Output\n"
             else
                 head_reset ++ Text.user_message_resume ++ "hello\n";
-            try std.testing.expect(std.mem.endsWith(u8, text, want));
-            try std.testing.expectEqual(@as(u2, if (tool) 2 else 1), row.head_lines);
+            const carried = text[text.len - row.head_bytes ..];
+            try std.testing.expectEqualStrings(want, carried);
+            try std.testing.expectEqual(@as(usize, if (tool) 2 else 1), std.mem.count(u8, carried, "\n"));
             const marks = pieces.marksIn(piece);
             try std.testing.expectEqual(@as(usize, @intFromBool(tool)), marks.len);
             if (tool) try std.testing.expectEqual(part.start + part.length - (tool_fold.output_marker ++ "▾ Output\n").len, marks[0].at);

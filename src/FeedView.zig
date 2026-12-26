@@ -5103,16 +5103,12 @@ test "FeedView semantic selection orders pinned headings and the exposed body on
         defer window.deinit();
         const key: resident.Key = .{ .position = 10, .piece = @intFromBool(carried) };
         var doc: viewport.Sized(512, true) = .{};
-        const lead = if (tool) fold.heading_marker ++ "Run tests\n" ++ out ++ "  Output\n" else PendingText.user_message_resume ++ "first\n";
+        const lead = if (tool) reset ++ fold.heading_marker ++ "Run tests\n" ++ out ++ "  Output\n" else reset ++ PendingText.user_message_resume ++ "first\n";
         if (!carried) try doc.append(lead);
         try doc.append(if (tool) out ++ "  hidden\n" ++ out ++ "  behind\n" ++ out ++ "  covered\n" ++ out ++ "  eight\n" ++ out ++ "  nine\n" ++ out ++ "  ten\n" ++ out ++ "  eleven\n" else PendingText.user_message_resume ++ "hidden\ncovered\nseven\n\nnine\nten\neleven\n");
-        if (carried) {
-            try doc.append(reset);
-            try doc.append(lead);
-        }
-        try doc.prepare();
+        const text = try resident.Text.finishPiece(&doc, if (carried) lead else "");
         const lines: u2 = if (tool) 2 else 1;
-        try window.append(&.{.{ .key = key, .text = resident.Text.fromDocument(&doc), .pieces = 3, .head_lines = if (carried) lines else 0 }});
+        try window.append(&.{.{ .key = key, .text = text, .pieces = 3 }});
         try window.tools.set(key.item(), .{ .open = true });
         const at: Feed.Anchor = .{ .at = .{ .key = key, .line = if (carried) 1 else @as(u32, lines) + 1 } };
         if (tool) try SelectionWitness.checkWindow(window, at, 24, 4, .{
