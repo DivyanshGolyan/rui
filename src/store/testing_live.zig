@@ -189,9 +189,25 @@ const Borrowed = struct {
     }
 };
 
+fn current(lane: *Lane) bool {
+    serial.lockUncancelable(lane.host.io);
+    defer serial.unlock(lane.host.io);
+    return lane.currentForTesting();
+}
+
+fn nextRetryDue(storage: *Store, now_ms: u64) ?u64 {
+    serial.lockUncancelable(storage.io);
+    defer serial.unlock(storage.io);
+    var next: ?u64 = null;
+    for (storage.lanes()) |*lane| if (lane.nextAdmittedRetry(now_ms)) |due| {
+        next = @min(due, next orelse due);
+    };
+    return next;
+}
+
 fn surveyStale(allocator: std.mem.Allocator, storage: *Store, width: usize) !void {
     for (storage.lanes()) |*lane| {
-        if (lane.currentForTesting()) continue;
+        if (current(lane)) continue;
         var borrowed: Borrowed = undefined;
         try borrowed.init(allocator, lane);
         defer borrowed.deinit();
@@ -275,12 +291,7 @@ pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, act
     const now_ms: u64 = @intCast(std.Io.Timestamp.now(storage.io, .real).toMilliseconds());
     while (true) {
         try surveyStale(allocator, storage, 1);
-        if (scheduled) |next| {
-            next.* = null;
-            for (storage.lanes()) |*lane| if (lane.nextAdmittedRetry(now_ms)) |due| {
-                next.* = @min(due, next.* orelse due);
-            };
-        }
+        if (scheduled) |next| next.* = nextRetryDue(storage, now_ms);
         var declined = false;
         for (storage.lanes()) |*lane| {
             var borrowed: Borrowed = undefined;
