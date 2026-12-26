@@ -316,11 +316,10 @@ pub const Group = union(enum) { open, closed: u64 };
 pub const Open = struct {
     turn_id: u64,
     call_id: u64,
-    action_count: u64,
     continues: bool = false,
     queue_first: ?u64 = null,
 
-    pub const none: Open = .{ .turn_id = 0, .call_id = 0, .action_count = 0 };
+    pub const none: Open = .{ .turn_id = 0, .call_id = 0 };
 };
 
 pub const detail = struct {
@@ -496,9 +495,9 @@ pub const detail = struct {
 
 pub fn openOf(state: State) Open {
     const queue_first = if (state.queue) |queue| queue.first else null;
-    const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = state.open_actions, .queue_first = queue_first };
+    const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .queue_first = queue_first };
     const calling = if (turn.facts.current) |current| current.resolution == .unresolved else false;
-    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = state.open_actions, .continues = turn.facts.continues, .queue_first = queue_first };
+    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .continues = turn.facts.continues, .queue_first = queue_first };
 }
 
 fn openState() State {
@@ -820,12 +819,12 @@ test "a Session's open Turn, model call, Action count, continuation and first wa
     continuing.facts.continues = true;
     const cases = [_]struct { state: State, open: Open }{
         .{ .state = .idle, .open = .none },
-        .{ .state = .{ .open_actions = 2 }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 2 } },
-        .{ .state = .{ .turn = turn(null) }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
-        .{ .state = .{ .turn = turn(unresolved), .open_actions = 1 }, .open = .{ .turn_id = 7, .call_id = 11, .action_count = 1 } },
-        .{ .state = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0, .queue_first = 5 } },
-        .{ .state = .{ .queue = .{ .first = 8, .last = 9, .skills = 2 } }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 0, .queue_first = 8 } },
-        .{ .state = .{ .turn = continuing }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0, .continues = true } },
+        .{ .state = .{ .open_actions = 2 }, .open = .{ .turn_id = 0, .call_id = 0 } },
+        .{ .state = .{ .turn = turn(null) }, .open = .{ .turn_id = 7, .call_id = 0 } },
+        .{ .state = .{ .turn = turn(unresolved), .open_actions = 1 }, .open = .{ .turn_id = 7, .call_id = 11 } },
+        .{ .state = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .queue_first = 5 } },
+        .{ .state = .{ .queue = .{ .first = 8, .last = 9, .skills = 2 } }, .open = .{ .turn_id = 0, .call_id = 0, .queue_first = 8 } },
+        .{ .state = .{ .turn = continuing }, .open = .{ .turn_id = 7, .call_id = 0, .continues = true } },
     };
     for (cases) |case| try std.testing.expectEqual(case.open, openOf(case.state));
 }

@@ -198,23 +198,19 @@ test "INS-22 the step to format 99 moves a saved failure line into the message, 
             const start = comptime failureLines98();
             try old_store.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
-            const Row = struct { turn: u64, message: ?[]const u8, cut: u64 };
-            const rows = [_]Row{
-                .{ .turn = 3, .message = "provider_http_400: bad request", .cut = 0 },
-                .{ .turn = 4, .message = "provider_http_400: truncated", .cut = 1 },
-                .{ .turn = 5, .message = "…", .cut = 0 },
-                .{ .turn = 6, .message = null, .cut = 0 },
-                .{ .turn = 7, .message = null, .cut = 0 },
-                .{ .turn = 1, .message = null, .cut = 0 },
+            const reports = [_]struct { turn: u64, message: []const u8, cut: bool }{
+                .{ .turn = 3, .message = "provider_http_400: bad request", .cut = false },
+                .{ .turn = 4, .message = "provider_http_400: truncated", .cut = true },
+                .{ .turn = 5, .message = "…", .cut = false },
             };
-            for (rows) |row| {
-                const where = "turn_id=?1 AND outcome_report_code IS NULL AND outcome_report_code_cut=0 AND outcome_report_message_cut=?2";
-                if (row.message) |message| {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE " ++ where ++ " AND outcome_report_message=?3", .{ row.turn, row.cut, message }));
-                } else {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE " ++ where ++ " AND outcome_report_message IS NULL", .{ row.turn, row.cut }));
-                }
+            for (reports) |expected| {
+                const saved = try store_testing.queryText(failure_report.json.max_bytes, &storage, "SELECT outcome_report FROM turn WHERE turn_id=?1", .{expected.turn});
+                const report = failure_report.json.decode(saved.slice()).?;
+                try std.testing.expectEqualStrings("", report.code.text.slice());
+                try std.testing.expectEqualStrings(expected.message, report.message.text.slice());
+                try std.testing.expectEqual([2]bool{ false, expected.cut }, [2]bool{ report.code.cut, report.message.cut });
             }
+            try std.testing.expectEqual(@as(u64, reports.len), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_report IS NOT NULL", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_content_id IS NOT NULL", .{}));
             try std.testing.expectEqual(@as(u64, 5), try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=1", .{}));
         }
@@ -271,6 +267,74 @@ test "INS-22 a Turn keeps a provider failure as its code and message with their 
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1 AND outcome_content_id IS NOT NULL", .{session.slice()}));
                 index += 1;
             };
+        }
+    }.run);
+}
+
+test "the step to format 188 carries each saved failure report whole, and a damaged one stays damaged" {
+    try store_testing.forEachEngine(struct {
+        const Case = struct { code: []const u8 = "", message: []const u8 = "", cuts: [2]bool = .{ false, false } };
+        const cases = [_]Case{
+            .{ .code = "invalid_api_key" },
+            .{ .message = "say \"no\" é" },
+            .{ .code = "bad", .message = "cut here", .cuts = .{ true, true } },
+            .{ .code = "bad", .message = "cut here", .cuts = .{ false, true } },
+        };
+
+        fn columns(comptime prefix: []const u8, comptime saved: Case, comptime cut: ?u8) []const u8 {
+            const text = struct {
+                fn literal(comptime bytes: []const u8) []const u8 {
+                    return if (bytes.len == 0) "NULL" else "'" ++ bytes ++ "'";
+                }
+            };
+            return std.fmt.comptimePrint("{0s}_code={1s},{0s}_message={2s},{0s}_code_cut={3d},{0s}_message_cut={4d}", .{ prefix, text.literal(saved.code), text.literal(saved.message), cut orelse @intFromBool(saved.cuts[0]), @intFromBool(saved.cuts[1]) });
+        }
+
+        fn start(comptime saved: Case, comptime cut: ?u8) old_store.Start {
+            @setEvalBranchQuota(100_000);
+            return .{ .format = 187, .sql = .neutral("UPDATE turn SET outcome_code='provider_http_400',outcome_content_id=NULL," ++ columns("outcome_report", saved, cut) ++ " WHERE turn_id=1;" ++
+                "UPDATE model_call SET " ++ columns("refusal_report", saved, cut) ++ " WHERE operation_id=1;" ++
+                "UPDATE session_revision SET refused_operation_id=1,refused_position=100,refused_at=1793781801 WHERE session_ref='d8mv7p' AND revision=1;" ++
+                "UPDATE session_state SET next_position=101 WHERE session_ref='d8mv7p'") };
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            inline for (cases) |saved| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                const from = comptime start(saved, null);
+                try old_store.openAt(case, &storage, &tmp, std.testing.io, &from);
+                defer storage.close() catch unreachable;
+                var request: protocol.ActivityPage = .{ .kinds = .initMany(&.{ .turn_ended, .session_changed }) };
+                try request.session.set("d8mv7p");
+                const page = try store_core.activityPageForTesting(&storage, request);
+                var seen: usize = 0;
+                for (page.items[0..page.count]) |item| {
+                    const report = switch (item.value) {
+                        .turn_ended => |ended| ended.report,
+                        .session_changed => |change| if (change.field == .reasoning_effort_refused) change.report else continue,
+                        else => continue,
+                    };
+                    seen += 1;
+                    try std.testing.expectEqualStrings(saved.code, report.code.text.slice());
+                    try std.testing.expectEqualStrings(saved.message, report.message.text.slice());
+                    try std.testing.expectEqual(saved.cuts, [2]bool{ report.code.cut, report.message.cut });
+                }
+                try std.testing.expectEqual(@as(usize, 2), seen);
+            }
+            if (case.engine == .sqlite) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            const damaged = comptime start(cases[2], 2);
+            try old_store.openAt(case, &storage, &tmp, std.testing.io, &damaged);
+            defer storage.close() catch unreachable;
+            for ([_]protocol.ActivityPage{ .{ .kinds = .initOne(.turn_ended) }, .{ .kinds = .initOne(.session_changed) } }) |kinds| {
+                var request = kinds;
+                try request.session.set("d8mv7p");
+                try std.testing.expect(std.meta.isError(store_core.activityPageForTesting(&storage, request)));
+            }
         }
     }.run);
 }

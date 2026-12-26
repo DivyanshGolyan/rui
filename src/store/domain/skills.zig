@@ -396,8 +396,8 @@ pub const Failed = struct {
 
 const insert_message_skill = rsql.Write(.{
     .loop_debt = true,
-    .sql = "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id,recorded_at) " ++
-        "SELECT s.session_ref," ++ agents_md.next_sequence_sql ++ ",'skill',?2,?3,?4,?5,@now FROM session s WHERE s.session_ref=@session(?1)",
+    .sql = "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id) " ++
+        "SELECT s.session_ref," ++ agents_md.next_sequence_sql ++ ",'skill',?2,?3,?4,?5 FROM session s WHERE s.session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, admission_id: u64, position: u64, name: []const u8, content_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
