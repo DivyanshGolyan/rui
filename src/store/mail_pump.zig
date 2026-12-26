@@ -65,7 +65,8 @@ fn startAgentHeld(lane: *Lane, input: commands.StartAgent.Input, faults: core.Fa
 }
 
 fn makeBirth(db: *Store, comptime T: type, pending: Submission, input: T.Input, faults: core.Faults) mail_round.Birth {
-    return .{ .request = .{ .io = db.io, .parent = pending.parent, .key = pending.key, .digest = pending.digest, .source = pending.source }, .faults = faults, .command = if (T == commands.StartAgent) .{ .agent = forHost(db, input) } else if (T == commands.Configure) .{ .configure = forHost(db, input) } else .{ .message = forHost(db, input) } };
+    const grouped = @import("builtin").is_test and db.queue().groupedForTesting();
+    return .{ .loan = .{ .kind = .mail, .leaves_process = !grouped }, .request = .{ .io = db.io, .parent = pending.parent, .key = pending.key, .digest = pending.digest, .source = pending.source }, .faults = faults, .command = if (T == commands.StartAgent) .{ .agent = forHost(db, input) } else if (T == commands.Configure) .{ .configure = forHost(db, input) } else .{ .message = forHost(db, input) } };
 }
 
 pub fn agentBirth(db: *Store, input: commands.StartAgent.Input, buffer: []u8, faults: core.Faults) mail_round.Birth {

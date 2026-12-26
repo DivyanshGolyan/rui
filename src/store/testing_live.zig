@@ -258,11 +258,10 @@ pub fn birth(allocator: std.mem.Allocator, storage: *Store, pending: *mail_round
     {
         const homes = try Homes.open(allocator, storage, no_files, .{}, false) orelse return false;
         defer homes.deinit(storage);
-        pending.loan.leaves_process = !storage.queue().groupedForTesting();
         std.debug.assert(try pending.enqueue(storage));
-        while (!pending.loan.returned()) if (!try homes.sweep()) for (homes.all) |*home| home.lane.awaitAnswers();
+        while (!pending.returned()) if (!try homes.sweep()) for (homes.all) |*home| home.lane.awaitAnswers();
     }
-    try pending.loan.wait(storage.io);
+    try pending.wait(storage);
     return true;
 }
 

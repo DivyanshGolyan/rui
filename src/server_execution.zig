@@ -7119,7 +7119,7 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     defer work.unmap();
     var measurement: lifecycle_measurement.Measurement = .{};
     var hosted: HostedActions = .{};
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .hosted = &hosted, .attempts = owner.attempts(&storage, host.probes, null) };
+    const native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .hosted = &hosted, .attempts = owner.attempts(&storage, host.probes, null) };
     const stop = try store_module.testingCompleteSessionStop("stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     _ = try storage.sendAgentMessage(action, target.slice(), .{});

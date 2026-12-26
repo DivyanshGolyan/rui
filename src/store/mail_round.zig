@@ -283,11 +283,19 @@ pub const Birth = struct {
         return &b.loan;
     }
 
+    pub fn returned(b: *const Birth) bool {
+        return b.loan.returned();
+    }
+
     pub fn submit(b: *Birth, db: *Store) !bool {
         for (db.lanes()) |*lane| if (lane.ownsCurrentThread()) return error.RecursiveLaneRequest;
         if (!try b.enqueue(db)) return false;
-        try b.loan.wait(db.io);
+        try b.wait(db);
         return true;
+    }
+
+    pub fn wait(b: *Birth, db: *Store) !void {
+        return b.loan.wait(db.io);
     }
 
     fn finish(b: *Birth, db: *Store, result: anyerror!void) void {

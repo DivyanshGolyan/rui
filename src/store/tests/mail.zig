@@ -868,6 +868,10 @@ fn peerOnHome(storage: *Store, home: u8, lanes: u8, prefix: []const u8) !wire_pr
     return error.TestUnexpectedResult;
 }
 
+fn expectUndelivered(storage: *Store, letters: u64) !void {
+    try std.testing.expectEqual(letters, try undelivered(storage));
+}
+
 fn undelivered(storage: *Store) !u64 {
     return count(storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{});
 }

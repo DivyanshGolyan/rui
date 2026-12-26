@@ -197,9 +197,8 @@ const Submission = struct {
     digest: [32]u8,
 
     fn select(input: Submission, entry: *const store.Entry, io: std.Io) !birth_claim.Selection {
-        var a: access.Access(.read, error{}) = .open(entry);
-        defer a.deinit();
-        return birth_claim.select(&a, io, input.parent.bytes, input.key, input.source, input.digest);
+        var selecting: birth_claim.Select = .{ .input = .{ .io = io, .parent = input.parent.bytes, .key = input.key, .source = input.source, .digest = input.digest } };
+        return transition.run(entry, birth_claim.Select, &selecting, .{});
     }
 
     fn retry(input: Submission, storage: *store.Store) !birth_claim.Selection {
