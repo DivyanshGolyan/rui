@@ -4192,11 +4192,26 @@ def single_capture(key, rows):
     if len(rows) != 1:
         raise ValueError(f"duplicate capture: {label}")
     record = rows[0]
-    files = record.get("files")
-    if (not isinstance(record.get("ok"), bool) or not isinstance(files, dict)
-            or not all(isinstance(path, str) for path in files.values())):
+    if not isinstance(record.get("ok"), bool) or not isinstance(record.get("files"), dict):
         raise ValueError(f"invalid capture: {label}")
     return record
+
+
+def validate_frame(record, build):
+    label = f"{record['name']}@{record['size']}"
+    if not isinstance(build, str) or not build or record.get("sha") != build:
+        raise ValueError(f"wrong frame build: {label}")
+    ok = record.get("ok")
+    if (not isinstance(ok, bool) or record.get("status") != ("ok" if ok else "failed")
+            or not isinstance(record.get("note"), str) or not isinstance(record["reason"], (str, type(None)))):
+        raise ValueError(f"invalid frame outcome: {label}")
+    if (ok or "cells_sha256" in record) and not re.fullmatch(r"[0-9a-f]{64}", record.get("cells_sha256", "")):
+        raise ValueError(f"invalid frame fingerprint: {label}")
+
+
+def add_capture_errors(record, *errors):
+    reason = "\n".join(filter(None, (record["reason"], *errors)))
+    record.update(ok=False, status="failed", reason=reason)
 
 
 def capture_file(source, name):
@@ -4217,11 +4232,13 @@ def copy_capture_file(source, target, name):
     shutil.copy2(path, destination)
 
 
-def copy_capture(source, target, record):
+def copy_capture(source, target, record, expected=None):
     files = {}
     errors = []
     for ext, path in record["files"].items():
         try:
+            if not isinstance(path, str) or (expected is not None and path != expected.get(ext)):
+                raise ValueError(f"invalid {ext} reference: {path!r}")
             if ext != "journey":
                 copy_capture_file(source, target, path)
             files[ext] = path
@@ -4230,7 +4247,7 @@ def copy_capture(source, target, record):
     return {**record, "files": files}, errors
 
 
-def copy_journey(source, target, records):
+def copy_and_link_journey(source, target, records, build, *, viewport=None):
     name = records[0]["name"]
     manifest = journey_path(name)
     links = [r for r in records if "journey" in r["files"]]
@@ -4239,25 +4256,32 @@ def copy_journey(source, target, records):
     if links and (len(links) != 1 or links[0]["files"]["journey"] != manifest.as_posix()):
         raise ValueError(f"invalid journey path for {name}")
     journey = json.loads(capture_file(source, manifest).read_text())
-    complete = any(r["ok"] for r in records)
     steps, shots = journey["steps"], journey["records"]
     if (not isinstance(steps, list) or not isinstance(shots, list) or len(steps) != len(shots) + 1
             or tuple(step["name"] for step in steps) != RETRY_STEPS[:len(steps)]
             or not all(type(step["generation"]) is int for step in steps)
-            or not isinstance(journey["selected"], str) or not journey["selected"]
-            or (complete and len(steps) != len(RETRY_STEPS))):
+            or not isinstance(journey["selected"], str) or not journey["selected"]):
         raise ValueError(f"incomplete retry journey for {name}")
+    if shots:
+        viewport = viewport or shots[0]["size"]
+        owner = next((row for row in links or records if row["size"] == viewport), None)
+        if owner is None:
+            raise ValueError(f"invalid retry viewport for {name}")
+        build = build or owner.get("sha") or shots[0]["sha"]
     paths = []
-    sizes = {row["size"] for row in links or records}
     for step, shot in zip(steps[1:], shots):
-        size = shot["size"]
-        if (shot["name"] != step["name"] or size not in sizes or not isinstance(shot["ok"], bool)
-                or (complete and not shot["ok"]) or not re.fullmatch(r"[0-9a-f]{64}", shot["cells_sha256"])
-                or shot["files"] != frame_files(step["name"], size)):
+        validate_frame(shot, build)
+        if (shot["name"] != step["name"] or shot["size"] != viewport or "cells_sha256" not in shot
+                or shot["files"] != frame_files(step["name"], viewport)):
             raise ValueError(f"invalid retry capture for {name}: {step['name']}")
         paths.extend(manifest.parent / path for path in shot["files"].values())
+    complete = len(steps) == len(RETRY_STEPS) and all(shot["ok"] for shot in shots)
+    if not complete and any(r["ok"] for r in records):
+        raise ValueError(f"incomplete retry journey for {name}")
     for path in [*paths, manifest]:
         copy_capture_file(source, target, path)
+    if complete:
+        owner["files"]["journey"] = manifest.as_posix()
     return True
 
 
@@ -4266,6 +4290,7 @@ def record_movie(args, state, size):
 
 
 def copy_worker_frame(args, state, record, shard, out):
+    validate_frame(record, args.sha)
     name, size = record["name"], record["size"]
     stem = f"{name}@{size}"
     required = frame_files(name, size)
@@ -4277,18 +4302,12 @@ def copy_worker_frame(args, state, record, shard, out):
         optional["mp4"] = stem + ".mp4"
     if retry_journey(state) and size == size_name(state["sizes"][-1]):
         optional["journey"] = journey_path(name).as_posix()
-    if (record.get("sha") != args.sha or record.get("status") != ("ok" if record["ok"] else "failed")
-            or not isinstance(record.get("note"), str) or not isinstance(record["reason"], (str, type(None)))
-            or not record["files"].items() <= (required | optional).items()
-            or (record["ok"] and not re.fullmatch(r"[0-9a-f]{64}", record.get("cells_sha256", "")))):
-        raise ValueError(f"invalid frame: {stem}")
-    copied, errors = copy_capture(shard, out, record)
+    copied, errors = copy_capture(shard, out, record, required | optional)
     missing = required.keys() - record["files"].keys()
     if record["ok"] and missing:
         errors.append(f"missing formats: {', '.join(sorted(missing))}")
     if errors:
-        reason = "\n".join(filter(None, [record["reason"], *errors]))
-        copied.update(ok=False, status="failed", reason=reason)
+        add_capture_errors(copied, *errors)
     return copied, errors
 
 
@@ -4321,13 +4340,14 @@ def merge_frame_shard(args, group, shard, out, code):
             records.append(record)
         if retry_journey(state):
             try:
-                if not copy_journey(shard, out, records) and any(r["ok"] for r in records):
+                copied = copy_and_link_journey(shard, out, records, args.sha, viewport=records[-1]["size"])
+                if not copied and any(r["ok"] for r in records):
                     raise ValueError(f"missing retry journey for {name}")
             except (OSError, ValueError, KeyError, TypeError) as error:
                 problems.append(f"{name}: {error}")
                 for record in records:
                     record["files"].pop("journey", None)
-                    record.update(ok=False, status="failed", reason=record["reason"] or f"native retry journey: {error}")
+                    add_capture_errors(record, f"native retry journey: {error}")
         results[name] = records
     if pending:
         problems.append(f"unexpected captures: {list(pending)}")
@@ -4612,30 +4632,44 @@ def cmd_frames(args):
         raise SystemExit(1)
 
 
-def shot_records(path):
+def read_shots(path):
     groups = capture_groups(json.loads((path / "shots.json").read_text()))
-    return [single_capture(key, rows) for key, rows in groups.items()]
+    records = [single_capture(key, rows) for key, rows in groups.items()]
+    meta_path = path / "shots-meta.json"
+    if not meta_path.exists():
+        return records, {}, False
+    meta = json.loads(meta_path.read_text())
+    if not isinstance(meta, dict) or not isinstance(meta.get("failed", False), bool):
+        raise ValueError(f"invalid shots metadata: {meta_path}")
+    provenance = {key: value for key, value in meta.items() if key != "failed"}
+    if not provenance and "failed" in meta:
+        return records, {}, meta["failed"]
+    if (provenance.keys() != {"build", "tree", "recipe_sha256"}
+            or not all(isinstance(value, str) and value for value in provenance.values())
+            or not re.fullmatch(r"[0-9a-f]{64}", provenance["recipe_sha256"])):
+        raise ValueError(f"invalid shots provenance: {meta_path}")
+    return records, provenance, meta.get("failed", False)
 
 
-def copy_shot_files(records, source, target, prefix=""):
+def copy_shot_files(records, source, target, prefix="", *, build=None):
     copied = []
     states = {}
     for record in records:
-        states.setdefault(record["name"], []).append(record)
         result, errors = copy_capture(source, target / prefix, record)
         if errors:
             raise ValueError("\n".join(errors))
-        copied.append(prefixed_capture(result, prefix))
+        states.setdefault(result["name"], []).append(result)
+        copied.append(result)
     for rows in states.values():
-        copy_journey(source, target / prefix, rows)
-    return copied
+        copy_and_link_journey(source, target / prefix, rows, build)
+    return [prefixed_capture(record, prefix) for record in copied] if prefix else copied
 
 
 def shots_diff(out, records, baseline, selected=None):
-    previous = shot_records(baseline)
+    previous, provenance, _ = read_shots(baseline)
     if selected is not None:
         previous = [record for record in previous if record["name"] in selected]
-    previous = copy_shot_files(previous, baseline, out, "baseline")
+    previous = copy_shot_files(previous, baseline, out, "baseline", build=provenance.get("build"))
     old = {(r["name"], r["size"]): r for r in previous}
     new = {(r["name"], r["size"]): r for r in records}
     diff = {"changed": [], "new": [], "removed": [], "same_count": 0, "failed": []}
@@ -4736,31 +4770,18 @@ def cmd_shots(args):
 
 def cmd_shots_merge(args):
     try:
-        inputs = [(pathlib.Path(path).resolve(), None) for path in args.directories]
-        inputs = [(path, shot_records(path)) for path, _ in inputs]
-        metadata = []
-        failures = []
-        provenance_keys = {"build", "tree", "recipe_sha256"}
-        for path, _ in inputs:
-            meta_path = path / "shots-meta.json"
-            if not meta_path.exists():
-                metadata.append(None)
-                failures.append(False)
-                continue
-            meta = json.loads(meta_path.read_text())
-            if not isinstance(meta, dict) or not isinstance(meta.get("failed", False), bool):
-                raise ValueError(f"invalid shots metadata: {meta_path}")
-            provenance = {key: value for key, value in meta.items() if key != "failed"}
-            if ((not provenance and "failed" not in meta) or set(provenance) not in (set(), provenance_keys)
-                    or (provenance and (not all(isinstance(value, str) and value for value in provenance.values())
-                                        or not re.fullmatch(r"[0-9a-f]{64}", provenance["recipe_sha256"])) )):
-                raise ValueError(f"invalid shots provenance: {meta_path}")
-            metadata.append(provenance or None)
-            failures.append(meta.get("failed", False))
-        if any(meta != metadata[0] for meta in metadata[1:]):
-            raise ValueError("shots inputs have different or missing build provenance")
+        inputs = []
+        metadata = None
+        failed = False
         seen = set()
-        for _, records in inputs:
+        for directory in args.directories:
+            source = pathlib.Path(directory).resolve()
+            records, provenance, shard_failed = read_shots(source)
+            if metadata is not None and metadata != provenance:
+                raise ValueError("shots inputs have different or missing build provenance")
+            metadata = provenance
+            failed = failed or shard_failed
+            inputs.append((source, records))
             for record in records:
                 key = (record["name"], record["size"])
                 if key in seen:
@@ -4769,16 +4790,15 @@ def cmd_shots_merge(args):
         out = shots_output(args.out)
         records = []
         for source, shard in inputs:
-            records.extend(copy_shot_files(shard, source, out))
+            records.extend(copy_shot_files(shard, source, out, build=metadata.get("build")))
         records.sort(key=lambda r: (r["name"], r["size"]))
         (out / "shots.json").write_text(json.dumps(records, indent=2) + "\n")
-        failed = any(failures)
         if args.baseline:
             failed = shots_diff(out, records, pathlib.Path(args.baseline).resolve()) or failed
         else:
             frames_index(out, [{**r, "status": "ok" if r["ok"] else "failed", "note": ""} for r in records], True)
         failed = failed or any(not r["ok"] for r in records)
-        (out / "shots-meta.json").write_text(json.dumps({**(metadata[0] or {}), "failed": failed}, indent=2) + "\n")
+        (out / "shots-meta.json").write_text(json.dumps({**metadata, "failed": failed}, indent=2) + "\n")
         print(out)
         if failed:
             raise SystemExit(1)
