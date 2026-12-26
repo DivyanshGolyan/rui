@@ -12,7 +12,7 @@ import unittest
 
 from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, GATE_AGENTS, MIXED_BUDGET,
                          MIN_RAMP_RUNS, MIXED_ROW, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings,
-                         SCENARIOS, WAITING_BUDGET, mcp_listing, raise_descriptor_limit, ramp_runs, restored_process_state, summary,
+                         SCENARIOS, WAITING_BUDGET, mcp_listing, raise_descriptor_limit, ramp_runs, reason, restored_process_state, summary,
                          verdict)
 
 MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kernel": "6.8.0", "glibc": "glibc 2.39"}
@@ -122,6 +122,16 @@ class PerAgentVerdictTest(unittest.TestCase):
 
 
 class MixedVerdictTest(unittest.TestCase):
+    def test_unmeasured_mixed_row_keeps_the_read_and_cleanup_failures(self):
+        failure = ValueError("missing Private_Dirty")
+        failure.add_note("Host stderr flush failed")
+        judged = verdict(runs(3000, 3000, 3000), reason(failure))
+        self.assertFalse(judged.within)
+        self.assertIn("mixed workload was not measured: missing Private_Dirty", judged.line)
+        self.assertIn("Host stderr flush failed", judged.line)
+        failure.add_note("x" * 300)
+        self.assertEqual(len(reason(failure)), 300)
+
     def test_ci_95_mixed_budget_verdict_over_its_whole_domain(self):
         good = runs(3000, 3000, 3000, 3000, 3000)
         peak = f"At {GATE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
