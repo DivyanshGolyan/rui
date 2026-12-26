@@ -382,7 +382,7 @@ class Run:
                 begin = self.sampler.sample('begin')
                 measured = self.expect('measured', window_s + MARGIN_S)
                 end = self.sampler.sample('end')
-                rows = read_ndjson(self.out / 'ledger' / measured['rows'])
+                rows = measurement_rows(self.out / 'ledger', measured)
                 entry = self.judged(measured, rows, begin, end)
                 if entry['outcome'] != 'invalid' or attempt == MAX_REPEATS:
                     break
@@ -509,9 +509,41 @@ def after_close(levels, fault, oom_kills):
 
 
 def read_ndjson(path):
-    if not path.exists():
-        return []
     return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+
+def valid_step(row, agents):
+    if not isinstance(row, dict) or type(row.get('agent')) is not int or not 0 <= row['agent'] < agents:
+        return False
+    kind = row.get('kind', '')
+    if kind is not None and (not isinstance(kind, str) or not kind):
+        return False
+    if kind in (None, 'message') and row.get('sleep_ns') != 0:
+        return False
+    if 'sent_ns' not in row and (kind == 'message' or 'next_ns' in row):
+        return False
+    return (type(row.get('history', False)) is bool and 'sleep_ns' in row and
+            all(type(row[key]) is int and 0 <= row[key] < 2**63
+                for key in ('sleep_ns', 'sent_ns', 'next_ns') if key in row))
+
+
+def measurement_rows(ledger, measured):
+    name = measured.get('rows')
+    if not isinstance(name, str) or not name:
+        raise Invalid('the load generator reported no measurement file')
+    try:
+        rows = read_ndjson(ledger / name)
+    except ValueError as error:
+        raise Invalid(f'{name} contains invalid measurement data: {error}') from error
+    replies = 0
+    for number, row in enumerate(rows, 1):
+        if not valid_step(row, measured['agents']):
+            raise Invalid(f'{name} has an invalid measurement at row {number}')
+        replies += verdict.reply_in_window(row, measured['begin_ns'], measured['end_ns'])
+    calls = measured.get('calls')
+    if type(calls) is not int or replies != calls:
+        raise Invalid(f'{name} records {replies} replies in the window, the load generator reported {calls}')
+    return rows
 
 
 def check_files(work, expected):
@@ -667,7 +699,8 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
 
     ledger = out / 'ledger'
     record = json.loads((ledger / 'run.json').read_text()) if (ledger / 'run.json').exists() else {}
-    calls = read_ndjson(ledger / 'calls.ndjson')
+    calls_path = ledger / 'calls.ndjson'
+    calls = read_ndjson(calls_path) if calls_path.exists() else []
     reached = session.levels
     after_close(reached, drain_fault, session.oom_kills())
     for one in reached:

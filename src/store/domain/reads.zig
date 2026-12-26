@@ -764,7 +764,6 @@ const PublicContentRead = struct {
     sender: ?*?activity_facts.NamedPeer = null,
     skill: ?*activity_facts.Item.Skill = null,
     content: PublicContent = undefined,
-    missing: missing_assistant_entry.Result = null,
     metadata: content_domain.content_field.Result = null,
     published: bool = false,
     outcome: ToolOutcomeCheck = .{},
@@ -772,9 +771,7 @@ const PublicContentRead = struct {
     values: bool = false,
 
     fn queue(read: *PublicContentRead, a: anytype, session: []const u8) void {
-        read.missing = null;
         if (read.ordinal == 0) {
-            a.read(missing_assistant_entry, .{ .session = session, .lower = read.position, .upper = read.position }, &read.missing);
             if (read.values) readRow(a, activity_entry, .{ .session = session, .position = read.position }, read) else readRow(a, public_entry, .{ .session = session, .position = read.position }, read);
         } else readFirst(a, public_tool_result, .{ .session = session, .position = read.position, .ordinal = read.ordinal }, read);
     }
@@ -798,7 +795,6 @@ const PublicContentRead = struct {
     }
 
     fn found(read: *const PublicContentRead) !void {
-        if (read.missing != null) return error.CorruptStore;
         if (!try read.count.found()) return error.ContentNotFound;
     }
 

@@ -387,18 +387,24 @@ fn historyTableList() []const u8 {
     return text;
 }
 
-pub fn statisticsSayEmpty(storage: *Store, comptime table: []const u8) !void {
+pub const SaidStatistics = enum { empty, crowded };
+
+pub fn statisticsSay(storage: *Store, comptime table: []const u8, comptime said: SaidStatistics) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
     try run("ALTER TABLE " ++ table ++ frozen_statistics);
     try analyze("ANALYZE TABLE " ++ table);
-    var buffer: [256]u8 = undefined;
+    const table_says, const index_says = comptime switch (said) {
+        .empty => .{ "n_rows=1,clustered_index_size=1,sum_of_other_index_sizes=0", "stat_value=LEAST(stat_value,1)" },
+        .crowded => .{ "n_rows=100000,clustered_index_size=1000,sum_of_other_index_sizes=1000", "stat_value=IF(stat_name LIKE 'n_diff%',1,stat_value)" },
+    };
+    var buffer: [320]u8 = undefined;
     var changed: i64 = 0;
-    try root.query(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_table_stats SET n_rows=1,clustered_index_size=1,sum_of_other_index_sizes=0 WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try root.query(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_table_stats SET " ++ table_says ++ " WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
     try drain(&root, &changed);
     if (changed == 0) return error.StatisticsNotForged;
-    try run(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_index_stats SET stat_value=LEAST(stat_value,1) WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try run(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_index_stats SET " ++ index_says ++ " WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
     try run("FLUSH TABLE " ++ table);
 }
 

@@ -5007,7 +5007,7 @@ pub fn testMermaid(comptime pele: ?type) !void {
     var output = std.Io.Writer.Allocating.init(a);
     defer output.deinit();
     var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .destination = .{ .viewport = .unicode }, .diagrams = .{ .context = &diagrams.staging, .capture = Probe.capture } };
-    const source = "flowchart LR\nLoad --> Save\n";
+    const source = "flowchart LR\nLoad[Load · CSV] --> Save[Save • cloud ☁]\n";
     try renderer.feed("before\n```mermaid\n" ++ source ++ "```\nafter\n");
     try renderer.finish();
     var document: viewport.Sized(512, true) = .{};

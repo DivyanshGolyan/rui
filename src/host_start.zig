@@ -259,11 +259,11 @@ pub fn restoreApplied(init: std.process.Init, dir: []const u8) !Restore {
     return if (restoring.changed) .restored else .unchanged;
 }
 
-fn appliedDocument(io: std.Io, gpa: std.mem.Allocator, host: []const u8) error{OutOfMemory}!?[]const u8 {
+fn appliedDocument(io: std.Io, gpa: std.mem.Allocator, host: []const u8) !?[]const u8 {
     const path = try std.fs.path.join(gpa, &.{ host, checkpoint.filename });
     const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
-    const bytes = (private_file.read(io, path, buffer) catch return null) orelse return null;
-    const snapshot = checkpoint.inspect(bytes, host) catch return null;
+    const bytes = try private_file.read(io, path, buffer) orelse return null;
+    const snapshot = try checkpoint.inspect(bytes, host);
     return snapshot.document orelse "{}";
 }
 
@@ -4179,6 +4179,15 @@ test "restoreApplied puts back the last applied settings document once" {
     try std.testing.expectEqualStrings(document, (try private_file.read(io, json_path, buffer)).?);
     try std.testing.expectEqual(Restore.unchanged, try restoreApplied(init, directory));
     try std.testing.expectEqual(Restore.no_checkpoint, try restoreApplied(init, idle_directory));
+    try std.testing.expect(restorable(init, directory));
+    try private_file.publish(io, pending.path, "truncated");
+    try std.testing.expect(!restorable(init, directory));
+    try std.testing.expectError(error.InvalidCheckpoint, restoreApplied(init, directory));
+    const file = try host.openFile(io, checkpoint.filename, .{});
+    defer file.close(io);
+    try file.setPermissions(io, .fromMode(0o644));
+    try std.testing.expectError(error.InsecureCredentialFile, restoreApplied(init, directory));
+    try std.testing.expectEqualStrings(document, (try private_file.read(io, json_path, buffer)).?);
 }
 
 test "Host start source provider intent distinguishes omission empty and exact sets in every layer" {

@@ -18751,25 +18751,7 @@
               },
               "tool": {
                 "type": "string",
-                "enum": [
-                  "bash",
-                  "configure_mcp_server",
-                  "find_tools",
-                  "list_mcp_servers",
-                  "list_models",
-                  "message_agent",
-                  "read_image",
-                  "read_transcript",
-                  "search_sessions",
-                  "skill",
-                  "start_agent",
-                  "stop_action",
-                  "timer",
-                  "watch_github",
-                  "web_search",
-                  "watch_github_pr",
-                  "curr_time"
-                ]
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
               },
               "presentation": {
                 "$ref": "#/components/schemas/ToolPresentation"
@@ -19343,25 +19325,7 @@
               },
               "tool": {
                 "type": "string",
-                "enum": [
-                  "bash",
-                  "configure_mcp_server",
-                  "find_tools",
-                  "list_mcp_servers",
-                  "list_models",
-                  "message_agent",
-                  "read_image",
-                  "read_transcript",
-                  "search_sessions",
-                  "skill",
-                  "start_agent",
-                  "stop_action",
-                  "timer",
-                  "watch_github",
-                  "web_search",
-                  "watch_github_pr",
-                  "curr_time"
-                ]
+                "pattern": "^[A-Za-z0-9_-]{1,64}$"
               },
               "permission_revision": {
                 "$ref": "#/components/schemas/Decimal"

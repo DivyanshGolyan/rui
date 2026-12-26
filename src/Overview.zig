@@ -3028,7 +3028,10 @@ fn startHost(self: *Self) HostLaunch {
 }
 
 fn restoreSettings(self: *Self) anyerror!void {
-    _ = try @import("host_start.zig").restoreApplied(self.init, self.options.store);
+    switch (try @import("host_start.zig").restoreApplied(self.init, self.options.store)) {
+        .restored, .unchanged => {},
+        .no_checkpoint => return error.NoAppliedSettings,
+    }
 }
 
 fn hostFacts(self: *Self) HostRead {
@@ -4972,6 +4975,28 @@ test "a Host that stopped unasked starts again once by itself, on the worker" {
     try std.testing.expectEqual(@as(usize, 1), HostRecovery.starts);
     try std.testing.expect(HostRecovery.worker_id.? != std.Thread.getCurrentId());
     try std.testing.expect(hostNotice(overview) == null);
+}
+
+test "Host recovery reports a vanished checkpoint instead of starting" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host = try tmp.dir.createDirPathOpen(io, "host", .{ .permissions = .fromMode(0o700) });
+    defer host.close(io);
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const store = path[0..try host.realPath(io, &path)];
+    var ops = fake_operations;
+    ops.restore_settings = restoreSettings;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.job = .{ .start_host = .{ .restore = true } };
+    var origin: client.FailureOrigin = .local;
+    try overview.runJob(.{ .io = io, .origin = &origin });
+    const failure = overview.answer.start_host.launch.failed;
+    try std.testing.expectEqual(HostLaunch.Failure.Kind.restore_failed, failure.kind);
+    try std.testing.expectEqual(error.NoAppliedSettings, failure.err);
 }
 
 test "Host recovery retains a worker failure in the same typed launch result" {

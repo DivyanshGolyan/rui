@@ -26,6 +26,7 @@ pub fn valueWidth(width: u16) u16 {
 pub const Field = struct {
     label: []const u8,
     value: []const u8,
+    toggle: ?bool = null,
     tail: ?[]const u8 = null,
     right: ?[]const u8 = null,
     right_attention: bool = false,
@@ -33,6 +34,11 @@ pub const Field = struct {
     visible: bool = true,
     reserve: u16 = 0,
     quiet: bool = false,
+
+    fn valueText(self: Field) []const u8 {
+        const enabled = self.toggle orelse return self.value;
+        return if (enabled) "on" else "off";
+    }
 };
 pub const Current = union(enum) {
     one: ?usize,
@@ -54,7 +60,7 @@ pub const CustomChoice = struct {
     reset_draw: ?*const fn (*anyopaque) void = null,
     height: u16 = 8,
 };
-const Target = struct { row: u16, start: u16, end: u16, index: usize, choice: bool = false };
+const Target = struct { row: u16, start: u16, end: u16, index: usize, choice: bool = false, toggle: ?bool = null };
 
 pub const Style = struct {
     ground: vaxis.Style = .{},
@@ -526,7 +532,7 @@ fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     if (self.props.subtitle) |subtitle| widest = @max(widest, 4 + try text(ctx, subtitle, unicode));
     for (self.props.fields) |field| {
         if (!field.visible) continue;
-        const value = @max(field.reserve, try text(ctx, field.value, unicode) + try text(ctx, field.tail orelse "", unicode));
+        const value = @max(field.reserve, try text(ctx, field.valueText(), unicode) + try text(ctx, field.tail orelse "", unicode));
         widest = @max(widest, if (value == 0) 3 + try text(ctx, field.label, unicode) + RowInset.right else self.props.field_value_column + value + 1 + RowInset.right);
     }
     if (self.cursor.choice) |choice| {
@@ -549,6 +555,7 @@ fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
 fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, index: usize, row: u16, label_end: u16, start: u16, cell_style: vaxis.Style, children: *std.array_list.Managed(vxfw.SubSurface), targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
     const field = self.props.fields[index];
     const value_widget = if (self.props.custom_choice) |choice| if (choice.field == index) choice.value_widget else null else null;
+    var toggle: ?bool = null;
     if (value_widget) |value| {
         if (valueEnd(surface.size.width) > start) {
             const drawn = try value.draw(ctx.withConstraints(.{}, .{ .width = valueEnd(surface.size.width) - start, .height = 1 }));
@@ -562,13 +569,15 @@ fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, in
     } else {
         const tail = try displayText(ctx.arena, field.tail orelse "", self.props.unicode);
         const limit: u16 = @intCast(valueEnd(surface.size.width) -| ctx.stringWidth(tail));
-        const end = paintTo(ctx, surface.*, try displayText(ctx.arena, field.value, self.props.unicode), start, row, cell_style, limit);
+        const text = try displayText(ctx.arena, field.valueText(), self.props.unicode);
+        const end = paintTo(ctx, surface.*, text, start, row, cell_style, limit);
+        if (field.toggle != null and end -| start == ctx.stringWidth(text)) toggle = field.toggle;
         if (tail.len > 0) {
             const right = if (limit < label_end) surface.size.width else valueEnd(surface.size.width);
             _ = paintTo(ctx, surface.*, tail, @max(label_end, end), row, quietOn(self.props.style.quiet, cell_style), right);
         }
     }
-    if (field.selectable) try targets.append(.{ .row = row, .start = 0, .end = surface.size.width, .index = index });
+    if (field.selectable) try targets.append(.{ .row = row, .start = 0, .end = surface.size.width, .index = index, .toggle = toggle });
 }
 
 fn bindTargets(self: *Self, arena: std.mem.Allocator, targets: []const Target) std.mem.Allocator.Error!void {
@@ -656,6 +665,11 @@ fn controlLook(self: *const Self, cursor: bool, rect: Hover.Rect) vaxis.Style {
 fn visible(self: *const Self, logical: usize) ?u16 {
     if (logical < self.scroll or logical - self.scroll >= self.body.height) return null;
     return @intCast(logical - self.scroll + self.body.top);
+}
+
+pub fn drawnToggle(self: *const Self, index: usize) ?bool {
+    for (self.targets) |target| if (!target.choice and target.index == index) return target.toggle;
+    return null;
 }
 
 pub fn fieldRow(self: *const Self, index: usize) ?u16 {
