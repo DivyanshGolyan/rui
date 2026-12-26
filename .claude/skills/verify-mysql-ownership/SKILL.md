@@ -1,6 +1,6 @@
 ---
 name: verify-mysql-ownership
-description: Model-check who may write a MySQL Store and what a Host concludes after losing its connection around a COMMIT (fence, reconnect, lock reclaim, replay of unsaved work). Use when a change touches mysql_open.zig open/reclaim, Mysql.zig's fence, lost, Recovery or allowInlineCommit, mysql_commit.zig, lane_unit.zig's tryRecovery/resumeRecovery, Store.zig's classify/fence/closeGroup, write_batch.zig's commitsWithWrites/holds, or the store row's epoch and store_lane's commit_seq rules in docs/contracts/host.md.
+description: Model-check who may write a MySQL Store and what a Host concludes after losing its connection around a COMMIT (fence, reconnect, lock reclaim, replay of unsaved work). Use when a change touches mysql_open.zig open/reclaim, Mysql.zig's fence, lost or Recovery, mysql_commit.zig, lane_unit.zig's tryRecovery/resumeRecovery, Store.zig's classify, fence, closeHeld or Lane.allowInlineCommit, write_batch.zig's commitsWithWrites/holds, or the store row's epoch and store_lane's commit_seq rules in docs/contracts/host.md.
 ---
 
 # Verify MySQL Store ownership
@@ -44,7 +44,7 @@ The model describes these, at the sync commit below:
 | `HostWritesAccess`, `HostWrote` | An Access whose COMMIT does not ride its writes (a held group, or a write that could not take a row guard, `keepCommitOut`): `access.zig` `sendCommit` and `receiveCommit` sending the writes without a COMMIT (`sendWrites`, `sendNext`, `receiveWrites`). No savepoint is sent: an Access that fails after sending writes rolls the whole group back (`Mysql.zig` `rolledBackGroup`) and the group is given up as in `Redo` |
 | `HostCommitsGroup` | A connection's unit in `src/store/lane_unit.zig`: `step` calls `beginGroup` and closes unless `mayExtend` lets the group take another member (a full group, a replay or an ending Host closes it). A lone save closes with its own COMMIT (`Lane.last_member`). Outside the loop, `Store.requestDurable` closes it. `landGroupTickets` lands the group's tickets after the COMMIT; `Lane.discardLost` drops the tickets of a group it gives up (`giveUpAsked`) |
 | `HostCommitted`, `HostFenceFailed` | `Mysql.zig` `committed`; `stepFence` (error 1048 on the fence, or 3141 from the guard after it when the fence matched no row), read by `readPrefix` when the COMMIT rode the writes and by `stepCommit` otherwise |
-| `HostLosesConnection` | `Mysql.zig` `lost`, which takes its failure from `mysql_commit.lost`. With a unit attached (`State.independent`) it closes the `RecoveryGate` and starts `Recovery`; `Store.zig` `classify` then lets the lane recover. Without one, `classify` fences, which the model takes as a Host that stops. With more than one lane, a loss after the COMMIT answer also sets `mysql_commit.Tail` to `lost`, and the recovery's proof excuses the unread answers |
+| `HostLosesConnection` | `Mysql.zig` `lost`, which takes its failure from `mysql_commit.lost`. With a unit attached (`State.independent`) it closes the `RecoveryGate` and starts `Recovery`; `Store.zig` `classify` then lets the lane recover. Without one, `classify` fences, which the model takes as a Host that stops. A loss after the COMMIT answer starts it with the target `stood`, so `mysql_commit.prove` finds the work saved and `resumeRecovery` finishes the group without its unread answers |
 | `Redo` (in `Decide`) | `lane_unit.zig` `tryRecovery` and `resumeRecovery` after `mysql_commit.prove` answers `discard`: the group's unsaved Accesses are written again from the Store |
 | `HostReclaimReads`, `HostReclaimsLock`, `HostLockTimesOut`, `HostLosesReclaim` | `Mysql.zig` `Recovery.advance` driving `mysql_open.zig` `Reclaim` (IS_USED_LOCK and epoch, KILL, `GET_LOCK(name,10)`, epoch and commit_seq), without blocking; it decides with `mysql_commit.prove` |
 | `ServerEndsSession`, `ServerForgetsLock` | The MySQL server: a session outlives its client until KILL or a timeout; user locks free when the session ends |
@@ -81,7 +81,7 @@ Under `AdvisoryLock.cfg`, `RefusedMeansNotSaved` breaks: a Host loses its connec
 
 | Action | Code |
 | --- | --- |
-| `LaneLoses` | `Mysql.zig` `lost`; after the COMMIT answer on a multi-lane Store, `mysql_commit.Tail.on(.lost_after_answer)` |
+| `LaneLoses` | `Mysql.zig` `lost` |
 | `LaneReclaimReads`, `LaneReclaimsLock` | `Recovery.advance` driving `Reclaim` (the lane's own `GET_LOCK` and `commit_seq`) |
 | `LoseCommit`, `LostSocket` | `Mysql.zig` `lost` calls `beginRecovery` with what the lost COMMIT may have done (`Recovery.Target`) |
 | `Reconnect`, `WindowPasses` | `Recovery.advance` in `backoff` and `login`; `nextAttempt` allows a few reconnects a minute, then the Host is fenced |
