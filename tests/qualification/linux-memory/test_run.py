@@ -59,6 +59,7 @@ class CaptureTest(unittest.TestCase):
     def collect(self, out, *failures):
         ready = threading.Event()
         open_file = Path.open
+        samples_path = out.resolve() / "samples.jsonl"
         threads = SimpleNamespace(Thread=threading.Thread, Event=threading.Event)
 
         class Log(io.TextIOWrapper):
@@ -74,7 +75,7 @@ class CaptureTest(unittest.TestCase):
                 super().flush()
 
         def open_path(path, *args, **keywords):
-            if path == out / "samples.jsonl":
+            if path == samples_path:
                 if "open" in failures:
                     ready.set()
                     raise OSError("open failed")
