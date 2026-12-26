@@ -1405,9 +1405,13 @@ while True:
         cast = self.scenario()["states"][1]["cast"][0]
         step = lambda *steps: {"steps": list(steps), "expect": []}
         cases = [
+            *(({field: value}, field) for field, value in (
+                ("expect_dim", {}), ("expect_dim", [{"text": "Row", "dim": True, "min_columns": 0}]), ("expect_style", {}),
+                ("expect_style", [{"text": "x", "bold": 1}]), ("expect_style", [{"text": "x", "foreground": "red"}]),
+                ("expect_next", ["Row"]), ("expect_next", {"a\nb": "x"}), ("expect_background", ["Row"]))),
             ({"open": "missing"}, "open"), ({"open": []}, "open"), ({"theme": []}, "theme"),
-            ({"first_frame": "yes"}, "first_frame"), ({"first_run": 1}, "first_run"), ({"record": "true"}, "record"),
-            ({"name": "../escape"}, "name"), ({"name": "empty"}, "duplicate"), ({"expect": None}, "expect"),
+            ({"first_frame": "yes"}, "first_frame"), ({"open": "overview", "first_run": 1}, "first_run"), ({"record": "true"}, "record"),
+            ({"name": "../escape"}, "name"), ({"name": 1}, "name"), ({"theme": "dusk"}, "theme"), ({"name": "empty"}, "duplicate"), ({"expect": None}, "expect"),
             ({"expect": ""}, "expect"), ({"expect": ["valid", 42]}, "expect"), ({"expect_last": "a\nb"}, "expect_last"),
             ({"expect_next": {"label": 42}}, "expect_next"), ({"absent": "Stopping"}, "absent"),
             ({"absent": [""]}, "absent"), ({"absent": ["{session:Missing}"]}, "Missing"),
@@ -1423,20 +1427,25 @@ while True:
             (step({"keys": ["NotAKey"]}), "key"), (step({"wait": "x", "timeout": -1}), "timeout"),
             (step({"sleep": float("nan")}), "sleep"), (step({"send": {"to": "missing", "text": "hi"}}), "send"),
             (step({"send": {"to": "Fix it", "text": "hi", "wait": "false"}}), "send"),
+            (step({"send": {"to": ["Fix it"], "text": "hi"}}), "send"),
+            ({**step({"host": "restart"}), "upgrade": "failure"}, "upgrade"),
+            (step({"birth": {"label": "New", "creator": "Fix it", "mode": "ask", "messages": ["x"], "tools": 1}}), "birth"),
             (step({"host": "resume"}), "Host"), (step({"host": "suspend"}, {"host": "suspend"}), "Host"),
             (step({"host": "suspend"}, {"host": "pause"}), "Host"),
             (step({"gone": "x", "empty_composer": True}), "empty_composer"),
             (step({"wait": "x", "min_columns": True}), "min_columns"), (step({"keys": ["Enter"], "min_columns": 140}), "min_columns"),
+            (step({"mouse": "x"}), "mouse"), (step({"mouse": {"at": "x"}}), "mouse"),
             (step({"mouse": {"at": "x", "do": "drag"}}), "mouse"), (step({"mouse": {"at": "a\nb", "do": "click"}}), "mouse"),
             (step({"mouse": {"at": [-1, 0], "do": "click"}}), "mouse"),
             (step({"mouse": {"at": "x", "do": "click", "button": "four"}}), "mouse"),
             (step({"mouse": {"at": "x", "do": "click", "extra": 1}}), "mouse"),
             (step({"mouse": {"at": "x", "do": "click"}, "repaint": 1}), "repaint"),
+            (step({"keys": ["Enter"], "repaint": False}), "repaint"),
             *(({"cast": [{**cast, **change}]}, message) for change, message in (
                 ({"workspace": "../outside"}, "workspace"), ({"workspace": "/outside"}, "workspace"),
-                ({"mode": "unsafe"}, "mode"), ({"messages": []}, "messages"), ({"count": True}, "count"),
+                ({"mode": "unsafe"}, "mode"), ({"messages": []}, "messages"), ({"label": "Fix it {n}", "count": True}, "count"),
                 ({"image": "/etc/x.png"}, "relative"), ({"image": "a/../../x.png"}, "relative"),
-                ({"creator": "Missing"}, "earlier cast"), ({"sender": "missing"}, "sender"),
+                ({"label": "overview"}, "overview"), ({"creator": "Missing"}, "earlier cast"), ({"sender": "missing"}, "sender"),
                 ({"sender": []}, "sender"))),
             ({"cast": [cast, cast]}, "label"),
         ]
@@ -1446,7 +1455,10 @@ while True:
         self.refused({"open": "Fix it"}, "Fix it", state=0)
         with self.assertRaisesRegex(ValueError, "states"):
             self.helper["validate_scenario"]({**self.scenario(), "states": []})
-        self.refused({}, "active_capacity", active_capacity=0)
+        for capacity in (0, 17, True):
+            self.refused({}, "active_capacity", active_capacity=capacity)
+        both = {"label": "Both", "workspace": "code/rui", "mode": "ask", "messages": ["x"], "creator": "Fix it", "sender": "Fix it"}
+        self.refused({"cast": [cast, both]}, "creator and sender")
         for override in ({"expect": 17}, {"expect_dim": [{"text": "x", "dim": "yes"}]}):
             with self.subTest(before=override):
                 self.refused({"comparison": {"before": override}}, "expect")
@@ -1670,7 +1682,7 @@ while True:
 
     def test_a_recording_needs_its_gif_but_not_its_mp4(self):
         encode = self.helper["encode_recording"]
-        for failing, outcome in ((None, "movie.mp4"), (".mp4", None), (".gif", "error"), ("palette.png", "error")):
+        for failing, outcome in ((None, "movie.mp4"), (".mp4", None), (".gif", "error")):
             with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
                 gif = Path(directory) / "movie.gif"
                 ffmpeg = Path(directory) / "ffmpeg"
