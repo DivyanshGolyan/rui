@@ -63,8 +63,11 @@ def output_link(path, directory):
 
 
 def metadata(directory):
+    def scan_failed(error):
+        raise ProofError(f"cannot inventory {directory}: {error}") from error
+
     found = {}
-    for parent, dirs, files in os.walk(directory, followlinks=False):
+    for parent, dirs, files in os.walk(directory, onerror=scan_failed, followlinks=False):
         for name in sorted(dirs + files):
             path = Path(parent) / name
             info = path.lstat()
@@ -260,7 +263,8 @@ class Checkpoint:
             if safe[index]:
                 saved_entries = []
                 saved_root = self.destination / str(index) / "non-o"
-                attempt(str(saved_root), lambda: saved_entries.extend(saved_root.iterdir()))
+                if not attempt(str(saved_root), lambda: saved_entries.extend(saved_root.iterdir())):
+                    continue
                 saved_names = {path.name for path in saved_entries}
                 entries = []
                 attempt(str(root), lambda: entries.extend(root.iterdir()))
