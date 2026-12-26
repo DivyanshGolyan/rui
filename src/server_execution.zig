@@ -11685,10 +11685,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         if (unrelated) |next| try store_module.settleCallsForTesting(&storage, &tmp, next, "other-call", &.{.{ .item_id = "time", .name = "list_models", .encoded_call_id = "time", .decoded_call_id = "time", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
         var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
         defer host.model_lists.deinit();
-        host.lifecycle.dispatch_wake = try DispatchWake.init();
-        defer host.lifecycle.dispatch_wake.deinit();
         var parts: TestParts = undefined;
         parts.attach(&host, undefined);
+        host.lifecycle.dispatch_wake = try DispatchWake.init();
+        defer host.lifecycle.dispatch_wake.deinit();
         var dispatch: Run = testing_parts.dispatchOf(&host);
         var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
         const home = &homes[0];
