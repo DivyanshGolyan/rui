@@ -2513,9 +2513,9 @@ class UpgradeFramesTest(unittest.TestCase):
                         drive(types.SimpleNamespace(home=Path(directory)), types.SimpleNamespace(wait=wait),
                               {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"),
                               steps=lambda _run, _terminal, steps: sent.extend(steps))
-                        self.assertEqual([step["mouse"]["at"] for step in sent if "mouse" in step],
-                                         ["Settings"] if upgrade in ("updating", "failure") else [])
-                        self.assert_settings_seen_closed(sent)
+                        update_row = 4
+                        self.assertEqual(self.rows_chosen_in_settings(sent),
+                                         [update_row] if upgrade in ("updating", "failure") else [])
                         for marker in ([" · publishing"] + ["Updating…"] * (side == "after") if gate else []):
                             unmarked = types.SimpleNamespace(completed=chat.replace(marker, ""))
                             self.assertFalse(all(accepts(unmarked) for accepts in waits), marker)
@@ -2524,19 +2524,25 @@ class UpgradeFramesTest(unittest.TestCase):
                         if upgrade == "failure":
                             self.assertFalse(waits[-1](types.SimpleNamespace(completed=chat + "\nHost paused")))
 
-    def assert_settings_seen_closed(self, steps):
-        settings = "closed"
+    def rows_chosen_in_settings(self, steps):
+        settings, row, chosen = "closed", 0, []
         for step in steps:
-            if step.get("mouse", {}).get("at") == "Settings":
-                settings = "open"
-            elif "Esc" in step.get("keys", ()):
-                settings = "closing"
+            if step.get("mouse") == {"at": "Settings", "do": "click"}:
+                settings, row = "open", 0
             elif step.get("wait") == "Notifications":
                 self.assertEqual(settings, "open")
             elif step.get("gone") == "Notifications":
                 self.assertEqual(settings, "closing")
                 settings = "closed"
+            for key in step.get("keys", ()):
+                if key == "Esc":
+                    settings = "closing"
+                elif key == "Down":
+                    row += 1
+                elif key == "Enter" and settings == "open":
+                    chosen.append(row)
         self.assertEqual(settings, "closed")
+        return chosen
 
     def test_upgrade_viewport_reveals_the_list_only_when_a_chat_hides_it(self):
         reveal = self.helper["frame_upgrade_viewport"]
@@ -2571,16 +2577,22 @@ class UpgradeFramesTest(unittest.TestCase):
             root = Path(directory)
             run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
                 rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
+            def click(event):
+                self.assertNotIn("/releases/latest", releases.status, "retried while GitHub still refused")
+                if event["do"] == "click":
+                    events.append(f"clicked {event['at']}")
             def wait(predicate, *_args, **_kwargs):
                 if "retry-updating" not in events:
                     self.assertFalse(predicate(None), "went on before the server saw the archive request")
                     events.append("archive requested")
                     self.assertTrue(predicate(None))
-            terminal = types.SimpleNamespace(capture=types.SimpleNamespace(generation=3), mouse=lambda event: events.append(f"clicked {event['at']}"),
+            terminal = types.SimpleNamespace(capture=types.SimpleNamespace(generation=3), mouse=click,
                                              wait=wait)
             def drive(_run, _terminal, steps):
                 driven.extend(steps)
-                events.extend(f"clicked {step['mouse']['at']}" for step in steps if "mouse" in step)
+                for step in steps:
+                    if "mouse" in step:
+                        click(step["mouse"])
             def capture(_run, _terminal, _out, specimen, _size, _reason):
                 events.append(specimen["name"])
                 specimens.append(specimen)
@@ -2589,12 +2601,11 @@ class UpgradeFramesTest(unittest.TestCase):
                                                   "frame_steps": drive}):
                 journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
                         (releases, None, "0.70.10000"), root, (46, 30))
-            self.assertNotIn("/releases/latest", releases.status)
             order = [events.index(event) for event in (
                 "clicked Update failed", "archive requested", "retry-updating", "released", "retry-completed",
                 "clicked Settings", "clicked Version", "settings-version-up-to-date")]
             self.assertEqual(order, sorted(order))
-            self.assert_settings_seen_closed(driven)
+            self.assertEqual(self.rows_chosen_in_settings(driven), [])
             def accepts(specimen, screen):
                 seen = []
                 self.helper["frame_ready"](types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.append(
