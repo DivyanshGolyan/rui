@@ -573,6 +573,12 @@ class SelectionTest(unittest.TestCase):
     def select(self, graph, *paths, phase="review", linux_only=frozenset(), **options):
         options.setdefault("fixture_literals", {})
         result = select(list(paths), phase, AVAILABLE | graph.tables.fixtures.keys(), graph, **options)
+        self.assertEqual(result["phase"], phase)
+        self.assertEqual(result["native_required"], bool(result["native_targets"]))
+        self.assertLessEqual(set(result["server_targets"]), set(result["targets"]))
+        if phase == "development":
+            for review_only in ("native_targets", "mac_required", "upgrade_required", "cache_execution_checks"):
+                self.assertFalse(result[review_only], review_only)
         if len(paths) > 1:
             backwards = select(list(reversed(paths)), phase, AVAILABLE | graph.tables.fixtures.keys(), graph, **options)
             self.assertEqual(backwards, result, "the order of the changed files decided something")
