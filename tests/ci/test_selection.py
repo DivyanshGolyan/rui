@@ -513,8 +513,7 @@ class RealTablesTest(unittest.TestCase):
         for paths, family, expected in self.POLICY:
             for path in paths:
                 with self.subTest(path=path, family=family):
-                    selected = set(select([path], "review", AVAILABLE)[family])
-                    self.assertEqual({target for target in expected if not covers(target, selected)}, set())
+                    self.assertEqual(expected - set(select([path], "review", AVAILABLE)[family]), set())
         self.assertEqual(select(["tests/integration/previous_release_upgrade.py"], "review", AVAILABLE)["targets"], [])
         self.assertIn("check-full", NATIVE)
 
