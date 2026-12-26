@@ -309,6 +309,8 @@ class VerifyRuiTest(unittest.TestCase):
                 self.assertIn(str(run.store), argv)
                 self.assertEqual(bool(set(argv) & hidden_serve_options()), not restartable,
                                  "Upgrade refuses to restart a Host launched with a hidden serve option")
+                if not restartable:
+                    self.assertEqual(argv[argv.index("--test-call-ceiling") + 1], "8")
                 self.assertEqual(captured["env"]["HOST_ONLY"], "secret")
                 self.assertEqual("LD_PRELOAD" in captured["env"], not without_preload)
 
@@ -1565,11 +1567,20 @@ while True:
     def test_readiness_waits_skip_first_frames_and_reject_unmet_expectations(self):
         ready = self.helper["frame_ready"]
         state = {"name": "s", "steps": [], "expect": ["Stopped"], "absent": ["Stopping"]}
-        seen = []
-        terminal = types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.extend(
-            predicate(types.SimpleNamespace(completed=screen)) for screen in ("Working", "Stopped Stopping…", "Stopped")))
-        ready(terminal, state)
-        self.assertEqual(seen, [False, False, True])
+        overview = "Chats  Archived".ljust(40)
+        cases = [({}, ("Working", "Stopped Stopping…", "Stopped"), [False, False, True]),
+                 ({"absent_regex": [r"^ *○ [a-z0-9]{6} +now"]}, ("Stopped\n ○ 9xt4vy  now", "Stopped\n ○ New chat  now"),
+                  [False, True]),
+                 ({"full_overview": True}, (overview + "│ Stopped\n Root\nSettings", overview + "  \n Stopped\nSettings"),
+                  [False, True])]
+        for extra, screens, answers in cases:
+            with self.subTest(extra=extra):
+                seen = []
+                frames = [committed(screen, columns=140) for screen in screens]
+                ready(types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.extend(
+                    predicate(types.SimpleNamespace(completed=frame.text, frame=frame)) for frame in frames)),
+                      {**state, **extra})
+                self.assertEqual(seen, answers)
         ready(types.SimpleNamespace(wait=lambda *_a, **_k: self.fail("polled past the first frame")),
               {**state, "first_frame": True})
 
@@ -1607,6 +1618,9 @@ while True:
                 self.assertEqual(self.helper["fixture_bash_stdout"](result), "printed\nstdout:\nstdout tail:")
                 self.assertEqual(result, before)
         self.assertEqual(self.helper["fixture_bash_stdout"]({}), "")
+        summary = self.helper["fixture_summary"]
+        self.assertIn("Fixture", summary("hello", 4, 3))
+        self.assertNotIn("Fixture", summary("hello", 4, 3, "realistic"))
 
     def test_steps_start_only_after_the_opening_screen_is_ready(self):
         screens = ["Overview", COMPOSER + "\nOpening…", COMPOSER]
@@ -1677,14 +1691,14 @@ while True:
         recording["states"][0]["record"] = True
         unexpected["states"][1]["steps"] = [{"wait": "Before"}, {"keys": ["PgDn"]}]
         cases = [
-            (self.scenario(), {"only": "bad"}, "/lib", "unknown states: bad; valid states: empty, chat"),
-            (unexpected, {}, "/lib", "expect"),
-            (self.scenario(), {}, None, "this build has no screen library"),
-            (recording, {}, "/lib", "recordings require ffmpeg"),
-            (self.scenario(), {"record": True}, "/lib", "recordings require ffmpeg"),
+            (self.scenario(), {"only": "bad"}, "/lib", ("bad", "empty", "chat")),
+            (unexpected, {}, "/lib", ("expect",)),
+            (self.scenario(), {}, None, ("screen library",)),
+            (recording, {}, "/lib", ("ffmpeg",)),
+            (self.scenario(), {"record": True}, "/lib", ("ffmpeg",)),
         ]
-        for data, options, library, message in cases:
-            with self.subTest(message=message, options=options), tempfile.TemporaryDirectory() as temp:
+        for data, options, library, named in cases:
+            with self.subTest(named=named, options=options), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp) / "scenario.json"
                 path.write_text(json.dumps(data))
                 args = types.SimpleNamespace(**{"sha": "a" * 40, "scenario": path, "sizes": None, "only": "empty",
@@ -1697,7 +1711,8 @@ while True:
                     command(args)
                 allocate.assert_not_called()
                 render.assert_not_called()
-                self.assertIn(message, err.getvalue())
+                for word in named:
+                    self.assertRegex(err.getvalue(), rf"\b{word}\b")
 
     def test_screen_dependent_commands_refuse_a_build_without_a_screen_library(self):
         for name, args in (("cmd_term", types.SimpleNamespace(run="unused", no_tap=False)),
@@ -2272,13 +2287,19 @@ class UpgradeFramesTest(unittest.TestCase):
                             tempfile.TemporaryDirectory() as directory:
                         chat = ("! Couldn't reach GitHub; nothing changed\ncouldn't reach GitHub\nUpdate failed\n"
                                 " · publishing\nUpdating…\n" + "\n".join(drawn_composer([placeholder])))
+                        waits = []
                         def wait(predicate, description, *_args, **_kwargs):
+                            waits.append(predicate)
                             self.assertTrue(predicate(types.SimpleNamespace(completed=chat)), description)
                         releases = types.SimpleNamespace(version="1", requests=["/releases/redirect"])
                         gate = object() if upgrade == "updating" else None
                         drive(types.SimpleNamespace(home=Path(directory)), types.SimpleNamespace(wait=wait),
                               {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"),
                               steps=lambda *_a, **_kw: None)
+                        drafted = chat.replace(placeholder, "a draft".ljust(len(placeholder)))
+                        self.assertFalse(waits[0](types.SimpleNamespace(completed=drafted)))
+                        if upgrade == "failure":
+                            self.assertFalse(waits[-1](types.SimpleNamespace(completed=chat + "\nHost paused")))
 
     def test_upgrade_viewport_reveals_the_list_only_when_a_chat_hides_it(self):
         reveal = self.helper["frame_upgrade_viewport"]
