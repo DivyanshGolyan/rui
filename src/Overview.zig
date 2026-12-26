@@ -1342,8 +1342,8 @@ fn keepImage(raw: *anyopaque, image: @import("SessionInput.zig").Image, bytes: [
 }
 
 fn sweepDroppedImages(self: *Self) void {
-    const held = self.openHeldImages();
-    const count = held[0].len + held[1].len;
+    const frontend = if (self.app_session) |left| left.frontend else null;
+    const count = if (frontend) |open| open.input.heldImageCount() else 0;
     if (self.images.dropped(count)) self.sweepImages();
 }
 
@@ -1352,20 +1352,14 @@ fn storedImageStore(raw: *anyopaque) ?draft_image_store.Store {
     return self.images.store;
 }
 
-fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Image {
-    const left = self.app_session orelse return .{ &.{}, &.{} };
-    const frontend = left.frontend orelse return .{ &.{}, &.{} };
-    return frontend.input.heldImages();
-}
-
 fn sweepImages(self: *Self) void {
     const store = self.images.store orelse return;
     const gpa = self.init.gpa;
     var live: std.ArrayList(draft_image_store.Digest) = .empty;
     defer live.deinit(gpa);
     collect: {
-        for (self.openHeldImages()) |images| for (images) |image| live.append(gpa, image.digest()) catch break :collect;
         if (self.app_session) |left| if (left.frontend) |frontend| {
+            for (frontend.input.heldImages()) |images| for (images) |image| live.append(gpa, image.digest()) catch break :collect;
             var history = frontend.heldHistoryImages();
             while (history.next()) |image| live.append(gpa, image.digest) catch break :collect;
         };
