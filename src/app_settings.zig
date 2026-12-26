@@ -1634,6 +1634,42 @@ test "App settings choices submit typed edits and show saved values after the ba
     try std.testing.expectEqualStrings(upgrade_status.fieldTail(.checking, &page.upgrade_buffer), page.tail(.version).?);
 }
 
+test "App settings Enter and click toggle only the displayed Notifications value across refresh" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const Change = enum { none, saved, refreshed };
+    for ([_]bool{ true, false }) |shown| for (std.enums.values(Change)) |change| for ([_]bool{ false, true }) |click| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        var fixture: Fixture = .{ .home = home, .values = .{ .notifications = shown } };
+        var page: Self = .{ .backend = fixture.backend() };
+        try page.show();
+        if (!click) page.select(.notifications);
+        const before = try pageText(&page, ctx.alloc, 80, 20);
+        try std.testing.expect(std.mem.indexOf(u8, before, if (shown) "Notifications   on" else "Notifications   off") != null);
+
+        fixture.values = try preferences.update(home, .{
+            .notifications = if (change == .none) shown else !shown,
+            .permission_mode = .{ .set = .ask },
+        }, &.initFill(.configured));
+        if (change == .refreshed) try page.refresh();
+        if (click) {
+            const row = page.panel.fieldRow(@backingInt(Row.notifications)).?;
+            try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(row), .col = 1, .button = .left, .type = .press, .mods = .{} } });
+        } else try press(&page, &ctx, vaxis.Key.enter);
+
+        try std.testing.expectEqualDeep(preferences.Edit{ .notifications = !shown }, fixture.last_edit.?);
+        const saved = try preferences.load(home);
+        try std.testing.expectEqual(!shown, saved.notifications);
+        try std.testing.expectEqual(protocol.PermissionMode.ask, saved.permission_mode.?);
+        const after = try pageText(&page, ctx.alloc, 80, 20);
+        try std.testing.expect(std.mem.indexOf(u8, after, if (shown) "Notifications   off" else "Notifications   on") != null);
+    };
+}
+
 test "App settings failures stay on the field and can recover" {
     var fixture: Fixture = .{};
     var page: Self = .{ .backend = fixture.backend() };
