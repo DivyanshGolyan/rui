@@ -78,13 +78,18 @@ class UnreadSchemaTest(unittest.TestCase):
                 self.assertEqual(errors(unread, shipped, dict.fromkeys(shipped, 'x')), [])
                 self.assertEqual(errors(unread, shipped, dict.fromkeys(set(shipped) - {'table log'}, 'x')), [] if reads else [shipped['table log']])
 
-    def test_a_column_of_a_table_that_only_raw_sql_reads_can_be_allowed(self):
-        ddl = 'CREATE TABLE log(line,extra);'
-        shipped = findings(ddl, ())
-        unread = findings(ddl, (), untested=('SELECT line FROM log',))
-        self.assertEqual((set(shipped), set(unread)), ({'table log'}, {'log.extra'}))
-        self.assertEqual(errors(unread, shipped, {}), [unread['log.extra']])
-        self.assertEqual(errors(unread, shipped, {'log.extra': 'x'}), [])
+    def test_an_entry_for_a_column_only_raw_sql_reads_around_goes_stale_when_the_column_is_read_or_gone(self):
+        ddl, raw = 'CREATE TABLE log(line,extra);', ('SELECT line FROM log',)
+        allowed = {'log.extra': 'x'}
+        for ddl, shipped, stale in ((ddl, (), False), ('CREATE TABLE log(line);', (), True), (ddl, ('UPDATE log SET line=extra',), True)):
+            with self.subTest(ddl, shipped=shipped):
+                found = errors(findings(ddl, shipped, untested=raw), findings(ddl, shipped), allowed)
+                self.assertEqual([message.split(' from ')[0] for message in found], ['Remove log.extra'] if stale else [])
+
+    def test_an_unread_table_is_reported_once_without_its_columns(self):
+        unread = findings('CREATE TABLE log(line,extra);', ())
+        self.assertEqual(errors(unread, unread, {}), [unread['table log']])
+        self.assertEqual(errors(unread, unread, {'table log': 'x'}), [])
 
     def test_mysql_objects(self):
         found = objects(DDL + 'CREATE INDEX turn_updated_at ON turn(updated_at);')

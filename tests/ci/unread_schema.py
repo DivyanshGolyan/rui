@@ -98,7 +98,6 @@ def findings(ddl, shipped, elsewhere=frozenset(), untested=()):
                 found[f'index {index}'] = f'no shipped statement uses index {index} on {table}. {FIX}'
         if table not in tables_read:
             found[f'table {table}'] = f'no shipped statement reads table {table}. {FIX}'
-            continue
         for _, column, *_, key, hidden in db.execute(f'PRAGMA table_xinfo({table})').fetchall():
             if hidden != 1 and not key and column not in STAMPS | keys and (table, column) not in reads:
                 found[f'{table}.{column}'] = f'no shipped statement reads column {table}.{column}. {FIX}'
@@ -114,9 +113,10 @@ def objects(ddl):
 
 
 def errors(unread, unread_by_shipped, allowed):
-    return ([message for name, message in unread.items() if name not in allowed] +
+    return ([message for name, message in unread.items()
+             if name not in allowed and f"table {name.partition('.')[0]}" not in unread] +
             [f'Remove {name} from ALLOWED in tests/ci/unread_schema.py: it is read now, or gone.'
-             for name in allowed if not {name, f"table {name.partition('.')[0]}"} & unread_by_shipped.keys()])
+             for name in allowed if name not in unread_by_shipped])
 
 
 def main(rui, tests):
