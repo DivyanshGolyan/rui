@@ -380,32 +380,31 @@ test "every call, stop_action included, waits for a free execution slot" {
     try std.testing.expectEqual(action_domain.CoreTool.message_agent, message.tool);
 }
 
+fn queueParallelCalls(storage: *Store, tmp: *std.testing.TmpDir, comptime key: []const u8, count: usize) !protocol.Bounded(protocol.max_session_bytes) {
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var command = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    command.configuration.tools = try .of(&.{ "fetch_page", "message_agent" });
+    command.configuration.permission_mode.state = .value;
+    try command.configuration.permission_mode.value.set("bypass");
+    const session = (try storage.configure(&command, .{})).accepted.session;
+    try submitTestMessage(storage, tmp, key, key ++ "-message", session.slice(), "fetch");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const calls = [_]TestingCall{
+        .{ .item_id = "one", .name = "fetch_page", .encoded_call_id = "one", .decoded_call_id = "one", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        .{ .item_id = "two", .name = "fetch_page", .encoded_call_id = "two", .decoded_call_id = "two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        .{ .item_id = "core", .name = "message_agent", .encoded_call_id = "core", .decoded_call_id = "core", .encoded_arguments = "{\\\"id\\\":\\\"zzzzzz\\\",\\\"text\\\":\\\"hi\\\"}", .decoded_arguments = "{\"id\":\"zzzzzz\",\"text\":\"hi\"}" },
+    };
+    try settleCallsForTesting(storage, tmp, model, key ++ "-calls", calls[0..count]);
+    return session;
+}
+
 test "MCP calls in one Session run at once and recover without replay" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
-    for (&sessions, 0..) |*session, index| {
-        const key = if (index == 0) "mcp-parallel-a" else "mcp-parallel-b";
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var command = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-        command.configuration.tools = try .of(&.{ "fetch_page", "message_agent" });
-        command.configuration.permission_mode.state = .value;
-        try command.configuration.permission_mode.value.set("bypass");
-        const reply = try storage.configure(&command, .{});
-        try std.testing.expect(reply == .accepted);
-        session.* = reply.accepted.session;
-        try submitTestMessage(&storage, &tmp, key, if (index == 0) "mcp-parallel-message-a" else "mcp-parallel-message-b", session.slice(), "fetch");
-        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        const calls = [_]TestingCall{
-            .{ .item_id = "one", .name = "fetch_page", .encoded_call_id = "one", .decoded_call_id = "one", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-            .{ .item_id = "two", .name = "fetch_page", .encoded_call_id = "two", .decoded_call_id = "two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-            .{ .item_id = "core", .name = "message_agent", .encoded_call_id = "core", .decoded_call_id = "core", .encoded_arguments = "{\\\"id\\\":\\\"zzzzzz\\\",\\\"text\\\":\\\"hi\\\"}", .decoded_arguments = "{\"id\":\"zzzzzz\",\"text\":\"hi\"}" },
-        };
-        try settleCallsForTesting(&storage, &tmp, model, if (index == 0) "mcp-parallel-calls-a" else "mcp-parallel-calls-b", calls[0..(if (index == 0) @as(usize, 3) else 2)]);
-    }
+    const session = try queueParallelCalls(&storage, &tmp, "mcp-parallel-a", 3);
     var replacement_records = mcp_records;
     for (&replacement_records) |*record| {
         if (!std.mem.eql(u8, record.name, "fetch_page")) continue;
@@ -420,12 +419,15 @@ test "MCP calls in one Session run at once and recover without replay" {
     const first = first_call.action_id;
     try std.testing.expectEqual(first, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id);
     const binding = (try storage.admitActionAttempt(first_call, 1234, .{})).?.permit.binding;
+    const core = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+    try std.testing.expectEqual(first + 2, core.binding.action_id);
+    try std.testing.expect(try storage.failCoreCall(core.binding, "Invalid arguments: missing target.", .{}));
     const first_next = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp;
     try std.testing.expectEqual(first + 1, first_next.action_id);
     _ = (try storage.admitActionAttempt(first_next, 1234, .{})).?.permit.binding;
     var input: action_domain.ActionExecutionInput = undefined;
     try storage.readActionExecutionInput(.mcp, binding, &input);
-    try std.testing.expectEqualStrings(sessions[0].slice(), input.session.slice());
+    try std.testing.expectEqualStrings(session.slice(), input.session.slice());
     try std.testing.expectEqualStrings(input.session.slice(), input.runner.mcp.root.slice());
     try std.testing.expect(input.runner.mcp.parent == null);
     try std.testing.expectEqualStrings("fetch_page", input.runner.mcp.name.slice());
@@ -434,14 +436,12 @@ test "MCP calls in one Session run at once and recover without replay" {
     try std.testing.expectEqualStrings("docs", input.runner.mcp.server.slice());
     try std.testing.expectEqual(@as(u64, mcp_record.input_schema.len), input.runner.mcp.input_schema.?.length);
     try std.testing.expectEqualSlices(u8, &protocol.contentDigest(mcp_record.input_schema), &input.runner.mcp.input_schema.?.digest);
-    const core = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
-    try std.testing.expectEqual(first + 2, core.binding.action_id);
-    try std.testing.expect(try storage.failCoreCall(core.binding, "Invalid arguments: missing target.", .{}));
     try std.testing.expect(try storage.recoverOneUncertainAction(action_domain.ActiveOperationFilter.empty()));
     try std.testing.expect(try storage.recoverOneUncertainAction(action_domain.ActiveOperationFilter.empty()));
     for ([_]u64{ first, first + 1 }) |recovered| {
         try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN content c ON c.content_id=action.resolution_content_id WHERE action.action_id=?1 AND action.attempt_ordinal=1 AND action.resolution_code='indeterminate' AND CAST(c.payload AS TEXT) LIKE ?2", .{ recovered, "%Host stopped%" }));
     }
+    const other_session = try queueParallelCalls(&storage, &tmp, "mcp-parallel-b", 2);
     const other_call = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp;
     const other = other_call.action_id;
     try std.testing.expect(other > first + 2);
@@ -449,7 +449,7 @@ test "MCP calls in one Session run at once and recover without replay" {
     const other_next = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp;
     try std.testing.expectEqual(other + 1, other_next.action_id);
     const sent = (try storage.admitActionAttempt(other_next, 5_000, .{})).?.permit.binding;
-    var stop = try completeSessionStop("mcp-parallel-stop", sessions[1].slice());
+    var stop = try completeSessionStop("mcp-parallel-stop", other_session.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     _ = try storage.settleActionAttempt(unsent, .spawn_failed, "not available", .{});
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN content c ON c.content_id=action.resolution_content_id WHERE action.action_id=?1 AND action.resolution_code='spawn_failed' AND CAST(c.payload AS TEXT) LIKE ?2", .{ unsent.action_id, "%not available%" }));
