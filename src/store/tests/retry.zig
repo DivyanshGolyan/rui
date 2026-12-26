@@ -95,14 +95,14 @@ test "failure facts fold the winning 401 claim and its retry exactly once" {
             try std.testing.expectEqual(.answered, row.evidence.?.renewal.?.effect);
             try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call", .{}), row.retry_due_ms.?);
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
-            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_at_ms=1 WHERE edge=1", .{});
             try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
 
             const unsettled = try configureTestSession(&storage, "facts-unsettled-config");
             try submitTestMessage(&storage, &tmp, "unsettled-input", "unsettled-message", unsettled.slice(), "retry");
             const open = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expect(try storage.claimModelAuthRefreshObserved(open, claim));
-            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_at_ms=1 WHERE edge=1", .{});
             try request.session.set(unsettled.slice());
             try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
             try std.testing.expect(!storage.isFenced());
@@ -168,7 +168,7 @@ test "failure facts seek through action edges, missing owners and stale session 
             request.selector.list.?.created_seq += 1;
             try std.testing.expectError(error.InvalidCursor, storage.readDiagnostics(&request, &page));
             request.selector = .{ .one = cursor.after };
-            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE owner_kind=2", .{});
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_at_ms=1 WHERE owner_kind=2", .{});
             try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
         }
     }.run);
@@ -224,9 +224,9 @@ test "failure facts mark only displaced model attempts and close without a fifth
             try storage.readDiagnostics(&request, &page);
             try std.testing.expectEqualDeep(first, page.rows[0]);
             request.selector = .{ .list = null };
-            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE occurrence=?1", .{retry_policy.maximum_attempts});
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_at_ms=1 WHERE occurrence=?1", .{retry_policy.maximum_attempts});
             try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
-            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=NULL,edge=3 WHERE occurrence=?1", .{retry_policy.maximum_attempts});
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_at_ms=NULL,edge=3 WHERE occurrence=?1", .{retry_policy.maximum_attempts});
             try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
             try std.testing.expect(!storage.isFenced());
         }
@@ -370,7 +370,7 @@ test "exhausted retry recovery skips a damaged Session and ends another Session'
             inline for (.{
                 "UPDATE session SET provider='' WHERE session_ref=?1",
                 "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
-                "UPDATE session_state SET open_turn_id=0,open_call_id=0 WHERE session_ref=?1",
+                "UPDATE session_state SET open_turn_id=0,open_operation_id=0 WHERE session_ref=?1",
                 "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
                 "DELETE FROM session WHERE session_ref=?1",
                 "DELETE FROM turn WHERE session_ref=?1",

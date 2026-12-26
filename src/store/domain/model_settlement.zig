@@ -236,14 +236,14 @@ fn attemptStanding(facts: anytype, binding: AttemptBinding) error{ StaleAttemptB
     return error.StaleAttemptBinding;
 }
 
-const open_call_sql = "(s_state.open_turn_id=o.turn_id AND s_state.open_call_id=o.operation_id)";
+const open_operation_sql = "(s_state.open_turn_id=o.turn_id AND s_state.open_operation_id=o.operation_id)";
 
 const attempt_facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ standing_columns ++ ",o.session_ref=?5 AS same_session,o.purpose AS compaction,o.admission_position," ++
         "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
-        "CASE WHEN ?2 THEN " ++ open_call_sql ++ " ELSE 0 END AS turn_open," ++
+        "CASE WHEN ?2 THEN " ++ open_operation_sql ++ " ELSE 0 END AS turn_open," ++
         "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ child_domain.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
         "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
         "FROM model_call o LEFT JOIN session s ON s.session_ref=o.session_ref LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
@@ -529,7 +529,7 @@ pub const SettleFailure = struct {
         const session = row.session;
         if (row.retry_waiting) return error.StaleAttemptBinding;
         const report = failure_report.json.encode(failure.report(), t.input.entry.lane.reportScratch([failure_report.json.max_bytes]u8));
-        var retry_due_ms: ?u64 = null;
+        var retry_due_at_ms: ?u64 = null;
         switch (try t.settling().settle(code, .{
             .attempt_ordinal = binding.attempt_ordinal,
             .compact = compact,
@@ -538,10 +538,10 @@ pub const SettleFailure = struct {
             .random = t.retry_random,
         })) {
             .retries => |due| {
-                retry_due_ms = try due.at(try store_core.readUnixMilliseconds(t.input.io));
+                retry_due_at_ms = try due.at(try store_core.readUnixMilliseconds(t.input.io));
                 try schedule_retry.queue(r, .{
                     .operation_id = binding.operation_id,
-                    .due_at_ms = retry_due_ms.?,
+                    .due_at_ms = retry_due_at_ms.?,
                     .code = code,
                     .attempt_ordinal = binding.attempt_ordinal,
                     .session = session,
@@ -570,7 +570,7 @@ pub const SettleFailure = struct {
                 }
             },
         }
-        facts_writer.queueModel(r, session, row.created_seq.get(), binding, .settle, failure.evidence(), retry_due_ms);
+        facts_writer.queueModel(r, session, row.created_seq.get(), binding, .settle, failure.evidence(), retry_due_at_ms);
         if (t.refused_revision) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, report);
         if (faults.before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -592,7 +592,7 @@ fn optionalText(text: []const u8) ?[]const u8 {
 const exhausted_attempts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT o.operation_id,o.turn_id,s.created_seq," ++ rsql.session_head_columns ++ "," ++
-        open_call_sql ++ " AS turn_open " ++
+        open_operation_sql ++ " AS turn_open " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " AND o.operation_id>?1 ORDER BY o.operation_id LIMIT ?2",
     .Args = struct { after: u64, limit: u64 },
@@ -785,7 +785,7 @@ fn SettleFacts(comptime offered: bool) type {
         .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
             "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
             rsql.session_head_columns ++ ",s.birth_id," ++
-            open_call_sql ++ " AS turn_open," ++
+            open_operation_sql ++ " AS turn_open," ++
             "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
             history_import.importOpenSql("s") ++ " AS importing," ++
             "coalesce(head.permission_mode,0) AS permission_mode,s.revision," ++

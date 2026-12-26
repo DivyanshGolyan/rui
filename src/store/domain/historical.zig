@@ -1387,7 +1387,7 @@ fn decodePrefixSeal(encoded: ?[prefix_seal.encoded_bytes]u8) error{CorruptStore}
 }
 
 const record_prefix_seal = rsql.Write(.{
-    .sql = "UPDATE session_state SET prefix_seal=?2 WHERE session_ref=@session(?1) AND open_turn_id=?3 AND open_call_id=?4",
+    .sql = "UPDATE session_state SET prefix_seal=?2 WHERE session_ref=@session(?1) AND open_turn_id=?3 AND open_operation_id=?4",
     .Args = struct { session: rsql.SessionHead, seal: [prefix_seal.encoded_bytes]u8, turn_id: u64, operation_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });

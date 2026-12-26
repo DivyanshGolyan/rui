@@ -704,9 +704,9 @@ pub fn expectApproval(expected: protocol.ActivityItem.ApprovalRequested, actual:
 }
 
 pub fn attach(storage: *Store, parent: []const u8, child: []const u8) !void {
-    const parent_seq = try queryU64(storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{parent});
-    try exec(storage, "UPDATE session SET parent_ref=?1,parent_seq=?2 WHERE session_ref=?3", .{ parent, parent_seq, child });
-    try exec(storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT p.session_ref,p.birth_id,c.session_ref,c.birth_id FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1 AND c.session_ref=?2", .{ parent, child });
+    const parent_birth = try queryU64(storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{parent});
+    try exec(storage, "UPDATE session SET parent_ref=?1,parent_birth=?2 WHERE session_ref=?3", .{ parent, parent_birth, child });
+    try exec(storage, "INSERT INTO session_child(sender_ref,sender_birth,child_ref,child_birth) SELECT p.session_ref,p.birth_id,c.session_ref,c.birth_id FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1 AND c.session_ref=?2", .{ parent, child });
 }
 
 pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faults) !bool {
@@ -872,7 +872,7 @@ fn rederiveHeads(storage: *Store) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try rawExec(storage, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,detail) " ++
+    try rawExec(storage, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,detail) " ++
         "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,?1 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)", .{session_state.detail.idle_text});
     const states = try tableRows(storage, arena, "session_state");
     const turns = try tableRows(storage, arena, "turn");
@@ -926,7 +926,7 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
     const states = try tableRows(storage, arena, "session_state");
     const state_ref_at = columnIndex(states.names, "session_ref");
     const detail_at = columnIndex(states.names, "detail");
-    const kept_names = [_][]const u8{ "open_turn_id", "open_call_id", "turn_continues", "queue_first" };
+    const kept_names = [_][]const u8{ "open_turn_id", "open_operation_id", "turn_continues", "queue_first" };
     var kept_at: [kept_names.len]usize = undefined;
     for (kept_names, &kept_at) |name, *at| at.* = columnIndex(states.names, name);
     for (states.rows) |state| {
@@ -939,7 +939,7 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
             if (stored != value) break false;
         } else true;
         if (same) continue;
-        try rawExec(storage, "UPDATE session_state SET open_turn_id=?1,open_call_id=?2,turn_continues=?3,queue_first=NULLIF(?4,0) WHERE session_ref=?5", .{ want[0].?, want[1].?, want[2].?, want[3] orelse 0, ref });
+        try rawExec(storage, "UPDATE session_state SET open_turn_id=?1,open_operation_id=?2,turn_continues=?3,queue_first=NULLIF(?4,0) WHERE session_ref=?5", .{ want[0].?, want[1].?, want[2].?, want[3] orelse 0, ref });
     }
 }
 
@@ -998,7 +998,7 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3, comptime model: []const u8,
         "instructions_updated,tool_set_id,permission_mode,effort_source_revision) " ++
         "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1','" ++ model ++ "',1," ++
         "0," ++ tool_set ++ ",0,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
-    try sqlite.exec(database, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,detail) " ++
+    try sqlite.exec(database, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,detail) " ++
         "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,'{\"v\":3}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
     try sqlite.exec(database, "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":3}' AND session_ref IN " ++
         "(SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)");
@@ -1760,7 +1760,7 @@ fn appendLength(arena: std.mem.Allocator, out: *std.ArrayList(u8), length: usize
 const clock_columns = [_][]const u8{
     "admitted_at",      "applied_at",  "attempt_at",   "background_at", "changed_at",  "created_at",      "decided_at",         "delivered_at",
     "fetched_at",       "outcome_at",  "published_at", "recorded_at",   "resolved_at", "retry_due_at_ms", "retry_scheduled_at", "stopped_at",
-    "obligation_since", "observed_at", "retry_due_ms",
+    "obligation_since", "observed_at",
 };
 
 fn masked(table: []const u8, name: []const u8, mask_link_id: bool) bool {

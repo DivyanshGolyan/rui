@@ -1241,7 +1241,7 @@ const TestingBegin = struct {
 };
 
 const counted_dating = rsql.Write(.{
-    .sql = "UPDATE session SET parent_seq=?2 WHERE session_ref=@session(?1) AND revision=?3",
+    .sql = "UPDATE session SET parent_birth=?2 WHERE session_ref=@session(?1) AND revision=?3",
     .Args = struct { session: rsql.SessionHead, at: u64, revision: u64 },
     .expect = .{ .counted = .{ .otherwise = error.TestingGuard } },
 });
@@ -1708,7 +1708,7 @@ fn sh105_a_counted_write_commits_only_when_it(case: *store_testing.Case) !void {
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "counted-config");
-    const dated = "SELECT coalesce(parent_seq,0) FROM session";
+    const dated = "SELECT coalesce(parent_birth,0) FROM session";
     const created = try store_testing.queryU64(&storage, dated, .{});
     for ([_]u64{ 0, 2 }) |rows| {
         try std.testing.expectError(error.TestingGuard, countedDatingForTesting(&storage, session.slice(), 7, 1, rows));

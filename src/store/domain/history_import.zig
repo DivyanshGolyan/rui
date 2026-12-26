@@ -37,10 +37,6 @@ pub const Step = struct {
     pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, operation: ?u64) void {
         a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .operation = operation });
     }
-
-    pub fn queueTurn(_: Step, a: anytype, session: rsql.SessionHead, turn_id: u64) void {
-        a.write(mark_turn, .{ .turn_id = turn_id, .session = session });
-    }
 };
 
 const next_item = rsql.Read(.{
@@ -56,12 +52,6 @@ const advance = rsql.Write(.{
     .sql = "UPDATE session SET import_next_ordinal=?3+CASE WHEN ?4 IS NULL THEN 1 WHEN EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=@session(?2) AND o.parent_operation_id=?4 AND o.resolution_code IS NULL) THEN 0 ELSE 1 END " ++
         "WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
     .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, operation: ?u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-const mark_turn = rsql.Write(.{
-    .sql = "UPDATE turn SET imported=1 WHERE turn_id=?1 AND session_ref=@session(?2) AND imported IS NULL",
-    .Args = struct { turn_id: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 

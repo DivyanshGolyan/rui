@@ -2918,7 +2918,7 @@ const ending_details = rsql.Read(.{
         "JOIN turn t ON t.turn_id=o.turn_id AND t.session_ref=o.session_ref AND t.operation_id=o.operation_id " ++
         "JOIN session s ON s.session_ref=o.session_ref LEFT JOIN session_revision r ON r.session_ref=s.session_ref AND r.revision=o.settings_revision " ++ timer_source ++
         "LEFT JOIN failure_fact f ON f.session_ref=s.session_ref AND f.session_created_seq=s.created_seq AND f.owner_kind=1 " ++
-        "AND f.owner_id=o.operation_id AND f.occurrence=o.attempt_ordinal AND f.edge=2 AND f.retry_due_ms IS NULL " ++
+        "AND f.owner_id=o.operation_id AND f.occurrence=o.attempt_ordinal AND f.edge=2 AND f.retry_due_at_ms IS NULL " ++
         "LEFT JOIN failure_fact c ON c.session_ref=f.session_ref AND c.session_created_seq=f.session_created_seq " ++
         "AND c.owner_kind=f.owner_kind AND c.owner_id=f.owner_id AND c.occurrence=f.occurrence AND c.edge=1",
     .Args = rsql.RowListOf(struct { slot: u64, session: SessionId, operation_id: u64 }, page_size),

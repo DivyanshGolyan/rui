@@ -637,7 +637,7 @@ test "Session mail overlapping Stops cover wide and deep live edges and retire o
             for (0..18) |i| {
                 var name: [6]u8 = undefined;
                 const id = if (i < 2) leaf.slice() else try std.fmt.bufPrint(&name, "9{d:0>5}", .{i});
-                try testing.exec(&storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq,retired) VALUES(?1,?2,?3,?4,?5)", .{ root.slice(), root_birth, id, @as(u64, 100 + i), @as(u64, @intFromBool(i == 17)) });
+                try testing.exec(&storage, "INSERT INTO session_child(sender_ref,sender_birth,child_ref,child_birth,retired) VALUES(?1,?2,?3,?4,?5)", .{ root.slice(), root_birth, id, @as(u64, 100 + i), @as(u64, @intFromBool(i == 17)) });
             }
             var tree: Tree = .{};
             for ([_][]const u8{ "first", "second" }) |key| {
@@ -657,7 +657,7 @@ test "Session mail overlapping Stops cover wide and deep live edges and retire o
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
             try hop(&storage, leaf.slice(), root.slice(), &tree, true);
             try hop(&storage, leaf.slice(), root.slice(), &tree, false);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_child WHERE retired=1 AND child_seq=100 AND since IS NULL", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_child WHERE retired=1 AND child_birth=100 AND since IS NULL", .{}));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_child WHERE retired=0 AND child_ref=?1", .{leaf.slice()}));
         }
     }.run);
