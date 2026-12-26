@@ -1,9 +1,10 @@
 const std = @import("std");
 
 pub const version = 1;
+const list_growth_bytes = 256;
 
 pub fn Scratch(comptime max_bytes: usize) type {
-    return [2 * max_bytes + 2 * std.atomic.cache_line]u8;
+    return [2 * max_bytes + list_growth_bytes]u8;
 }
 
 pub fn encode(stored: anytype, out: []u8) []const u8 {
