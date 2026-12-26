@@ -9085,7 +9085,7 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     try std.testing.expect(!storage.isFenced());
 }
 
-test "a find_tools reload that runs out of heap stops dispatch and saves nothing, and its asks fold into one more list once the call runs again" {
+test "a find_tools reload that runs out of heap fails the lane and saves nothing, and a new Host finishes it with one more list" {
     const testing = store_module.testing;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -9131,16 +9131,17 @@ test "a find_tools reload that runs out of heap stops dispatch and saves nothing
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        host_parts.attach(&host, undefined);
+        run = testing_parts.runOf(&host, &execution_state);
         run.shared.allocator = failing.allocator();
         const ran = runCoreCall(&run);
-        run.shared.allocator = std.testing.allocator;
         try std.testing.expect(!storage.isFenced());
         if (!failing.has_induced_failure) break try ran;
-        try std.testing.expect(!host.lifecycle.launchAllowed());
         if (ran) |_| return error.TestExpectedError else |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => {},
             else => return err,
         }
+        try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
     }
     try std.testing.expect(owner.rows[0].ask_generation.load(.acquire) >= 3);
     var text: [256]u8 = undefined;
