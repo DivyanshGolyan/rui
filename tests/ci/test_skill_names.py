@@ -2,6 +2,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import tokenize
 import unittest
 
 
@@ -38,6 +39,11 @@ def repository_names(root):
     for path in listed.decode().split("\0"):
         file = root / path
         if path.endswith(".md") or not file.is_file():
+            continue
+        if path == CHECKER:
+            with file.open("rb") as source:
+                names.update(token.string for token in tokenize.tokenize(source.readline)
+                             if token.type == tokenize.NAME)
             continue
         if path.endswith(".zig"):
             names.update((path, file.name))
