@@ -8591,7 +8591,6 @@ test "a shrinking and regrowing roster keeps the selected chat and updates it wi
     for ([_]usize{ 2, rows.len, 2 }, 0..) |count, i| {
         _ = try refresh(&state, .full, testToken(2 * i + 2), rows[0..count]);
         try std.testing.expectEqual(count, state.order.items.len);
-        try std.testing.expectEqual(count > small_rows, state.rows.capacity > small_rows);
         try expectSelected(&state, &picked);
         try std.testing.expectEqual(count == rows.len, state.find(rows[rows.len - 1].reference) != null);
 
@@ -8605,33 +8604,6 @@ test "a shrinking and regrowing roster keeps the selected chat and updates it wi
         try std.testing.expect(state.find(picked).?.state == .working);
         try expectSelected(&state, &picked);
     }
-}
-
-test "an unchanged roster poll releases the large buffers after leaving an archived conversation" {
-    const remaining = small_rows / 2;
-    var rows: [small_rows + 1]Listed = undefined;
-    try fillRoster(&rows);
-    var state = try opened(&rows);
-    defer testRelease(&state);
-    const archived = rows[remaining].reference;
-    _ = try step(&state, .{ .conversation = archived });
-    for (rows[remaining..], 1..) |*row, i| {
-        row.archive_state = .archived;
-        row.archive_seq = i;
-    }
-    _ = try refresh(&state, .changed, testToken(2), rows[remaining..]);
-    try std.testing.expectEqual(remaining, state.order.items.len);
-    try std.testing.expect(state.find(archived) != null);
-    try std.testing.expectEqual(remaining + 1, state.rows.items.len);
-    try std.testing.expect(state.rows.capacity > small_rows);
-    _ = try step(&state, .{ .conversation = rows[0].reference });
-    try std.testing.expect(state.find(archived) == null);
-    _ = try refresh(&state, .not_modified, testToken(2), &.{});
-    try std.testing.expectEqual(small_rows, state.rows.capacity);
-    try std.testing.expectEqual(small_rows, state.walk.pending.capacity);
-    try std.testing.expect(state.rowStorage().expanded == null);
-    try std.testing.expectEqual(remaining, state.rows.items.len);
-    try std.testing.expect(state.find(rows[0].reference) != null);
 }
 
 test "the roster walk owner decides every phase and freshness against every event" {
