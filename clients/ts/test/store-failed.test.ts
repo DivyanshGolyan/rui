@@ -6,6 +6,38 @@ import { RuiRequestError, RuiStartError, RuiStoreFailedError, RuiUnavailableErro
 import { WIRE_VERSION } from "../src/transport.ts";
 import { canonical, dispatched, emptyPage, failureOf, info, openScripted, openScriptedLine, unrelatedBusy, unrelatedInvocation, type Step } from "./scripted-host.ts";
 
+const tool = { name: "ping", description: "Return ok.", inputSchema: { type: "object" }, run: () => "ok" };
+
+for (const { name, plans, error } of [
+	{ name: "Store failure", plans: [[{ kind: "reply", status: 500, body: canonical }]], error: RuiStoreFailedError },
+	{ name: "fatal restart", plans: [[{ kind: "exit" }], [{ kind: "dispatch_fenced", storeFailed: false }]], error: RuiUnavailableError },
+] satisfies { name: string; plans: Step[][]; error: typeof RuiStoreFailedError | typeof RuiUnavailableError }[]) {
+	test(`app tools stop on ${name} without closing the client`, { timeout: 5_000 }, async (t) => {
+		const { rui, receipt, close } = await openScriptedLine([[{ holdUpgrade: true }]], ...plans);
+		t.after(close);
+		const server = rui.tools.serve("k7m2qx", [tool]);
+		await receipt("upgrade", "held", t.signal);
+		await assert.rejects(info(rui), error);
+		await server.done;
+		await rui.tools.serve("k7m2qx", [tool]).done;
+	});
+}
+
+test("app tools reopen after a retryable restart failure", { timeout: 10_000 }, async (t) => {
+	const { rui, receipt, close } = await openScriptedLine(
+		[[], [], [{ holdUpgrade: true }]], [{ kind: "exit" }], [{ kind: "exit_before_ready" }], [],
+	);
+	t.after(close);
+	const exited = once(rui, "exit");
+	const pending = failureOf(info(rui));
+	await exited;
+	const server = rui.tools.serve("k7m2qx", [tool]);
+	assert.ok(await pending instanceof RuiUnavailableError);
+	await receipt("upgrade", "held", t.signal);
+	server.close();
+	await server.done;
+});
+
 test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and nothing else latches it", { timeout: 90_000 }, async (t) => {
 	await t.test("a canonical_store_failure reply rejects the pending calls and every later call with one error", async () => {
 		const { rui, close } = await openScripted([

@@ -529,6 +529,7 @@ for (const { name, errors, fatal } of [
 	{ name: "two unknown failures", errors: [new Error("lost"), new Error("lost again")], fatal: true },
 ]) {
 	test(`a claimed call ${fatal ? "stops serving" : "recovers"} after a status error (${name})`, async (t) => {
+		const stopped = new AbortController();
 		let reads = 0;
 		let runs = 0;
 		const host = scripted({
@@ -536,11 +537,12 @@ for (const { name, errors, fatal } of [
 			intercept(path) {
 				if (path !== "/v1/read-action") return;
 				const error = errors[reads++];
+				if (error instanceof RuiStoreFailedError) stopped.abort(error);
 				if (error) return Promise.reject(error);
 			},
 		});
 		const results = () => host.requests.filter((request) => request.kind === "app_call_result");
-		const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run() { runs++; return "ok"; } }]);
+		const server = serveAppTools({ ...host.link, stopped: stopped.signal }, firstCall.session, [{ ...alpha, run() { runs++; return "ok"; } }]);
 		t.after(() => server.close());
 		const done = server.done.catch((error: unknown) => error);
 		await settle();

@@ -128,14 +128,13 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	/** Answer app tool calls: `serve(lane, tools)` claims the calls a lane's Sessions make to `tools`. */
 	readonly tools = {
 		serve: (lane: string, tools: readonly AppTool[], options?: ServeOptions): AppToolServer => serveAppTools({
+			stopped: this.#stopServing.signal,
 			exchange: (path, build, environment, limits, signal) => this.exchange(path, build, environment, limits, signal),
 			openLine: async (handler, signal) => {
 				const host = await this.#ready(signal);
 				return Line.open({ socketPath: this.#launch.socketPath, instance: host.instance, handler, signal });
 			},
-		}, lane, tools, {
-			signal: options?.signal ? AbortSignal.any([this.#stopServing.signal, options.signal]) : this.#stopServing.signal,
-		}),
+		}, lane, tools, options),
 	};
 
 	private constructor(launch: Launch, runtimeDir: string, host: Host, profile: Recorder | undefined) {
@@ -363,6 +362,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		clearTimeout(this.#restart);
 		for (const fail of this.#exchanges) fail(this.#storeFailed);
 		this.#fail(this.#storeFailed);
+		this.#stopServing.abort(this.#storeFailed);
 		return this.#storeFailed;
 	}
 
@@ -490,6 +490,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 				this.#fail(new RuiUnavailableError(`the Rui Host could not restart: ${error.message}`, { cause: error }));
 				if (retryable) return this.#scheduleRestart();
 				this.#dead = new RuiUnavailableError(`the Rui Host cannot restart: ${error.message}`, { cause: error });
+				this.#stopServing.abort(this.#dead);
 			}
 			await this.#profile?.close();
 			disposeLaunch(this.#launch);

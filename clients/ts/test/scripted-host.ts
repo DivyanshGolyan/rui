@@ -16,6 +16,7 @@ export type Step =
 	| { kind: "legacy_ready"; store: string }
 	| { kind: "echo" }
 	| { kind: "exit" }
+	| { kind: "exit_before_ready" }
 	| { kind: "late_fence" };
 
 export const INSTANCE = "f".repeat(32);
@@ -84,6 +85,7 @@ process.stdin.on("data", chunk => {
   bytes.fill(0);
   const fence = steps[0]?.kind === "fence" ? steps[0].when : undefined;
   if (fence === "before_ready") return fenceAndExit();
+  if (steps[0]?.kind === "exit_before_ready") return exit(1);
   const socketPath = path.join(frame.interface.dir, "rui.sock");
   fs.rmSync(socketPath, { force: true });
   server = net.createServer(socket => {
