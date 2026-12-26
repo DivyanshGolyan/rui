@@ -401,7 +401,7 @@ pub const Requests = struct {
         var text: [session_list.archived_cursor_text_bytes]u8 = undefined;
         const request = protocol.list_sessions_request;
         try body.appendShape(request.head ++ request.archived_archive ++ request.cursor ++ request.window ++ request.tail, .{
-            paths.store_identity.slice(), @as(?[]const u8, null), @as(u64, 0), @as(u64, 0), session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows),
+            paths.store_identity.slice(), @as(?[]const u8, null), @as(u64, 0), session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows),
         });
         var read = try openRead(self, &paths, "/v1/list-sessions", body.slice(), null);
         defer read.close(self.io);
