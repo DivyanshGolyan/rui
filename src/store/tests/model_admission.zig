@@ -2981,7 +2981,7 @@ test "model admission work stays bounded for one and sixteen Sessions with cover
                     try counter.begin(case, &storage);
                     defer counter.cancel();
                     const count = try storage.admitModels(.message, .{}, null, preparation, out[done..width]);
-                    cost += try counter.finish();
+                    cost += try counter.finishWrite();
                     try std.testing.expect(count != 0 or preparation.pending());
                     if (!case.rerun) try std.testing.expectEqual(width, count);
                     done += count;
@@ -3034,7 +3034,7 @@ fn MeasuredWrite(comptime S: type) type {
             try work.begin(case, storage);
             defer work.cancel();
             try storage.queue().write(write, storage.testingLane(), .{&self});
-            return work.finish();
+            return work.finishWrite();
         }
     };
 }
@@ -3046,8 +3046,8 @@ fn seedProjectionRows(storage: *Store, session: []const u8, turn: u64, first: u6
         "SELECT ?2+i-1,?3,?2+i,?4,instructions_content_id,100+i,1,1 FROM seq JOIN session s ON s.session_ref=?3", .{ count, first, session, turn });
     try store_testing.withoutForeignKeys(storage, "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,compaction_trigger) " ++ projection_sequence ++
         "SELECT session_ref,i+1,?2+i,workspace,provider,codec,model,instructions_content_id,1,tool_set_id,permission_mode,compaction_trigger FROM seq JOIN session_revision r ON r.session_ref=?3 AND r.revision=1", .{ count, first, session });
-    try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id,recorded_at) " ++ projection_sequence ++
-        "SELECT ?2,i,'agents_md','/repo',zeroblob(32),instructions_content_id,1 FROM seq JOIN session s ON s.session_ref=?2", .{ count, session });
+    try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id) " ++ projection_sequence ++
+        "SELECT ?2,i,'agents_md','/repo',zeroblob(32),instructions_content_id FROM seq JOIN session s ON s.session_ref=?2", .{ count, session });
 }
 
 test "model projection work grows with new entries and ignores another Session's batch" {
@@ -3140,8 +3140,8 @@ test "model projection partitions one write across Sessions with prior turns and
 
             fn seed(batch: Batch, storage: *Store) !void {
                 try seedProjectionRows(storage, &batch.session, batch.turn, batch.first, batch.count);
-                try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id,recorded_at) " ++ skill_sequence ++
-                    "SELECT ?2,?1+i+p-1,'skill',?3+i-1,p,CASE p WHEN 1 THEN 'first' ELSE 'second' END,instructions_content_id,1 " ++
+                try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id) " ++ skill_sequence ++
+                    "SELECT ?2,?1+i+p-1,'skill',?3+i-1,p,CASE p WHEN 1 THEN 'first' ELSE 'second' END,instructions_content_id " ++
                     "FROM seq CROSS JOIN skills JOIN session s ON s.session_ref=?2 WHERE i%2=1", .{ batch.count, &batch.session, batch.first });
             }
 
@@ -3286,8 +3286,8 @@ test "model admission work for pressure and effort stays within the history budg
             var row: model_admission_domain.Probe.pressure.Args.Row = .{ .session = id, .covered = frontier, .frontier = frontier, .results = frontier, .first = 1, .cutoff = 1, .uncovered = 0 };
             _ = try Pressure.measure(case, &storage, row);
             const calls = try Pressure.measure(case, &storage, row);
-            try store_testing.exec(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
-                "SELECT operation_id,0,session_ref,admission_position+1,CASE WHEN purpose=1 THEN 4 ELSE 1 END,1,zeroblob(32),0,?1,0 FROM model_call WHERE operation_id>100", .{content});
+            try store_testing.exec(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,extras_content_id) " ++
+                "SELECT operation_id,0,session_ref,admission_position+1,CASE WHEN purpose=1 THEN 4 ELSE 1 END,1,zeroblob(32),?1 FROM model_call WHERE operation_id>100", .{content});
             try stats.apply(&storage);
             row.uncovered = bytes;
             _ = try Pressure.measure(case, &storage, row);

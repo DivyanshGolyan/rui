@@ -166,7 +166,6 @@ test "INS-4 private-only model output never becomes a conversation row" {
                 .answer_length = 0,
                 .answer_digest = protocol.contentDigest(""),
                 .ending = .whole,
-                .response_id = .{},
                 .model_evidence = testing_absent_model_evidence,
                 .request_id = .{},
             }, .{});

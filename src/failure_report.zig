@@ -96,8 +96,73 @@ pub const Report = struct {
     }
 };
 
+pub const json = struct {
+    pub const version = 1;
+    // MySQL: JSON text it builds has a space after each colon and comma.
+    const widest_framing = "{\"v\": 1, \"code\": \"\", \"message\": \"\", \"code_cut\": true, \"message_cut\": true}";
+    pub const max_bytes = 2 * max_stored_bytes + widest_framing.len;
+
+    pub fn encode(report: *const Report, out: *[max_bytes]u8) ?[]const u8 {
+        if (report.isEmpty()) return null;
+        var writer: std.Io.Writer = .fixed(out);
+        write(report, &writer) catch unreachable;
+        return writer.buffered();
+    }
+
+    fn write(report: *const Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{{\"v\":{d}", .{version});
+        for ([_]*const Part{ &report.code, &report.message }, [_][]const u8{ "code", "message" }) |part, name| {
+            if (part.text.len == 0) continue;
+            try w.print(",\"{s}\":", .{name});
+            try std.json.Stringify.encodeJsonString(part.text.slice(), .{}, w);
+        }
+        if (report.code.cut) try w.writeAll(",\"code_cut\":true");
+        if (report.message.cut) try w.writeAll(",\"message_cut\":true");
+        try w.writeAll("}");
+    }
+
+    const Version = struct {
+        pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !Version {
+            const number = std.fmt.comptimePrint("{d}", .{version});
+            return switch (try source.next()) {
+                .number => |digits| if (std.mem.eql(u8, digits, number)) .{} else error.UnexpectedToken,
+                else => error.UnexpectedToken,
+            };
+        }
+    };
+
+    const Text = struct {
+        bytes: []const u8 = "",
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !Text {
+            return switch (try source.nextAlloc(allocator, .alloc_if_needed)) {
+                inline .string, .allocated_string => |bytes| .{ .bytes = bytes },
+                else => error.UnexpectedToken,
+            };
+        }
+    };
+
+    const Stored = struct {
+        v: Version,
+        code: ?Text = null,
+        message: ?Text = null,
+        code_cut: bool = false,
+        message_cut: bool = false,
+    };
+
+    pub fn decode(text: []const u8) ?Report {
+        if (text.len > max_bytes) return null;
+        var scratch: [2 * max_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+        const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
+        const report = Report.restore(if (stored.code) |code| code.bytes else null, stored.code_cut, if (stored.message) |message| message.bytes else null, stored.message_cut) catch return null;
+        return if (report.isEmpty()) null else report;
+    }
+};
+
 fn repeat(comptime unit: []const u8, comptime count: usize) *const [unit.len * count]u8 {
     const filled = comptime blk: {
+        @setEvalBranchQuota(2 * count + 1000);
         var out: [unit.len * count]u8 = undefined;
         for (0..count) |index| @memcpy(out[index * unit.len ..][0..unit.len], unit);
         break :blk out;
@@ -139,4 +204,39 @@ test "CM-69 a provider failure report keeps its code and message, each whole or 
         try std.testing.expectEqualStrings(case.line, report.joined(&out));
         try std.testing.expectEqual(case.line.len == 0, report.isEmpty());
     }
+}
+
+test "every report survives its JSON, and text of another version or shape is not a report" {
+    var widest: Report = .{};
+    widest.code.text.set(repeat("\\", max_part_bytes)) catch unreachable;
+    widest.message.text.set(repeat("\"", max_stored_bytes - max_part_bytes - 8)) catch unreachable;
+    widest.code.cut = true;
+    widest.message.cut = true;
+    var buffer: [json.max_bytes]u8 = undefined;
+    for ([_]Report{ read("c", ""), read("", "say \"é\" \\ 🙂"), read(repeat("c", 257), repeat("m", 257)), .ofMessage(repeat("\"", max_stored_bytes)), widest }) |report| {
+        const decoded = json.decode(json.encode(&report, &buffer).?).?;
+        for ([_]Part{ report.code, report.message }, [_]Part{ decoded.code, decoded.message }) |kept, found| {
+            try std.testing.expectEqualStrings(kept.text.slice(), found.text.slice());
+            try std.testing.expectEqual(kept.cut, found.cut);
+        }
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), json.encode(&.empty, &buffer));
+    try std.testing.expectEqualStrings("m", json.decode("{\"v\": 1, \"code\": null, \"message\": \"m\"}").?.message.text.slice());
+    for ([_][]const u8{
+        "",
+        "null",
+        "{\"v\":1}",
+        "{\"message\":\"m\"}",
+        "{\"v\":2,\"message\":\"m\"}",
+        "{\"v\":1,\"message\":\"m\",\"extra\":1}",
+        "{\"v\":1,\"message\":1}",
+        "{\"v\":\"1\",\"message\":\"m\"}",
+        "{\"v\":1,\"message\":[109]}",
+        "{\"v\":1,\"message\":\"m\",\"message_cut\":2}",
+        "{\"v\":1,\"message\":\"\"}",
+        "{\"v\":1,\"message\":\"a\\nb\"}",
+        "{\"v\":1,\"message\":\"\xff\"}",
+        "{\"v\":1,\"message\":\"m\",\"code_cut\":true}",
+        "{\"v\":1,\"message\":\"m\"}" ++ repeat(" ", json.max_bytes),
+    }) |text| try std.testing.expectEqual(@as(?Report, null), json.decode(text));
 }

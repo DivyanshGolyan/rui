@@ -716,7 +716,7 @@ fn insertSession(a: anytype, head: rsql.SessionHead, creation: *const Creation, 
 }
 
 const insert_state = rsql.Write(.{
-    .sql = "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,open_action_count,detail,effort_binding,offer_key,offer_set) VALUES(@session(?1),1,0,0,0,?2,0,?3,?4)",
+    .sql = "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,detail,effort_binding,offer_key,offer_set) VALUES(@session(?1),1,0,0,?2,0,?3,?4)",
     .Args = struct { session: rsql.SessionHead, detail: []const u8, offer_key: u64, offer_set: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
