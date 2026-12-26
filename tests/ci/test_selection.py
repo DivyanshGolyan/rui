@@ -916,10 +916,11 @@ class SelectionTest(unittest.TestCase):
 
     def test_only_a_compiled_or_compiler_input_is_type_checked_on_macos(self):
         graph = self.graph({"src/logic_tests.zig": 'const cores = .{\n};\nconst t = @embedFile("embedded.txt") ++ @embedFile("../contract.json");',
-                            "src/embedded.txt": "", "contract.json": ""})
+                            "src/embedded.txt": "", "contract.json": "", "src/unread.txt": "", "unread.json": ""})
         for path, expected in (("made.zig", True), ("made.zon", True), ("made.c", True), ("made.h", True),
                                ("src/made.patch", True), ("src/made.sh", True), (".github/actions/setup/action.yml", True),
-                               ("src/embedded.txt", True), ("contract.json", True), ("made.py", False), ("made.ts", False), ("made.md", False)):
+                               ("src/embedded.txt", True), ("contract.json", True),
+                               ("src/unread.txt", False), ("unread.json", False), ("made.py", False), ("made.ts", False), ("made.md", False)):
             for phase in ("development", "review"):
                 with self.subTest(path=path, phase=phase):
                     self.assertEqual(self.select(graph, path, phase=phase)["typecheck_macos"], expected)
