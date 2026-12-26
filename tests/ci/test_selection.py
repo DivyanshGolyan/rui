@@ -1924,7 +1924,7 @@ fi
                                      'only one top-level line: a job override could restore cache-write authority')
 
     def test_only_cache_maintenance_saves_directly_or_holds_the_r2_write_secret(self):
-        privileged = re.compile(r'actions/cache(?:/save)?@|publish-maker:|secrets\.R2_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b')
+        privileged = re.compile(r'actions/cache(?:/save)?@|publish-maker:|actions/setup/caches/maker|secrets\.R2_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b')
         for path in Path('.github/workflows').glob('*.y*ml'):
             if path.name != 'cache-maintenance.yml':
                 with self.subTest(workflow=path.name):

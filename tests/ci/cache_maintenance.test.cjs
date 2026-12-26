@@ -910,7 +910,9 @@ test('the publication script reads the checked-out commit itself', () => {
     assert.deepEqual(publish(repository, first), ['compiler-key=compiler', '']);
     commit('second');
     assert.equal(publish(repository, first)[0], 'compiler-key=');
-    const [refused, log] = publish(directory, first);
+    const outside = join(directory, 'outside');
+    mkdirSync(outside);
+    const [refused, log] = publish(outside, first);
     assert.equal(refused, 'compiler-key=');
     assert.equal(log, 'Cache save refused: the checked-out commit cannot be read\n');
   } finally { rmSync(directory, {recursive: true, force: true}); }
