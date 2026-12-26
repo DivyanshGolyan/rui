@@ -724,12 +724,15 @@ class SelectionTest(unittest.TestCase):
                     self.assertEqual((result["targets"], result["native_targets"]), ([], []))
 
     def test_development_runs_the_reached_unit_roots_and_leaves_fixtures_and_native_runs_out(self):
-        graph = self.graph({"src/owner.zig": "", "src/cli.zig": ""}, {"one-integration": ((), ("src/owner.zig",), ())},
+        script = "tests/integration/one.py"
+        graph = self.graph({"src/owner.zig": "", "src/cli.zig": "", script: ""},
+                           {"one-integration": ((script,), ("src/owner.zig",), ())},
                            unit_roots={"test-native": ("src/owner.zig",)})
         result = self.select(graph, "src/owner.zig", phase="development")
         self.assertEqual(result["targets"], ["test-logic", "test-native"])
         self.assertEqual(result["native_targets"], [])
         self.assertFalse(result["mac_required"] or result["upgrade_required"])
+        self.assertEqual(self.select(graph, script, phase="development")["targets"], ["test-logic"])
 
     def test_a_broad_gate_replaces_only_the_checks_it_covers(self):
         fixtures = {name: ((f"tests/integration/{name}.py",), (), ()) for name in ("one", "two", "outside")}
