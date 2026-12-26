@@ -2352,7 +2352,7 @@ const SqliteDigests = struct { rows: [32]u8, replies: [32]u8 };
 var sh110_sqlite_digest: ?SqliteDigests = null;
 
 fn unitWithinBudget(outer: *const RoundMeter, point: EntryPoint, request: lane_unit.Unit.Request) !lane_unit.Unit.Result {
-    var meter: RoundMeter = .{ .storage = outer.storage, .checked = outer.checked };
+    var meter: RoundMeter = .{ .storage = outer.storage };
     var unit: lane_unit.Unit = .{ .lane = meter.storage.testingLane() };
     meter.start();
     try std.testing.expect(try unit.submit(request));
@@ -2364,7 +2364,7 @@ fn unitWithinBudget(outer: *const RoundMeter, point: EntryPoint, request: lane_u
 
 fn stopWithinBudget(meter: *RoundMeter, point: EntryPoint) !void {
     try meter.stop(point);
-    if (meter.checked and !withinBudget(if (meter.storage.kind() == .sqlite) .sqlite else .mysql, point, meter.measured.get(point).?)) return error.RoundBudgetExceeded;
+    if (!withinBudget(if (meter.storage.kind() == .sqlite) .sqlite else .mysql, point, meter.measured.get(point).?)) return error.RoundBudgetExceeded;
 }
 
 fn withinBudget(engine: store_testing.Engine, point: EntryPoint, measured: RoundMeter.Measured) bool {
@@ -2384,7 +2384,7 @@ fn failedResponseOnLoan(outer: *const RoundMeter, session: []const u8, attempt: 
     const Ignored = struct {
         fn notify(_: *anyopaque) void {}
     };
-    var meter: RoundMeter = .{ .storage = outer.storage, .checked = outer.checked };
+    var meter: RoundMeter = .{ .storage = outer.storage };
     var wake = try @import("../DispatchWake.zig").init();
     defer wake.deinit();
     var unit: lane_unit.Unit = .{ .lane = meter.storage.testingLane() };
@@ -2417,7 +2417,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     vtable.now = MailClock.now;
     storage.io.vtable = &vtable;
     defer storage.io = std.testing.io;
-    var meter: RoundMeter = .{ .storage = &storage, .checked = true };
+    var meter: RoundMeter = .{ .storage = &storage };
     var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
     defer replies.deinit();
     var clock: lane_unit.Unit.Crossings = .{};
@@ -2766,7 +2766,7 @@ fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store
     const capacity = action_domain.Capacity.fromFree(1, false);
     _ = try storage.dispatchWork(false, capacity);
     var input: ActionExecutionInput = undefined;
-    var sample: RoundMeter = .{ .storage = &storage, .checked = meter.checked };
+    var sample: RoundMeter = .{ .storage = &storage };
     sample.start();
     const direct = try shared_fixtures.settleLaunchCall(&storage, &tmp, model, capacity, .{}, &input, false);
     try sample.stop(.settleModelSuccessForBash);
@@ -2806,14 +2806,14 @@ fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *stor
     const selected = (try replies.keep(storage.nextAction(runner, .fromFree(1, false)))).?;
     const binding = (try replies.keep(storage.admitActionAttempt(selected, 1234, .{}))).?.permit.binding;
     var input: ActionExecutionInput = undefined;
-    var sample: RoundMeter = .{ .storage = &storage, .checked = meter.checked };
+    var sample: RoundMeter = .{ .storage = &storage };
     sample.start();
     try storage.readActionExecutionInput(runner, binding, &input);
     try sample.stop(.readLocalExecutionInput);
     const measured = sample.measured.get(.readLocalExecutionInput).?;
     if (runner == .timer) {
         meter.measured.set(.readLocalExecutionInput, measured);
-    } else if (meter.checked) {
+    } else {
         try std.testing.expectEqual(meter.measured.get(.readLocalExecutionInput).?, measured);
     }
     _ = replies.keep(&input);
@@ -3278,11 +3278,11 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         try std.testing.expect(seal_read == null);
         _ = replies.keep(seal_read);
         try meter.stop(.readAttemptField);
-        var turn_read: RoundMeter = .{ .storage = storage, .checked = meter.checked };
+        var turn_read: RoundMeter = .{ .storage = storage };
         turn_read.start();
         _ = try view.turnStart();
         try turn_read.stop(.readAttemptField);
-        if (meter.checked) try std.testing.expectEqual(meter.measured.get(.readAttemptField).?, turn_read.measured.get(.readAttemptField).?);
+        try std.testing.expectEqual(meter.measured.get(.readAttemptField).?, turn_read.measured.get(.readAttemptField).?);
         const seal: historical_domain.PrefixSeal = .{ .anchor = null, .admission_position = 1, .span_length = 0, .digest = @splat(0), .binding = @splat(0) };
         meter.start();
         try view.recordPrefixSeal(&seal);
@@ -4180,7 +4180,7 @@ test "SH-110 mail upgrade rehearses plain, compound and compacted Turns on the c
             var storage: Store = undefined;
             try @import("old_store.zig").openBeforeMail(case, &storage, &tmp);
             defer storage.close() catch unreachable;
-            var meter: RoundMeter = .{ .storage = &storage, .checked = true };
+            var meter: RoundMeter = .{ .storage = &storage };
             var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
             defer replies.deinit();
             try plainTurn(&storage, &tmp, &meter, &replies);

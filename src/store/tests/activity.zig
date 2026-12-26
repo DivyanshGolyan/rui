@@ -1588,6 +1588,12 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
     try store_testing.forEachEngine(struct {
         const Cost = struct { rounds: [5]u16, work: [5]u64 };
         const Stats = store_testing.HistoryStats;
+        const Sample = struct { stats: Stats, reopened: Stats.ActivityTables.Reopen };
+        const samples = [_]Sample{
+            .{ .stats = .stale, .reopened = .calls },
+            .{ .stats = .stale, .reopened = .history },
+            .{ .stats = .analyzed, .reopened = .none },
+        };
 
         fn run(case: *store_testing.Case) !void {
             const small = try measure(case, 10);
@@ -1596,7 +1602,7 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
                 .sqlite => .{ .ceiling = 140_000, .allowance = 4_000 },
                 .mysql => .{ .ceiling = 10_000, .allowance = 1_500 },
             };
-            for (std.enums.values(Stats), small, large) |stats, a, b| {
+            for (samples, small, large) |sample, a, b| {
                 try std.testing.expectEqual(a.rounds, b.rounds);
                 const grouped: store_testing.WorkBound = switch (case.engine) {
                     .sqlite => .{ .ceiling = 8_000, .allowance = 2_500 },
@@ -1604,12 +1610,12 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
                 };
                 for (a.work, b.work, [_][]const u8{ "backward", "forward", "grouped backward", "grouped forward", "expanded" }, 0..) |before, after, direction, i| {
                     const limit = if (i == 2 or i == 3) grouped else bound;
-                    try limit.check(case, stats, direction, before, after);
+                    try limit.check(case, sample.stats, direction, before, after);
                 }
             }
         }
 
-        fn measure(engine: *store_testing.Case, history: usize) ![2]Cost {
+        fn measure(engine: *store_testing.Case, history: usize) ![samples.len]Cost {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1648,12 +1654,12 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
             var stop = try completeSessionStop("cost-stop", session.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
 
-            var cost: [2]Cost = undefined;
+            var cost: [samples.len]Cost = undefined;
             var opening: protocol.ActivityPage = .{ .direction = .backward };
             try opening.session.set(session.slice());
-            for (std.enums.values(Stats), &cost) |stats, *sample| {
-                try stats.apply(&storage);
-                const tables = try Stats.ActivityTables.hold(&storage, if (stats == .analyzed) .none else .calls);
+            for (samples, &cost) |setting, *sample| {
+                try setting.stats.apply(&storage);
+                const tables = try Stats.ActivityTables.hold(&storage, setting.reopened);
                 defer tables.release();
                 const warm = try store_core.activityPageForTesting(&storage, opening);
                 var forward: protocol.ActivityPage = .{ .end = warm.end, .position = tail - 1 };
@@ -2965,6 +2971,9 @@ test "grouped Activity batch work stays bounded when one publication has many or
                 try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const session = try configureTestSession(&storage, "batch-config");
+                const Stats = store_testing.HistoryStats;
+                try Stats.beforeSeed(&storage);
+                defer Stats.restore(&storage);
                 const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
                 const content = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT instructions_content_id FROM head_settings session WHERE session_ref=?1", .{session.slice()});
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
@@ -2983,31 +2992,33 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     "SELECT value+1000000,3,?2,zeroblob(32),1,'accepted',0,0,value+1000000,?2,1,0,?3+value,1,0 FROM sequence", .{ calls, session.slice(), end + 1 });
                 try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + calls + 2, session.slice() });
                 try store_testing.reloadIdentities(&storage);
-                const Tables = store_testing.HistoryStats.ActivityTables;
-                const tables = try Tables.hold(&storage, .none);
-                defer tables.release();
-                if (engine.engine == .mysql) try Tables.warmMetadata(&storage);
                 const conversation = @import("../../activity_read.zig").conversation;
-                for ([_]protocol.ActivityPage{
-                    .{ .session = session, .view = .grouped, .limit = 1, .kinds = conversation, .position = end - 1, .end = end },
-                    .{ .session = session, .view = .grouped, .limit = 1, .kinds = conversation, .position = end, .end = end },
-                    .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .call, .hosted_call, .compacted, .stop }) },
-                    .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .assistant, .instruction, .skill, .agents_md, .admission, .received, .approval_requested, .session_changed }) },
-                }) |request| {
-                    const ceiling: u64 = switch (engine.engine) {
-                        .sqlite => 2_000,
-                        .mysql => 120,
-                    };
-                    var work: store_testing.ReadWork = .{};
-                    try work.begin(engine, &storage);
-                    defer work.cancel();
-                    const page = try store_core.activityPageForTesting(&storage, request);
-                    const units = try work.finish();
-                    errdefer std.debug.print("page of {d} calls, {t} at {d}, {d} work units\n", .{ calls, request.view, request.position, units });
-                    try std.testing.expect(units > 0 and units <= ceiling);
-                    if (request.view == .raw or request.position == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
-                        try std.testing.expectEqual(1, ActivityRow.count(&page));
-                        try std.testing.expectEqual(calls, ActivityRow.at(&page, 0).steps.count);
+                for (std.enums.values(Stats)) |stats| {
+                    try stats.apply(&storage);
+                    const tables = try Stats.ActivityTables.hold(&storage, if (stats == .stale) .history else .none);
+                    defer tables.release();
+                    if (engine.engine == .mysql) try Stats.ActivityTables.warmMetadata(&storage);
+                    for ([_]protocol.ActivityPage{
+                        .{ .session = session, .view = .grouped, .limit = 1, .kinds = conversation, .position = end - 1, .end = end },
+                        .{ .session = session, .view = .grouped, .limit = 1, .kinds = conversation, .position = end, .end = end },
+                        .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .call, .hosted_call, .compacted, .stop }) },
+                        .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .assistant, .instruction, .skill, .agents_md, .admission, .received, .approval_requested, .session_changed }) },
+                    }) |request| {
+                        const ceiling: u64 = switch (engine.engine) {
+                            .sqlite => 2_000,
+                            .mysql => 120,
+                        };
+                        var work: store_testing.ReadWork = .{};
+                        try work.begin(engine, &storage);
+                        defer work.cancel();
+                        const page = try store_core.activityPageForTesting(&storage, request);
+                        const units = try work.finish();
+                        errdefer std.debug.print("page of {d} calls, {t}, {t} at {d}, {d} work units\n", .{ calls, stats, request.view, request.position, units });
+                        try std.testing.expect(units > 0 and units <= ceiling);
+                        if (request.view == .raw or request.position == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
+                            try std.testing.expectEqual(1, ActivityRow.count(&page));
+                            try std.testing.expectEqual(calls, ActivityRow.at(&page, 0).steps.count);
+                        }
                     }
                 }
             }

@@ -413,7 +413,9 @@ pub fn restoreStatistics(storage: *Store, comptime table: []const u8) !void {
 pub const ActivityTables = struct {
     peer: ?*wire.Connection = null,
 
-    pub fn hold(storage: *Store, reopen: enum { none, calls, history }) !ActivityTables {
+    pub const Reopen = enum { none, calls, history };
+
+    pub fn hold(storage: *Store, reopen: Reopen) !ActivityTables {
         if (storage.kind() != .mysql) return .{};
         const peer = try std.testing.allocator.create(wire.Connection);
         errdefer std.testing.allocator.destroy(peer);
