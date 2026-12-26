@@ -1450,9 +1450,16 @@ def terminal_cases(root, binary, releases, artifacts):
             assert b"Upgrade cancelled; nothing changed." in receipt and b"Upgrade installation failed" not in receipt, receipt.decode()
             assert screen.entries == screen.restorations == 1, "cancelled Upgrade relaunched"
         with terminal_process(overview_args(binary, c), env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
-            screen = TerminalScreen(master, process)
+            screen = TerminalScreen(master, process, record=True)
             screen.launch_overview()
-            screen.start_upgrade()
+            releases.status["/releases/latest"] = 503
+            try:
+                screen.start_upgrade()
+                screen.contains("couldn't reach GitHub")
+                screen.close_settings()
+            finally:
+                del releases.status["/releases/latest"]
+            screen.start_upgrade(releases)
             screen.contains(" · publishing")
             screen.close_settings()
             screen.contains("Publishing; cancelling no longer rolls back")
@@ -1461,6 +1468,9 @@ def terminal_cases(root, binary, releases, artifacts):
                                           "overview α ignored", "overview β paste")
             published.unlink()
             proof_relaunched(c, screen, process)
+            receipt = screen.recorded.split(b"\x1b[?1049l", 1)[1].split(b"\x1b[?1049h", 1)[0]
+            assert receipt.count(b"Upgrade check failed") == 1, receipt
+            assert b"Upgraded to Rui" not in receipt, receipt
             proof_ready(c, previous, old_host)
             assert "alt+i info" not in screen.observe(), "overview reopened as a conversation"
             screen.overview(ready=False)
@@ -1952,6 +1962,8 @@ def first_click_watch_cases(root, binary, releases):
     try:
         for columns in (140, 46):
             TERMINAL_COLUMNS = columns
+            installed = (f"{releases.version} running · {selected} installed" if columns == 140
+                         else f"{releases.version}→{selected}")
             for outcome in ("newer", "unchanged", "error", "cancel"):
                 fixture = Releases(future_archive)
                 try:
@@ -2000,14 +2012,14 @@ def first_click_watch_cases(root, binary, releases):
                             before_requests = len(fixture.requests)
                             click(screen, "Version")
                             if outcome == "newer":
-                                screen.until(lambda: archive.entered.is_set() or "up to date" in screen.capture.completed,
-                                             "first Settings click reaches newer archive or reports current")
-                                assert archive.entered.is_set(), ("first click reported up to date", fixture.requests[before_requests:])
+                                screen.until(lambda: archive.entered.is_set() or installed in screen.capture.completed,
+                                             "first Settings click reaches newer archive or reports the installed version")
+                                assert archive.entered.is_set(), ("first click reported the installed version", fixture.requests[before_requests:])
                                 if columns == 140:
                                     screen.contains("preparing Upgrade")
                                 assert fixture.sums_path in fixture.requests[before_requests:], fixture.requests
                             elif outcome == "unchanged":
-                                screen.contains("up to date")
+                                screen.contains(installed)
                                 assert not archive.entered.is_set()
                             elif outcome == "error":
                                 screen.contains("couldn't reach GitHub")
