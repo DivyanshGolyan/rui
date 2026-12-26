@@ -66,6 +66,23 @@ class PiecesTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(run.filesystem(path, mounts), kind)
 
+    def test_a_directory_at_the_file_or_a_file_at_its_parent_scores_zero(self):
+        for case in ('directory at file', 'file at parent'):
+            with self.subTest(case), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                agent = work / 'agent-0'
+                agent.mkdir()
+                if case == 'directory at file':
+                    (agent / 'files/f0.txt').mkdir(parents=True)
+                else:
+                    (agent / 'files').touch()
+                wrong, errors = run.check_files(work, [(0, 'files/f0.txt', b'planned')])
+                result = run.concluded([{'agents': 1, 'outcome': 'pass'}], wrong, [1], errors)
+                result.update(seed=climb.FIND_SEED, hold=False, levels_planned=[1])
+                self.assertEqual(climb.score([result])['score'], 0)
+                self.assertEqual((wrong, errors), (['agent-0/files/f0.txt'], []))
+                self.assertIsNone(climb.next_run([result]))
+
     def test_only_the_planned_replacement_may_change_the_file(self):
         seed = 'edits'
         originals = dict(workload.agent_files(seed, 0))
