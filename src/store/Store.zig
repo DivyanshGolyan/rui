@@ -2179,10 +2179,9 @@ pub const Store = struct {
         }
     };
 
-    pub const TurnRequest = enum { message, open_turn_message, tool_continuation, bash, core, action, retry };
     pub const TurnOrder = struct { lanes: [store_slice.max_count]u8 = undefined, len: u8 = 0 };
 
-    pub fn turnLane(self: *Store, request: TurnRequest) *Lane {
+    pub fn turnLane(self: *Store, request: model_admission_domain.ModelAdmissionKind) *Lane {
         const owned_lanes = self.lanes();
         if (owned_lanes.len == 1) return self.bind();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
@@ -2192,13 +2191,11 @@ pub const Store = struct {
         return &owned_lanes[index];
     }
 
-    pub fn turnOrder(self: *Store, request: TurnRequest) TurnOrder {
-        const owned_lanes = self.lanes();
+    pub fn turnOrder(self: *Store) TurnOrder {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        var has_work: [store_slice.max_count]bool = undefined;
-        for (owned_lanes, has_work[0..owned_lanes.len]) |*other, *work| work.* = !other.currentForTesting() or other.eligible(request);
+        const every: [store_slice.max_count]bool = @splat(true);
         var order: TurnOrder = .{};
-        const indices = owned.turns.order(has_work[0..owned_lanes.len], &order.lanes);
+        const indices = owned.turns.order(every[0..self.lanes().len], &order.lanes);
         order.len = @intCast(indices.len);
         return order;
     }
@@ -4794,14 +4791,10 @@ pub const Lane = struct {
         return lane.host.lossOf().redo.stateFor(RecoveryGate.bit(lane.index)) == .recovering;
     }
 
-    pub fn eligible(lane: *Lane, request: Store.TurnRequest) bool {
+    pub fn eligible(lane: *Lane, request: model_admission_domain.ModelAdmissionKind) bool {
         if (!lane.ready.trusted() or !lane.current()) return true;
         var one: [1]ready_set.Pick = undefined;
-        return switch (request) {
-            inline .message, .open_turn_message, .tool_continuation => |kind| lane.ready.oldestModels(lane.admissionGate(), @field(model_admission_domain.ModelAdmissionKind, @tagName(kind)), &one).len != 0,
-            .bash => lane.ready.actionsReady(.bash) != 0,
-            .core, .action, .retry => true,
-        };
+        return lane.ready.oldestModels(lane.admissionGate(), request, &one).len != 0;
     }
 
     pub fn requestStarting(lane: *Lane, start: ?historical_domain.RequestStart) ?model_admission_domain.AdmitModel.Starting {
@@ -6648,7 +6641,7 @@ test "L1 W2a at one lane turnLane is always the bound lane whatever the ready se
         lane.ready.through = lane.recorded;
         defer lane.ready.deinit();
         if (row) |ready| try lane.ready.set.apply(std.testing.allocator, session, ready);
-        for (std.enums.values(Store.TurnRequest)) |request| {
+        for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |request| {
             try std.testing.expectEqual(lane, storage.turnLane(request));
             storage.turnServed(lane);
         }
