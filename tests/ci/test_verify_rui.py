@@ -2240,10 +2240,12 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         ]
         for label, head, base, options, expected in cases:
             with self.subTest(label):
-                waited, shown, data, out_check = self.compare_recipes(head, base, **options)
-                self.assertEqual(waited, dict(zip((self.head, self.base), reversed(expected))))
+                ran, shown, data, out_check = self.compare_recipes(head, base, **options)
+                self.assertEqual(ran, [(sha, "overview", [{"wait": text}], [text])
+                                       for sha, text in zip((self.base, self.head)[-len(expected):], expected)])
                 self.assertEqual(shown, set() if options.get("explicit") else {self.head, self.base})
-                self.assertEqual(data["pairs"][0]["new"], label == "new screen")
+                self.assertEqual((data["pairs"][0]["new"], data["pairs"][0]["same"]),
+                                 (label == "new screen", expected[0] == expected[-1] and label != "new screen"))
                 out_check(label)
         with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as refused:
             self.compare_recipes(recipe("Head"), recipe("Base"), selected="future",
@@ -2261,11 +2263,12 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         fake_script.parent.mkdir(parents=True)
         head_path = fake_script.with_name("frames.json")
         head_path.write_text(json.dumps(checkout or head_recipe))
-        waited, shown = {}, set()
+        ran, shown = [], set()
 
         def run(args):
-            state, = self.helper["load_scenario"](args.scenario or head_path, args.sizes)["states"]
-            waited[args.sha], = state["expect"]
+            states = self.helper["load_scenario"](args.scenario or head_path, args.sizes)["states"]
+            state, = [state for state in states if state["name"] in args.only.split(",")]
+            ran.append((args.sha, state["name"], state["steps"], state["expect"]))
             record = self.capture(Path(args.out), name=state["name"], cells=state["expect"][0], sha=args.sha)
             failed = args.sha == self.base and fail_before
             if failed:
@@ -2277,9 +2280,12 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         def output(argv, **_kwargs):
             if argv[1] == "rev-parse":
                 return self.head if argv[-1].startswith(self.head) else self.base
-            revision = argv[-1].split(":", 1)[0]
-            shown.add(revision)
-            return json.dumps(head_recipe if revision == self.head else base_recipe)
+            committed_recipes = {f"{sha}:.claude/skills/verify-rui/scripts/frames.json": recipe
+                                 for sha, recipe in ((self.head, head_recipe), (self.base, base_recipe))}
+            if argv[-1] not in committed_recipes:
+                raise subprocess.CalledProcessError(128, argv)
+            shown.add(argv[-1].split(":")[0])
+            return json.dumps(committed_recipes[argv[-1]])
 
         args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(root / "out"), only=selected,
                                      sizes=None, scenario=str(head_path) if explicit else None, record=False)
@@ -2299,7 +2305,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             files = self.helper["publication_frames"](root / "out", include_same=True)[3]
             self.assertEqual(any(name.startswith("before/") for name in files), label != "new screen")
 
-        return waited, shown, json.loads((root / "out/pairs.json").read_text()), publishable
+        return ran, shown, json.loads((root / "out/pairs.json").read_text()), publishable
 
 
 class UpgradeFramesTest(unittest.TestCase):
