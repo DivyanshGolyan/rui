@@ -2649,10 +2649,11 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
 test "an app claims a call only on its open line, a retried claim answers the same call, and only the holding handle settles it" {
     try exerciseAppReply(.success);
     try exerciseAppReply(.failure);
+    try exerciseAppReply(.expired);
     try exerciseAppReply(.reoffered_failure);
 }
 
-fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !void {
+fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expired }) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2735,13 +2736,14 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !voi
     }
 
     const answered_id = (try storage.heldAppCall(&handle)).?.binding.action_id;
+    if (scenario == .expired) try store_module.testing.exec(&storage, "UPDATE action_operation SET app_wait_until=5 WHERE action_id=?1", .{answered_id});
     const answer = "the app's answer";
     const file = try tmp.dir.createFile(io, "app-claim-result", .{ .read = true });
     defer file.close(io);
     try file.writeStreamingAll(io, answer);
     var result: @FieldType(wire_request.Request, "app_call_result") = .{ .outcome = if (scenario == .success) .succeeded else .failed };
     result.text = .{ .state = .value, .file = file, .length = answer.len };
-    for ([_][]const u8{ &storage.appClaimant(5).handle(2), &handle, &handle }, [_][]const u8{ "false", "true", "false" }) |by, settled| {
+    for ([_][]const u8{ &storage.appClaimant(5).handle(2), &handle, &handle }, [_][]const u8{ "false", if (scenario == .expired) "false" else "true", "false" }) |by, settled| {
         try result.handle.set(by);
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
@@ -2760,7 +2762,7 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !voi
     try storage.readDiagnostics(&request, &page);
     const expected: u8 = switch (scenario) {
         .success => 0,
-        .failure => 1,
+        .failure, .expired => 1,
         .reoffered_failure => 2,
     };
     try std.testing.expectEqual(expected, page.count);
@@ -2768,7 +2770,7 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !voi
         try std.testing.expectEqual(answered_id, row.subject.action.id);
         try std.testing.expectEqual(.attempted, row.subject.action.edge);
         try std.testing.expectEqual(occurrence, row.subject.action.occurrence);
-        if (occurrence == expected) {
+        if (occurrence == expected and scenario != .expired) {
             try std.testing.expectEqual(.answered, row.evidence.?.primary.effect);
         } else {
             try std.testing.expectEqual(.possible, row.evidence.?.primary.effect);
