@@ -8788,13 +8788,12 @@ test "a turn opened on a second lane asks for a fresh MCP list" {
     var client: @import("mcp/Transport.zig") = undefined;
     try client.init(std.testing.allocator, io, .{});
     defer client.deinit();
-    var server: ReloadScript = undefined;
-    try server.start(&client, ReloadScript.Script.jsonReply(
-        \\{"jsonrpc":"2.0","id":1,"result":{"ttlMs":0,"tools":[{"name":"alpha","inputSchema":{"type":"object"}}]}}
-    ), &.{});
-    defer server.script.stop();
-    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &server.servers, 1);
+    var servers = [_]server_mcp_settings.Server{try .testingHttp(&client, "docs", "http://127.0.0.1:1/mcp", "secret", server_mcp_settings.default_timeout_ms)};
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
+    const slot = &owner.rows[0].slot;
+    slot.begin(0);
+    slot.end(.{ .listed = .{ .stale_at_ms = 0 } }, 0);
     var served: providers.Providers = .{};
     try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .none });
     run.settings.providers = &served;
@@ -8803,13 +8802,11 @@ test "a turn opened on a second lane asks for a fresh MCP list" {
     run.scratch_budget = host.budget();
     run.history_memos = try .reserve(run.slots.capacity(), host.path());
     defer run.history_memos.deinit(io);
-    try owner.startup(io, storage, null, null);
-    try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, server_mcp_settings.nowMs(io)));
     const session = try testing.configureTestSessionHomedOn(storage, 1, run.lane_count, "second-lane");
     try testing.submitTestMessage(storage, &host.tmp, "input", "input", session.slice(), "work");
-    try std.testing.expectEqual(null, owner.wakeAt());
+    try std.testing.expectEqual(null, slot.wakeAt());
     try admitLive(run, host.work.value, 1, .message);
-    try std.testing.expect(owner.wakeAt() != null);
+    try std.testing.expectEqual(0, slot.wakeAt());
 }
 
 test "a model reload settles in the pass that asks, and a find_tools search finds the tool once its list lands" {
