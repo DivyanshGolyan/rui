@@ -623,7 +623,9 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
         session_facts.instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
         "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts," ++
-        "s_state.effort_binding,s_state.effort_revision,s_state.effort_first,s_state.effort_last,s_state.effort_override," ++
+        "newest.operation_id AS newest_operation,coalesce(" ++ operation_effort.rederivesSql("newest") ++ ",0) AS newest_rederives,coalesce(" ++ replay_wire.sameBindingSql(replay_wire.revisionSide("newest_revision"), .{ .provider = "s.provider", .codec = "head.codec", .model = "head.model" }) ++ ",0) AS newest_same_binding," ++
+        "newest_revision.effort_source_revision AS newest_source_revision,newest.starting_effort AS newest_first_effort,newest.reasoning_effort AS newest_effort," ++
+        operation_effort.sourceOverrideSql(session, "newest_revision.effort_source_revision") ++ " AS newest_override," ++
         catalog_columns_sql;
 }
 
@@ -632,6 +634,9 @@ fn factsJoinsSql(comptime session: []const u8) []const u8 {
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.session_ref,t.turn_id DESC LIMIT 1) " ++
         "LEFT JOIN model_call current ON current.session_ref=" ++ session ++ " AND current.operation_id=latest.operation_id AND current.turn_id=latest.turn_id " ++
         "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision " ++
+        "LEFT JOIN model_call newest ON newest.session_ref=" ++ session ++ " AND newest.operation_id=(SELECT c.operation_id FROM model_call c @index(model_call_admission) " ++
+        "WHERE c.session_ref=" ++ session ++ " ORDER BY c.session_ref DESC,c.admission_position DESC LIMIT 1) " ++
+        "LEFT JOIN session_revision newest_revision ON newest_revision.session_ref=newest.session_ref AND newest_revision.revision=newest.settings_revision " ++
         catalog_join_sql ++ history_floor_domain.inherited_joins_sql;
 }
 
@@ -920,11 +925,13 @@ const SelectedRow = struct {
     history_item_bytes: u64,
     history_result_bytes: u64,
     history_result_parts: u64,
-    effort_binding: ?u64,
-    effort_revision: u64,
-    effort_first: ?model_capability.ReasoningEffort,
-    effort_last: ?model_capability.ReasoningEffort,
-    effort_override: ?model_capability.ReasoningEffort,
+    newest_operation: ?rsql.Positive,
+    newest_rederives: bool,
+    newest_same_binding: bool,
+    newest_source_revision: ?rsql.Positive,
+    newest_first_effort: ?model_capability.ReasoningEffort,
+    newest_effort: ?model_capability.ReasoningEffort,
+    newest_override: ?model_capability.ReasoningEffort,
     catalog_known: bool,
     catalog_context_window: ?u64,
     catalog_output_limit: ?u32,
@@ -1625,17 +1632,6 @@ const insert_operation = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-const reseed_effort = rsql.Write(.{
-    .loop_debt = true,
-    .sql = "UPDATE session_state SET effort_binding=batch.binding,effort_revision=coalesce((SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=batch.operation_id AND inserted.session_ref=batch.session),0)," ++
-        "effort_last=(SELECT inserted.reasoning_effort FROM model_call inserted WHERE inserted.operation_id=batch.operation_id AND inserted.session_ref=batch.session)," ++
-        "effort_override=" ++ operation_effort.sourceOverrideSql("session_state.session_ref", "(SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=batch.operation_id AND inserted.session_ref=batch.session)") ++ "," ++
-        "effort_first=(SELECT inserted.starting_effort FROM model_call inserted WHERE inserted.operation_id=batch.operation_id AND inserted.session_ref=batch.session) " ++
-        "FROM @rows(?1) batch WHERE session_state.session_ref=batch.session",
-    .Args = rsql.RowList(struct { session: change_ring.Id, operation_id: u64, binding: ?u64 }),
-    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
-});
-
 const insert_known_operation = rsql.Write(.{
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
@@ -1810,7 +1806,7 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             .history_dropped = null,
             .tool_set_id = tool_set_id,
             .import_ordinal = import_ordinal,
-            .effort = .{ .derive = null },
+            .effort = .derive,
             .limits = modelLimits(facts, served.binding(facts.provider.slice()).provider),
         },
     };
@@ -1869,16 +1865,21 @@ fn modelLimits(facts: anytype, provider: ?[]const u8) Limits {
     return model_capability.limits(model_catalog.forProvider(model_catalog.shipped, provider), facts.model.slice());
 }
 
+fn newestCall(facts: *const SelectedRow) effort_facts.Newest {
+    if (facts.newest_operation == null) return .none;
+    if (facts.newest_rederives) return .rederive;
+    const revision = facts.newest_source_revision orelse return .rederive;
+    return .{ .call = .{
+        .same_binding = facts.newest_same_binding,
+        .revision = revision.get(),
+        .first = facts.newest_first_effort,
+        .last = facts.newest_effort,
+        .override = facts.newest_override,
+    } };
+}
+
 fn effortPlan(facts: *const SelectedRow) effort_facts.Plan {
-    const known: ?effort_facts.Known = if (facts.effort_binding) |binding| .{
-        .binding = binding,
-        .revision = facts.effort_revision,
-        .first = facts.effort_first,
-        .last = facts.effort_last,
-        .override = facts.effort_override,
-    } else null;
-    return effort_facts.plan(known, .{
-        .binding = effort_facts.binding(facts.provider.slice(), @tagName(codecs.dialect(facts.codec)), facts.model.slice()),
+    return effort_facts.plan(newestCall(facts), .{
         .revision = facts.effort_source_revision.get(),
         .effort = configuration_domain.effectiveReasoningEffort(facts),
         .override = facts.reasoning_effort,
@@ -1896,8 +1897,8 @@ pub const ImportLists = blk: {
 
 const OpeningWrites = struct {
     const open = .{
-        insert_turn,    continue_turn,        project_agents_md, bind_admissions, project_messages,
-        project_skills, project_instructions, insert_operation,  reseed_effort,   insert_known_operation,
+        insert_turn,    continue_turn,        project_agents_md, bind_admissions,        project_messages,
+        project_skills, project_instructions, insert_operation,  insert_known_operation,
     };
     const oracle = if (@import("builtin").is_test) .{pressure_oracle} else .{};
     pub const writes = oracle ++ open ++ .{store_access.HeadChange.AdmissionStatement};
@@ -1984,7 +1985,7 @@ fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_acces
     const position = try positions.take(1);
     const values = &opening.operation;
     switch (values.effort) {
-        .derive => |binding| {
+        .derive => {
             r.write(insert_operation, .{
                 .operation_id = operation_id,
                 .turn_id = turn_id,
@@ -2004,7 +2005,6 @@ fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_acces
                 .output_limit = values.limits.output_limit,
                 .import_ordinal = values.import_ordinal,
             });
-            r.write(reseed_effort, .{ .session = session, .operation_id = operation_id, .binding = binding });
         },
         .known => |known| {
             r.write(insert_known_operation, .{
@@ -2024,16 +2024,16 @@ fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_acces
                 .tool_set_id = values.tool_set_id,
                 .context_window = values.limits.context_window,
                 .output_limit = values.limits.output_limit,
-                .effort_source_revision = known.next.revision,
+                .effort_source_revision = known.revision,
                 .previous_reasoning_effort = known.columns.previous,
                 .effort_update = known.columns.update,
                 .previous_effort_override = known.columns.override,
                 .import_ordinal = values.import_ordinal,
-                .starting_effort = known.next.first,
+                .starting_effort = known.first,
             });
         },
     }
-    positions.operationOpened(turn_id, operation_id, !values.compaction, values.effort);
+    positions.operationOpened(turn_id, operation_id, !values.compaction);
     return .{ .binding = .{ .session = session, .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
 

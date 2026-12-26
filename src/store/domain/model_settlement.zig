@@ -245,7 +245,7 @@ const attempt_facts = rsql.Read(.{
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN " ++ open_operation_sql ++ " ELSE 0 END AS turn_open," ++
         "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ child_domain.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
-        "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
+        "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN " ++ operation_effort.callSourceSql("o") ++ " END AS refusable_revision " ++
         "FROM model_call o LEFT JOIN session s ON s.session_ref=o.session_ref LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false, session: []const u8 },
     .Row = struct {
@@ -413,7 +413,6 @@ const invalidate_effort_prefix = rsql.Write(.{
 fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, operation: u64, report: ?[]const u8) !void {
     const positions = try a.positions(session);
     const position = try positions.take(1);
-    positions.effortMoved(.uncertain);
     a.write(insert_effort_refusal, .{ .session = session, .position = position, .revision = revision, .operation = operation });
     if (report) |saved| a.write(write_effort_refusal_report, .{ .session = session, .operation = operation, .report = saved });
     a.write(invalidate_effort_prefix, .{ .session = session });
@@ -1704,7 +1703,6 @@ pub const SettleSuccess = struct {
             .session = row.session,
         });
         if (output_fact == .compacted) {
-            if (output.returned_effort != null) s.positions.effortMoved(.uncertain);
             s.positions.event(.{ .compacted = .{ .unchanged = row.unchanged } });
         } else if (output.item_count != 0) {
             s.positions.event(.context_advanced);
