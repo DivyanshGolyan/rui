@@ -5,10 +5,6 @@ const Field = @import("content.zig").Field;
 const replay_wire = @import("replay_wire.zig");
 const store_schema = @import("../schema.zig");
 
-pub fn instructionsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
-    return "(SELECT ci.compaction_instructions_content_id FROM session_revision ci WHERE ci.session_ref=" ++ session ++ " AND ci.revision=" ++ revision ++ ")";
-}
-
 pub fn hostCompactsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session_revision hc WHERE hc.session_ref=" ++ session ++ " AND hc.revision=" ++ revision ++ " AND " ++ revisionCompactsSql("hc") ++ ")";
 }

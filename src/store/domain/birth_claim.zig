@@ -12,7 +12,7 @@ const lookup = rsql.Read(.{
     .cardinality = .optional,
 });
 const namespace = rsql.Read(.{
-    .sql = "SELECT (SELECT birth_id FROM session WHERE session_ref=?1) AS sender_birth,(SELECT app_lane FROM session WHERE session_ref=?1) AS app_lane,(SELECT app_tool_set_id FROM session WHERE session_ref=(SELECT app_lane FROM session WHERE session_ref=?1)) AS app_tool_set_id,EXISTS(SELECT 1 FROM command WHERE command_key=?2) AS occupied",
+    .sql = "SELECT (SELECT birth_id FROM session WHERE session_ref=?1) AS sender_birth,(SELECT app_lane FROM session WHERE session_ref=?1) AS app_lane,(SELECT head.app_tool_set_id FROM session lane" ++ rsql.headRevisionSql("lane", "head") ++ "WHERE lane.session_ref=(SELECT app_lane FROM session WHERE session_ref=?1)) AS app_tool_set_id,EXISTS(SELECT 1 FROM command WHERE command_key=?2) AS occupied",
     .Args = struct { session: []const u8, key: []const u8 },
     .Row = struct { sender_birth: ?rsql.Positive, app_lane: ?Ref, app_tool_set_id: ?rsql.Positive, occupied: bool },
     .cardinality = .one,
