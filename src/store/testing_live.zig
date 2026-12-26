@@ -164,7 +164,7 @@ const Borrowed = struct {
         errdefer allocator.destroy(unit);
         unit.* = .{ .lane = lane };
         b.* = .{ .allocator = allocator, .unit = unit, .wake = null };
-        if (lane.host.lanes().len == 1 or lane.unit != null) return;
+        if (lane.unit != null) return;
         b.wake = try DispatchWake.init();
         b.unit.attach(b.wake.?.sender());
     }
