@@ -33,41 +33,12 @@ ALLOWED = {
     'index session_revision_refused_operation': STRICT,
     'store.epoch': 'the MySQL writer fence reads it in raw SQL, src/store/engine/mysql_open.zig and Mysql.zig',
     'store_lane.commit_seq': 'MySQL settles a lost COMMIT from it in raw SQL, src/store/engine/mysql_open.zig',
+    'turn.imported': 'its own update marks an unmarked turn once, src/store/domain/history_import.zig',
     'content.head': PAYLOAD,
     'table content_chunk': PAYLOAD,
 }
 STAMPS = {'created_at', 'updated_at'}
 FIX = 'Drop it from src/store/catalog.zig in a new format step, or read it in a shipped statement.'
-TOKEN = re.compile(r"'(?:[^']|'')*'|\w+|\s+|.", re.S)
-CLAUSES = {'WHERE', 'FROM', 'RETURNING', 'ON'}
-
-
-def without_self_reads(sql, names):
-    tokens = TOKEN.findall(sql)
-    words = [index for index, token in enumerate(tokens) if not token.isspace()]
-    depth, subqueries, setting, column = 0, [], False, None
-    for at, index in enumerate(words):
-        token, before = tokens[index], [tokens[word] for word in words[max(at - 2, 0):at]]
-        after = tokens[words[at + 1]] if at + 1 < len(words) else ''
-        if token == '(':
-            depth += 1
-            if after in ('SELECT', 'WITH'):
-                subqueries.append(depth)
-        elif token == ')':
-            if subqueries and subqueries[-1] == depth:
-                subqueries.pop()
-            depth -= 1
-        elif depth == 0 and token in CLAUSES | {'SET'}:
-            setting, column = token == 'SET', None
-        elif setting and depth == 0 and before[-1] in ('SET', ','):
-            column = token
-        elif setting and not subqueries and token == column:
-            if before[-1] != '.':
-                tokens[index] = 'NULL'
-            elif before[0] in names:
-                tokens[words[at - 2]] = tokens[words[at - 1]] = ''
-                tokens[index] = 'NULL'
-    return ''.join(tokens)
 
 
 def inventory(rui, tests):
@@ -89,15 +60,16 @@ def findings(ddl, shipped, elsewhere=frozenset(), untested=()):
     def authorize(action, table, column, *_):
         if action == sqlite3.SQLITE_READ:
             read.add((table, column))
+        elif action == sqlite3.SQLITE_UPDATE:
+            written.add((table, column))
+        elif action == sqlite3.SQLITE_DELETE:
+            written.add((table, None))
         return sqlite3.SQLITE_OK
 
     for number, sql in enumerate((*shipped, *untested)):
-        if number < len(shipped) and re.search(r'\bUSING\s*\(', sql):
-            raise SystemExit(f'SQLite does not report what USING reads. Join with ON instead: {sql}')
-        written = re.search(r'\b(DELETE FROM|(?:INSERT|REPLACE)(?: OR \w+)? INTO|UPDATE(?: OR \w+)?) (\w+)(?: AS (\w+))?', sql)
-        own = written and not written[1].endswith('INTO') and written[2]
-        sql = without_self_reads(sql, set(written.groups()[1:]) if written else set())
-        read = set()
+        if number < len(shipped) and re.search(r'\b(?:USING\s*\(|NATURAL\b)', sql, re.I):
+            raise SystemExit(f'SQLite does not report what USING and NATURAL read. Join with ON instead: {sql}')
+        read, written = set(), set()
         named = re.sub(r'\?(\d*)', r':p\1', sql)
         db.set_authorizer(authorize)
         try:
@@ -109,8 +81,8 @@ def findings(ddl, shipped, elsewhere=frozenset(), untested=()):
             continue
         finally:
             db.set_authorizer(None)
-        reads |= read
-        tables_read |= {table for table, _ in read if table != own}
+        reads |= read - written
+        tables_read |= {table for table, _ in read} - {table for table, _ in written}
         used.update(name for row in plan for name in re.findall(r'INDEX (\w+)', row[-1]))
 
     found = {}
