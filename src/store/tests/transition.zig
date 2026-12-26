@@ -73,7 +73,7 @@ test "a Run entered by hand commits what apply commits and releases its lane ent
             try std.testing.expectEqual(@as(u64, 1), (try storage.readModelCatalogSource()).?.generation);
             try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact(.{ .provider = "openai", .id = "unit-by-hand" })).?.context_window);
 
-            var second = try store_core.enter(lane, .none);
+            var second = try store_core.enterFixture(lane, .none);
             second.release();
 
             const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after", .context_window = 200, .efforts = .{}, .provider = "openai" }};

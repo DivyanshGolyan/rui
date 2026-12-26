@@ -815,7 +815,7 @@ test "Session mail discovery and head lookup stay flat behind ten thousand deliv
             const page = try transition.apply(db.testingLane(), mail.Discover, null, .{});
             try std.testing.expectEqual(1, page.len);
             {
-                const entry = try @import("../Store.zig").enter(db.testingLane(), .none);
+                const entry = try @import("../Store.zig").enterFixture(db.testingLane(), .none);
                 defer entry.release();
                 var reader: @import("../domain/reads.zig").EdgeReadAccess = .open(&entry);
                 defer reader.deinit();

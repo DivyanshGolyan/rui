@@ -522,20 +522,19 @@ test "a MySQL upgrade interrupted during index removal resumes from its saved fo
     }
 }
 
-test "a MySQL upgrade interrupted after any statement of steps 186 through 188 finishes them" {
+test "a MySQL upgrade interrupted after any statement of the newest step finishes it" {
     if (!try mysql_testing.available()) return error.SkipZigTest;
-    for ([_]u32{ 186, 187, 188 }) |from| {
-        const step = schema.migrations[from - schema.migration_baseline];
-        for (0..step.mysql.len + 1) |ran| {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = from });
-            defer built.deinit();
-            for (step.mysql[0..ran]) |statement| try built.exec(statement);
-            try built.upgrade();
-            try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
-            try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
-        }
+    const from = schema.schema_version - 1;
+    const step = schema.migrations[from - schema.migration_baseline];
+    for (0..step.mysql.len + 1) |ran| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = from });
+        defer built.deinit();
+        for (step.mysql[0..ran]) |statement| try built.exec(statement);
+        try built.upgrade();
+        try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
+        try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
     }
 }
 

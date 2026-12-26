@@ -63,7 +63,7 @@ fn importBindsOneFreshSessionPerSource(case: *store_testing.Case) !void {
 
     const second = try begun(try storage.beginHistoryImport(other.slice(), second_source, 1, .{}));
     const facts = lookup: {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         break :lookup (try entry.lookup(history_import.SealFacts, second.import_id)).?;
     };
@@ -621,7 +621,7 @@ fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
     try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 1, "call-1", .{ .succeeded = .{ .text = "notes" } }));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
     const facts = lookup: {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         break :lookup (try entry.lookup(history_import.SealFacts, id)).?;
     };

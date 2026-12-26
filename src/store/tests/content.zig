@@ -620,7 +620,7 @@ fn checkCompoundCorruption(case: *store_testing.Case, wrong_form: bool) !void {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1 AND form=1", .{saved.content_id}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part WHERE content_id=?1", .{saved.content_id}));
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
@@ -639,7 +639,7 @@ fn checkCompoundCorruption(case: *store_testing.Case, wrong_form: bool) !void {
         try std.testing.expectError(error.CorruptStore, reader.read(0, &buffer));
     } else {
         try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id=?1 AND ordinal=1", .{saved.content_id});
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();

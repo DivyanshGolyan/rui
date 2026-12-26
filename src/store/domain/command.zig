@@ -4,6 +4,7 @@ const Sized = @import("../../history_totals.zig").Sized;
 const connection = @import("../../connection.zig");
 const session_state = @import("../../session_state.zig");
 const std = @import("std");
+const stored_json = @import("../../stored_json.zig");
 const required_settings = @import("../../required_settings.zig");
 const model_attempt = @import("model_attempt.zig");
 const command_reply = @import("../../command_reply.zig");
@@ -100,12 +101,28 @@ pub const Detail = struct {
     turn_id: ?u64 = null,
     operation_id: ?u64 = null,
     action_id: ?u64 = null,
-    decision: ?mutation_answer.PermissionDecision = null,
     archived: ?bool = null,
+    reply: Reply = .none,
+    resolution_position: ?u64 = null,
+};
+
+pub const Reply = struct {
+    v: u64,
+    missing: ?u8 = null,
+    decision: ?mutation_answer.PermissionDecision = null,
     pinned: ?bool = null,
     selection: ?@FieldType(@import("../../action_control.zig").Selection, "kind") = null,
-    selection_position: ?u64 = null,
-    resolution_position: ?u64 = null,
+    position: ?u64 = null,
+
+    pub const none: Reply = .{ .v = stored_json.version };
+    pub const max_bytes = command_replay.max_stored_reply_bytes;
+    pub const Saved = ?Bounded(max_bytes);
+
+    pub fn read(saved: Saved) error{CorruptStore}!Reply {
+        const text = if (saved) |*bytes| bytes.slice() else return none;
+        var scratch: stored_json.Scratch(max_bytes) = undefined;
+        return stored_json.decode(Reply, text, &scratch) orelse error.CorruptStore;
+    }
 };
 
 pub fn storedId(id: ?u64) ?i64 {
@@ -414,6 +431,7 @@ pub const SubmitMessage = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .replay = .{.branch},
+        .missing = .{.branch},
         .saved_tools = .{.branch},
         .lane = .{.branch},
         .declaration_host = .{.branch},
@@ -483,6 +501,7 @@ pub const SubmitMessage = struct {
     head: rsql.SessionHead = undefined,
     later: union {
         replay: message_replay.Result,
+        reply: saved_reply.Result,
         saved: tool_set.SavedSelection,
         failure: skills_domain.ImportingFailure,
         skills: skills_domain.SavingBound,
@@ -503,6 +522,10 @@ pub const SubmitMessage = struct {
         switch (at) {
             .facts => return t.decide(r),
             .replay => return t.replayed(),
+            .missing => {
+                t.missing = try savedMissing(&t.later.reply);
+                return t.done(t.rejectedReply(.missing_settings, true));
+            },
             .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => {
                 return t.validate(r, switch (at) {
                     inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
@@ -585,8 +608,10 @@ pub const SubmitMessage = struct {
             .fresh => {},
             .conflict => return t.done(.conflict),
             .rejected => |code| {
-                t.missing = try savedMissing(&message.saved);
-                return t.done(t.rejectedReply(code, true));
+                if (code != .missing_settings) return t.done(t.rejectedReply(code, true));
+                t.later = .{ .reply = undefined };
+                r.read(saved_reply, .{ .key = command.key.slice() }, &t.later.reply);
+                return .{ .round = .missing };
             },
             .accepted => |existing| {
                 _ = existing.primary_content_id orelse return error.CorruptStore;
@@ -1929,6 +1954,7 @@ pub const Configure = struct {
         .failure = .{.paged},
         .post = .{.paged},
         .receipt = .{.branch},
+        .missing = .{.branch},
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -1971,6 +1997,7 @@ pub const Configure = struct {
     parent_text: [256]u8 = undefined,
     later: union {
         replay: creation_receipt_read.Row,
+        reply: saved_reply.Result,
         saved: tool_set.SavedSelection,
         failure: skills_domain.ImportingFailure,
         reload: skills_domain.Reloading,
@@ -1990,6 +2017,7 @@ pub const Configure = struct {
                 if (t.state.saved.?.created and !t.receipt_found.get()) return error.CorruptStore;
                 return t.finishReplay();
             },
+            .missing => return t.done(t.rejectedAgain(.missing_settings, try savedMissing(&t.later.reply))),
             .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => return t.validate(r, switch (at) {
                 inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                 else => unreachable,
@@ -2031,6 +2059,10 @@ pub const Configure = struct {
         return .{ .round = .facts };
     }
 
+    fn rejectedAgain(t: *const Configure, code: configuration_admission.Rejection, missing: ?required_settings.Missing) configuration_domain.ConfigureReply {
+        return .{ .rejected = .{ .replayed = true, .code = code, .message = t.reads.hostMissingTool(code, &t.input.command.configuration.tools), .missing = missing } };
+    }
+
     noinline fn decide(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
         const command = t.input.command;
         const reads = t.reads;
@@ -2054,7 +2086,12 @@ pub const Configure = struct {
                 }
                 return t.finishReplay();
             },
-            .rejected => |code| return t.done(.{ .rejected = .{ .replayed = true, .code = code, .message = reads.hostMissingTool(code, &command.configuration.tools), .missing = try savedMissing(saved) } }),
+            .rejected => |code| {
+                if (code != .missing_settings) return t.done(t.rejectedAgain(code, null));
+                t.later = .{ .reply = undefined };
+                r.read(saved_reply, .{ .key = command.key.slice() }, &t.later.reply);
+                return .{ .round = .missing };
+            },
         }
         const importing = if (t.target) |target| target.importing else false;
         switch (configure_gate.of(.{
@@ -2780,10 +2817,10 @@ const clear_pin = rsql.Write(.{
     .expect = .{ .at_most = 1 },
 });
 
-const pin_request = rsql.Read(.{
-    .sql = "SELECT pinned FROM command WHERE command_key=?1",
+const saved_reply = rsql.Read(.{
+    .sql = "SELECT reply FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { pinned: ?bool },
+    .Row = struct { reply: Reply.Saved },
     .cardinality = .one,
 });
 
@@ -2929,7 +2966,7 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
             const decision = t.decide(request);
             t.answer = .{ .accepted = decision == .accept };
             if (decision == .reject) try t.answer.code.set(@tagName(decision.reject));
-            const detail: Detail = if (kind == .session_pin and decision == .accept) .{ .pinned = request.pinned } else .{};
+            const detail: Detail = if (kind == .session_pin and decision == .accept) .{ .reply = .{ .v = stored_json.version, .pinned = request.pinned } } else .{};
             try queueCommand(r, key, kind, session, &t.digest, null, null, &t.answer, detail);
             t.reply = switch (decision) {
                 .accept => |change| reply: {
@@ -3294,7 +3331,7 @@ pub const DecidePermission = struct {
             if (r.faults().content_import) return error.InjectedContentImportFailure;
             break :denied try content_domain.ContentCopy.saveBytes(r, &t.content, t.input.denial_reason orelse denial_text) orelse return .{ .round = .payload };
         } else null;
-        try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer, .{ .action_id = command.action_id, .decision = command.decision });
+        try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer, .{ .action_id = command.action_id, .reply = .{ .v = stored_json.version, .decision = command.decision } });
         if (t.rejection == null) try t.applyDecision(r, denied_id);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.trace = r.faults().control_trace;
@@ -3355,7 +3392,7 @@ fn Replay(comptime Rejection: type) type {
     };
 }
 
-const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,missing_settings,0 AS claimed_key FROM command WHERE command_key=?1";
+const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,0 AS claimed_key FROM command WHERE command_key=?1";
 pub const saved_command = rsql.Read(.{
     .sql = command_by_key,
     .Args = struct { key: []const u8 },
@@ -3368,7 +3405,6 @@ pub const saved_command = rsql.Read(.{
         revision: u64,
         created: bool,
         primary_content_id: ?rsql.Positive,
-        missing_settings: ?u8,
         claimed_key: bool,
     },
     .cardinality = .optional,
@@ -3377,7 +3413,7 @@ pub const saved_command = rsql.Read(.{
 const mutation_key = rsql.Read(.{
     .sql = "SELECT coalesce(c.kind,0) AS kind,coalesce(c.target,b.target_ref) AS target,coalesce(c.input_digest,b.input_digest) AS input_digest," ++
         "coalesce(c.accepted,0) AS accepted,coalesce(c.code,'') AS code,coalesce(c.revision,0) AS revision,coalesce(c.created,0) AS created," ++
-        "c.primary_content_id,c.missing_settings,c.command_key IS NULL AS claimed_key FROM @rows(?1) k " ++
+        "c.primary_content_id,c.command_key IS NULL AS claimed_key FROM @rows(?1) k " ++
         "LEFT JOIN command c ON c.command_key=k.command_key LEFT JOIN birth_reservation b ON b.command_key=k.command_key " ++
         "WHERE c.command_key IS NOT NULL OR b.command_key IS NOT NULL",
     .Args = rsql.RowListOf(struct { command_key: rsql.RowText(idempotency_key.max_bytes) }, 1),
@@ -3392,12 +3428,8 @@ pub noinline fn lookupMutation(r: anytype, key: []const u8, destination: *saved_
     r.read(mutation_key, keys.args(), destination);
 }
 
-fn savedMissing(saved: *const saved_command.Result) error{CorruptStore}!?required_settings.Missing {
-    const row = if (saved.*) |*row| row else return error.CorruptStore;
-    const named = std.mem.eql(u8, row.code.slice(), "missing_settings");
-    const value = row.missing_settings orelse return if (named) error.CorruptStore else null;
-    if (!named) return error.CorruptStore;
-    return try required_settings.Missing.fromStored(value);
+fn savedMissing(saved: *const saved_reply.Result) error{CorruptStore}!required_settings.Missing {
+    return required_settings.Missing.fromStored((try Reply.read(saved.reply)).missing orelse return error.CorruptStore);
 }
 
 pub noinline fn lookupCommand(a: anytype, key: []const u8, destination: *saved_command.Result) void {
@@ -3457,8 +3489,8 @@ pub const stop_cutoff = rsql.Read(.{
     .cardinality = .each,
 });
 
-const command_columns = "command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,missing_settings," ++
-    "turn_id,operation_id,action_id,decision,archived,pinned,selection,selection_position,resolution_position";
+const command_columns = "command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,reply," ++
+    "turn_id,operation_id,action_id,archived,resolution_position";
 
 const CommandArgs = struct {
     key: []const u8,
@@ -3472,20 +3504,16 @@ const CommandArgs = struct {
     revision: u64,
     created: bool,
     command_seq: u64,
-    missing_settings: ?u8,
+    reply: ?[]const u8,
     turn_id: ?i64,
     operation_id: ?i64,
     action_id: ?i64,
-    decision: ?mutation_answer.PermissionDecision,
     archived: ?bool,
-    pinned: ?bool,
-    selection: ?@FieldType(Detail, "selection"),
-    selection_position: ?u64,
     resolution_position: ?u64,
 };
 
 const insert_command = rsql.Write(.{
-    .sql = "INSERT INTO command(" ++ command_columns ++ ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+    .sql = "INSERT INTO command(" ++ command_columns ++ ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
     .Args = CommandArgs,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -3501,7 +3529,7 @@ const StopArgs = blk: {
 
 const insert_stop = rsql.Write(.{
     .sql = "INSERT INTO command(" ++ command_columns ++ ",session_ref,selected_turn_id,admission_cutoff,stop_position,stopped_at,parent_caused,action_cutoff) " ++
-        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,@session(?22),?23,?24,?25,@now,?26,?27)",
+        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,@session(?18),?19,?20,?21,@now,?22,?23)",
     .Args = StopArgs,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -3516,7 +3544,10 @@ fn commandArgs(
     answer: *const StoredAnswer,
     detail: Detail,
     seq: u64,
+    stored: *[Reply.max_bytes]u8,
 ) CommandArgs {
+    var reply = detail.reply;
+    if (answer.missing) |missing| reply.missing = missing.stored();
     return .{
         .key = key,
         .kind = command_replay.codeOf(kind),
@@ -3529,15 +3560,11 @@ fn commandArgs(
         .revision = answer.revision,
         .created = answer.created,
         .command_seq = seq,
-        .missing_settings = if (answer.missing) |missing| missing.stored() else null,
+        .reply = if (std.meta.eql(reply, .none)) null else stored_json.encode(reply, stored),
         .turn_id = storedId(detail.turn_id),
         .operation_id = storedId(detail.operation_id),
         .action_id = storedId(detail.action_id),
-        .decision = detail.decision,
         .archived = detail.archived,
-        .pinned = detail.pinned,
-        .selection = detail.selection,
-        .selection_position = detail.selection_position,
         .resolution_position = detail.resolution_position,
     };
 }
@@ -3553,12 +3580,14 @@ pub noinline fn queueCommand(
     answer: *const StoredAnswer,
     detail: Detail,
 ) !void {
-    a.write(insert_command, commandArgs(key, kind, target, digest, primary_content_id, secondary_content_id, answer, detail, try a.identity(.command_seq)));
+    const stored = try a.declarationArena().create([Reply.max_bytes]u8);
+    a.write(insert_command, commandArgs(key, kind, target, digest, primary_content_id, secondary_content_id, answer, detail, try a.identity(.command_seq), stored));
 }
 
 noinline fn queueStop(a: anytype, key: []const u8, kind: cli_value.CommandKind, target: []const u8, digest: *const [32]u8, answer: *const StoredAnswer, detail: Detail, stop: Stop) !u64 {
     const seq = try a.identity(.command_seq);
-    const row = commandArgs(key, kind, target, digest, null, null, answer, detail, seq);
+    const stored = try a.declarationArena().create([Reply.max_bytes]u8);
+    const row = commandArgs(key, kind, target, digest, null, null, answer, detail, seq, stored);
     var args: StopArgs = undefined;
     inline for (@typeInfo(CommandArgs).@"struct".field_names) |name| @field(args, name) = @field(row, name);
     args.session = stop.session;
@@ -3617,9 +3646,9 @@ const message_observation = rsql.Read(.{
 });
 
 const permission_target = rsql.Read(.{
-    .sql = "SELECT action_id,decision FROM command WHERE command_key=?1",
+    .sql = "SELECT action_id,reply FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { action_id: ?i64, decision: ?mutation_answer.PermissionDecision },
+    .Row = struct { action_id: ?i64, reply: Reply.Saved },
     .cardinality = .one,
 });
 
@@ -3639,7 +3668,7 @@ pub const Observe = struct {
         selection: stop_selection.Row,
         archive: archive_request.Row,
         retry: retry_receipt.Row,
-        pin: pin_request.Row,
+        pin: saved_reply.Row,
         interruption: interruption_target.Row,
         permission: permission_target.Row,
         action_stop: stop.Saved,
@@ -3705,7 +3734,7 @@ pub const Observe = struct {
                 .session_pin => {
                     observation.kind = .{ .session_pin = null };
                     if (!command.accepted) return false;
-                    a.read(pin_request, .{ .key = key }, &details.pin);
+                    a.read(saved_reply, .{ .key = key }, &details.pin);
                 },
                 .model_interruption => a.read(interruption_target, .{ .key = key }, &details.interruption),
                 .action_stop => details.action_stop.queue(a, key),
@@ -3744,11 +3773,11 @@ pub const Observe = struct {
                 observation.kind.session_archive.?.completion = stopObservation(&details.selection).completion;
             },
             .session_retry => observation.kind.session_retry = .{ .retry_offer = details.retry.retry_turn_id.get() },
-            .session_pin => observation.kind.session_pin = .{ .pinned = details.pin.pinned orelse return error.CorruptStore },
+            .session_pin => observation.kind.session_pin = .{ .pinned = (try Reply.read(details.pin.reply)).pinned orelse return error.CorruptStore },
             .model_interruption => observation.kind = .{ .model_interruption = try modelInterruptionTarget(&details.interruption) },
             .action_stop => observation.kind = .{ .action_stop = try details.action_stop.result() },
             .action_background => observation.kind = .{ .action_background = try details.action_background.result() },
-            .permission_decision => observation.kind = .{ .permission_decision = .{ .action_id = try requestId(details.permission.action_id), .decision = details.permission.decision orelse return error.CorruptStore } },
+            .permission_decision => observation.kind = .{ .permission_decision = .{ .action_id = try requestId(details.permission.action_id), .decision = (try Reply.read(details.permission.reply)).decision orelse return error.CorruptStore } },
         }
         return false;
     }

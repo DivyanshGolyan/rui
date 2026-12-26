@@ -455,6 +455,7 @@ const cores = .{
     .{ "store_path.zig", @import("store_path.zig") },
     .{ "store_slice.zig", @import("store_slice.zig") },
     .{ "store_target.zig", @import("store_target.zig") },
+    .{ "stored_json.zig", @import("stored_json.zig") },
     .{ "submission_core.zig", @import("submission_core.zig") },
     .{ "submission_state.zig", @import("submission_state.zig") },
     .{ "terminal.zig", @import("terminal.zig") },

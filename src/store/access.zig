@@ -621,11 +621,17 @@ pub fn WritePass(comptime Refusal: type) type {
     };
 }
 
+fn onlyReads(comptime mode: Mode) void {
+    if (mode != .read and mode != .survey) @compileError("only the transition runner opens a writing Access");
+}
+
 pub fn Access(comptime mode: Mode, comptime Guards: type) type {
+    onlyReads(mode);
     return AccessOn(.loop, mode, Guards);
 }
 
 pub fn EdgeAccess(comptime mode: Mode, comptime Guards: type) type {
+    onlyReads(mode);
     return AccessOn(.edge, mode, Guards);
 }
 
@@ -809,6 +815,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             bump(&a.passes);
             if (a.lane.engine.batches() and a.failure == null)
                 for (a.slotsOf()[0..a.queued]) |*entry| entry.borrowed.check();
+            if (a.queued != 0 or a.failure != null) a.lane.owesAnswer();
             if (a.queued != 0 and a.failure == null) {
                 if (@import("builtin").is_test) a.lane.host.testingAccessPasses().* += 1;
                 a.sendMessage();
@@ -832,6 +839,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn receivePass(a: *Self, tail: ?Tail) void {
             if (mode == .survey) if (a.tail and !a.sent) return;
+            if (a.sent or a.queued != 0 or a.failure != null) a.lane.owesAnswer();
             if (a.sent and a.failure == null) a.lane.engine.receivePass() catch |err| {
                 a.failure = err;
             };
@@ -1120,6 +1128,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn sendRaw(a: *Self, content_id: u64, offset: u64, length: usize) void {
             if (a.queued != 0) @panic("readRaw is a round of its own; run what is queued first");
+            if (a.failure != null or length != 0) a.lane.owesAnswer();
             if (a.failure != null or length == 0) return;
             if (@import("builtin").is_test) a.lane.host.testing_content_work.content_rounds +|= 1;
             a.raw.on(.send);
@@ -1137,6 +1146,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn receiveRaw(a: *Self, content_id: u64, offset: u64, destination: []u8) Error!void {
             const raw = a.raw;
             a.raw.on(.take);
+            if (raw != .idle or a.failure != null) a.lane.owesAnswer();
             switch (raw) {
                 .idle => if (a.failure) |err| return err,
                 .failed => |err| return err,
@@ -1352,6 +1362,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.resetQueued() catch |err| {
                 a.failure = err;
             };
+            if (@import("builtin").is_test and (a.sent or a.raw != .idle)) @panic("a read was sent and its answer never received");
             if (a.transactional() and a.phase == .opened) @panic("a write Access neither committed nor abandoned its transaction");
         }
 
@@ -1475,6 +1486,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn ensureOpen(a: *Self) void {
             std.debug.assert(a.phase != .ended);
+            a.lane.owesAnswer();
             if (a.phase == .opened or a.failure != null) return;
             a.phase = .opened;
             if (a.transactional()) store_core.begin(a.lane) catch |err| {
@@ -1945,7 +1957,7 @@ test "SH-205 the set head write and record_state save the same Session claim" {
 
         fn loadClaimForTesting(self: *Store, session: []const u8) !rsql.SessionHead {
             const lane = self.testingLane();
-            const entry = try store_core.enter(lane, .none);
+            const entry = try store_core.enterFixture(lane, .none);
             defer entry.release();
             var read: Access(.read, error{}) = .open(&entry);
             defer read.deinit();
@@ -1959,9 +1971,9 @@ test "SH-205 the set head write and record_state save the same Session claim" {
         fn writeClaimForTesting(comptime S: type, self: *Store, claim: *Positions, change: ?HeadChange) !void {
             const scalar = if (change == null) try claim.sessionWrite() else null;
             const lane = self.testingLane();
-            const entry = try store_core.enter(lane, .none);
+            const entry = try store_core.enterFixture(lane, .none);
             defer entry.release();
-            var writer: Access(.single, error{SetCountMiss}) = undefined;
+            var writer: AccessOn(.loop, .single, error{SetCountMiss}) = undefined;
             writer.initOwners(&entry, .init(.{ .session = claim.head.ref }));
             defer writer.deinit();
             var list: S.Args.Buffer = .{};
@@ -1997,7 +2009,7 @@ test {
 }
 
 test "a write names its Session outside the write owners unless the decision owns it, its cohort holds it or a crossing grants it" {
-    var a: Access(.write, error{}) = .{ .lane = undefined };
+    var a: AccessOn(.loop, .write, error{}) = .{ .lane = undefined };
     const one = rsql.Positive.of(1);
     const Pair = struct { session: rsql.SessionHead, sender: rsql.SessionHead, ordinal: u64 };
     const pair: Pair = .{

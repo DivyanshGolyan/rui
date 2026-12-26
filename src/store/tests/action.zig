@@ -1535,7 +1535,7 @@ const NativePromotion = struct {
     fn uncoveredBytes(storage: *Store, session: []const u8, covered: u64) !u64 {
         const admission = @import("../domain/model_admission.zig");
         const Query = admission.compaction_failures[3][0];
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var access: @import("../domain/reads.zig").ReadAccess = .open(&entry);
         defer access.deinit();
