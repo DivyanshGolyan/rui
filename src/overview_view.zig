@@ -203,6 +203,13 @@ pub const Listed = struct {
     from_person_at: ?u64 = null,
     unreadable: bool = false,
 
+    pub fn dupe(self: Listed, arena: Allocator) error{OutOfMemory}!Listed {
+        var copy = self;
+        copy.model = try arena.dupe(u8, self.model);
+        if (self.label) |label| copy.label = try arena.dupe(u8, label);
+        return copy;
+    }
+
     pub fn of(row: anytype) Listed {
         return .{
             .reference = referenceOf(row.reference.slice()),
