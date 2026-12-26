@@ -1145,14 +1145,15 @@ class FramesTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
     def test_plain_pty_sets_size_before_exec_answers_queries_and_commits_exit(self):
-        program = r"""
+        from terminal_screen import RESIZE_RESET
+        program = rf"""
 import os, signal, tty
 tty.setraw(0)
 os.write(1, b'\x1b]11;?\x1b\\')
 reply = os.read(0, 128)
 def draw(text):
     width, height = os.get_terminal_size()
-    os.write(1, ('\x1b[?2026h\x1b[2J\x1b[H' + str(width) + 'x' + str(height) + ':' + text + '\x1b[?2026l').encode())
+    os.write(1, {RESIZE_RESET!r} + ('\x1b[?2026h' + str(width) + 'x' + str(height) + ':' + text + '\x1b[?2026l').encode())
 signal.signal(signal.SIGWINCH, lambda *_args: draw('resized'))
 draw(reply.hex() + (":foreground" if os.getsid(0) != os.getpid() and os.tcgetpgrp(0) == os.getpgrp() else ":leader"))
 while True:
@@ -1198,17 +1199,18 @@ while True:
 
     def assert_collector_failure_marks_state(self, phase):
         from host_process import wait_for
+        from terminal_screen import RESIZE_RESET
         command = self.helper["cmd_frames"]
         terminal_type = self.helper["FrameTerminal"]
         capture = self.helper["frame_capture"]
         feed, collected = terminal_type._feed, terminal_type._collected
         failure = RuntimeError("final commit failed" if phase == "final-commit" else "collection failed")
         seen = []
-        program = r"""
+        program = rf"""
 import os, signal, tty
 tty.setraw(0)
 def draw():
-    os.write(1, 'ESC[?2026hESC[2JESC[H─────────╮\r\nReady    │\r\n── x ────╯ESC[?2026l'.replace('ESC', chr(27)).encode())
+    os.write(1, {RESIZE_RESET!r} + '\x1b[?2026h─────────╮\r\nReady    │\r\n── x ────╯\x1b[?2026l'.encode())
 signal.signal(signal.SIGWINCH, lambda *_args: draw())
 draw()
 while True:
