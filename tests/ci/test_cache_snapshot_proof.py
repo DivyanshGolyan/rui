@@ -1,10 +1,11 @@
-from contextlib import chdir, redirect_stdout
+from contextlib import chdir, contextmanager, redirect_stdout
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -19,6 +20,26 @@ def rewrite_atomically(path, data):
     replacement = path.with_suffix(".tmp")
     replacement.write_bytes(data)
     replacement.replace(path)
+
+
+def scan_failure(directory, *, classification=False):
+    scandir = os.scandir
+
+    def denied(*args, **kwargs):
+        raise PermissionError(13, "scan denied", str(directory))
+
+    @contextmanager
+    def scan(path):
+        if not classification and path in (directory, str(directory)):
+            denied()
+        with scandir(path) as entries:
+            if classification and path in (directory.parent, str(directory.parent)):
+                unknown = SimpleNamespace(name=directory.name, path=str(directory), is_dir=denied)
+                yield (unknown if entry.name == directory.name else entry for entry in entries)
+            else:
+                yield entries
+
+    return patch.object(os, "scandir", scan)
 
 
 class Fixture:
@@ -215,6 +236,20 @@ class CheckpointTests(unittest.TestCase):
             detached.rename(original)
             fixture.checkpoint.restore()
 
+    def test_directory_with_unknown_entry_type_still_guards_nested_writes(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            fixture = Fixture(base)
+            nested = fixture.candidate / "nested"
+            nested.mkdir()
+            child = nested / "input"
+            child.write_bytes(b"original")
+            with scan_failure(nested, classification=True):
+                checkpoint = proof.Checkpoint([fixture.local, fixture.global_cache], base / "complete", reserve_bytes=0)
+                child.write_bytes(b"changed during build")
+                with self.assertRaisesRegex(proof.ProofError, "fairness unproved"):
+                    checkpoint.validate()
+
     def test_unreadable_frozen_subtree_prevents_checkpoint_and_validation(self):
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch)
@@ -226,14 +261,7 @@ class CheckpointTests(unittest.TestCase):
             checkpoint = proof.Checkpoint(roots, base / "complete", reserve_bytes=0)
             independent = fixture.global_cache / "b" / "builtin.zig"
             independent.write_bytes(b"changed")
-            scandir = os.scandir
-
-            def scan(path):
-                if path == nested or path == str(nested):
-                    raise PermissionError(13, "scan denied", str(nested))
-                return scandir(path)
-
-            with patch.object(os, "scandir", scan):
+            with scan_failure(nested):
                 with self.subTest(phase="setup"), self.assertRaisesRegex(proof.ProofError, "scan denied"):
                     proof.Checkpoint(roots, base / "incomplete", reserve_bytes=0)
                 for check in (checkpoint.validate, checkpoint.restore):
@@ -244,8 +272,8 @@ class CheckpointTests(unittest.TestCase):
             self.assertEqual(independent.read_bytes(), b"original builtin")
 
     def test_incomplete_backup_listing_preserves_live_entries_and_restores_other_root(self):
-        for partial in (False, True):
-            with self.subTest(partial=partial), tempfile.TemporaryDirectory() as scratch:
+        for fault in ("before", "partial", "h", "b"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as scratch:
                 fixture = Fixture(Path(scratch))
                 checkpoint = fixture.checkpoint
                 saved = checkpoint.destination / "0" / "non-o"
@@ -259,12 +287,16 @@ class CheckpointTests(unittest.TestCase):
 
                 def entries(path):
                     if path == saved:
-                        if partial:
+                        if fault == "partial":
                             yield saved / "b"
                         raise PermissionError("backup listing failed")
                     yield from iterdir(path)
 
-                with patch.object(Path, "iterdir", entries), self.assertRaisesRegex(proof.ProofError, "backup listing failed"):
+                if fault in ("h", "b"):
+                    failure, message = scan_failure(saved / fault), "scan denied"
+                else:
+                    failure, message = patch.object(Path, "iterdir", entries), "backup listing failed"
+                with failure, self.assertRaisesRegex(proof.ProofError, message):
                     checkpoint.restore()
                 self.assertEqual(independent.read_bytes(), b"original builtin")
                 self.assertEqual(builtin.read_bytes(), b"live builtin")
@@ -313,12 +345,15 @@ class CheckpointTests(unittest.TestCase):
                     raise OSError("injected new-dir removal failure")
                 return original_remove(path)
 
+            generated = fixture.mutable / "dependencies.zig"
+            generated.write_bytes(b"live input")
             detached = failed_saved.rename(failed_saved.with_name("detached"))
             with patch.object(proof, "remove", side_effect=remove):
                 with self.assertRaises(proof.ProofError) as error:
                     checkpoint.restore()
             self.assertIn("new-dir removal failure", str(error.exception))
             self.assertIn(f"special checkpoint file: {failed_saved}", str(error.exception))
+            self.assertEqual(generated.read_bytes(), b"live input")
             detached.rename(failed_saved)
             self.assertTrue(fixture.candidate.exists())
             self.assertFalse(other_new.exists())
@@ -326,6 +361,7 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual((root / "h" / "manifest").read_bytes(), b"original manifest")
                 self.assertEqual((root / "o" / ("b" * 32) / "object.o").read_bytes(), b"preserved large output")
             checkpoint.restore()
+            self.assertEqual(generated.read_bytes(), b"original generated input")
 
     def test_unsafe_local_root_still_allows_global_cleanup(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -451,7 +487,7 @@ class ParserTests(unittest.TestCase):
 
 
 class RunOwnerTests(unittest.TestCase):
-    def run_fixture(self, base, *, fail_unlink=False, archives=False, candidate_miss=False):
+    def run_fixture(self, base, *, fail_unlink=False, archives=False, candidate_miss=False, fail_restore=False):
         fixture = Fixture(base)
         workspace = base / "workspace"
         (workspace / "src").mkdir(parents=True)
@@ -470,11 +506,20 @@ class RunOwnerTests(unittest.TestCase):
         report = {"removable": [{"path": str(fixture.candidate), "bytes": executable.stat().st_size,
                                 "manifests": [{"path": str(owner), "sha256": hashlib.sha256(owner.read_bytes()).hexdigest()}
                                               for owner in owners]}]}
-        baseline_h = {root: {p.name: p.read_bytes() for p in (root / "h").iterdir()}
-                      for root in (fixture.local, fixture.global_cache)}
         runner_temp = base / "runner"
         runner_temp.mkdir()
-        (runner_temp / "zig-cache-restat").write_bytes(b"not executed")
+        restat = runner_temp / "zig-cache-restat"
+        if fail_restore:
+            subprocess.run(["cc", Path(__file__).with_name("zig_cache_restat.c"), "-o", restat], check=True)
+            empty = fixture.local / "empty"
+            empty.touch()
+            empty_digest = bytes.fromhex("cf1584fc7d0d7b3e683e3a99d749552a")
+            record = snapshot.HEADER.pack(17, 23, 31, empty_digest, 4 << 2) + b"empty\0\0"
+            (fixture.global_cache / "h" / "manifest").write_bytes(record)
+        else:
+            restat.touch()
+        baseline_h = {root: {p.name: p.read_bytes() for p in (root / "h").iterdir()}
+                      for root in (fixture.local, fixture.global_cache)}
         args = SimpleNamespace(local=fixture.local, global_cache=fixture.global_cache,
                                zig_lib=base / "zig-lib", targets=["check-full", "test-logic"], part="rest",
                                jobs=1, profiles=["llvm", "pr"], checkpoint_budget_gb=1, disk_reserve_gb=0,
@@ -483,6 +528,7 @@ class RunOwnerTests(unittest.TestCase):
         original_invalidate = snapshot.invalidate_manifest_owners
         original_quarantine = proof.Checkpoint.quarantine_candidates
         original_unlink = Path.unlink
+        original_stage = proof.stage
 
         def audit(local, global_cache, *, prefixes):
             self.assertEqual(prefixes, args.protect_prefix)
@@ -508,6 +554,9 @@ class RunOwnerTests(unittest.TestCase):
             return original_unlink(path, *args, **kwargs)
 
         def stage(argv, destination, **kwargs):
+            if fail_restore and destination.name == "final-restat":
+                with redirect_stdout(io.StringIO()):
+                    return original_stage(argv, destination, **kwargs)
             destination.mkdir(parents=True, exist_ok=False)
             candidate = destination.parent.name == "candidate"
             if destination.name == "restat" or destination.name == "final-restat":
@@ -529,6 +578,10 @@ class RunOwnerTests(unittest.TestCase):
                 new = root / "o" / f"new-{len(builds)}"
                 new.mkdir()
                 (new / "compiled").write_bytes(b"prior arm output")
+            if fail_restore and candidate and key == (args.profiles[-1], "edit"):
+                saved = runner_temp / "rui-cache-profile/proof/checkpoint/0/non-o"
+                saved.rename(base / "detached")
+                (fixture.local / "h" / "manifest").write_bytes(record)
             text = WARM.replace("ReleaseSafe native cached", "ReleaseSafe native success") if "-Dpr-ci=true" in argv else WARM
             return text.replace("Debug native cached", "Debug native success") if candidate and candidate_miss else text
 
@@ -559,10 +612,23 @@ class RunOwnerTests(unittest.TestCase):
         self.assertEqual(fixture.source.read_bytes(), original_source)
         self.assertEqual(fixture.source.stat().st_mtime_ns, original_mtime)
         self.assertTrue(fixture.candidate.exists())
+        if fail_restore:
+            baseline_h[fixture.local] = {"manifest": record}
+            info = empty.stat()
+            updated = snapshot.HEADER.pack(0, info.st_ino, info.st_mtime_ns, empty_digest, 4 << 2)
+            baseline_h[fixture.global_cache]["manifest"] = updated + b"empty\0\0"
         for root, expected in baseline_h.items():
             self.assertEqual({p.name: p.read_bytes() for p in (root / "h").iterdir()}, expected)
             self.assertFalse(any(p.name.startswith("new-") for p in (root / "o").iterdir()))
         return status, summary, events, builds, measurements
+
+    @unittest.skipUnless(shutil.which("cc"), "restat helper needs a C compiler")
+    def test_final_restat_only_updates_manifests_in_restored_roots(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            status, summary, _, _, _ = self.run_fixture(Path(scratch), fail_restore=True)
+            self.assertEqual(status, 1)
+            self.assertFalse(summary["parity"])
+            self.assertIn("checkpoint cleanup", "".join(summary["errors"]))
 
     def test_all_pairs_start_at_main_checkpoint_and_invalidate_before_quarantine(self):
         with tempfile.TemporaryDirectory() as scratch:
