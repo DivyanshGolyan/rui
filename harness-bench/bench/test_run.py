@@ -66,13 +66,31 @@ class PiecesTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(run.filesystem(path, mounts), kind)
 
-    def test_wrong_and_missing_files_are_named(self):
+    def test_only_the_planned_replacement_may_change_the_file(self):
+        seed = 'edits'
+        originals = dict(workload.agent_files(seed, 0))
+        path = next(iter(originals))
+        edits = {(0, 1, 0): (path, 'replacement')}
+        calls = [{'agent': 0, 'turn': 1, 'call': 0, 'kind': 'edit', 'proof': 'verified'}]
+        data = originals[path].replace(workload.first_line(originals[path]).encode(), b'replacement', 1)
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
-            (work / 'agent-0').mkdir()
-            (work / 'agent-0/a').write_text('one\nrest\n')
-            expected = {(0, 'a'): 'one', (1, 'a'): 'one'}
-            self.assertEqual(run.wrong_files(work, expected), ['agent-1/a'])
+            agent = work / 'agent-0'
+            (agent / 'files').mkdir(parents=True)
+            for name, original in originals.items():
+                (agent / name).write_bytes(original)
+            target = agent / path
+            cases = (('complete', data), ('token', b'replacement'), ('line', b'replacement\n'),
+                     ('no final newline', data[:-1]), ('changed body', data[:-2] + b'!\n'),
+                     ('malformed', b'\xff'), ('missing', None))
+            for name, contents in cases:
+                with self.subTest(name):
+                    if contents is None:
+                        target.unlink()
+                    else:
+                        target.write_bytes(contents)
+                    expected = workload.final_files(seed, 1, edits, calls)
+                    self.assertEqual(run.wrong_files(work, expected), [] if contents == data else [f'agent-0/{path}'])
 
 
 class HoldWindowTest(unittest.TestCase):
@@ -475,6 +493,26 @@ class LevelsTest(unittest.TestCase):
         result = self.played([OK, OK], claims_an_edit=True)
         self.assertEqual((result['outcome'], result['passed'], result['broke_rule'], result['files_wrong']),
                          ('fail', 0, 'correct', True))
+
+    def test_a_file_read_error_leaves_the_result_unchecked_and_retryable(self):
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK]}))
+        read = Path.read_bytes
+        for error in (PermissionError(13, 'permission denied'), OSError(5, 'disk read failed')):
+            def inspect(path):
+                if path.parts[-3:] == ('agent-0', 'files', 'f0.txt'):
+                    raise error
+                return read(path)
+
+            directory = self.root / str(error.errno)
+            with self.subTest(error=error), mock.patch.object(Path, 'read_bytes', inspect):
+                score = report.find(self.harness, 'none', directory, start=2, top=2,
+                                    bin_dir=self.root / 'bin', say=lambda line: None)
+                result, = report.results(directory)
+                self.assertEqual((result['outcome'], result['files_checked'], result['files_wrong'], score['score']),
+                                 ('invalid', False, False, None))
+                self.assertIn('agent-0/files/f0.txt', result['reasons'][0])
+                self.assertIn(str(error), result['reasons'][0])
+                self.assertEqual(climb.next_find([result], 2, 2), [2])
 
     def test_score_prints_recorded_server_use_even_when_no_call_completed(self):
         self.played([OK, [{'calls': 0, 'delay_s': 3}]])
