@@ -322,7 +322,7 @@ class VerifyRuiTest(unittest.TestCase):
                 settings = [value for flag, value in zip(argv, argv[1:]) if flag == "--set"]
                 self.assertLessEqual({"providers.codex.unauthenticated=true",
                                       "providers.codex.endpoint=http://127.0.0.1:1234/responses"},
-                                     set(settings[settings.index("providers={}") + 1:]), "providers={} clears earlier ones")
+                                     set(" ".join(settings).split("providers={}")[-1].split()), "providers={} clears earlier ones")
                 self.assertTrue([value for value in settings if value.startswith("models.catalogUrl=http://127.0.0.1:")])
                 self.assertEqual(bool(set(argv) & hidden_serve_options()), not restartable,
                                  "Upgrade refuses to restart a Host launched with a hidden serve option")
