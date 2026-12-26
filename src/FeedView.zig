@@ -78,7 +78,7 @@ retry_press: ?struct { cell: Cell, offer: u64 } = null,
 screen_origin: Origin = .{},
 tile_press: ?struct { cell: Cell, opened: Opened } = null,
 reveal: Reveal.State = .{},
-copied_code: ?struct { target: CodeTarget, until_ms: u64 } = null,
+copied_code: ?struct { target: resident.CodeTarget, until_ms: u64 } = null,
 landing: ?struct { key: resident.Key, draft_revision: u64 } = null,
 drawn: Drawn = .{},
 tile_images: TileImages = .{},
@@ -158,8 +158,7 @@ const ActionRegion = struct {
 const ActionClick = struct { action: Action, rect: Hover.Rect, frame: QuoteFrame, anchor: Feed.Anchor };
 const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
 const ErrorRegion = struct { rect: Hover.Rect, key: resident.Key, copy: View.ErrorCopy, focused: bool };
-const CodeTarget = struct { key: resident.Key, line: u64 };
-const CodeRegion = struct { rect: Hover.Rect, target: CodeTarget };
+const CodeRegion = struct { rect: Hover.Rect, target: resident.CodeTarget };
 
 fn RegionClick(comptime Region: type) type {
     return struct { region: Region, frame: QuoteFrame, anchor: Feed.Anchor };
@@ -1373,15 +1372,12 @@ pub fn labelsError(self: *const Self) bool {
     return self.copySelected(at.key) and self.window.errorAt(.{ .key = at.key, .offset = 0 }) != null;
 }
 
-fn drawCodeCopy(self: *const Self, win: vaxis.Window, row: usize, index: usize, position: viewport.Position) ?CodeRegion {
-    const entry = &self.window.entries[index];
-    if (!entry.has_source) return null;
-    const header = self.window.document.codeHeader(position.offset) orelse return null;
-    const target: CodeTarget = .{ .key = entry.key, .line = header.line orelse return null };
-    const content = self.window.contentBand(index, position.offset, self.layout(), self.presentation()) orelse return null;
-    const text = content.box.text;
+fn drawCodeCopy(self: *const Self, win: vaxis.Window, row: usize, rows: *const resident.Window.Rows, position: viewport.Position) ?CodeRegion {
+    const header = rows.codeAt(position) orelse return null;
+    const target = header.target;
+    const text = header.text;
     const width = PendingText.CodeHeader.action_cells;
-    if (position.row != content.top or text.width < width) return null;
+    if (text.width < width) return null;
     const end = text.x + text.width;
     const rect: Hover.Rect = .{ .row = @intCast(row), .col = end - width, .width = width };
     const done = if (self.copied_code) |copied| std.meta.eql(copied.target, target) else false;
@@ -1411,7 +1407,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, win: vax
         const position = (rows.next() orelse break) orelse continue;
         const cells = surface.buffer[row * width ..][0..width];
         rows.recordPin(&self.drawn.pinned, row, position, cells);
-        if (handler.on_copy != null) if (self.drawCodeCopy(win, row, rows.index, position)) |region| {
+        if (handler.on_copy != null) if (self.drawCodeCopy(win, row, &rows, position)) |region| {
             try code.append(arena, region);
         };
         const source = self.window.pointAt(position.offset);
@@ -4745,10 +4741,10 @@ test "FeedView semantic selection preserves nested markers, link labels and code
         const full: [18]u8 = @splat('#');
         try SelectionWitness.check(output.written(), full.len, .{
             .from = .{ .x = 0, .y = 0 },
-            .to = .{ .x = 8, .y = 3 },
+            .to = .{ .x = 8, .y = 4 },
             .text = "- docs\n  - child\n\n  hi",
             .draft = "> - docs\n>   - child\n>\n>   hi\n",
-            .highlight = &.{ "######", "#########", &full, if (colour) "####" else "..####" },
+            .highlight = &.{ "######", "#########", &full, "", ".####" },
         });
     }
 }

@@ -702,23 +702,31 @@ def persistent_copy_case():
             def osc52(text):
                 return "\x1b]52;c;" + base64.b64encode(text.encode()).decode() + "\x1b\\"
 
+            def copy_with(keys, expected, mark=None):
+                before = len(capture.clipboard)
+
+                def complete(frame):
+                    if len(capture.clipboard) == before:
+                        return False
+                    if mark is None:
+                        return True
+                    x, y = mark
+                    return frame.splitlines()[y][x:x + 1] == "✓"
+
+                panel_frame(master, complete, keys)
+                assert capture.clipboard[before:] == [osc52(expected)], capture.clipboard
+
             narrow = resize_live(master, 46, 38)
             targets = [(line.index("⧉"), row) for row, line in enumerate(narrow.splitlines()) if "⧉" in line]
             assert len(targets) == 3, narrow
             for (x, y), expected in zip(targets, ("if (now > deadline) return null;", "zig build\n\necho x > out", code)):
-                before = len(capture.clipboard)
                 click = capture.mouse("press", x, y) + capture.mouse("release", x, y)
-                checked = panel_frame(master, lambda frame: len(capture.clipboard) > before and "✓" in frame.splitlines()[y], click)
-                assert checked.splitlines()[y].index("✓") == x, checked
-                assert capture.clipboard[before:] == [osc52(expected)], capture.clipboard
+                copy_with(click, expected, (x, y))
             resize_live(master, 80, 50)
 
             assert sent("/copy") == osc52(answer)
-            copied = len(capture.clipboard)
             chat_info_open(master)
-            panel_frame(master, lambda frame: len(capture.clipboard) == copied + 1,
-                        b"\x1b[B" * 6 + b"\x1b[C" * 2 + b"\r")
-            assert capture.clipboard[-1] == osc52(answer), capture.clipboard
+            copy_with(b"\x1b[B" * 6 + b"\x1b[C" * 2 + b"\r", answer)
             chat_info_close(master)
             copied_code = sent("/copy code")
             assert copied_code == osc52(code), copied_code

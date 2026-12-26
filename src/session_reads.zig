@@ -1150,6 +1150,41 @@ const CopySink = struct {
         if (self.code) |*code| code.feed(bytes);
     }
 
+    const QuotePrefix = struct {
+        bytes: [MarkdownBlock.prefix_limit]u8 = undefined,
+        after: [MarkdownBlock.prefix_limit]u64 = undefined,
+        len: usize = 0,
+        position: u64 = 0,
+
+        pub fn put(self: *QuotePrefix, byte: u8) error{}!void {
+            if (self.len == self.bytes.len) return;
+            self.bytes[self.len] = byte;
+            self.after[self.len] = self.position;
+            self.len += 1;
+        }
+
+        fn skip(reader: *std.Io.File.Reader, code: *const AnswerRenderer.LastCode, end: u64) !bool {
+            const initial = try reader.interface.peek(@intCast(@min(end - reader.logicalPos(), MarkdownBlock.prefix_limit)));
+            const line = initial[0 .. std.mem.indexOfScalar(u8, initial, '\n') orelse initial.len];
+            if (code.citations.unchangedPrefix(line, '\n').len == line.len) {
+                reader.interface.toss(MarkdownBlock.Quote.strip(line, code.quote_depth) orelse return false);
+                return true;
+            }
+            var prefix: QuotePrefix = .{};
+            var filter = code.citations;
+            while (prefix.len < prefix.bytes.len and reader.logicalPos() < end) {
+                const byte = try reader.interface.takeByte();
+                if (byte == '\n') break;
+                prefix.position = reader.logicalPos();
+                try filter.feed(byte, &prefix);
+            }
+            try filter.finish(&prefix);
+            const strip = MarkdownBlock.Quote.strip(prefix.bytes[0..prefix.len], code.quote_depth) orelse return false;
+            try reader.seekTo(prefix.after[strip - 1]);
+            return true;
+        }
+    };
+
     fn clipboard(self: *CopySink) !answer_copy.Copied {
         const code = if (self.code) |*value| value else return answer_copy.clipboard(.{ .start = 0, .length = self.offset });
         const range = code.finish() orelse return .no_code;
@@ -1162,10 +1197,7 @@ const CopySink = struct {
         var writer = self.file.writer(self.io, &output);
         const end = range.start + range.length;
         while (reader.logicalPos() < end) {
-            const peek = try reader.interface.peek(@intCast(@min(end - reader.logicalPos(), MarkdownBlock.prefix_limit)));
-            const prefix = peek[0 .. std.mem.indexOfScalar(u8, peek, '\n') orelse peek.len];
-            const strip = MarkdownBlock.Quote.strip(prefix, code.quote_depth) orelse return .no_code;
-            reader.interface.toss(strip);
+            if (!try QuotePrefix.skip(&reader, code, end)) return .no_code;
             _ = try reader.interface.streamDelimiter(&writer.interface, '\n');
             if (reader.logicalPos() < end) try writer.interface.writeByte('\n');
             reader.interface.toss(1);
@@ -1921,23 +1953,25 @@ test "copy a code block chooses its opening line in either author's original mes
     }
 }
 
-test "copy a code block streams long quoted lines and keeps slash copy on the last complete fence" {
+test "copy a code block keeps source bytes after the visible quote prefix on the last complete fence" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const scratch = try tmp.dir.createFile(io, "code", .{ .read = true });
     defer scratch.close(io);
     var sink: CopySink = .{ .io = io, .file = scratch, .code = .{} };
-    try sink.feed("```\nfirst\n```\n> ~~~\n> ");
+    const marker = "【0†source】";
+    try sink.feed("```\nfirst\n```\n> > ~~~\n" ++ marker ++ "> " ++ marker ++ "> ");
     const long: [9000]u8 = @splat('x');
     try sink.feed(&long);
-    try sink.feed("\n> \t雪\n> ~~~\n```\nunclosed");
+    const tail = "\t雪" ++ marker ++ "\n" ++ marker ++ "raw\n> still code";
+    try sink.feed("\n> >" ++ marker ++ " \t雪" ++ marker ++ "\n> > " ++ marker ++ "raw\n> > > still code\n> > ~~~\n```\nunclosed");
     const range = (try sink.clipboard()).clipboard;
-    var copied: [long.len + "\n\t雪".len]u8 = undefined;
+    var copied: [long.len + 1 + tail.len]u8 = undefined;
     try std.testing.expectEqual(copied.len, range.length);
     try std.testing.expectEqual(copied.len, try scratch.readPositionalAll(io, &copied, range.start));
     try std.testing.expectEqualStrings(&long, copied[0..long.len]);
-    try std.testing.expectEqualStrings("\n\t雪", copied[long.len..]);
+    try std.testing.expectEqualStrings("\n" ++ tail, copied[long.len..]);
 }
 
 test "whole message source keeps image labels only when the feed shows them" {

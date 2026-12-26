@@ -641,7 +641,6 @@ fn renderFenceBody(self: *Renderer, end: usize) !void {
         start = stop + 1;
     }
     if (viewport) try self.out.writeAll(TerminalText.full_width_off);
-    self.line_start = true;
 }
 
 fn stripFenceQuotes(body: []u8, depth: u8) []u8 {

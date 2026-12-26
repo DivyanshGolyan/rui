@@ -41,6 +41,7 @@ pub const Key = struct {
     }
 };
 pub const MessageCopy = struct { key: Key, tiles: bool, code_line: ?u64 = null, selection_revision: u64 = 0 };
+pub const CodeTarget = struct { key: Key, line: u64 };
 pub const Point = struct { key: Key, offset: usize };
 pub const MessageTarget = struct { offset: usize, target: View.Collapsed };
 pub fn markTargets(document: anytype, written: []const View.Collapsed, targets: []MessageTarget) []const MessageTarget {
@@ -1486,6 +1487,16 @@ pub const Window = struct {
         pass: Pass = .{},
         pin: Pin = .{},
         pinned: u2 = 0,
+
+        pub fn codeAt(self: *const Rows, position: viewport.Position) ?struct { target: CodeTarget, text: viewport.Span } {
+            const entry = self.window.entries[self.index];
+            if (!entry.has_source) return null;
+            const header = self.window.document.codeHeader(position.offset) orelse return null;
+            const line = header.line orelse return null;
+            const content = self.window.contentBand(self.index, position.offset, self.layout, self.presentation) orelse return null;
+            if (position.row != content.top) return null;
+            return .{ .target = .{ .key = entry.key, .line = line }, .text = content.box.text };
+        }
 
         pub fn recordPin(self: *const Rows, pinned: *PinnedText, y: usize, position: viewport.Position, cells: []const vaxis.Cell) void {
             if (self.pin.count == 0 or y > self.pin.count) return;
