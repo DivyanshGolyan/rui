@@ -275,6 +275,7 @@ fn tileRoute(focus: *const @import("app_input.zig").State, facts: Facts, input: 
 }
 
 pub fn step(state: State, facts: Facts, input: Input) Take {
+    if (facts.tools_open and input.pasted) return .ignored;
     if (facts.quote_held and input.key == .intent and input.key.intent == .escape) return .quote_ended;
     if (facts.tools_open) switch (input.key) {
         .paste_start, .paste_end => return .ignored,
