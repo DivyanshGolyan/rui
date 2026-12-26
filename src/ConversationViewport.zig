@@ -765,6 +765,21 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return start;
         }
 
+        pub fn codeHeader(self: *const Self, offset: usize) ?TerminalText.CodeHeader {
+            if (!styled) return null;
+            var start = self.skipSidenote(offset);
+            const quote = leader_bit | quoted_bit;
+            while (start < self.length and self.styles[start] & quote == quote and self.bytes[start] != '\n') {
+                while (start < self.length and self.styles[start] & quote == quote and self.bytes[start] != '\n') start += 1;
+                if (start < self.length and self.bytes[start] == ' ') start += 1;
+            }
+            if (start >= self.length or !self.textRun().hidden(start)) return null;
+            var end = start;
+            while (end < self.length and self.textRun().hidden(end)) end += 1;
+            if (end >= self.length or self.bytes[end] != '\n' or self.styles[end] & quote != quote) return null;
+            return TerminalText.CodeHeader.parse(self.bytes[start..end]);
+        }
+
         pub fn tableStart(self: *const Self, offset: usize) ?usize {
             const start = self.skipSidenote(offset);
             return if (self.textRun().mark(start) != null) start else null;
@@ -3314,4 +3329,21 @@ test "long wrapped lines reach the next logical line exactly once across the ter
         try std.testing.expectEqualStrings("z", screen.screen.readCell(0, 0).?.char.grapheme);
         try std.testing.expectEqualStrings("!", screen.screen.readCell(0, 1).?.char.grapheme);
     }
+}
+
+test "code header retains the source line and hides decorations from selection" {
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try out.writeAll(TerminalText.body_on ++ TerminalText.quote_leader ++ TerminalText.quote_leader);
+    try (TerminalText.CodeHeader{ .line = 42, .language = "c++" }).write(&out);
+    try (TerminalText.CodeHeader{ .line = null, .language = "x\x1b]" }).write(&out);
+    var doc: Sized(256, true) = .{};
+    for (out.buffered()) |byte| try doc.append(&.{byte});
+    const first = doc.codeHeader(0).?;
+    try std.testing.expectEqual(42, first.line.?);
+    try std.testing.expectEqualStrings("c++", first.language);
+    const next = doc.codeHeader(doc.nextLine(0).?).?;
+    try std.testing.expect(next.line == null);
+    try std.testing.expectEqualStrings("code", next.language);
+    for (0..doc.length) |i| try std.testing.expect(!doc.selectable(i));
 }
