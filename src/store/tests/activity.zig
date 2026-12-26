@@ -2590,7 +2590,7 @@ test "approval mail binds the parent decision across reopen and relay" {
             try store_testing.drainPeerMail(&storage);
             try settleTwoActionsForTesting(&storage, &tmp, binding, "approval-actions");
             var driver: @import("mail.zig").Driver = .{ .storage = &storage };
-            defer driver.queue.deinit(std.testing.allocator);
+            defer driver.deinit();
             var tree: @import("../domain/tree_mail.zig").Hook = .{};
             try std.testing.expectEqual(1, try driver.discover());
             try std.testing.expectError(error.InjectedCommitFailure, driver.deliver(&tree, false, .{ .before_commit = true }));

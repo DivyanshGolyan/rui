@@ -1,7 +1,6 @@
 const std = @import("std");
 const testing = @import("../testing.zig");
 const store = @import("../Store.zig");
-const access = @import("../access.zig");
 const actions = @import("../domain/action.zig");
 const creation = @import("../domain/creation.zig");
 const skills = @import("../domain/skills.zig");
@@ -122,7 +121,7 @@ test "creation publishes a delayed birth after the faster root and outside its l
             try std.testing.expectEqual(cursor.ceiling, try published(&storage));
             const since = storage.recordedGeneration();
             var driver: Driver = .{ .storage = &storage };
-            defer driver.queue.deinit(std.testing.allocator);
+            defer driver.deinit();
             var hook: creation_mail.Hook = .{};
             try std.testing.expectEqual(1, try driver.discover());
             try std.testing.expectEqual(1, try driver.deliver(&hook, true, .{}));
@@ -197,9 +196,8 @@ const Submission = struct {
     digest: [32]u8,
 
     fn select(input: Submission, entry: *const store.Entry, io: std.Io) !birth_claim.Selection {
-        var a: access.Access(.read, error{}) = .open(entry);
-        defer a.deinit();
-        return birth_claim.select(&a, io, input.parent.bytes, input.key, input.source, input.digest);
+        var selecting: birth_claim.Select = .{ .input = .{ .io = io, .parent = input.parent.bytes, .key = input.key, .source = input.source, .digest = input.digest } };
+        return transition.run(entry, birth_claim.Select, &selecting, .{});
     }
 
     fn retry(input: Submission, storage: *store.Store) !birth_claim.Selection {
@@ -316,7 +314,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session WHERE session_ref=?1", .{child}));
     try std.testing.expectEqual(@as(u64, @intFromBool(source != .standalone_agent)), try count(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4 AND since IS NULL AND retired=0", .{ parent.slice(), posted.pair.from.id, child, posted.pair.to.id }));
     var driver: Driver = .{ .storage = &storage };
-    defer driver.queue.deinit(std.testing.allocator);
+    defer driver.deinit();
     var hook: creation_mail.Hook = .{ .projection = &receipt, .abort = abort };
     if (stopped) {
         const request = try fixtures.completeSessionStop("stop-after-P", parent.slice());
@@ -337,7 +335,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
         try std.testing.expectEqual(@as(u64, @intFromBool(!abort)), try count(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1 AND admission_cutoff>0", .{child}));
         try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL AND peer_outbox_id=?1", .{posted.id}));
         var reverse: Driver = .{ .storage = &storage };
-        defer reverse.queue.deinit(std.testing.allocator);
+        defer reverse.deinit();
         try std.testing.expectEqual(1, try reverse.discover());
         try std.testing.expectEqual(1, try reverse.deliver(&hook, false, .{}));
         try std.testing.expectEqual(1, try reverse.deliver(&tree, false, .{}));
@@ -422,9 +420,7 @@ test "a creation whose frame cannot be read is left out, and another chat's mail
             try std.testing.expect(try storage.sendAgentMessage(first, healthy.slice(), .{}) == .queued);
             const frame = try testing.queryU64(&storage, "SELECT content_id FROM session_mail WHERE kind='create'", .{});
             try testing.handDelete(&storage, "UPDATE content SET byte_length=1048576 WHERE content_id=?1", .{frame});
-            for (0..8) |_| {
-                if (!try storage.pollCapturedForTesting(null, .{})) break;
-            } else return error.MailNeverSettled;
+            try testing.drainPeerMail(&storage);
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
         }
@@ -450,7 +446,7 @@ test "creation mail C rollback preserves the request and spends no publication" 
             _ = try issueBirth(&storage);
             const posted = try input.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .preset = null, .initial_skills = null, .reload_capture = null, .allocator = std.testing.allocator, .committed = null, .reply = &reply, .receipt = null });
             var driver: Driver = .{ .storage = &storage };
-            defer driver.queue.deinit(std.testing.allocator);
+            defer driver.deinit();
             var hook: creation_mail.Hook = .{};
             try std.testing.expectEqual(1, try driver.discover());
             try std.testing.expectError(error.InjectedCommitFailure, driver.deliver(&hook, false, .{ .before_commit = true }));

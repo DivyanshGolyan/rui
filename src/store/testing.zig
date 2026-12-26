@@ -716,25 +716,34 @@ pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faul
 pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const @import("domain/skills.zig").MessageCapture, faults: store_core.Faults) !bool {
     const positioned = "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND kind='ending'";
     const before = try queryU64(storage, positioned, .{turn_id});
-    try pumpMail(storage, captured, faults);
+    try deliverMail(storage, captured, faults);
     return before < try queryU64(storage, positioned, .{turn_id});
 }
 
 const MessageCapture = @import("domain/skills.zig").MessageCapture;
+const testing_live = @import("testing_live.zig");
 
 pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
     const sent = try storage.sendAgentMessage(binding, target, .{});
     if (sent != .queued) return false;
-    try pumpMail(storage, captured, .{});
+    try deliverMail(storage, captured, .{});
     return 1 == try queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
 }
 
-fn pumpMail(storage: *Store, captured: ?*const MessageCapture, faults: store_core.Faults) !void {
-    while (try storage.pollCapturedForTesting(captured, faults)) {}
+pub fn deliverMail(storage: *Store, captured: ?*const MessageCapture, faults: store_core.Faults) !void {
+    return testing_live.deliverCaptured(std.testing.allocator, storage, captured, faults);
+}
+
+pub fn deliverMailReading(storage: *Store, files: @import("domain/mail_capture.zig").Files, faults: store_core.Faults) !void {
+    return testing_live.deliverMail(std.testing.allocator, storage, files, faults);
+}
+
+pub fn drainNoticedMail(storage: *Store) !void {
+    return testing_live.deliverNoticedMail(std.testing.allocator, storage);
 }
 
 pub fn drainPeerMail(storage: *Store) !void {
-    return pumpMail(storage, null, .{});
+    return deliverMail(storage, null, .{});
 }
 
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
@@ -743,8 +752,7 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (comptime editsItems(sql)) try syncItemEntries(storage);
     if (comptime editsEffort(sql)) try forgetEffort(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) {
-        storage.mailState().generation = null;
-        for (storage.lanes()) |*lane| lane.forgetEmptyMail();
+        storage.peerCommitted();
         try rederiveHeads(storage);
     }
 }

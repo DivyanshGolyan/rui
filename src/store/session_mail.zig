@@ -19,6 +19,21 @@ pub const Pair = struct {
     }
 };
 
+pub const page = 16;
+
+pub const Key = struct {
+    sender: Id,
+    target: Id,
+
+    pub fn of(pair: Pair) Key {
+        return .{ .sender = pair.from.ref, .target = pair.to.ref };
+    }
+
+    pub fn results(target: Id) Key {
+        return .{ .sender = @splat(0), .target = target };
+    }
+};
+
 pub const Address = struct { pair: Pair, id: u64 };
 
 pub const Kind = enum { create, stop, ending, input, event, owed, message, approval, reply };

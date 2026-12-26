@@ -909,7 +909,7 @@ pub fn TestingScript(comptime Body: type) type {
         pub const begin: ?rounds.At = .round;
         pub const Input = *Body;
         pub const Result = void;
-        pub const Ordinary = error{};
+        pub const Ordinary = if (@hasDecl(Body, "Ordinary")) Body.Ordinary else error{};
         pub const Guards = Body.Guards;
         pub const Declined = error{};
 
@@ -1421,8 +1421,6 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .discoverMail = 1,
     .discoverResults = 1,
     .drainResult = 1,
-    .heldBinding = 1,
-    .mailPreflight = 1,
     .forgetMail = 1,
     .selectBirth = 2,
     .receiveMail = 2,

@@ -55,21 +55,17 @@ pub const Select = struct {
     }
 
     pub fn step(self: *Select, r: *transition.Round(Select), ran: ?rounds.At) !transition.Next(Select) {
-        return if (try self.queue(r, ran)) |at| .{ .round = at } else .{ .done = self.result() };
-    }
-
-    fn queue(self: *Select, a: anytype, ran: ?rounds.At) !?rounds.At {
         if (ran == null) {
-            a.read(lookup, .{ .key = self.input.key }, &self.saved);
-            a.read(namespace, .{ .session = &self.input.parent, .key = self.input.key }, &self.facts);
-            return .claim;
+            r.read(lookup, .{ .key = self.input.key }, &self.saved);
+            r.read(namespace, .{ .session = &self.input.parent, .key = self.input.key }, &self.facts);
+            return .{ .round = .claim };
         }
-        if (self.saved != null or self.facts.occupied or (ran == .candidate and !self.taken.taken and !self.stale.taken)) return null;
+        if (self.saved != null or self.facts.occupied or (ran == .candidate and !self.taken.taken and !self.stale.taken)) return .{ .done = self.result() };
         try creation.newReference(self.input.io, &self.ref);
         const args: creation.reference_taken.Args = .{ .reference = try .from(&self.ref) };
-        a.read(creation.reference_taken, args, &self.taken);
-        a.read(pending, args, &self.stale);
-        return .candidate;
+        r.read(creation.reference_taken, args, &self.taken);
+        r.read(pending, args, &self.stale);
+        return .{ .round = .candidate };
     }
 
     fn result(self: *const Select) Selection {
@@ -88,16 +84,6 @@ pub const Select = struct {
         return .{ .fresh = .{ .sender = from, .candidate = self.ref, .offer = if (facts.app_lane) |lane| .{ .lane = lane.bytes, .set_id = rsql.Positive.optional(facts.app_tool_set_id) } else null } };
     }
 };
-
-pub fn select(a: anytype, io: std.Io, sender: Id, key: []const u8, source: creation.Source, digest: [32]u8) !Selection {
-    var query: Select = .{ .input = .{ .io = io, .parent = sender, .key = key, .source = source, .digest = digest } };
-    var ran: ?Select.rounds.At = null;
-    while (try query.queue(a, ran)) |at| {
-        try a.run();
-        ran = at;
-    }
-    return query.result();
-}
 
 const Fields = struct {
     sender: []const u8,

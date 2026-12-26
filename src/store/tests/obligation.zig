@@ -390,7 +390,7 @@ test "seeded trees converge to the recursive obligation oracle after one-hop mai
                     var passes: usize = 0;
                     while (true) {
                         var driver: delivery.Driver = .{ .storage = &storage };
-                        defer driver.queue.deinit(std.testing.allocator);
+                        defer driver.deinit();
                         if (try driver.discover() == 0) break;
                         try std.testing.expect(try driver.deliver(&tree, passes == 0, .{}) > 0);
                         passes += 1;

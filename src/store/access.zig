@@ -1293,7 +1293,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn receiveCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!void {
-            errdefer if (a.peer_mail) a.lane.forgetEmptyMail();
+            errdefer if (a.peer_mail) a.lane.host.peerCommitted();
             switch (writes.shape) {
                 .plain => {
                     a.receivePass(null);
@@ -1443,7 +1443,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.mail = null;
             };
             if (sent.commits) {
-                if (a.failure) |err| if (err == error.CommitOutcomeUnknown) a.lane.forgetEmptyMail();
+                if (a.failure) |err| if (err == error.CommitOutcomeUnknown) a.lane.host.peerCommitted();
                 a.failure = pass_plan.afterSettle(Error, a.failure, a.lane.engine.settleCommit());
             }
             if (a.failure) |err| return err;
@@ -1760,7 +1760,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     const held = checked == .host or try a.lane.engine.stepRowGuard();
                     if (comptime @hasDecl(S, "target") and (std.mem.eql(u8, S.target, "session_mail") or std.mem.eql(u8, S.target, "pending_child_result"))) {
                         if (changed != 0) {
-                            a.lane.shard.forgetEmptyMail();
                             a.peerChanged();
                         }
                     }

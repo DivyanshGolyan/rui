@@ -251,13 +251,12 @@ pub const Drain = struct {
     }
 };
 
-const credit = @import("../mail_ready.zig").credit;
 const ready_targets = rsql.Read(.{
     .sql = "SELECT target_ref,target_birth FROM pending_child_result @index(pending_child_result_order) " ++
         "WHERE delivered IS NULL AND target_ref>?1 AND " ++ @import("../access.zig").sessionRefSql("target_ref") ++ " AND target_birth>0 ORDER BY target_ref,target_birth,order_id LIMIT 16",
     .Args = struct { after: Ref },
     .Row = struct { target_ref: Ref, target_birth: rsql.Positive },
-    .cardinality = .{ .at_most = credit },
+    .cardinality = .{ .at_most = protocol.page },
 });
 
 pub const DiscoverHeld = struct {
@@ -266,7 +265,7 @@ pub const DiscoverHeld = struct {
     pub const commit: transition.Commit = .none;
     pub const begin: ?rounds.At = null;
     pub const Input = ?Ref;
-    pub const Result = struct { targets: [credit]protocol.Birth = undefined, len: usize, after: ?Ref = null };
+    pub const Result = struct { targets: [protocol.page]protocol.Birth = undefined, len: usize, after: ?Ref = null };
     pub const Ordinary = error{};
 
     input: Input,
@@ -284,7 +283,7 @@ pub const DiscoverHeld = struct {
             result.targets[result.len] = target;
             result.len += 1;
         }
-        if (self.rows.len == credit) result.after = self.rows.slice()[credit - 1].target_ref;
+        if (self.rows.len == protocol.page) result.after = self.rows.slice()[protocol.page - 1].target_ref;
         return .{ .done = result };
     }
 };

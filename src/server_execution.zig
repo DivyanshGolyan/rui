@@ -2514,14 +2514,6 @@ const NativeTurn = struct {
         return self.run.slots.status().occupied != 0 or self.hosted.any();
     }
 
-    pub noinline fn pollMail(self: *NativeTurn) error{Fence}!bool {
-        const store = self.run.shared.store;
-        return store.pollMail(bindMail, self.run.shared.probes.storeFaults(.action_result)) catch |err| {
-            try self.run.shared.lifecycle.mailRoundFailed(store, err);
-            return false;
-        };
-    }
-
     fn activeOperations(self: *const NativeTurn) store_module.ActiveOperationFilter {
         return .{
             .context = self,
@@ -3267,13 +3259,6 @@ fn messageDecline(action_id: u64, session: []const u8) protocol.PermissionDecisi
     const key = std.fmt.bufPrint(&command.key.bytes, "rui.core/message-decline/{d}", .{action_id}) catch unreachable;
     command.key.len = key.len;
     return command;
-}
-
-fn bindMail(arena: std.mem.Allocator, store: *store_module.Store, target: []const u8, binding: store_module.Store.MailBinding) !?store_module.MessageCapture {
-    return session_skills.bindTo(arena, store.io, store, target, switch (binding) {
-        .workspace_only => .{ .bytes = "" },
-        .stored => |reference| .{ .stored = .{ .store = store, .session = target, .reference = reference } },
-    });
 }
 
 fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
@@ -6971,7 +6956,7 @@ test "failed child mail captures the parent's new Workspace instructions once" {
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Check the new instructions." });
     try storage.settleModelAttemptFailure(model, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
-    while (try storage.pollMail(bindMail, .{})) {}
+    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
@@ -7000,9 +6985,7 @@ test "mail whose text is lost or changed is left out and the next chat still get
         _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, healthy.slice(), .{});
         try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE " ++ text, .{length}));
         try testing.handDelete(&storage, damage, .{length});
-        for (0..8) |_| {
-            if (!try storage.pollMail(bindMail, .{})) break;
-        } else return error.TestUnexpectedResult;
+        try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
         try std.testing.expect(!storage.isFenced());
         try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target.slice()}));
         try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{healthy.slice()}));
@@ -7029,10 +7012,9 @@ test "message_agent live delivery drains the older pair head and the pump resume
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = testing_parts.dispatchOf(&host);
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try runCoreCall(&dispatch);
-    while (try native.pollMail()) {}
+    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
     const count = testing.queryU64;
     try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1", .{}));
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
@@ -7040,122 +7022,16 @@ test "message_agent live delivery drains the older pair head and the pump resume
     _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
     try storage.close();
     try testing.testingSqliteStore(&storage, &tmp, io);
-    try std.testing.expect(try native.pollMail());
+    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
     try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
     _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
-    try std.testing.expect(try native.pollMail());
-    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply' AND delivered IS NULL", .{}));
+    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
     try storage.close();
     try testing.testingSqliteStore(&storage, &tmp, io);
-    while (try native.pollMail()) {}
+    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     try std.testing.expect(host.lifecycle.launchAllowed());
-}
-
-test "parked Session mail is delivered by the Host loop's next poll after its proof wakes the dispatch wait" {
-    const testing = store_module.testing;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try testing.testingSqliteStore(&storage, &tmp, io);
-    defer storage.close() catch unreachable;
-    const target = try configureSkillTarget(&storage, &tmp);
-    const caller = try store_module.testingConfigurePeerSender(&storage, "park-sender");
-    const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
-        .{ .id = target.slice(), .text = "parked" },
-    });
-    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
-    var parts: TestParts = undefined;
-    parts.attach(&host, undefined);
-    var dispatch: Run = testing_parts.dispatchOf(&host);
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    _ = try storage.sendAgentMessage(first, target.slice(), .{});
-    try storage.settle();
-    host.lifecycle.dispatch_wake = try DispatchWake.init();
-    defer host.lifecycle.dispatch_wake.deinit();
-    var registration: store_module.Store.DispatchRegistration = undefined;
-    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
-    defer storage.detachDispatch(&registration);
-
-    var stall: testing.SyncStall = .{};
-    defer stall.open.set(io);
-    storage.holdSyncForTesting(&stall);
-    storage.mailState().testing.park = true;
-    const group = storage.queue().groupForTesting();
-    defer group.end();
-    const delivered = "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1";
-
-    try std.testing.expect(!try native.pollMail());
-    try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
-    host.lifecycle.resetDispatchWake();
-    try std.testing.expect(!try native.pollMail());
-    try std.testing.expect(!host.lifecycle.dispatchWakeIsSet());
-
-    stall.open.set(io);
-    host.lifecycle.awaitDispatchWake(5000, &.{});
-    try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
-    for (0..16) |_| {
-        if (storage.mailState().parked == null) break;
-        host.lifecycle.resetDispatchWake();
-        if (try native.pollMail()) continue;
-        if (storage.mailState().parked == null) break;
-        host.lifecycle.awaitDispatchWake(5000, &.{});
-        try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
-    }
-    try std.testing.expectEqual(1, try testing.queryU64(&storage, delivered, .{}));
-    try std.testing.expect(storage.mailState().parked == null);
-}
-
-test "Session mail owner exit reports a failed parked round through the delivery boundary" {
-    const testing = store_module.testing;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try testing.testingSqliteStore(&storage, &tmp, io);
-    defer storage.close() catch unreachable;
-    const target = try configureSkillTarget(&storage, &tmp);
-    const caller = try store_module.testingConfigurePeerSender(&storage, "park-sender");
-    const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
-        .{ .id = target.slice(), .text = "parked" },
-    });
-    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
-    var parts: TestParts = undefined;
-    parts.attach(&host, undefined);
-    var dispatch: Run = testing_parts.dispatchOf(&host);
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    _ = try storage.sendAgentMessage(first, target.slice(), .{});
-    try storage.settle();
-    host.lifecycle.dispatch_wake = try DispatchWake.init();
-    defer host.lifecycle.dispatch_wake.deinit();
-    var registration: store_module.Store.DispatchRegistration = undefined;
-    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
-    defer storage.detachDispatch(&registration);
-
-    var stall: testing.SyncStall = .{};
-    defer stall.open.set(io);
-    storage.holdSyncForTesting(&stall);
-    storage.mailState().testing.park = true;
-    const group = storage.queue().groupForTesting();
-    defer group.end();
-    const delivered = "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1";
-
-    try std.testing.expect(!try native.pollMail());
-    try std.testing.expect(storage.mailState().parked != null);
-    try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
-    stall.open.set(io);
-    try storage.settle();
-    store_module.fenceForTesting(&storage, error.TestStoreFenced);
-    dispatch.shared.lifecycle.finishParkedMailOnExit(dispatch.shared.store);
-    try std.testing.expect(!host.lifecycle.launchAllowed());
-    try std.testing.expect(storage.mailState().parked == null);
-    try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
-    try std.testing.expect(storage.mailState().pairs.pending().queued);
-    var members = storage.mailState().pairs.members.valueIterator();
-    while (members.next()) |entry| try std.testing.expect(entry.state != .serving);
-    try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
 }
 
 test "a search indexing failure fences dispatch with its own error as the cause for corpus damage and SQLite errors" {
@@ -7200,70 +7076,15 @@ fn checkCorpusFailure(fault: enum { checkpoint, statement }) !void {
     try std.testing.expect(std.mem.indexOf(u8, line, detail) != null);
 }
 
-test "a child result parked behind a slow sync reaches its parent on the loop's next poll after an unrelated turn" {
-    const testing = store_module.testing;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try testing.testingSqliteStore(&storage, &tmp, io);
-    defer storage.close() catch unreachable;
-    const parent = try configureSkillTarget(&storage, &tmp);
-    const child = try testing.configureTestSession(&storage, "slow-child");
-    const unrelated = try testing.configureTestSession(&storage, "other-child");
-    try testing.attach(&storage, parent.slice(), child.slice());
-    try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "work");
-    const failed = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    try storage.settleModelAttemptFailure(failed, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
-    try storage.settle();
-    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
-    var parts: TestParts = undefined;
-    parts.attach(&host, undefined);
-    var dispatch: Run = testing_parts.dispatchOf(&host);
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    host.lifecycle.dispatch_wake = try DispatchWake.init();
-    defer host.lifecycle.dispatch_wake.deinit();
-    var registration: store_module.Store.DispatchRegistration = undefined;
-    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
-    defer storage.detachDispatch(&registration);
-
-    var stall: testing.SyncStall = .{};
-    defer stall.open.set(io);
-    storage.holdSyncForTesting(&stall);
-    storage.mailState().testing.park = true;
-    const group = storage.queue().groupForTesting();
-    defer group.end();
-    const parent_admissions = "SELECT count(*) FROM admission WHERE session_ref=?1";
-
-    try std.testing.expect(!try native.pollMail());
-    try std.testing.expectEqual(0, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
-
-    try testing.submitTestMessage(&storage, &tmp, "unrelated-task", "unrelated-task", unrelated.slice(), "work");
-    const other = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    try storage.settleModelAttemptFailure(other, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
-    try std.testing.expectEqual(0, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
-
-    stall.open.set(io);
-    host.lifecycle.awaitDispatchWake(5000, &.{});
-    try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
-    for (0..16) |_| {
-        host.lifecycle.resetDispatchWake();
-        if (try native.pollMail()) continue;
-        if (storage.mailState().parked == null) break;
-        host.lifecycle.awaitDispatchWake(5000, &.{});
-        try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
-    }
-    try std.testing.expectEqual(1, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
-    try std.testing.expect(storage.mailState().parked == null);
-}
-
 test "Session mail reconciles a committed Stop after a later bind fails and the receipt replays" {
     const testing = store_module.testing;
-    const failBind = struct {
-        fn bind(_: std.mem.Allocator, _: *store_module.Store, _: []const u8, _: store_module.Store.MailBinding) !?store_module.MessageCapture {
+    const Broken = struct {
+        fn capture(_: std.mem.Allocator, _: std.Io, _: []const @import("skills.zig").Entry, _: []const []const u8) !?store_module.MessageCapture {
             return error.OutOfMemory;
         }
-    }.bind;
+    };
+    var broken = session_skills.mail_files;
+    broken.capture = Broken.capture;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
@@ -7295,24 +7116,20 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     slot.model_preparing.watch = admitted.watch;
     const work = try pages.Mapped(Workspace).map();
     defer work.unmap();
-    var measurement: lifecycle_measurement.Measurement = .{};
-    var hosted: HostedActions = .{};
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .hosted = &hosted, .attempts = owner.attempts(&storage, host.probes, null) };
     const stop = try store_module.testingCompleteSessionStop("stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     _ = try storage.sendAgentMessage(action, target.slice(), .{});
-    try reconcileControlsLive(native.run, native.workspace);
+    try reconcileControlsLive(&dispatch, work.value);
     try std.testing.expect(slot.* == .model_preparing);
 
     const before = storage.controlGeneration();
-    try std.testing.expectError(error.OutOfMemory, storage.pollMail(failBind, .{}));
+    try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, broken, .{}));
     const generation = storage.controlGeneration();
     try std.testing.expect(generation != before);
-    try std.testing.expect(try native.pollMail());
-    try reconcileControlsLive(native.run, native.workspace);
+    try reconcileControlsLive(&dispatch, work.value);
     try std.testing.expect(slot.* == .free);
     try std.testing.expectEqual(generation, storage.controlGeneration());
-    while (try native.pollMail()) {}
+    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
 
@@ -7337,13 +7154,7 @@ test "stop delivery leaves out a damaged frame and tries it again after restart"
 }
 
 fn expectDeliveryLeftOut(storage: *store_module.Store) !void {
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
-    var parts: TestParts = undefined;
-    parts.attach(&host, undefined);
-    var dispatch: Run = testing_parts.dispatchOf(&host);
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    while (try native.pollMail()) {}
-    try std.testing.expect(host.lifecycle.launchAllowed());
+    try store_module.testing.drainPeerMail(storage);
     try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(storage, "SELECT count(*) FROM session_mail WHERE kind='stop'", .{}));
 }

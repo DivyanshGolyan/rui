@@ -10,7 +10,7 @@ const agents = @import("agents_md.zig");
 const catalog = @import("../../skills.zig");
 const protocol = @import("../session_mail.zig");
 const strings = @import("../../content_string.zig");
-const Key = @import("../mail_ready.zig").Key;
+const Key = @import("../session_mail.zig").Key;
 
 pub fn message(arena: std.mem.Allocator, item: mail.Preview) !commands.MessagePost {
     if (item.value != .small or item.value.small != .bytes) return error.CorruptStore;

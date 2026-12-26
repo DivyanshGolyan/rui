@@ -197,7 +197,7 @@ test "K4 ending hops rollback reopen once and never backfill frozen feeds" {
     try std.testing.expectEqual(@as(usize, 1), own.count);
     const frozen = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.turn_ended) });
     try std.testing.expectEqual(@as(usize, 0), frozen.count);
-    try std.testing.expectError(error.InjectedCommitFailure, storage.pollCapturedForTesting(null, .{ .before_commit = true }));
+    try std.testing.expectError(error.InjectedCommitFailure, store_testing.deliverMail(&storage, null, .{ .before_commit = true }));
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
     try store_testing.drainPeerMail(&storage);

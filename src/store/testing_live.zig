@@ -11,6 +11,9 @@ const tool_record = @import("../tool_record.zig");
 const admission = @import("domain/model_admission.zig");
 const historical = @import("domain/historical.zig");
 const DispatchWork = admission.DispatchWork;
+const mail_round = @import("mail_round.zig");
+const capture = @import("domain/mail_capture.zig");
+const MessageCapture = @import("domain/skills.zig").MessageCapture;
 
 const Driven = struct { lane: *Lane, unit: Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
 
@@ -163,6 +166,160 @@ pub fn publishActionValueFaulted(storage: *Store, handle: []const u8, key: []con
     return storage.publishActionValueFrom(null, handle, key, payload, faults);
 }
 
+fn noDirectories(_: std.mem.Allocator, _: std.Io, _: []const u8) ![]const []const u8 {
+    return &.{};
+}
+
+fn noCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig").Entry, _: []const []const u8) !?MessageCapture {
+    return null;
+}
+
+pub const no_files: capture.Files = .{ .directories = noDirectories, .capture = noCapture };
+
+fn lockDriver(storage: *Store) void {
+    serial.lockUncancelable(storage.io);
+    while (heldElsewhere(storage)) freed.waitUncancelable(storage.io, &serial);
+}
+
+fn heldElsewhere(storage: *Store) bool {
+    for (storage.lanes()) |*lane| if (linkTo(lane).*) |held| if (held.owner != std.Thread.getCurrentId()) return true;
+    return false;
+}
+
+const Home = struct {
+    lane: *Lane,
+    loop: mail_round.MailLoop,
+    own: Unit,
+    wake: DispatchWake,
+    unit: *Unit,
+    attached: bool,
+    noticed: bool,
+
+    fn step(home: *Home) !bool {
+        const moved = try home.loop.advance();
+        if (!home.unit.receive(false)) return moved;
+        while (!home.unit.idle()) if (!home.unit.advance()) home.unit.awaitForTesting();
+        return true;
+    }
+};
+
+const Homes = struct {
+    const Notices = enum { hold, serve, rescan };
+
+    allocator: std.mem.Allocator,
+    all: []Home,
+    was_driving: bool,
+
+    fn open(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults, notices: Notices) !?Homes {
+        lockDriver(storage);
+        errdefer serial.unlock(storage.io);
+        for (storage.lanes()) |*lane| if (lane.unit != null and linkTo(lane).* == null) {
+            serial.unlock(storage.io);
+            return null;
+        };
+        const all = try allocator.alloc(Home, storage.lanes().len);
+        errdefer allocator.free(all);
+        var opened: usize = 0;
+        const homes: Homes = .{ .allocator = allocator, .all = all, .was_driving = driving };
+        errdefer closeHomes(all[0..opened]);
+        for (all, storage.lanes()) |*home, *lane| {
+            home.lane = lane;
+            if (linkTo(lane).*) |held| {
+                home.unit = &held.unit;
+                home.attached = false;
+            } else {
+                home.wake = try DispatchWake.init();
+                errdefer home.wake.deinit();
+                home.own.init(lane);
+                home.unit = &home.own;
+                home.attached = true;
+                if (!lane.attachForTesting(home.unit, home.wake.sender())) return error.StoreFenced;
+            }
+            const noticed = lane.takeMailNotice();
+            home.noticed = notices == .rescan or (notices == .hold and noticed);
+            if (notices == .rescan or (notices == .serve and noticed)) lane.noticeMail();
+            home.loop.init(storage, lane, faults, files);
+            opened += 1;
+        }
+        driving = true;
+        return homes;
+    }
+
+    fn closeHomes(all: []Home) void {
+        for (all) |*home| if (home.attached) home.unit.stop();
+        for (all) |*home| drive(home.unit);
+        for (all) |*home| std.debug.assert(home.loop.drain());
+        for (all) |*home| {
+            if (home.attached) {
+                home.unit.detach();
+                home.wake.deinit();
+            }
+            if (home.noticed) home.lane.noticeMail();
+        }
+    }
+
+    fn deinit(homes: Homes, storage: *Store) void {
+        closeHomes(homes.all);
+        homes.allocator.free(homes.all);
+        driving = homes.was_driving;
+        serial.unlock(storage.io);
+    }
+
+    fn waiting(homes: Homes) bool {
+        for (homes.all) |*home| if (home.loop.waiting) return true;
+        return false;
+    }
+
+    fn sweep(homes: Homes) !bool {
+        var moved = false;
+        for (homes.all) |*home| moved = try home.step() or moved;
+        return moved;
+    }
+};
+
+pub fn birth(allocator: std.mem.Allocator, storage: *Store, pending: *mail_round.Birth) !bool {
+    {
+        const homes = try Homes.open(allocator, storage, no_files, .{}, .hold) orelse return false;
+        defer homes.deinit(storage);
+        std.debug.assert(try pending.enqueue(storage));
+        while (!pending.returned()) {
+            var moved = false;
+            for (homes.all) |*home| {
+                home.noticed = home.lane.takeMailNotice() or home.noticed;
+                moved = try home.step() or moved;
+            }
+            if (!moved) for (homes.all) |*home| home.lane.awaitAnswers();
+        }
+    }
+    try pending.wait(storage);
+    return true;
+}
+
+threadlocal var given: ?*const MessageCapture = null;
+
+fn giveCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig").Entry, _: []const []const u8) !?MessageCapture {
+    return if (given) |captured| captured.* else null;
+}
+
+pub fn deliverCaptured(allocator: std.mem.Allocator, storage: *Store, captured: ?*const MessageCapture, faults: Faults) !void {
+    given = captured;
+    return deliverMail(allocator, storage, .{ .directories = noDirectories, .capture = giveCapture }, faults);
+}
+
+pub fn deliverMail(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults) !void {
+    return deliver(allocator, storage, files, faults, .rescan);
+}
+
+pub fn deliverNoticedMail(allocator: std.mem.Allocator, storage: *Store) !void {
+    return deliver(allocator, storage, no_files, .{}, .serve);
+}
+
+fn deliver(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults, notices: Homes.Notices) !void {
+    const homes = try Homes.open(allocator, storage, files, faults, notices) orelse return error.StoreAlreadyDriven;
+    defer homes.deinit(storage);
+    while (try homes.sweep() or homes.waiting()) for (homes.all) |*home| home.lane.awaitAnswers();
+}
+
 const Driver = struct {
     const Seat = struct { unit: Unit, wake: DispatchWake, attached: bool };
 
@@ -171,9 +328,8 @@ const Driver = struct {
     seats: []Seat,
 
     fn open(allocator: std.mem.Allocator, storage: *Store) !Driver {
-        serial.lockUncancelable(storage.io);
+        lockDriver(storage);
         errdefer serial.unlock(storage.io);
-        while (heldElsewhere(storage)) freed.waitUncancelable(storage.io, &serial);
         if (storage.isFenced()) return error.StoreFenced;
         const seats = try allocator.alloc(Seat, storage.lanes().len);
         errdefer allocator.free(seats);
@@ -189,11 +345,6 @@ const Driver = struct {
         }
         driving = true;
         return .{ .allocator = allocator, .storage = storage, .seats = seats };
-    }
-
-    fn heldElsewhere(storage: *Store) bool {
-        for (storage.lanes()) |*lane| if (linkTo(lane).*) |held| if (held.owner != std.Thread.getCurrentId()) return true;
-        return false;
     }
 
     fn leave(seat: *Seat) void {

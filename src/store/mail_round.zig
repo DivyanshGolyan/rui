@@ -1,476 +1,22 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const core = @import("Store.zig");
 const Store = core.Store;
 const Lane = core.Lane;
 const transition = @import("transition.zig");
-const ready = @import("mail_ready.zig");
 const protocol = @import("session_mail.zig");
 const mail = @import("domain/mail.zig");
 const tree = @import("domain/tree_mail.zig");
 const creation = @import("domain/creation_mail.zig");
 const commands = @import("domain/command.zig");
-const content = @import("domain/content.zig");
 const capture = @import("domain/mail_capture.zig");
-const Capture = @import("domain/skills.zig").MessageCapture;
-const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
-const Ref = @import("../bounded.zig").Bounded(@import("../session_id.zig").bytes);
-const alloc = std.heap.c_allocator;
 const initUnfilled = @import("../heap_unfilled.zig").initUnfilled;
-const Binder = Store.Binder;
-
-pub var testing_fail_alloc: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
-
-pub const Stage = enum { idle, discover, deliver, forget, finish };
-
-pub const Round = struct {
-    start: bool,
-    discovers: bool,
-    bind: ?Binder,
-    prepared: ?*const Capture,
-    faults: core.Faults,
-    stage: Stage = .idle,
-    proving: bool = false,
-    drained: bool = false,
-    budget: usize = ready.credit,
-    set: core.TicketSet = undefined,
-    pass: ready.Pass = .{},
-    work: Work = .{},
-};
 
 const Route = enum { edge, child, peer };
 fn classify(head: anytype) Route {
     if (head.kind == .owed or (head.kind == .reply and head.value == .small and head.value.small == .gone)) return .edge;
     if (head.kind == .create or (head.kind == .reply and head.value == .small and head.value.small == .bytes and !commands.MessageDelivery.isReply(head.value.small.bytes))) return .child;
     return .peer;
-}
-
-pub const Work = struct {
-    outcomes: [ready.credit]ready.Outcome = @splat(.empty),
-    served: [ready.credit]bool = @splat(false),
-    tokens: [ready.credit]mail.DeliveryToken = undefined,
-    count: usize = 0,
-    create: creation.Hook = .{},
-
-    fn record(self: *Work, slot: usize, result: mail.Settlement) void {
-        self.served[slot] = true;
-        self.outcomes[slot] = switch (result) {
-            .empty => .empty,
-            .blocked => .blocked,
-            .delivered => |done| blk: {
-                self.tokens[self.count] = done.token;
-                self.count += 1;
-                break :blk .cleaned;
-            },
-        };
-    }
-
-    fn leaveOut(self: *Work, db: *Store, key: ready.Key, slot: usize) !void {
-        try db.mailState().left.add(key);
-        self.served[slot] = true;
-        self.outcomes[slot] = .damaged;
-    }
-
-    fn write(self: *Work, db: *Store, comptime Hook: type, keys: []const ready.Key, slots: []const usize, hook: *Hook, faults: core.Faults) !void {
-        const initial = hook.*;
-        if (receiveWrite(db, Hook, keys, hook, faults)) |results| {
-            for (slots, results[0..slots.len]) |slot, settled| self.record(slot, settled);
-            return;
-        } else |err| if (err != error.SessionDamaged) return err;
-        if (keys.len == 1) return self.leaveOut(db, keys[0], slots[0]);
-        for (keys, slots) |*one, slot| {
-            hook.* = initial;
-            if (receiveWrite(db, Hook, one[0..1], hook, faults)) |results| {
-                self.record(slot, results[0]);
-            } else |err| {
-                if (err != error.SessionDamaged) return err;
-                try self.leaveOut(db, one.*, slot);
-            }
-        }
-    }
-
-    pub fn receive(self: *Work, db: *Store, keys: []const ready.Key, base: usize, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        var preview: [ready.credit]?mail.Preview = @splat(null);
-        var bindings: [ready.credit]?Store.MailBinding = @splat(null);
-        var routes: [ready.credit]?Route = @splat(null);
-        const scratch = try arena.allocator().create(mail.Scratch);
-        if (db.queue().run(mailPreflightHeld, db.bindTo(&keys[0].target), .{ keys, scratch, preview[0..keys.len], bindings[0..keys.len], arena.allocator() })) |_| {
-            for (preview[0..keys.len], routes[0..keys.len]) |head, *route| route.* = if (head) |value| classify(value) else null;
-        } else |err| {
-            if (err != error.SessionDamaged) return err;
-            for (0..keys.len) |i| {
-                preview[i] = null;
-                bindings[i] = null;
-                if (keys.len == 1) {
-                    try self.leaveOut(db, keys[0], base);
-                    continue;
-                }
-                if (db.queue().run(mailPreflightHeld, db.bindTo(&keys[i].target), .{ keys[i..][0..1], scratch, preview[i..][0..1], bindings[i..][0..1], arena.allocator() })) |_| {
-                    if (preview[i]) |value| routes[i] = classify(value);
-                } else |single| {
-                    if (single != error.SessionDamaged) return single;
-                    try self.leaveOut(db, keys[i], base + i);
-                }
-            }
-        }
-        var wrote = false;
-        var edges: ready.Cohort = .{};
-        var slots: [ready.credit]usize = undefined;
-        for (keys, 0..) |key, i| {
-            const slot = base + i;
-            const route = routes[i] orelse continue;
-            const one = keys[i..][0..1];
-            switch (route) {
-                .edge => {
-                    slots[edges.len] = slot;
-                    edges.keys[edges.len] = key;
-                    edges.len += 1;
-                },
-                .child => {
-                    try self.write(db, creation.Hook, one, &.{slot}, &self.create, faults);
-                    wrote = true;
-                },
-                .peer => {
-                    const captured = if (bind != null and bindings[i] != null) bind.?(arena.allocator(), db, &key.target, bindings[i].?) catch |err| {
-                        if (err != error.SessionDamaged) return err;
-                        try self.leaveOut(db, key, slot);
-                        continue;
-                    } else null;
-                    var hook: tree.Hook = .{ .served = db.servedSet(), .captured = if (captured) |*value| value else prepared };
-                    try self.write(db, tree.Hook, one, &.{slot}, &hook, faults);
-                    wrote = true;
-                },
-            }
-        }
-        if (edges.len != 0) {
-            var hook: tree.Hook = .{};
-            try self.write(db, tree.Hook, edges.slice(), slots[0..edges.len], &hook, faults);
-            wrote = true;
-        }
-        return wrote;
-    }
-
-    pub fn delivered(self: *const Work) !@FieldType(Birth.Event, "delivered") {
-        if (self.outcomes[0] == .blocked) return error.CorruptStore;
-        if (self.outcomes[0] == .damaged) return error.SessionDamaged;
-        return .{ .token = if (self.count == 0) null else self.tokens[0], .result = self.create.result };
-    }
-
-    pub fn forget(self: *Work, db: *Store) !void {
-        if (self.count == 0) return;
-        try forgetWrite(db, self.tokens[0..self.count]);
-    }
-};
-
-pub fn advance(db: *Store, round: *Round, park: bool) !bool {
-    return step(db, round, park) catch |err| {
-        if (err == error.StoreFenced and db.redoPending() and db.queue().groupedForTesting()) return false;
-        return err;
-    };
-}
-
-fn step(db: *Store, round: *Round, park: bool) !bool {
-    errdefer abandon(db, round);
-    while (true) {
-        if (round.proving) {
-            switch (db.ticketSetState(&round.set)) {
-                .durable => round.proving = false,
-                .lost, .redone => return restart(db, round),
-                .pending => {
-                    if (park and parkRound(db, round)) return false;
-                    try wait(db);
-                    continue;
-                },
-            }
-        }
-        switch (round.stage) {
-            .idle => try enterStage(db, round, if (round.discovers) .discover else .deliver, db.commitGeneration() != db.settledGeneration()),
-            .discover => try discover(db, round),
-            .deliver => try deliver(db, round),
-            .forget => try forget(db, round),
-            .finish => return finish(db, round),
-        }
-    }
-}
-
-fn enterStage(db: *Store, round: *Round, next: Stage, prove: bool) !void {
-    if (prove) {
-        round.set = try db.durableTicket();
-        round.proving = true;
-    }
-    round.stage = next;
-}
-
-fn noteDrain(state: *core.MailState, result: tree.Drain.Result) bool {
-    if (result == .blocked) state.results_waiting = true;
-    return result == .admitted;
-}
-
-fn discover(db: *Store, round: *Round) !void {
-    const self = db.mailState();
-    const generation = db.settledGeneration();
-    if (round.start or self.cursor != null) {
-        const page = try db.queue().run(discoverMailHeld, db.bind(), .{self.cursor});
-        for (page.keys[0..page.len]) |key| {
-            if (!self.left.keys.contains(key)) try self.pairs.notice(alloc, key);
-        }
-        self.cursor = page.after;
-    }
-    if (round.start or self.held != null) {
-        if (round.start) self.results_waiting = false;
-        const page = try discoverResults(db, self.held);
-        const count = @min(page.len, ready.credit / 2);
-        round.budget -= count;
-        for (page.targets[0..count]) |target| {
-            if (self.left.keys.contains(ready.Key.results(target.ref))) continue;
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            defer arena.deinit();
-            if (drainTarget(db, round, target, arena.allocator())) |result| {
-                if (noteDrain(self, result)) round.drained = true;
-            } else |err| {
-                if (err != error.SessionDamaged) return err;
-                try self.left.add(.results(target.ref));
-            }
-        }
-        self.held = if (count < page.len) .{ .bytes = page.targets[count - 1].ref, .len = page.targets[count - 1].ref.len } else page.after;
-    }
-    if (round.start) self.generation = generation;
-    try enterStage(db, round, .deliver, round.drained);
-}
-
-fn drainTarget(db: *Store, round: *Round, target: protocol.Birth, arena: std.mem.Allocator) !tree.Drain.Result {
-    const binding = if (round.bind != null) try db.queue().run(heldBindingHeld, db.bindTo(&target.ref), .{ target, arena }) else null;
-    const captured = if (binding) |value| try round.bind.?(arena, db, &target.ref, value) else null;
-    return db.queue().write(drainResultHeld, db.bindTo(&target.ref), .{ target, if (captured) |*value| value else round.prepared, round.faults });
-}
-
-fn deliver(db: *Store, round: *Round) !void {
-    const self = db.mailState();
-    round.pass = self.pairs.takeUpTo(round.budget);
-    var base: usize = 0;
-    var wrote = false;
-    for (0..db.lanes().len) |lane| {
-        const keys = round.pass.lane(lane);
-        if (keys.len == 0) continue;
-        wrote = (try round.work.receive(db, keys, base, round.bind, round.prepared, round.faults)) or wrote;
-        base += keys.len;
-    }
-    if (!wrote) return enterStage(db, round, .finish, false);
-    try enterStage(db, round, if (round.work.count != 0) .forget else .finish, true);
-}
-
-fn forget(db: *Store, round: *Round) !void {
-    try round.work.forget(db);
-    try enterStage(db, round, .finish, true);
-}
-
-fn received(round: *const Round) bool {
-    return switch (round.stage) {
-        .forget => !round.proving,
-        .finish => !round.proving or round.work.count != 0,
-        .idle, .discover, .deliver => false,
-    };
-}
-
-fn finish(db: *Store, round: *Round) bool {
-    const self = db.mailState();
-    const more = round.drained or round.pass.count != 0 or self.cursor != null or self.held != null or self.notice_pending.load(.acquire);
-    finishPass(db, round, true, false);
-    release(db, round);
-    return more;
-}
-
-fn finishPass(db: *Store, round: *Round, receipt: bool, failed: bool) void {
-    const pairs = &db.mailState().pairs;
-    var base: usize = 0;
-    for (0..db.lanes().len) |lane| {
-        const keys = round.pass.lane(lane);
-        for (keys, base..) |key, slot| {
-            const durable = receipt and (!failed or round.work.served[slot]);
-            pairs.finish(key, if (durable) round.work.outcomes[slot] else .retry);
-        }
-        base += keys.len;
-    }
-    round.pass = .{};
-}
-
-fn abandon(db: *Store, round: *Round) void {
-    finishPass(db, round, received(round), true);
-    if (round.start) db.mailState().notice_pending.store(true, .release);
-    release(db, round);
-}
-
-fn restart(db: *Store, round: *Round) bool {
-    const self = db.mailState();
-    finishPass(db, round, false, true);
-    self.cursor = null;
-    self.held = null;
-    self.notice_pending.store(true, .release);
-    release(db, round);
-    return true;
-}
-
-fn wait(db: *Store) !void {
-    if (@import("builtin").is_test) db.mailState().testing.waits += 1;
-    try db.settle();
-}
-
-fn parkRound(db: *Store, round: *Round) bool {
-    const self = db.mailState();
-    if (parkedRound(self) == round) return true;
-    const heap = allocRound() catch return false;
-    heap.* = round.*;
-    self.parked = heap;
-    return true;
-}
-
-fn allocRound() error{OutOfMemory}!*Round {
-    if (comptime builtin.is_test) {
-        if (testing_fail_alloc) return error.OutOfMemory;
-    }
-    return alloc.create(Round);
-}
-
-fn release(db: *Store, round: *Round) void {
-    const self = db.mailState();
-    if (parkedRound(self) != round) return;
-    self.parked = null;
-    alloc.destroy(round);
-}
-
-pub fn deliverWaiting(db: *Store, work: *Work, keys: []const ready.Key, faults: core.Faults) !void {
-    if (try work.receive(db, keys, 0, null, null, faults)) try wait(db);
-    if (work.count != 0) {
-        try work.forget(db);
-        try wait(db);
-    }
-}
-
-pub fn parkedRound(self: *core.MailState) ?*Round {
-    const raw = self.parked orelse return null;
-    return @ptrCast(@alignCast(raw));
-}
-
-pub fn finishParked(db: *Store) !void {
-    const round = parkedRound(db.mailState()) orelse return;
-    _ = try advance(db, round, false);
-}
-
-pub fn discoverMailHeld(lane: *Lane, cursor: ?mail.Cursor) !mail.Discover.Result {
-    const empty = if (cursor == null) lane.emptyMail() else null;
-    if (empty) |indexes| if (indexes.contains(.pairs)) return .{};
-    const page = try transition.apply(lane, mail.Discover, cursor, .{});
-    if (empty) |indexes| if (page.len == 0 and page.after == null) indexes.insert(.pairs);
-    return page;
-}
-
-fn discoverResultsHeld(lane: *Lane, cursor: ?Ref) !tree.DiscoverHeld.Result {
-    const empty = if (cursor == null) lane.emptyMail() else null;
-    if (empty) |indexes| if (indexes.contains(.results)) return .{ .len = 0 };
-    const page = try transition.apply(lane, tree.DiscoverHeld, cursor, .{});
-    if (empty) |indexes| if (page.len == 0 and page.after == null) indexes.insert(.results);
-    return page;
-}
-
-pub fn discoverResults(self: *Store, cursor: ?Ref) !tree.DiscoverHeld.Result {
-    return self.queue().run(discoverResultsHeld, self.bind(), .{cursor});
-}
-
-pub fn drainResultHeld(lane: *Lane, target: protocol.Birth, captured: ?*const Capture, faults: core.Faults) !tree.Drain.Result {
-    return transition.apply(lane, tree.Drain, .{ .target = target, .captured = captured }, faults);
-}
-
-pub fn heldBindingHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Allocator) !?Store.MailBinding {
-    const entry = try core.enter(lane, .heldBinding, .none);
-    defer entry.release();
-    var a: Reader = .open(&entry);
-    defer a.deinit();
-    return entry.finishRequest(error{OutOfMemory}, .{}, "held mail binding", heldBinding(&a, target, arena));
-}
-
-fn heldBinding(a: *Reader, target: protocol.Birth, arena: std.mem.Allocator) !?Store.MailBinding {
-    var row: tree.held_head.Result = null;
-    a.read(tree.held_head, .{ .target = &target.ref, .birth = target.id }, &row);
-    try a.run();
-    const found = row orelse return null;
-    const field = (try content.Field.maybe(found, "c")) orelse return error.CorruptStore;
-    if (field != .present) return error.CorruptStore;
-    return resultBinding(a, field.present, arena);
-}
-
-fn resultBinding(a: *Reader, handle: content.Field.Present, arena: std.mem.Allocator) !?Store.MailBinding {
-    const bytes = try arena.alloc(u8, try capture.resultLength(handle));
-    try a.readRaw(handle.content_id, 0, bytes);
-    const payload = try capture.result(arena, handle, bytes);
-    if (!payload.wakes) return null;
-    const answer = payload.answer orelse return .workspace_only;
-    var saved: content.Import = .{ .length = answer.length, .digest = answer.digest, .private = false };
-    content.lookupAnyLane(a, &saved);
-    try a.run();
-    return if (saved.found != null) .{ .stored = answer } else .workspace_only;
-}
-
-pub fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview, bindings: []?Store.MailBinding, arena: std.mem.Allocator) !void {
-    const entry = try core.enter(lane, .mailPreflight, .none);
-    defer entry.release();
-    var a: Reader = .open(&entry);
-    defer a.deinit();
-    return entry.finishRequest(error{OutOfMemory}, .{}, "mail preflight", preflight(&a, keys, scratch, out, bindings, arena));
-}
-
-fn preflight(a: *Reader, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview, bindings: []?Store.MailBinding, arena: std.mem.Allocator) !void {
-    try mail.preview(a, keys, scratch, out);
-    for (out, bindings) |maybe, *binding| {
-        const item = maybe orelse continue;
-        if (!item.fresh) continue;
-        switch (item.kind) {
-            .message => {
-                const request = try capture.message(arena, item);
-                binding.* = .{ .stored = .{ .length = request.length, .digest = request.digest } };
-            },
-            .ending, .input => {
-                if (item.value != .retained) return error.CorruptStore;
-                binding.* = try resultBinding(a, item.value.retained, arena);
-            },
-            else => {},
-        }
-    }
-}
-
-pub fn receiveWrite(db: *Store, comptime Hook: type, keys: []const ready.Key, hook: *Hook, faults: core.Faults) !mail.Results {
-    const Receive = mail.Receive(Hook);
-    const Job = struct {
-        fn receiveMailHeld(lane: *Lane, input: Receive.Input, initial: Hook, inject: core.Faults) !mail.Results {
-            input.hook.* = initial;
-            return transition.apply(lane, Receive, input, inject);
-        }
-    };
-    var scratch: mail.Scratch = undefined;
-    return db.queue().write(Job.receiveMailHeld, db.bindTo(&keys[0].target), .{ Receive.Input{ .keys = keys, .hook = hook, .scratch = &scratch }, hook.*, faults });
-}
-
-pub fn forgetMailHeld(lane: *Lane, tokens: []const mail.DeliveryToken) !void {
-    return transition.apply(lane, mail.Forget, tokens, .{});
-}
-
-fn forgetWrite(db: *Store, tokens: []const mail.DeliveryToken) !void {
-    var batch: [ready.credit]mail.DeliveryToken = undefined;
-    var taken: [ready.credit]bool = @splat(false);
-    for (tokens, 0..) |token, first| {
-        if (taken[first]) continue;
-        const lane = db.bindTo(&token.address.pair.from.ref);
-        var len: usize = 0;
-        for (tokens[first..], first..) |other, index| {
-            if (taken[index] or db.bindTo(&other.address.pair.from.ref) != lane) continue;
-            taken[index] = true;
-            batch[len] = other;
-            len += 1;
-        }
-        try db.queue().write(forgetMailHeld, lane, .{batch[0..len]});
-    }
 }
 
 const Delivery = struct {
@@ -516,7 +62,7 @@ fn MailJob(comptime T: type) type {
 pub const Hop = struct {
     const Step = union(enum) {
         prepare: MailJob(capture.Prepare),
-        pairs: MailJob(mail.DiscoverHome),
+        pairs: MailJob(mail.Discover),
         held: MailJob(tree.DiscoverHeld),
         drain: MailJob(tree.Drain),
         receive: MailJob(mail.Receive(Delivery)),
@@ -701,10 +247,10 @@ pub const Birth = struct {
         };
     }
 
-    pub fn next(b: *const Birth) ?ready.Key {
+    pub fn next(b: *const Birth) ?protocol.Key {
         return switch (b.state) {
-            .forward => |leg| ready.Key.of(leg.address.pair),
-            .reverse => |leg| ready.Key.of(leg.address.pair.reversed()),
+            .forward => |leg| protocol.Key.of(leg.address.pair),
+            .reverse => |leg| protocol.Key.of(leg.address.pair.reversed()),
             .completed => null,
             else => unreachable,
         };
@@ -737,11 +283,19 @@ pub const Birth = struct {
         return &b.loan;
     }
 
+    pub fn returned(b: *const Birth) bool {
+        return b.loan.returned();
+    }
+
     pub fn submit(b: *Birth, db: *Store) !bool {
         for (db.lanes()) |*lane| if (lane.ownsCurrentThread()) return error.RecursiveLaneRequest;
         if (!try b.enqueue(db)) return false;
-        try b.loan.wait(db.io);
+        try b.wait(db);
         return true;
+    }
+
+    pub fn wait(b: *Birth, db: *Store) !void {
+        return b.loan.wait(db.io);
     }
 
     fn finish(b: *Birth, db: *Store, result: anyerror!void) void {
@@ -755,7 +309,7 @@ pub const MailLoop = struct {
     faults: core.Faults,
     waiting: bool = false,
     hop: Hop = undefined,
-    key: ?ready.Key = null,
+    key: ?protocol.Key = null,
     hook: Delivery = undefined,
     scratch: mail.Scratch = undefined,
     token: mail.DeliveryToken = undefined,
@@ -767,7 +321,7 @@ pub const MailLoop = struct {
     preparation: ?capture.Input = null,
 
     home: *Lane,
-    page: mail.DiscoverHome.Result = .{},
+    page: mail.Discover.Result = .{},
     pair: usize = 0,
     generation: ?u64 = null,
     blocked: bool = false,
@@ -801,7 +355,8 @@ pub const MailLoop = struct {
 
     fn afterDelivery(loop: *MailLoop, token: ?mail.DeliveryToken) !bool {
         const b = loop.birth orelse {
-            loop.finishKey(if (token != null) .cleaned else .empty);
+            if (token != null) loop.home.noticeMail();
+            loop.key = null;
             return true;
         };
         try b.step(.{ .delivered = .{ .token = token, .result = loop.hook.child.result } });
@@ -853,22 +408,13 @@ pub const MailLoop = struct {
         loop.preparation = null;
     }
 
-    fn finishKey(loop: *MailLoop, outcome: ready.Outcome) void {
-        switch (outcome) {
-            .blocked => loop.blocked = true,
-            .cleaned => loop.home.noticeMail(),
-            else => {},
-        }
-        loop.key = null;
-    }
-
     fn complete(loop: *MailLoop) !bool {
         return loop.settleHop() catch |err| {
             if (err != error.SessionDamaged) return err;
             if (loop.birth != null) return loop.endBirth(err);
             if (loop.key) |key| {
                 try loop.left.add(key);
-                loop.finishKey(.damaged);
+                loop.key = null;
             } else {
                 try loop.left.add(.results(loop.results.targets[loop.next].ref));
                 loop.next += 1;
@@ -904,13 +450,17 @@ pub const MailLoop = struct {
             },
             .drain => |*job| {
                 const result = try job.run.answer;
-                if (result == .blocked) loop.finishKey(.blocked);
+                if (result == .blocked) loop.blocked = true;
                 if (result == .admitted) db.peerCommitted();
                 loop.next += 1;
             },
             .receive => |*job| switch ((try job.run.answer)[0]) {
                 .empty => return loop.afterDelivery(null),
-                .blocked => if (loop.birth != null) return error.CorruptStore else loop.finishKey(.blocked),
+                .blocked => {
+                    if (loop.birth != null) return error.CorruptStore;
+                    loop.blocked = true;
+                    loop.key = null;
+                },
                 .delivered => |done| {
                     loop.token = done.token;
                     const sender = &loop.token.address.pair.from.ref;
@@ -933,7 +483,7 @@ pub const MailLoop = struct {
         loop.prefer_mail = false;
         while (loop.next < loop.results.len) {
             const target = &loop.results.targets[loop.next];
-            if (loop.home.homes(&target.ref) and !loop.left.keys.contains(ready.Key.results(target.ref))) return loop.prepare(&target.ref, .{ .held = target.* });
+            if (loop.home.homes(&target.ref) and !loop.left.keys.contains(protocol.Key.results(target.ref))) return loop.prepare(&target.ref, .{ .held = target.* });
             loop.next += 1;
         }
         if (loop.results.after) |after| return loop.post(loop.home, "", .held, after);
@@ -964,7 +514,7 @@ pub const MailLoop = struct {
         if (loop.waiting and !loop.hop.loan.returned()) return false;
         loop.releaseInput();
         if (loop.birth != null) _ = loop.endBirth(error.StoreFenced);
-        if (loop.key != null) loop.finishKey(.retry);
+        loop.key = null;
         loop.left.deinit();
         loop.left = .{};
         return true;
