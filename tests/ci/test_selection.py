@@ -27,7 +27,7 @@ from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BROAD, BUILD_HUB,
                           PR_UNIT_ROOTS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS,
                           STATEMENT_TABLE, STORE_MYSQL_TIMES, TEST_CODE, UNIT_ROOTS, UPGRADE_CHECK_PATHS,
                           UPGRADE_PATHS, Graph, Tables, attribute, changed_dependencies, ci_policy, covers,
-                          deep_modules_input, dependency_entries, documentation, execution_batches, fixture_rows,
+                          dependency_entries, documentation, execution_batches, fixture_rows,
                           live_mysql_suites, matches, mysql_provisioning, select, setup_requirements, tooling,
                           tree_fixture_literals, tree_graph, unchanged_self_checks, unit_source, uses_live_mysql)
 from qualification import LONG_GATES, NATIVE, SHARDS_BESIDE_LONG_GATE, qualification, shards
@@ -486,10 +486,11 @@ class DeepModulesSelectionTest(unittest.TestCase):
                 self.assertIn("deep-modules", promoted["targets"])
 
     def test_each_step_runs_for_exactly_the_paths_its_table_names(self):
+        linted = {path for path in named_paths(DEEP_MODULES) if not documentation(path)}
         tested = named_paths(DEEP_MODULES_TEST)
         for path in {*named_paths(DEEP_MODULES), *tested, "README.md"}:
             with self.subTest(path=path):
-                expected = {step for step, named in (("deep-modules", deep_modules_input(path)),
+                expected = {step for step, named in (("deep-modules", path in linted),
                                                      ("deep-modules-test", path in tested)) if named}
                 fast = set(select([path], "review", AVAILABLE)["fast_targets"])
                 self.assertEqual(fast & {"deep-modules", "deep-modules-test"}, expected)
