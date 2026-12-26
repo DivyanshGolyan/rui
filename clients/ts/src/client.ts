@@ -108,6 +108,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	readonly #exchanges = new Set<(error: Error) => void>();
 	#backoff = FIRST_RESTART_MS;
 	#restart: NodeJS.Timeout | undefined;
+	readonly #stopServing = new AbortController();
 	#closing: Promise<void> | undefined;
 	#dead: Error | undefined;
 	#storeFailed: RuiStoreFailedError | undefined;
@@ -127,10 +128,11 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	/** Answer app tool calls: `serve(lane, tools)` claims the calls a lane's Sessions make to `tools`. */
 	readonly tools = {
 		serve: (lane: string, tools: readonly AppTool[], options?: ServeOptions): AppToolServer => serveAppTools({
+			stopped: this.#stopServing.signal,
 			exchange: (path, build, environment, limits, signal) => this.exchange(path, build, environment, limits, signal),
 			openLine: async (handler, signal) => {
 				const host = await this.#ready(signal);
-				return Line.open({ socketPath: this.#launch.socketPath, instance: host.instance, handler, signal });
+				return this.#requestLine(host, handler, signal);
 			},
 		}, lane, tools, options),
 	};
@@ -206,11 +208,12 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	}
 
 	/**
-	 * Closes the child's stdin and resolves once it has exited, bounded by the
-	 * Host's 10 s shutdown (D129). Later calls fail with RuiUnavailableError.
+	 * Stops serving app tools and closes the child's stdin. Resolves when the child exits,
+	 * bounded by the Host's 10 s shutdown (D129). Later calls fail with RuiUnavailableError.
 	 */
 	close(): Promise<void> {
 		this.#closing ??= this.#close();
+		this.#stopServing.abort();
 		return this.#closing;
 	}
 
@@ -294,9 +297,8 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 
 	async #retryAfter(host: Host, error: unknown, retried: boolean, signal?: AbortSignal): Promise<void> {
 		signal?.throwIfAborted();
-		if (this.#storeFailed) throw this.#storeFailed;
+		this.#checkStoreFence(error);
 		if (error instanceof HostFenceReply) {
-			if (error.kind === "store") throw this.#latchStoreFailed(error);
 			await settle(host, signal);
 			throw this.#storeFailed ?? error;
 		}
@@ -353,12 +355,18 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		});
 	}
 
+	#checkStoreFence(error: unknown): void {
+		if (this.#storeFailed) throw this.#storeFailed;
+		if (error instanceof HostFenceReply && error.kind === "store") throw this.#latchStoreFailed(error);
+	}
+
 	#latchStoreFailed(cause: unknown): RuiStoreFailedError {
 		if (this.#storeFailed) return this.#storeFailed;
 		this.#storeFailed = new RuiStoreFailedError({ cause });
 		clearTimeout(this.#restart);
 		for (const fail of this.#exchanges) fail(this.#storeFailed);
 		this.#fail(this.#storeFailed);
+		this.#stopServing.abort(this.#storeFailed);
 		return this.#storeFailed;
 	}
 
@@ -397,11 +405,30 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 			});
 	}
 
+	async #requestLine(host: Host, handler: LineHandler, signal: AbortSignal): Promise<Line> {
+		try {
+			return await Line.open({
+				socketPath: this.#launch.socketPath, instance: host.instance, signal,
+				handler: {
+					frame: (frame) => {
+						if (frame.type === "failed" && frame.code === "store_failed") {
+							this.#latchStoreFailed(new RuiUnavailableError("the Rui Host's line reported store_failed"));
+						} else handler.frame(frame);
+					},
+					closed: (line, error) => handler.closed(line, error),
+				},
+			});
+		} catch (error) {
+			this.#checkStoreFence(error);
+			throw error;
+		}
+	}
+
 	async #connectLine(signal: AbortSignal): Promise<void> {
 		for (let attempt = 1; ; attempt++) {
 			const host = await this.#ready(signal);
 			try {
-				const line = await Line.open({ socketPath: this.#launch.socketPath, instance: host.instance, handler: this.#lineHandler, signal });
+				const line = await this.#requestLine(host, this.#lineHandler, signal);
 				if (signal.aborted) {
 					line.close();
 					return;
@@ -425,9 +452,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 				return;
 			case "resync":
 				this.follows.nudgeAll();
-				return;
-			case "failed":
-				if (frame.code === "store_failed") this.#latchStoreFailed(new RuiUnavailableError("the Rui Host's line reported store_failed"));
 				return;
 			default:
 				return;
@@ -486,6 +510,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 				this.#fail(new RuiUnavailableError(`the Rui Host could not restart: ${error.message}`, { cause: error }));
 				if (retryable) return this.#scheduleRestart();
 				this.#dead = new RuiUnavailableError(`the Rui Host cannot restart: ${error.message}`, { cause: error });
+				this.#stopServing.abort(this.#dead);
 			}
 			await this.#profile?.close();
 			disposeLaunch(this.#launch);

@@ -238,15 +238,27 @@ test "host identity native snapshot observes only a gated synthetic child" {
     try std.testing.expect(marker);
 
     var exe: [4096]u8 = undefined;
-    var data: [1]u8 = .{255};
-    var length: usize = 99;
-    var argc: usize = 99;
-    var env_offset: usize = 99;
-    var started: c_ulonglong = 99;
-    try std.testing.expect(rui_process_snapshot(child.id.?, &exe, exe.len, &data, data.len, &length, &argc, &env_offset, &started) != 0);
-    try std.testing.expectEqual(@as(u8, 0), data[0]);
-    try std.testing.expectEqual(@as(usize, 0), length);
-    try std.testing.expectEqual(@as(c_ulonglong, 0), started);
+    const data = try allocator.alloc(u8, data_capacity);
+    defer allocator.free(data);
+    for ([_]struct { exe_cap: usize, data_cap: usize, expected: std.posix.E }{
+        .{ .exe_cap = exe.len, .data_cap = 1, .expected = .@"2BIG" },
+        .{ .exe_cap = 1, .data_cap = data.len, .expected = .NAMETOOLONG },
+    }) |case| {
+        const buffer = data[0..case.data_cap];
+        @memset(buffer, 255);
+        var length: usize = 99;
+        var argc: usize = 99;
+        var env_offset: usize = 99;
+        var started: c_ulonglong = 99;
+        const result = rui_process_snapshot(child.id.?, &exe, case.exe_cap, buffer.ptr, buffer.len, &length, &argc, &env_offset, &started);
+        try std.testing.expectEqual(@as(c_int, @backingInt(case.expected)), result);
+        try std.testing.expect(std.mem.allEqual(u8, buffer, 0));
+        try std.testing.expectEqual(@as(u8, 0), exe[0]);
+        try std.testing.expectEqual(@as(usize, 0), length);
+        try std.testing.expectEqual(@as(usize, 0), argc);
+        try std.testing.expectEqual(@as(usize, 0), env_offset);
+        try std.testing.expectEqual(@as(c_ulonglong, 0), started);
+    }
     const exited_pid = child.id.?;
     child.stdin.?.close(io);
     child.stdin = null;

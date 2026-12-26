@@ -154,6 +154,73 @@ int main(int argc, char **argv) {
 """
 
 
+SNAPSHOT_PROBE = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+extern int rui_process_snapshot(int, char *, size_t, unsigned char *, size_t,
+                                size_t *, size_t *, size_t *, unsigned long long *);
+
+static unsigned char *scratch;
+static size_t capacity, written;
+static int interrupt_read, released;
+
+void *snapshot_malloc(size_t size) {
+    assert(!scratch && size == capacity);
+    scratch = malloc(size);
+    assert(scratch);
+    return memset(scratch, 0xa5, size);
+}
+
+ssize_t snapshot_read(int fd, void *buffer, size_t size) {
+    if (!scratch || buffer != scratch + written) return read(fd, buffer, size);
+    if (interrupt_read && written) { errno = EIO; return -1; }
+    ssize_t count = read(fd, buffer, interrupt_read ? 1 : size);
+    if (count > 0) written += (size_t)count;
+    return count;
+}
+
+void snapshot_free(void *buffer) {
+    assert(buffer == scratch && !released && written && written < capacity);
+    size_t cleared = interrupt_read ? capacity : written;
+    for (size_t i = 0; i < cleared; ++i) assert(scratch[i] == 0);
+    for (size_t i = cleared; i < capacity; ++i) assert(scratch[i] == 0xa5);
+    released = 1;
+    free(scratch);
+    scratch = NULL;
+}
+
+int main(void) {
+    unsigned char data[16384];
+    char exe[4096];
+    size_t length, argc, offset;
+    unsigned long long started;
+    capacity = sizeof(data);
+    for (interrupt_read = 0; interrupt_read <= 1; ++interrupt_read) {
+        released = written = 0;
+        int error = rui_process_snapshot(getpid(), exe, sizeof(exe), data, capacity,
+                                         &length, &argc, &offset, &started);
+        assert(released && error == (interrupt_read ? EIO : 0));
+        assert(interrupt_read ? written == 1 : written == length && length > offset);
+    }
+}
+"""
+
+
+def assert_snapshot_cleanup(root):
+    source, actor = root / "snapshot-probe.c", root / "snapshot-probe"
+    identity = pathlib.Path(__file__).resolve().parents[2] / "src/host_identity.c"
+    obj = root / "identity.o"
+    source.write_text(SNAPSHOT_PROBE)
+    subprocess.run(["cc", "-Dmalloc=snapshot_malloc", "-Dfree=snapshot_free", "-Dread=snapshot_read",
+                    "-c", str(identity), "-o", str(obj)], check=True)
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", str(source), str(obj), "-o", str(actor)], check=True)
+    subprocess.run([actor], env={"RUI_IDENTITY_FIXTURE": "synthetic-only"}, check=True, timeout=5)
+
+
 def assert_launch_adapter(root, env):
     source, actor = root / "launch-probe.c", root / "launch-probe"
     source.write_text(LAUNCH_PROBE)
@@ -1523,6 +1590,8 @@ def main():
             assert sys.argv[2] == "startup-limits"
             return
         assert_launch_adapter(root, env)
+        if os_semantics.PROC_FS:
+            assert_snapshot_cleanup(root)
         contended_starters(root, env)
 
         held_store = root / "held-store"

@@ -114,6 +114,7 @@ test("APC-2 a safe call the app drops is offered again under the same call and a
 			await second.done;
 		}
 		assert.equal(fetch.runs.length, 2);
+		assert.equal(fetch.runs[1]!.signal.aborted, false);
 	} finally {
 		try { await rui?.close(); } finally { await provider.close(); }
 	}
@@ -132,12 +133,14 @@ test("APC-3 after a Host restart a held safe call is offered again, and a held u
 	try {
 		rui = await connect(provider, root);
 		const session = await startSession(rui, root, [fetch.tool, charge.tool]);
-		const first = rui.tools.serve(session.id, [fetch.tool, charge.tool]);
+		const first = rui.tools.serve(session.id, [fetch.tool, charge.tool], { signal: t.signal });
 		await Promise.all([fetch.started(0), charge.started(0)]);
-		await rui.close();
-		rui = undefined;
-		first.close();
-		await first.done.catch(() => undefined);
+		const closing = rui.close();
+		assert.equal(rui.close(), closing);
+		await closing;
+		await first.done;
+		assert.ok(fetch.runs[0]!.signal.aborted);
+		assert.ok(charge.runs[0]!.signal.aborted);
 		rui = await connect(provider, root);
 		const reopened = await startSession(rui, root, [fetch.tool, charge.tool]);
 		assert.equal(reopened.id, session.id);
