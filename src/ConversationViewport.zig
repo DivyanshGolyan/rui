@@ -103,12 +103,14 @@ const summary_bit = TranscriptRun.summary_bit;
 pub fn seamStyle(value: RetainedStyle) RetainedStyle {
     const structural = value & (body_bit | user_message_bit | user_start_bit | user_end_bit | full_width_bit | leader_bit | quoted_bit);
     if (TranscriptRun.codeTone(value) != null) return TranscriptRun.withTone(structural, .plain);
-    if (foregroundIndex(value) == code_index and !TranscriptRun.inlineCode(value)) return structural | (value & foreground_mask);
+    if (foregroundIndex(value) == code_index and messageRole(value) != .inline_code) return structural | (value & foreground_mask);
     return structural;
 }
 
+const messageRole = TranscriptRun.messageRole;
+
 fn isSidenote(value: RetainedStyle) bool {
-    return value & (user_bit | summary_bit) == summary_bit;
+    return messageRole(value) == .sidenote;
 }
 
 pub const Summaries = struct { count: usize = 0, first: ?usize = null, last: ?usize = null };
@@ -258,16 +260,16 @@ pub const Resume = struct {
         };
         for (flags) |flag| if (style & flag.bit != 0) out.writeAll(flag.code) catch unreachable;
         if (style & leader_bit != 0) out.writeAll(if (style & quoted_bit != 0) TerminalText.quoted_leader_on else TerminalText.leader_on) catch unreachable;
-        out.writeAll(switch (style & (user_bit | summary_bit)) {
-            0 => "",
-            user_bit => "\x1b[2m",
-            summary_bit => "\x1b[8m",
-            else => "\x1b[2;8m",
+        out.writeAll(switch (messageRole(style)) {
+            .plain, .inline_code, .code_block => "",
+            .quiet => "\x1b[2m",
+            .sidenote => "\x1b[8m",
+            .summary => "\x1b[2;8m",
         }) catch unreachable;
         const index = foregroundIndex(style);
         if (tone) |token| {
             out.writeAll(token.code()) catch unreachable;
-        } else if (TranscriptRun.inlineCode(style)) {
+        } else if (messageRole(style) == .inline_code) {
             out.writeAll(TerminalText.inline_code) catch unreachable;
         } else if (index != 0) out.writeAll(colour_codes[index - 1]) catch unreachable;
         return out.buffered();
@@ -848,7 +850,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const start = content.start;
             if (start >= self.length) return content;
             const style = self.styles[start];
-            if (foregroundIndex(style) == code_index and !TranscriptRun.inlineCode(style)) {
+            if (foregroundIndex(style) == code_index and messageRole(style) != .inline_code) {
                 content.kind = if (TranscriptRun.codeTone(style) != null) .code else .band;
             } else if (self.textRun().hidden(start)) {
                 var end = start;
@@ -977,8 +979,9 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var single = styled and end != offset;
             var note: ?struct { start: usize, end: usize } = null;
             if (styled) for (self.styles[offset..end], offset..) |value, index| {
-                if (!isSidenote(value)) {
-                    if (value & (user_bit | summary_bit) != user_bit | summary_bit) single = false;
+                const role = messageRole(value);
+                if (role != .sidenote) {
+                    if (role != .summary) single = false;
                     continue;
                 }
                 if (note == null) note = .{ .start = index, .end = index + 1 } else if (note.?.end == index) note.?.end += 1;
@@ -1295,14 +1298,13 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
 
         pub fn collapsed(self: *const Self, from: usize, to: usize) Summaries {
             comptime std.debug.assert(styled);
-            const run = user_bit | summary_bit;
             const bytes = self.text();
             var result: Summaries = .{};
             var index = from;
             const end = @min(to, bytes.len);
             while (index < end) : (index += 1) {
-                if (self.styles[index] & run != run) continue;
-                if (index != 0 and self.styles[index - 1] & run == run) continue;
+                if (messageRole(self.styles[index]) != .summary) continue;
+                if (index != 0 and messageRole(self.styles[index - 1]) == .summary) continue;
                 if (!startsWithMark(bytes[index..end])) continue;
                 if (result.first == null) result.first = index;
                 result.count += 1;
@@ -3594,4 +3596,34 @@ test "a sent code block fits the header and preserves leading spaces and tabs on
     _ = doc.draw(screen.window(23, 4), .{}, true, false, .{}, .{});
     try std.testing.expectEqualStrings("     typescript", screen.row(1, &buffer));
     try std.testing.expectEqualStrings("z", screen.screen.readCell(14, 2).?.char.grapheme);
+}
+
+test "a direct code band retains dim and underlined text without becoming Markdown" {
+    const colours: Colours = .{ .quiet = .{ .index = 33 }, .band = .{ .index = 17 }, .well = .{ .index = 18 } };
+    for ([_][]const u8{ "\x1b[2m\x1b[40m", "\x1b[40m\x1b[4m" }, 0..) |prefix, i| {
+        var doc: Sized(128, true) = .{};
+        try doc.append(prefix);
+        try doc.append("xy\n");
+        var screen: TestScreen = undefined;
+        _ = doc.draw(screen.window(10, 1), .{}, true, true, .{}, colours);
+        const x = screen.screen.readCell(0, 0).?;
+        try std.testing.expectEqualStrings("x", x.char.grapheme);
+        try std.testing.expectEqual(colours.band, x.style.bg);
+        try std.testing.expectEqual(i == 1, x.style.ul_style == .single);
+        if (i == 0) try std.testing.expectEqual(colours.quiet, x.style.fg);
+    }
+}
+
+test "a literal fold marker in code neither toggles a fold nor becomes a timestamp" {
+    const T = TerminalText;
+    const tone = comptime T.CodeTone.plain.code();
+    var doc: Sized(128, true) = .{};
+    try doc.append(T.body_on ++ T.inline_code ++ more_lines.mark ++ "\x1b[0m\n" ++ T.full_width_on ++ tone ++ more_lines.mark ++ "\n\x1b[0m" ++ T.full_width_off ++ T.body_off);
+    const summary = doc.length;
+    try doc.append("\x1b[2;8m" ++ more_lines.mark ++ " show less\x1b[0m\n");
+    try doc.prepare();
+    try std.testing.expectEqual(@as(?[]const u8, null), doc.sidenote(0, doc.length));
+    try std.testing.expectEqual(@as(?usize, null), doc.summaryAt(0));
+    try std.testing.expectEqual(@as(?usize, null), doc.summaryAt(doc.nextLine(0).?));
+    try std.testing.expectEqual(@as(?usize, 0), doc.summaryAt(summary));
 }

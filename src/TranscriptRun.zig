@@ -43,28 +43,34 @@ pub fn foregroundIndex(value: RetainedStyle) u8 {
 }
 
 const code = @as(RetainedStyle, code_index) << 3;
-const tone_bit = 4;
+const role_mask = user_bit | summary_bit;
+const markdown_code = code | summary_bit;
+
+pub fn messageRole(value: RetainedStyle) enum { plain, quiet, sidenote, summary, inline_code, code_block } {
+    return switch (value & role_mask) {
+        user_bit => .quiet,
+        summary_bit => if (foregroundIndex(value) == code_index) .inline_code else .sidenote,
+        role_mask => if (foregroundIndex(value) == code_index) .code_block else .summary,
+        else => .plain,
+    };
+}
 
 pub fn withTone(value: RetainedStyle, tone: TerminalText.CodeTone) RetainedStyle {
-    return (value & ~(foreground_mask | user_bit | 7)) | code | tone_bit | @backingInt(tone);
+    return (value & ~(foreground_mask | 7)) | markdown_code | user_bit | @backingInt(tone);
 }
 
 pub fn withInlineCode(value: RetainedStyle) RetainedStyle {
-    return (value & ~foreground_mask) | code | user_bit;
-}
-
-pub fn inlineCode(value: RetainedStyle) bool {
-    return foregroundIndex(value) == code_index and value & user_bit != 0;
+    return (value & ~(foreground_mask | user_bit)) | markdown_code;
 }
 
 pub fn codeTone(value: RetainedStyle) ?TerminalText.CodeTone {
-    if (value & (foreground_mask | user_bit | tone_bit) != code | tone_bit) return null;
+    if (messageRole(value) != .code_block) return null;
     return @fromBackingInt(@as(u2, @truncate(value)));
 }
 
 pub fn isLinked(value: RetainedStyle) bool {
     const index = foregroundIndex(value);
-    return index == linked_index or (value & 4 != 0 and ((index >= 1 and index <= 4) or inlineCode(value)));
+    return index == linked_index or (value & 4 != 0 and ((index >= 1 and index <= 4) or messageRole(value) == .inline_code));
 }
 
 pub const CellStyle = struct {
@@ -86,18 +92,19 @@ pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
         } else null,
     };
     const sent_body = value & (body_bit | user_message_bit) == body_bit | user_message_bit;
-    const quiet = colour and (sent_body or value & (user_bit | summary_bit) != 0);
+    const role = messageRole(value);
+    const quiet = colour and (sent_body or role == .quiet or role == .summary or role == .sidenote);
     return .{
-        .bold = value & 1 != 0 or (!colour and inlineCode(value)),
+        .bold = value & 1 != 0 or (!colour and role == .inline_code),
         .quiet = quiet,
-        .italic = value & 2 != 0 and (inlineCode(value) or sent_body or value & (user_bit | user_message_bit) == 0),
+        .italic = value & 2 != 0 and (role == .inline_code or sent_body or value & (user_bit | user_message_bit) == 0),
         .underline = value & 4 != 0,
         .foreground = if (colour) switch (index) {
             1 => .attention,
             2 => .quiet,
             3 => .failure,
             4 => .user,
-            code_index => if (inlineCode(value)) .user else null,
+            code_index => if (role == .inline_code) .user else null,
             else => null,
         } else null,
     };
@@ -150,7 +157,7 @@ fn segmentStyle(self: Run, position: usize, colour: bool, plain: vaxis.Style, co
             .failure => colours.failure,
             .user => colours.user,
         } else if (value.quiet) colours.quiet else plain.fg,
-        .bg = if (colour and inlineCode(self.styles[position])) colours.band else plain.bg,
+        .bg = if (colour and messageRole(self.styles[position]) == .inline_code) colours.band else plain.bg,
         .reverse = plain.reverse,
         .dim = plain.dim,
     };
