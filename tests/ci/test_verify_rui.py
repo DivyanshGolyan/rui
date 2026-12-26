@@ -2579,6 +2579,71 @@ while True:
         data["states"][-1]["needs"] = ["between"]
         self.helper["validate_scenario"](data)
 
+    def test_frames_preserve_occupied_output_before_starting_a_run_or_worker(self):
+        command = self.helper["cmd_frames"]
+        parallel = self.helper["frames_in_parallel"]
+
+        def unexpected(*_args, **_kwargs):
+            self.fail("started capture in an occupied output directory")
+
+        for jobs, artifact in ((1, "empty@140x40.png"), (1, "pairs.json"), (1, "scenario.json"),
+                               (2, ".shard-0/frames.json"), (2, ".notes")):
+            with self.subTest(jobs=jobs, artifact=artifact), tempfile.TemporaryDirectory() as temp:
+                recipe = Path(temp) / "recipe.json"
+                recipe.write_text(json.dumps(self.scenario()))
+                out = Path(temp) / "out"
+                old = out / artifact
+                old.parent.mkdir(parents=True)
+                old.write_bytes(b"previous")
+                args = types.SimpleNamespace(sha="a" * 40, scenario=str(recipe), sizes=None, only=None,
+                                             out=str(out), no_png=True, keep=False, jobs=jobs)
+                with (patch.dict(command.__globals__, load_build=lambda _: {"screen_library": "/test"},
+                                 frame_run=unexpected, frames_in_parallel=lambda *a: parallel(*a, spawn=unexpected)),
+                      patch.dict(os.environ), contextlib.redirect_stderr(io.StringIO()) as err,
+                      self.assertRaises(SystemExit) as refused):
+                    command(args)
+                self.assertEqual(refused.exception.code, 2)
+                self.assertIn("output must be empty", err.getvalue())
+                self.assertEqual({p: p.read_bytes() for p in out.rglob("*") if p.is_file()}, {old: b"previous"})
+
+    def test_default_frame_output_keeps_failed_attempts_separate_when_the_clock_repeats(self):
+        parallel = self.helper["frames_in_parallel"]
+        scenario = self.helper["validate_scenario"](self.scenario())
+        args = types.SimpleNamespace(sha="a" * 40, scenario=None, sizes=None, out=None, no_png=True, keep=False)
+
+        def crashed(*_args, **_kwargs):
+            return types.SimpleNamespace(wait=lambda: 1)
+
+        with (tempfile.TemporaryDirectory() as temp, patch.dict(parallel.__globals__, CACHE=Path(temp)),
+              patch("time.strftime", return_value="same-second")):
+            outputs = []
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()) as stdout, self.assertRaises(SystemExit) as failed:
+                    parallel(args, scenario, {"empty", "chat"}, 2, spawn=crashed)
+                self.assertEqual(failed.exception.code, 1)
+                outputs.append(Path(stdout.getvalue().strip()))
+            self.assertNotEqual(*outputs)
+            for out in outputs:
+                self.assertTrue((out / "frames.json").is_file())
+
+    def test_parallel_frames_leave_unrelated_files_alone_when_workers_exit_without_output(self):
+        scenario = self.helper["validate_scenario"](self.scenario())
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            args = types.SimpleNamespace(sha="a" * 40, scenario=None, sizes=None, out=temp, no_png=True, keep=False)
+            other = out / ".shard-0" / "notes"
+
+            def crashed(*_args, **_kwargs):
+                other.parent.mkdir(exist_ok=True)
+                other.write_bytes(b"unrelated")
+                return types.SimpleNamespace(wait=lambda: 9)
+
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                self.helper["frames_in_parallel"](args, scenario, {"empty", "chat"}, 2, spawn=crashed)
+            self.assertEqual(failed.exception.code, 1)
+            self.assertEqual(other.read_bytes(), b"unrelated")
+            self.assertEqual(self.helper["load_scenario"](out / "scenario.json"), scenario)
+
     def test_parallel_frames_keep_upgrades_together_and_merge_in_scenario_order(self):
         scenario = {"sizes": ["100x30"], "states": [
             {"name": "one", "open": "overview", "steps": []},
