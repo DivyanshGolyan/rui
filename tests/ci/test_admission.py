@@ -435,6 +435,37 @@ class AdmissionTest(unittest.TestCase):
                                             env=dict(POLICY=outputs['policy']))
                     self.assertNotEqual(failed.returncode, 0)
 
+    def test_combined_pr_runs_the_benchmark_policy_only_when_selected(self):
+        worker = job(CHECK.read_text(), 'pr_linux')
+        settings, steps = worker.split('\n    steps:\n', 1)
+        for fused, loadgen in product((False, True), repeat=2):
+            with self.subTest(fused=fused, loadgen=loadgen), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                name = ('Run selected targets and compile their prerequisites in one Zig graph' if fused
+                        else 'Compile only the binaries the selected targets need')
+                step = steps.split(f'- name: {name}\n', 1)[1].split('\n      - ', 1)[0]
+                targets = json.dumps(['test-logic'] if fused else [])
+                plan = dict(loadgen=json.dumps(loadgen), policy_skips='[]', quarantine='off',
+                            targets=targets, linux_compile_targets=targets)
+                env = {key: plan[output] for key, output in re.findall(
+                    r'(?m)^ +([A-Z_]+): \$\{\{ needs\.plan\.outputs\.(\w+) \}\}$', settings + '\n' + step)}
+                (root / 'actionlint').mkdir()
+                for tool, body in {
+                    'actionlint/actionlint': ':', 'zig': ':', 'go': 'echo "called go $*"',
+                    'python3': 'case "$*" in *harness-bench/bench*) echo "called benchmark tests"; exit 33;; esac',
+                }.items():
+                    (root / tool).write_text('#!/bin/sh\n' + body + '\n')
+                    (root / tool).chmod(0o755)
+                output = root / 'output'
+                env.update(PATH=f"{root}:{os.environ['PATH']}", RUNNER_TEMP=directory, TMPDIR=directory,
+                           RUI_POLICY_TMPDIR='', GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(root / 'summary'))
+                result = subprocess.run(['bash', '-ec', step_script(worker, name)], cwd=ROOT, env=env,
+                                        capture_output=True, text=True)
+                for call in ('called go vet', 'called go test', 'called benchmark tests'):
+                    self.assertEqual(call in result.stdout, loadgen, result.stdout + result.stderr)
+                self.assertEqual(output.read_text().strip(), 'policy=failure' if loadgen else 'policy=success')
+                self.assertEqual(result.returncode, 1 if fused and loadgen else 0, result.stdout + result.stderr)
+
     def test_every_policy_check_runs_after_another_fails_and_any_failure_fails_the_suite(self):
         calls = ['python3 -B tests/ci/caller_errors.py', 'python3 -B tests/ci/flake_sources.py',
                  'python3 -B tests/ci/client_locality.py', 'python3 -B tests/ci/deep_modules_allowance.py',
