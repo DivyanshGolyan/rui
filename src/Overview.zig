@@ -8035,6 +8035,51 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
     try std.testing.expect(try entries.next(io) == null);
 }
 
+test "a sweep keeps a hidden draft image until editing the recalled message discards the draft" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    const rig = fixture.rig;
+    const overview = rig.overview;
+    overview.openImageStore();
+    _ = try fixture.resumeHistoricalEmpty();
+    const store = overview.images.store.?;
+    const input = &fixture.frontend().input;
+    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+    const root = overview.root.widget();
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(gpa);
+    var result: vxfw.clipboard.Result = .{
+        .generation = Root.clipboardGeneration(root).?,
+        .outcome = .{ .binary = .{ .mime = "image/png", .bytes = try std.heap.page_allocator.dupe(u8, png) } },
+    };
+    defer if (result.takeBinary()) |bytes| std.heap.page_allocator.free(bytes);
+    try root.handleEvent(&ctx, .{ .clipboard_read = &result });
+    const digest = input.images()[0].digest();
+    var draft = try rig.shown(90, 28);
+    draft.deinit();
+    try std.testing.expect(store.has(io, digest));
+
+    const file = try fixture.tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "newest", 0);
+    const found: SessionInput.Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6 };
+    input.press(true);
+    try input.fill(io, file, input.land(input.nextStep().?, found).show);
+    var recalled = try rig.shown(90, 28);
+    recalled.deinit();
+    try std.testing.expect(store.has(io, digest));
+    overview.sweepImages();
+    const restored = try store.read(gpa, io, digest);
+    defer gpa.free(restored);
+    try std.testing.expectEqualSlices(u8, png, restored);
+
+    _ = input.typed("x");
+    overview.sweepImages();
+    try std.testing.expect(!store.has(io, digest));
+}
+
 test "a sweep keeps the images of held history rows and deletes the rest" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
