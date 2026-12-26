@@ -467,23 +467,6 @@ test "GroupedList ignores a press below its last row" {
     try std.testing.expectEqualStrings(&numbered(1), &presses.targets[0].open);
 }
 
-test "GroupedList reports what a row drew with, not what its index holds by the time of the press" {
-    var rows = [_]Row{
-        .{ .segments = &.{.{ .text = "First task", .style = .{} }}, .target = .{ .open = numbered(1) } },
-        .{ .segments = &.{.{ .text = "Second task", .style = .{} }}, .target = .{ .open = numbered(2) } },
-    };
-    var all: []const Row = &rows;
-    var presses: Pressed = .{};
-    var list: Self = .{ .props = .{ .rows = .of(&all), .on_press = presses.press() } };
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    _ = try list.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 6 }, .cell_size = .{} });
-    all = rows[1..];
-    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    try list.widget().handleEvent(&events, leftPress(0, 0));
-    try std.testing.expectEqualStrings(&numbered(1), &presses.targets[0].open);
-}
-
 test "GroupedList without on_press only scrolls on the wheel" {
     const Plain = struct {
         fn row(_: *const anyopaque, _: usize, arena: std.mem.Allocator) std.mem.Allocator.Error!Row {

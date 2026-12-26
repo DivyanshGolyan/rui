@@ -1393,7 +1393,6 @@ pub const Laid = struct {
     sidebar: ?[4]u64 = null,
     list_focused: bool = false,
     card: bool = false,
-    host_line: bool = false,
 };
 
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
@@ -2241,8 +2240,6 @@ pub const State = struct {
     sidebar: ?[4]u64 = null,
     list_focused: bool = false,
     startup: Startup = .{},
-
-    host_line: bool = false,
 
     models: Models = .{},
 
@@ -3259,7 +3256,6 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .layout => |frame| {
             state.size = frame.size;
             state.card = frame.card;
-            state.host_line = frame.host_line;
             state.pending_footer = frame.pending_footer;
             state.held_origin = frame.held_origin;
             state.publishing_chat = frame.publishing_chat;
@@ -5011,49 +5007,6 @@ pub const Span = struct {
 const Glyphs = struct { prompt: []const u8, dot: []const u8, arrows: []const u8, sides: []const u8, up: []const u8, down: []const u8, newline: []const u8 };
 const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = glyph_set.get(.unicode).dot, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
 const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = glyph_set.get(.ascii).dot, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
-
-pub const Layout = struct {
-    top: u16 = 0,
-    list: Rows = .{},
-
-    settings: Rows = .{},
-
-    host: Rows = .{},
-
-    input: u16 = 0,
-
-    pub const Rows = struct {
-        start: u16 = 0,
-        end: u16 = 0,
-
-        pub fn len(self: Rows) u16 {
-            return self.end - self.start;
-        }
-    };
-};
-
-pub fn layout(state: *const State) Layout {
-    const height = state.size.height;
-    if (height == 0 or state.size.width == 0) return .{};
-    const settings = if (state.card) height - 1 else @import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height;
-    const top: u16 = @intCast(@min(topRows(state), settings));
-    const footer_rows: u16 = @as(u16, @intFromBool(footerShown(state))) + @as(u16, @intFromBool(showsActions(state)));
-    const input = @max(top, settings -| (statusRows(state) + footer_rows));
-    const host = @max(top, input -| @intFromBool(state.host_line));
-    return .{ .top = top, .list = .{ .start = top, .end = host }, .settings = .{ .start = settings, .end = height }, .host = .{ .start = host, .end = input }, .input = input };
-}
-
-fn statusRows(state: *const State) u16 {
-    var buffer: StatusBuffer = undefined;
-    const line = statusLine(state, .{}, &buffer) orelse return 0;
-    var drawn: [max_status_bytes]u8 = undefined;
-    var rows: [max_notice_rows][]const u8 = undefined;
-    return @intCast(noticeRows(line.drawn(&drawn), state.size.width, .{}, &rows).len);
-}
-
-fn topRows(state: *const State) usize {
-    return @as(usize, @intFromBool(band(state) != null)) + @as(usize, if (state.card) 2 else 3);
-}
 
 const Spans = struct {
     arena: Allocator,
@@ -11350,59 +11303,7 @@ test "overview footer slot follows only visible notices and upgrade cancellation
         state.upgrade.run = if (upgrading) .checking else null;
         if (notice) state.say(.normal, "Copied 3 lines", .{});
         try std.testing.expectEqual(notice or upgrading, footerShown(&state));
-        for ([_]u16{ 0, 1, 2, 3, 4, 10, 30, 40 }) |height| {
-            state.size = .{ .width = 46, .height = height };
-            const rows = layout(&state);
-            try std.testing.expect(rows.list.end <= rows.settings.start);
-            try std.testing.expect(rows.host.end <= rows.settings.start);
-            try std.testing.expect(rows.host.end <= rows.input);
-            try std.testing.expect(rows.input <= height);
-        }
     };
-}
-
-test "SUI-36 overview bottom layout reserves visible rows" {
-    for ([_]u16{ 0, 1, 46, 140 }) |width| {
-        for ([_]bool{ false, true }) |notice| {
-            for ([_]bool{ false, true }) |host| for ([_]bool{ false, true }) |upgrading| {
-                var state = try opened(&.{});
-                defer testRelease(&state);
-                if (notice) state.say(.normal, "Copied 3 lines", .{});
-                if (upgrading) state.upgrade.run = .checking;
-                state.host_line = host;
-                for (0..41) |h| {
-                    const height: u16 = @intCast(h);
-                    state.size = .{ .width = width, .height = height };
-                    const rows = layout(&state);
-                    if (width == 0 or height == 0) {
-                        try std.testing.expectEqual(Layout{}, rows);
-                        continue;
-                    }
-                    const settings: u16 = if (height >= 2) height - 2 else height;
-                    if (width == 1 and upgrading) {
-                        try std.testing.expect(rows.list.start <= rows.list.end);
-                        try std.testing.expectEqual(rows.list.end, rows.host.start);
-                        try std.testing.expectEqual(rows.host.end, rows.input);
-                        try std.testing.expect(rows.input <= settings);
-                        try std.testing.expectEqual(settings, rows.settings.start);
-                        try std.testing.expectEqual(height, rows.settings.end);
-                        continue;
-                    }
-                    const top = @min(@as(u16, 3), settings);
-                    const reserved: u16 = @as(u16, @intFromBool(notice or upgrading)) + @as(u16, @intFromBool(upgrading));
-                    const input = @max(top, settings -| reserved);
-                    const host_start = @max(top, input -| @as(u16, @intFromBool(host)));
-                    try std.testing.expectEqual(settings, rows.settings.start);
-                    try std.testing.expectEqual(height, rows.settings.end);
-                    try std.testing.expectEqual(input, rows.input);
-                    try std.testing.expectEqual(host_start, rows.host.start);
-                    try std.testing.expectEqual(input, rows.host.end);
-                    try std.testing.expectEqual(top, rows.list.start);
-                    try std.testing.expectEqual(host_start, rows.list.end);
-                }
-            };
-        }
-    }
 }
 
 test "a busy Session archives at once, asking nothing, and never hides before settled server state" {
@@ -13937,34 +13838,6 @@ test "SUI-5 stop_intent" {
     try stopCase1();
 }
 
-test "a layout event decides the reserved rows and a later one replaces them whole" {
-    const default_rule = @import("draft_layout.zig").fixedBottom(30, 0, .overview).rule orelse 30;
-    const Case = struct { width: u16, card: bool, host: bool };
-    var state = try opened(&.{});
-    defer testRelease(&state);
-    const revision = state.presentation_revision;
-    for ([_]Case{
-        .{ .width = 0, .card = false, .host = false },
-        .{ .width = 80, .card = false, .host = false },
-        .{ .width = 80, .card = false, .host = true },
-        .{ .width = 80, .card = true, .host = false },
-        .{ .width = 80, .card = true, .host = true },
-        .{ .width = 80, .card = false, .host = false },
-    }) |case| {
-        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = .{ .width = case.width, .height = 30 }, .card = case.card, .host_line = case.host } }));
-        const rows = layout(&state);
-        if (case.width == 0) {
-            try std.testing.expectEqual(Layout{}, rows);
-            continue;
-        }
-        try std.testing.expectEqual(if (case.card) @as(u16, 29) else default_rule, rows.settings.start);
-        try std.testing.expectEqual(if (case.card) @as(u16, 2) else 3, rows.top);
-        try std.testing.expectEqual(@as(u16, 30), rows.settings.end);
-        try std.testing.expectEqual(@intFromBool(case.host), rows.host.len());
-    }
-    try std.testing.expectEqual(revision, state.presentation_revision);
-}
-
 test "a defaults save keeps how it ended until the next one ends" {
     var state = try opened(&.{});
     defer testRelease(&state);
@@ -14228,13 +14101,10 @@ test "an open search hides the provider band, so its box sits directly above its
     var search: @import("overview_search.zig").Search = .{};
     defer search.deinit(std.testing.allocator);
     state.search = &search;
-    const shut = layout(&state);
     _ = search.step(.{ .open = false });
     try std.testing.expectEqual(@as(usize, 0), (try headerSegments(arena.allocator(), &state, 80, .{})).len);
-    try std.testing.expectEqual(shut.top - 1, layout(&state).top);
     _ = search.step(.close);
     try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
-    try std.testing.expectEqual(shut.top, layout(&state).top);
 }
 
 test "overview redraw ignores roster animation while search results are visible" {
