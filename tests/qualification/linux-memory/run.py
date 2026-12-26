@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -15,6 +16,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "integration"))
 import h2_fixture
 import transport_h2_cases as fixture
+
+SAMPLE_INTERVAL_SECONDS = 0.1
 
 
 def counters(text):
@@ -73,29 +76,38 @@ def main():
     fixture.dispatch.RUI = binary
     result = {"status": "failed", "scope": "Linux diagnostic; no macOS physical-footprint verdict",
               "requested_glibc_tunables": args.tunables, "capacity": args.capacity, "rounds": args.rounds,
-              "sampling_interval_seconds": 0.1, "instrumented": args.probe is not None,
+              "sampling_interval_seconds": SAMPLE_INTERVAL_SECONDS, "instrumented": args.probe is not None,
               "drains": []}
     result["probe_scope"] = "perturbed glibc accounting; does not isolate tcache; not additive with RSS/PSS" if args.probe else "not loaded"
     stopped = threading.Event()
-    worker = None
     errors = []
-    peaks = {"Rss": 0, "Pss": 0, "Pss_Anon": 0, "Pss_File": 0, "Swap": 0}
-    sample_count = 0
+    samples = 0, dict.fromkeys(("Rss", "Pss", "Pss_Anon", "Pss_File", "Swap"), 0)
+
+    @contextmanager
+    def record_sampling_error():
+        try:
+            yield
+        except Exception as error:
+            errors.append(str(error))
 
     def monitor(pid):
-        nonlocal sample_count
-        with (out / "samples.jsonl").open("w") as log:
-            while not stopped.is_set():
-                try:
+        nonlocal samples
+        with record_sampling_error(), (out / "samples.jsonl").open("w") as log:
+            with record_sampling_error():
+                while not stopped.is_set():
                     value = sample(pid)
-                    for key in peaks:
-                        peaks[key] = max(peaks[key], value["memory_bytes"][key])
-                    sample_count += 1
+                    count, peaks = samples
+                    memory = value["memory_bytes"]
+                    samples = count + 1, {key: max(peak, memory[key]) for key, peak in peaks.items()}
                     log.write(json.dumps(value) + "\n")
-                except Exception as error:
-                    errors.append(str(error))
-                    break
-                stopped.wait(0.1)
+                    stopped.wait(SAMPLE_INTERVAL_SECONDS)
+
+    def stop_sampling(worker):
+        stopped.set()
+        with record_sampling_error():
+            worker.join(timeout=10)
+            if worker.is_alive():
+                raise RuntimeError("sampler did not stop")
 
     def probe(pid, sequence, command):
         fifo = os.open(out / f"{pid}.command", os.O_WRONLY | os.O_NONBLOCK)
@@ -111,7 +123,6 @@ def main():
         return json.loads(snapshot.read_text())
 
     def observe(pid, wave):
-        nonlocal worker
         row = sample(pid)
         row["wave"] = wave
         result["drains"].append(row)
@@ -124,15 +135,14 @@ def main():
             assert ("GLIBC_TUNABLES=" + args.tunables).encode() in environment
             if args.probe:
                 assert str(args.probe.resolve()) in Path(f"/proc/{pid}/maps").read_text()
-            worker = threading.Thread(target=monitor, args=(pid,))
+            worker = threading.Thread(target=monitor, args=(pid,), daemon=True)
             worker.start()
+            sampling.callback(stop_sampling, worker)
         if args.probe:
             row["malloc"] = probe(pid, wave + 1, b"s")
         if wave == args.rounds:
-            stopped.set()
-            worker.join(timeout=10)
-            assert not worker.is_alive()
-            if args.trim_after:
+            sampling.close()
+            if args.trim_after and not errors:
                 result["trim"] = {"before": sample(pid), "malloc": probe(pid, wave + 2, b"t"), "after": sample(pid)}
         (out / "result.json").write_text(json.dumps(result, indent=2))
 
@@ -165,27 +175,25 @@ def main():
             server = threading.Thread(target=endpoint.serve_forever, daemon=True)
             server.start()
             try:
-                with patch.object(fixture.dispatch, "start_ready_process", start_host):
+                with patch.object(fixture.dispatch, "start_ready_process", start_host), ExitStack() as sampling:
                     fixture.round_trip(root, endpoint, args.capacity, root / "cert.pem", args.rounds, observe=observe)
-                result.update(status="behavior_passed", streams=len(endpoint.streams), connections=len(endpoint.connections),
+                result.update(streams=len(endpoint.streams), connections=len(endpoint.connections),
                               request_bytes=sum(len(body) for _, _, _, body in endpoint.streams), offered_sse_bytes=endpoint.offered_bytes)
             finally:
                 endpoint.shutdown()
                 endpoint.server_close()
                 server.join(timeout=5)
+        if not errors and samples[0]:
+            result["status"] = "behavior_passed"
     except Exception as error:
         result["error"] = str(error)
         raise
     finally:
-        stopped.set()
-        if worker:
-            worker.join(timeout=10)
-            assert not worker.is_alive(), "sampler did not stop"
-        result.update(after=system_snapshot(), sampled_peak_bytes=peaks, sample_count=sample_count, sampling_errors=errors)
-        if errors or sample_count == 0:
-            result["status"] = "failed"
+        sample_count, peaks = samples
+        result.update(after=system_snapshot(), sampled_peak_bytes=peaks, sample_count=sample_count, sampling_errors=errors.copy())
         (out / "result.json").write_text(json.dumps(result, indent=2))
-    assert result["status"] == "behavior_passed", result
+    if result["status"] != "behavior_passed":
+        raise AssertionError(result)
 
 
 if __name__ == "__main__":
