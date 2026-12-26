@@ -15,6 +15,8 @@ pub const testing = if (@import("builtin").is_test) struct {
 } else struct {};
 
 pub const test_access = if (@import("builtin").is_test) struct {
+    pub threadlocal var before_wait: ?*const fn (*Client) DriveError!void = null;
+
     pub fn engineOf(client: *Client) *Engine {
         return engine(client);
     }
@@ -291,6 +293,7 @@ pub const Client = extern struct {
     }
 
     pub fn wait(self: *Client, timeout_ms: u32) DriveError!void {
+        if (@import("builtin").is_test) if (test_access.before_wait) |hook| try hook(self);
         return engine(self).wait(timeout_ms);
     }
 
@@ -334,6 +337,15 @@ pub const Exchange = struct {
     connect_timeout_ns: u64,
     total_timeout_ns: u64,
     cancelled: ?*const fn () bool = null,
+
+    fn checkCancelled(self: *const Exchange) error{Interrupted}!void {
+        if (self.cancelled) |cancelled| if (cancelled()) return error.Interrupted;
+    }
+
+    fn remainingNs(self: *const Exchange, io: std.Io, deadline: std.Io.Clock.Timestamp) error{Interrupted}!u64 {
+        try self.checkCancelled();
+        return @intCast(@max(0, deadline.durationFromNow(io).raw.nanoseconds));
+    }
 };
 
 pub const ExchangeOutcome = union(enum) {
@@ -345,8 +357,8 @@ pub const ExchangeOutcome = union(enum) {
 pub const ExchangeError = InitError || EndpointError || PrepareError || DriveError || error{Interrupted};
 
 pub fn exchange(io: std.Io, request: Exchange) ExchangeError!ExchangeOutcome {
-    const started = std.Io.Clock.awake.now(io).nanoseconds;
-    if (request.cancelled) |cancelled| if (cancelled()) return error.Interrupted;
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromNanoseconds(request.total_timeout_ns) });
+    try request.checkCancelled();
     var client: Client = undefined;
     try client.init(std.heap.page_allocator, io, .{
         .stream_capacity = 1,
@@ -372,20 +384,19 @@ pub fn exchange(io: std.Io, request: Exchange) ExchangeError!ExchangeOutcome {
     }
     client.launch(&stream);
     var receiver: AcceptAll = .{};
-    while (true) {
+    while (try request.remainingNs(io, deadline) > 0) {
         try client.drive(&receiver);
         if (client.nextFinished()) |_| {
             const end = stream.end().?;
             if (end.cause != .complete) return .{ .failed = end };
             return .{ .answered = .{ .status = stream.status().?, .body = request.response[0..@intCast(stream.responseLength())] } };
         }
-        if (request.cancelled) |cancelled| if (cancelled()) return error.Interrupted;
-        const elapsed: u64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds - started);
-        if (elapsed >= request.total_timeout_ns)
-            return .{ .timed_out = .{ .request_sent = record(&stream).flags.request_sent } };
-        const remaining_ms = std.math.divCeil(u64, request.total_timeout_ns - elapsed, std.time.ns_per_ms) catch unreachable;
+        const remaining_ns = try request.remainingNs(io, deadline);
+        if (remaining_ns == 0) break;
+        const remaining_ms = std.math.divCeil(u64, remaining_ns, std.time.ns_per_ms) catch unreachable;
         try client.wait(@intCast(@min(remaining_ms, 100)));
     }
+    return .{ .timed_out = .{ .request_sent = stream.requestSent() } };
 }
 
 const AcceptAll = struct {
