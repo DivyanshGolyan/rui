@@ -588,6 +588,18 @@ test "a stop asked for shows until the run ends, before the worker starts and wh
     published.checked = null;
 }
 
+test "a selected release still shows unresolved sources when discovery verified no Hosts" {
+    var entries = [_]@import("host_restart_report.zig").Entry{
+        .{ .socket = "/unknown.sock", .state = .{ .failed = .of(.discovery, error.AccessDenied) } },
+    };
+    var job: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check };
+    job.checked.?.selected.released.version = job.checked.?.candidate.version;
+    job.checked.?.hosts = .{ .entries = &entries };
+    var buffer: [upgrade_status.max_line_bytes]u8 = undefined;
+    const text = upgrade_status.line(job.status(), &buffer, .unicode).text;
+    try std.testing.expect(std.mem.indexOf(u8, text, "0 verified, 1 unresolved source") != null);
+}
+
 test "a selected release still shows the census while its Hosts are checked for restart" {
     var job: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check };
     job.checked.?.selected = .{ .released = .{ .build = "/synthetic/build", .version = .{ .schema = 60, .patch = 1 } } };

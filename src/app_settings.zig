@@ -420,19 +420,20 @@ fn value(self: *const Self, row: Row) []const u8 {
     };
 }
 
-fn tail(self: *Self, row: Row) ?[]const u8 {
+fn tail(self: *Self, row: Row, run: ?upgrade_status.Run) ?[]const u8 {
     if (self.requests.saving == row) return " · saving";
     if (self.failures.get(row)) |failure| return failure;
     if (row != .version) return null;
     const backend = self.backend orelse return null;
     const release: upgrade_status.Release = if (backend.release) |read| read(backend.context) else .{};
-    return upgrade_status.versionTail(backend.run(backend.context), release, &self.upgrade_buffer);
+    return upgrade_status.versionTail(self.version, run, release, &self.upgrade_buffer);
 }
 
 fn bind(self: *Self) void {
     _ = self.model_choice.validate();
     const custom_choice = if (self.model_choice.isActive()) self.model_choice.field(@backingInt(Row.model)) else null;
     const startup_choice = self.startupModelOpen();
+    const run = if (self.backend) |backend| backend.run(backend.context) else null;
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
@@ -448,7 +449,7 @@ fn bind(self: *Self) void {
         },
         .value = self.value(row),
         .toggle = if (row == .notifications and !self.stored.failed) self.stored.values.notifications else null,
-        .tail = self.tail(row),
+        .tail = self.tail(row, run),
         .selectable = row != .memory,
         .visible = row != .memory and (!startup_choice or row == .model) and (row != .profiling or (self.backend != null and self.backend.?.profiling != null)),
     };
@@ -466,6 +467,7 @@ fn bind(self: *Self) void {
     });
     self.panel.present(.{
         .title = if (startup_choice) self.model_choice.pickProvider().slice() else "Rui",
+        .status = if (!startup_choice and run != null) run.?.recoveryNotice() else null,
         .top_rule = false,
         .unicode = caps.unicode,
         .fields = &self.fields,
@@ -1635,7 +1637,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     page.select(.version);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.upgrades);
-    try std.testing.expectEqualStrings(upgrade_status.fieldTail(.checking, &page.upgrade_buffer), page.tail(.version).?);
+    try std.testing.expectEqualStrings(upgrade_status.fieldTail(page.version, .checking, &page.upgrade_buffer), page.tail(.version, fixture.status).?);
 }
 
 test "App settings Enter and click toggle Notifications from a complete displayed value or a fresh read" {
@@ -1914,7 +1916,7 @@ test "opening Settings asks for an update check, and the Version row says what t
     };
     for (cases) |case| {
         fixture.release_shown = case[0];
-        if (case[1]) |words| try std.testing.expectEqualStrings(words, page.tail(.version).?) else try std.testing.expectEqual(null, page.tail(.version));
+        if (case[1]) |words| try std.testing.expectEqualStrings(words, page.tail(.version, fixture.status).?) else try std.testing.expectEqual(null, page.tail(.version, fixture.status));
     }
 }
 
@@ -1931,7 +1933,8 @@ test "Settings Version distinguishes the running client from a different install
     for (cases) |case| {
         fixture.status = .{ .ended = .{ .how = case[0], .outcome = case[1] } };
         try std.testing.expectEqualStrings("0.190.10000", page.value(.version));
-        try std.testing.expectEqualStrings(case[2], page.tail(.version).?);
+        page.bind();
+        try std.testing.expectEqualStrings(case[2], page.fields[@backingInt(Row.version)].tail.?);
     }
 }
 

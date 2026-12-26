@@ -1491,13 +1491,19 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
 fn leaveForUpgrade(self: *Self, ctx: *vxfw.EventContext, outcome: session_upgrade.Outcome) void {
     if (self.kept.build == null) return;
     const guidance = self.kept.guidance or self.connection_failures.any() or self.pendingDepartureGuidance();
-    if (!session_upgrade.relaunch(outcome, guidance)) return self.kept.forget(self.init.gpa);
+    if (!session_upgrade.relaunch(outcome, guidance)) {
+        if (outcome == .compatible) self.relaunchNotice(ctx, self.state.relaunchHeld());
+        return self.kept.forget(self.init.gpa);
+    }
     self.prepared_relaunch = self.makeRelaunch(self.app_session, guidance) catch |err| return self.relaunchFailed(ctx, err);
     ctx.quit = true;
 }
 
 fn relaunchFailed(self: *Self, ctx: *vxfw.EventContext, err: anyerror) void {
-    const notice = self.state.relaunchFailed(err);
+    self.relaunchNotice(ctx, self.state.relaunchFailed(err));
+}
+
+fn relaunchNotice(self: *Self, ctx: *vxfw.EventContext, notice: marks.Say) void {
     if (self.app_session) |held| if (held.frontend) |frontend| frontend.showNotice(notice);
     ctx.redraw = true;
 }
@@ -8003,6 +8009,9 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     }
                     overview.leaveForUpgrade(&ctx, outcome);
                     try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), ctx.quit);
+                    const held = outcome == .compatible and guidance;
+                    try std.testing.expectEqual(held, overview.state.upgradeRun().?.recoveryNotice() != null);
+                    if (held) try std.testing.expectEqualStrings(upgrade_status.recovery_notice, overview.state.noticeShown().?.text());
                     const request = try overview.finishApp({});
                     try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), request != null);
                     if (request) |value| {

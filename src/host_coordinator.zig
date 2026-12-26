@@ -516,7 +516,8 @@ test "coordinator keeps every confirmed Host visible through upgrade across stre
                 result.addFacts(&facts);
                 const summary = facts.hosts.?.ok;
                 try std.testing.expectEqual(@as(usize, @intFromBool(count > 0)), summary.counts.restarted);
-                try std.testing.expectEqual(@as(usize, @intFromBool(uncertain)) + @intFromBool(count == 2), summary.counts.failed);
+                try std.testing.expectEqual(@as(usize, @intFromBool(count == 2)), summary.counts.failed);
+                try std.testing.expectEqual(uncertain, summary.counts.batch_failure != null);
                 if (count > 0) {
                     try std.testing.expectEqual(@as(c_int, 321), result.selectedAnswer().outcome.ready.pid);
                     try std.testing.expect(std.mem.indexOf(u8, output.written(), "/selected-host") != null);

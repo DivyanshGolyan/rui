@@ -2503,6 +2503,12 @@ pub const State = struct {
         return self.carry.pressed != null;
     }
 
+    pub fn relaunchHeld(self: *State) state_marks.Say {
+        self.upgrade.run.?.ended.relaunch_held = true;
+        self.say(.attention, upgrade_status.recovery_notice, .{});
+        return self.notice.?.said();
+    }
+
     pub fn relaunchFailed(self: *State, err: anyerror) state_marks.Say {
         self.say(.attention, "Restart failed. Copy drafts before exit. ({s})", .{@errorName(err)});
         return self.notice.?.said();

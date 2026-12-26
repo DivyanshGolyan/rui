@@ -97,10 +97,15 @@ pub fn writeOutcome(writer: *std.Io.Writer, store: []const u8, outcome: activati
 const Result = activation.Category;
 const Totals = activation.Counts;
 
+fn writeUnresolved(writer: *std.Io.Writer, count: usize) !void {
+    if (count != 0) try writer.print("{d} unresolved discovery source{s}.\n", .{ count, if (count == 1) "" else "s" });
+}
+
 fn writeTotals(totals: Totals, writer: *std.Io.Writer) !void {
-    const total = totals.restarted + totals.current + totals.skipped + totals.failed;
-    if (total == 0) return writer.writeAll("No running Hosts.\n");
-    try writer.print("{d} Hosts: {d} restarted, {d} already current, {d} left unchanged, {d} failed.\n", .{ total, totals.restarted, totals.current, totals.skipped, totals.failed });
+    const total = totals.hosts();
+    if (total == 0 and !totals.hasFailures()) return writer.writeAll("No running Hosts.\n");
+    try writer.print("{d} Host{s}: {d} restarted, {d} already current, {d} left unchanged, {d} failed.\n", .{ total, if (total == 1) "" else "s", totals.restarted, totals.current, totals.skipped, totals.failed });
+    try writeUnresolved(writer, totals.unresolved);
 }
 
 pub const Stage = activation.EntryStage;
@@ -146,7 +151,7 @@ pub const Batch = struct {
             .failed => {},
         };
         if (self.failure) |err| if (err == error.HostRestartUnconfirmed) return error.HostRestartUnconfirmed;
-        if (self.totals().failed != 0) return error.HostRestartFailed;
+        if (self.totals().hasFailures()) return error.HostRestartFailed;
     }
 
     pub fn hasGuidance(self: *const Batch) bool {
@@ -210,7 +215,9 @@ pub const Batch = struct {
         if (self.entries.len == 0 and self.failure == null) {
             return writer.writeAll("No running Hosts discovered now; Hosts running after publication will also be considered.\n");
         }
-        try writer.print("Upgrade restarts every running Host it can safely activate, interrupting work across ALL Sessions in those Stores. Discovered {d} Hosts:\n", .{self.entries.len});
+        const counts = self.summary(null).counts;
+        try writer.print("Upgrade restarts every running Host it can safely activate, interrupting work across ALL Sessions in those Stores. Discovered {d} Host{s}.\n", .{ counts.hosts(), if (counts.hosts() == 1) "" else "s" });
+        try writeUnresolved(writer, counts.unresolved);
         for (self.entries) |entry| switch (entry.state) {
             .observed => {
                 try field(writer, entry.directory orelse entry.store.?);

@@ -1276,7 +1276,7 @@ def restart_all_cases(root, binary, releases):
         process, previous = c.start_host("application-owned", managed=False)
         output = c.run("host", "restart", "--all")
         assert f"{previous['store']}: left running: application-owned Host" in output, output
-        assert "1 Hosts: 0 restarted, 0 already current, 1 left unchanged, 0 failed." in output, output
+        assert "1 Host: 0 restarted, 0 already current, 1 left unchanged, 0 failed." in output, output
         assert process.poll() is None and c.status()["instance"] == previous["instance"]
 
 
