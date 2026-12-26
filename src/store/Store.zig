@@ -2317,7 +2317,7 @@ pub const Store = struct {
     }
 
     pub fn independentHome(self: *Store, session: *const change_ring.Id) bool {
-        return self.bindTo(session).unit != null;
+        return self.bindTo(session).served();
     }
 
     pub fn withActionDispatchHandoff(
