@@ -69,3 +69,27 @@ const interrupted = (changes = {}) => success("model_interruption_reply", { targ
 check("interrupt", s => s.interrupt(target, options), interrupted(), {
 	session: interrupted({ session: other }), turn: interrupted({ turn: "2" }), operation: interrupted({ operation: "3" }),
 });
+
+test("only an accepted Session creation can recover a Session by key", async () => {
+	const key = options.idempotencyKey;
+	const creation = { status: "accepted", kind: "configure", target: session, revision: "1", created: true };
+	const full = { version: WIRE_VERSION, type: "command_observation", key, delta: "full", since: null, observation: creation };
+	function lookup(reply: object) {
+		return new Sessions({ async exchange(path, build) {
+			assert.equal(path, "/v1/observe-command");
+			assert.deepEqual(JSON.parse(build("/store")), { version: WIRE_VERSION, kind: "observe_command", key, store: "/store" });
+			return Buffer.from(JSON.stringify(reply));
+		} }).createdBy(key);
+	}
+	assert.equal((await lookup(full))?.id, session);
+	for (const observation of [
+		{ status: "absent" },
+		{ status: "rejected", kind: "configure", target: "", code: "missing_settings" },
+		{ ...creation, created: false },
+		{ status: "accepted", kind: "session_pin", target: session, pinned: true },
+	]) assert.equal(await lookup({ ...full, observation }), undefined);
+	for (const reply of [
+		{ ...full, key: "different" }, { ...full, delta: "not_modified" },
+		{ ...full, observation: { ...creation, target: "invalid" } },
+	]) await assert.rejects(lookup(reply), { code: "invalid_response" });
+});
