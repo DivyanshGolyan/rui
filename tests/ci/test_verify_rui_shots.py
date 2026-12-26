@@ -156,6 +156,16 @@ class ShotsTest(unittest.TestCase):
             self.assertTrue(built[0].upgrade)
             self.assertEqual(json.loads((Path(args.out) / 'shots.json').read_text()), [])
 
+    def test_merge_failure_exits_one_and_preserves_artifact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_shots(root / 'shard', [shot('broken', 'a', False)])
+            args = argparse.Namespace(directories=[str(root / 'shard')], out=str(root / 'out'), baseline=None)
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
+                self.module['cmd_shots_merge'](args)
+            self.assertEqual(error.exception.code, 1)
+            self.assertEqual((root / 'out/broken.html').read_text(), 'broken')
+
     def test_partial_shots_scope_baseline_to_selected_states(self):
         scenario = json.loads(SCRIPT.with_name('frames.json').read_text())
         scenario['states'] = scenario['states'][:2]
