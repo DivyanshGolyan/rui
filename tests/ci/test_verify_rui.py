@@ -2235,7 +2235,8 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             ("changed", recipe("New"), recipe("Old"), {}, ["Old", "New"]),
             ("new screen", recipe("New"), recipe("Existing", "older"), {}, ["New"]),
             ("checkout ignored", recipe("Head"), recipe("Base"), {"checkout": recipe("Uncommitted")}, ["Base", "Head"]),
-            ("explicit", recipe("Explicit"), recipe("Old"), {"explicit": True}, ["Explicit", "Explicit"]),
+            ("explicit", recipe("New"), recipe("Old"), {"explicit": True, "checkout": recipe("Explicit")},
+             ["Explicit", "Explicit"]),
             ("base fails", recipe("New"), recipe("Old"), {"fail_before": True}, ["Old", "New"]),
         ]
         for label, head, base, options, expected in cases:
@@ -2243,8 +2244,8 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
                 ran, data, out_check = self.compare_recipes(head, base, **options)
                 self.assertCountEqual(ran, [(side, "overview", [{"wait": text}], [text])
                                             for side, text in zip(("base", "head")[-len(expected):], expected)])
-                self.assertEqual((data["pairs"][0]["new"], data["pairs"][0]["same"]),
-                                 (label == "new screen", expected[0] == expected[-1] and label != "new screen"))
+                pair, new = data["pairs"][0], label == "new screen"
+                self.assertEqual((pair["new"], "before" in pair, pair["same"]), (new, not new, not new and len(set(expected)) == 1))
                 out_check(label)
         with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as refused:
             self.compare_recipes(recipe("Head"), recipe("Base"), selected="future",
