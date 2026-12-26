@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -39,7 +39,7 @@ test("TS-10 binary resolution refuses without a platform package", () => {
 	}
 });
 
-test("the packed tarballs install and start a Host from the platform package", { skip, timeout: 120_000 }, () => {
+test("the packed tarballs install the importer and start a Host from the platform package", { skip, timeout: 120_000 }, () => {
 	const work = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-pkg-")));
 	try {
 		const packs = join(work, "packs");
@@ -60,9 +60,13 @@ test("the packed tarballs install and start a Host from the platform package", {
 		assert.deepEqual(installed.os, ["linux", "darwin"]);
 		assert.equal(installed.dependencies, undefined, "the published package declares no runtime dependency");
 		assert.equal(existsSync(join(app, "node_modules", "@earendil-works")), false, "installing the client installed a pi-durable package");
-		assert.deepEqual(installed.bin, { "ruicode-pi-durable-import": "./dist/pi-durable/cli.js" });
-		const command = join(app, "node_modules", "ruicode", installed.bin["ruicode-pi-durable-import"]);
-		assert.match(execFileSync(process.execPath, [command, "--help"], { encoding: "utf8" }), /^Usage: npx ruicode-pi-durable-import --plan <file>/);
+		assert.deepEqual(Object.keys(installed.bin), ["ruicode-pi-durable-import"]);
+		const command = join(app, "node_modules", ".bin", "ruicode-pi-durable-import");
+		assert.match(execFileSync(command, ["--help"], { cwd: app, encoding: "utf8" }), /^Usage: npx ruicode-pi-durable-import --plan <file>/);
+		const missing = spawnSync(command, ["--plan", "missing.mjs"], { cwd: app, encoding: "utf8" });
+		assert.equal(missing.status, 1);
+		assert.match(missing.stderr, /missing\.mjs/);
+		assert.equal(execFileSync(process.execPath, ["--input-type=module", "-e", 'import "ruicode/pi-durable"'], { cwd: app, encoding: "utf8" }), "");
 		writeFileSync(
 			join(app, "run.mjs"),
 			`import { readlinkSync } from "node:fs";
