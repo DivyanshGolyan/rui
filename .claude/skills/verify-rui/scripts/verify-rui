@@ -4542,52 +4542,6 @@ def gh(*args, cwd=None):
     return result.stdout
 
 
-def screens_markdown(head, base, rows):
-    attachments = {}
-    def images(record, side, row):
-        images = []
-        for ext, name in record["files"].items():
-            if ext not in ("png", "gif"):
-                continue
-            alt = f"{row['name']} {row['size']} {side}" + (" recording" if ext == "gif" else "")
-            attachments[name] = alt
-            images.append(f"![{alt}]({quote(name, safe='/@')})")
-        return "\n\n".join(images)
-    lines = ["## Screens", "", f"Head: `{head}`", f"Base: `{base}`" if base else "Base: none (single build)",
-             "Sizes: " + ", ".join(dict.fromkeys(r["size"] for r in rows)), "Surface: plain PTY, L1 synthetic input", ""]
-    for name in dict.fromkeys(row["name"] for row in rows):
-        lines += [f"### {name}", ""]
-        for row in (row for row in rows if row["name"] == name):
-            size = row["size"] + (" (same)" if row["same"] else "")
-            lines += [f"#### {size}", ""]
-            if base:
-                lines += ["Before", ""]
-                lines += ["New screen"] if row.get("new") else images(row["before"], "before", row).splitlines()
-                lines += ["", "After", ""]
-            lines += images(row["after"], "after", row).splitlines() + [""]
-    return "\n".join(lines), attachments
-
-
-def screens_parts(body):
-    offset, start, fence = 0, None, None
-    for line in body.splitlines(keepends=True):
-        text = line.rstrip("\r\n")
-        if fence:
-            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + r"{%d,}[ \t]*" % len(fence), text):
-                fence = None
-        elif opened := re.match(r"^ {0,3}(`{3,}|~{3,})", text):
-            fence = opened[1]
-        elif re.match(r"^#{1,2} ", text):
-            if start is not None:
-                return body[:start], body[start:offset], body[offset:]
-            if text.rstrip() == "## Screens":
-                start = offset
-        offset += len(line)
-    if start is not None:
-        return body[:start], body[start:], ""
-    return body.rstrip() + "\n\n", "", ""
-
-
 SCREEN_MEDIA_TYPES = {".png": "image/png", ".gif": "image/gif", ".mp4": "video/mp4"}
 
 

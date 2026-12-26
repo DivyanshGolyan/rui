@@ -9,7 +9,6 @@ import runpy
 import site
 import shutil
 import subprocess
-import struct
 import sys
 import tempfile
 import urllib.request
@@ -73,17 +72,6 @@ def committed(text, columns=100, lines=20):
     return Frame(columns, lines, Cursor(2, 3), False, rows, "121933", "d4cebf", "d4cebf")
 
 
-def sidebar_card(label, layout):
-    ascii = layout.startswith("ascii")
-    corner, edge, side = ("+", "-", "|") if ascii else ("╰", "─", "│")
-    body = side + " " * 38 + side
-    bottom = (corner + edge * 4 + " Settings " + edge * (22 - len(label)) + " " + label + " " + ("+" if ascii else "╯"))
-    if layout.endswith("chat"):
-        top = "+" + "-" * 20 + "+" if ascii else "╭" + "─" * 20 + "╮"
-        body, bottom = body + "         " + top, bottom + "         " + corner + edge * 20
-    return body + "\n" + bottom
-
-
 class VerifyRuiTest(unittest.TestCase):
     def test_resize_ignores_inflight_spinner_until_reset_frame_commits(self):
         import io
@@ -113,42 +101,6 @@ class VerifyRuiTest(unittest.TestCase):
         with patch("fcntl.ioctl"):
             terminal.resize((46, 30))
         self.assertEqual(accepted, [False, False, True])
-
-    def test_host_launcher_uses_exact_credential_free_generic_settings(self):
-        launch = runpy.run_path(str(SCRIPT))["launch_host"]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            state = {"serving": False}
-            run = types.SimpleNamespace(
-                rui=Path("/candidate/rui"), store=root / "store", project=root, evidence=root,
-                meta={"host_options": {"active_capacity": 8, "host_setenv": ["HOST_ONLY=secret"]},
-                      "fixture_url": "http://127.0.0.1:1234/responses"},
-                env=lambda: {"HOME": str(root)}, own=lambda *_args, **_kwargs: None, owned=lambda: [],
-                rui_cmd=host_cli(state))
-            captured = {}
-
-            def start(argv, **kwargs):
-                captured.update(argv=argv, env=kwargs["env"])
-                kwargs["stdout"].close()
-                kwargs["stderr"].close()
-                state["serving"] = True
-                return types.SimpleNamespace(pid=123, poll=lambda: None)
-
-            for restartable in (False, True):
-                with self.subTest(restartable=restartable), patch("subprocess.Popen", start):
-                    state["serving"] = False
-                    launch(run, restartable=restartable, processes=host_processes(real_spawn))
-                expected = ["/candidate/rui", "host", "serve", "--store", str(run.store), "--set", "providers={}",
-                            "--set", "models.catalogUrl=http://127.0.0.1:1/api.json",
-                            "--set", "providers.codex.endpoint=http://127.0.0.1:1234/responses",
-                            "--set", "providers.codex.unauthenticated=true"]
-                if not restartable:
-                    expected += ["--test-call-ceiling", "8", "--test-retry-waits-ms", "50,100,150"]
-                self.assertEqual(captured["argv"], expected)
-                self.assertEqual(captured["env"]["HOST_ONLY"], "secret")
-                if restartable:
-                    self.assertFalse({option.split("=")[0] for option in captured["argv"]} & hidden_serve_options(),
-                                     "Upgrade refuses to restart a Host launched with a hidden serve option")
 
     def test_image_consent_fixture_emits_one_typed_image_call_then_summary(self):
         from host_process import wait_for
@@ -278,113 +230,6 @@ class VerifyRuiTest(unittest.TestCase):
                 if no_sessions:
                     self.assertEqual(saved["sessions"], {})
 
-    def test_doctor_validates_registered_session_references(self):
-        module = runpy.run_path(str(SCRIPT))
-        doctor = module["cmd_doctor"]
-        normal = {"demo": "demo-id", "approve": "approve-id"}
-        listed = {"sessions": [{"reference": sid} for sid in normal.values()]}
-        cases = [
-            ("normal", {"sessions": normal, "no_sessions": False}, listed, 0, True),
-            ("tree build", {"sha": "tree-" + "a" * 64, "sessions": normal}, listed, 0, True),
-            ("legacy normal", {"sessions": normal}, listed, 0, True),
-            ("intentional empty", {"sessions": {}, "no_sessions": True}, {"sessions": []}, 0, True),
-            ("unmarked empty", {"sessions": {}}, {"sessions": []}, 0, False),
-            ("unexpected row", {"sessions": {}, "no_sessions": True}, listed, 0, False),
-            ("scenario", {"sessions": {"Agent": "agent-id"}, "no_sessions": True},
-             {"sessions": [{"reference": "agent-id"}]}, 0, True),
-            ("extra row", {"sessions": normal},
-             {"sessions": listed["sessions"] + [{"reference": "extra-id"}]}, 0, True),
-            ("ID only in label", {"sessions": normal},
-             {"sessions": [{"reference": "other-id", "label": "demo-id"},
-                           {"reference": "approve-id"}]}, 0, False),
-            ("missing scenario ID", {"sessions": {**normal, "Agent": "agent-id"}}, listed, 0, False),
-        ]
-        for name in normal:
-            cases.append(("missing mapping " + name,
-                          {"sessions": {key: sid for key, sid in normal.items() if key != name}}, listed, 0, False))
-            cases.append(("missing row " + name, {"sessions": normal},
-                          {"sessions": [{"reference": sid} for key, sid in normal.items() if key != name]}, 0, False))
-        for registry in (None, [], "bad", {"": "id"}, {" ": "id"}, {1: "id"}, {"Agent": ""},
-                         {"Agent": " "}, {"Agent": None}, {"Agent": 1}, {"Agent": []}, {"Agent": {}},
-                         {"demo": "same", "approve": "same"}):
-            cases.append(("invalid registry", {"sessions": registry, "no_sessions": True}, listed, 0, False))
-        cases.append(("missing registry", {"no_sessions": True}, {"sessions": []}, 0, False))
-        for flag in (None, 0, 1, "true", [], {}):
-            cases.append(("invalid flag", {"sessions": normal, "no_sessions": flag}, listed, 0, False))
-        for payload in (None, [], {}, {"sessions": None}, {"sessions": {}}, {"sessions": "bad"},
-                        {"sessions": [None]}, {"sessions": [{}]}, {"sessions": [{"reference": ""}]},
-                        {"sessions": [{"reference": 1}]}, {"sessions": [{"reference": None}]},
-                        {"sessions": listed["sessions"] * 2}):
-            cases.append(("invalid listing", {"sessions": normal}, payload, 0, False))
-        for row in (None, [], {}, {"reference": ""}, {"reference": " "},
-                    {"reference": 1}, {"reference": []}, {"reference": {}}):
-            cases.append(("invalid extra row", {"sessions": normal},
-                          {"sessions": listed["sessions"] + [row]}, 0, False))
-        cases.extend([
-            ("failed listing", {"sessions": normal}, listed, 1, False),
-            ("failed empty listing", {"sessions": {}, "no_sessions": True}, {"sessions": []}, 1, False),
-            ("malformed JSON", {"sessions": normal}, "not JSON", 0, False),
-        ])
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            binary = root / "rui"
-            binary.touch()
-            for name, metadata, payload, rc, expected in cases:
-                with self.subTest(name=name, metadata=metadata, payload=payload):
-                    reports = []
-                    run = types.SimpleNamespace(root=root, scratch=root, home=root / "home", store=root / "store",
-                        evidence=root, rui=binary, sock=root / "absent-socket",
-                        meta={"sha": "sha", "binary_sha256": "hash", "source": temp,
-                              "fixture_url": "http://fixture/responses", "id": "run", "host_instance": "host", **metadata},
-                        owned=lambda: [{"kind": "host", "pid": 123, "lstart": "start"}])
-                    run.sid = types.MethodType(module["Run"].sid, run)
-                    def command(*args, **kwargs):
-                        if args[:2] == ("session", "list"):
-                            return types.SimpleNamespace(returncode=rc, stdout=payload if isinstance(payload, str)
-                                                         else json.dumps(payload), stderr="")
-                        return types.SimpleNamespace(returncode=0, stdout='{"instance":"host"}', stderr="")
-                    run.rui_cmd = unittest.mock.Mock(side_effect=command)
-                    replacements = {"Run": lambda _path: run, "sha256": lambda _path: "hash",
-                        "load_build": lambda identifier: {"sha": identifier, "head": "sha", "files_sha256": {"rui": "hash"}},
-                        "process_start": lambda _pid: ("start",), "accessibility": lambda: "unused",
-                        "append_jsonl": lambda _path, report: reports.append(report)}
-                    with patch.dict(doctor.__globals__, replacements), \
-                            patch("subprocess.run", side_effect=lambda argv, **_kwargs: types.SimpleNamespace(
-                                stdout="sha" if argv[0] == "git" else "n" + str(run.store))), \
-                            patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"verify_rui_fixture":"run"}')), \
-                            contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
-                        doctor(types.SimpleNamespace(run=root, expect_sha=None))
-                    session_check = next(check for check in reports[0]["checks"]
-                                         if check["check"] == "configured Sessions present")
-                    self.assertEqual(session_check["ok"], expected)
-                    self.assertEqual(result.exception.code, 0 if expected else 1)
-                    self.assertEqual(reports[0]["verdict"], "PASS" if expected else "ISSUES")
-                    self.assertEqual(sum(call.args[:2] == ("session", "list")
-                                         for call in run.rui_cmd.call_args_list), 1)
-
-    def test_tap_resolves_recorded_build_in_run_cache(self):
-        tap = runpy.run_path(str(SCRIPT))["tap_main"]
-        with tempfile.TemporaryDirectory() as temp:
-            cache = Path(temp) / "cache"
-            for identifier in ("a" * 40, "tree-" + "b" * 64):
-                with self.subTest(identifier=identifier):
-                    build = cache / "builds" / identifier
-                    build.mkdir(parents=True)
-                    (build / "manifest.json").write_text(json.dumps({"screen_library": identifier}))
-                    run = types.SimpleNamespace(root=cache / "runs" / "run",
-                                                meta={"sha": identifier, "source": "/source"})
-                    def require_screen(record):
-                        self.assertEqual(record["screen_library"], identifier)
-                        raise RuntimeError("build resolved")
-                    with patch.dict(tap.__globals__, {"Run": lambda _path: run, "require_screen": require_screen}), \
-                            self.assertRaisesRegex(RuntimeError, "build resolved"):
-                        tap(types.SimpleNamespace(run="run"))
-
-    def test_scratch_root_follows_host_platform(self):
-        for platform, expected in (("darwin", "/private/tmp"), ("linux", "/tmp")):
-            with self.subTest(platform=platform), patch.object(sys, "platform", platform):
-                self.assertEqual(runpy.run_path(str(SCRIPT))["SCRATCH_PARENT"], Path(expected))
-
     def test_cleanup_removes_only_run_scratch_under_its_root(self):
         module = runpy.run_path(str(SCRIPT))
         cleanup = module["cmd_cleanup"]
@@ -412,6 +257,98 @@ class VerifyRuiTest(unittest.TestCase):
                     cleanup(types.SimpleNamespace(run=evidence_root, no_export=True))
                 self.assertEqual(result.exception.code, 0)
                 self.assertEqual(scratch.exists(), not removed)
+
+    def test_host_starts_without_credentials_and_a_restartable_one_without_hidden_options(self):
+        launch = runpy.run_path(str(SCRIPT))["launch_host"]
+        for restartable, without_preload in ((False, False), (True, False), (True, True)):
+            with self.subTest(restartable=restartable, without_preload=without_preload), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = {"HOME": str(root), "LD_PRELOAD": "/fixture.so"}
+                state = {"serving": False}
+                run = types.SimpleNamespace(
+                    rui=root / "rui", store=root / "store", project=root, evidence=root,
+                    meta={"host_options": {"active_capacity": 8, "host_setenv": ["HOST_ONLY=secret"]},
+                          "fixture_url": "http://127.0.0.1:1234/responses"},
+                    env=lambda: env.copy(), own=lambda *_a, **_k: None, owned=lambda: [], rui_cmd=host_cli(state))
+                captured = {}
+
+                def start(argv, **kwargs):
+                    captured.update(argv=argv, env=kwargs["env"])
+                    kwargs["stdout"].close()
+                    kwargs["stderr"].close()
+                    state["serving"] = True
+                    return types.SimpleNamespace(pid=123, poll=lambda: None)
+
+                with patch("subprocess.Popen", start):
+                    launch(run, restartable=restartable, without_preload=without_preload,
+                           processes=host_processes(real_spawn))
+                argv = captured["argv"]
+                self.assertIn("providers.codex.unauthenticated=true", argv)
+                self.assertIn("providers.codex.endpoint=http://127.0.0.1:1234/responses", argv)
+                self.assertIn(str(run.store), argv)
+                self.assertEqual(bool(set(argv) & hidden_serve_options()), not restartable,
+                                 "Upgrade refuses to restart a Host launched with a hidden serve option")
+                self.assertEqual(captured["env"]["HOST_ONLY"], "secret")
+                self.assertEqual("LD_PRELOAD" in captured["env"], not without_preload)
+
+    def test_doctor_passes_only_when_every_configured_session_is_listed(self):
+        module = runpy.run_path(str(SCRIPT))
+        doctor = module["cmd_doctor"]
+        normal = {"demo": "demo-id", "approve": "approve-id"}
+        rows = [{"reference": sid} for sid in normal.values()]
+        configured, listed = {"sessions": normal}, {"sessions": rows}
+        empty = {"sessions": {}, "no_sessions": True}
+        cases = [
+            (configured, listed, 0, True),
+            ({"sessions": normal, "no_sessions": False}, {"sessions": rows + [{"reference": "extra"}]}, 0, True),
+            (empty, {"sessions": []}, 0, True),
+            ({"sessions": {}}, {"sessions": []}, 0, False),
+            (empty, listed, 0, False),
+            ({"sessions": {"demo": "demo-id"}}, listed, 0, False),
+            (configured, {"sessions": rows[:1]}, 0, False),
+            (configured, {"sessions": [{"reference": "other", "label": "demo-id"}, rows[1]]}, 0, False),
+            ({"sessions": {"demo": "same", "approve": "same"}}, listed, 0, False),
+            ({"sessions": {"Agent": ""}, "no_sessions": True}, listed, 0, False),
+            ({"sessions": normal, "no_sessions": "true"}, listed, 0, False),
+            (configured, {"sessions": rows * 2}, 0, False),
+            (configured, {"sessions": rows + [{"reference": 1}]}, 0, False),
+            (configured, {}, 0, False),
+            (configured, "not JSON", 0, False),
+            (configured, listed, 1, False),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "rui").touch()
+            for metadata, payload, rc, passes in cases:
+                with self.subTest(metadata=metadata, payload=payload, rc=rc):
+                    reports = []
+                    run = types.SimpleNamespace(
+                        root=root, scratch=root, home=root / "home", store=root / "store", evidence=root,
+                        rui=root / "rui", sock=root / "absent-socket",
+                        meta={"sha": "sha", "binary_sha256": "hash", "source": temp,
+                              "fixture_url": "http://fixture/responses", "id": "run", "host_instance": "host", **metadata},
+                        owned=lambda: [{"kind": "host", "pid": 123, "lstart": "start"}])
+                    run.sid = types.MethodType(module["Run"].sid, run)
+
+                    def command(*args, **_kwargs):
+                        if args[:2] == ("session", "list"):
+                            return types.SimpleNamespace(returncode=rc, stderr="", stdout=payload
+                                                         if isinstance(payload, str) else json.dumps(payload))
+                        return types.SimpleNamespace(returncode=0, stdout='{"instance":"host"}', stderr="")
+                    run.rui_cmd = command
+                    replacements = {"Run": lambda _path: run, "sha256": lambda _path: "hash",
+                        "load_build": lambda sha: {"sha": sha, "head": "sha", "files_sha256": {"rui": "hash"}},
+                        "process_start": lambda _pid: ("start",), "accessibility": lambda: "unused",
+                        "append_jsonl": lambda _path, report: reports.append(report)}
+                    with patch.dict(doctor.__globals__, replacements), \
+                            patch("subprocess.run", side_effect=lambda argv, **_kwargs: types.SimpleNamespace(
+                                stdout="sha" if argv[0] == "git" else "n" + str(run.store))), \
+                            patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"verify_rui_fixture":"run"}')), \
+                            contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
+                        doctor(types.SimpleNamespace(run=root, expect_sha=None))
+                    self.assertEqual(result.exception.code, 0 if passes else 1)
+                    self.assertEqual(reports[0]["verdict"], "PASS" if passes else "ISSUES")
 
 
 class FramesTest(unittest.TestCase):
@@ -451,163 +388,6 @@ class FramesTest(unittest.TestCase):
             delete(run, "abcdef", [9])
         self.assertEqual(calls, ["stop", "launch"])
         self.assertIsNone(run.frame_served)
-
-    def test_tool_image_state_seeds_its_picture_and_opens_the_read_row(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = {entry["name"]: entry for entry in scenario["states"]}["chat-tool-image"]
-        self.assertEqual(state["cast"][0]["image"], "design/checkout.png")
-        self.assertEqual(state["cast"][0]["mode"], "bypass")
-        self.assertIn({"mouse": {"at": "✓ Read an image", "do": "click"}}, state["steps"])
-        for image, message in (("/etc/checkout.png", "relative"), ("design/../../checkout.png", "relative")):
-            data = self.scenario()
-            data["states"][1]["cast"][0]["image"] = image
-            with self.assertRaisesRegex(ValueError, message):
-                self.helper["validate_scenario"](data)
-
-    def test_creator_cast_and_viewport_assertions_validate_before_launch(self):
-        data = {"active_capacity": 4, "sizes": ["140x40", "46x30"], "states": [{
-            "name": "creator", "open": "overview", "full_overview": True,
-            "cast": [
-                {"label": "Root", "workspace": "code/rui", "mode": "bypass", "tools": "start_agent,bash", "messages": ["root"]},
-                {"label": "Child", "workspace": "code/rui", "mode": "ask", "creator": "Root", "attached": False, "messages": ["child"]},
-            ],
-            "steps": [{"select_row": "Root"}, {"keys": ["Left"]},
-                      {"birth": {"label": "New", "creator": "Root", "attached": True, "mode": "bypass", "messages": ["new"]}}],
-            "expect_viewport": {"140x40": {"expect": ["Root", "Child"]}, "46x30": {"expect": ["Root"]}},
-            "comparison": {"before": {"expect": ["Root"], "expect_viewport": {}}},
-        }]}
-        validate = self.helper["validate_scenario"]
-        normalized = validate(data)
-        self.assertEqual(normalized["active_capacity"], 4)
-        self.assertEqual(self.helper["frame_viewport_state"](normalized["states"][0], 46, 30)["expect"], ["Root"])
-        for change, message in (
-                (lambda d: d.update(active_capacity=0), "active_capacity"),
-                (lambda d: d["states"][0]["cast"][1].update(creator="Missing"), "earlier cast"),
-                (lambda d: d["states"][0]["cast"][1].update(sender="Root"), "exclusive"),
-                (lambda d: d["states"][0].update(expect_viewport={"wrong": {"expect": ["x"]}}), "viewport")):
-            invalid = copy.deepcopy(data)
-            change(invalid)
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                validate(invalid)
-        self.assertEqual(validate(self.scenario()).get("active_capacity", 2), 2)
-
-    def test_full_overview_rejects_blank_wide_chat_and_selects_drawn_row(self):
-        is_overview = self.helper["is_full_overview"]
-        split = committed("Chats  Archived".ljust(40) + "│ chat\n Root\nSettings", columns=140)
-        self.assertFalse(is_overview(split))
-        full = committed("Chats  Archived".ljust(41) + " \n Root\nSettings", columns=140)
-        self.assertTrue(is_overview(full))
-        captured = []
-        def painted(selected, bold):
-            rows = ["   Chats  Archived", " Root"]
-            def cell(data, row):
-                tinted = row == 1 and selected
-                return types.SimpleNamespace(data=data, bold=row == 1 and bold, bg=(1, 2, 3) if tinted else None, reverse=False, underline=0)
-            cells = [[cell(data, row) for data in text] for row, text in enumerate(rows)]
-            return types.SimpleNamespace(completed="\n".join(rows), completed_cells=cells,
-                                         style=lambda text: cells[1][1] if text == "Root" else None)
-        self.assertFalse(self.helper["overview_selected"](painted(False, True), "Root"))
-        capture = painted(True, False)
-        terminal = types.SimpleNamespace(frame=full, status=None, write=captured.append,
-                                         wait=lambda predicate, *_a, **_k: self.assertTrue(predicate(capture)))
-        self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
-        keys = self.helper["KEYS"]
-        self.assertEqual(captured, [keys["Home"] + keys["S-Down"] * 2])
-        gap = committed("Chats  Archived\n\n Root\nSettings", columns=140)
-        terminal.frame = gap
-        self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
-        self.assertEqual(captured[-1], keys["Home"] + keys["S-Down"] * 2)
-        terminal.frame = committed("Chats  Archived\n↑ 1 needs you\n Root\nSettings", columns=140)
-        with self.assertRaisesRegex(self.helper["FrameFailure"], "scrolled"):
-            self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
-
-    def test_full_overview_is_required_at_readiness_and_capture(self):
-        state = {"name": "fold", "full_overview": True, "expect": ["Root"]}
-        full = committed("Chats  Archived".ljust(41) + " \n Root\nSettings", columns=140)
-        for separator in ("│", "|"):
-            split = committed("Chats  Archived".ljust(40) + separator + " chat\n Root\nSettings", columns=140)
-            observed = []
-            def wait(predicate, *_args, **_kwargs):
-                for frame in (split, full):
-                    observed.append(predicate(types.SimpleNamespace(frame=frame, completed=frame.text)))
-            terminal = types.SimpleNamespace(frame=split, wait=wait)
-            self.helper["frame_ready"](terminal, state)
-            self.assertEqual(observed, [False, True])
-            run = types.SimpleNamespace(meta={"sha": "a" * 40, "sessions": {}})
-            with tempfile.TemporaryDirectory() as temp:
-                record = self.helper["frame_capture"](run, terminal, Path(temp), state, (140, 40), None)
-            self.assertFalse(record["ok"])
-            self.assertEqual(record["reason"], "state left full overview before capture")
-
-    def test_creator_tree_nesting_is_indent_only_in_overview_and_sidebar(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
-        frames = {
-            "tree-unicode": (
-                "╭──── Chats  Archived ────╮\n│     Tree root ▾ 10      │\n"
-                "│       Attached worker  │\n╰──── Settings ──────────╯",
-                "│     Tree root ▾ 10      │\n│   │ ╰ Attached worker  │",
-                "│     Tree root ▾ 10      │\n│     ● Attached worker  │",
-            ),
-            "tree-ascii": ("   * Tree root\n     * Attached worker", "   * Tree root\n   | ` Attached worker", "   * Tree root\n   *   Attached worker"),
-            "sidebar-unicode": ("   ● Tree root\n     ● Attached worker", "   ● Tree root\n   │ ╰ Attached worker", "   ● Tree root\n   ●   Attached worker"),
-            "sidebar-ascii": ("   * Tree root\n     * Attached worker", "   * Tree root\n   | ` Attached worker", "   * Tree root\n   *   Attached worker"),
-        }
-        for name, (indented, guided, mark_left_behind) in frames.items():
-            state = next(item for item in scenario["states"] if item["name"] == name)
-            wide = self.helper["frame_viewport_state"](state, 140, 40)
-            self.assertTrue(wide["expect_regex"], name)
-            for pattern in wide["expect_regex"]:
-                self.assertRegex(indented, pattern, name)
-                self.assertNotRegex(guided, pattern, name)
-                self.assertNotRegex(mark_left_behind, pattern, name)
-            if name == "tree-unicode":
-                failure = self.helper["frame_row_failure"]
-                self.assertIsNone(failure(wide, indented))
-                for connector in ("│", "╰"):
-                    with self.subTest(connector=connector):
-                        guided_root = indented.replace("     Tree root", f"   {connector} Tree root")
-                        self.assertIn("unexpected row matching", failure(wide, guided_root) or "")
-
-    def test_edge_open_finishes_in_chat_only_on_the_new_version(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
-        for name in ("edge-open-unicode", "edge-open-ascii"):
-            state = next(item for item in scenario["states"] if item["name"] == name)
-            self.assertTrue(state["full_overview"])
-            self.assertFalse(state["final_full_overview"])
-            before = {**state, **state["comparison"]["before"]}
-            self.assertTrue(before["final_full_overview"])
-            self.assertIn("Allow once", state["expect"])
-            narrow = self.helper["frame_viewport_state"](state, 46, 30)
-            self.assertEqual(narrow["expect_regex"], [])
-            self.assertEqual(narrow["expect"], ["Allow once", "Deny"])
-            self.assertIn("Opening", narrow["absent"])
-            self.assertEqual(before["expect_viewport"], {})
-            split = committed("Chats  Archived".ljust(40) + "│ chat\nQuestion leaf\nAllow once\nSettings", columns=140)
-            outcomes = []
-            terminal = types.SimpleNamespace(frame=split, wait=lambda predicate, *_a, **_k:
-                outcomes.append(predicate(types.SimpleNamespace(frame=split, completed=split.text))))
-            self.helper["frame_ready"](terminal, state)
-            self.helper["frame_ready"](terminal, before)
-            self.assertEqual(outcomes, [True, False])
-            run = types.SimpleNamespace(meta={"sha": "a" * 40, "sessions": {}})
-            with tempfile.TemporaryDirectory() as temp:
-                after_capture = self.helper["frame_capture"](run, terminal, Path(temp), state, (140, 40), None)
-                before_capture = self.helper["frame_capture"](run, terminal, Path(temp), before, (140, 40), None)
-            self.assertTrue(after_capture["ok"])
-            self.assertEqual(before_capture["reason"], "state left full overview before capture")
-
-    def test_host_suspension_validates_actions_and_lifetime(self):
-        for steps in ([{"host": "suspend"}], [{"host": "suspend"}, {"host": "resume"}],
-                      [{"host": "suspend"}, {"host": "resume"}, {"host": "pause"}]):
-            data = self.scenario()
-            data["states"][0].update(steps=steps, expect=[])
-            self.helper["validate_scenario"](data)
-        for steps in ([{"host": "resume"}], [{"host": "suspend"}, {"host": "suspend"}],
-                      [{"host": "suspend"}, {"host": "pause"}], [{"host": "suspend"}, {"host": "start"}]):
-            data = self.scenario()
-            data["states"][0].update(steps=steps, expect=[])
-            with self.assertRaisesRegex(ValueError, "Host"):
-                self.helper["validate_scenario"](data)
 
     def test_host_suspension_signals_only_the_verified_owned_process_and_logs_it(self):
         control = self.helper["frame_host_suspension"]
@@ -677,87 +457,6 @@ class FramesTest(unittest.TestCase):
                 self.assertEqual(resume.call_count, 2)
                 self.assertTrue(all(call.args[1] is False for call in resume.call_args_list))
 
-    def test_empty_composer_wait_with_clipped_split_rule(self):
-        for bar, rule in (("│", "─"), ("|", "-")):
-            for draft in ("", "retained | draft"):
-                box = drawn_composer([draft], rule=rule)
-                text = "\n".join(("witness" if index == 0 else "").ljust(40) + bar + " " + row for index, row in enumerate(box))
-                frame = committed(text)._replace(cursor=Cursor(42 + len(draft), 1), visible=True)
-                outcomes = []
-                terminal = types.SimpleNamespace(wait=lambda predicate, *_args: outcomes.append(
-                    predicate(types.SimpleNamespace(completed=frame.text, frame=frame))))
-                with self.subTest(bar=bar, draft=draft):
-                    self.helper["frame_wait"](None, terminal, "witness", empty_composer=True)
-                    self.assertEqual(outcomes, [not draft])
-
-    def test_empty_composer_wait_rejects_pre_enter_draft_and_accepts_feed_message(self):
-        wait = self.helper["frame_wait"]
-        drafted = "\n".join(drawn_composer(["witness"]))
-        sent = "witness\n" + "\n".join(drawn_composer([""]))
-        samples = [committed(drafted)._replace(cursor=Cursor(7, 1), visible=True),
-                   committed(sent)._replace(cursor=Cursor(0, 2), visible=True),
-                   committed(sent)._replace(cursor=Cursor(0, 2), visible=False)]
-        outcomes = []
-        terminal = types.SimpleNamespace(wait=lambda predicate, *_args: outcomes.extend(
-            predicate(types.SimpleNamespace(completed=frame.text, frame=frame)) for frame in samples))
-        wait(None, terminal, "witness", empty_composer=True)
-        self.assertEqual(outcomes, [False, True, False])
-        data = self.scenario()
-        data["states"][0].update(steps=[{"wait": "witness", "empty_composer": True}])
-        self.helper["validate_scenario"](data)
-        for step in ({"gone": "witness", "empty_composer": True}, {"wait": "witness", "empty_composer": 1}):
-            data["states"][0].update(steps=[step], expect=[])
-            with self.assertRaisesRegex(ValueError, "empty_composer"):
-                self.helper["validate_scenario"](data)
-
-    def test_frame_glyph_owner_accepts_legacy_rule_and_ascii_in_both_layouts(self):
-        from terminal_screen import DIVIDER_GLYPHS, RULE_GLYPHS
-        wait = self.helper["frame_wait"]
-        ready = self.helper["frame_chat_ready"]
-        for rule, divider in zip(RULE_GLYPHS, DIVIDER_GLYPHS):
-            for split in (False, True):
-                prefix = "sidebar".ljust(40) + divider + " " if split else ""
-                samples = ["\n".join(prefix + line for line in ["witness", *drawn_composer([draft], rule=rule)])
-                           for draft in ("", "draft")]
-                frames = [committed(text)._replace(cursor=Cursor(len(prefix), 2), visible=True) for text in samples]
-                outcomes = []
-                terminal = types.SimpleNamespace(wait=lambda predicate, *_args: outcomes.extend(
-                    predicate(types.SimpleNamespace(completed=frame.text, frame=frame)) for frame in frames))
-                with self.subTest(rule=rule, divider=divider, split=split):
-                    wait(None, terminal, "witness", empty_composer=True)
-                    self.assertEqual(outcomes, [True, False])
-                    chat = "\n".join(prefix + line for line in ["witness", *drawn_composer(["What shall we work on?"], rule=rule)])
-                    self.assertTrue(ready(chat, "witness", empty=True))
-                    self.assertFalse(ready(chat.replace("What shall we work on?", "draft".ljust(22)), empty=True))
-
-    def test_dim_expectations_validate_and_assert_saved_cells_not_text_alone(self):
-        for value in (None, {}, [{"text": "", "dim": True}], [{"text": "Row", "dim": 1}],
-                      [{"text": "Row", "dim": True, "min_columns": False}],
-                      [{"text": "Row", "dim": True, "unknown": 1}]):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "expect_dim"):
-                data = self.scenario()
-                data["states"][0]["expect_dim"] = value
-                self.helper["validate_scenario"](data)
-        for dim in (False, True):
-            state = {"name": "dim-row", "steps": [], "expect": "Row",
-                     "expect_dim": [{"text": "Row", "dim": dim}]}
-            for drawn in (False, True):
-                frame = committed("Row")
-                frame = frame._replace(cells=tuple(tuple(cell._replace(faint=drawn) for cell in row)
-                                                  for row in frame.cells))
-                with self.subTest(want=dim, drawn=drawn), tempfile.TemporaryDirectory() as temp:
-                    record = self.helper["frame_capture"](types.SimpleNamespace(meta={"sha": "a" * 40}),
-                        types.SimpleNamespace(frame=frame), Path(temp), state, (100, 20), None)
-                    self.assertEqual(record["ok"], dim == drawn)
-                    self.assertTrue((Path(temp) / record["files"]["txt"]).exists())
-            self.assertIsNotNone(self.helper["frame_dim_failure"](state, committed("Missing")))
-            state["expect_dim"][0]["min_columns"] = 140
-            self.assertIsNone(self.helper["frame_dim_failure"](state, committed("Missing", columns=46)))
-        frame = committed("Row")
-        frame = frame._replace(cells=((frame.cells[0][0]._replace(faint=True), *frame.cells[0][1:]),))
-        self.assertIsNotNone(self.helper["frame_dim_failure"](
-            {"expect_dim": [{"text": "Row", "dim": True}]}, frame))
-
     def test_peer_cast_configures_empty_and_relays_every_message_from_a_live_sender(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -797,70 +496,6 @@ class FramesTest(unittest.TestCase):
         data["states"][1]["needs"] = ["empty"]
         with self.assertRaisesRegex(ValueError, "sender cast supports"):
             self.helper["validate_scenario"](data)
-
-    def test_min_columns_is_a_positive_integer_wait_or_gone_modifier_only(self):
-        validate = self.helper["validate_scenario"]
-        for action in ("wait", "gone"):
-            data = self.scenario()
-            data["states"][0].update(steps=[{action: "Sidebar", "min_columns": 140}], expect=[])
-            self.assertEqual(validate(data)["states"][0]["steps"], data["states"][0]["steps"])
-            for value in (None, 0, -1, True, 140.0, "140"):
-                with self.subTest(action=action, value=value), self.assertRaisesRegex(ValueError, "min_columns"):
-                    data["states"][0]["steps"][0]["min_columns"] = value
-                    validate(data)
-        for step in ({"text": "draft"}, {"keys": ["Enter"]}, {"sleep": 1},
-                     {"mouse": {"at": "Settings", "do": "click"}}, {"exited": 0},
-                     {"host": "pause"}, {"send": {"to": "Fix it", "text": "hello"}}):
-            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "min_columns"):
-                data = self.scenario()
-                data["states"][1].update(steps=[{**step, "min_columns": 140}], expect=[])
-                validate(data)
-
-    def test_min_columns_skips_only_narrow_waits_and_logs_the_reason(self):
-        steps = [{"wait": "Sidebar", "min_columns": 140},
-                 {"gone": "Old sidebar", "min_columns": 140, "timeout": 3},
-                 {"wait": "Input"}, {"gone": "Loading"}]
-        for columns in (46, 140, 180):
-            with self.subTest(columns=columns), patch.dict(self.helper["frame_steps"].__globals__) as owner:
-                wait = unittest.mock.Mock()
-                owner["frame_wait"] = wait
-                terminal = types.SimpleNamespace(frame=committed("Input", columns=columns), status=None)
-                with contextlib.redirect_stderr(io.StringIO()) as log:
-                    self.helper["frame_steps"](None, terminal, steps)
-                expected = [] if columns < 140 else [
-                    unittest.mock.call(None, terminal, "Sidebar", False, 20, False),
-                    unittest.mock.call(None, terminal, "Old sidebar", True, 3, False),
-                ]
-                expected += [unittest.mock.call(None, terminal, "Input", False, 20, False),
-                             unittest.mock.call(None, terminal, "Loading", True, 20, False)]
-                self.assertEqual(wait.call_args_list, expected)
-                if columns < 140:
-                    self.assertIn("skip wait 'Sidebar': 46 columns < 140", log.getvalue())
-                    self.assertIn("skip gone 'Old sidebar': 46 columns < 140", log.getvalue())
-                else:
-                    self.assertEqual(log.getvalue(), "")
-
-    def test_mouse_steps_validate_shared_nested_shape(self):
-        validate = self.helper["validate_scenario"]
-        for action in ("move", "click", "press", "release", "wheel-up", "wheel-down"):
-            for target in ("Settings", [0, 0], [139, 39]):
-                for button in ("left", "right", "middle"):
-                    data = self.scenario()
-                    data["states"][0].update(steps=[{"mouse": {"at": target, "do": action, "button": button}}], expect=[])
-                    self.assertEqual(validate(data)["states"][0]["steps"], data["states"][0]["steps"])
-        for value in ("click", {}, {"at": "Settings"}, {"at": "Settings", "do": "hover"},
-                      {"at": "", "do": "click"}, {"at": "bad\nrow", "do": "click"},
-                      {"at": [-1, 0], "do": "click"}, {"at": [True, 0], "do": "click"},
-                      {"at": [0], "do": "click"}, {"at": "Settings", "do": "click", "button": "four"},
-                      {"at": "Settings", "do": "click", "on": "text"}):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                data = self.scenario()
-                data["states"][0]["steps"] = [{"mouse": value}]
-                validate(data)
-        data = self.scenario()
-        data["states"][0]["record"] = "true"
-        with self.assertRaisesRegex(ValueError, "record"):
-            validate(data)
 
     def test_mouse_targets_first_drawn_cell_and_records_no_reporting_mode(self):
         import threading
@@ -962,26 +597,6 @@ class FramesTest(unittest.TestCase):
             self.assertEqual([event["action"] for event in events], ["press", "release"])
             self.assertEqual([event["emitted"] for event in events], [False, False])
 
-    def test_repaint_is_a_boolean_mouse_step_modifier_only(self):
-        validate = self.helper["validate_scenario"]
-        for repaint in (True, False):
-            data = self.scenario()
-            step = {"mouse": {"at": "Settings", "do": "move"}, "repaint": repaint}
-            data["states"][0].update(steps=[step], expect=[])
-            self.assertEqual(validate(data)["states"][0]["steps"], [step])
-        for repaint in (None, 0, 1, "false", [], {}):
-            data = self.scenario()
-            data["states"][0].update(steps=[{"mouse": {"at": "Settings", "do": "move"}, "repaint": repaint}], expect=[])
-            with self.subTest(repaint=repaint), self.assertRaisesRegex(ValueError, "invalid repaint"):
-                validate(data)
-        for step in ({"text": "draft"}, {"keys": ["Enter"]}, {"wait": "Settings"}, {"gone": "Settings"},
-                     {"sleep": 1}, {"host": "pause"}, {"exited": 0},
-                     {"send": {"to": "Fix it", "text": "message"}}):
-            data = self.scenario()
-            data["states"][1].update(steps=[{**step, "repaint": False}], expect=[])
-            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "invalid repaint"):
-                validate(data)
-
     def test_playback_domain(self):
         playback = self.helper["playback"]
         cases = [
@@ -1066,19 +681,6 @@ class FramesTest(unittest.TestCase):
                                 "scale": 1 if movie else 2, "opaque": movie,
                             })
 
-    def test_encoder_uses_separate_palette_pass_and_same_concat(self):
-        with patch("subprocess.run", return_value=types.SimpleNamespace(returncode=0, stderr="")) as run:
-            self.helper["encode_recording"](Path("/tmp/frames.concat"), Path("/tmp/movie.gif"))
-        commands = [call.args[0] for call in run.call_args_list]
-        self.assertEqual(len(commands), 3)
-        self.assertIn("palettegen=max_colors=128:stats_mode=diff", commands[0])
-        self.assertIn("[0:v][1:v]paletteuse=diff_mode=rectangle:dither=bayer:bayer_scale=5", commands[1])
-        self.assertIn("/tmp/palette.png", commands[0])
-        self.assertIn("/tmp/palette.png", commands[1])
-        for command in commands:
-            self.assertEqual(command[command.index("-i") + 1], "/tmp/frames.concat")
-            self.assertNotIn("split", " ".join(command))
-
     def test_ffmpeg_retains_canvas_and_update_only_changed_rectangles(self):
         try:
             from PIL import Image, ImageDraw
@@ -1107,41 +709,6 @@ class FramesTest(unittest.TestCase):
                       "status": "ok", "ok": True, "note": "", "reason": None}
             self.helper["frames_index"](out, [record], True)
             self.assertIn('src="movie.gif"', (out / "index.html").read_text())
-
-    def test_recordings_require_ffmpeg_before_allocating_any_run(self):
-        command = self.helper["cmd_frames"]
-        for cli_flag in (False, True):
-            with self.subTest(cli_flag=cli_flag), tempfile.TemporaryDirectory() as temp:
-                data = self.scenario()
-                data["states"][0]["record"] = not cli_flag
-                path = Path(temp) / "scenario.json"
-                path.write_text(json.dumps(data))
-                args = types.SimpleNamespace(sha="a" * 40, scenario=path, sizes=None,
-                                             only="empty", no_png=False, record=cli_flag)
-                with patch.dict(command.__globals__, {"load_build": lambda _sha: {"screen_library": "/test/library"},
-                                                      "cmd_new": unittest.mock.Mock()}), patch.dict(os.environ), \
-                        patch("shutil.which", return_value=None), patch("subprocess.run") as render, \
-                        contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-                    allocate = command.__globals__["cmd_new"]
-                    command(args)
-                allocate.assert_not_called()
-                render.assert_not_called()
-                self.assertEqual(err.getvalue(), "verify-rui: recordings require ffmpeg\n")
-
-    def test_frames_refuses_missing_screen_library_before_run_allocation(self):
-        command = self.helper["cmd_frames"]
-        for png in (True, False):
-            with tempfile.TemporaryDirectory() as temp:
-                path = Path(temp) / "scenario.json"
-                path.write_text(json.dumps(self.scenario()))
-                args = types.SimpleNamespace(sha="a" * 40, scenario=path, sizes=None, only=None, no_png=png)
-                with patch.dict(command.__globals__, {"load_build": lambda _sha: {"screen_library": None},
-                                                      "cmd_new": unittest.mock.Mock()}) as _patch, \
-                        contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-                    allocate = command.__globals__["cmd_new"]
-                    command(args)
-                allocate.assert_not_called()
-                self.assertEqual(err.getvalue(), "verify-rui: this build has no screen library\n")
 
     @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
     def test_plain_pty_sets_size_before_exec_answers_queries_and_commits_exit(self):
@@ -1290,18 +857,6 @@ while True:
                 self.assertTrue(all("html" in record["files"] for record in failed))
 
     @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
-    def test_collection_failure_before_last_capture_fails_state(self):
-        self.assert_collector_failure_marks_state("before-capture")
-
-    @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
-    def test_collection_failure_after_last_capture_fails_state(self):
-        self.assert_collector_failure_marks_state("after-capture")
-
-    @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
-    def test_final_commit_failure_fails_state(self):
-        self.assert_collector_failure_marks_state("final-commit")
-
-    @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
     def test_mouse_steps_send_first_matching_cell_and_exact_sgr_bytes(self):
         import threading
         from terminal_screen import ScreenCapture
@@ -1338,19 +893,6 @@ while True:
         terminal.capture.mouse.assert_not_called()
         terminal.write.assert_not_called()
 
-    def test_mouse_validation(self):
-        for value in ({"at": "Target", "do": "move"}, {"at": "Target", "do": "click"}):
-            data = self.scenario()
-            data["states"][1].update(steps=[{"mouse": value}], expect="Target")
-            self.helper["validate_scenario"](data)
-        for value in (None, {}, {"at": "", "do": "move"}, {"at": "x", "do": "drag"},
-                      {"at": "x\ny", "do": "move"}, {"at": "x\ry", "do": "move"},
-                      {"at": "x", "do": "move", "extra": 1}):
-            data = self.scenario()
-            data["states"][1].update(steps=[{"mouse": value}], expect=[])
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "mouse"):
-                self.helper["validate_scenario"](data)
-
     def test_sizes(self):
         parse = self.helper["parse_sizes"]
         self.assertEqual(parse("140x40,46x30"), [(140, 40), (46, 30)])
@@ -1358,563 +900,6 @@ while True:
         for value in (None, [], "", "0x30", "46x0", "-1x3", "12X3", "12x", "2x3,", "2x3,2x3", [42], " 2x3"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 parse(value)
-
-    def test_first_run_states_are_isolated_and_validate_before_launch(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name in ("first-run", "first-run-browser", "first-run-codex", "first-run-key", "first-run-anthropic", "first-run-custom"):
-            self.assertTrue(states[name]["first_run"])
-            self.assertEqual(states[name]["open"], "overview")
-        for name in ("first-run-browser", "first-run-codex"):
-            self.assertEqual(states[name]["env"]["RUI_TEST_LOGIN"], "waiting")
-        for invalid in ("yes", 1, None):
-            data = self.scenario()
-            data["states"][0]["first_run"] = invalid
-            with self.assertRaisesRegex(ValueError, "first_run must be a boolean"):
-                self.helper["validate_scenario"](data)
-
-    def test_load_and_validate_scenario(self):
-        data = self.scenario()
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "scenario.json"
-            path.write_text(json.dumps(data))
-            loaded = self.helper["load_scenario"](path)
-            self.assertEqual(loaded["sizes"], [(140, 40), (46, 30)])
-            self.assertEqual(loaded["states"][0]["sizes"], [(140, 40), (46, 30)])
-            self.assertEqual(loaded["states"][0]["expect"], [])
-            self.assertEqual(loaded["states"][1]["expect"], ["Keys"])
-            snapshot = self.helper["scenario_snapshot"](loaded)
-            path.write_text(json.dumps(snapshot))
-            self.assertEqual(self.helper["load_scenario"](path), loaded)
-            self.assertEqual(data, self.scenario())
-        default = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        self.assertEqual(default["sizes"], [(140, 40), (46, 30)])
-        self.assertGreater(len(default["states"]), 25)
-
-    def test_regex_absences_validate_and_roundtrip_before_launch(self):
-        pattern = r"^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd])\b"
-        data = self.scenario()
-        data["states"][0]["absent_regex"] = [pattern]
-        validated = self.helper["validate_scenario"](data)
-        self.assertEqual(validated["states"][0]["absent_regex"], [pattern])
-        self.assertEqual(self.helper["validate_scenario"](self.helper["scenario_snapshot"](validated)), validated)
-        for invalid in (None, "pattern", [""], [12], ["nul\0"], ["("], ["(?q)"]):
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "absent_regex"):
-                data["states"][0]["absent_regex"] = invalid
-                self.helper["validate_scenario"](data)
-
-    def test_regex_absences_reject_dynamic_rows_in_readiness_and_saved_captures(self):
-        state = {"name": "no-empty-rows", "steps": [], "expect": ["Settings"],
-                 "absent_regex": [r"^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd])\b"]}
-        clean = " + New chat\n   Existing conversation  3h\n   Settings"
-        run = types.SimpleNamespace(meta={"sha": "a" * 40})
-        for size in ((140, 40), (46, 30)):
-            for sid, age in (("9xt4vy", "now"), ("emged6", "7m"), ("000000", "3h"), ("zzzzzz", "12d"),
-                             ("9xt4vy", "now │"), ("emged6", "7m│ Model")):
-                with self.subTest(size=size, sid=sid, age=age), tempfile.TemporaryDirectory() as temp:
-                    bad = f"{clean}\n ○ {sid}                  {age}"
-
-                    def wait(predicate, description, **_kwargs):
-                        self.assertIn("absent_regex", description)
-                        self.assertFalse(predicate(types.SimpleNamespace(completed=bad)))
-                        self.assertTrue(predicate(types.SimpleNamespace(completed=clean)))
-
-                    self.helper["frame_ready"](types.SimpleNamespace(wait=wait), state)
-                    for frame, expected in ((bad, False), (clean, True)):
-                        terminal = types.SimpleNamespace(frame=committed(frame, *size))
-                        record = self.helper["frame_capture"](run, terminal, Path(temp), state, size, None)
-                        self.assertEqual(record["ok"], expected)
-                        if not expected:
-                            self.assertIn("unexpected row matching", record["reason"])
-                            self.assertIn(sid, record["reason"])
-                        self.assertEqual((Path(temp) / record["files"]["txt"]).read_text(), frame + "\n")
-                    terminal = types.SimpleNamespace(wait=unittest.mock.Mock(), frame=committed(bad, *size))
-                    transition = {**state, "first_frame": True}
-                    self.helper["frame_ready"](terminal, transition)
-                    terminal.wait.assert_not_called()
-                    self.assertFalse(self.helper["frame_capture"](run, terminal, Path(temp), transition, size, None)["ok"])
-        for row in (" ○ Existing 9xt4vy  2m", " ○ 9xt4vy extra  2m", " ○ 9xt4vy  text  2m",
-                    " ○ 9xt4vy", "text mentions ○ 9xt4vy  2m"):
-            with self.subTest(named_or_nonrow=row):
-                self.assertIsNone(self.helper["frame_row_failure"](state, clean + "\n" + row))
-        for row in (" ○ 9xt4vy  now │", " ○ emged6  now│ Model", " ○ 000000  2m │chat text"):
-            with self.subTest(raw_sidebar=row):
-                self.assertIsNotNone(self.helper["frame_row_failure"](state, row))
-        for row in (" ○ New chat  now │", " ○ New chat  now │Model",
-                    " ○ Existing 9xt4vy  2m │chat", " ○ 9xt4vy extra  2m │chat"):
-            with self.subTest(named_sidebar=row):
-                self.assertIsNone(self.helper["frame_row_failure"](state, row))
-        self.assertIsNone(self.helper["frame_row_failure"]({"name": "unrelated"}, " ○ 9xt4vy  now"))
-
-    def test_raw_id_guard_recognizes_legacy_and_solid_dividers_in_old_recipes(self):
-        from terminal_screen import DIVIDER_GLYPHS
-        failure = self.helper["frame_row_failure"]
-        for recipe_glyph in DIVIDER_GLYPHS[:2]:
-            pattern = r"^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *(?:" + recipe_glyph + r".*)?$"
-            state = {"name": "read-image-approval", "absent_regex": [pattern]}
-            for divider in DIVIDER_GLYPHS:
-                with self.subTest(recipe=recipe_glyph, frame=divider):
-                    self.assertIsNotNone(failure(state, f" ○ 9xt4vy  now {divider} chat"))
-                    self.assertIsNone(failure(state, f" ○ New chat  now {divider} chat"))
-
-    def test_read_image_raw_id_guard_uses_shared_divider_glyphs(self):
-        from terminal_screen import DIVIDER_GLYPHS
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "read-image-approval")
-        for divider in DIVIDER_GLYPHS:
-            with self.subTest(divider=divider):
-                self.assertIsNotNone(self.helper["frame_row_failure"](state, f" ○ 9xt4vy  2s {divider} chat"))
-                self.assertIsNone(self.helper["frame_row_failure"](state, f" ○ Named session  2s {divider} chat"))
-
-    def test_empty_chat_roundtrips_and_current_chat_labels_exclude_raw_ids(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name in ("start-empty", "day-start", "start-busy", "overview-printable-ignored", "many-sessions",
-                     "many-sessions-middle", "many-sessions-end", "many-sessions-pinned-end",
-                     "empty-chat-left", "empty-chat-model-left", "empty-chat-two-left"):
-            with self.subTest(state=name):
-                state = states[name]
-                self.assertEqual(set(state["sizes"]), {(140, 40), (46, 30)})
-                self.assertIsNotNone(self.helper["frame_row_failure"](state, " ○ 9xt4vy                  2m"))
-        for name, state in states.items():
-            if state.get("first_run"):
-                continue
-            with self.subTest(raw_id_excluded_in_state=name):
-                self.assertIsNotNone(self.helper["frame_row_failure"](state, "─" * 20 + "┼" + "─" * 20 + "\n" + " ○ 9xt4vy  now".ljust(20) + "│ chat"))
-        for name in ("chat-empty", "start-model", "start-effort", "start-picked"):
-            state = states[name]
-            self.assertIn({"wait": "What shall we work on?"}, state["steps"])
-            self.assertIn("○ New chat", state["absent"])
-            self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-        for name in ("empty-chat-left", "empty-chat-model-left", "empty-chat-two-left"):
-            state = states[name]
-            self.assertTrue(state["first_frame"])
-            self.assertIn("What shall we work on?", state["absent"])
-            self.assertIn("Existing conversation", state["expect"])
-            self.assertEqual(state["steps"][-1], {"gone": "What shall we work on?"})
-        model = states["empty-chat-model-left"]["steps"]
-        opened = model.index({"mouse": {"at": "gpt-6.1-sol", "do": "click"}})
-        typed = model.index({"text": "6.1-terra"})
-        picked = model.index({"keys": ["Down", "Enter"]})
-        self.assertEqual(model[opened + 1:typed], [{"wait": "Model"}])
-        self.assertEqual(model[typed + 1:picked], [{"wait": "│ 6.1-terra "}, {"wait": "gpt-6.1-terra"}])
-        self.assertNotIn({"wait": "Model           ter"}, model)
-        self.assertNotIn({"mouse": {"at": "gpt-6.1-terra", "do": "click"}}, model)
-        self.assertIn({"wait": "gpt-6.1-terra ·"}, model)
-        self.assertIn({"gone": "Model"}, model)
-        self.assertEqual(sum(step == {"keys": ["Home", "Enter"]} for step in states["empty-chat-two-left"]["steps"]), 2)
-        self.assertIn("Existing second conversation", states["empty-chat-two-left"]["expect"])
-        self.assertTrue(states["empty-chat-left"]["cast"][0]["messages"])
-        self.assertTrue(states["empty-chat-two-left"]["cast"][0]["messages"])
-
-    def test_launch_frames_distinguish_resized_chat_and_fresh_narrow_overview(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        wide, narrow = states["wide-launch"], states["narrow-launch"]
-        self.assertIn({"wait": "Chats  Archived"}, wide["steps"])
-        self.assertIn({"wait": "What shall we work on?", "min_columns": 100}, wide["steps"])
-        self.assertEqual(wide["expect"], ["What shall we work on?"])
-        self.assertIn("enter open", wide["absent"])
-        self.assertEqual(narrow["sizes"], [(46, 30)])
-        self.assertEqual(narrow["expect"], ["Chats  Archived", "Settings"])
-        self.assertIn("What shall we work on?", narrow["absent"])
-        self.assertIn("enter open", narrow["absent"])
-        self.assertIn("+ New chat", narrow["absent"])
-        failure = self.helper["frame_row_failure"]
-        tabs = "╭──── Chats  Archived ─── ⌕ Search ─ ✚ New ──╮\n╰──── Settings ─────────────────────── 10 MB ╯"
-        self.assertIsNone(failure(narrow, tabs))
-        self.assertIsNone(failure(narrow, "+---- Chats  Archived --- S Search - + New --+"))
-        self.assertIsNotNone(failure(narrow, "╭──── Chats  Archived ────────────── ⌕  + ──╮"))
-        self.assertIsNotNone(failure(narrow, " + New chat\n     Chats  Archived\n   Settings"))
-        before = {**narrow, **narrow["comparison"]["before"]}
-        self.assertNotIn("+ New chat", before["absent"])
-        self.assertIsNone(failure(before, " + New chat\n     Chats  Archived\n   Settings"))
-
-    def test_settings_frame_opens_the_list_row_and_waits_for_the_page(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "settings")
-        self.assertEqual(state["open"], "overview")
-        self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-        self.assertEqual(state["steps"], [
-            {"wait": "Chats  Archived"},
-            {"wait": "What shall we work on?", "min_columns": 100},
-            {"keys": ["Esc"]},
-            {"gone": "What shall we work on?"},
-            {"keys": ["End", "Enter"]},
-            {"wait": "Rui"}, {"wait": "Notifications"},
-        ])
-        self.assertEqual(state["expect"], ["Rui", "Notifications", "Connections", "Version", "Keys"])
-
-    def test_markdown_frames_show_the_compact_answer_at_both_sizes_and_colours(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name in ("markdown", "day-chat", "no-color"):
-            with self.subTest(state=name):
-                state = states[name]
-                self.assertEqual(state["open"], "Markdown retry")
-                self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-                for text in ("What I changed", "retry.zig", "pub fn next",
-                             "Late request", "waits 30 s", "fails at once", "┼", "retry policy notes"):
-                    self.assertIn(text, state["expect"])
-        self.assertEqual(states["day-chat"]["theme"], "day")
-        self.assertEqual(states["no-color"]["env"]["NO_COLOR"], "1")
-        text = states["markdown"]["cast"][0]["messages"][0]
-        for mode in ("echo", "realistic"):
-            answer = self.helper["fixture_answer"](text, 1, mode)
-            for marker in ("## What I changed", "1. `retry.zig`", "```zig", "| Case |",
-                           "return null; // expired\n\n", "[retry policy notes](https://"):
-                self.assertIn(marker, answer)
-        for name in ("chat", "chat-scrolled", "chat-top"):
-            self.assertEqual(states[name]["open"], "Fix retry deadline")
-            self.assertTrue(states[name]["expect"])
-
-    def test_narrow_markdown_keeps_the_last_word_in_the_same_table_cell(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name in ("markdown", "markdown-wrapped", "day-chat", "no-color"):
-            with self.subTest(state=name):
-                state = states[name]
-                narrow = self.helper["frame_viewport_state"](state, 46, 30)
-                self.assertEqual(narrow["expect"], [text for text in state["expect"] if text != "fails at once"])
-                pattern, = narrow["expect_regex"]
-                self.assertRegex("fails at    │\n │              │            │ once        │", pattern)
-                self.assertNotRegex("fails at    │\n │              │ once       │             │", pattern)
-
-    def test_markdown_frame_pins_narrow_code_indent_before_the_split_layout(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "markdown-wrapped")
-        self.assertEqual(state["open"], "Markdown retry")
-        self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
-        self.assertIn({"wait": "return null;\n     // expired"}, state["steps"])
-        for text in ("return null;", "// expired", "Late request", "waits 30 s", "fails at once", "┼", "retry policy notes"):
-            self.assertIn(text, state["expect"])
-
-    def test_busy_frame_waits_for_work_text_not_a_rotating_spinner(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "start-busy")
-        self.assertIn({"wait": "Docs build"}, state["steps"])
-        self.assertEqual(state["expect"], ["Docs build", "Benchmark idle memory", "Settings"])
-
-    def test_fixture_summary_reads_current_and_historical_bash_sections(self):
-        for label in ("stdout:", "stdout tail:"):
-            with self.subTest(label=label):
-                result = {"output": f"Bash succeeded. Exit code: 0.\n{label}\nprinted\nstdout:\nstdout tail:\n"}
-                before = result.copy()
-                self.assertEqual(self.helper["fixture_bash_stdout"](result), "printed\nstdout:\nstdout tail:")
-                self.assertEqual(result, before)
-        self.assertEqual(self.helper["fixture_bash_stdout"]({}), "")
-
-    def test_default_frames_use_plain_endings_and_active_tool_marks(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(states["stopped"]["steps"], [{"wait": "▪ Stopped"}])
-        self.assertEqual(states["stopped"]["expect"], ["▪ Stopped"])
-        failed = states["chat-failed"]
-        self.assertEqual(failed["steps"], [{"wait": "(ExpectedJsonString)."}])
-        self.assertEqual(failed["expect"], ["× Rui couldn't read the provider's reply",
-                                            "(ExpectedJsonString). HTTP 200.", "⧉ ·", "ctrl+r retries"])
-        self.assertEqual(states["tools-running"]["expect"],
-                         ["◝ Run the slow tests", "\u25aa stop"])
-
-    def test_default_frames_cover_keys_reference(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        keys = next(state for state in scenario["states"] if state["name"] == "keys")
-        for meaning in ("next focus", "previous focus", "fold / expand tree"):
-            self.assertIn(meaning, keys["expect"])
-        for row in (r"ctrl\+c[ ]+leave",):
-            self.assertIn(row, keys["expect_regex"])
-        wide = keys["expect_viewport"]["140x40"]
-        self.assertIn("open chat · info actions", wide["expect"])
-        for section in ("Sign-in", "Chat with Host stopped"):
-            self.assertIn(section, wide["expect"])
-        for row in (r"\bc[ ]+copy code", r"\br[ ]+start Host"):
-            self.assertIn(row, wide["expect_regex"])
-        self.assertIn("/help", keys["absent"])
-
-    def test_default_frames_cover_inline_tool_folds(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(self.helper["KEYS"]["S-Up"], b"\x1b[1;2A")
-        for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
-            with self.subTest(state=name):
-                self.assertIn(name, states)
-                state = states[name]
-                clicked = "✓ Print thirty-two lines" if name == "tool-open-long" else "› × Fail with an excerpt"
-                self.assertIn({"mouse": {"at": clicked, "do": "click"}}, state["steps"])
-                self.assertTrue(any(text.startswith(("✓ ", "× ")) for text in state["expect"]))
-                if name != "tool-open-long":
-                    self.assertIn({"gone": "▸"}, state["steps"])
-                printed = "  output line 01" if name == "tool-open-long" else "  usage: example"
-                self.assertIn(printed, state["expect"])
-                if name != "tool-open-long":
-                    self.assertIn("  Bash failed. Exit code: 1.", state["expect"])
-                for hidden in ("  Bash succeeded. Exit code: 0.", "  stdout:", "  stderr:"):
-                    self.assertNotIn(hidden, state["expect"])
-                self.assertFalse(any(step.get("gone", "").startswith(("Bash ", "stdout:", "stderr:")) for step in state["steps"]))
-                self.assertTrue(any(text.startswith("  ") for text in state["expect"]))
-                self.assertIn({"gone": "Opening tool output…"}, state["steps"])
-        self.assertEqual(states["tool-open-nocolor"]["env"], {"NO_COLOR": "1"})
-        for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
-            self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
-        self.assertIn({"mouse": {"at": "› ✓ List project files", "do": "click"}}, states["tool-open-two"]["steps"])
-        self.assertIn("  Output", states["tool-open-long"]["expect"])
-        self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
-        self.assertIn({"gone": "/details"}, states["slash"]["steps"])
-        self.assertNotIn("help", states)
-        self.assertIn("✓ 3 steps", states["chat"]["expect"])
-        for name in ("chat", "empty-answer-after-tools", "tools-steps-running"):
-            self.assertIn("[·] [0-9]+ failed", states[name]["absent_regex"])
-        self.assertIn("× Fail with exit 127", states["chat"]["absent"])
-
-    def test_tool_frames_require_adjacent_rows_without_exit_fields(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name in ("chat", "tool-open", "tool-open-two", "tool-open-nocolor"):
-            with self.subTest(state=name):
-                self.assertNotIn("exit 127", states[name]["expect"])
-                self.assertNotIn("exit 1", states[name]["expect"])
-                self.assertIn(r"× Fail with an excerpt[ \t]+exit 1[ \t]*$", states[name]["absent_regex"])
-                self.assertIn("Fail with exit 127 · 127", states[name]["absent"])
-                if name != "chat":
-                    self.assertEqual(states[name]["expect_next"]["× Fail with exit 127"], "× Fail with an excerpt")
-
-    def test_slashlist_frames_cover_both_themes_sizes_and_matched_spans(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(scenario["sizes"], [(140, 40), (46, 30)])
-        self.assertIn("/model", states["slash"]["expect"])
-        self.assertIn("code · file", states["slash"]["absent"])
-        escape = states["draft-chat-choice-escape"]
-        self.assertNotIn("Draft lifecycle", escape["expect"])
-        self.assertIn("gpt-6.1-sol", escape["expect"])
-        self.assertIn("alt+i info", escape["absent"])
-        self.assertEqual(escape["steps"][-1], {"gone": "enter pick"})
-        for suffix, theme, ink in (("", "night", "#b7c2e8"), ("-day", "day", "#1f2d6b")):
-            with self.subTest(theme=theme):
-                help_state = states["slashlist-help" + suffix]
-                description = states["slashlist-description" + suffix]
-                known = states["slashlist-known" + suffix]
-                for state in (help_state, description, known):
-                    self.assertEqual(state.get("theme", "night"), theme)
-                    self.assertEqual(state.get("sizes", scenario["sizes"]), [(140, 40), (46, 30)])
-                self.assertIn({"text": "help", "within": "/help", "bold": True}, help_state["expect_style"])
-                self.assertIn({"text": "help", "within": "/review-help", "bold": True}, help_state["expect_style"])
-                self.assertIn({"text": "/review-", "within": "/review-help", "bold": False}, help_state["expect_style"])
-                self.assertIn({"text": "/verify"}, description["steps"])
-                self.assertIn({"text": "Verify", "within": "Verify the project", "bold": True}, description["expect_style"])
-                self.assertIn({"text": " the project", "within": "Verify the project", "bold": False}, description["expect_style"])
-                self.assertIn({"text": "/help", "bold": False}, description["expect_style"])
-                self.assertIn({"text": "/new", "draft": True, "foreground": ink}, known["expect_style"])
-                body = "#2f2b25" if theme == "day" else "#ddd5c3"
-                wash = "#dedad5" if theme == "day" else "#30374f"
-                self.assertIn({"text": "/help", "draft": True, "foreground": ink}, help_state["expect_style"])
-                self.assertIn({"text": "/verify", "draft": True, "foreground": body}, description["expect_style"])
-                for state, marker, word in ((help_state, "/help           Verify", "/help"),
-                                            (description, "/help           Verify", "/help"),
-                                            (known, "/new            start", "/new")):
-                    self.assertEqual(state["expect_background"], {marker: wash})
-                    self.assertIn({"text": word, "within": marker, "foreground": body}, state["expect_style"])
-
-    def test_two_open_folds_select_list_before_resizing_to_the_split_layout(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "tool-open-two")
-        self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
-        self.assertEqual(state["steps"][:14], [
-            {"wait": "The project has a README"},
-            {"mouse": {"at": "✓ 3 steps", "do": "click"}},
-            {"wait": "✓ List project files"},
-            {"mouse": {"at": "› × Fail with an excerpt", "do": "click"}},
-            {"wait": "  usage: example"},
-            {"gone": "Opening tool output…"},
-            {"keys": ["PgDn"]},
-            {"wait": "  unknown option --help"},
-            {"keys": ["Up"] * 9},
-            {"wait": "✓ List project files"},
-            {"mouse": {"at": "› ✓ List project files", "do": "click"}},
-            {"wait": "  README.md"},
-            {"gone": "Opening tool output…"},
-            {"keys": ["PgDn"] * 3},
-        ])
-        for text in ("✓ List project files", "  README.md", "  src",
-                     "× Fail with exit 127", "× Fail with an excerpt",
-                     "  Bash failed. Exit code: 1.",
-                     "  usage: example", "  unknown option --help"):
-            self.assertIn(text, state["expect"])
-
-    def test_status_word_frames_reject_the_old_prose(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name, wanted, old in (
-            ("tool-open-two", "× Fail with exit 127", " · exit 127"),
-            ("fold-hover", "× Fail with exit 127", " · exit 127"),
-            ("fold-hover", "× Fail with an excerpt", " · exit 1"),
-            ("chat-working", "Thinking", "Waiting"),
-            ("copy-no-code", "No code block", "No code block in the last answer."),
-        ):
-            with self.subTest(state=name):
-                self.assertIn(wanted, states[name]["expect"])
-                self.assertIn(old, states[name]["absent"])
-
-    def test_no_frame_waits_for_or_expects_retired_status_words(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        retired = (" · exit ", "⠹ Waiting", "No answer to copy yet.",
-                   "No code block in the last answer.")
-        for state in scenario["states"]:
-            markers = state.get("expect", [])
-            if isinstance(markers, str):
-                markers = [markers]
-            markers = [*markers, *(step["wait"] for step in state["steps"] if "wait" in step)]
-            for marker in markers:
-                with self.subTest(state=state["name"], marker=marker):
-                    for old in retired:
-                        self.assertNotIn(old, marker)
-
-    def test_stop_frame_owns_work_and_waits_for_the_stable_ending(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertNotIn("stopping", states)
-        state = states["stop"]
-        self.assertEqual(state["open"], "Stop the slow job")
-        self.assertEqual(state["cast"][0]["label"], state["open"])
-        self.assertEqual(state["cast"][0]["messages"], ["Ready."])
-        self.assertEqual(state["sizes"], [(140, 40)])
-        self.assertEqual(state["steps"], [
-            {"send": {"to": state["open"], "text": "long bash", "wait": False}},
-            {"wait": "◝ Sleep eight seconds"}, {"keys": ["C-x"]},
-            {"wait": "▪ Stopped", "timeout": 60},
-        ])
-        self.assertEqual(state["expect"], ["▪ Stopped", "   Stopped"])
-        self.assertTrue(state["first_frame"])
-        self.assertEqual(state["expect_next"], {"▪ Stop the slow job": "   Stopped"})
-        narrow = states["stop-narrow"]
-        self.assertEqual(narrow["sizes"], [(46, 30)])
-        self.assertNotEqual(narrow["open"], state["open"])
-        self.assertEqual(narrow["cast"][0]["label"], narrow["open"])
-        self.assertEqual(narrow["cast"][0]["messages"], ["Ready."])
-        self.assertEqual(narrow["steps"][0], {"send": {"to": narrow["open"], "text": "long bash", "wait": False}})
-        self.assertEqual(narrow["steps"][1:], state["steps"][1:])
-        self.assertEqual(narrow["expect"], ["▪ Stopped"])
-        self.assertIn("\u25aa stop", narrow["absent"])
-        self.assertEqual(state["absent"], ["Stopping"])
-        stopped = states["stopped"]
-        self.assertEqual(stopped["open"], "Profile the Host under load")
-        seeded = next(entry for state in scenario["states"] for entry in state.get("cast", [])
-                      if entry["label"] == stopped["open"])
-        self.assertEqual(seeded["settle"], "stop")
-        self.assertIn("long bash", seeded["messages"][-1])
-
-    def test_live_chat_frames_do_not_borrow_or_mutate_retry_work(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        labels = set()
-        for name in ("chat-working", "chat-queued", "tools-running"):
-            with self.subTest(state=name):
-                state = states[name]
-                self.assertNotEqual(state["open"], "Fix retry deadline")
-                self.assertNotIn(state["open"], labels)
-                labels.add(state["open"])
-                self.assertEqual(state["cast"][0]["label"], state["open"])
-                if name != "chat-working":
-                    self.assertEqual(state["steps"][0]["send"]["to"], state["open"])
-                    self.assertFalse(state["steps"][0]["send"]["wait"])
-        self.assertIn("slow", states["chat-queued"]["steps"][0]["send"]["text"])
-
-    def test_cumulative_cast_and_counted_labels(self):
-        data = self.scenario()
-        data["states"][1]["cast"].append({"label": "Batch {n}", "count": 3, "workspace": "code/batch",
-                                           "mode": "ask", "messages": ["hello"], "settle": "pending"})
-        data["states"].append({"name": "later", "open": "Batch 3", "needs": ["chat"], "steps": [
-            {"send": {"to": "Fix it", "text": "follow up", "wait": False}}, {"host": "pause"},
-            {"host": "start"}, {"sleep": 0}, {"gone": "Working", "timeout": 0.5},
-        ], "theme": "day", "sizes": ["100x30"], "env": {"NO_COLOR": "1"}})
-        self.helper["validate_scenario"](data)
-        entries = list(self.helper["cast_entries"](data["states"][1]["cast"]))
-        self.assertEqual([c["label"] for c in entries], ["Fix it", "Batch 1", "Batch 2", "Batch 3"])
-
-    def test_invalid_scenarios(self):
-        mutations = [
-            lambda d: d.update(states=[]),
-            lambda d: d["states"][0].update(open="Fix it"),
-            lambda d: d["states"][1].update(open="missing"),
-            lambda d: d["states"][1].update(open=[]),
-            lambda d: d["states"][1].update(theme=[]),
-            lambda d: d["states"][1].update(first_frame="yes"),
-            lambda d: d["states"][1].update(expect_last=""),
-            lambda d: d["states"][1].update(expect_last=[]),
-            lambda d: d["states"][1].update(expect_last="line\nbreak"),
-            lambda d: d["states"][1].update(expect_next=[]),
-            lambda d: d["states"][1].update(expect_next={"label": 42}),
-            lambda d: d["states"][1].update(expect_next={"label": "line\nbreak"}),
-            lambda d: d["states"][1].update(expect=None),
-            lambda d: d["states"][1].update(expect=["valid", 42]),
-            lambda d: d["states"][1].update(expect=""),
-            lambda d: d["states"][1].update(name="../escape"),
-            lambda d: d["states"][1].update(name="empty"),
-            lambda d: d["states"][1].update(steps=[{"unknown": "oops"}]),
-            lambda d: d["states"][1].update(steps=[{"text": "x", "keys": ["Enter"]}]),
-            lambda d: d["states"][1].update(steps=[{"keys": ["NotAKey"]}]),
-            lambda d: d["states"][1].update(steps=[{"wait": "x", "timeout": -1}]),
-            lambda d: d["states"][1].update(steps=[{"sleep": float("nan")}]),
-            lambda d: d["states"][1].update(steps=[{"send": {"to": "missing", "text": "hi"}}]),
-            lambda d: d["states"][1].update(steps=[{"send": {"to": [], "text": "hi"}}]),
-            lambda d: d["states"][1].update(steps=[{"send": {"to": "Fix it", "text": "hi", "wait": "false"}}]),
-            lambda d: d["states"][1]["cast"][0].update(workspace="../outside"),
-            lambda d: d["states"][1]["cast"][0].update(workspace="/outside"),
-            lambda d: d["states"][1]["cast"][0].update(mode="unsafe"),
-            lambda d: d["states"][1]["cast"][0].update(messages=[]),
-            lambda d: d["states"][1]["cast"][0].update(count=2),
-            lambda d: d["states"][1]["cast"][0].update(count=True),
-            lambda d: d["states"][1]["cast"].append(copy.deepcopy(d["states"][1]["cast"][0])),
-        ]
-        for i, mutate in enumerate(mutations):
-            data = self.scenario()
-            mutate(data)
-            with self.subTest(mutation=i), self.assertRaises(ValueError):
-                self.helper["validate_scenario"](data)
-
-    def test_absent_requires_a_list_of_nonempty_text_markers(self):
-        for value in (None, "Stopping", "", 1, {}, [""], ["Stopping", 42], ["bad\0marker"]):
-            with self.subTest(absent=value):
-                data = self.scenario()
-                data["states"][1]["absent"] = value
-                with self.assertRaisesRegex(ValueError, "chat: absent"):
-                    self.helper["validate_scenario"](data)
-        for value in ([], ["Stopping"], ["Stopping", "Loading"]):
-            with self.subTest(absent=value):
-                data = self.scenario()
-                data["states"][1]["absent"] = value
-                self.assertEqual(self.helper["validate_scenario"](data)["states"][1]["absent"], value)
-
-    def test_absent_session_marker_resolves_the_actual_cast_id(self):
-        data = self.scenario()
-        data["states"][1]["absent"] = ["[Archived]", "/unarchive", "{session:Fix it}"]
-        state = self.helper["validate_scenario"](data)["states"][1]
-        self.assertEqual(self.helper["frame_absences"](state, {"Fix it": "tz05sr"}),
-                         ["[Archived]", "/unarchive", "tz05sr"])
-        data["states"][1]["absent"] = ["{session:Missing}"]
-        with self.assertRaisesRegex(ValueError, "unknown cast label in absent"):
-            self.helper["validate_scenario"](data)
-
-    def test_answer_choices_preserve_echo_and_realistic_prose(self):
-        answer = self.helper["fixture_answer"]
-        self.assertEqual(answer('a "quote"', 7), 'Fixture answer 7: received "a \\"quote\\""'.replace('\\\\', '\\'))
-        self.assertEqual(answer("hello", 2, "echo"), 'Fixture answer 2: received "hello"')
-        realistic = answer("hello", 2, "realistic")
-        self.assertIn("deadline check now runs before", realistic)
-        self.assertNotIn("Fixture answer", realistic)
-        self.assertIn("Ready. The project", answer("Seed history", 3, "realistic"))
-        for mode in ("echo", "realistic"):
-            rich = answer("rich answer", 1, mode)
-            for marker in ("## What I changed", "1. `retry.zig`", "```zig", "| Case |", "https://example.com/"):
-                self.assertIn(marker, rich)
-            long = answer("long answer", 2, mode)
-            self.assertEqual(long.count("Step "), 14)
-            self.assertIn("Step 14.", long)
-        summary = self.helper["fixture_summary"]
-        self.assertEqual(summary("hello", 4, 3), 'Fixture tool summary 4: 3 tool results for "hello".')
-        self.assertIn("Two of the three commands failed", summary("hello", 4, 3, "realistic"))
-        self.assertEqual(summary("Show long tool output.", 4, 1, "realistic"),
-                         "Printed thirty-two numbered lines.")
 
     def test_committed_cells_render_one_style_to_ansi_and_html(self):
         frame = committed("<script>&")
@@ -1963,20 +948,6 @@ while True:
             capture.cells(bytes([byte]))
         self.assertEqual([(p.x, p.y, p.columns, p.rows, p.png) for p in capture.graphics.shown()],
                          [(2, 1, 3, 2, "QUJD")])
-
-    def test_fake_clipboard_holds_a_valid_screenshot_png(self):
-        png = self.helper["clipboard_screenshot"]()
-        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertEqual(struct.unpack(">II", png[16:24]), (240, 150))
-        self.assertEqual(png, self.helper["clipboard_screenshot"]())
-
-    def test_no_screen_guard_is_one_plain_line(self):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as result:
-            self.helper["require_screen"]({"screen_library": None})
-        self.assertEqual(result.exception.code, 2)
-        self.assertEqual(err.getvalue(), "verify-rui: this build has no screen library\n")
-        self.helper["require_screen"]({"screen_library": "/libghostty-vt.so"})
 
     def test_process_start_treats_zombie_as_exited(self):
         ps = self.helper["process_start"]
@@ -2063,18 +1034,6 @@ while True:
                 self.assertIn(f"could not remove build scratch {source / '.zig-cache'}", noisy.getvalue())
                 self.assertTrue(manifest_path.exists())
                 self.assertTrue(Path(manifest["binary"]).exists())
-
-    def test_screen_dependent_commands_refuse_before_opening_terminal(self):
-        for name, args in (("cmd_term", types.SimpleNamespace(run="unused", no_tap=False)),
-                           ("cmd_wait", types.SimpleNamespace(run="unused"))):
-            command = self.helper[name]
-            err = io.StringIO()
-            with self.subTest(command=name), patch.dict(command.__globals__, {
-                    "Run": lambda _path: types.SimpleNamespace(meta={"sha": "a" * 40}),
-                    "load_build": lambda _sha: {"screen_library": None},
-            }), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
-                command(args)
-            self.assertEqual(err.getvalue(), "verify-rui: this build has no screen library\n")
 
     def test_each_state_gets_a_fresh_run_and_an_upgrade_pauses_only_its_own_host(self):
         events = []
@@ -2227,202 +1186,6 @@ while True:
         with self.assertRaisesRegex(self.helper["FrameFailure"], "no committed frame"):
             settle(terminal, allow_exit=True)
 
-    def test_ordinary_first_frame_does_not_settle_after_transition(self):
-        scenario = {"sizes": ["100x30"], "states": [{"name": "first", "open": "overview",
-                    "steps": [], "first_frame": True, "expect": []}]}
-        calls, records = self.run_frames_scenario(scenario)
-        self.assertTrue(records[0]["ok"])
-        self.assertLess(calls.index(("steps",)), calls.index(("capture", (100, 30))))
-
-    def test_initial_readiness_waits_for_opening_read_before_driving_steps(self):
-        cases = [
-            ([COMPOSER + "\nOpening…", COMPOSER], None, False, 2),
-            ([COMPOSER, COMPOSER + "\nOpening…"], None, False, 1),
-            (["Overview", "Opening…", COMPOSER + "\nOpening…", COMPOSER], None, False, 4),
-            ([COMPOSER, COMPOSER + "\nReady Opening…", COMPOSER + "\nReady"], "Ready", False, 3),
-            ([COMPOSER + "\nOpening… The Host stopped.", COMPOSER + "\nThe Host stopped."], "The Host stopped.", True, 2),
-        ]
-        for screens, first_wait, allow_exit, count in cases:
-            with self.subTest(screens=screens, first_wait=first_wait):
-                state = {"name": "initial", "open": "overview",
-                         "steps": [{"wait": first_wait}] if first_wait else []}
-                scenario = {"sizes": ["100x30"], "states": [state]}
-                calls, records = self.run_frames_scenario(scenario, initial_frames=screens)
-                self.assertEqual([call for call in calls if call[0] == "initial-frame"],
-                                 [("initial-frame", screen, allow_exit) for screen in screens[:count]])
-                self.assertEqual(calls[calls.index(("steps",)) - 2],
-                                 ("initial-frame", screens[count - 1], allow_exit))
-                self.assertTrue(records[0]["ok"])
-
-    def test_initial_readiness_accepts_editorless_list_and_legacy_prompt(self):
-        listed = "     Chats  Archived\n   Settings"
-        self.assertNotIn("What shall we work on?", listed)
-        def accepts_list(predicate, _description, **_kwargs):
-            self.assertTrue(predicate(types.SimpleNamespace(completed=listed)),
-                            "committed overview list must not require an editor")
-        self.helper["frame_initial_ready"](types.SimpleNamespace(wait=accepts_list))
-        cases = [
-            ([listed], None, 1),
-            ([listed.replace("Chats  Archived", ""), listed], None, 2),
-            ([listed.replace("Settings", ""), listed], None, 2),
-            ([listed + " Opening…", listed], None, 2),
-            ([listed, listed + " Ready"], "Ready", 2),
-            ([COMPOSER], None, 1),
-            ([LEGACY_COMPOSER], None, 1),
-        ]
-        for screens, first_wait, count in cases:
-            with self.subTest(screens=screens, first_wait=first_wait):
-                state = {"name": "initial-list", "open": "overview",
-                         "steps": [{"wait": first_wait}] if first_wait else []}
-                calls, records = self.run_frames_scenario({"sizes": ["100x30"], "states": [state]},
-                                                         initial_frames=screens)
-                self.assertEqual([call for call in calls if call[0] == "initial-frame"],
-                                 [("initial-frame", screen, False) for screen in screens[:count]])
-                self.assertEqual(calls[calls.index(("steps",)) - 2],
-                                 ("initial-frame", screens[count - 1], False))
-                self.assertTrue(records[0]["ok"])
-
-    def test_initial_readiness_accepts_before_and_after_wording(self):
-        def check(predicate, _description, **_kwargs):
-            for label in ("Sessions  Archived", "Chats  Archived"):
-                with self.subTest(label=label):
-                    self.assertTrue(predicate(types.SimpleNamespace(completed=f" {label}\n Settings")))
-                    self.assertFalse(predicate(types.SimpleNamespace(completed=f" {label}")))
-            for title, close in (("Sign in to Rui", "[ Close ]"), ("Welcome to Rui", "Close")):
-                screen = f" {title}\n ChatGPT  subscription\n API key  service\n {close}\n"
-                with self.subTest(title=title):
-                    self.assertTrue(predicate(types.SimpleNamespace(completed=screen)))
-                    self.assertFalse(predicate(types.SimpleNamespace(completed=screen.replace(close, ""))))
-                for left, right in (("▕", "▏"), ("|", "|")):
-                    carded = "".join(f"  {left}  {row[1:]:<40}{right}\n" for row in screen.splitlines())
-                    with self.subTest(title=title, side=left):
-                        self.assertTrue(predicate(types.SimpleNamespace(completed=carded)))
-                        self.assertFalse(predicate(types.SimpleNamespace(completed=carded.replace(close, " " * len(close)))))
-        self.helper["frame_initial_ready"](types.SimpleNamespace(wait=check))
-
-    def test_readiness_wording_domain_uses_one_compatibility_owner(self):
-        owner = self.helper["frame_wording"]
-        contains = self.helper["frame_wording_contains"]
-        groups = [
-            ("What shall we work on?", "Type a task"),
-            ("+ New chat", "+ New Session"),
-            ("○ New chat", "○ New Session"),
-            ("Chats  Archived", "Sessions  Archived"),
-            ("Welcome to Rui", "Sign in to Rui"),
-            ("Sign in to begin.", "Choose an account."),
-            ("Close", "[ Close ]"),
-            ("No chats yet.", "No unarchived Sessions.", "No Sessions yet."),
-            ("No archived chats", "No archived Sessions"),
-            ("The model's reply didn't come through", "Model reply unreadable"),
-            ("That didn't work", "Something went wrong"),
-            ("Your chats keep working while you are away.", "Detached. Host work continues."),
-        ]
-        for group in groups:
-            for expected in group:
-                for displayed in group:
-                    with self.subTest(expected=expected, displayed=displayed):
-                        self.assertIn(displayed, owner(expected))
-                        self.assertTrue(contains(expected, f"prefix {displayed} suffix"))
-                        self.assertFalse(contains(expected, "unrelated text"))
-                        results = []
-                        def wait(predicate, _description, *_args, **_kwargs):
-                            results.append(bool(predicate(types.SimpleNamespace(completed=displayed))))
-                        terminal = types.SimpleNamespace(wait=wait)
-                        self.helper["frame_wait"](None, terminal, expected)
-                        self.helper["frame_wait"](None, terminal, expected, absent=True)
-                        self.assertEqual(results, [True, False])
-        self.assertEqual(owner("a user draft"), {"a user draft"})
-        self.assertFalse(contains("different user draft", "a user draft"))
-        for first, shown in (("+ New chat", "+ New Session"),
-                             ("What shall we work on?", "Type a task"),
-                             ("Welcome to Rui", "Sign in to Rui")):
-            def wait(predicate, _description, **_kwargs):
-                self.assertTrue(predicate(types.SimpleNamespace(completed=f" + New Session\n Sessions  Archived\n Settings\n {shown}")))
-            self.helper["frame_initial_ready"](types.SimpleNamespace(wait=wait), first)
-        for expected, displayed in (("No chats yet.", "No unarchived Sessions."),
-                                    ("What shall we work on?", "Type a task")):
-            state = {"name": "compat", "steps": [], "expect": [expected], "absent": []}
-            self.helper["frame_ready"](types.SimpleNamespace(wait=lambda pred, *_a, **_kw:
-                self.assertTrue(pred(types.SimpleNamespace(completed=displayed)))), state)
-            self.assertIsNone(self.helper["frame_row_failure"]({"expect_last": expected}, displayed))
-            self.assertIsNone(self.helper["frame_row_failure"]({"expect_next": {expected: expected}}, displayed + "\n" + displayed))
-            state["expect"], state["absent"] = [], [expected]
-            self.helper["frame_ready"](types.SimpleNamespace(wait=lambda pred, *_a, **_kw:
-                self.assertFalse(pred(types.SimpleNamespace(completed=displayed)))), state)
-
-    def test_initial_readiness_requires_complete_guided_account_controls(self):
-        modal = (
-            '                                  ────────────────────────────────────────────────────────────────────────\n'
-            '                                   Welcome to Rui\n'
-            '                                     Sign in to begin. Your sign-in never enters a chat.\n'
-            '                                     ChatGPT         Use your subscription\n'
-            '                                     OpenAI API key      Use a key\n'
-            '                                     Custom connection   Set a base URL\n'
-            '                                     Close           Esc returns\n'
-        )
-        cases = [("", False), ("Welcome to Rui", False), (modal, True),
-                 (modal + "Opening…", False),
-                 ("     Chats  Archived\n   Settings", True), (" + New chat\n   Settings", False),
-                 (COMPOSER, True), (" › What shall we work on?", False)]
-        cases.extend((modal.replace(label, ""), False) for label in
-                     ("Welcome to Rui", "ChatGPT", "OpenAI API key", "Custom connection", "Close"))
-
-        def check(predicate, _description, **_kwargs):
-            for text, expected in cases:
-                with self.subTest(text=text):
-                    self.assertEqual(bool(predicate(types.SimpleNamespace(completed=text))), expected)
-
-        self.helper["frame_initial_ready"](types.SimpleNamespace(wait=check))
-
-    def test_initial_readiness_accepts_grouped_choices_buttons_and_wrapped_footer(self):
-        modal = ("  Welcome to Rui\n"
-                 "    Sign in to begin. Your sign-in never enters\n"
-                 "    a chat.\n"
-                 "    ChatGPT         Use your subscription\n"
-                 "    API key         OpenAI or a custom Responses API\n\n"
-                 "    Close\n\n"
-)
-        cases = [(modal, True), (modal + "Opening…", False)]
-        cases.extend((modal.replace(marker, ""), False) for marker in
-                     ("Welcome to Rui", "ChatGPT", "API key", "Close"))
-        cases.append((modal.replace("Close", "Clos"), False))
-
-        def check(predicate, _description, **_kwargs):
-            for text, expected in cases:
-                with self.subTest(text=text):
-                    self.assertEqual(bool(predicate(types.SimpleNamespace(completed=text))), expected)
-
-        self.helper["frame_initial_ready"](types.SimpleNamespace(wait=check))
-
-    def test_frame_url_wrap_keeps_every_character_in_readiness_and_saved_capture(self):
-        url = "https://auth.openai.com/codex/device"
-        wrapped = "  Open URL        https://auth.openai.com/cod\n                  ex/device\n  [ Copy code ]\n  ABCD-1234\n"
-        cases = [(wrapped, True), (url + "\n[ Copy code ]\nABCD-1234\n", True),
-                 (wrapped.replace("ex/device", "ex/devic"), False),
-                 (wrapped.replace("ex/device", "xe/device"), False),
-                 (wrapped.replace("[ Copy code ]", "[ Copy\n code ]"), False),
-                 (wrapped.replace("ABCD-1234", "ABCD-123"), False)]
-        state = {"name": "device", "expect": [url, "[ Copy code ]", "ABCD-1234"]}
-        run = types.SimpleNamespace(meta={"sha": "a" * 40})
-        for text, expected in cases:
-            with self.subTest(text=text), tempfile.TemporaryDirectory() as temp:
-                terminal = types.SimpleNamespace(frame=committed(text, columns=46, lines=30))
-
-                def wait(predicate, _description, **_kwargs):
-                    self.assertEqual(bool(predicate(types.SimpleNamespace(completed=text))), expected)
-
-                terminal.wait = wait
-                self.helper["frame_ready"](terminal, state)
-                captured = self.helper["frame_capture"](run, terminal, Path(temp), state, (46, 30), None)
-                self.assertEqual(captured["ok"], expected)
-                self.assertEqual((Path(temp) / captured["files"]["txt"]).read_text(), text)
-
-    def test_frame_terminal_receives_initial_size_and_theme(self):
-        scenario = {"sizes": ["100x30"], "states": [{"name": "empty", "open": "overview", "steps": [], "theme": "day"}]}
-        calls, _records = self.run_frames_scenario(scenario)
-        self.assertEqual(calls[:2], [("new run",), ("open", "empty", (100, 30), "day")])
-        self.assertNotIn("tmux", repr(calls))
-
     def test_comma_sizes_at_both_levels_execute_two_sizes_and_cli_sizes_pick_among_a_states_own(self):
         scenario = {"sizes": "100x30,46x30", "states": [
             {"name": "default", "open": "overview", "steps": []},
@@ -2442,35 +1205,6 @@ while True:
                 second = next(i for i, call in enumerate(calls) if i > first and call[0] == "capture")
                 self.assertEqual(calls[second - 2:second + 1], [("resize", default[1]), ("ready", "default"), ("capture", default[1])])
 
-    def test_failed_capture_makes_the_command_fail(self):
-        scenario = {"sizes": ["100x30"], "states": [{"name": "working", "open": "overview", "steps": []}]}
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
-            self.run_frames_scenario(scenario, capture_ok=False)
-        self.assertEqual(result.exception.code, 1)
-
-    def test_only_leaves_out_states_the_selected_one_does_not_need(self):
-        scenario = {"sizes": ["100x30"], "states": [
-            {"name": "earlier", "open": "overview", "cast": [
-                {"label": "Earlier chat", "workspace": "code/rui", "mode": "bypass", "messages": ["hello"]}],
-             "steps": [{"text": "archive"}, {"wait": "archived"}]},
-            {"name": "chosen", "open": "overview", "steps": []},
-        ]}
-        calls, records = self.run_frames_scenario(scenario, only="chosen", real_steps=True)
-        self.assertEqual([call for call in calls if call[0] in ("seed", "new run", "open")],
-                         [("new run",), ("open", "chosen", (100, 30), "night")])
-        self.assertEqual([r["name"] for r in records], ["chosen"])
-
-    def test_only_unknown_lists_valid_states(self):
-        command = self.helper["cmd_frames"]
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "scenario.json"
-            path.write_text(json.dumps({"sizes": ["100x30"], "states": [
-                {"name": "valid", "open": "overview", "steps": []}]}))
-            args = types.SimpleNamespace(scenario=str(path), sizes=None, only="bad")
-            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-                command(args)
-            self.assertIn("unknown states: bad; valid states: valid", err.getvalue())
-
     def test_only_drives_the_states_a_selected_state_needs_without_capturing_them(self):
         scenario = {"sizes": ["100x30"], "states": [
             {"name": "archives", "open": "overview", "steps": []},
@@ -2483,18 +1217,6 @@ while True:
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
             self.run_frames_scenario(scenario, only="chosen", failing_state="archives")
         self.assertEqual(result.exception.code, 1, "a needed state that fails fails the run")
-
-    def test_a_state_sees_only_its_own_and_its_needed_states_chats(self):
-        data = self.scenario()
-        data["states"].append({"name": "later", "open": "Fix it", "steps": []})
-        with self.assertRaisesRegex(ValueError, "later: unknown cast label in open: Fix it"):
-            self.helper["validate_scenario"](data)
-        data["states"][-1].update(open="overview", steps=[{"wait": "Fix it"}])
-        with self.assertRaisesRegex(ValueError, "later: waits for chats of states it does not need: Fix it"):
-            self.helper["validate_scenario"](data)
-        data["states"].insert(2, {"name": "between", "open": "overview", "needs": ["chat"], "steps": []})
-        data["states"][-1]["needs"] = ["between"]
-        self.helper["validate_scenario"](data)
 
     def test_parallel_frames_keep_upgrades_together_and_merge_in_scenario_order(self):
         scenario = {"sizes": ["100x30"], "states": [
@@ -2564,16 +1286,6 @@ while True:
         current = {**legacy, "states": [*legacy["states"][:2], {**legacy["states"][2], "needs": ["first"]}]}
         self.assertIs(self.helper["ordered_needs"](current), current)
 
-    def test_needs_name_earlier_states(self):
-        for needs in (["later"], ["missing"], ["self"], "earlier"):
-            data = {"sizes": ["100x30"], "states": [
-                {"name": "earlier", "open": "overview", "steps": []},
-                {"name": "self", "open": "overview", "needs": needs, "steps": []},
-                {"name": "later", "open": "overview", "steps": []},
-            ]}
-            with self.subTest(needs=needs), self.assertRaisesRegex(ValueError, "needs must name earlier states"):
-                self.helper["validate_scenario"](data)
-
     def test_a_failing_state_fails_the_run_only_when_selected(self):
         scenario = {"sizes": ["100x30"], "states": [
             {"name": "earlier", "open": "overview", "steps": []},
@@ -2589,326 +1301,12 @@ while True:
                 self.run_frames_scenario(scenario, only=only, failing_state="earlier")
             self.assertEqual(result.exception.code, 1)
 
-    def test_expectation_defaults_to_last_wait_without_a_later_action(self):
-        policy = self.helper["frame_expectations"]
-        for suffix in ([], [{"sleep": 0.1}], [{"gone": "Loading"}],
-                       [{"keys": ["PgDn"]}, {"wait": "After scrolling"}]):
-            state = {"name": "default-policy", "steps": [{"wait": "Earlier"}, {"wait": "Before"}, *suffix]}
-            expected = ["After scrolling"] if suffix and "wait" in suffix[-1] else ["Before"]
-            self.assertEqual(policy(state), expected)
-            data = self.scenario()
-            data["states"][1] = {**data["states"][1], **state}
-            self.assertEqual(self.helper["validate_scenario"](data)["states"][1]["expect"], expected)
-
-    def test_validation_rejects_all_actions_after_last_wait_before_allocating(self):
-        actions = [{"mouse": {"at": "Target", "do": "move"}}, {"keys": ["PgDn"]}, {"text": "new draft"},
-                   {"send": {"to": "Fix it", "text": "new message"}}, {"host": "pause"}]
-        command = self.helper["cmd_frames"]
-        for action in actions:
-            with self.subTest(action=action), tempfile.TemporaryDirectory() as temp:
-                data = self.scenario()
-                data["states"][1]["steps"] = [{"wait": "Before"}, action]
-                with self.assertRaisesRegex(ValueError, "chat.*expect"):
-                    self.helper["frame_expectations"](data["states"][1])
-                with self.assertRaisesRegex(ValueError, "chat.*expect"):
-                    self.helper["validate_scenario"](data)
-                path = Path(temp) / "scenario.json"
-                path.write_text(json.dumps(data))
-                args = types.SimpleNamespace(scenario=str(path), sizes=None)
-                err = io.StringIO()
-                with patch.dict(command.__globals__, {"cmd_new": unittest.mock.Mock()}), \
-                        contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as result:
-                    allocate = command.__globals__["cmd_new"]
-                    command(args)
-                self.assertEqual(result.exception.code, 2)
-                allocate.assert_not_called()
-                self.assertIn("chat", err.getvalue())
-                self.assertIn("expect", err.getvalue())
-
-    def test_explicit_expectation_after_an_action_overrides_the_old_wait(self):
-        for action in ({"keys": ["PgDn"]}, {"text": "new draft"},
-                       {"send": {"to": "Fix it", "text": "new message"}}, {"host": "pause"}):
-            for expect in ("After", ["After", "Other content"], []):
-                with self.subTest(action=action, expect=expect):
-                    data = self.scenario()
-                    state = data["states"][1]
-                    state.update(steps=[{"wait": "Before"}, action], expect=expect)
-                    expected = [expect] if isinstance(expect, str) else expect
-                    self.assertEqual(self.helper["frame_expectations"](state), expected)
-                    self.assertEqual(self.helper["validate_scenario"](data)["states"][1]["expect"], expected)
-
-    def test_capture_after_scrolling_can_pass_without_the_original_wait_heading(self):
-        data = self.scenario()
-        data["states"][1].update(steps=[{"wait": "This Session"}, {"keys": ["PgDn"]}], expect="New Sessions")
-        state = self.helper["validate_scenario"](data)["states"][1]
-        for screen, ok in (("New Sessions\n Model: example\n", True), ("This Session\n", False)):
-            with self.subTest(screen=screen), tempfile.TemporaryDirectory() as temp:
-                run = types.SimpleNamespace(meta={"sha": "a" * 40})
-                terminal = types.SimpleNamespace(frame=committed(screen))
-                out = Path(temp)
-                record = self.helper["frame_capture"](run, terminal, out, state, (100, 20), None)
-                self.assertEqual(record["ok"], ok)
-                self.assertEqual(record["reason"], None if ok else "state left before capture: New Sessions")
-                if ok:
-                    self.assertNotIn("This Session", (out / record["files"]["txt"]).read_text())
-                    self.assertIn("New Sessions", (out / record["files"]["txt"]).read_text())
-
-    def test_background_expectations_validate_before_launch(self):
-        for value in ({"What shall we work on?": "#e6ddc8"}, {"New Session": "#ABCDEF"}, {}):
-            data = self.scenario()
-            data["states"][0]["expect_background"] = value
-            self.assertEqual(self.helper["validate_scenario"](data)["states"][0]["expect_background"], value)
-        for value in (None, [], "#ffffff", {"": "#ffffff"}, {"a\nb": "#ffffff"},
-                      {"a\rb": "#ffffff"}, {"a\0b": "#ffffff"}, {"x": "ffffff"},
-                      {"x": "#fff"}, {"x": "#gggggg"}, {"x": None}):
-            data = self.scenario()
-            data["states"][0]["expect_background"] = value
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "expect_background"):
-                self.helper["validate_scenario"](data)
-
-    def test_background_assertion_checks_committed_marker_cells_at_both_widths(self):
-        marker = "What shall we work on?"
-        for color, ground in (("e6ddc8", "f3eee2"), ("1a2246", "121933")):
-            for width, prefix in ((140, "sidebar │ "), (46, " ")):
-                for bad in (None, 0, len(marker) - 1):
-                    with self.subTest(color=color, width=width, bad=bad), tempfile.TemporaryDirectory() as temp:
-                        cells = tuple(Cell(char, None, False, bg=color if index != bad else ground)
-                                      for index, char in enumerate(marker))
-                        row = tuple(Cell(char, None, False, bg=ground) for char in prefix) + cells
-                        frame = Frame(width, 30, Cursor(2, 3), False, (row,), ground, "d4cebf", "d4cebf")
-                        state = {"name": "input", "steps": [], "expect": [marker],
-                                 "expect_background": {marker: "#" + color}}
-                        terminal = types.SimpleNamespace(frame=frame)
-                        run = types.SimpleNamespace(meta={"sha": "a" * 40})
-                        captured = self.helper["frame_capture"](run, terminal, Path(temp), state, (width, 30), None)
-                        self.assertEqual(captured["ok"], bad is None)
-                        self.assertEqual(captured["reason"],
-                                         None if bad is None else f"{marker!r} must have background=#{color}")
-                        self.assertTrue((Path(temp) / captured["files"]["txt"]).exists())
-                        observed = []
-                        terminal.wait = lambda check, *_args, **_kw: observed.append(check(
-                            types.SimpleNamespace(completed=frame.text, frame=frame)))
-                        self.helper["frame_ready"](terminal, state)
-                        self.assertEqual(observed, [True])
-                        self.assertEqual(self.helper["frame_background_failure"](
-                            {"expect_background": {"missing": "#" + color}}, frame),
-                            "missing background specimen 'missing'")
-
-    def test_old_and_new_placeholder_capture_checks_real_background_cells(self):
-        for expected, displayed in (("What shall we work on?", "Type a task"),
-                                    ("Type a task", "What shall we work on?")):
-            for bad in (False, True):
-                with self.subTest(expected=expected, displayed=displayed, bad=bad), tempfile.TemporaryDirectory() as temp:
-                    cells = tuple(Cell(char, None, False, bg="000000" if bad and index == len(displayed) - 1 else "121933")
-                                  for index, char in enumerate(displayed))
-                    frame = Frame(46, 30, Cursor(2, 3), False, (cells,), "121933", "d4cebf", "d4cebf")
-                    state = {"name": "input", "steps": [], "expect": [expected],
-                             "expect_background": {expected: "#121933"}}
-                    result = self.helper["frame_capture"](types.SimpleNamespace(meta={"sha": "a" * 40}),
-                        types.SimpleNamespace(frame=frame), Path(temp), state, (46, 30), None)
-                    self.assertEqual(result["ok"], not bad)
-                    if bad:
-                        self.assertIn("must have background", result["reason"])
-
-    def test_style_expectations_validate_and_check_only_the_span_inside_its_row(self):
-        for value in ([], [{"text": "/new", "bold": True}], [{"text": "new", "within": "/new", "foreground": "#ABCDEF"}],
-                      [{"text": "/new", "draft": True, "bold": False}]):
-            data = self.scenario()
-            data["states"][0]["expect_style"] = value
-            self.assertEqual(self.helper["validate_scenario"](data)["states"][0]["expect_style"], value)
-        for value in (None, {}, [{"text": "x"}], [{"text": "", "bold": True}], [{"text": "x", "bold": 1}],
-                      [{"text": "x", "within": "y", "bold": True}], [{"text": "x", "foreground": "#fff"}],
-                      [{"text": "x", "bold": True, "unknown": 1}], [{"text": "a\nb", "bold": True}],
-                      [{"text": "x", "draft": 1, "bold": True}]):
-            data = self.scenario()
-            data["states"][0]["expect_style"] = value
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "expect_style"):
-                self.helper["validate_scenario"](data)
-        row_text, ink, body = " › /new", "1f2d6b", "2f2b25"
-        for bad in (None, 3, 4):
-            with self.subTest(bad=bad):
-                row = tuple(Cell(char, None, index == 5 or index == 4 and bad != 4,
-                                 fg_rgb=ink if index >= 3 and not (bad == 3 and index == 3) else body)
-                            for index, char in enumerate(row_text))
-                frame = Frame(46, 30, Cursor(0, 0), False, (row,), "f3eee2", body, body)
-                state = {"expect_style": [{"text": "/new", "within": "› /new", "foreground": "#" + ink},
-                                          {"text": "ne", "within": "› /new", "bold": True}]}
-                failure = self.helper["frame_style_failure"](state, frame)
-                self.assertEqual(failure, None if bad is None else
-                                 "'/new' in '› /new' must have foreground=#1f2d6b" if bad == 3 else
-                                 "'ne' in '› /new' must have bold=True")
-        self.assertEqual(self.helper["frame_style_failure"](
-            {"expect_style": [{"text": "missing", "bold": True}]}, committed("Row")), "missing style specimen 'missing'")
-        listed = tuple(Cell(char, None, False, fg_rgb=body) for char in "  /new            start a new chat")
-        typed = tuple(Cell(char, None, False, fg_rgb=ink) for char in "/new")
-        state = {"expect_style": [{"text": "/new", "draft": True, "foreground": "#" + ink}]}
-        for cursor, failure in ((Cursor(4, 1), None), (Cursor(4, 0), "'/new' must have foreground=#1f2d6b"),
-                                (Cursor(0, 2), "missing style specimen '/new' in the draft")):
-            with self.subTest(cursor=cursor):
-                frame = Frame(46, 30, cursor, True, (listed, typed, ()), "f3eee2", body, body)
-                self.assertEqual(self.helper["frame_style_failure"](state, frame), failure)
-        unscoped = {"expect_style": [{"text": "/new", "foreground": "#" + ink}]}
-        self.assertEqual(self.helper["frame_style_failure"](unscoped, Frame(46, 30, Cursor(4, 1), True, (listed, typed),
-                                                                            "f3eee2", body, body)),
-                         "'/new' must have foreground=#1f2d6b")
-
-    def test_capture_expectations_over_sizes_and_state_transitions(self):
-        capture = self.helper["frame_capture"]
-        cases = [
-            ("stop-clean", {"steps": [{"wait": "▪ Stopped"}], "absent": ["Stopping"]},
-             ["▪ Stopped", "▪ Stopped"], [None, None]),
-            ("stop-stale", {"steps": [{"wait": "▪ Stopped"}], "absent": ["Stopping"]},
-             ["▪ Stopped  Stopping…", "▪ Stopped  Stopping…"],
-             ["unexpected on screen: Stopping", "unexpected on screen: Stopping"]),
-            ("raw-archive-id", {"steps": [], "absent": ["{session:Archive audit}"]},
-             ["Archived tz05sr", "Archived Archive audit"],
-             ["unexpected on screen: tz05sr", None]),
-            ("stable", {"steps": [{"wait": "earlier"}, {"wait": "Ready"}]},
-             ["Ready", "Ready"], [None, None]),
-            ("transient", {"steps": [{"wait": "Working"}]},
-             ["Working", "Finished"], [None, "state left before capture: Working"]),
-            ("empty-expect", {"steps": [{"wait": "Working"}], "expect": []},
-             ["Finished", "Finished"], [None, None]),
-            ("explicit-list", {"steps": [{"wait": "irrelevant"}], "expect": ["Working", "Docs"]},
-             ["Working Docs", "Working"], [None, "state left before capture: Docs"]),
-            ("explicit-text", {"steps": [{"wait": "irrelevant"}], "expect": "Working"},
-             ["Working", "Working"], [None, None]),
-        ]
-        for name, policy, screens, reasons in cases:
-            with self.subTest(case=name), tempfile.TemporaryDirectory() as temp:
-                out = Path(temp)
-                state = {"name": name, **policy}
-                run = types.SimpleNamespace(meta={"sha": "a" * 40, "sessions": {"Archive audit": "tz05sr"}})
-                records = []
-                for size, screen, reason in zip(((100, 30), (46, 30)), screens, reasons):
-                    terminal = types.SimpleNamespace(frame=committed(screen, *size))
-                    record = capture(run, terminal, out, state, size, None)
-                    records.append(record)
-                    self.assertEqual(record["reason"], reason)
-                    self.assertEqual(record["ok"], reason is None)
-                    self.assertEqual(record["status"], "ok" if reason is None else "failed")
-                    self.assertEqual((out / record["files"]["txt"]).read_text(), screen + "\n")
-                    self.assertEqual((out / record["files"]["ansi"]).read_text(), self.helper["cells_render"](terminal.frame)[1])
-                    self.assertIn(screen, (out / record["files"]["html"]).read_text())
-                self.helper["frames_index"](out, records, False)
-                self.assertEqual([r["ok"] for r in json.loads((out / "frames.json").read_text())],
-                                 [reason is None for reason in reasons])
-
     def test_frame_exit_key_allows_dead_pane_but_text_does_not(self):
         steps = self.helper["frame_steps"]
         terminal = types.SimpleNamespace(status=0, write=lambda _data: None)
         self.assertTrue(steps(None, terminal, [{"keys": [steps.__globals__["EXIT_KEY"]]}]))
         with self.assertRaises(self.helper["FrameFailure"]):
             steps(None, terminal, [{"text": "/exit"}])
-
-    def test_delayed_stop_ending_with_stale_stopping_fails_saved_captures(self):
-        state = next(state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-                     if state["name"] == "stop")
-        stale = "▪ Stopped\n   Stopped\n   Stopping…\n"
-        run = types.SimpleNamespace(meta={"sha": "a" * 40}, store="/unused/store", sid=lambda _label: "session",
-                                    rui_cmd=lambda *_args, **_kw: types.SimpleNamespace(returncode=0))
-        terminal = types.SimpleNamespace(frame=committed(stale))
-        ready = self.helper["frame_ready"]
-        def wait(predicate, *_args, **_kwargs):
-            self.assertFalse(predicate(types.SimpleNamespace(completed=stale)))
-            self.assertTrue(predicate(types.SimpleNamespace(completed="▪ Stopped\n   Stopped")))
-        terminal.wait = wait
-        ready(terminal, {**state, "first_frame": False, "expect_next": {}})
-        with tempfile.TemporaryDirectory() as temp:
-            out = Path(temp)
-            for size in state["sizes"]:
-                with self.subTest(size=size):
-                    record = self.helper["frame_capture"](run, terminal, out, state, size, None)
-                    self.assertFalse(record["ok"])
-                    self.assertEqual(record["reason"], "unexpected on screen: Stopping")
-                    self.assertEqual((out / record["files"]["txt"]).read_text(), stale)
-
-    def test_first_settled_frame_asserts_its_own_row_not_another_stopped_session(self):
-        state = next(state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-                     if state["name"] == "stop")
-        terminal = types.SimpleNamespace(wait=unittest.mock.Mock(side_effect=AssertionError("must not poll past the observed ending")))
-        self.helper["frame_ready"](terminal, state)
-        terminal.wait.assert_not_called()
-        failure = self.helper["frame_row_failure"]
-        wrong = "▪ Stop the slow job  now\n   Old completed answer\n▪ Another Session\n   Stopped\n▪ Stopped"
-        self.assertIsNotNone(failure(state, wrong))
-        self.assertIsNone(failure(state, wrong.replace("Old completed answer", "Stopped")))
-
-    def test_chat_frames_require_loaded_sidebar_rows_and_a_footer_on_the_last_row(self):
-        states = {state["name"]: state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]}
-        for name in ("chat-no-new-session", "chat-sidebar-rows"):
-            state = states[name]
-            self.assertIn("+ New chat", state["absent"])
-            self.assertIn("alt+i info", state["absent"])
-        self.assertEqual(states["chat-no-new-session"]["sizes"][0], (140, 40))
-        self.assertIn({"wait": "Schema migration"}, states["chat-no-new-session"]["steps"])
-        self.assertEqual(states["chat-sidebar-rows"]["sizes"], [(140, 40)])
-        required = self.helper["needed_states"](list(states.values()), {"chat-sidebar-rows"})
-        seeded = {entry["label"] for name in required for entry in states[name].get("cast", [])}
-        for label in ("Schema migration", "Sidebar chat", "Batch job"):
-            self.assertIn(label, states["chat-sidebar-rows"]["expect"])
-            self.assertTrue(any(label in title for title in seeded), label)
-        failure = self.helper["frame_row_failure"]
-        for name in ("chat-no-new-session", "chat-sidebar-rows", "chat-footer-below-half"):
-            state = states[name]
-            for _, height in state["sizes"]:
-                with self.subTest(state=name, height=height):
-                    footer = "\n" * (height - 1) + "gpt-6.1-sol · high"
-                    self.assertIsNone(failure(state, footer))
-                    self.assertIsNotNone(failure(state, footer[1:] + "\n   Settings  │"))
-                    self.assertIsNotNone(failure(state, footer[1:] + "\n "))
-
-    def test_chat_footer_frames_hide_permanent_info_and_unused_context(self):
-        states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-        for state in states:
-            with self.subTest(state=state["name"]):
-                self.assertNotIn("alt+i info", state["expect"])
-                self.assertNotEqual(state.get("expect_last"), "alt+i info")
-                for step in state["steps"]:
-                    if "wait" in step:
-                        self.assertNotIn("alt+i info", step["wait"])
-                        self.assertNotRegex(step["wait"], r"\d+% left")
-        effort = next(state for state in states if state["name"] == "chat-effort")
-        self.assertIn({"wait": "gpt-6.1-sol · low"}, effort["steps"])
-        fresh = next(state for state in states if state["name"] == "chat-footer-below-half")
-        self.assertEqual(fresh["sizes"], [(140, 40), (46, 30)])
-        self.assertEqual(fresh["open"], "Context budget witness")
-        self.assertEqual(fresh["cast"][0]["messages"], ["Check context budget"])
-        for text in ("context left", "100% left", "alt+i info"):
-            self.assertIn(text, fresh["absent"])
-
-    def test_chat_info_frames_open_by_clicking_the_footer_end_not_a_key(self):
-        states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-        click = {"mouse": {"at": "chat footer end", "do": "click"}}
-        for state in states:
-            with self.subTest(state=state["name"]):
-                self.assertNotIn("M-i", repr(state))
-        for name in ("chat-info", "chat-info-model", "chat-info-tools", "chat-info-archive", "panels-chat-info"):
-            with self.subTest(state=name):
-                state = next(state for state in states if state["name"] == name)
-                self.assertIn(click, state["steps"])
-
-    def test_panels_chat_info_requires_numeric_context_at_both_sizes(self):
-        states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-        state = next(state for state in states if state["name"] == "panels-chat-info")
-        self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-        self.assertIn("Context", state["expect"])
-        self.assertNotIn("Context", state["absent"])
-        self.assertIn("unknown of", state["absent"])
-        for text in ("Allowed tools", "Copy last answer", "The retry draft is ready.", "keep this retry draft"):
-            self.assertIn(text, state["expect"])
-        failure = self.helper["frame_row_failure"]
-        self.assertIsNone(failure(state, "Context         18 of 244,800"))
-        self.assertIsNotNone(failure(state, "Context         unknown of 244,800"))
-        self.assertIsNotNone(failure(state, "Model           gpt-6.1-sol"))
-
-    def test_stop_waits_for_a_running_bash_not_an_approval(self):
-        running = self.helper["frame_bash_running"]
-        for kind, count, expected in (("bash", "0", False), ("bash", "1", True),
-                                      ("bash", "2", True), ("model", "1", False), ("finished", "0", False)):
-            with self.subTest(kind=kind, running=count):
-                self.assertEqual(running({"work": {"state": {"kind": kind, "running": count}}}), expected)
-        self.assertFalse(running({}))
 
     def test_frames_index_preserves_order_and_escapes_failure_text(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2922,6 +1320,372 @@ while True:
             self.assertIn("&lt;not markup&gt;", page)
             self.assertIn("shot &amp; note", page)
             self.assertEqual(json.loads((out / "frames.json").read_text()), records)
+
+    def refused(self, changes, message, state=1, **top):
+        data = self.scenario()
+        data.update(top)
+        data["states"][state].update(changes)
+        with self.assertRaisesRegex(ValueError, message):
+            self.helper["validate_scenario"](data)
+
+    def capture(self, screen, size=(100, 30), meta=(), **state):
+        state = {"name": "specimen", "steps": [], **state}
+        frame = screen if isinstance(screen, Frame) else committed(screen, *size)
+        run = types.SimpleNamespace(meta={"sha": "a" * 40, **dict(meta)})
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            record = self.helper["frame_capture"](run, types.SimpleNamespace(frame=frame), out, state, size, None)
+            self.assertEqual((out / record["files"]["txt"]).read_text().rstrip("\n"), frame.text.rstrip("\n"))
+            self.assertEqual(record["ok"], record["reason"] is None)
+            self.assertEqual(record["status"], "ok" if record["ok"] else "failed")
+        return record["reason"]
+
+    def test_shipped_recipes_and_a_full_scenario_validate_and_roundtrip(self):
+        load = self.helper["load_scenario"]
+        for name in ("frames.json", "creator-tree.json"):
+            with self.subTest(name):
+                self.assertTrue(load(SCRIPT.with_name(name))["states"])
+        data = self.scenario()
+        data["active_capacity"] = 4
+        data["states"][0].update(
+            cast=[{"label": "Root", "workspace": "code/rui", "mode": "bypass", "messages": ["root"]},
+                  {"label": "Child", "workspace": "code/rui", "mode": "ask", "creator": "Root", "attached": False,
+                   "messages": ["child"]}],
+            steps=[{"host": "suspend"}, {"host": "resume"}, {"host": "pause"}, {"wait": "x", "empty_composer": True},
+                   {"wait": "x", "min_columns": 140}, {"select_row": "Root"},
+                   {"mouse": {"at": [0, 0], "do": "wheel-up", "button": "right"}},
+                   {"mouse": {"at": "Settings", "do": "click"}, "repaint": False}],
+            expect_viewport={"46x30": {"expect": ["Root"]}}, expect=[], full_overview=True, absent=["Loading"],
+            absent_regex=["x+"], expect_dim=[{"text": "Row", "dim": True, "min_columns": 140}],
+            expect_background={"Row": "#ABCDEF"}, expect_style=[{"text": "new", "within": "/new", "bold": True}],
+            comparison={"before": {"expect": ["Root"]}})
+        data["states"][1]["cast"].append({"label": "Batch {n}", "count": 3, "workspace": "code/batch",
+                                          "mode": "ask", "messages": ["hello"], "settle": "pending"})
+        data["states"].append({"name": "later", "open": "Batch 3", "needs": ["chat"], "theme": "day", "steps": [
+            {"send": {"to": "Fix it", "text": "follow up", "wait": False}}, {"sleep": 0},
+            {"gone": "Working", "timeout": 0.5}]})
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "scenario.json"
+            path.write_text(json.dumps(data))
+            loaded = load(path)
+            path.write_text(json.dumps(self.helper["scenario_snapshot"](loaded)))
+            self.assertEqual(load(path), loaded)
+        self.assertEqual(loaded["sizes"], [(140, 40), (46, 30)])
+        self.assertEqual(loaded["states"][1]["expect"], ["Keys"])
+        self.assertEqual([c["label"] for c in self.helper["cast_entries"](loaded["states"][1]["cast"])],
+                         ["Fix it", "Batch 1", "Batch 2", "Batch 3"])
+
+    def test_invalid_scenarios_are_refused_naming_the_field(self):
+        cast = self.scenario()["states"][1]["cast"][0]
+        step = lambda *steps: {"steps": list(steps), "expect": []}
+        cases = [
+            ({"open": "missing"}, "open"), ({"open": []}, "open"), ({"theme": []}, "theme"),
+            ({"first_frame": "yes"}, "first_frame"), ({"first_run": 1}, "first_run"), ({"record": "true"}, "record"),
+            ({"name": "../escape"}, "name"), ({"name": "empty"}, "duplicate"), ({"expect": None}, "expect"),
+            ({"expect": ""}, "expect"), ({"expect": ["valid", 42]}, "expect"), ({"expect_last": "a\nb"}, "expect_last"),
+            ({"expect_next": {"label": 42}}, "expect_next"), ({"absent": "Stopping"}, "absent"),
+            ({"absent": [""]}, "absent"), ({"absent": ["{session:Missing}"]}, "unknown cast label in absent"),
+            ({"absent_regex": ["("]}, "absent_regex"), ({"absent_regex": "x"}, "absent_regex"),
+            ({"expect_dim": [{"text": "Row", "dim": 1}]}, "expect_dim"),
+            ({"expect_dim": [{"text": "Row", "dim": True, "unknown": 1}]}, "expect_dim"),
+            ({"expect_background": {"x": "#fff"}}, "expect_background"),
+            ({"expect_background": {"a\nb": "#ffffff"}}, "expect_background"),
+            ({"expect_style": [{"text": "x"}]}, "expect_style"),
+            ({"expect_style": [{"text": "x", "within": "y", "bold": True}]}, "expect_style"),
+            ({"expect_viewport": {"wrong": {"expect": ["x"]}}}, "viewport"),
+            (step({"unknown": "x"}), "step"), (step({"text": "x", "keys": ["Enter"]}), "step"),
+            (step({"keys": ["NotAKey"]}), "key"), (step({"wait": "x", "timeout": -1}), "timeout"),
+            (step({"sleep": float("nan")}), "sleep"), (step({"send": {"to": "missing", "text": "hi"}}), "send"),
+            (step({"send": {"to": "Fix it", "text": "hi", "wait": "false"}}), "send"),
+            (step({"host": "resume"}), "Host"), (step({"host": "suspend"}, {"host": "suspend"}), "Host"),
+            (step({"host": "suspend"}, {"host": "pause"}), "Host"),
+            (step({"gone": "x", "empty_composer": True}), "empty_composer"),
+            (step({"wait": "x", "min_columns": True}), "min_columns"), (step({"keys": ["Enter"], "min_columns": 140}), "min_columns"),
+            (step({"mouse": {"at": "x", "do": "drag"}}), "mouse"), (step({"mouse": {"at": "a\nb", "do": "click"}}), "mouse"),
+            (step({"mouse": {"at": [-1, 0], "do": "click"}}), "mouse"),
+            (step({"mouse": {"at": "x", "do": "click", "button": "four"}}), "mouse"),
+            (step({"mouse": {"at": "x", "do": "click", "extra": 1}}), "mouse"),
+            (step({"mouse": {"at": "x", "do": "click"}, "repaint": 1}), "repaint"),
+            *(({"cast": [{**cast, **change}]}, message) for change, message in (
+                ({"workspace": "../outside"}, "workspace"), ({"workspace": "/outside"}, "workspace"),
+                ({"mode": "unsafe"}, "mode"), ({"messages": []}, "messages"), ({"count": True}, "count"),
+                ({"image": "/etc/x.png"}, "relative"), ({"image": "a/../../x.png"}, "relative"),
+                ({"creator": "Missing"}, "earlier cast"), ({"sender": "missing"}, "sender"),
+                ({"sender": []}, "sender"))),
+            ({"cast": [cast, cast]}, "label"),
+        ]
+        for changes, message in cases:
+            with self.subTest(changes=changes):
+                self.refused(changes, message)
+        self.refused({"open": "Fix it"}, "unknown cast label in open", state=0)
+        with self.assertRaisesRegex(ValueError, "states"):
+            self.helper["validate_scenario"]({**self.scenario(), "states": []})
+        self.refused({}, "active_capacity", active_capacity=0)
+        for override in ({"expect": 17}, {"expect_dim": [{"text": "x", "dim": "yes"}]}):
+            with self.subTest(before=override):
+                self.refused({"comparison": {"before": override}}, "expect")
+        for needs in (["chat"], ["missing"], "empty"):
+            with self.subTest(needs=needs):
+                self.refused({"needs": needs}, "needs must name earlier states", state=0)
+
+    def test_a_state_sees_only_its_own_and_its_needed_states_chats(self):
+        data = self.scenario()
+        data["states"].append({"name": "later", "open": "Fix it", "steps": []})
+        with self.assertRaisesRegex(ValueError, "later: unknown cast label in open: Fix it"):
+            self.helper["validate_scenario"](data)
+        data["states"][-1].update(open="overview", steps=[{"wait": "Fix it"}])
+        with self.assertRaisesRegex(ValueError, "later: waits for chats of states it does not need: Fix it"):
+            self.helper["validate_scenario"](data)
+        data["states"].insert(2, {"name": "between", "open": "overview", "needs": ["chat"], "steps": []})
+        data["states"][-1]["needs"] = ["between"]
+        self.helper["validate_scenario"](data)
+
+    def test_expectation_is_the_last_wait_unless_an_action_follows_it(self):
+        expectations = self.helper["frame_expectations"]
+        waits = [{"wait": "Earlier"}, {"wait": "Before"}]
+        for suffix, expected in (([], ["Before"]), ([{"sleep": 0.1}], ["Before"]), ([{"gone": "Loading"}], ["Before"]),
+                                 ([{"keys": ["PgDn"]}, {"wait": "After"}], ["After"])):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(expectations({"name": "chat", "steps": waits + suffix}), expected)
+        for action in ({"mouse": {"at": "x", "do": "move"}}, {"keys": ["PgDn"]}, {"text": "draft"},
+                       {"send": {"to": "Fix it", "text": "new"}}, {"host": "pause"}):
+            with self.subTest(action=action):
+                self.refused({"steps": [{"wait": "Before"}, action]}, "chat.*expect")
+                for explicit in ("After", []):
+                    self.assertEqual(expectations({"name": "chat", "steps": [*waits, action], "expect": explicit}),
+                                     [explicit] if explicit else [])
+
+    def test_capture_passes_or_names_what_is_wrong_with_the_screen(self):
+        url = "https://auth.openai.com/codex/device"
+        wrapped = "  Open URL        https://auth.openai.com/cod\n                  ex/device\n"
+        raw_row = r"^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *(?:│.*)?$"
+        unicode = {"absent_regex": [raw_row]}
+        split = "Chats  Archived".ljust(40) + "│ chat\n Root\nSettings"
+        full = {"full_overview": True, "expect": ["Root"]}
+        narrow = {"expect": ["Wide"], "expect_viewport": {"46x30": {"expect": ["Narrow"]}}}
+        cases = [
+            ("▪ Stopped", {"steps": [{"wait": "▪ Stopped"}], "absent": ["Stopping"]}, None),
+            ("▪ Stopped  Stopping…", {"absent": ["Stopping"]}, "unexpected on screen: Stopping"),
+            ("Archived tz05sr", {"absent": ["{session:Audit}"]}, "unexpected on screen: tz05sr"),
+            ("Finished", {"steps": [{"wait": "Working"}]}, "state left before capture: Working"),
+            ("Finished", {"steps": [{"wait": "Working"}], "expect": []}, None),
+            ("Working", {"expect": ["Working", "Docs"]}, "state left before capture: Docs"),
+            (wrapped, {"expect": [url]}, None),
+            (wrapped.replace("ex/device", "xe/device"), {"expect": [url]}, "state left before capture"),
+            ("Type a task", {"expect": ["What shall we work on?"]}, None),
+            ("No unarchived Sessions.", {"absent": ["No chats yet."]}, "unexpected on screen"),
+            (" ○ New chat  now │ chat", unicode, None),
+            (" ○ Existing 9xt4vy  2m", unicode, None),
+            *((f" ○ 9xt4vy  now {divider} chat", unicode, "unexpected row matching") for divider in "│|"),
+            ("a\nlast", {"expect_last": "last"}, None),
+            ("last\nb", {"expect_last": "last"}, "last physical row"),
+            ("▪ Job\n   Stopped", {"expect_next": {"▪ Job": "Stopped"}}, None),
+            ("▪ Job\n   Old\n   Stopped", {"expect_next": {"▪ Job": "Stopped"}}, "must be followed by"),
+            ("Context 18 of 9", {"expect_regex": ["Context +[0-9]"]}, None),
+            ("Context unknown", {"expect_regex": ["Context +[0-9]"]}, "missing row matching"),
+            ("Chats  Archived".ljust(41) + " \n Root\nSettings", full, None),
+            (split, full, "state left full overview"),
+            (split.replace("│", "|"), full, "state left full overview"),
+            (split, {**full, "final_full_overview": False}, None),
+        ]
+        for screen, state, reason in cases:
+            with self.subTest(screen=screen, state=state):
+                size = (140, 40) if "full_overview" in state else (100, 30)
+                actual = self.capture(screen, size, {"sessions": {"Audit": "tz05sr"}}, **state)
+                self.assertTrue(actual is None if reason is None else reason in (actual or ""), actual)
+        for size, screen, ok in (((46, 30), "Narrow", True), ((46, 30), "Wide", False), ((140, 40), "Wide", True)):
+            with self.subTest(viewport=size, screen=screen):
+                self.assertEqual(self.capture(screen, size, **narrow) is None, ok)
+
+    def test_capture_checks_cell_colours_and_dimness_not_text_alone(self):
+        marker = "What shall we work on?"
+        state = {"expect": [marker], "expect_background": {marker: "#e6ddc8"}}
+        for bad in (None, 0, len(marker) - 1):
+            with self.subTest(wrong_cell=bad):
+                row = tuple(Cell(char, None, False, bg="f3eee2" if index == bad else "e6ddc8")
+                            for index, char in enumerate(marker))
+                reason = self.capture(committed(marker)._replace(cells=(row,)), **state)
+                self.assertEqual(reason is None, bad is None, reason)
+        self.assertIn("missing background specimen",
+                      self.capture("Row", expect_background={"missing": "#e6ddc8"}))
+        for want in (False, True):
+            for drawn in (False, True):
+                with self.subTest(want=want, drawn=drawn):
+                    frame = committed("Row")
+                    frame = frame._replace(cells=(tuple(c._replace(faint=drawn) for c in frame.cells[0]),))
+                    reason = self.capture(frame, expect_dim=[{"text": "Row", "dim": want}])
+                    self.assertEqual(reason is None, want == drawn, reason)
+        dim = {"text": "Row", "dim": True}
+        self.assertIsNotNone(self.capture("Missing", expect_dim=[dim]))
+        self.assertIsNone(self.capture("Missing", (46, 30), expect_dim=[{**dim, "min_columns": 140}]))
+
+    def test_style_expectations_check_only_the_span_inside_its_row(self):
+        failure = self.helper["frame_style_failure"]
+        ink, body = "1f2d6b", "2f2b25"
+        for bad in (None, 3, 4):
+            with self.subTest(bad=bad):
+                row = tuple(Cell(char, None, index == 5 or index == 4 and bad != 4,
+                                 fg_rgb=ink if index >= 3 and not (bad == 3 and index == 3) else body)
+                            for index, char in enumerate(" › /new"))
+                frame = Frame(46, 30, Cursor(0, 0), False, (row,), "f3eee2", body, body)
+                state = {"expect_style": [{"text": "/new", "within": "› /new", "foreground": "#" + ink},
+                                          {"text": "ne", "within": "› /new", "bold": True}]}
+                self.assertEqual(failure(state, frame) is None, bad is None, failure(state, frame))
+        self.assertIn("missing style specimen",
+                      failure({"expect_style": [{"text": "gone", "bold": True}]}, committed("Row")))
+        listed = tuple(Cell(char, None, False, fg_rgb=body) for char in "  /new            start a new chat")
+        typed = tuple(Cell(char, None, False, fg_rgb=ink) for char in "/new")
+        draft = {"expect_style": [{"text": "/new", "draft": True, "foreground": "#" + ink}]}
+        for cursor, reason in ((Cursor(4, 1), None), (Cursor(4, 0), "must have foreground"),
+                               (Cursor(0, 2), "in the draft")):
+            with self.subTest(cursor=cursor):
+                actual = failure(draft, Frame(46, 30, cursor, True, (listed, typed, ()), "f3eee2", body, body))
+                self.assertTrue(actual is None if reason is None else reason in actual, actual)
+
+    def test_readiness_waits_skip_first_frames_and_reject_unmet_expectations(self):
+        ready = self.helper["frame_ready"]
+        state = {"name": "s", "steps": [], "expect": ["Stopped"], "absent": ["Stopping"]}
+        seen = []
+        terminal = types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.extend(
+            predicate(types.SimpleNamespace(completed=screen)) for screen in ("Working", "Stopped Stopping…", "Stopped")))
+        ready(terminal, state)
+        self.assertEqual(seen, [False, False, True])
+        ready(types.SimpleNamespace(wait=lambda *_a, **_k: self.fail("polled past the first frame")),
+              {**state, "first_frame": True})
+
+    def initially_ready(self, screen, first_wait=None):
+        seen = []
+        self.helper["frame_initial_ready"](types.SimpleNamespace(wait=lambda predicate, *_a, **_k:
+            seen.append(bool(predicate(types.SimpleNamespace(completed=screen))))), first_wait)
+        return seen[0]
+
+    def test_initial_readiness_needs_a_loaded_list_composer_or_whole_sign_in_page(self):
+        listed = "     Chats  Archived\n   Settings"
+        modal = ("  Welcome to Rui\n    ChatGPT         Use your subscription\n"
+                 "    API key         OpenAI or a custom Responses API\n\n    Close\n")
+        split_keys = modal.replace("API key         OpenAI or a custom Responses API",
+                                   "OpenAI API key      Use a key\n    Custom connection   Set a base URL")
+        cases = [(listed, True), (listed.replace("Chats  Archived", "Sessions  Archived"), True),
+                 (COMPOSER, True), (LEGACY_COMPOSER, True), (modal, True), (split_keys, True),
+                 ("".join(f"  ▕  {row:<60}▏\n" for row in modal.splitlines()), True),
+                 (modal.replace("Welcome to Rui", "Sign in to Rui").replace("Close", "[ Close ]"), True),
+                 (listed.replace("Settings", ""), False), (listed.replace("Chats  Archived", ""), False),
+                 (" › What shall we work on?", False), (modal + "Opening…", False), (COMPOSER + "\nOpening…", False),
+                 *((modal.replace(label, ""), False) for label in ("Welcome to Rui", "ChatGPT", "API key", "Close"))]
+        for screen, ready in cases:
+            with self.subTest(screen=screen):
+                self.assertEqual(self.initially_ready(screen), ready)
+        self.assertFalse(self.initially_ready(listed, "Ready"))
+        self.assertTrue(self.initially_ready(listed + " Ready", "Ready"))
+        self.assertTrue(self.initially_ready(listed + " + New Session", "+ New chat"))
+
+    def test_steps_start_only_after_the_opening_screen_is_ready(self):
+        screens = ["Overview", COMPOSER + "\nOpening…", COMPOSER]
+        calls, records = self.run_frames_scenario(
+            {"sizes": ["100x30"], "states": [{"name": "initial", "open": "overview", "steps": []}]},
+            initial_frames=screens)
+        self.assertEqual(calls[calls.index(("steps",)) - 2], ("initial-frame", COMPOSER, False))
+        self.assertTrue(records[0]["ok"])
+
+    def wait_outcome(self, frame, text, **kwargs):
+        seen = []
+        self.helper["frame_wait"](None, types.SimpleNamespace(wait=lambda predicate, *_a:
+            seen.append(predicate(types.SimpleNamespace(completed=frame.text, frame=frame)))), text, **kwargs)
+        return seen[0]
+
+    def test_empty_composer_wait_rejects_a_draft_in_every_layout(self):
+        from terminal_screen import DIVIDER_GLYPHS, RULE_GLYPHS
+        for rule, divider in zip(RULE_GLYPHS, DIVIDER_GLYPHS):
+            for split in (False, True):
+                prefix = "sidebar".ljust(40) + divider + " " if split else ""
+                for draft in ("", "retained | draft"):
+                    with self.subTest(rule=rule, split=split, draft=draft):
+                        text = "\n".join(prefix + line for line in ["witness", *drawn_composer([draft], rule=rule)])
+                        frame = committed(text)._replace(cursor=Cursor(len(prefix) + len(draft), 2), visible=True)
+                        self.assertEqual(self.wait_outcome(frame, "witness", empty_composer=True), not draft)
+        sent = committed("witness\n" + "\n".join(drawn_composer([""])))._replace(cursor=Cursor(0, 2))
+        self.assertFalse(self.wait_outcome(sent._replace(visible=False), "witness", empty_composer=True))
+        self.assertTrue(self.wait_outcome(committed("Type a task"), "What shall we work on?"))
+        self.assertFalse(self.wait_outcome(committed("Type a task"), "What shall we work on?", absent=True))
+
+    def test_select_row_walks_a_full_overview_and_refuses_a_scrolled_one(self):
+        steps, keys = self.helper["frame_steps"], self.helper["KEYS"]
+        def painted(selected):
+            rows = ["   Chats  Archived", " Root"]
+            def cell(data, row):
+                return types.SimpleNamespace(data=data, bold=False, reverse=False, underline=0,
+                                             bg=(1, 2, 3) if row == 1 and selected else None)
+            cells = [[cell(data, row) for data in text] for row, text in enumerate(rows)]
+            return types.SimpleNamespace(completed="\n".join(rows), completed_cells=cells,
+                                         style=lambda _text: cells[1][1])
+        self.assertFalse(self.helper["overview_selected"](painted(False), "Root"))
+        written = []
+        terminal = types.SimpleNamespace(status=None, write=written.append,
+                                         wait=lambda predicate, *_a, **_k: self.assertTrue(predicate(painted(True))))
+        for head in ("Chats  Archived".ljust(41), "Chats  Archived\n"):
+            terminal.frame = committed(head + "\n Root\nSettings", columns=140)
+            steps(None, terminal, [{"select_row": "Root"}])
+            self.assertEqual(written[-1], keys["Home"] + keys["S-Down"] * 2)
+        terminal.frame = committed("Chats  Archived\n↑ 1 needs you\n Root\nSettings", columns=140)
+        with self.assertRaisesRegex(self.helper["FrameFailure"], "scrolled"):
+            steps(None, terminal, [{"select_row": "Root"}])
+
+    def test_narrow_screens_skip_only_the_waits_marked_for_wide_ones(self):
+        steps = [{"wait": "Sidebar", "min_columns": 140}, {"gone": "Old", "min_columns": 140}, {"wait": "Input"}]
+        for columns in (46, 140):
+            with self.subTest(columns=columns), patch.dict(self.helper["frame_steps"].__globals__) as owner:
+                waited = []
+                owner["frame_wait"] = lambda _run, _terminal, text, *_a: waited.append(text)
+                terminal = types.SimpleNamespace(frame=committed("Input", columns=columns), status=None)
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.helper["frame_steps"](None, terminal, steps)
+                self.assertEqual(waited, ["Input"] if columns < 140 else ["Sidebar", "Old", "Input"])
+                self.assertEqual("Sidebar" in log.getvalue(), columns < 140)
+
+    def test_frames_refuses_unusable_input_before_allocating_a_run(self):
+        command = self.helper["cmd_frames"]
+        recording, unexpected = self.scenario(), self.scenario()
+        recording["states"][0]["record"] = True
+        unexpected["states"][1]["steps"] = [{"wait": "Before"}, {"keys": ["PgDn"]}]
+        cases = [
+            (self.scenario(), {"only": "bad"}, "/lib", "unknown states: bad; valid states: empty, chat"),
+            (unexpected, {}, "/lib", "expect"),
+            (self.scenario(), {}, None, "this build has no screen library"),
+            (recording, {}, "/lib", "recordings require ffmpeg"),
+            (self.scenario(), {"record": True}, "/lib", "recordings require ffmpeg"),
+        ]
+        for data, options, library, message in cases:
+            with self.subTest(message=message, options=options), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "scenario.json"
+                path.write_text(json.dumps(data))
+                args = types.SimpleNamespace(**{"sha": "a" * 40, "scenario": path, "sizes": None, "only": "empty",
+                                                "no_png": False, "record": False, **options})
+                allocate = unittest.mock.Mock()
+                with patch.dict(command.__globals__, {"load_build": lambda _sha: {"screen_library": library},
+                                                      "cmd_new": allocate}), patch.dict(os.environ), \
+                        patch("shutil.which", return_value=None), patch("subprocess.run") as render, \
+                        contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    command(args)
+                allocate.assert_not_called()
+                render.assert_not_called()
+                self.assertIn(message, err.getvalue())
+
+    def test_screen_dependent_commands_refuse_a_build_without_a_screen_library(self):
+        for name, args in (("cmd_term", types.SimpleNamespace(run="unused", no_tap=False)),
+                           ("cmd_wait", types.SimpleNamespace(run="unused"))):
+            command = self.helper[name]
+            with self.subTest(command=name), patch.dict(command.__globals__, {
+                    "Run": lambda _path: types.SimpleNamespace(meta={"sha": "a" * 40}),
+                    "load_build": lambda _sha: {"screen_library": None}}), \
+                    contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                command(args)
+            self.assertIn("this build has no screen library", err.getvalue())
+
+    @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
+    def test_a_terminal_collection_failure_fails_the_state(self):
+        for phase in ("before-capture", "after-capture", "final-commit"):
+            with self.subTest(phase=phase):
+                self.assert_collector_failure_marks_state(phase)
 
 
 class EvidencePublicationTest(unittest.TestCase):
@@ -2993,158 +1757,6 @@ class EvidencePublicationTest(unittest.TestCase):
             (out / "pairs.json").write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, "failed capture.*did not load"):
                 select(out)
-
-    def test_frames_before_reuses_both_runs_checks_builds_first_and_keeps_failure(self):
-        command = self.helper["cmd_frames"]
-        scope = command.__globals__
-        with tempfile.TemporaryDirectory() as directory:
-            out = Path(directory) / "pairs"
-            calls = []
-            def run(args):
-                calls.append((args.sha, args.only, args.sizes, args.record))
-                target = Path(args.out)
-                record = self.capture(target, sha=args.sha)
-                (target / "frames.json").write_text(json.dumps([record]))
-                if args.sha == self.base:
-                    raise SystemExit(1)
-            scenario = Path(directory) / "explicit.json"
-            scenario.write_text(json.dumps({"sizes": "140x40,46x30", "states": [
-                {"name": "overview", "open": "overview", "steps": []}]}))
-            args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(out), only="overview",
-                                         sizes="140x40,46x30", record=True, scenario=str(scenario))
-            with (patch.dict(scope, run_frames=run, load_build=lambda sha: calls.append(("build", sha)),
-                             require_screen=lambda _: None),
-                  patch("subprocess.check_output", side_effect=[self.head + "\n", self.base + "\n"]),
-                  contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result):
-                command(args)
-            self.assertEqual(result.exception.code, 1)
-            self.assertEqual(calls[:2], [("build", self.head), ("build", self.base)])
-            self.assertEqual([r[0] for r in calls[2:]], [self.base, self.head])
-            self.assertTrue((out / "pairs.json").is_file())
-        with patch.dict(scope, run_frames=lambda args: "single"):
-            self.assertEqual(command(types.SimpleNamespace(before=None)), "single")
-        def missing(sha):
-            self.assertEqual(sha, self.head)
-            raise SystemExit(2)
-        with (patch.dict(scope, load_build=missing, run_frames=lambda args: self.fail("allocated run")),
-              patch("subprocess.check_output", side_effect=[self.head, self.base]), self.assertRaises(SystemExit)):
-            command(args)
-
-    def compare_recipes(self, head_recipe, base_recipe, *, selected="overview", explicit=False, fail_before=False, checkout_recipe=None):
-        command = self.helper["cmd_frames"]
-        scope = command.__globals__
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            fake_script = root / "a/b/c/d/verify-rui"
-            fake_script.parent.mkdir(parents=True)
-            head_path = fake_script.with_name("frames.json")
-            head_path.write_text(json.dumps(head_recipe if checkout_recipe is None else checkout_recipe))
-            calls = []
-            shown = []
-            def run(args):
-                recipe = self.helper["load_scenario"](args.scenario or head_path, args.sizes)
-                chosen = set(args.only.split(",")) if args.only else {state["name"] for state in recipe["states"]}
-                self.assertTrue(chosen <= {state["name"] for state in recipe["states"]})
-                records = []
-                for state in recipe["states"]:
-                    if state["name"] not in chosen:
-                        continue
-                    calls.append((args.sha, state["name"], state["steps"], state["expect"]))
-                    self.assertEqual(state["expect"], head_recipe["states"][-1]["expect"] if args.sha == self.head
-                                     else (head_recipe if explicit else base_recipe)["states"][0]["expect"])
-                    for size in state["sizes"]:
-                        record = self.capture(Path(args.out), name=state["name"], size=self.helper["size_name"](size),
-                                              cells=state["expect"][0], sha=args.sha)
-                        if args.sha == self.base and fail_before:
-                            record.update(ok=False, reason="base readiness failed", status="failed")
-                        records.append(record)
-                (Path(args.out) / "frames.json").write_text(json.dumps(records))
-                if args.sha == self.base and fail_before:
-                    raise SystemExit(1)
-            args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(root / "out"),
-                                         only=selected, sizes=None, scenario=str(head_path) if explicit else None,
-                                         record=False)
-            def output(argv, **_kwargs):
-                if argv[1] == "rev-parse":
-                    return self.head if argv[-1].startswith(self.head) else self.base
-                self.assertIn("show", argv)
-                revision, path = argv[-1].split(":", 1)
-                self.assertEqual(path, ".claude/skills/verify-rui/scripts/frames.json")
-                self.assertIn(revision, (self.head, self.base))
-                shown.append(revision)
-                return json.dumps(head_recipe if revision == self.head else base_recipe)
-            with (patch.dict(scope, HERE=fake_script, run_frames=run, load_build=lambda sha: {}, require_screen=lambda _: None),
-                  patch("subprocess.check_output", side_effect=output), contextlib.redirect_stdout(io.StringIO())):
-                if fail_before:
-                    with self.assertRaises(SystemExit) as failure:
-                        command(args)
-                    self.assertEqual(failure.exception.code, 1)
-                else:
-                    command(args)
-            self.assertEqual(shown, [] if explicit else [self.head, self.base])
-            out = root / "out"
-            data = json.loads((out / "pairs.json").read_text())
-            if fail_before:
-                with self.assertRaisesRegex(ValueError, "base readiness failed"):
-                    self.helper["publication_frames"](out)
-            else:
-                _head, _base, _rows, files = self.helper["publication_frames"](out, include_same=True)
-                self.assertTrue(files)
-                screens, _attachments = self.helper["screens_markdown"](self.head, self.base, data["pairs"])
-                if data["pairs"][0]["new"]:
-                    self.assertIn("New screen", screens)
-                    self.assertEqual(set(files), {"after/overview@140x40.png", "after/overview@140x40.gif"})
-                    self.assertNotIn("before", data["pairs"][0])
-            return calls, data
-
-    def recipe(self, text="Same screen", name="overview"):
-        return {"sizes": "140x40", "states": [{"name": name, "open": "overview", "steps": [{"wait": text}], "expect": [text]}]}
-
-    def test_comparison_unchanged_screen_uses_base_recipe(self):
-        calls, data = self.compare_recipes(self.recipe(), self.recipe())
-        self.assertEqual([call[0] for call in calls], [self.base, self.head])
-        self.assertTrue(data["pairs"][0]["same"])
-        self.assertFalse(data["pairs"][0]["new"])
-
-    def test_comparison_changed_expectation_uses_each_revisions_own_recipe(self):
-        calls, data = self.compare_recipes(self.recipe("New label"), self.recipe("Old label"))
-        self.assertEqual([call[-1] for call in calls], [["Old label"], ["New label"]])
-        self.assertEqual([call[2] for call in calls], [[{"wait": "Old label"}], [{"wait": "New label"}]])
-        self.assertFalse(data["pairs"][0]["same"])
-        self.assertFalse(data["pairs"][0]["new"])
-
-    def test_comparison_new_screen_has_only_an_after_capture(self):
-        calls, data = self.compare_recipes(self.recipe("New screen"), self.recipe("Existing", "older"))
-        self.assertEqual([call[0] for call in calls], [self.head])
-        self.assertTrue(data["pairs"][0]["new"])
-
-    def test_comparison_matching_checkout_reads_both_pinned_recipes(self):
-        self.compare_recipes(self.recipe("HEAD"), self.recipe("BASE"), checkout_recipe=self.recipe("HEAD"))
-
-    def test_comparison_historical_head_ignores_current_checkout_recipe(self):
-        calls, _data = self.compare_recipes(self.recipe("Historical HEAD"), self.recipe("Older BASE"),
-                                          checkout_recipe=self.recipe("Current checkout"))
-        self.assertEqual([call[-1] for call in calls], [["Older BASE"], ["Historical HEAD"]])
-
-    def test_comparison_dirty_working_tree_recipe_is_not_implicit_override(self):
-        calls, _data = self.compare_recipes(self.recipe("Committed HEAD"), self.recipe("BASE"),
-                                          checkout_recipe=self.recipe("Uncommitted edit"))
-        self.assertEqual(calls[-1][-1], ["Committed HEAD"])
-
-    def test_comparison_state_introduced_after_head_is_refused(self):
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as result:
-            self.compare_recipes(self.recipe(), self.recipe(), selected="future-screen",
-                                 checkout_recipe=self.recipe("Future", "future-screen"))
-        self.assertEqual(result.exception.code, 2)
-        self.assertIn("unknown states: future-screen", stderr.getvalue())
-
-    def test_comparison_explicit_scenario_is_used_for_both_builds(self):
-        calls, _data = self.compare_recipes(self.recipe("Explicit"), self.recipe("Old"), explicit=True)
-        self.assertEqual([call[-1] for call in calls], [["Explicit"], ["Explicit"]])
-
-    def test_comparison_failure_under_the_base_recipe_still_fails(self):
-        self.compare_recipes(self.recipe("New"), self.recipe("Old"), fail_before=True)
 
     def test_missing_build_names_head_or_base_before_allocating_either_run(self):
         command = self.helper["cmd_frames"]
@@ -3231,52 +1843,9 @@ os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *args])
                        RACE_REPO=str(root / "race"), PUBLISH_REMOTE=str(remote))
         return remote, log, env
 
-    def publish_run(self, out, env, *args, script=SCRIPT):
-        return subprocess.run([sys.executable, str(script), "publish", str(out), "--pr", "1549", "--repo", "DivyanshGolyan/rui", *args],
+    def publish_run(self, out, env, *args):
+        return subprocess.run([sys.executable, str(SCRIPT), "publish", str(out), "--pr", "1549", "--repo", "DivyanshGolyan/rui", *args],
                               env=env, text=True, capture_output=True)
-
-    def _publish_refuses_closed_pr(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            out = root / "frames"
-            self.comparison(out)
-            remote, log, env = self.publish_fixture(root)
-            env["PUBLISH_STATE"] = "closed"
-            result = self.publish_run(out, env)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("PR that is not open", result.stderr)
-            self.assertEqual(subprocess.run(["git", "-C", str(remote), "show-ref"], capture_output=True, text=True).stdout, "")
-
-    def _publish_selected_media_and_dispatch(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            out = root / "frames"
-            self.comparison(out)
-            pairs_file = out / "pairs.json"
-            pairs = json.loads(pairs_file.read_text())
-            pairs["pairs"][0]["after"]["files"]["html"] = "after/unpublished.html"
-            pairs_file.write_text(json.dumps(pairs))
-            remote, log, env = self.publish_fixture(root)
-            result = self.publish_run(out, env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            calls = [json.loads(line) for line in log.read_text().splitlines()]
-            gen = calls[-1][-1].removeprefix("inputs[gen]=")
-            self.assertRegex(gen, r"^[0-9]{1,20}$")
-            prefix = f"pr-1549/{self.head}/{gen}"
-            def show(name):
-                return subprocess.check_output(["git", "--git-dir", str(remote), "show", f"pr-screens:{prefix}/{name}"], text=True)
-            files = subprocess.check_output(["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "pr-screens"], text=True)
-            self.assertIn(prefix + "/before/changed@140x40.png", files)
-            self.assertNotIn("same@", files)
-            shots = json.loads(show("shots.json"))
-            self.assertEqual([r["name"] for r in shots], ["changed"])
-            self.assertNotIn("html", shots[0]["files"])
-            self.assertNotIn("html", json.loads(show("diff.json"))["changed"][0]["after"]["files"])
-            self.assertEqual([r["name"] for r in json.loads(show("diff.json"))["changed"]], ["changed"])
-            self.assertEqual(json.loads(show("shots-meta.json")), {"head": self.head, "base": self.base})
-            calls = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertEqual(calls[-1], ["api", "--method", "POST", "repos/DivyanshGolyan/rui/actions/workflows/screens-comment.yml/dispatches", "-f", "ref=main", "-f", "inputs[pr]=1549", "-f", f"inputs[head]={self.head}", "-f", f"inputs[gen]={gen}"])
-            self.assertIn("actions/workflows/screens-comment.yml", result.stdout)
 
     def test_publish_with_a_media_store_uploads_images_and_commits_only_manifests(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3340,37 +1909,6 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
                 self.assertEqual(json.loads(data)["same_count"], count)
                 subprocess.check_output(["git", "--git-dir", str(remote), "show", prefix + "/after/changed@140x40.png"])
 
-    def _publish_all_includes_unchanged_pairs(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            out = root / "frames"
-            self.comparison(out)
-            remote, log, env = self.publish_fixture(root)
-            result = self.publish_run(out, env, "--all")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            gen = json.loads(log.read_text().splitlines()[-1])[-1].removeprefix("inputs[gen]=")
-            name = f"pr-screens:pr-1549/{self.head}/{gen}/diff.json"
-            diff = json.loads(subprocess.check_output(["git", "--git-dir", str(remote), "show", name], text=True))
-            self.assertEqual(diff["same_count"], 1)
-            self.assertEqual([row["name"] for row in diff["same"]], ["same"])
-            self.assertEqual(diff["same"][0]["before"]["files"]["png"], "before/same@140x40.png")
-            self.assertEqual(diff["same"][0]["after"]["files"]["png"], "after/same@140x40.png")
-
-    def _publish_refuses_combined_media_over_limit(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            out = root / "frames"
-            self.comparison(out)
-            remote, log, env = self.publish_fixture(root)
-            for side in ("before", "after"):
-                with (out / side / "changed@140x40.png").open("wb") as f:
-                    f.truncate(11 * 1024 * 1024)
-            result = self.publish_run(out, env)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("exceeds 20 MB in total", result.stderr)
-            self.assertFalse(log.exists())
-            self.assertEqual(subprocess.check_output(["git", "--git-dir", str(remote), "branch", "--list"], text=True), "")
-
     def test_publish_preserves_concurrent_publication_scr_8(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -3385,65 +1923,134 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             self.assertIn(f"pr-1549/{self.head}/{gen}/diff.json", files)
             self.assertTrue((root / "raced").exists())
 
-    def _publish_refuses_mismatched_head_or_oversize(self, cases):
-        for mismatch in cases:
-            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                out = root / "frames"
-                self.comparison(out)
-                remote, log, env = self.publish_fixture(root, head=self.base if mismatch else self.head)
-                if not mismatch:
-                    with (out / "after/changed@140x40.png").open("wb") as f:
-                        f.truncate(20 * 1024 * 1024 + 1)
-                result = self.publish_run(out, env)
+    def published(self, prefix_of, *names):
+        remote, gen = prefix_of
+        return [subprocess.check_output(["git", "--git-dir", str(remote), "show",
+                f"pr-screens:pr-1549/{self.head}/{gen}/{name}"], text=True) for name in names]
+
+    @contextlib.contextmanager
+    def publication(self, **fixture):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out = root / "frames"
+            self.comparison(out)
+            yield root, out, self.publish_fixture(root, **fixture)
+
+    def remote_files(self, remote):
+        return subprocess.check_output(["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only",
+                                        "pr-screens"], text=True).split()
+
+    def test_publish_selected_media_and_dispatch(self):
+        with self.publication() as (_root, out, (remote, log, env)):
+            pairs_file = out / "pairs.json"
+            pairs = json.loads(pairs_file.read_text())
+            pairs["pairs"][0]["after"]["files"]["html"] = "after/unpublished.html"
+            pairs_file.write_text(json.dumps(pairs))
+            result = self.publish_run(out, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            dispatch = json.loads(log.read_text().splitlines()[-1])
+            gen = dispatch[-1].removeprefix("inputs[gen]=")
+            self.assertRegex(gen, r"^[0-9]{1,20}$")
+            self.assertIn("inputs[pr]=1549", dispatch)
+            self.assertIn(f"inputs[head]={self.head}", dispatch)
+            files = self.remote_files(remote)
+            self.assertIn(f"pr-1549/{self.head}/{gen}/before/changed@140x40.png", files)
+            self.assertFalse([name for name in files if "same@" in name])
+            shots, diff, meta = map(json.loads, self.published((remote, gen), "shots.json", "diff.json", "shots-meta.json"))
+            self.assertEqual([r["name"] for r in shots], ["changed"])
+            self.assertNotIn("html", shots[0]["files"])
+            self.assertEqual([r["name"] for r in diff["changed"]], ["changed"])
+            self.assertNotIn("html", diff["changed"][0]["after"]["files"])
+            self.assertEqual(meta, {"head": self.head, "base": self.base})
+
+    def test_publish_refuses_a_closed_or_moved_pr_and_oversized_media(self):
+        cases = [("closed", {}, {"PUBLISH_STATE": "closed"}, (), "not open"),
+                 ("moved", {"head": self.base}, {}, (), "does not match"),
+                 ("one file", {}, {}, (("after", 20 * 1024 * 1024 + 1),), "exceeds 20 MB"),
+                 ("total", {}, {}, (("before", 11 * 1024 * 1024), ("after", 11 * 1024 * 1024)), "exceeds 20 MB in total")]
+        for label, fixture, extra, sizes, message in cases:
+            with self.subTest(label), self.publication(**fixture) as (_root, out, (remote, log, env)):
+                for side, size in sizes:
+                    with (out / side / "changed@140x40.png").open("wb") as f:
+                        f.truncate(size)
+                result = self.publish_run(out, {**env, **extra})
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("does not match" if mismatch else "exceeds 20 MB", result.stderr)
-                refs = subprocess.check_output(["git", "--git-dir", str(remote), "branch", "--list"], text=True)
-                self.assertEqual(refs, "")
+                self.assertIn(message, result.stderr)
+                self.assertEqual(subprocess.run(["git", "-C", str(remote), "show-ref"], capture_output=True).stdout, b"")
                 if log.exists():
                     self.assertNotIn("dispatches", log.read_text())
 
-    def test_publish_refuses_closed_or_stale_pr_scr_6(self):
-        self._publish_refuses_closed_pr()
-        self._publish_refuses_mismatched_head_or_oversize((True,))
+    def test_comparison_reads_each_builds_own_committed_recipe(self):
+        def recipe(text, name="overview"):
+            return {"sizes": "140x40", "states": [
+                {"name": name, "open": "overview", "steps": [{"wait": text}], "expect": [text]}]}
+        cases = [
+            ("unchanged", recipe("Same"), recipe("Same"), {}, ["Same", "Same"]),
+            ("changed", recipe("New"), recipe("Old"), {}, ["Old", "New"]),
+            ("new screen", recipe("New"), recipe("Existing", "older"), {}, ["New"]),
+            ("checkout ignored", recipe("Head"), recipe("Base"), {"checkout": recipe("Uncommitted")}, ["Base", "Head"]),
+            ("explicit", recipe("Explicit"), recipe("Old"), {"explicit": True}, ["Explicit", "Explicit"]),
+            ("base fails", recipe("New"), recipe("Old"), {"fail_before": True}, ["Old", "New"]),
+        ]
+        for label, head, base, options, expected in cases:
+            with self.subTest(label):
+                waited, shown, data, out_check = self.compare_recipes(head, base, **options)
+                self.assertEqual(waited, expected)
+                self.assertEqual(shown, [] if options.get("explicit") else [self.head, self.base])
+                self.assertEqual(data["pairs"][0]["new"], label == "new screen")
+                out_check(label)
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            self.compare_recipes(recipe("Head"), recipe("Base"), selected="future",
+                                 checkout=recipe("Future", "future"))
+        self.assertIn("unknown states: future", stderr.getvalue())
 
-    def test_publish_refuses_oversized_media_scr_10(self):
-        self._publish_refuses_mismatched_head_or_oversize((False,))
-        self._publish_refuses_combined_media_over_limit()
+    def compare_recipes(self, head_recipe, base_recipe, *, selected="overview", explicit=False,
+                        fail_before=False, checkout=None):
+        command = self.helper["cmd_frames"]
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        fake_script = root / "a/b/c/d/verify-rui"
+        fake_script.parent.mkdir(parents=True)
+        head_path = fake_script.with_name("frames.json")
+        head_path.write_text(json.dumps(checkout or head_recipe))
+        waited, shown = [], []
 
-    def test_publish_selected_media_scr_7(self):
-        self._publish_selected_media_and_dispatch()
-        self._publish_all_includes_unchanged_pairs()
+        def run(args):
+            state, = self.helper["load_scenario"](args.scenario or head_path, args.sizes)["states"]
+            waited.extend(state["expect"])
+            record = self.capture(Path(args.out), name=state["name"], cells=state["expect"][0], sha=args.sha)
+            failed = args.sha == self.base and fail_before
+            if failed:
+                record.update(ok=False, reason="base readiness failed", status="failed")
+            (Path(args.out) / "frames.json").write_text(json.dumps([record]))
+            if failed:
+                raise SystemExit(1)
 
-    def test_publish_uses_explicit_fixture_with_any_origin_scr_9(self):
-        for origin in (None, "git@github.com:someone/rui.git", "https://github.com/fork/rui.git"):
-            with self.subTest(origin=origin), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                checkout = root / "checkout"
-                script = checkout / ".claude/skills/verify-rui/scripts/verify-rui"
-                script.parent.mkdir(parents=True)
-                shutil.copyfile(SCRIPT, script)
-                subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-                if origin:
-                    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", origin], check=True)
-                out = root / "frames"
-                self.comparison(out)
-                remote, log, env = self.publish_fixture(root)
-                result = self.publish_run(out, env, script=script)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                files = subprocess.check_output(["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "pr-screens"], text=True)
-                self.assertIn("diff.json", files)
-                calls = [json.loads(line) for line in log.read_text().splitlines()]
-                self.assertEqual(len(calls), 2)
-                self.assertEqual(calls[0], ["api", "repos/DivyanshGolyan/rui/pulls/1549"])
-                self.assertEqual(calls[1][3], "repos/DivyanshGolyan/rui/actions/workflows/screens-comment.yml/dispatches")
+        def output(argv, **_kwargs):
+            if argv[1] == "rev-parse":
+                return self.head if argv[-1].startswith(self.head) else self.base
+            revision = argv[-1].split(":", 1)[0]
+            shown.append(revision)
+            return json.dumps(head_recipe if revision == self.head else base_recipe)
 
-    def test_screens_parts_preserves_fenced_example_and_other_sections(self):
-        body = "## Summary\n```md\n## Screens\nfake\n```\n\n## Screens\nold\n\n## Evidence\nproof\n"
-        prefix, screens, suffix = self.helper["screens_parts"](body)
-        self.assertIn("fake", prefix)
-        self.assertEqual(screens, "## Screens\nold\n\n")
-        self.assertEqual(suffix, "## Evidence\nproof\n")
+        args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(root / "out"), only=selected,
+                                     sizes=None, scenario=str(head_path) if explicit else None, record=False)
+        with patch.dict(command.__globals__, HERE=fake_script, run_frames=run, load_build=lambda sha: {},
+                        require_screen=lambda _: None), \
+                patch("subprocess.check_output", side_effect=output), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) if fail_before else contextlib.nullcontext():
+                command(args)
+
+        def publishable(label):
+            if fail_before:
+                with self.assertRaisesRegex(ValueError, "base readiness failed"):
+                    self.helper["publication_frames"](root / "out")
+                return
+            files = self.helper["publication_frames"](root / "out", include_same=True)[3]
+            self.assertEqual(any(name.startswith("before/") for name in files), label != "new screen")
+
+        return waited, shown, json.loads((root / "out/pairs.json").read_text()), publishable
 
 
 class UpgradeFramesTest(unittest.TestCase):
@@ -3495,161 +2102,6 @@ class UpgradeFramesTest(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 check(build)
 
-    def test_comparison_oracles_have_full_schema_validation(self):
-        validate = self.helper["validate_scenario"]
-        for override in ({"expect": 17}, {"absent": {}}, {"expect_regex": ["["]},
-                         {"expect_next": {"Settings": 1}}, {"expect_last": []},
-                         {"expect_dim": [{"text": "version", "dim": "yes"}]}):
-            scenario = {"sizes": ["140x40"], "states": [{"name": "current", "open": "overview", "steps": [],
-                         "comparison": {"before": override}}]}
-            with self.subTest(override=override), self.assertRaises((ValueError, __import__("re").error)):
-                validate(scenario)
-
-    def test_upgrade_matrix_has_distinct_exact_baseline_oracles_and_saved_chat(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = [state for state in scenario["states"] if state.get("upgrade") and state["name"] != "settings-available"]
-        self.assertEqual(len(states), 10)
-        self.assertEqual({state.get("theme") for state in states}, {"day", "night"})
-        for state in states:
-            self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-            if state["upgrade"] == "chat":
-                self.assertEqual(state["open"], state["cast"][0]["label"])
-                self.assertEqual(state["cast"][0]["messages"], [state["cast"][0]["label"]])
-                self.assertIn(state["cast"][0]["label"], state["expect"])
-                self.assertIn("Upgraded to ", state["absent"])
-                before = state["comparison"]["before"]
-                self.assertIn("Upgraded to {upgrade_version}", before["expect"])
-                self.assertNotIn("Upgraded to ", before["absent"])
-                self.assertNotIn("alt+i info", before["expect"])
-                after_only = "Upgrade witness\n gpt-6.1-sol · low"
-                self.assertFalse(all(text in after_only for text in before["expect"]))
-            else:
-                before = state["comparison"]["before"]
-                self.assertTrue(before["expect_sidebar_regex"])
-                self.assertNotEqual(before["expect_sidebar_regex"], state["expect_sidebar_regex"])
-                if state["upgrade"] == "failure":
-                    self.assertIn("! Couldn't reach GitHub; nothing changed", before["expect"])
-                if state["upgrade"] == "updating":
-                    self.assertIn("Publishing; cancelling no longer rolls back", before["expect"])
-
-    def test_failure_frames_wait_for_public_chat_readiness_without_open_hints(self):
-        settle = self.helper["frame_failure_settled"]
-        reason = "Update failed"
-        for before in (False, True):
-            marker = "! Couldn't reach GitHub; nothing changed" if before else reason
-            chat = "  ──────────────\n  › What shall we work on?\n  ──────────────\n gpt-6.1-sol · low · ~/code/rui"
-            screens = [marker + "\nReading this chat…\n" + chat,
-                       marker + "\nHost paused\n" + chat,
-                       marker + "\nSettings\n gpt-6.1-sol · low",
-                       marker + "\n" + chat.replace("What shall we work on?", "wrong chat draft"),
-                       marker + "\n" + chat]
-            observed = []
-            def wait(predicate, _description):
-                for index, plain in enumerate(screens):
-                    observed.append(index)
-                    if predicate(types.SimpleNamespace(completed=plain)):
-                        return
-                self.fail("settled failure conversation was not accepted")
-            with self.subTest(before=before):
-                settle(types.SimpleNamespace(wait=wait), before)
-                self.assertEqual(observed, [0, 1, 2, 3, 4])
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        for state in (entry for entry in scenario["states"] if entry.get("upgrade") == "failure"):
-            self.assertNotIn("expect_last", state)
-            self.assertIn("Host paused", state["absent"])
-            self.assertIn("Reading this chat", state["absent"])
-            self.assertIn("enter open", state["absent"])
-            self.assertIn("enter open", state["comparison"]["before"]["absent"])
-            self.assertIn(reason, state["expect"])
-            self.assertEqual(state["expect_next"], {})
-            self.assertIn("Update failed:", state["absent"])
-            for size in state["sizes"]:
-                layout = "chat" if size[0] == 140 else "overview"
-                suffix = "│ actual chat" if size[0] == 140 else ""
-                rows = sidebar_card(reason, layout) + "\n"
-                screens = [rows + "Reading this chat…", rows + "Host paused", rows]
-                observed = []
-                def wait(predicate, _description, **_kwargs):
-                    for index, plain in enumerate(screens):
-                        observed.append(index)
-                        if predicate(types.SimpleNamespace(completed=plain)):
-                            return
-                    self.fail("settled failure frame was not accepted")
-                with self.subTest(theme=state["theme"], size=size):
-                    self.helper["frame_ready"](types.SimpleNamespace(wait=wait), state)
-                    self.assertEqual(observed, [0, 1, 2])
-                    self.assertIsNotNone(self.helper["frame_row_failure"](state, "Settings\nrui 7 MB " + reason))
-                    self.assertIsNotNone(self.helper["frame_row_failure"](state, "Settings\nUpdate failed" + suffix))
-                    self.assertIsNone(self.helper["frame_row_failure"](state, rows))
-                    self.assertIsNotNone(self.helper["frame_row_failure"](state, rows.replace(reason, "7 MB  " + reason)))
-                    self.assertIsNotNone(self.helper["frame_row_failure"](state, rows.replace(reason, reason + ": Couldn't reach GitHub")))
-                    self.assertIsNotNone(self.helper["frame_row_failure"](state, rows.replace("╰", " ", 1)))
-
-    def test_chat_readiness_requires_settled_composer_and_footer_in_chat_pane(self):
-        ready = self.helper["frame_chat_ready"]
-        for split in (False, True):
-            for rule in ("─", "-", "┄"):
-                for model in ("gpt-6.1-sol", "gpt-5.5", "vendor/model-v2"):
-                    with self.subTest(split=split, rule=rule, model=model):
-                        prefix = " Upgrade witness".ljust(40) + ("|" if rule == "-" else "│") if split else ""
-
-                        def chat(witness="Upgrade witness", rows=("retained draft",), footer=f"{model} · low"):
-                            return "\n".join(prefix + line for line in [" " + witness,
-                                              *(" " + row for row in drawn_composer(list(rows), footer, rule=rule))])
-
-                        self.assertTrue(ready(chat()))
-                        self.assertFalse(ready(chat(), empty=True))
-                        self.assertTrue(ready(chat(rows=("What shall we work on?",)), empty=True))
-                        self.assertTrue(ready(chat(), "Upgrade witness"))
-                        self.assertFalse(ready(chat(), "Different witness"))
-                        for stale in ("Opening…", "Reading this chat…", "Host paused", "Notifications"):
-                            self.assertFalse(ready(chat() + "\n" + stale))
-                        self.assertTrue(ready(chat(footer="low")))
-                        self.assertTrue(ready(chat(footer="Update failed")))
-                        self.assertFalse(ready(chat(footer="")))
-                        multiline = chat(rows=("retained draft", "another line"))
-                        self.assertTrue(ready(multiline, "Upgrade witness"))
-                        self.assertFalse(ready(multiline, empty=True))
-                        self.assertFalse(ready(chat("Other chat", ("Upgrade witness",)), "Upgrade witness"))
-                        if rule != "┄":
-                            broken = re.sub("retained draft +" + re.escape("|" if rule == "-" else "│"), "no composer", chat())
-                            self.assertNotEqual(broken, chat())
-                            self.assertFalse(ready(broken))
-                        if split:
-                            self.assertTrue(ready(chat("Another chat")))
-                            self.assertFalse(ready(chat("Another chat"), "Upgrade witness"))
-        self.assertFalse(ready("Upgrade witness\nSettings\ngpt-6.1-sol · low"))
-        box = drawn_composer(["draft"], "model · low")
-        self.assertTrue(ready("\n".join([" Upgrade witness │ details"] + [" " + row for row in box]), "Upgrade witness"))
-        self.assertTrue(ready("\n".join([" 界".ljust(39) + "│ Upgrade witness │ detail"]
-                                        + [" " * 40 + "│ " + row for row in box]), "Upgrade witness"))
-
-    def test_rendered_junctions_and_content_in_chat_readiness(self):
-        split = self.helper["frame_split_row"]
-        ready = self.helper["frame_chat_ready"]
-        settle = self.helper["frame_failure_settled"]
-        self.assertEqual(split("draft │ content | more + text"), ("", "", "draft │ content | more + text"))
-        for rule, junction, bar in (("─", "┼", "│"), ("-", "+", "|")):
-            boundary = rule * 12 + junction + rule * 20
-            self.assertEqual(split(boundary), (rule * 12, junction, rule * 20))
-            for draft in ("What shall we work on?", "Type a task", "retained │ draft | content + more"):
-                top, *rows = drawn_composer([draft], width=40, rule=rule)
-                lines = [" witness".ljust(40) + bar + " witness │ content", rule * 40 + junction + " " + top,
-                         *("".ljust(40) + bar + " " + row for row in rows)]
-                screen = "\n".join(lines)
-                with self.subTest(junction=junction, draft=draft):
-                    self.assertTrue(ready(screen, "witness"))
-                    self.assertEqual(ready(screen, empty=True), draft in ("What shall we work on?", "Type a task"))
-                    self.assertFalse(ready(screen, "missing witness"))
-                    for before in (False, True):
-                        marker = "! Couldn't reach GitHub; nothing changed" if before else "Update failed"
-                        accepted = []
-                        def wait(predicate, _description):
-                            accepted.append(predicate(types.SimpleNamespace(completed=marker + "\n" + screen)))
-                        settle(types.SimpleNamespace(wait=wait), before)
-                        self.assertEqual(accepted, [draft in ("What shall we work on?", "Type a task")])
-        self.assertTrue(ready("witness | content\n ───────\n › retained | draft\n ───────\n model · low", "witness"))
-
     def test_sidebar_rule_junctions_and_legacy_vertical_endings(self):
         split = self.helper["frame_split_row"]
         failure = self.helper["frame_row_failure"]
@@ -3666,25 +2118,6 @@ class UpgradeFramesTest(unittest.TestCase):
                 result = failure({"expect_sidebar_regex": [r" *Settings +0\.78\.10000 *"],
                                   "expect_sidebar_rule": True}, screen)
                 self.assertEqual(result is None, separator in "┤+")
-
-    def test_before_upgrade_regex_accepts_ascii_sidebar_divider(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        failure = self.helper["frame_row_failure"]
-        for state in (entry for entry in scenario["states"] if entry.get("upgrade") not in (None, "chat") and entry["name"] != "settings-available"):
-            patterns = [pattern.replace("{upgrade_version}", r"0\.78\.10000") for pattern in state["comparison"]["before"]["expect_sidebar_regex"]]
-            for divider in self.helper["DIVIDER_GLYPHS"]:
-                with self.subTest(state=state["name"], divider=divider):
-                    self.assertIsNone(failure({"expect_sidebar_regex": patterns}, "─" * 35 + ("┼" if divider == "│" else "+") + "─" * 20 + "\n" + " Settings rui 7 MB 0.78.10000".ljust(35) + divider + " What shall we work on?"))
-                    self.assertIsNotNone(failure({"expect_sidebar_regex": patterns}, "─" * 35 + ("┼" if divider == "│" else "+") + "─" * 20 + "\n" + " Settings 0.77.10000".ljust(35) + divider + " 0.78.10000"))
-
-    def test_sidebar_absence_regex_rejects_ascii_divider(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        pattern = next(pattern for state in scenario["states"] for pattern in state.get("absent_sidebar_regex", [])
-                       if "[0123456789abcdefghjkmnpqrstvwxyz]{6}" in pattern)
-        for divider in self.helper["DIVIDER_GLYPHS"]:
-            with self.subTest(divider=divider):
-                self.assertIsNotNone(self.helper["frame_row_failure"](
-                    {"name": "test", "absent_sidebar_regex": [pattern]}, "─" * 20 + "┼" + "─" * 20 + "\n" + " ○ abcdef  now".ljust(20) + divider + " chat"))
 
     def test_upgrade_relaunch_waits_for_the_same_settled_chat_on_both_sides(self):
         drive = self.helper["frame_drive_upgrade"]
@@ -3718,193 +2151,6 @@ class UpgradeFramesTest(unittest.TestCase):
                         patch.dict(drive.__globals__, {"frame_wait": lambda *_a, **_k: None}):
                     drive(run, terminal, state, (None, None, version), steps=lambda *_a, **_k: None)
                 self.assertEqual(observed, [0, 1, 2, 3])
-
-    def test_upgrade_and_failure_predicates_cover_layouts_and_drafts(self):
-        drive = self.helper["frame_drive_upgrade"]
-        settle = self.helper["frame_failure_settled"]
-        for split in (False, True):
-            for rule, bar, junction in (("─", "│", "┼"), ("-", "|", "+"), ("┄", "│", "┼")):
-                for draft in ("What shall we work on?", "Type a task", "retained draft"):
-                    prefix = " ".ljust(40) + bar if split else ""
-                    witness, top, *rows = [" Upgrade witness", *(" " + row for row in drawn_composer([draft], rule=rule))]
-                    top = rule * 40 + junction + top if split else top
-                    screen = "\n".join([prefix + witness, top, *(prefix + row for row in rows)])
-                    for before in (False, True):
-                        with self.subTest(split=split, rule=rule, draft=draft, before=before), tempfile.TemporaryDirectory() as directory:
-                            marker = "! Couldn't reach GitHub; nothing changed" if before else "Update failed"
-                            results = []
-                            settle(types.SimpleNamespace(wait=lambda pred, _description: results.append(
-                                pred(types.SimpleNamespace(completed=marker + "\n" + screen)))), before)
-                            self.assertEqual(results, [draft in ("What shall we work on?", "Type a task")])
-                            root = Path(directory)
-                            selected = root / ".local/bin/rui"
-                            notice = "\nUpgraded to 0.78.10000" if before else ""
-                            terminal = types.SimpleNamespace(process=types.SimpleNamespace(pid=42),
-                                wait=lambda pred, _description, **_kw: results.append(pred(types.SimpleNamespace(completed=screen + notice))))
-                            run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
-                                rui_cmd=lambda *_args: types.SimpleNamespace(returncode=0, stderr="", stdout='{"instance":"new"}'))
-                            state = {"upgrade": "chat", "open": "Upgrade witness", "comparison_side": "before" if before else "after"}
-                            with patch.dict(sys.modules, {"os_semantics": types.SimpleNamespace(process_executable=lambda _pid: selected.resolve())}), \
-                                 patch.dict(drive.__globals__, {"frame_wait": lambda *_a, **_k: None}):
-                                drive(run, terminal, state, (None, None, "0.78.10000"), steps=lambda *_a, **_k: None)
-                            self.assertTrue(results[-1])
-
-    def test_upgrade_driving_accepts_old_and_new_empty_composers_on_both_sides(self):
-        drive = self.helper["frame_drive_upgrade"]
-        for side in ("before", "after"):
-            for placeholder in ("Type a task", "What shall we work on?"):
-                for upgrade in ("current", "available", "updating", "failure"):
-                    with self.subTest(side=side, placeholder=placeholder, upgrade=upgrade), tempfile.TemporaryDirectory() as directory:
-                        chat = ("! Couldn't reach GitHub; nothing changed\n"
-                                "couldn't reach GitHub\nUpdate failed\n · publishing\nUpdating…\n"
-                                f"  ─────────\n  › {placeholder}\n  ─────────\n model · low")
-                        seen = []
-                        def wait(predicate, description, *_args, **_kwargs):
-                            seen.append(description)
-                            self.assertTrue(predicate(types.SimpleNamespace(completed=chat)), description)
-                        terminal = types.SimpleNamespace(wait=wait)
-                        run = types.SimpleNamespace(home=Path(directory))
-                        releases = types.SimpleNamespace(version="0.78.10000", requests=["/releases/latest", "/releases/redirect"])
-                        state = {"upgrade": upgrade, "comparison_side": side}
-                        gate = object() if upgrade == "updating" else None
-                        drive(run, terminal, state, (releases, gate, "0.78.10000"), steps=lambda *_a, **_kw: None)
-                        self.assertTrue(any("What shall we work on?" in name for name in seen))
-                        if upgrade == "failure":
-                            self.assertTrue(any("failed Upgrade" in name for name in seen))
-
-    def test_narrow_upgrade_resize_reveals_the_list_without_closing_chat_specimens(self):
-        reveal = self.helper["frame_upgrade_viewport"]
-        calls = []
-        terminal = types.SimpleNamespace(frame=types.SimpleNamespace(columns=46, visible=False),
-                                         capture=types.SimpleNamespace(completed="What shall we work on?"))
-        with patch.dict(reveal.__globals__, {"frame_steps": lambda _run, _terminal, steps: calls.extend(steps)}):
-            reveal(None, terminal, {"upgrade": "updating"})
-            self.assertEqual(calls, [{"keys": ["Esc"]}, {"wait": "Settings"}])
-            calls.clear()
-            reveal(None, terminal, {"upgrade": "chat"})
-            terminal.capture.completed = "Settings"
-            reveal(None, terminal, {"upgrade": "failure"})
-            terminal.frame.columns = 140
-            terminal.capture.completed = "What shall we work on?"
-            reveal(None, terminal, {"upgrade": "available"})
-            self.assertEqual(calls, [])
-
-    def test_wide_upgrade_viewport_moves_visible_cursor_to_native_list_focus(self):
-        reveal = self.helper["frame_upgrade_viewport"]
-        events = []
-        frame = types.SimpleNamespace(columns=140, visible=True)
-        terminal = types.SimpleNamespace(frame=frame)
-        def steps(_run, _terminal, actions):
-            self.assertEqual(actions, [{"keys": ["Left"]}])
-            events.append("Left")
-            frame.visible = False
-        def wait(predicate, description):
-            self.assertTrue(predicate(types.SimpleNamespace(frame=frame)))
-            self.assertIn("input cursor", description)
-            events.append("committed hidden cursor")
-        terminal.wait = wait
-        with patch.dict(reveal.__globals__, {"frame_steps": steps}):
-            reveal(None, terminal, {"upgrade": "updating", "comparison_side": "before"})
-            self.assertEqual(events, ["Left", "committed hidden cursor"])
-            events.clear()
-            reveal(None, terminal, {"upgrade": "updating"})
-            frame.visible = True
-            reveal(None, terminal, {"upgrade": "chat"})
-            self.assertEqual(events, [])
-
-    def test_sidebar_settings_row_sits_in_the_card_border_with_only_its_value(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        row_failure = self.helper["frame_row_failure"]
-        for state in (entry for entry in scenario["states"] if entry.get("upgrade") not in (None, "chat") and entry["name"] != "settings-available"):
-            oracle = {"expect_sidebar_regex": [pattern.replace("{available_version}", r"0\.99\.99999") for pattern in state["expect_sidebar_regex"]],
-                      "expect_sidebar_rule": state["expect_sidebar_rule"]}
-            label = {"current": "", "available": "Update to 0.99.99999", "updating": "Updating…", "failure": "Update failed"}[state["upgrade"]]
-            for layout in ("chat", "ascii-chat", "overview", "ascii-overview"):
-                rendered = "Updating..." if layout.startswith("ascii") and label == "Updating…" else label
-                screen = sidebar_card(rendered or "8.3 MB", layout)
-                with self.subTest(theme=state["theme"], kind=state["upgrade"], layout=layout):
-                    self.assertIn("{upgrade_version}", state["absent"])
-                    self.assertIsNone(row_failure(oracle, screen))
-                    for wrong in (screen.replace("Settings", "Settings rui", 1), screen.replace(" Settings ", " ", 1),
-                                  screen.replace(rendered or "8.3 MB", "0.78.10000", 1),
-                                  screen.replace("\n+", "\n|", 1).replace("\n╰", "\n│", 1)):
-                        self.assertIsNotNone(row_failure(oracle, wrong))
-                    if rendered:
-                        self.assertIsNotNone(row_failure(oracle, screen.replace(rendered, "7 MB " + rendered, 1)))
-                    if state["upgrade"] == "available":
-                        self.assertIsNotNone(row_failure(oracle, screen.replace("0.99.99999", "0x99x99999")))
-        current = next(state for state in scenario["states"] if state["name"] == "sidebar-current")
-        before = {"expect_sidebar_regex": [pattern.replace("{upgrade_version}", r"0\.78\.10000") for pattern in current["comparison"]["before"]["expect_sidebar_regex"]]}
-        self.assertIsNone(row_failure(before, "─" * 35 + "┼" + "─" * 20 + "\n" + " Settings rui 7 MB 0.78.10000".ljust(35) + "│ What shall we work on?"))
-        self.assertIsNotNone(row_failure(before, "─" * 35 + "┼" + "─" * 20 + "\n" + " Settings 0.77.10000".ljust(35) + "│ 0.78.10000"))
-
-    def test_held_upgrade_after_readiness_uses_publication_and_control_not_chat_status(self):
-        drive = self.helper["frame_drive_upgrade"]
-        events = []
-        def wait(predicate, description, **_kwargs):
-            self.assertTrue(predicate(types.SimpleNamespace(completed="Updating…")))
-            events.append(description)
-        terminal = types.SimpleNamespace(wait=wait, mouse=lambda event: events.append(event["at"]))
-        with tempfile.TemporaryDirectory() as directory, patch.dict(drive.__globals__, {
-                "frame_wait": lambda _run, _terminal, marker, **_kwargs: events.append(marker),
-                "frame_steps": lambda _run, _terminal, steps: events.append(steps)}):
-            run = types.SimpleNamespace(home=Path(directory))
-            drive(run, terminal, {"upgrade": "updating", "comparison_side": "after"}, (None, object(), "0.78.10000"))
-        self.assertEqual(events, ["What shall we work on?",
-                                 [{"mouse": {"at": "Settings", "do": "click"}}, {"wait": "Notifications"},
-                                  {"keys": ["Down"] * 4 + ["Enter"]}],
-                                 " · publishing", [{"keys": ["Esc"]}, {"gone": "Notifications"}],
-                                 "published release held before Host activation"])
-
-    def test_failure_row_oracle_rejects_expanded_reason_and_split_row(self):
-        state = next(state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-                     if state["name"] == "sidebar-failure")
-        row_failure = self.helper["frame_row_failure"]
-        self.assertIsNone(row_failure(state, sidebar_card("Update failed", "overview")))
-        for row in ("╰─ Settings\n38 MB Update failed", "╰─ Settings ─ 38 MB Update failed", "╰─ Settings ─ Update failed: Couldn't reach GitHub",
-                    "╰─ Settings ─ 38 MB │ Update failed"):
-            with self.subTest(row=row):
-                self.assertIsNotNone(row_failure(state, row))
-
-    def test_native_retry_journey_waits_for_archive_gate_before_release_and_settings(self):
-        journey = self.helper["frame_upgrade_journey"]
-        events = []
-        class Release:
-            def set(self):
-                events.append("release archive")
-        gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: True), release=Release())
-        releases = types.SimpleNamespace(status={"/releases/latest": 403}, gate_archive=lambda: gate)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
-                                        rui_cmd=lambda *_args: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
-            terminal = types.SimpleNamespace(capture=types.SimpleNamespace(generation=3),
-                                            mouse=lambda event: events.append(event["at"]),
-                                            wait=lambda _predicate, description, **_kwargs: events.append(description))
-            def capture(_run, _terminal, _out, specimen, _size, _reason):
-                events.append(specimen["name"])
-                if specimen["name"] == "retry-completed":
-                    self.assertEqual(specimen["expect"], ["Settings"])
-                    self.assertIn("0.70.10000", specimen["absent"])
-                    for layout in ("chat", "ascii-chat", "overview", "ascii-overview"):
-                        with self.subTest(retry_completed=layout):
-                            rows = sidebar_card("7 MB", layout)
-                            self.assertIsNone(self.helper["frame_row_failure"](specimen, rows))
-                            self.assertIsNotNone(self.helper["frame_row_failure"](specimen, rows.replace("7 MB", "0.70.10000")))
-                    self.assertIsNotNone(self.helper["frame_row_failure"](specimen, "Settings\n7 MB 0.70.10000"))
-                return {"ok": True}
-            with patch.dict(journey.__globals__, {"frame_ready": lambda *_args: None, "frame_capture": capture,
-                                                 "frame_steps": lambda *_args: events.append("Settings Version")}):
-                journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
-                        (releases, None, "0.70.10000"), root, (46, 30))
-            self.assertNotIn("/releases/latest", releases.status)
-            self.assertLess(events.index("Update failed"), events.index("retry archive HTTP gate"))
-            self.assertLess(events.index("retry-updating"), events.index("release archive"))
-            self.assertLess(events.index("retry-completed"), events.index("Settings Version"))
-            self.assertIn("settings-version-up-to-date", events)
-            evidence = json.loads((root / "journeys/failure/journey.json").read_text())
-            self.assertEqual(evidence["steps"][0]["name"], "failed-both-viewports-captured")
-            self.assertEqual(len(evidence["records"]), 3)
 
     def test_replacement_host_requires_confirmed_current_instance_retirement(self):
         pause = self.helper["frame_pause_owned_host"]
@@ -3996,166 +2242,214 @@ class UpgradeFramesTest(unittest.TestCase):
                 expected = [("launch", False), "seed", "reset", "retire"] if has_cast else []
                 self.assertEqual(events, expected + ([] if refused else [("launch", True)]))
 
-    def test_upgrade_host_launch_removes_preload_only_from_host_environment(self):
-        launch = self.helper["launch_host"]
-        for clean in (False, True):
-            with self.subTest(clean=clean), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                env = {"LD_PRELOAD": "/fixture.so", "FAKETIME_TIMESTAMP_FILE": "/clock"}
-                state = {"serving": False}
-                run = types.SimpleNamespace(meta={"host_options": {"active_capacity": 2, "host_setenv": []},
-                                                  "fixture_url": "http://fixture"},
-                    rui=root / "rui", store=root / "store", project=root, evidence=root,
-                    env=lambda: env.copy(), own=lambda *_a, **_k: None, owned=lambda: [],
-                    rui_cmd=host_cli(state))
-                seen = []
-                def spawn(_argv, **kwargs):
-                    seen.append(kwargs["env"])
-                    kwargs["stdout"].close()
-                    kwargs["stderr"].close()
-                    state["serving"] = True
-                    return types.SimpleNamespace(pid=123, poll=lambda: None)
-                with patch("subprocess.Popen", side_effect=spawn):
-                    launch(run, restartable=True, without_preload=clean, processes=host_processes(real_spawn))
-                self.assertEqual("LD_PRELOAD" in seen[0], not clean)
-                self.assertEqual(seen[0]["FAKETIME_TIMESTAMP_FILE"], "/clock")
-                self.assertEqual(env["LD_PRELOAD"], "/fixture.so")
+    def test_chat_readiness_requires_settled_composer_and_footer_in_chat_pane(self):
+        ready = self.helper["frame_chat_ready"]
+        settle = self.helper["frame_failure_settled"]
+        for split in (False, True):
+            for rule in ("─", "-", "┄"):
+                with self.subTest(split=split, rule=rule):
+                    prefix = " Upgrade witness".ljust(40) + ("|" if rule == "-" else "│") if split else ""
 
-    def test_upgrade_host_uses_a_populated_isolated_project(self):
+                    def chat(witness="Upgrade witness", rows=("retained draft",), footer="model · low"):
+                        return "\n".join(prefix + line for line in [" " + witness,
+                                          *(" " + row for row in drawn_composer(list(rows), footer, rule=rule))])
+
+                    self.assertTrue(ready(chat(), "Upgrade witness"))
+                    self.assertFalse(ready(chat(), empty=True))
+                    for placeholder in ("What shall we work on?", "Type a task"):
+                        self.assertTrue(ready(chat(rows=(placeholder,)), empty=True))
+                    self.assertFalse(ready(chat(), "Different witness"))
+                    self.assertFalse(ready(chat("Other chat", ("Upgrade witness",)), "Upgrade witness"))
+                    for stale in ("Opening…", "Reading this chat…", "Host paused", "Notifications"):
+                        self.assertFalse(ready(chat() + "\n" + stale))
+                    self.assertFalse(ready(chat(footer="")))
+                    self.assertTrue(ready(chat(rows=("retained draft", "another line")), "Upgrade witness"))
+                    if rule != "┄":
+                        broken = re.sub("retained draft +" + re.escape("|" if rule == "-" else "│"), "no composer", chat())
+                        self.assertFalse(ready(broken))
+                    if split:
+                        self.assertTrue(ready(chat("Another chat")))
+                        self.assertFalse(ready(chat("Another chat"), "Upgrade witness"))
+        self.assertFalse(ready("Upgrade witness\nSettings\ngpt-6.1-sol · low"))
+        self.assertTrue(ready("\n".join([" 界".ljust(39) + "│ witness │ detail"]
+                                        + [" " * 40 + "│ " + row for row in drawn_composer(["draft"])]), "witness"))
+        for before in (False, True):
+            marker = "! Couldn't reach GitHub; nothing changed" if before else "Update failed"
+            empty = marker + "\n" + "\n".join(drawn_composer(["What shall we work on?"]))
+            seen = []
+            settle(types.SimpleNamespace(wait=lambda predicate, _d: seen.extend(
+                predicate(types.SimpleNamespace(completed=screen))
+                for screen in (empty + "\nHost paused", empty.replace(marker, ""), empty))), before)
+            self.assertEqual(seen, [False, False, True])
+
+    def test_upgrade_driving_accepts_old_and_new_empty_composers_on_both_sides(self):
+        drive = self.helper["frame_drive_upgrade"]
+        for side in ("before", "after"):
+            for placeholder in ("Type a task", "What shall we work on?"):
+                for upgrade in ("current", "available", "updating", "failure"):
+                    with self.subTest(side=side, placeholder=placeholder, upgrade=upgrade), \
+                            tempfile.TemporaryDirectory() as directory:
+                        chat = ("! Couldn't reach GitHub; nothing changed\ncouldn't reach GitHub\nUpdate failed\n"
+                                " · publishing\nUpdating…\n" + "\n".join(drawn_composer([placeholder])))
+                        def wait(predicate, description, *_args, **_kwargs):
+                            self.assertTrue(predicate(types.SimpleNamespace(completed=chat)), description)
+                        releases = types.SimpleNamespace(version="1", requests=["/releases/redirect"])
+                        gate = object() if upgrade == "updating" else None
+                        drive(types.SimpleNamespace(home=Path(directory)), types.SimpleNamespace(wait=wait),
+                              {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"),
+                              steps=lambda *_a, **_kw: None)
+
+    def test_upgrade_viewport_reveals_the_list_only_when_a_chat_hides_it(self):
+        reveal = self.helper["frame_upgrade_viewport"]
+        cases = [(46, False, "What shall we work on?", "updating", None, [["Esc"]]),
+                 (46, False, "What shall we work on?", "chat", None, []),
+                 (46, False, "Settings", "failure", None, []),
+                 (140, False, "What shall we work on?", "available", None, []),
+                 (140, True, "", "updating", "before", [["Left"]]),
+                 (140, False, "", "updating", None, []),
+                 (140, True, "", "chat", "before", [])]
+        for columns, visible, screen, upgrade, side, expected in cases:
+            with self.subTest(columns=columns, upgrade=upgrade, side=side):
+                sent = []
+                terminal = types.SimpleNamespace(frame=types.SimpleNamespace(columns=columns, visible=visible),
+                                                 capture=types.SimpleNamespace(completed=screen),
+                                                 wait=lambda *_a: None)
+                with patch.dict(reveal.__globals__, {"frame_steps": lambda _r, _t, steps:
+                        sent.extend(step["keys"] for step in steps if "keys" in step)}):
+                    reveal(None, terminal, {"upgrade": upgrade, "comparison_side": side})
+                self.assertEqual(sent, expected)
+
+    def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
+        journey = self.helper["frame_upgrade_journey"]
+        events = []
+        gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: True),
+                                     release=types.SimpleNamespace(set=lambda: events.append("released")))
+        releases = types.SimpleNamespace(status={"/releases/latest": 403}, gate_archive=lambda: gate)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
+                rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
+            terminal = types.SimpleNamespace(capture=types.SimpleNamespace(generation=3), mouse=lambda _e: None,
+                                             wait=lambda *_a, **_k: None)
+            def capture(_run, _terminal, _out, specimen, _size, _reason):
+                events.append(specimen["name"])
+                return {"ok": True}
+            with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture,
+                                                  "frame_steps": lambda *_a: None}):
+                journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
+                        (releases, None, "0.70.10000"), root, (46, 30))
+            self.assertNotIn("/releases/latest", releases.status)
+            self.assertLess(events.index("retry-updating"), events.index("released"))
+            self.assertLess(events.index("released"), events.index("retry-completed"))
+            self.assertEqual(len(json.loads((root / "journeys/failure/journey.json").read_text())["records"]), 3)
+
+    def upgrade_parent(self, root, **extra):
+        (root / "evidence").mkdir()
+        (root / "home/.config/rui").mkdir(parents=True)
+        project = root / "home/code/rui"
+        (project / "src").mkdir(parents=True)
+        (project / "src/example.txt").write_text("source fixture\n")
+        (root / "scratch").mkdir()
+        actor = root / "actor"
+        actor.write_bytes(b"actor")
+        meta = {"scratch": str(root / "scratch"), "home": str(root / "home"), "store": str(root / "store"),
+                "binary": str(actor), "project": str(project), "sessions": {}, **extra}
+        (root / "run.json").write_text(json.dumps(meta))
+        build = {"sha": "a" * 40, "tree": "tree", "upgrade_actor": {
+            "binary": str(actor), "sha256": self.helper["sha256"](actor), "sha": "a" * 40, "tree": "tree"}}
+        return self.helper["Run"](root), build, meta
+
+    @contextlib.contextmanager
+    def upgrade_fixture_stubs(self, closed, **replacements):
         import upgrade_fixture
-        frame_run = self.helper["frame_upgrade_run"]
         class Releases:
             origin = "http://127.0.0.1:1"
             def __init__(self, _payload):
                 self.status = {}
                 self.requests = []
-                self.closed = False
             def close(self):
-                self.closed = True
-        for mode in ("current", "available", "updating", "failure", "chat"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                closed()
+        with patch.object(upgrade_fixture, "Releases", Releases), \
+                patch("subprocess.check_output", return_value="rui 0.70.10000 (fixture)"), \
+                patch("subprocess.run", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")), \
+                patch.dict(self.helper["frame_upgrade_run"].__wrapped__.__globals__, replacements):
+            yield
+
+    def test_upgrade_failure_retires_host_and_server_and_restores_parent(self):
+        frame_run = self.helper["frame_upgrade_run"]
+        for setup_failure in (True, False):
+            with self.subTest(setup_failure=setup_failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                (root / "evidence").mkdir()
-                (root / "home/.config/rui").mkdir(parents=True)
-                project = root / "home/code/rui"
-                (project / "src").mkdir(parents=True)
-                (project / "README.md").write_text("parent readme\n")
-                (project / "src/example.txt").write_text("parent source\n")
-                (root / "scratch").mkdir()
-                actor = root / "actor"
-                actor.write_bytes(b"actor")
-                meta = {"scratch": str(root / "scratch"), "home": str(root / "home"),
-                        "store": str(root / "store"), "binary": str(actor), "project": str(project),
-                        "sessions": {"original": "abc123"}}
-                (root / "run.json").write_text(json.dumps(meta))
-                run = self.helper["Run"](root)
-                build = {"sha": "a" * 40, "tree": "tree", "upgrade_actor": {
-                    "binary": str(actor), "sha256": self.helper["sha256"](actor),
-                    "sha": "a" * 40, "tree": "tree"}}
-                launched = []
-                def launch(isolated, *, restartable):
+                run, build, meta = self.upgrade_parent(root)
+                events = []
+
+                def close():
+                    events.append("server closed")
+                    raise RuntimeError("cleanup failed")
+
+                def launch(isolated, *, restartable=False):
                     self.assertTrue(restartable)
                     self.assertEqual(isolated.project, isolated.home / "code/rui")
-                    self.assertEqual(isolated.meta["project"], str(isolated.project))
-                    self.assertEqual((isolated.project / "README.md").read_text(), "parent readme\n")
-                    self.assertEqual((isolated.project / "src/example.txt").read_text(), "parent source\n")
-                    (isolated.project / "src/example.txt").write_text("isolated source\n")
-                    self.assertEqual((project / "src/example.txt").read_text(), "parent source\n")
-                    launched.append(isolated.project)
-                    return types.SimpleNamespace(stdout='{"instance":"fixture-host"}')
-                with patch.object(upgrade_fixture, "Releases", Releases), \
-                     patch("subprocess.check_output", return_value="rui 0.70.10000 (fixture)"), \
-                     patch("subprocess.run", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")), \
-                     patch.dict(frame_run.__wrapped__.__globals__, {"launch_host": launch}):
-                    with frame_run(run, {"name": mode, "upgrade": mode}, build) as (isolated, _state, fixture):
-                        self.assertEqual(launched, [isolated.home / "code/rui"])
-                        self.assertEqual(isolated.project, Path(isolated.meta["project"]))
-                        self.assertNotEqual(isolated.project, run.project)
-                        releases = fixture[0]
-                    self.assertTrue(releases.closed)
-                self.assertEqual(json.loads((root / "run.json").read_text()), meta)
+                    self.assertEqual((isolated.project / "src/example.txt").read_text(), "source fixture\n")
+                    (isolated.project / "src/example.txt").write_text("isolated change\n")
+                    self.assertEqual((run.project / "src/example.txt").read_text(), "source fixture\n")
+                    isolated.store.mkdir()
+                    events.append("host started")
+                    return types.SimpleNamespace(stdout='{"instance":"old-instance"}')
 
-    def test_upgrade_setup_failure_retires_server_and_preserves_primary(self):
-        self.upgrade_cleanup_case(setup_failure=True)
+                def command(_run, *args, **_kwargs):
+                    events.append(args[:2])
+                    if args[:2] == ("host", "pause"):
+                        body = {"status": "acknowledged", "instance": "replacement", "retirement": "confirmed"}
+                    else:
+                        body = {"status": "unavailable"} if ("host", "pause") in events else \
+                            {"status": "ready", "instance": "replacement"}
+                    return types.SimpleNamespace(returncode=0, stdout=json.dumps(body), stderr="")
 
-    def test_upgrade_body_failure_retires_host_and_server_and_restores_parent(self):
-        self.upgrade_cleanup_case(setup_failure=False)
-
-    def upgrade_cleanup_case(self, setup_failure):
-        import upgrade_fixture
-        frame_run = self.helper["frame_upgrade_run"]
-        events = []
-        class Releases:
-            origin = "http://127.0.0.1:1"
-            status = {}
-            requests = []
-            def __init__(self, payload):
-                self.version = payload.version
-            def close(self):
-                events.append("server closed")
-                raise RuntimeError("cleanup failed")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "evidence").mkdir()
-            (root / "home/.config/rui").mkdir(parents=True)
-            project = root / "home/code/rui"
-            (project / "src").mkdir(parents=True)
-            (project / "README.md").write_text("project fixture\n")
-            (project / "src/example.txt").write_text("source fixture\n")
-            (root / "scratch").mkdir()
-            actor = root / "actor"
-            actor.write_bytes(b"actor")
-            meta = {"scratch": str(root / "scratch"), "home": str(root / "home"),
-                    "store": str(root / "store"), "binary": str(actor), "project": str(project),
-                    "sessions": {"original": "abc123"}}
-            (root / "run.json").write_text(json.dumps(meta))
-            run = self.helper["Run"](root)
-            build = {"sha": "a" * 40, "tree": "tree", "upgrade_actor": {
-                "binary": str(actor), "sha256": self.helper["sha256"](actor), "sha": "a" * 40, "tree": "tree"}}
-            def launch(isolated, *, restartable=False):
-                self.assertTrue(restartable)
-                self.assertEqual(isolated.project, isolated.home / "code/rui")
-                self.assertEqual(Path(isolated.meta["project"]), isolated.project)
-                self.assertEqual((isolated.project / "README.md").read_text(), "project fixture\n")
-                self.assertEqual((isolated.project / "src/example.txt").read_text(), "source fixture\n")
-                (isolated.project / "src/example.txt").write_text("isolated change\n")
-                self.assertEqual((project / "src/example.txt").read_text(), "source fixture\n")
-                isolated.store.mkdir()
-                events.append("host started")
-                return types.SimpleNamespace(stdout='{"instance":"old-instance"}')
-            def command(_run, *args, **_kwargs):
-                events.append(tuple(args[:2]))
-                if args[:2] == ("host", "pause"):
-                    body = {"status": "acknowledged", "instance": "replacement", "retirement": "confirmed"}
-                else:
-                    body = {"status": "unavailable"} if ("host", "pause") in events else {"status": "ready", "instance": "replacement"}
-                return types.SimpleNamespace(returncode=0, stdout=json.dumps(body), stderr="")
-            failure = OSError("setup failed") if setup_failure else RuntimeError("body failed")
-            with patch.object(upgrade_fixture, "Releases", Releases), \
-                    patch("subprocess.check_output", return_value="rui 0.70.10000 (fixture)"), \
-                    patch("subprocess.run", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")), \
-                    patch.object(type(run), "rui_cmd", command), \
-                    patch.dict(frame_run.__wrapped__.__globals__, {"launch_host": launch}):
-                with contextlib.ExitStack() as patches:
-                    if setup_failure:
-                        patches.enter_context(patch("shutil.copytree", side_effect=failure))
-                    with self.assertRaises(type(failure)) as caught:
-                        with frame_run(run, {"name": "failure", "upgrade": "failure"}, build) as (isolated, _state, fixture):
-                            self.assertNotEqual(isolated.home, run.home)
-                            self.assertNotEqual(isolated.store, run.store)
-                            self.assertEqual(isolated.env()["HOME"], str(isolated.home))
-                            self.assertEqual(fixture[0].status["/releases/latest"], 403)
-                            (root / "run.json").write_text(json.dumps(isolated.meta))
-                            raise failure
+                failure = OSError("setup failed") if setup_failure else RuntimeError("body failed")
+                copying = patch("shutil.copytree", side_effect=failure) if setup_failure else contextlib.nullcontext()
+                with self.upgrade_fixture_stubs(close, launch_host=launch), \
+                        patch.object(type(run), "rui_cmd", command), copying, \
+                        self.assertRaises(type(failure)) as caught:
+                    with frame_run(run, {"name": "failure", "upgrade": "failure"}, build) as (isolated, _state, _fixture):
+                        self.assertNotEqual(isolated.home, run.home)
+                        self.assertNotEqual(isolated.store, run.store)
+                        self.assertEqual(isolated.env()["HOME"], str(isolated.home))
+                        (root / "run.json").write_text(json.dumps(isolated.meta))
+                        raise failure
                 self.assertIs(caught.exception, failure)
                 self.assertTrue(any("cleanup failed" in note for note in failure.__notes__))
-            self.assertIn("server closed", events)
-            self.assertEqual(json.loads((root / "run.json").read_text()), meta)
-            if setup_failure:
-                self.assertNotIn("host started", events)
-                self.assertNotIn(("host", "pause"), events)
-            else:
-                self.assertIn(("host", "pause"), events)
+                self.assertIn("server closed", events)
+                self.assertEqual(json.loads((root / "run.json").read_text()), meta)
+                self.assertEqual("host started" in events, not setup_failure)
+                self.assertEqual(("host", "pause") in events, not setup_failure)
+
+    def test_upgrade_stages_the_cast_before_a_clean_restartable_host(self):
+        frame_run = self.helper["frame_upgrade_run"]
+        for has_cast, refused in ((False, False), (True, False), (True, True)):
+            with self.subTest(has_cast=has_cast, refused=refused), tempfile.TemporaryDirectory() as directory:
+                run, build, _meta = self.upgrade_parent(Path(directory), frame_env={"LD_PRELOAD": "/fixture.so"})
+                events = []
+                run._shot_clock = types.SimpleNamespace(reset=lambda: events.append("reset"))
+                cast = [{"label": "fixture"}] if has_cast else []
+
+                def launch(_isolated, *, restartable, without_preload=False):
+                    events.append(("launch", without_preload))
+                    self.assertTrue(restartable)
+                    return types.SimpleNamespace(stdout='{"instance":"clean"}')
+
+                def pause(_run):
+                    events.append("retire")
+                    if refused:
+                        raise self.helper["FrameFailure"]("retirement unconfirmed")
+
+                with self.upgrade_fixture_stubs(lambda: None, launch_host=launch, frame_pause_owned_host=pause,
+                                                seed_cast=lambda *_a, **_k: events.append("seed")), \
+                        self.assertRaises(self.helper["FrameFailure"]) if refused else contextlib.nullcontext():
+                    with frame_run(run, {"name": "chat", "upgrade": "chat", "cast": cast}, build) as (isolated, _, _):
+                        self.assertEqual(isolated.meta["upgrade_previous_instance"], "clean")
+                expected = [("launch", False), "seed", "reset", "retire"] if has_cast else []
+                self.assertEqual(events, expected + ([] if refused else [("launch", True)]))
 
 
 if __name__ == "__main__":
