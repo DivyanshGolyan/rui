@@ -11,7 +11,6 @@ pub fn hostLanes(mysql: bool) u8 {
 }
 const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
-const mail_ready = @import("mail_ready.zig");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
 const store_schema = @import("schema.zig");
@@ -143,68 +142,6 @@ pub const Observed = command_reply.Observed;
 const mysql_metrics = @import("engine/mysql_metrics.zig");
 pub const metrics_enabled = mysql_metrics.enabled;
 
-pub const MailPumpOwner = struct {
-    mutex: std.Io.Mutex = .init,
-    released: std.Io.Condition = .init,
-    state: State = .idle,
-    waiting: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
-
-    const State = union(enum) {
-        idle,
-        claimed: std.Thread.Id,
-
-        fn apply(state: *State, event: union(enum) { claim: std.Thread.Id, release: std.Thread.Id }) void {
-            state.* = switch (event) {
-                .claim => |me| claimed: {
-                    std.debug.assert(state.* == .idle);
-                    break :claimed .{ .claimed = me };
-                },
-                .release => |me| released: {
-                    std.debug.assert(state.claimed == me);
-                    break :released .idle;
-                },
-            };
-        }
-    };
-
-    pub fn contendedForTesting(self: *const MailPumpOwner) bool {
-        return self.waiting.load(.acquire) != 0;
-    }
-
-    pub fn claim(self: *MailPumpOwner, io: std.Io) void {
-        const me = std.Thread.getCurrentId();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        while (self.state == .claimed) {
-            std.debug.assert(self.state.claimed != me);
-            if (@import("builtin").is_test) _ = self.waiting.fetchAdd(1, .release);
-            self.released.waitUncancelable(io, &self.mutex);
-            if (@import("builtin").is_test) _ = self.waiting.fetchSub(1, .release);
-        }
-        self.state.apply(.{ .claim = me });
-    }
-
-    pub fn release(self: *MailPumpOwner, io: std.Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.state.apply(.{ .release = std.Thread.getCurrentId() });
-        self.released.signal(io);
-    }
-};
-
-pub const MailState = struct {
-    owner: MailPumpOwner = .{},
-    testing: if (@import("builtin").is_test) struct { park: bool = false, waits: usize = 0 } else void = if (@import("builtin").is_test) .{} else {},
-    pairs: mail_ready.Ready,
-    cursor: ?@import("domain/mail.zig").Cursor = null,
-    held: ?@import("../bounded.zig").Bounded(change_ring.id_bytes) = null,
-    generation: ?u64 = null,
-    notice_pending: std.atomic.Value(bool) = .init(true),
-    results_waiting: bool = false,
-    left: @import("mail_left_out.zig") = .{},
-    parked: ?*anyopaque = null,
-};
-
 pub const RecoveryGate = struct {
     launch: std.Io.Mutex = .init,
     ownership: std.atomic.Value(u32) = .init(0),
@@ -257,15 +194,11 @@ pub const RecoveryGate = struct {
 pub const catalog_key = "model-catalog";
 
 pub const Store = struct {
-    pub const MailBinding = union(enum) { workspace_only, stored: ContentReference };
-    pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, MailBinding) anyerror!?skills_domain.MessageCapture;
     mail: struct {
         configure: *const fn (*Store, command_domain.Configure.Input, Faults, MessageDispatch) anyerror!void,
         submit_message: *const fn (*Store, MessageDispatch, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         send: *const fn (*Lane, command_domain.SendAgentMessage.Input, Faults) anyerror!command_domain.SendResult,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
-        poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
-        finish_parked: *const fn (*Store) anyerror!void,
     },
 
     io: std.Io,
@@ -352,22 +285,6 @@ pub const Store = struct {
         comptime std.debug.assert(@import("builtin").is_test);
         destroyRing(self.changes);
         self.* = undefined;
-    }
-
-    pub fn pollCapturedForTesting(self: *Store, captured: ?*const skills_domain.MessageCapture, faults: Faults) !bool {
-        return self.mail.poll(self, null, captured, faults);
-    }
-
-    pub fn mailState(self: *Store) *MailState {
-        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).pump;
-    }
-
-    pub fn pollMail(self: *Store, binder: ?Binder, faults: Faults) !bool {
-        return self.mail.poll(self, binder, null, faults);
-    }
-
-    pub fn finishParkedMail(self: *Store) !void {
-        return self.mail.finish_parked(self);
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
@@ -901,7 +818,6 @@ pub const Store = struct {
     }
 
     pub fn peerCommitted(self: *Store) void {
-        self.mailState().notice_pending.store(true, .release);
         for (self.lanes()) |*lane| lane.noticeMail();
         self.notifyDispatch(null);
     }
@@ -1254,7 +1170,7 @@ pub const Store = struct {
     }
 
     fn invalidateReadiness(lane: *Lane) void {
-        lane.forgetEmptyMail();
+        lane.host.peerCommitted();
         lane.ready.distrust();
     }
 
@@ -4995,18 +4911,6 @@ pub const Lane = struct {
         return Store.waitObservation(fromContext(context), serial);
     }
 
-    pub fn forgetEmptyMail(lane: *Lane) void {
-        lane.shard.forgetEmptyMail();
-        lane.host.peerCommitted();
-    }
-
-    pub fn emptyMail(lane: *Lane) ?*std.EnumSet(Shard.MailIndex) {
-        const self = lane.host;
-        const shard = &lane.shard;
-        if (lane.count != 1 or shard.batch != .none or self.isFenced() or self.redoPending()) return null;
-        return &shard.empty_mail;
-    }
-
     pub fn engineOf(lane: *Lane) *Engine {
         comptime std.debug.assert(@import("builtin").is_test);
         return &lane.engine;
@@ -5241,7 +5145,6 @@ pub const Lane = struct {
 };
 
 const OutOfLine = struct {
-    pump: MailState,
     lanes: [K]Lane,
     active: u8 = 1,
     declaration_bytes: [K][@import("../tool_record.zig").app_tools.arena_bytes]u8,
@@ -5274,9 +5177,6 @@ const LaneLoss = struct {
 };
 
 pub const Shard = struct {
-    const MailIndex = enum { pairs, results };
-
-    empty_mail: std.EnumSet(MailIndex) = .empty,
     batch: write_batch.State = .none,
     transaction: Transaction = .{},
     touched: change_ring.Touched = .{},
@@ -5299,10 +5199,6 @@ pub const Shard = struct {
             transaction.taken = .empty;
         }
     };
-
-    pub fn forgetEmptyMail(shard: *Shard) void {
-        shard.empty_mail = .empty;
-    }
 
     fn useScratch(shard: *Shard, use: ScratchUse) void {
         std.debug.assert(use == .none or shard.scratch_use == .none or shard.scratch_use == use);
@@ -5328,7 +5224,6 @@ fn createRing(count: u8) error{OutOfMemory}!*Guarded(change_ring.Ring) {
     const bytes = std.heap.page_allocator.rawAlloc(@sizeOf(OutOfLine), .of(OutOfLine), @returnAddress()) orelse return error.OutOfMemory;
     const owned: *OutOfLine = @ptrCast(@alignCast(bytes));
     owned.active = count;
-    owned.pump = .{ .pairs = .init(count) };
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.command_keys = .init(@splat(null));
@@ -5351,8 +5246,6 @@ fn createRing(count: u8) error{OutOfMemory}!*Guarded(change_ring.Ring) {
 
 fn destroyRing(ring: *Guarded(change_ring.Ring)) void {
     const owned: *OutOfLine = @fieldParentPtr("ring", ring);
-    owned.pump.pairs.deinit(std.heap.c_allocator);
-    owned.pump.left.deinit();
     std.heap.page_allocator.rawFree(@as([*]u8, @ptrCast(owned))[0..@sizeOf(OutOfLine)], .of(OutOfLine), @returnAddress());
 }
 
@@ -5904,7 +5797,7 @@ pub const BatchExecutor = struct {
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
         const lane = executor.lane;
-        lane.forgetEmptyMail();
+        lane.host.peerCommitted();
         const rolled_back = lane.engine == .mysql and lane.engine.mysql.rolledBackGroup();
         _ = @errorName(lane.classify(err));
         if (rolled_back) return;

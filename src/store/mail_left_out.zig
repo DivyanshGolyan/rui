@@ -1,5 +1,5 @@
 const std = @import("std");
-const Key = @import("mail_ready.zig").Key;
+const Key = @import("session_mail.zig").Key;
 const stderr = @import("../stderr.zig");
 
 keys: std.AutoHashMapUnmanaged(Key, void) = .empty,

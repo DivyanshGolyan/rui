@@ -3,62 +3,22 @@ const core = @import("Store.zig");
 const Store = core.Store;
 const Lane = core.Lane;
 const transition = @import("transition.zig");
-const ready = @import("mail_ready.zig");
-const protocol = @import("session_mail.zig");
-const mail = @import("domain/mail.zig");
 const commands = @import("domain/command.zig");
 const mail_round = @import("mail_round.zig");
-const claims = @import("domain/birth_claim.zig");
-const Capture = @import("domain/skills.zig").MessageCapture;
-const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
-const Binder = Store.Binder;
 
 pub const driver: @FieldType(Store, "mail") = .{
     .configure = Producer(commands.Configure).submitDispatched,
     .submit_message = submitMessage,
     .send = mail_round.Hop.send,
     .start_agent = Producer(commands.StartAgent).submit,
-    .poll = poll,
-    .finish_parked = finishParked,
 };
-
-fn finishParked(db: *Store) !void {
-    const owner = &db.mailState().owner;
-    owner.claim(db.io);
-    defer owner.release(db.io);
-    return mail_round.finishParked(db);
-}
-
-fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
-    const self = db.mailState();
-    self.owner.claim(db.io);
-    defer self.owner.release(db.io);
-    const park = @import("builtin").is_test and prepared == null and self.testing.park;
-    if (mail_round.parkedRound(self)) |round| return mail_round.advance(db, round, park);
-    const idle = self.cursor == null and self.held == null;
-    const pairs = self.pairs.pending();
-    const waiting = self.results_waiting or pairs.blocked;
-    const start = idle and (self.notice_pending.swap(false, .acquire) or (waiting and self.generation != db.commitGeneration()));
-    if (!start and idle and !pairs.queued) return false;
-    var round: mail_round.Round = .{ .start = start, .discovers = start or !idle, .bind = bind, .prepared = prepared, .faults = faults };
-    return mail_round.advance(db, &round, park);
-}
 
 const Submission = struct {
     parent: Id,
     source: @import("domain/creation.zig").Source,
     key: []const u8,
     digest: [32]u8,
-
-    fn selectBirthHeld(lane: *Lane, input: Submission) !claims.Selection {
-        const self = lane.host;
-        const entry = try core.enter(lane, .none);
-        defer entry.release();
-        var a: Reader = .open(&entry);
-        defer a.deinit();
-        return entry.finish(error{}, claims.select(&a, self.io, input.parent, input.key, input.source, input.digest));
-    }
 };
 
 fn submissionFor(comptime T: type, input: T.Input, buffer: []u8) ?Submission {
@@ -149,39 +109,4 @@ fn Producer(comptime T: type) type {
             if (T == commands.StartAgent) return birth.agent;
         }
     };
-}
-
-pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: anytype) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const keys = [_]ready.Key{ready.Key.of(pair)};
-    const scratch = try arena.allocator().create(mail.Scratch);
-    var preview: [1]?mail.Preview = .{null};
-    var bindings: [1]?Store.MailBinding = .{null};
-    meter.start();
-    _ = try db.queue().run(Submission.selectBirthHeld, db.bindTo(&pair.to.ref), .{Submission{ .parent = pair.to.ref, .source = .configure, .key = "new", .digest = @splat(0) }});
-    try meter.stop(.selectBirth);
-    meter.start();
-    _ = try db.queue().run(mail_round.discoverMailHeld, db.bind(), .{null});
-    try meter.stop(.discoverMail);
-    meter.start();
-    _ = try mail_round.discoverResults(db, null);
-    try meter.stop(.discoverResults);
-    meter.start();
-    _ = try db.queue().run(mail_round.heldBindingHeld, db.bindTo(&pair.to.ref), .{ pair.to, arena.allocator() });
-    try meter.stop(.heldBinding);
-    meter.start();
-    try std.testing.expectEqual(.empty, try db.queue().write(mail_round.drainResultHeld, db.bindTo(&pair.to.ref), .{ pair.to, null, core.Faults{} }));
-    try meter.stop(.drainResult);
-    meter.start();
-    try db.queue().run(mail_round.mailPreflightHeld, db.bindTo(&keys[0].target), .{ &keys, scratch, &preview, &bindings, arena.allocator() });
-    try meter.stop(.mailPreflight);
-    meter.start();
-    const results = try mail_round.receiveWrite(db, @TypeOf(hook.*), &keys, hook, .{});
-    try db.settle();
-    const result = results[0].delivered;
-    try meter.stop(.receiveMail);
-    meter.start();
-    try db.queue().write(mail_round.forgetMailHeld, db.bindTo(&result.token.address.pair.from.ref), .{&[_]mail.DeliveryToken{result.token}});
-    try meter.stop(.forgetMail);
 }

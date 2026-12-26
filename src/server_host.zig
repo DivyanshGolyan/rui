@@ -507,12 +507,6 @@ pub const Lifecycle = struct {
         self.fenceDispatch(phase, err);
     }
 
-    pub fn mailRoundFailed(self: *Lifecycle, store: *store_module.Store, err: anyerror) error{Fence}!void {
-        if (err == error.OutOfMemory) return;
-        self.storeFailure(store, "Session delivery", err);
-        return error.Fence;
-    }
-
     pub fn fenceDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
         const line = self.fence(.stopping, phase, err);
         if (line == .none) return;

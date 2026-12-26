@@ -159,10 +159,6 @@ pub fn prepareCreation(allocator: std.mem.Allocator, scratch_allocator: std.mem.
     return .{ .initial = initial_value, .captured = with(try bind(allocator, io, text, found), try agents_md_chain.candidates(allocator, io, &.{workspace}, .{})) };
 }
 
-pub fn bindTo(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, text: Text) !?storage.MessageCapture {
-    return bindAt(allocator, io, store, session, null, text);
-}
-
 fn bindAt(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, places: ?[]const []const u8, text: Text) !?storage.MessageCapture {
     const agents_md = try agents_md_chain.unshown(allocator, io, store, session, places, .{}) orelse return null;
     if (!try hasReferences(allocator, io, text)) return with(null, agents_md);

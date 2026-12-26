@@ -751,8 +751,7 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (comptime editsItems(sql)) try syncItemEntries(storage);
     if (comptime editsEffort(sql)) try forgetEffort(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) {
-        storage.mailState().generation = null;
-        for (storage.lanes()) |*lane| lane.forgetEmptyMail();
+        storage.peerCommitted();
         try rederiveHeads(storage);
     }
 }

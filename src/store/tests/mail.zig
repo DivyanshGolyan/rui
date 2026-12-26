@@ -5,13 +5,12 @@ const fixtures = @import("../tests.zig");
 const transition = @import("../transition.zig");
 const rsql = @import("../rsql.zig");
 const mail = @import("../domain/mail.zig");
+const tree_mail = @import("../domain/tree_mail.zig");
 const protocol = @import("../session_mail.zig");
 const wire_protocol = @import("../../protocol.zig");
-const ready = @import("../mail_ready.zig");
 const change_ring = @import("../../change_ring.zig");
 const store_slice = @import("../../store_slice.zig");
 const skills_domain = @import("../domain/skills.zig");
-const content_domain = @import("../domain/content.zig");
 const content_string = @import("../../content_string.zig");
 const command_reply = @import("../../command_reply.zig");
 const syncer = @import("../syncer.zig");
@@ -19,7 +18,7 @@ const poll = @import("test_poll");
 const wire_request = @import("../../wire_request.zig");
 const mail_round = @import("../mail_round.zig");
 const store_core = @import("../Store.zig");
-const Key = ready.Key;
+const Key = protocol.Key;
 const count = testing.queryU64;
 const engineOf = testing.engineOf;
 const sender: protocol.Birth = .{ .ref = "aaaaaa".*, .id = 41 };
@@ -46,7 +45,7 @@ const Send = struct {
     pub const Guards = error{CorruptStore};
     letters: []const mail.Letter,
     posts: mail.Posts = .{},
-    sent: [ready.credit]protocol.Address = undefined,
+    sent: [protocol.page]protocol.Address = undefined,
 
     pub fn step(self: *Send, writer: anytype, _: u32) !fixtures.TestingAsk {
         for (self.letters, 0..) |item, i| self.sent[i] = try self.posts.add(writer, item);
@@ -55,11 +54,11 @@ const Send = struct {
     }
 };
 
-fn postHeld(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![ready.credit]protocol.Address {
+fn postHeld(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![protocol.page]protocol.Address {
     return post(lane, letters);
 }
 
-fn post(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![ready.credit]protocol.Address {
+fn post(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![protocol.page]protocol.Address {
     var send: Send = .{ .letters = letters };
     try transition.apply(lane, fixtures.TestingScript(Send), &send, .{});
     return send.sent;
@@ -128,7 +127,6 @@ fn forget(storage: *Store, tokens: []const mail.DeliveryToken) !void {
     try transition.apply(storage.testingLane(), mail.Forget, tokens, .{});
 }
 
-const Stall = syncer.Syncer.Stall;
 test "Session mail replays a lost token and forgets only the exact address before a sparse successor" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -241,59 +239,41 @@ test "Session mail guard loss rolls back the whole cohort including its reverse 
 
 pub const Driver = struct {
     storage: *Store,
-    queue: ready.Ready = .init(1),
-    hook: Hook = .{},
+    keys: std.ArrayList(Key) = .empty,
+
+    pub fn deinit(self: *Driver) void {
+        self.keys.deinit(std.testing.allocator);
+    }
 
     pub fn discover(self: *Driver) !usize {
-        var cursor: ?mail.Cursor = null;
-        var total: usize = 0;
-        while (true) {
-            const page = try transition.apply(self.storage.testingLane(), mail.Discover, cursor, .{});
-            for (page.keys[0..page.len]) |key| try self.queue.notice(std.testing.allocator, key);
-            total += page.len;
-            cursor = page.after orelse return total;
-        }
+        const page = try transition.apply(self.storage.testingLane(), mail.Discover, null, .{});
+        try std.testing.expectEqual(null, page.after);
+        try self.keys.appendSlice(std.testing.allocator, page.keys[0..page.len]);
+        return page.len;
     }
 
-    fn poll(self: *Driver) !usize {
-        return self.deliver(&self.hook, false, .{});
-    }
-
-    pub fn deliver(self: *Driver, hook: anytype, lose: bool, faults: @import("../Store.zig").Faults) !usize {
-        const pass = self.queue.poll();
-        const keys = pass.by_lane[0].slice();
-        if (keys.len == 0) return 0;
-        errdefer for (keys) |key| self.queue.finish(key, .retry);
+    pub fn deliver(self: *Driver, hook: anytype, lose: bool, faults: store_core.Faults) !usize {
+        if (self.keys.items.len == 0) return 0;
+        const key = self.keys.items[0];
         const Receive = mail.Receive(@TypeOf(hook.*));
         const Job = struct {
-            fn commit(lane: *@import("../Store.zig").Lane, input: Receive.Input, initial: @TypeOf(hook.*), injected: @import("../Store.zig").Faults) !mail.Results {
+            fn commit(lane: *store_core.Lane, input: Receive.Input, initial: @TypeOf(hook.*), injected: store_core.Faults) !mail.Results {
                 input.hook.* = initial;
                 return transition.apply(lane, Receive, input, injected);
             }
         };
         var scratch: mail.Scratch = undefined;
         var tentative = hook.*;
-        const results = try self.storage.queue().write(Job.commit, self.storage.testingLane(), .{ Receive.Input{ .keys = keys, .hook = &tentative, .scratch = &scratch }, hook.*, faults });
+        const results = try self.storage.queue().write(Job.commit, self.storage.testingLane(), .{ Receive.Input{ .keys = &.{key}, .hook = &tentative, .scratch = &scratch }, hook.*, faults });
         hook.* = tentative;
-        if (lose) {
-            for (keys) |key| self.queue.finish(key, .retry);
-            return keys.len;
-        }
-        var tokens: [ready.credit]mail.DeliveryToken = undefined;
-        var len: usize = 0;
-        for (results[0..keys.len]) |result| if (result == .delivered) {
-            const done = result.delivered;
-            tokens[len] = done.token;
-            len += 1;
-            if (done.replied) try self.queue.notice(std.testing.allocator, Key.of(done.token.address.pair.reversed()));
-        };
-        try forget(self.storage, tokens[0..len]);
-        for (keys, 0..) |key, slot| self.queue.finish(key, switch (results[slot]) {
-            .blocked => .blocked,
-            .empty => .empty,
-            .delivered => .cleaned,
-        });
-        return keys.len;
+        if (lose) return 1;
+        _ = self.keys.orderedRemove(0);
+        if (results[0] != .delivered) return 1;
+        const done = results[0].delivered;
+        if (done.replied) try self.keys.append(std.testing.allocator, Key.of(done.token.address.pair.reversed()));
+        try forget(self.storage, &.{done.token});
+        try self.keys.append(std.testing.allocator, key);
+        return 1;
     }
 };
 
@@ -335,7 +315,7 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
     }.run);
 }
 
-test "Session mail cold poll spans index pages and a blocked self send resumes ahead of its own reply" {
+test "Session mail to itself waits while blocked, then arrives in order ahead of its own replies" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -345,31 +325,18 @@ test "Session mail cold poll spans index pages and a blocked self send resumes a
             defer storage.close() catch unreachable;
             const live = try installed(&storage);
             const self: protocol.Pair = .{ .from = live, .to = live };
-            var letters: [ready.credit]mail.Letter = undefined;
-            for (&letters, 0..) |*item, i| {
-                var target = vacant;
-                target.ref[5] = @import("../../session_id.zig").alphabet[i];
-                item.* = letter(.{ .from = sender, .to = target }, .input);
-            }
-            _ = try post(storage.testingLane(), &letters);
             _ = try post(storage.testingLane(), &.{ letter(self, .event), letter(self, .event) });
-            var driver: Driver = .{ .storage = &storage, .hook = .{ .block = true } };
-            defer driver.queue.deinit(std.testing.allocator);
-            try std.testing.expectEqual(17, try driver.discover());
-            try std.testing.expectEqual(ready.credit, try driver.poll());
-            _ = try driver.poll();
-            _ = try driver.poll();
-            try std.testing.expectEqual(0, try driver.poll());
-            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-            try std.testing.expectEqual(16, try count(&storage, "SELECT count(*) FROM session_received", .{}));
-            driver.hook = .{ .reply = true };
-            try driver.queue.notice(std.testing.allocator, Key.of(self));
-            for (0..4) |_| try std.testing.expectEqual(1, try driver.poll());
-            try std.testing.expectEqual(4, driver.hook.staged);
+            var hook: Hook = .{ .block = true };
+            try std.testing.expect((try receive(&storage, &hook, &.{Key.of(self)}))[0] == .blocked);
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+            hook = .{ .reply = true };
+            for (0..4) |i| {
+                const done = (try receive(&storage, &hook, &.{Key.of(self)}))[0].delivered;
+                try std.testing.expectEqual(i < 2, done.replied);
+                try forget(&storage, &.{done.token});
+            }
+            try std.testing.expectEqual(4, hook.staged);
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-            try std.testing.expectEqual(17, try count(&storage, "SELECT count(*) FROM session_received", .{}));
-            try std.testing.expectEqual(1, try driver.poll());
-            try std.testing.expectEqual(0, try driver.poll());
         }
     }.run);
 }
@@ -421,12 +388,12 @@ test "Session mail retains private bytes and multipart handles across post, rece
     }.run);
 }
 
-const Tree = @import("../domain/tree_mail.zig").Hook;
+const Tree = tree_mail.Hook;
 
 pub fn hop(storage: *Store, from: []const u8, to: []const u8, tree: *Tree, lose: bool) !void {
     var driver: Driver = .{ .storage = storage };
-    defer driver.queue.deinit(std.testing.allocator);
-    try driver.queue.notice(std.testing.allocator, .{ .sender = from[0..6].*, .target = to[0..6].* });
+    defer driver.deinit();
+    try driver.keys.append(std.testing.allocator, .{ .sender = from[0..6].*, .target = to[0..6].* });
     try std.testing.expectEqual(1, try driver.deliver(tree, lose, .{}));
 }
 
@@ -581,8 +548,12 @@ fn sendBody(storage: *Store, binding: @import("../domain/action.zig").ActionAtte
     return result.queued.id;
 }
 
-fn drain(storage: *Store, target: protocol.Birth, faults: @import("../Store.zig").Faults) !@import("../domain/tree_mail.zig").Drain.Result {
-    const Drain = @import("../domain/tree_mail.zig").Drain;
+fn discoverResults(storage: *Store) !tree_mail.DiscoverHeld.Result {
+    return transition.apply(storage.testingLane(), tree_mail.DiscoverHeld, null, .{});
+}
+
+fn drain(storage: *Store, target: protocol.Birth, faults: @import("../Store.zig").Faults) !tree_mail.Drain.Result {
+    const Drain = tree_mail.Drain;
     const Job = struct {
         fn commit(lane: *@import("../Store.zig").Lane, input: Drain.Input, inject: @import("../Store.zig").Faults) !Drain.Result {
             return transition.apply(lane, Drain, input, inject);
@@ -615,16 +586,15 @@ test "Session mail claimed Message reply completes archive while the child endin
             try std.testing.expectEqual(.pending, storage.archiveSession(&archive, .{}).accepted.completion);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail a JOIN session_mail b ON b.sender_ref=a.sender_ref AND b.target_ref=a.target_ref WHERE a.kind='ending' AND b.kind='reply' AND a.outbox_id<b.outbox_id", .{}));
             const target: protocol.Birth = .{ .ref = parent.slice()[0..6].*, .id = try count(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{parent.slice()}) };
-            const discoverResults = @import("../mail_round.zig").discoverResults;
-            try std.testing.expectEqual(0, (try discoverResults(&storage, null)).len);
+            try std.testing.expectEqual(0, (try discoverResults(&storage)).len);
             try hop(&storage, child.slice(), parent.slice(), &tree, true);
-            const retained = try discoverResults(&storage, null);
+            const retained = try discoverResults(&storage);
             try std.testing.expectEqual(1, retained.len);
             try std.testing.expectEqual(target, retained.targets[0]);
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered IS NULL", .{}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
-            try std.testing.expectEqual(1, (try discoverResults(&storage, null)).len);
+            try std.testing.expectEqual(1, (try discoverResults(&storage)).len);
             try std.testing.expectEqual(.blocked, try drain(&storage, target, .{}));
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
@@ -644,12 +614,12 @@ test "Session mail claimed Message reply completes archive while the child endin
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             opened = true;
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered IS NULL", .{}));
-            const page = try discoverResults(&storage, null);
+            const page = try discoverResults(&storage);
             try std.testing.expectEqual(1, page.len);
             try std.testing.expectEqual(target, page.targets[0]);
             try testing.drainPeerMail(&storage);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered=1", .{}));
-            try std.testing.expectEqual(0, (try discoverResults(&storage, null)).len);
+            try std.testing.expectEqual(0, (try discoverResults(&storage)).len);
             try std.testing.expectEqual(.empty, try drain(&storage, target, .{}));
             try std.testing.expectEqual(.active, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{parent.slice()}));
@@ -790,8 +760,27 @@ pub fn measureMail(case: *testing.Case, meter: *fixtures.RoundMeter) !void {
     defer meter.storage = previous;
     const pair: protocol.Pair = .{ .from = sender, .to = try installed(&db) };
     _ = try post(db.testingLane(), &.{letter(pair, .event)});
+    const lane = db.testingLane();
+    meter.start();
+    _ = try transition.apply(lane, @import("../domain/birth_claim.zig").Select, .{ .io = db.io, .parent = pair.to.ref, .source = .configure, .key = "new", .digest = @splat(0) }, .{});
+    try meter.stop(.selectBirth);
+    meter.start();
+    _ = try transition.apply(lane, mail.Discover, null, .{});
+    try meter.stop(.discoverMail);
+    meter.start();
+    _ = try discoverResults(&db);
+    try meter.stop(.discoverResults);
+    meter.start();
+    try std.testing.expectEqual(.empty, try drain(&db, pair.to, .{}));
+    try meter.stop(.drainResult);
     var hook: Hook = .{};
-    try @import("../mail_pump.zig").measureForTesting(&db, meter, pair, &hook);
+    meter.start();
+    const token = (try receive(&db, &hook, &.{Key.of(pair)}))[0].delivered.token;
+    try db.settle();
+    try meter.stop(.receiveMail);
+    meter.start();
+    try forget(&db, &.{token});
+    try meter.stop(.forgetMail);
 }
 
 test "Session mail discovery and head lookup stay flat behind ten thousand delivered addresses" {
@@ -832,7 +821,9 @@ test "Session mail discovery and head lookup stay flat behind ten thousand deliv
                 defer reader.deinit();
                 var scratch: mail.Scratch = undefined;
                 var facts: [1]?mail.Preview = .{null};
-                try entry.finish(error{}, mail.preview(&reader, page.keys[0..1], &scratch, &facts));
+                mail.queuePreview(&reader, page.keys[0..1], &scratch);
+                try reader.run();
+                try entry.finish(error{}, mail.finishPreview(page.keys[0..1], &scratch, &facts));
                 try std.testing.expect(facts[0].?.fresh);
                 try std.testing.expectEqual(address.id, scratch.rows.slice()[0].outbox_id.get());
             }
@@ -1062,7 +1053,7 @@ test "held result discovery steps over a row without a birth" {
             if (testing.refusesDamage(&storage, damage)) return;
             const damaged = try testing.configureTestSession(&storage, "damaged");
             try testing.handDelete(&storage, damage, .{damaged.slice()});
-            try std.testing.expectEqual(0, (try mail_round.discoverResults(&storage, null)).len);
+            try std.testing.expectEqual(0, (try discoverResults(&storage)).len);
             try testing.drainPeerMail(&storage);
             try std.testing.expect(!storage.isFenced());
         }
@@ -2013,7 +2004,7 @@ test "store.mysql cross home discovery reads one bounded page per pass and stays
     try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
     defer db.close() catch unreachable;
     const alphabet = @import("../../session_id.zig").alphabet;
-    var letters: [ready.credit + 1]mail.Letter = undefined;
+    var letters: [protocol.page + 1]mail.Letter = undefined;
     var n: usize = 0;
     for (0..alphabet.len * alphabet.len) |i| {
         var remote = vacant;
@@ -2026,8 +2017,8 @@ test "store.mysql cross home discovery reads one bounded page per pass and stays
     }
     try std.testing.expectEqual(letters.len, n);
     const writer = db.bindTo(&sender.ref);
-    _ = try post(writer, letters[0..ready.credit]);
-    _ = try post(writer, letters[ready.credit..]);
+    _ = try post(writer, letters[0..protocol.page]);
+    _ = try post(writer, letters[protocol.page..]);
     var homes: Independent = .{};
     homes.attach(&db);
     defer homes.detach();
@@ -2042,7 +2033,7 @@ test "store.mysql cross home discovery reads one bounded page per pass and stays
         switch (loop.hop.work) {
             .pairs => |*job| {
                 const page = try job.run.answer;
-                try std.testing.expect(page.len <= ready.credit);
+                try std.testing.expect(page.len <= protocol.page);
                 pages += 1;
                 rows += page.len;
             },

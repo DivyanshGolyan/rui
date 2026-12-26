@@ -436,7 +436,6 @@ const cores = .{
     .{ "store/command_replay.zig", @import("store/command_replay.zig") },
     .{ "store/engine/mysql_commit.zig", @import("store/engine/mysql_commit.zig") },
     .{ "store/engine/mysql_refusal.zig", @import("store/engine/mysql_refusal.zig") },
-    .{ "store/mail_ready.zig", @import("store/mail_ready.zig") },
     .{ "store/mail_value.zig", @import("store/mail_value.zig") },
     .{ "store/page_slots.zig", @import("store/page_slots.zig") },
     .{ "store/pass_plan.zig", @import("store/pass_plan.zig") },

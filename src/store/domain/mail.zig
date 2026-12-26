@@ -3,12 +3,11 @@ const Id = @import("../../change_ring.zig").Id;
 const session_id = @import("../../session_id.zig");
 const Ref = @import("../../bounded.zig").Bounded(session_id.bytes);
 const mail = @import("../session_mail.zig");
-const ready = @import("../mail_ready.zig");
 const payload = @import("../mail_value.zig");
 const content = @import("content.zig");
 const rsql = @import("../rsql.zig");
 const transition = @import("../transition.zig");
-const width = ready.credit;
+const width = mail.page;
 
 const insert = rsql.Write(.{
     .sql = "INSERT INTO session_mail(sender_ref,sender_birth,target_ref,target_birth,outbox_id,kind,inline_value,content_id) " ++
@@ -76,64 +75,58 @@ pub const Posts = struct {
 };
 
 pub const Cursor = struct { target: Ref, sender: Ref };
-pub const Discover = Discovery(false);
-pub const DiscoverHome = Discovery(true);
+const pairs = rsql.Read(.{
+    .compound = true,
+    .loop_debt = true,
+    .sql = "WITH remaining AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
+        "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 AND " ++ addressed ++ " ORDER BY sender_ref,outbox_id LIMIT 16)," ++
+        "later AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
+        "WHERE delivered IS NULL AND target_ref>?1 AND " ++ addressed ++ " ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
+        "page AS (SELECT " ++ columns ++ " FROM remaining UNION ALL SELECT " ++ columns ++ " FROM later) " ++
+        "SELECT target_ref,sender_ref,kind='create' AS creating FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
+    .Args = struct { target: Ref, sender: Ref },
+    .Row = struct { target_ref: Ref, sender_ref: Ref, creating: bool },
+    .cardinality = .{ .at_most = width },
+});
+const columns = "target_ref,sender_ref,outbox_id,kind";
+const addressed = @import("../access.zig").sessionRefSql("target_ref") ++ " AND " ++ @import("../access.zig").sessionRefSql("sender_ref");
 
-fn Discovery(comptime directed: bool) type {
-    const addressed = @import("../access.zig").sessionRefSql("target_ref") ++ " AND " ++ @import("../access.zig").sessionRefSql("sender_ref");
-    const columns = "target_ref,sender_ref,outbox_id" ++ (if (directed) ",kind" else "");
-    const pairs = rsql.Read(.{
-        .compound = true,
-        .loop_debt = true,
-        .sql = "WITH remaining AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
-            "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 AND " ++ addressed ++ " ORDER BY sender_ref,outbox_id LIMIT 16)," ++
-            "later AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
-            "WHERE delivered IS NULL AND target_ref>?1 AND " ++ addressed ++ " ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
-            "page AS (SELECT " ++ columns ++ " FROM remaining UNION ALL SELECT " ++ columns ++ " FROM later) " ++
-            "SELECT target_ref,sender_ref" ++ (if (directed) ",kind='create' AS creating" else "") ++ " FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
-        .Args = struct { target: Ref, sender: Ref },
-        .Row = if (directed) struct { target_ref: Ref, sender_ref: Ref, creating: bool } else struct { target_ref: Ref, sender_ref: Ref },
-        .cardinality = .{ .at_most = width },
-    });
+pub const Discover = struct {
+    pub const rounds = transition.rounds(.{ .page = .{.always} });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Input = ?Cursor;
+    pub const Result = struct { keys: [width]mail.Key = undefined, creating: [width]bool = undefined, len: usize = 0, after: ?Cursor = null };
+    pub const Ordinary = error{};
 
-    return struct {
-        const Self = @This();
-        pub const rounds = transition.rounds(.{ .page = .{.always} });
-        pub const round_budget = 1;
-        pub const commit: transition.Commit = .none;
-        pub const begin: ?rounds.At = null;
-        pub const Input = ?Cursor;
-        pub const Result = struct { keys: [width]ready.Key = undefined, creating: if (directed) [width]bool else void = undefined, len: usize = 0, after: ?Cursor = null };
-        pub const Ordinary = error{};
+    input: Input,
+    rows: pairs.Result = .{},
 
-        input: Input,
-        rows: pairs.Result = .{},
-
-        pub fn step(self: *Self, r: *transition.Round(Self), ran: ?rounds.At) !transition.Next(Self) {
-            if (ran == null) {
-                const cursor = self.input;
-                r.read(pairs, .{
-                    .target = if (cursor) |last| last.target else .{},
-                    .sender = if (cursor) |last| last.sender else .{},
-                }, &self.rows);
-                return .{ .round = .page };
-            }
-            var result: Result = .{};
-            for (self.rows.slice()) |*row| {
-                const key: ready.Key = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
-                if (result.len > 0 and std.meta.eql(result.keys[result.len - 1], key)) continue;
-                if (directed) result.creating[result.len] = row.creating;
-                result.keys[result.len] = key;
-                result.len += 1;
-            }
-            if (self.rows.len == width) {
-                const last = &self.rows.slice()[width - 1];
-                result.after = .{ .target = last.target_ref, .sender = last.sender_ref };
-            }
-            return .{ .done = result };
+    pub fn step(self: *Discover, r: *transition.Round(Discover), ran: ?rounds.At) !transition.Next(Discover) {
+        if (ran == null) {
+            const cursor = self.input;
+            r.read(pairs, .{
+                .target = if (cursor) |last| last.target else .{},
+                .sender = if (cursor) |last| last.sender else .{},
+            }, &self.rows);
+            return .{ .round = .page };
         }
-    };
-}
+        var result: Result = .{};
+        for (self.rows.slice()) |*row| {
+            const key: mail.Key = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
+            if (result.len > 0 and std.meta.eql(result.keys[result.len - 1], key)) continue;
+            result.creating[result.len] = row.creating;
+            result.keys[result.len] = key;
+            result.len += 1;
+        }
+        if (self.rows.len == width) {
+            const last = &self.rows.slice()[width - 1];
+            result.after = .{ .target = last.target_ref, .sender = last.sender_ref };
+        }
+        return .{ .done = result };
+    }
+};
 
 const heads = rsql.Read(.{
     .sql = "SELECT k.slot,m.sender_birth,m.target_birth,m.outbox_id,m.kind,m.inline_value," ++ content.Field.columns("c", "m.content_id") ++
@@ -187,7 +180,7 @@ pub const Envelope = struct {
     gone: bool = false,
     value: union(enum) { small: payload.Inline, retained: content.Field.Present },
 
-    fn read(row: *const heads.Row, key: ready.Key) !Envelope {
+    fn read(row: *const heads.Row, key: mail.Key) !Envelope {
         const value = try payload.Value.load(row.kind, if (row.inline_value) |*blob| blob.slice() else null, rsql.Positive.optional(row.c_ref));
         return .{
             .address = .{ .pair = .{
@@ -220,19 +213,13 @@ fn verdictFor(row: *const heads.Row, envelope: Envelope) mail.Verdict {
     return mail.decide(envelope.address, envelope.kind, rsql.Positive.optional(row.through_id) orelse 0, target);
 }
 
-pub fn preview(a: anytype, keys: []const ready.Key, work: *Scratch, out: []?Preview) !void {
-    queuePreview(a, keys, work);
-    try a.run();
-    try finishPreview(keys, work, out);
-}
-
-pub fn queuePreview(a: anytype, keys: []const ready.Key, work: *Scratch) void {
+pub fn queuePreview(a: anytype, keys: []const mail.Key, work: *Scratch) void {
     work.* = .{};
     for (keys, 0..) |key, slot| work.keys.add(.{ .slot = slot, .sender = refOf(key.sender), .session = key.target });
     a.read(heads, work.keys.args(), &work.rows);
 }
 
-pub fn finishPreview(keys: []const ready.Key, work: *Scratch, out: []?Preview) !void {
+pub fn finishPreview(keys: []const mail.Key, work: *Scratch, out: []?Preview) !void {
     for (work.rows.slice()) |*row| {
         if (row.slot >= keys.len or out[row.slot] != null) return error.CorruptStore;
         const envelope = try Envelope.read(row, keys[row.slot]);
@@ -289,7 +276,7 @@ pub fn Receive(comptime Hook: type) type {
         pub const round_budget = 2;
         pub const commit: transition.Commit = .transaction;
         pub const begin: ?rounds.At = .select;
-        pub const Input = struct { keys: []const ready.Key, hook: *Hook, scratch: *Scratch };
+        pub const Input = struct { keys: []const mail.Key, hook: *Hook, scratch: *Scratch };
         pub const Ordinary = error{SetCountMiss};
         pub const Guards = error{ SetCountMiss, CorruptStore, SessionUpdateFailed, StaleActionAttemptBinding, InterruptionTargetChanged, StopSelectionChanged };
         pub const Declined = error{};

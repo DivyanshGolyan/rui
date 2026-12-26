@@ -7158,13 +7158,7 @@ test "stop delivery leaves out a damaged frame and tries it again after restart"
 }
 
 fn expectDeliveryLeftOut(storage: *store_module.Store) !void {
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
-    var parts: TestParts = undefined;
-    parts.attach(&host, undefined);
-    var dispatch: Run = testing_parts.dispatchOf(&host);
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    while (try native.pollMail()) {}
-    try std.testing.expect(host.lifecycle.launchAllowed());
+    try store_module.testing.drainPeerMail(storage);
     try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(storage, "SELECT count(*) FROM session_mail WHERE kind='stop'", .{}));
 }
