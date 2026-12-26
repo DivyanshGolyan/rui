@@ -423,31 +423,29 @@ const Second = struct {
     }
 };
 
-test "startup model entry commits an exact typed ID or an explicitly selected row" {
-    const SourceFixture = struct {
-        menu: picker.Menu,
-        picked: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
-
-        fn read(raw: *anyopaque) Snapshot {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            return .{ .menu = &self.menu };
-        }
-
-        fn pickModel(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.picked.set(id);
-        }
-    };
+test "startup model entry lights the ID Enter will submit and leaves a different or invalid match unlit" {
     const provider = connection.Name.parse("loopback").?;
     const listed = [_]picker.Entry{.{ .id = "model-listed", .offers = &.{.{ .provider = provider }} }};
-    const cases = [_]struct { entries: []const picker.Entry, text: []const u8, row: bool, expected: []const u8 }{
-        .{ .entries = &.{}, .text = "model", .row = false, .expected = "model" },
-        .{ .entries = &.{}, .text = "two words", .row = false, .expected = "" },
-        .{ .entries = &listed, .text = "model", .row = false, .expected = "model" },
-        .{ .entries = &listed, .text = "model", .row = true, .expected = "model-listed" },
-        .{ .entries = &listed, .text = "unlisted-id", .row = true, .expected = "unlisted-id" },
-        .{ .entries = &listed, .text = "", .row = false, .expected = "model-listed" },
-        .{ .entries = &listed, .text = "", .row = true, .expected = "model-listed" },
+    const Case = struct {
+        entries: []const picker.Entry,
+        text: []const u8,
+        key: ?u21 = null,
+        width: u16 = 46,
+        highlighted: ?bool = null,
+        expected: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .entries = &.{}, .text = "model", .expected = "model" },
+        .{ .entries = &.{}, .text = "two words", .expected = "" },
+        .{ .entries = &listed, .text = "model", .highlighted = false, .expected = "model" },
+        .{ .entries = &listed, .text = "model listed", .highlighted = false, .expected = "" },
+        .{ .entries = &listed, .text = "model-listed", .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "model", .key = vaxis.Key.down, .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "model", .key = vaxis.Key.tab, .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "model", .width = 21, .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "unlisted-id", .key = vaxis.Key.down, .expected = "unlisted-id" },
+        .{ .entries = &listed, .text = "", .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "", .key = vaxis.Key.down, .highlighted = true, .expected = "model-listed" },
     };
     const notifications = [_][]const vxfw.Event{
         &.{},
@@ -457,25 +455,35 @@ test "startup model entry commits an exact typed ID or an explicitly selected ro
         &.{ .mouse_enter, .mouse_leave },
     };
     for (cases) |case| for (notifications) |sequence| {
-        var fixture: SourceFixture = .{ .menu = .{ .entries = case.entries } };
-        var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = SourceFixture.pickModel } };
+        var live: Swap = .{};
+        live.replace(case.entries);
+        var picked: Picked = .{};
+        var choice: Self = .{ .props = .{ .userdata = &picked, .on_pick = Picked.save } };
+        choice.openStartup(.{ .context = &live, .read = Swap.read }, provider);
+        var panel: Panel = .{ .props = .{ .fields = &.{.{ .label = "Model", .value = "" }}, .custom_choice = choice.field(0) } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 4 }, .cell_size = .{} };
-        choice.openStartup(.{ .context = &fixture, .read = SourceFixture.read }, provider);
-        _ = try choice.field(0).value_widget.?.draw(draw_ctx);
-        _ = try choice.widget().draw(draw_ctx);
-        for (case.text) |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
-        if (case.row) try press(&choice, &ctx, vaxis.Key.down);
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{ .width = 46 }, .max = .{ .width = 46, .height = 6 }, .cell_size = .{} };
+        _ = try panel.widget().draw(draw_ctx);
+        for (case.text) |char| try panel.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
+        if (case.key) |key| try press(&choice, &ctx, key);
         for (sequence) |focus_event| {
             ctx.consume_event = false;
             try choice.widget().handleEvent(&ctx, focus_event);
             if (focus_event == .focus_in or focus_event == .focus_out) try std.testing.expect(!ctx.consume_event);
         }
+        const frame = try panel.widget().draw(draw_ctx.withConstraints(.{ .width = case.width }, .{ .width = case.width, .height = 6 }));
+        var screen = try vaxis.Screen.init(arena.allocator(), .{ .cols = case.width, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
+        try frame.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = case.width, .height = 6, .screen = &screen }, panel.widget());
+        const cell = screen.readCell(5, 3).?;
+        if (case.highlighted) |highlighted| {
+            try std.testing.expectEqualStrings("m", cell.char.grapheme);
+            try std.testing.expectEqual(highlighted, cell.style.reverse);
+        } else try std.testing.expect(!cell.style.reverse);
         try press(&choice, &ctx, vaxis.Key.enter);
-        try std.testing.expectEqualStrings(case.expected, fixture.picked.slice());
-        try std.testing.expectEqual(case.expected.len == 0, choice.state.active);
+        try std.testing.expectEqualStrings(case.expected, picked.id.slice());
+        try std.testing.expectEqual(case.expected.len == 0, choice.isActive());
     };
 }
 
@@ -833,23 +841,23 @@ const Swap = struct {
     }
 };
 
+const Picked = struct {
+    id: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
+    fn save(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try self.id.set(id);
+    }
+};
+
 test "startup Model choice submits only the offered ID it held or the exact typed ID across a source change" {
-    const Picked = struct {
-        id: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
-        fn save(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.id.set(id);
-        }
+    const changes = [_]struct { entries: ?[]const picker.Entry, first: []const u8 = "", second: []const u8 = "" }{
+        .{ .entries = &.{ swap_new_a, swap_old[0] }, .first = "old-a" },
+        .{ .entries = &.{ swap_new_a, swap_old[1] }, .second = "old-b" },
+        .{ .entries = &.{ swap_old[1], swap_old[0] }, .first = "old-a", .second = "old-b" },
+        .{ .entries = &.{} },
+        .{ .entries = null },
     };
-    const retained = [_]picker.Entry{ swap_new_a, swap_old[0] };
-    const removed = [_]picker.Entry{ swap_new_a, swap_old[1] };
-    const changes = [_]struct { entries: ?[]const picker.Entry, held_survives: bool }{
-        .{ .entries = &retained, .held_survives = true },
-        .{ .entries = &removed, .held_survives = false },
-        .{ .entries = &.{}, .held_survives = false },
-        .{ .entries = null, .held_survives = false },
-    };
-    const Focus = enum { row, empty_filter, typed_filter };
+    const Focus = enum { row, empty_filter, typed_filter, tab, down };
     for (changes) |change| for (std.enums.values(Focus)) |focus| for ([_]bool{ false, true }) |validate_first| {
         var live: Swap = .{};
         var picked: Picked = .{};
@@ -861,21 +869,29 @@ test "startup Model choice submits only the offered ID it held or the exact type
         _ = try choice.field(0).value_widget.?.draw(draw_ctx);
         _ = try choice.widget().draw(draw_ctx);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        switch (focus) {
-            .row => try press(&choice, &ctx, vaxis.Key.tab),
-            .empty_filter => {},
-            .typed_filter => for ("old") |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } }),
-        }
+        const text: []const u8 = switch (focus) {
+            .row, .empty_filter => "",
+            .typed_filter, .tab, .down => "old",
+        };
+        for (text) |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
+        const expected: []const u8 = switch (focus) {
+            .row, .tab => blk: {
+                try press(&choice, &ctx, vaxis.Key.tab);
+                break :blk change.first;
+            },
+            .down => blk: {
+                try press(&choice, &ctx, vaxis.Key.down);
+                break :blk change.second;
+            },
+            .empty_filter => change.first,
+            .typed_filter => "old",
+        };
         live.replace(change.entries);
         if (validate_first) try std.testing.expect(choice.validate());
         try press(&choice, &ctx, vaxis.Key.enter);
-        if (focus == .typed_filter) {
-            try std.testing.expectEqualStrings("old", picked.id.slice());
-        } else if (change.held_survives) {
-            try std.testing.expectEqualStrings("old-a", picked.id.slice());
-        } else {
-            try std.testing.expectEqualStrings("", picked.id.slice());
-            try std.testing.expect(choice.state.active);
+        try std.testing.expectEqualStrings(expected, picked.id.slice());
+        if (expected.len == 0) {
+            try std.testing.expect(choice.isActive());
             _ = try choice.field(0).value_widget.?.draw(draw_ctx);
             const drawn = try choice.widget().draw(draw_ctx);
             if (drawn.size.height != 0) {
@@ -888,7 +904,7 @@ test "startup Model choice submits only the offered ID it held or the exact type
             } else {
                 for ("exact-id") |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
                 try press(&choice, &ctx, vaxis.Key.enter);
-                try std.testing.expectEqualStrings("exact-id", picked.id.slice());
+                try std.testing.expectEqualStrings(if (text.len == 0) "exact-id" else "oldexact-id", picked.id.slice());
             }
         }
     };
