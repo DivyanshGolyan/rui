@@ -1790,20 +1790,6 @@ fn bottomWidget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = drawBottom };
 }
 
-fn settingsWidget(self: *Self) vxfw.Widget {
-    return .{ .userdata = self, .drawFn = drawSettings };
-}
-
-fn drawSettings(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    const height = @min(ctx.max.height.?, view.settingsRows(&self.state));
-    const drawn = try self.app_settings_line.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = height }));
-    if (height <= drawn.size.height) return drawn;
-    const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
-    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = drawn };
-    return .{ .widget = self.settingsWidget(), .size = .{ .width = drawn.size.width, .height = height }, .buffer = &.{}, .children = children };
-}
-
 fn drawSelection(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     return self.app_selection.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = @min(1, ctx.max.height.?) }));
@@ -1844,7 +1830,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         children[count] = .{ .userdata = self, .drawFn = drawSelection };
         count += 1;
     }
-    children[count] = self.settingsWidget();
+    children[count] = self.app_settings_line.widget();
     const column: vxfw.BoundedColumn = .{ .after = children[0 .. count + 1] };
     var surface = try column.widget().draw(ctx);
     surface.widget = self.bottomWidget();
@@ -1918,7 +1904,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .caps = self.caps,
         .edge = card,
     });
-    self.app_screen.input = if (part == .whole or view.showsActions(&self.state)) self.bottomWidget() else self.settingsWidget();
+    self.app_screen.input = if (part == .whole or view.showsActions(&self.state)) self.bottomWidget() else self.app_settings_line.widget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
