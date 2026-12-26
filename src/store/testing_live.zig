@@ -310,15 +310,18 @@ const Driver = struct {
     fn open(allocator: std.mem.Allocator, storage: *Store) !Driver {
         lockDriver(storage);
         errdefer serial.unlock(storage.io);
-        for (storage.lanes()) |*lane| if (lane.unit != null and !(lane.ownsCurrentThread() and lane.acceptsClients() and lane.available())) return error.StoreFenced;
+        if (storage.isFenced()) return error.StoreFenced;
         const seats = try allocator.alloc(Seat, storage.lanes().len);
         errdefer allocator.free(seats);
         var taken: usize = 0;
         errdefer for (seats[0..taken]) |*seat| leave(seat);
         for (seats, storage.lanes()) |*seat, *lane| {
             seat.unit.init(lane);
-            seat.wake = if (lane.unit == null) try DispatchWake.init() else null;
-            if (seat.wake) |*wake| lane.attachForTesting(&seat.unit, wake.sender());
+            seat.wake = null;
+            if (lane.unit == null) {
+                seat.wake = try DispatchWake.init();
+                lane.attachForTesting(&seat.unit, seat.wake.?.sender());
+            } else if (!(lane.ownsCurrentThread() and lane.acceptsClients() and lane.available())) return error.StoreFenced;
             taken += 1;
         }
         return .{ .allocator = allocator, .storage = storage, .seats = seats };
@@ -354,7 +357,6 @@ const Driver = struct {
 };
 
 pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-    if (storage.isFenced()) return error.StoreFenced;
     const driver = try Driver.open(allocator, storage);
     defer driver.close();
     try driver.survey(paused, capacity);
