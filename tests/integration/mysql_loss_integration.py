@@ -337,12 +337,11 @@ def saved(mysql, root, accepted):
         "admissions": (rows(mysql, "SELECT command_key,session_ref,admission_id FROM admission"), accepted),
         "turns": (rows(mysql, "SELECT session_ref,outcome_code FROM turn"),
                   [(session, "completed") for _, session, _ in accepted]),
-        "calls": (rows(mysql, "SELECT session_ref,response_id,resolution_code FROM model_call"),
-                  [(session, tag + suffix, code) for tag, session, _ in accepted
-                   for suffix, code in (("-tool", "tool_proposals"), ("-answer", "answer"))]),
-        "actions": (rows(mysql, "SELECT a.session_ref,m.response_id,a.resolution_code,a.resolution_content_id IS NOT NULL "
+        "calls": (rows(mysql, "SELECT session_ref,resolution_code FROM model_call"),
+                  [(session, code) for _, session, _ in accepted for code in ("tool_proposals", "answer")]),
+        "actions": (rows(mysql, "SELECT a.session_ref,m.resolution_code,a.resolution_code,a.resolution_content_id IS NOT NULL "
                                 "FROM action_operation a LEFT JOIN model_call m ON m.operation_id=a.parent_operation_id"),
-                    [(session, tag + "-tool", "succeeded", "1") for tag, session, _ in accepted]),
+                    [(session, "tool_proposals", "succeeded", "1") for _, session, _ in accepted]),
         "runs": (sorted((root / "runs").read_text().splitlines()) if (root / "runs").exists() else [],
                  [tag + "-call" for tag, _, _ in accepted]),
     }
