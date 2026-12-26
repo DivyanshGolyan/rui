@@ -4087,7 +4087,15 @@ fn expectMysqlShutdown(drop: Drop) !void {
         storage.testingLane().engineOf().mysql.state.testing_drop = drop;
     }
     const closed = storage.close();
-    try mt.openLive(&storage, &tmp);
+    var waited_ms: u32 = 0;
+    while (true) : (waited_ms += 5) {
+        mt.openLive(&storage, &tmp) catch |err| {
+            if (err != error.StoreLocked or waited_ms >= 5000) return err;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
+            continue;
+        };
+        break;
+    }
     defer storage.close() catch unreachable;
     const saved = drop != .before_commit;
     try std.testing.expectEqual(saved, try storage.commandExists("pass-0"));

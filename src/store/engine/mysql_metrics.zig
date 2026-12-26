@@ -394,9 +394,9 @@ test "MySQL metrics add the wait a transition spends on the wire to its slot and
     try std.testing.expectEqual(7, sampled.wait_ns);
 }
 
-test "MySQL metrics lay out version 11 as the counted words of its fields" {
+test "MySQL metrics lay out version 12 as the counted words of its fields" {
     const transition_words = name_bytes / 8 + 2 + cohort_buckets + 1;
-    const words = 7 + 66 + std.enums.values(Cause).len + 2 + transition_slots * transition_words + 7 + 3 + hold_buckets;
+    const words = 7 + 66 + std.enums.values(Cause).len + 1 + transition_slots * transition_words + 7 + 3 + hold_buckets;
     try std.testing.expectEqual(transition_words * 8, @sizeOf(Transition));
     try std.testing.expectEqual(words * 8, @sizeOf(Counters));
 }
