@@ -309,6 +309,7 @@ const Driver = struct {
     fn open(allocator: std.mem.Allocator, storage: *Store) !Driver {
         lockDriver(storage);
         errdefer serial.unlock(storage.io);
+        for (storage.lanes()) |*lane| if (lane.unit != null and !(lane.acceptsClients() and lane.ownsCurrentThread())) return error.StoreFenced;
         const seats = try allocator.alloc(Seat, storage.lanes().len);
         errdefer allocator.free(seats);
         var taken: usize = 0;

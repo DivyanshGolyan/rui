@@ -4546,6 +4546,28 @@ test "a core call that is gone or cannot be read gives way at once, and another 
     }.run);
 }
 
+test "a test admission leaves a lane that its owner has stopped alone until it is detached" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var wake = try DispatchWake.init();
+            defer wake.deinit();
+            var unit: LaneUnit = undefined;
+            unit.init(storage.bind());
+            unit.attach(wake.sender());
+            unit.stop();
+            try std.testing.expectError(error.StoreFenced, storage.admitNextModelAttempt(.{}));
+            unit.detach();
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+        }
+    }.run);
+}
+
 test "a Store call waits while another thread's call drives its lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
