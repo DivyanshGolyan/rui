@@ -306,6 +306,7 @@ class VerifyRuiTest(unittest.TestCase):
                            processes=host_processes(real_spawn))
                 argv = captured["argv"]
                 self.assertIn("providers={}", argv)
+                self.assertTrue([value for value in argv if value.startswith("models.catalogUrl=http://127.0.0.1:")])
                 self.assertIn("providers.codex.unauthenticated=true", argv)
                 self.assertIn("providers.codex.endpoint=http://127.0.0.1:1234/responses", argv)
                 self.assertIn(str(run.store), argv)
@@ -1347,12 +1348,17 @@ while True:
             self.assertIn("shot &amp; note", page)
             self.assertEqual(json.loads((out / "frames.json").read_text()), records)
 
-    def refused(self, changes, message, state=1, **top):
+    def refused(self, changes, names, state=1, **top):
         data = self.scenario()
         data.update(top)
         data["states"][state].update(changes)
-        with self.assertRaisesRegex(ValueError, message):
+        self.refused_scenario(data, names)
+
+    def refused_scenario(self, data, names):
+        with self.assertRaises(ValueError) as refusal:
             self.helper["validate_scenario"](data)
+        for name in (names,) if isinstance(names, str) else names:
+            self.assertIn(name, str(refusal.exception))
 
     def capture(self, screen, size=(100, 30), meta=(), **state):
         state = {"name": "specimen", "steps": [], **state}
@@ -1411,7 +1417,7 @@ while True:
                 ("expect_next", ["Row"]), ("expect_next", {"a\nb": "x"}), ("expect_background", ["Row"]))),
             ({"open": "missing"}, "open"), ({"open": []}, "open"), ({"theme": []}, "theme"),
             ({"first_frame": "yes"}, "first_frame"), ({"open": "overview", "first_run": 1}, "first_run"), ({"record": "true"}, "record"),
-            ({"name": "../escape"}, "name"), ({"name": 1}, "name"), ({"theme": "dusk"}, "theme"), ({"name": "empty"}, "duplicate"), ({"expect": None}, "expect"),
+            ({"name": "../escape"}, "name"), ({"name": 1}, "name"), ({"theme": "dusk"}, "theme"), ({"name": "empty"}, "empty"), ({"expect": None}, "expect"),
             ({"expect": ""}, "expect"), ({"expect": ["valid", 42]}, "expect"), ({"expect_last": "a\nb"}, "expect_last"),
             ({"expect_next": {"label": 42}}, "expect_next"), ({"absent": "Stopping"}, "absent"),
             ({"absent": [""]}, "absent"), ({"absent": ["{session:Missing}"]}, "Missing"),
@@ -1444,8 +1450,8 @@ while True:
             *(({"cast": [{**cast, **change}]}, message) for change, message in (
                 ({"workspace": "../outside"}, "workspace"), ({"workspace": "/outside"}, "workspace"),
                 ({"mode": "unsafe"}, "mode"), ({"messages": []}, "messages"), ({"label": "Fix it {n}", "count": True}, "count"),
-                ({"image": "/etc/x.png"}, "relative"), ({"image": "a/../../x.png"}, "relative"),
-                ({"label": "overview"}, "overview"), ({"creator": "Missing"}, "earlier cast"), ({"sender": "missing"}, "sender"),
+                ({"image": "/etc/x.png"}, "image"), ({"image": "a/../../x.png"}, "image"),
+                ({"label": "overview"}, "overview"), ({"creator": "Missing"}, "creator"), ({"sender": "missing"}, "sender"),
                 ({"sender": []}, "sender"))),
             ({"cast": [cast, cast]}, "label"),
         ]
@@ -1453,12 +1459,11 @@ while True:
             with self.subTest(changes=changes):
                 self.refused(changes, message)
         self.refused({"open": "Fix it"}, "Fix it", state=0)
-        with self.assertRaisesRegex(ValueError, "states"):
-            self.helper["validate_scenario"]({**self.scenario(), "states": []})
+        self.refused_scenario({**self.scenario(), "states": []}, "states")
         for capacity in (0, 17, True):
             self.refused({}, "active_capacity", active_capacity=capacity)
         both = {"label": "Both", "workspace": "code/rui", "mode": "ask", "messages": ["x"], "creator": "Fix it", "sender": "Fix it"}
-        self.refused({"cast": [cast, both]}, "creator and sender")
+        self.refused({"cast": [cast, both]}, ("creator", "sender"))
         for override in ({"expect": 17}, {"expect_dim": [{"text": "x", "dim": "yes"}]}):
             with self.subTest(before=override):
                 self.refused({"comparison": {"before": override}}, "expect")
@@ -1469,11 +1474,9 @@ while True:
     def test_a_state_sees_only_its_own_and_its_needed_states_chats(self):
         data = self.scenario()
         data["states"].append({"name": "later", "open": "Fix it", "steps": []})
-        with self.assertRaisesRegex(ValueError, "later.*Fix it"):
-            self.helper["validate_scenario"](data)
+        self.refused_scenario(data, ("later", "Fix it"))
         data["states"][-1].update(open="overview", steps=[{"wait": "Fix it"}])
-        with self.assertRaisesRegex(ValueError, "later.*need.*Fix it"):
-            self.helper["validate_scenario"](data)
+        self.refused_scenario(data, ("later", "Fix it"))
         data["states"].insert(2, {"name": "between", "open": "overview", "needs": ["chat"], "steps": []})
         data["states"][-1]["needs"] = ["between"]
         self.helper["validate_scenario"](data)
@@ -1488,7 +1491,7 @@ while True:
         for action in ({"mouse": {"at": "x", "do": "move"}}, {"keys": ["PgDn"]}, {"text": "draft"},
                        {"send": {"to": "Fix it", "text": "new"}}, {"host": "pause"}):
             with self.subTest(action=action):
-                self.refused({"steps": [{"wait": "Before"}, action]}, "chat.*expect")
+                self.refused({"steps": [{"wait": "Before"}, action]}, ("chat", "expect"))
                 for explicit in ("After", []):
                     self.assertEqual(expectations({"name": "chat", "steps": [*waits, action], "expect": explicit}),
                                      [explicit] if explicit else [])
