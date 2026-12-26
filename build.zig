@@ -243,7 +243,8 @@ pub fn build(b: *std.Build) void {
 
     const public_parts_seed = b.addTest(.{
         .name = "public-parts-seed",
-        .use_llvm = test_actor_llvm,
+        // Zig 0.17.1: the x86-64 backend crashes (SIGSEGV) on this compile.
+        .use_llvm = true,
         .root_module = b.createModule(.{ .root_source_file = b.path("src/tests.zig"), .target = target, .optimize = .ReleaseSafe }),
         .filters = &.{"seed CLI mixed parts fixture"},
     });
