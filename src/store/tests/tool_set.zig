@@ -3294,6 +3294,67 @@ test "Action diagnostics fall back to acceptance position when the restart count
     }.run);
 }
 
+test "Current and Full report unresolved app calls by their frozen offer through approval and bypass" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const call = try appCall(&storage, &tmp, "report-ask", "ask", two_app_tools, &buffer);
+            try expectCall(&storage, &tmp, call, "pending", false);
+            var allow: protocol.PermissionDecisionCommand = .{ .action_id = call.action_id, .decision = .allow_once };
+            try allow.key.set("report-allow");
+            try allow.session.set(call.root);
+            try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+            try expectCall(&storage, &tmp, call, "allow_once", false);
+
+            const bypass = try appCall(&storage, &tmp, "report-bypass", "bypass", two_app_tools, &buffer);
+            var clear: wire_request.ConfigureCommand = .{};
+            try clear.key.set("report-clear");
+            try clear.session.set(bypass.root);
+            declareAppTools(&clear.configuration, "[]");
+            try std.testing.expect((try storage.configure(&clear, .{})) == .accepted);
+            try expectCall(&storage, &tmp, bypass, "bypass", false);
+            var promote: command_input.ActionBackgroundCommand = .{ .action_id = bypass.action_id };
+            try promote.key.set("report-background");
+            try promote.session.set(bypass.root);
+            try std.testing.expect(storage.backgroundAction(.{ .command = &promote }, .{}) == .accepted);
+            try expectCall(&storage, &tmp, bypass, "bypass", true);
+
+            try store_testing.handDelete(&storage, "UPDATE model_output_item SET name_content_id=call_id_content_id WHERE operation_id=?1 AND call_ordinal=0", .{bypass.operation.operation_id});
+            for ([_]protocol.ReportProfile{ .current, .full }) |profile| {
+                try std.testing.expectError(error.SessionDamaged, shared_fixtures.testingSessionReportWithProfile(&storage, &tmp, bypass.root, 1024 * 1024, profile));
+                try std.testing.expect(!storage.isFenced());
+            }
+        }
+
+        fn expectCall(storage: *Store, tmp: *std.testing.TmpDir, call: AppCall, authorization: []const u8, background: bool) !void {
+            for ([_]protocol.ReportProfile{ .current, .full }) |profile| {
+                const bytes = try shared_fixtures.testingSessionReportWithProfile(storage, tmp, call.root, 1024 * 1024, profile);
+                defer std.testing.allocator.free(bytes);
+                const report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+                defer report.deinit();
+                const unresolved = report.value.object.get("actions").?.object.get("unresolved").?.array.items;
+                try std.testing.expectEqual(1, unresolved.len);
+                const action = unresolved[0].object;
+                try std.testing.expectEqual(call.action_id, try std.fmt.parseInt(u64, action.get("action").?.string, 10));
+                try std.testing.expectEqualStrings("ask", action.get("tool").?.string);
+                try std.testing.expectEqualStrings(authorization, action.get("authorization").?.string);
+                try std.testing.expect(!action.contains("server"));
+                const running = report.value.object.get("background_actions").?.array.items;
+                try std.testing.expectEqual(@intFromBool(background), running.len);
+                if (background) {
+                    try std.testing.expectEqualStrings("ask", running[0].object.get("tool").?.string);
+                    try std.testing.expect(!running[0].object.contains("server"));
+                }
+            }
+        }
+    }.run);
+}
+
 test "SH-196 an app call reads in its Session's activity with its tool's name as its line" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
