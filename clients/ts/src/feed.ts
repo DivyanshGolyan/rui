@@ -82,7 +82,10 @@ export interface ListActivityOptions extends WatchOptions {
 }
 
 type CamelKey<Key extends string> = Key extends `${infer Head}_${infer Tail}` ? `${Head}${Capitalize<CamelKey<Tail>>}` : Key;
-type CamelRow<Payload> = { [Key in keyof Payload as Key extends "session" ? "sessionId" : Key extends string ? CamelKey<Key> : Key]: Payload[Key] };
+type PayloadKey<Key> = Key extends "session" ? "sessionId"
+	: Key extends "ordinal" ? "skillOrdinal"
+	: Key extends string ? CamelKey<Key> : Key;
+type CamelRow<Payload> = { [Key in keyof Payload as PayloadKey<Key>]: Payload[Key] };
 
 export type EntryText = {
 	/** The row's text, when this kind carries it and it fits inline. */
@@ -102,6 +105,7 @@ type EntryFromRow<R extends Row> = R extends Row ? {
 }[keyof R["value"]] : never;
 
 /** A discriminated wire-row union with top-level camelCase fields and an opaque continuation `cursor`.
+ * `skill` carries its index within the admission as `skillOrdinal`. `ordinal` always identifies the row within its position.
  * `call` and `approval_requested` carry saved `description`, `tool` and `server`;
  * `readContent` opens their original arguments JSON.
  * `session_changed` uses `reasoning_effort_refused` and the provider's `report` for a refused effort change;
@@ -121,6 +125,7 @@ export function decodeCursor(cursor: string): { position: string; ordinal: strin
 
 function camel(name: string): string {
 	if (name === "session") return "sessionId";
+	if (name === "ordinal") return "skillOrdinal";
 	return name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
 }
 
