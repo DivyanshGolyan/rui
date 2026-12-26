@@ -78,7 +78,7 @@ pub const Calls = struct {
             .attempt => |attempt| attempt,
             .declined => |declined| {
                 results.allocator.destroy(active);
-                return declined.answer(.hosted_call);
+                return declined.answer();
             },
         };
         prepare(results, active) catch |err| {

@@ -1671,10 +1671,10 @@ pub const RecoverUncertain = struct {
     }
 };
 
-const ready_facts_sql = "SELECT " ++ message_cutoff_sql ++ " AS message_cutoff,action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background,";
+const ready_facts_sql = "SELECT action.action_id," ++ message_cutoff_sql ++ " AS message_cutoff,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background,";
 const ready_facts_from_sql = "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
     "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref ";
-const ReadyFacts = struct { message_cutoff: u64, action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool, timeout_override_ms: ?rsql.Positive };
+const ReadyFacts = struct { action_id: rsql.Positive, message_cutoff: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool, timeout_override_ms: ?rsql.Positive };
 
 fn readyFacts(comptime runner: tool_defs.Runner) type {
     return rsql.Read(.{
@@ -1723,36 +1723,56 @@ const retired_action = rsql.Read(.{
         "WHERE action.action_id>?1 AND action.authorized=?2 AND " ++ action_read.unstarted("action") ++ " AND " ++ rules.render(eligible("action", "operation", "active")) ++
         " AND (action.authorized=1 OR NOT " ++ rules.render(messageDeclinesApproval("action")) ++ ")" ++
         " AND " ++ frozen_name_sql ++ " AND " ++ retired_sql ++ " ORDER BY action.action_id LIMIT 1",
-    .Args = RetireOne.Input,
+    .Args = struct { after: u64, authorized: bool },
     .Row = ReadyFacts,
-    .cardinality = .optional,
+    .cardinality = .each,
 });
 
+const RetiredChoice = struct {
+    seen: *u64,
+    chosen: bool = false,
+    decoded: ReadyFacts = undefined,
+
+    pub fn unreadable(choice: *RetiredChoice) bool {
+        choice.seen.* = choice.decoded.action_id.get();
+        return true;
+    }
+
+    pub fn visit(choice: *RetiredChoice, row: *const ReadyFacts) bool {
+        choice.seen.* = row.action_id.get();
+        choice.chosen = true;
+        return false;
+    }
+};
+
 pub const RetireOne = struct {
+    pub const answers_damaged = true;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { after: u64, authorized: bool };
-    pub const Result = transition.Routed(?u64);
+    pub const Input = struct { after: u64, authorized: bool, seen: *u64 };
+    pub const Result = transition.Routed(bool);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};
     pub const Declined = error{};
 
     const text = @import("../../call_classification.zig").removed_tool_result;
     input: Input,
-    facts: retired_action.Result = undefined,
+    choice: RetiredChoice = undefined,
     content: content_domain.Import = undefined,
     final_input: sourced_input.Final = .{},
 
     pub fn step(t: *RetireOne, r: *transition.Round(RetireOne), ran: ?rounds.At) !transition.Next(RetireOne) {
         const at = ran orelse {
-            r.read(retired_action, t.input, &t.facts);
+            t.choice = .{ .seen = t.input.seen };
+            r.readEach(retired_action, .{ .after = t.input.after, .authorized = t.input.authorized }, 1, &t.choice);
             return .{ .round = .facts };
         };
-        const found = if (t.facts) |*row| row else return .{ .done = .{ .done = null } };
+        if (!t.choice.chosen) return .{ .done = .{ .done = t.input.seen.* != t.input.after } };
+        const found = &t.choice.decoded;
         if (at == .facts) {
             if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
             t.content = .ofBytes(text, false);
@@ -1763,8 +1783,8 @@ pub const RetireOne = struct {
         return .commit;
     }
 
-    pub fn committed(t: *const RetireOne) Result {
-        return .{ .done = t.facts.?.action_id.get() };
+    pub fn committed(_: *const RetireOne) Result {
+        return .{ .done = true };
     }
 };
 

@@ -115,7 +115,7 @@ pub const Calls = struct {
             .attempt => |attempt| attempt,
             .declined => |declined| {
                 allocator.destroy(active);
-                return declined.answer(.hosted_call);
+                return declined.answer();
             },
         };
         defer if (!installed) active.destroy(allocator);

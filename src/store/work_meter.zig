@@ -6,15 +6,20 @@ pub threadlocal var rows: u64 = 0;
 var active = false;
 var sample: usize = 0;
 
-pub fn Inventory(comptime sql: []const u8) type {
+pub fn Inventory(comptime sql: []const u8, comptime run: []const u8) type {
     return struct {
         comptime {
-            @setEvalBranchQuota(100 * sql.len + 100_000);
-            const marker = "rui-growth\x1f" ++ sql ++ "\x1c";
+            @setEvalBranchQuota(100 * (sql.len + run.len) + 100_000);
+            const marker = "rui-growth\x1f" ++ sql ++ "\x1c" ++ run ++ "\x1c";
             const bytes = marker[0..marker.len].*;
-            @export(&bytes, .{ .name = std.fmt.comptimePrint("growth_{x}", .{std.hash.Wyhash.hash(0, sql)}) });
+            @export(&bytes, .{ .name = std.fmt.comptimePrint("growth_{x}", .{std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, sql), run)}) });
         }
     };
+}
+
+pub fn shipped(comptime sql: [:0]const u8) [:0]const u8 {
+    if (@import("builtin").is_test) _ = Inventory(sql, sql);
+    return sql;
 }
 
 pub fn running() bool {

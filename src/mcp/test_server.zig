@@ -1,4 +1,5 @@
 const std = @import("std");
+const Waker = @import("os").Waker;
 
 const Script = @This();
 
@@ -15,7 +16,7 @@ listening: ?*Listening = null,
 request_received: std.atomic.Value(bool) = .init(false),
 requests: std.atomic.Value(usize) = .init(0),
 connection_closed: std.atomic.Value(bool) = .init(false),
-stopping: std.atomic.Value(bool) = .init(false),
+stopped: ?Waker = null,
 seen: [4096]u8 = undefined,
 seen_len: usize = 0,
 
@@ -104,19 +105,31 @@ pub fn start(self: *Script) !void {
     // and std's backlog is ample.
     const server = try (try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0")).listen(std.testing.io, .{});
     self.listener = server.socket.handle;
+    errdefer _ = std.c.close(self.listener);
     self.port = server.socket.address.getPort();
+    self.stopped = try .init();
+    errdefer self.stopped.?.deinit();
     self.thread = try std.Thread.spawn(.{}, serveAll, .{self});
 }
 
 fn serveAll(self: *Script) void {
     var answered: usize = 0;
     while (answered <= self.more.len) {
-        if (answered > 0 and self.stopping.load(.acquire)) return;
-        if (self.serve(answered)) answered += 1;
+        if (self.serve(answered) catch return) answered += 1;
     }
 }
 
-fn serve(self: *Script, answered: usize) bool {
+fn awaitInput(self: *const Script, fd: std.posix.fd_t) !void {
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = self.stopped.?.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    _ = try std.posix.poll(&fds, -1);
+    if (fds[0].revents != 0) return error.Stopped;
+}
+
+fn serve(self: *Script, answered: usize) !bool {
+    try self.awaitInput(self.listener);
     const fd_ = std.c.accept(self.listener, null, null);
     if (fd_ < 0) return true;
     var held = false;
@@ -125,6 +138,7 @@ fn serve(self: *Script, answered: usize) bool {
     };
     self.seen_len = 0;
     while (!self.requestIn()) {
+        try self.awaitInput(fd_);
         const read = std.c.recv(fd_, self.seen[self.seen_len..].ptr, self.seen.len - self.seen_len, 0);
         if (read <= 0) return true;
         self.seen_len += @intCast(read);
@@ -146,12 +160,9 @@ fn serve(self: *Script, answered: usize) bool {
     }
     _ = self.requests.fetchAdd(1, .acq_rel);
     if (self.hold_reply) {
-        var fds = [_]std.posix.pollfd{.{ .fd = fd_, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((std.posix.poll(&fds, 10_000) catch 0) > 0) {
-            var byte: [1]u8 = undefined;
-            const received = std.c.recv(fd_, &byte, byte.len, 0);
-            self.connection_closed.store(received == 0, .release);
-        }
+        try self.awaitInput(fd_);
+        var byte: [1]u8 = undefined;
+        self.connection_closed.store(std.c.recv(fd_, &byte, byte.len, 0) == 0, .release);
         return true;
     }
     if (self.route) |route| if (route(self)) |response| {
@@ -219,30 +230,15 @@ pub fn request(self: *const Script) []const u8 {
 }
 
 pub fn stop(self: *Script) void {
-    // Darwin: shutdown of a listener does not wake a blocked accept, as it does on Linux;
-    // a connection wakes it on every kernel.
-    self.stopping.store(true, .release);
     const gated = self.gated_fd.swap(-1, .acq_rel);
     if (gated >= 0) _ = std.c.close(gated);
-    wake(self.port);
+    if (self.stopped) |*stopped| stopped.wake();
     if (self.thread) |thread| thread.join();
+    if (self.stopped) |*stopped| stopped.deinit();
     const late = self.gated_fd.swap(-1, .acq_rel);
     if (late >= 0) _ = std.c.close(late);
     if (self.listening) |listening| listening.close();
     _ = std.c.close(self.listener);
-}
-
-/// Darwin: a connect retried after EINTR answers EISCONN, which std.Io's connect takes
-/// for a programmer bug and panics; an interrupted connect is already made.
-fn wake(port: u16) void {
-    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-    if (fd < 0) return;
-    defer _ = std.c.close(fd);
-    var address: std.c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-    if (std.posix.errno(std.c.connect(fd, @ptrCast(&address), @sizeOf(std.c.sockaddr.in))) == .INTR) {
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-        _ = std.posix.poll(&fds, 1_000) catch {};
-    }
 }
 
 pub fn jsonReply(comptime body: []const u8) []const u8 {

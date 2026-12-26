@@ -126,7 +126,7 @@ fn CallsFor(comptime Manager: type) type {
             };
             job.attempt = switch (action_attempt.admit(parts, call, 300_000, labels)) {
                 .attempt => |attempt| attempt,
-                .declined => |declined| return declined.answer(.hosted_call),
+                .declined => |declined| return declined.answer(),
             };
             owned = false;
             job.attempt.background_after_ms = null;
