@@ -671,7 +671,13 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                     try self.dispatch(.all);
                 }
             }
-            if (self.app_sessions.scrollReport()) |scroll| try appScrolled(self, ctx, scroll.top, scroll.height);
+            if (self.state.takeWheel()) |wheel| {
+                switch (wheel) {
+                    .chats => |rows| try self.appNext(ctx, try self.event(.{ .viewport = rows })),
+                    .search => |results| _ = self.searchStep(.{ .viewport = results }),
+                }
+                ctx.redraw = true;
+            }
             _ = try self.eventResult(.{ .presentation_tick = .{
                 .now_ms = self.animationMs(),
                 .list_visible = if (self.root.size.width == 0) null else self.root.listVisible(),
@@ -759,7 +765,7 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
 }
 
 fn selectDestination(self: *Self, ctx: *vxfw.EventContext, opening: view.Opening.Destination) !void {
-    view.cancelRestore(&self.state);
+    view.cancelPendingPosition(&self.state);
     if (self.app_session) |current| if (current.frontend) |frontend| {
         if (std.mem.eql(u8, &current.session, &opening.reference)) {
             if (opening.landing) |goal| self.visits.request(goal);
@@ -819,7 +825,7 @@ fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 fn openSearch(self: *Self, ctx: *vxfw.EventContext) !void {
-    view.cancelRestore(&self.state);
+    view.cancelPendingPosition(&self.state);
     const in_front = if (self.root.switching != null) !self.holdingList() else view.Scene.chatInFront(self.root.session != null, self.root.input.listFocused());
     try self.cancelDestination(ctx);
     self.root.visit(.{ .restoring = true });
@@ -972,18 +978,6 @@ fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!vo
     const revision = self.state.revision();
     try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = over } }));
     ctx.redraw = ctx.redraw or self.state.revision() != revision;
-}
-
-fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) anyerror!void {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.search.presentation() != null) {
-        _ = self.searchStep(.{ .remaining = view.Lines.sessionsFrom(&self.state, top + height) });
-        ctx.redraw = true;
-        return;
-    }
-    if (!self.state.showsArchived()) return;
-    try self.appNext(ctx, try self.event(.{ .viewport = .{ .first = top, .end = top + height } }));
-    ctx.redraw = true;
 }
 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
@@ -1882,7 +1876,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(inner.width), .caps = self.caps, .frame = frame };
     self.app_sessions.present(.{
         .sidebar = part == .list,
-        .restore_state = &self.state,
+        .view_state = &self.state,
         .markable = self.state.markable(),
         .selected = if (view.Lines.highlighted(&self.state, !scene.chat_in_front)) |line| @intCast(line) else null,
         .kept = scene.chat_in_front,
@@ -5396,48 +5390,115 @@ const Wheel = struct {
         const total = view.max_rows + 8;
         const end = @min(cursor.before + view.max_page_rows, total);
         page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = end - cursor.before, .delta = .full, .next = if (end == total) null else .{ .before = end } };
-        for (page.rows[0..page.count], cursor.before..) |*row, at| {
-            var reference: view.Reference = undefined;
-            _ = try std.fmt.bufPrint(&reference, "m{d:0>5}", .{at});
-            const since = test_now_s - 10 - at;
-            row.* = .{
-                .read_version = page.since,
-                .label = try .from(&reference),
-                .state_change_at = since,
-                .subtree_state_change_at = since,
-                .work = fixtureSessionWork(.{ .state = .{ .finished = .{ .since = since } } }),
-            };
-            try row.reference.set(&reference);
-            row.first_message = .{ .position = 1, .admission = 4, .admitted_at = since, .sender = null, .content = .{ .value = .{ .text = .{ .length = 27, .digest = @splat(0) } } } };
-        }
+        for (page.rows[0..page.count], cursor.before..) |*row, at| row.* = try chat(at, page.since);
         return null;
+    }
+
+    fn chat(at: usize, version: view.Token) !protocol.SessionRow {
+        var reference: view.Reference = undefined;
+        _ = try std.fmt.bufPrint(&reference, "m{d:0>5}", .{at});
+        const since = test_now_s - 10 - at;
+        var row: protocol.SessionRow = .{
+            .read_version = version,
+            .label = try .from(&reference),
+            .state_change_at = since,
+            .subtree_state_change_at = since,
+            .work = fixtureSessionWork(.{ .state = .{ .finished = .{ .since = since } } }),
+        };
+        try row.reference.set(&reference);
+        row.first_message = .{ .position = 1, .admission = 4, .admitted_at = since, .sender = null, .content = .{ .value = .{ .text = .{ .length = 27, .digest = @splat(0) } } } };
+        return row;
+    }
+
+    fn expectHovered(rig: *Rig, name: []const u8) !void {
+        var shown = try rig.shown(80, 12);
+        defer shown.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, try shown.line(4), name) != null);
     }
 };
 
 test "Overview wheel pages both ways with the highlight still at the first chat" {
+    for ([_]bool{ false, true }) |early| {
+        errdefer std.debug.print("selected during the opening walk: {}\n", .{early});
+        var ops = fake_operations;
+        ops.list = Wheel.list;
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
+        if (early) {
+            try rig.untilListQueued();
+            rig.overview.walk.budget_ns = 0;
+            try rig.overview.dispatch(.all);
+            try rig.answered();
+            _ = try rig.overview.complete();
+        } else _ = try rig.settle();
+        try std.testing.expectEqual(!early, rig.overview.state.listedOnce());
+        _ = try rig.press("\x1b[H\x1b[B\x1b[B");
+        _ = try rig.settle();
+        try Wheel.expectChat(rig, "m00000");
+        try Wheel.scroll(rig, .wheel_down, view.max_rows);
+        try Wheel.expectChat(rig, "m01023");
+        try Wheel.tick(rig);
+        _ = try rig.settle();
+        try std.testing.expectEqual(2, Seen.now.lists);
+        try Wheel.scroll(rig, .wheel_down, 4);
+        try Wheel.expectChat(rig, "m01031");
+        try Wheel.tick(rig);
+        try Wheel.scroll(rig, .wheel_up, view.max_rows);
+        try Wheel.expectHovered(rig, "m00506");
+        try Wheel.tick(rig);
+        _ = try rig.settle();
+        try std.testing.expectEqual(3, Seen.now.lists);
+        try Wheel.expectHovered(rig, "m00506");
+        try Wheel.scroll(rig, .wheel_up, view.max_rows);
+        try Wheel.expectChat(rig, "m00001");
+        try Wheel.tick(rig);
+        _ = try rig.settle();
+        try std.testing.expectEqual(3, Seen.now.lists);
+        try std.testing.expectEqualStrings("m00000", &rig.overview.state.selection().session);
+    }
+}
+
+test "Overview wheel retires on a tab round trip while the staged roster still commits" {
     var ops = fake_operations;
     ops.list = Wheel.list;
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
-    _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
+    const overview = rig.overview;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
     _ = try rig.settle();
-    _ = try rig.press("\x1b[H\x1b[B\x1b[B");
-    try Wheel.expectChat(rig, "m00000");
+    const version: view.Token = .{ .instance = @splat(1), .generation = 2 };
+    var changed = try Wheel.chat(1, version);
+    changed.label = try .from("New pin");
+    changed.pin_order = 1;
+    _ = try view.testWalk(&overview.state);
+    _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{.of(&changed)}, .answer = null } } });
     try Wheel.scroll(rig, .wheel_down, view.max_rows);
     try Wheel.expectChat(rig, "m01023");
+    _ = try overview.event(.{ .clicked = .{ .target = .archived } });
+    _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
+    _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = version } } } });
     try Wheel.tick(rig);
     _ = try rig.settle();
-    try std.testing.expectEqual(2, Seen.now.lists);
-    try Wheel.scroll(rig, .wheel_down, 4);
-    try Wheel.expectChat(rig, "m01031");
-    try Wheel.tick(rig);
+    try std.testing.expectEqual(1, Seen.now.lists);
     try Wheel.scroll(rig, .wheel_up, view.max_rows);
+    try Wheel.expectChat(rig, "New pin");
+}
+
+test "Overview wheel on an unpaged list leaves a subsequent restoration intact" {
+    const rig = try openListed();
+    defer rig.close();
+    try Wheel.scroll(rig, .wheel_down, 1);
+    const state = &rig.overview.state;
+    const saved: view.Snapshot = .{ .selected = .{ .session = shownRow(rig, 1) }, .top = .{ .reference = shownRow(rig, 0), .heading = false } };
+    try view.restore(state, saved);
     try Wheel.tick(rig);
-    _ = try rig.settle();
-    try std.testing.expectEqual(3, Seen.now.lists);
-    try Wheel.expectChat(rig, "m00001");
-    try std.testing.expectEqualStrings("m00000", &rig.overview.state.selection().session);
+    const kept = view.saveView(state, 0);
+    try std.testing.expectEqual(saved.selected, kept.selected);
+    try std.testing.expectEqual(saved.top, kept.top);
+    try std.testing.expectEqual(1, Seen.now.lists);
 }
 
 test "Overview wheel requests more only for the search results it showed" {
@@ -5459,7 +5520,16 @@ test "Overview wheel requests more only for the search results it showed" {
             try Wheel.expectChat(rig, "New result");
         }
         try Wheel.tick(rig);
-        if (query == .same) try std.testing.expectEqualStrings("old-page", overview.takeSearchWork().?.request.next.slice());
+        if (query == .same) {
+            const asked = overview.takeSearchWork().?;
+            try std.testing.expectEqualStrings("old-page", asked.request.next.slice());
+            var more = row;
+            more.target.session = "bbbbbb".*;
+            more.label = try .from("Second result");
+            try std.testing.expect(overview.acceptSearchPage(asked, .{ .rows = &.{more}, .next = try .from("later"), .catching_up = false }));
+            try Wheel.expectChat(rig, "Second result");
+            try Wheel.tick(rig);
+        }
         try std.testing.expect(overview.takeSearchWork() == null);
     }
 }
@@ -10973,7 +11043,7 @@ fn archivedLaterWindowCase() !void {
     Seen.now.working = 2;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqualDeep(Script.old, overview.state.walk.token.?);
+    try std.testing.expectEqualDeep(Script.old, overview.state.walk.token().?);
     try std.testing.expectEqualDeep(Script.host, overview.state.read_instance.?);
     overview.ops.list = Script.list;
     overview.ops.window = Script.window;
@@ -10994,7 +11064,7 @@ fn archivedLaterWindowCase() !void {
     try rig.answered();
     try std.testing.expectEqualDeep(Script.archived, overview.answer.list.batch.rows.items[0].read_version);
     try std.testing.expect(try overview.complete() == null);
-    try std.testing.expectEqualDeep(Script.through, overview.state.walk.token.?);
+    try std.testing.expectEqualDeep(Script.through, overview.state.walk.token().?);
     try std.testing.expectEqual(view.ArchiveState.archived, overview.state.find(Script.target).?.archive_state);
     try std.testing.expectEqual(@as(?u64, 42), overview.state.find(Script.target).?.archive_seq);
     try std.testing.expectEqualDeep(Script.through, overview.state.find(Script.target).?.read_version.?);

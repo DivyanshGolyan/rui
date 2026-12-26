@@ -53,6 +53,7 @@ pub const Row = struct {
 };
 
 pub const Choice = struct { generation: u64, target: Target };
+pub const Viewport = struct { generation: u64, end: usize };
 
 pub const Page = struct {
     rows: []const Row,
@@ -86,7 +87,7 @@ pub const Event = union(enum) {
     typed: struct { text: []const u8, cursor: usize },
     key: Action,
     choose: Choice,
-    remaining: usize,
+    viewport: Viewport,
     answered: struct { work: Work, answer: Answer, at_ms: u64 = 0, upgrading: bool = false },
     retry,
     take_work,
@@ -208,7 +209,7 @@ pub const Search = struct {
                     },
                 }
             },
-            .choose => |choice| if (self.opened and choice.generation == self.generation and choice.generation == self.rows_generation) {
+            .choose => |choice| if (self.currentResults(choice.generation)) {
                 for (self.rows.items, 0..) |row, index| {
                     if (std.meta.eql(row.target, choice.target)) {
                         self.selected = index;
@@ -218,8 +219,8 @@ pub const Search = struct {
                     }
                 }
             },
-            .remaining => |count| if (self.opened) {
-                self.phase = self.nearEnd(count);
+            .viewport => |shown| if (self.currentResults(shown.generation)) {
+                self.phase = self.nearEnd(self.rows.items.len -| shown.end);
             },
             .answered => |answered| {
                 if (answered.upgrading) return self.stepWithAllocator(allocator, .interrupted);
@@ -329,6 +330,10 @@ pub const Search = struct {
         if (self.rows.items.len == 0) self.reset(allocator);
         self.work = .{ .generation = self.generation, .request = .{ .start = self.query } };
         return .loading;
+    }
+
+    fn currentResults(self: *const Search, generation: u64) bool {
+        return self.opened and generation == self.generation and generation == self.rows_generation;
     }
 
     fn nearEnd(self: *Search, remaining: usize) Phase {
@@ -490,7 +495,7 @@ test "typing keeps the last query's rows on screen until the new query's first a
         for (case.shown, shown.rows) |want, got| try std.testing.expectEqual(want.target, got.target);
         try std.testing.expectEqual(@as(?usize, if (case.shown.len == 0) null else 0), shown.selected);
         if (case.answer == null) {
-            _ = search.step(.{ .remaining = 0 });
+            _ = search.step(.{ .viewport = .{ .generation = shown.generation, .end = shown.rows.len } });
             try std.testing.expect(search.step(.take_work).work == null);
         }
     }
@@ -567,7 +572,7 @@ test "overview search keeps distinct sessions across pages and caps results" {
         const shown = search.presentation().?;
         try std.testing.expectEqual((page + 1) * rows.len, shown.rows.len);
         try std.testing.expectEqual(first.target, shown.rows[shown.selected.?].target);
-        _ = search.step(.{ .remaining = 0 });
+        _ = search.step(.{ .viewport = .{ .generation = shown.generation, .end = shown.rows.len } });
         if (page + 1 == session_limit / rows.len) break;
         work = search.step(.take_work).work.?;
         if (page == 3) {
@@ -639,7 +644,7 @@ test "overview search holds at a continued boundary and retries a failed page wi
     var second = first;
     second.target.session = "bbbbbb".*;
     _ = search.stepWithAllocator(allocator, .{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{ first, second }, .next = try Cursor.from("next"), .catching_up = false } } } });
-    _ = search.stepWithAllocator(allocator, .{ .remaining = 5 });
+    _ = search.stepWithAllocator(allocator, .{ .viewport = .{ .generation = work.generation - 1, .end = 2 } });
     try std.testing.expect(search.stepWithAllocator(allocator, .take_work).work == null);
     _ = search.stepWithAllocator(allocator, .{ .key = .next });
     const continuation = search.stepWithAllocator(allocator, .take_work).work.?;
@@ -654,7 +659,7 @@ test "overview search holds at a continued boundary and retries a failed page wi
     try std.testing.expectEqual(Status.failed, search.presentation().?.status);
     try std.testing.expect(search.presentation().?.more_below);
     allocator.free(held);
-    _ = search.stepWithAllocator(allocator, .{ .remaining = 4 });
+    _ = search.stepWithAllocator(allocator, .{ .viewport = .{ .generation = work.generation, .end = 2 } });
     const retry = search.stepWithAllocator(allocator, .take_work).work.?;
     try std.testing.expectEqualStrings("next", retry.request.next.slice());
     _ = search.stepWithAllocator(allocator, .{ .answered = .{ .work = retry, .answer = answer } });

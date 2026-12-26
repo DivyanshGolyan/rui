@@ -48,7 +48,7 @@ pub const Pointer = List.Pointer;
 pub const Held = List.Held;
 
 pub const Props = struct {
-    restore_state: ?*overview_view.State = null,
+    view_state: ?*overview_view.State = null,
     rows: Rows = .none,
     selected: ?u32 = null,
     kept: bool = false,
@@ -71,7 +71,6 @@ shown_at: []const List.Span = &.{},
 anchor: ?struct { target: Target, index: u32, row: i17 } = null,
 anchor_after_scroll: ?i16 = null,
 pointer_row: ?i16 = null,
-wheel_report: ?List.Scroll = null,
 
 pub const Tail = struct { widget: vxfw.Widget, rows: u16 };
 
@@ -149,7 +148,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             self.anchor = null;
             self.anchor_after_scroll = null;
             if (@import("widgets/pointer.zig").isWheel(mouse.button)) {
-                if (self.props.restore_state) |state| overview_view.cancelRestore(state);
+                if (self.props.view_state) |state| overview_view.cancelRestore(state);
                 try self.inner.widget().handleEvent(ctx, input);
                 return;
             }
@@ -170,12 +169,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 fn markTarget(target: Target, mouse: vaxis.Mouse) ?Target {
     if (target != .open or !(mouse.mods.ctrl or mouse.mods.shift)) return null;
     return .{ .mark = .{ .reference = target.open, .range = mouse.mods.shift } };
-}
-
-pub fn scrollReport(self: *Self) ?List.Scroll {
-    const report = self.wheel_report;
-    self.wheel_report = null;
-    return report;
 }
 
 fn recaptureAt(self: *Self, row: i32) void {
@@ -242,7 +235,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const tail_rows = if (self.props.tail) |tail| @min(tail.rows, size.height) else 0;
     const room = size.height - tail_rows;
     self.inner.group_spacing = if (room > 6) 1 else 0;
-    if (room != 0 and size.width != 0) if (self.props.restore_state) |state| if (overview_view.takeRestoredTop(state)) |top| {
+    if (room != 0 and size.width != 0) if (self.props.view_state) |state| if (overview_view.takeRestoredTop(state)) |top| {
         self.inner.list.scroll = .{ .top = top };
         self.inner.anchor = .{ .index = top, .row = 0 };
     };
@@ -258,7 +251,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     surface.widget = self.widget();
     self.shown = self.inner.shown;
     self.shown_at = self.inner.shown_at;
-    if (self.shown.first < self.shown.end) if (self.props.restore_state) |state| overview_view.rememberTop(state, self.shown.first);
+    if (self.shown.first < self.shown.end) if (self.props.view_state) |state| overview_view.rememberTop(state, self.shown.first);
     if (self.anchor_after_scroll) |pointer_row| {
         self.anchor_after_scroll = null;
         for (self.shown_at, 0..) |span, offset| {
@@ -270,7 +263,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     if (frame.scroll) |report| {
         self.recaptureAt(report.pointer_row);
-        self.wheel_report = report;
+        if (self.props.view_state) |state| overview_view.rememberWheel(state, .{ .first = report.top, .end = report.top + report.height });
     }
 
     return surface;
@@ -757,7 +750,6 @@ fn anchorRecaptureCase() !void {
         } else {
             try deliverWheel(arena.allocator(), first, &events, 1, 1);
             _ = try list.widget().draw(ctx);
-            _ = list.scrollReport() orelse return error.TestExpectedEqual;
         }
         _ = try list.widget().draw(ctx);
         try std.testing.expect(list.shown.first > 0);
@@ -813,7 +805,7 @@ fn anchorHeadingCase() !void {
     try std.testing.expect(list.anchor == null);
     try deliverWheel(arena.allocator(), first, &events, 0, 1);
     _ = try list.widget().draw(ctx);
-    _ = list.scrollReport() orelse return error.TestExpectedEqual;
+    try std.testing.expect(list.shown.first > 0);
     const anchor = list.anchor orelse return error.TestExpectedEqual;
     _ = try list.widget().draw(ctx);
     const physical = for (list.shown_at) |span| {
@@ -1058,7 +1050,7 @@ test "upgrade list draws the saved origin while the highlight stays offscreen" {
     const rows: RowsForFrame = .{ .state = &state, .width = 28, .caps = .{}, .frame = 0 };
     var list: Self = .{};
     list.present(.{
-        .restore_state = &state,
+        .view_state = &state,
         .selected = @intCast(view.selectedLine(&state).?),
         .rows = .{ .userdata = &rows, .count = @intCast(view.listLength(&state)), .rowFn = RowsForFrame.row },
     });

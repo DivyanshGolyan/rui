@@ -379,8 +379,8 @@ pub fn unanswered(mutation: Mutation) []const u8 {
     };
 }
 
-pub const Viewport = struct { first: usize, end: usize };
 const ViewRows = struct { first: Reference, last: Reference };
+const Wheel = union(enum) { chats: ViewRows, search: @import("overview_search.zig").Viewport };
 const Focus = struct { first: usize, end: usize };
 
 pub const DefaultsWrite = struct {
@@ -434,7 +434,7 @@ pub const Event = union(enum) {
     current_chat,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
-    viewport: Viewport,
+    viewport: ViewRows,
 
     layout: Laid,
     launch_start: LaunchIntent,
@@ -1009,12 +1009,16 @@ const Walk = struct {
     } = .idle,
     listed: bool = false,
     stale: bool = false,
-    token: ?Token = null,
+    from: union(enum) { initial, page, since: Token } = .initial,
     pending: Vec(Row) = .{},
     shown: usize = 0,
     seen_above: u32 = 0,
     seen_below: u32 = 0,
     archived: ArchivedKeys = .{},
+
+    pub fn token(self: *const Walk) ?Token {
+        return if (self.from == .since) self.from.since else null;
+    }
 
     fn clear(self: *Walk) void {
         self.pending.items.len = 0;
@@ -1054,12 +1058,12 @@ const Walk = struct {
         const effect: WalkEffect = switch (event) {
             .start => |ticket| blk: {
                 std.debug.assert(self.phase == .idle);
-                self.phase = .{ .walking = .{ .since = self.token != null, .wanted = true, .ticket = ticket } };
-                break :blk .{ .start = .{ .since = self.token, .archive = .active } };
+                self.phase = .{ .walking = .{ .since = self.from == .since, .wanted = true, .ticket = ticket } };
+                break :blk .{ .start = .{ .since = self.token(), .archive = .active } };
             },
             .page_rejected => |page| blk: {
                 self.clear();
-                self.token = null;
+                if (self.from == .since) self.from = .initial;
                 if (!page.answered) {
                     self.phase.walking.wanted = false;
                     break :blk self.goStale();
@@ -1076,7 +1080,7 @@ const Walk = struct {
             },
             .answered => |since| if (!self.phase.walking.wanted) .{ .ended = self.ended(false) } else blk: {
                 self.clear();
-                self.token = since;
+                self.from = .{ .since = since };
                 self.listed = true;
                 self.stale = false;
                 break :blk .{ .ended = self.ended(true) };
@@ -1089,7 +1093,7 @@ const Walk = struct {
             .host_changed => blk: {
                 const partial = self.shown != 0;
                 self.clear();
-                self.token = null;
+                if (self.from == .since) self.from = .initial;
                 if (self.phase == .walking) self.phase.walking.wanted = false;
                 break :blk if (partial) self.goStale() else .{};
             },
@@ -1539,6 +1543,7 @@ pub const Notice = struct {
 const FirstLineRead = union(enum) { unread, requested, unavailable, read: Bounded(max_line_bytes) };
 
 const archived_sort_bit: u128 = 1 << 127;
+const arrival_sort_bit: u128 = 1 << 126;
 
 pub const Row = struct {
     membership_superseded: bool = false,
@@ -1558,8 +1563,7 @@ pub const Row = struct {
     descendant_needs_you_count: u64 = 0,
     list_needs_you: bool = false,
     clock_version: ?Token = null,
-    sibling_rank: u64 = std.math.maxInt(u64),
-    ranked_at: u64 = 0,
+    ranked_at: ?u64 = null,
     born_held: bool = false,
     flash_until_ms: u64 = 0,
 
@@ -2159,10 +2163,16 @@ pub fn restore(state: *State, saved: Snapshot) error{OutOfMemory}!void {
     try state.folded.ensure(saved.folds.len);
     state.folded.items.len = saved.folds.len;
     @memcpy(state.folded.items, saved.folds);
+    state.pending_wheel = null;
     state.archive = saved.archive;
     state.band = saved.band;
     state.restoring_selection = saved.selected;
     state.restoring_top = saved.top;
+}
+
+pub fn cancelPendingPosition(state: *State) void {
+    state.pending_wheel = null;
+    cancelRestore(state);
 }
 
 pub fn cancelRestore(state: *State) void {
@@ -2211,6 +2221,7 @@ pub const State = struct {
     rows: Vec(Row) = .{},
     archived: ArchivedWindow = .{},
     viewport: ?ViewRows = null,
+    pending_wheel: ?Wheel = null,
 
     by_reference: Vec(Keyed) = .{},
 
@@ -2284,7 +2295,6 @@ pub const State = struct {
     ordered_refs: Vec(Reference) = .{},
     full_order: Vec(u32) = .{},
     last_question: ?Reference = null,
-    next_rank: u64 = 0,
     pointer_over: bool = false,
     key_until_ms: u64 = 0,
     carry: Carry = .{},
@@ -2305,6 +2315,11 @@ pub const State = struct {
     fn selectionMember(self: *const State, ref: Reference) ?Multi.Member {
         if (self.find(ref)) |row| if (row.listed) return if (row.active()) .of(row) else null;
         return self.multi.roster.get(ref);
+    }
+
+    pub fn takeWheel(self: *State) ?Wheel {
+        defer self.pending_wheel = null;
+        return self.pending_wheel;
     }
 
     fn searchPresentation(self: *const State) ?@import("overview_search.zig").Presentation {
@@ -3075,7 +3090,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 if (interruptCarry(gpa, state, escape)) return effects;
             }
             if (input.list_origin and !input.pasted and !input.under and input.key != .ignored) {
-                cancelRestore(state);
+                cancelPendingPosition(state);
                 const was_held = holding(state);
                 state.now_ms = @max(state.now_ms, input.at_ms orelse state.now_ms);
                 if (was_held and !holding(state)) try releaseOrder(state);
@@ -3084,11 +3099,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             if (input.key != .ignored) state.started(.engaged);
             try listInput(gpa, state, input, &effects);
         },
-        .viewport => |span| {
-            cancelRestore(state);
-            state.viewport = viewportRows(state, span);
-            try archivedReads(state, &effects);
-        },
+        .viewport => |rows| state.viewport = rows,
         .list_presence => |presence| {
             const was_held = holding(state);
             state.now_ms = @max(state.now_ms, presence.at_ms);
@@ -3096,7 +3107,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             if (was_held and !holding(state)) try releaseOrder(state);
         },
         .list_entered, .current_chat => {
-            if (event == .current_chat) cancelRestore(state);
+            if (event == .current_chat) cancelPendingPosition(state);
             const before = state.cursor.selected;
             selectCursor(state, .{ .entered = if (event == .current_chat) state.conversing else null });
             if (!std.meta.eql(before, state.cursor.selected)) state.presentation_revision +%= 1;
@@ -3113,7 +3124,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .archived => |answer| try archivedAnswer(state, answer, &effects),
         .pointer => |pointer| try carryPointer(gpa, state, pointer, &effects),
         .clicked => |input| {
-            cancelRestore(state);
+            cancelPendingPosition(state);
             state.started(.engaged);
             endCarry(gpa, state);
             switch (input.target) {
@@ -3588,7 +3599,7 @@ fn rejectPage(state: *State, page: Page, effects: *Effects) void {
 }
 
 fn readListing(state: *State) error{OutOfMemory}!void {
-    const opening = state.walk.token == null;
+    const opening = state.walk.token() == null;
     state.arrivals.items.len = 0;
     for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership() or incoming.archive_state == .archived) continue;
@@ -3608,7 +3619,7 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
     const summary = state.summary;
     const count = state.order.items.len;
     const stale = state.walk.stale;
-    const opening = state.walk.token == null;
+    const opening = state.walk.token() == null;
     if (answer.delta == .full) for (state.rows.items) |*row| {
         if (row.archive_state != .archived) row.listed = false;
     };
@@ -3646,7 +3657,7 @@ fn appendPending(state: *State) error{OutOfMemory}!void {
     for (state.walk.pending.items) |incoming| if (incoming.hasMembership() and incoming.archive_state != .archived and lookup(state.by_reference.items, incoming.reference) == null) {
         var row = incoming;
         row.read_version = null;
-        row.born_held = holding(state);
+        row.born_held = holding(state) and state.walk.listed and state.walk.from != .page;
         try state.rows.append(row);
         if (classOf(state, &row).visible) state.presentation_revision +%= 1;
     };
@@ -3946,19 +3957,19 @@ fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCur
     effects.add(.{ .read_archived = read });
 }
 
-fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
-    if (state.archive != .archived and !(state.older or state.newer)) return null;
-    var first: ?usize = null;
-    var last: usize = 0;
-    var line = span.first;
-    while (line < span.end and line - span.first < max_view_rows and line < Lines.count(state)) : (line += 1) {
-        const entry = Lines.kind(state, line) orelse break;
-        if (entry != .row) continue;
-        first = first orelse entry.row;
-        last = entry.row;
-    }
-    const top = first orelse return null;
-    return .{ .first = state.rows.items[state.order.items[top]].reference, .last = state.rows.items[state.order.items[last]].reference };
+pub fn rememberWheel(state: *State, drawn: Drawn) void {
+    state.pending_wheel = if (state.searchPresentation()) |search| .{
+        .search = .{ .generation = search.generation, .end = searchRowsBefore(search, drawn.end) },
+    } else if (viewportRows(state, drawn)) |rows| .{ .chats = rows } else null;
+}
+
+fn viewportRows(state: *const State, drawn: Drawn) ?ViewRows {
+    if (state.archive != .archived and !state.older and !state.newer) return null;
+    const first = Lines.rowsBefore(state, drawn.first);
+    const end = Lines.rowsBefore(state, @min(drawn.end, drawn.first +| max_view_rows));
+    if (first >= end) return null;
+    const refs = state.ordered_refs.items;
+    return .{ .first = refs[first], .last = refs[end - 1] };
 }
 
 fn workChanged(old: session_work.Work, work: session_work.Work) bool {
@@ -4183,7 +4194,7 @@ fn rosterPages(state: *State, effects: *Effects) void {
 fn requestBand(state: *State, effects: *Effects, next: Slice) void {
     state.band = next;
     state.presentation_revision +%= 1;
-    state.walk.token = null;
+    state.walk.from = .page;
     state.listSoon(effects);
 }
 
@@ -4363,21 +4374,18 @@ fn arrange(state: *State) error{OutOfMemory}!void {
         node.remaining = 0;
     };
     state.sort_keys.items.len = 0;
-    const latest = std.math.maxInt(u64);
+    const held = holding(state);
     for (rows, 0..) |*row, i| {
         if (!nodes[i].included) continue;
         nodes[i].parent = if (row.pin_order == null) nodes[i].logical_parent else null;
-        if (!holding(state) or row.sibling_rank == std.math.maxInt(u64)) row.ranked_at = row.updatedAt(state.now_ms);
-        if (row.sibling_rank == std.math.maxInt(u64)) {
-            row.sibling_rank = state.next_rank;
-            state.next_rank += 1;
-        }
-        if (row.archive_state == .archived) {
-            state.sort_keys.appendAssumeCapacity(.{ .pin_order = row.pin_order, .key = archived_sort_bit | (std.math.maxInt(i64) -| (row.archive_seq orelse 0)), .index = @intCast(i) });
-            continue;
-        }
-        const rank: u128 = if (holding(state)) row.sibling_rank else latest - @min(row.ranked_at, latest);
-        state.sort_keys.appendAssumeCapacity(.{ .pin_order = row.pin_order, .key = rank << 48 | referenceKey(row.reference), .index = @intCast(i) });
+        if (!held or row.ranked_at == null) row.ranked_at = row.updatedAt(state.now_ms);
+        const key: u128 = if (row.archive_state == .archived)
+            archived_sort_bit | (std.math.maxInt(i64) -| (row.archive_seq orelse 0))
+        else if (held and row.born_held)
+            arrival_sort_bit | i
+        else
+            @as(u128, std.math.maxInt(u64) - row.ranked_at.?) << 48 | referenceKey(row.reference);
+        state.sort_keys.appendAssumeCapacity(.{ .pin_order = row.pin_order, .key = key, .index = @intCast(i) });
     }
     std.mem.sortUnstable(SortKey, state.sort_keys.items, {}, struct {
         fn less(_: void, a: SortKey, b: SortKey) bool {
@@ -4386,13 +4394,6 @@ fn arrange(state: *State) error{OutOfMemory}!void {
             return a.key < b.key;
         }
     }.less);
-    if (!holding(state)) {
-        state.next_rank = 0;
-        for (state.sort_keys.items) |key| {
-            rows[key.index].sibling_rank = state.next_rank;
-            state.next_rank += 1;
-        }
-    }
     for (state.sort_keys.items) |key| if (nodes[key.index].parent) |parent| {
         nodes[key.index].next_sibling = nodes[parent].first_child;
         nodes[parent].first_child = key.index;
@@ -4458,7 +4459,7 @@ fn arrange(state: *State) error{OutOfMemory}!void {
     for (state.order.items, 0..) |index, position_| {
         if (state.sidebar) |days| {
             if (position_ >= state.pin_end and nodes[index].depth == 0) {
-                const group = Headings.group(days, rows[index].ranked_at);
+                const group = Headings.group(days, rows[index].ranked_at.?);
                 if (previous_group != group) {
                     nodes[index].heading = group;
                     next_line += 1;
@@ -4471,7 +4472,6 @@ fn arrange(state: *State) error{OutOfMemory}!void {
         if (state.releasing and !rows[index].born_held) if (nodes[index].old_position) |old| {
             if (old != position_) rows[index].flash_until_ms = state.now_ms +| 700;
         };
-        if (state.releasing) rows[index].born_held = false;
         state.ordered_refs.appendAssumeCapacity(rows[index].reference);
     }
     if (state.releasing) for (rows) |*row| {
@@ -5022,6 +5022,7 @@ fn changeArchiveView(state: *State, filter: ArchiveFilter, effects: *Effects) er
     if (state.archive == .archived) state.archived.leave();
     state.multi.clear();
     state.archive = filter;
+    state.pending_wheel = null;
     state.drawn_top = null;
     state.viewport = null;
     selectCursor(state, .view_changed);
@@ -5421,6 +5422,10 @@ fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize 
     return @intFromBool(search.rows.len != 0 and searchNotice(search) != null);
 }
 
+fn searchRowsBefore(search: @import("overview_search.zig").Presentation, line: usize) usize {
+    return @min(search.rows.len, line -| searchNoticeLines(search));
+}
+
 fn searchCount(search: @import("overview_search.zig").Presentation) usize {
     return @max(1, search.rows.len + searchNoticeLines(search));
 }
@@ -5441,7 +5446,7 @@ pub const Lines = struct {
 
     fn loadingOlder(state: *const State) bool {
         const under_arrivals = state.walk.shown != 0 and state.archive == .active and state.order.items.len != 0;
-        return state.walk.phase == .walking and state.walk.token == null and (state.band == .below or under_arrivals);
+        return state.walk.phase == .walking and state.walk.token() == null and (state.band == .below or under_arrivals);
     }
 
     fn gapAt(state: *const State) ?usize {
@@ -5479,7 +5484,7 @@ pub const Lines = struct {
     }
 
     pub fn sessionsFrom(state: *const State, line: usize) usize {
-        if (state.searchPresentation()) |search| return search.rows.len -| (line -| searchNoticeLines(search));
+        if (state.searchPresentation()) |search| return search.rows.len - searchRowsBefore(search, line);
         return state.order.items.len -| rowsBefore(state, line);
     }
 
@@ -6283,7 +6288,7 @@ pub fn testWalkTo(state: *State, stale: bool) !void {
     const now_ms = state.now_ms;
     _ = try testWalk(state);
     state.now_ms = now_ms;
-    if (stale) _ = try step(state, .{ .list = .failed }) else _ = try respond(state, .not_modified, state.walk.token.?, &.{});
+    if (stale) _ = try step(state, .{ .list = .failed }) else _ = try respond(state, .not_modified, state.walk.token().?, &.{});
 }
 
 fn refresh(state: *State, delta: Delta, since: Token, rows: []const Listed) !Effects {
@@ -7283,8 +7288,11 @@ fn creatorPointerHoldCase() !void {
     _ = try refresh(&state, .changed, testToken(2), &.{ b, c });
     try expectOrder(&state, &.{ "A", "B", "C" });
     try std.testing.expect(holding(&state));
+    const d = session("d4e5f6", .{ .finished = ago(0) }, .{ .label = "D" });
+    _ = try refresh(&state, .full, testToken(3), &.{ d, b, c, a });
+    try expectOrder(&state, &.{ "A", "B", "C", "D" });
     _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = false } });
-    try expectOrder(&state, &.{ "B", "C", "A" });
+    try expectOrder(&state, &.{ "D", "B", "C", "A" });
     try std.testing.expect(state.find("a1b2c3".*).?.flash_until_ms > state.now_ms);
     try std.testing.expectEqual(@as(u64, 0), state.find("c3d4e5".*).?.flash_until_ms);
     const flash = state.find("a1b2c3".*).?.flash_until_ms;
@@ -7945,17 +7953,17 @@ test "only a Host handshake rebases read revisions and rejects old traversals an
     _ = try step(&state, .{ .host = .{ .instance = next.instance, .started_at = test_now_s + 1, .slots = 2, .slots_in_use = 0 } });
     _ = try respond(&state, .full, testToken(101), &.{});
     try std.testing.expectEqualDeep(stopped, state.workOf(state.find(ref).?));
-    try std.testing.expect(state.walk.token == null);
+    try std.testing.expect(state.walk.token() == null);
     const finished: session_work.Work = fixtureWork(.{ .state = .{ .finished = ago(0) } });
     _ = try step(&state, .{ .observed = .{ .read_version = next, .reference = ref, .work = finished, .opening = false } });
     _ = try step(&state, .{ .observed = .{ .read_version = testToken(200), .reference = ref, .work = stopped, .opening = false } });
     _ = try testWalk(&state);
     _ = try respond(&state, .not_modified, testToken(200), &.{});
-    try std.testing.expect(state.walk.token == null);
+    try std.testing.expect(state.walk.token() == null);
     try std.testing.expectEqualDeep(finished, state.workOf(state.find(ref).?));
     _ = try testWalk(&state);
     _ = try respond(&state, .full, next, &.{session(&ref, finished.state, .{})});
-    try std.testing.expectEqualDeep(next, state.walk.token.?);
+    try std.testing.expectEqualDeep(next, state.walk.token().?);
     try std.testing.expectEqualDeep(finished, state.workOf(state.find(ref).?));
 }
 
@@ -8784,7 +8792,7 @@ test "the roster walk owner decides every phase and freshness against every even
     for (std.enums.values(Phase)) |phase| for (std.enums.values(Freshness)) |freshness| for (std.enums.values(Happening)) |happening| for ([_]usize{ 0, max_page_rows }) |shown| {
         const listed_before = freshness == .fresh or freshness == .stale_listed;
         const stale_before = freshness == .stale_never or freshness == .stale_listed;
-        var walk: Walk = .{ .listed = listed_before, .stale = stale_before, .token = if (phase == .since_walking) known else null, .shown = shown };
+        var walk: Walk = .{ .listed = listed_before, .stale = stale_before, .from = if (phase == .since_walking) .{ .since = known } else .initial, .shown = shown };
         switch (phase) {
             .idle => {},
             .walking, .since_walking => walk.phase = .{ .walking = .{ .since = phase == .since_walking, .wanted = true, .ticket = ticket } },
@@ -8849,7 +8857,7 @@ test "the roster walk owner decides every phase and freshness against every even
         if (walk.phase == .walking) try std.testing.expectEqual(wanted, walk.phase.walking.wanted);
         try std.testing.expectEqual(stale, walk.stale);
         try std.testing.expectEqual(listed, walk.listed);
-        try std.testing.expectEqualDeep(token, walk.token);
+        try std.testing.expectEqualDeep(token, walk.token());
     };
 }
 
@@ -8875,12 +8883,12 @@ fn activeRosterPaging() !void {
     const c = session("cccccc", .{ .working = ago(30) }, .{ .label = "C" });
     var state = try opened(&.{ a, b, c });
     defer testRelease(&state);
-    try std.testing.expectEqual(testToken(1), state.walk.token.?);
+    try std.testing.expectEqual(testToken(1), state.walk.token().?);
 
     _ = try refresh(&state, .changed, testToken(2), &.{ session("bbbbbb", .{ .finished = ago(0) }, .{ .label = "B" }), session("dddddd", .{ .pending = ago(0) }, .{ .label = "D" }) });
     try expectEachOnce(&state, &.{ "aaaaaa", "bbbbbb", "cccccc", "dddddd" });
     try std.testing.expect(state.find("bbbbbb".*).?.state == .finished);
-    try std.testing.expectEqual(testToken(2), state.walk.token.?);
+    try std.testing.expectEqual(testToken(2), state.walk.token().?);
 
     var nine: [9]Listed = undefined;
     for (&nine, 0..) |*row, n| row.* = session(&[6]u8{ 'e', 'e', 'e', 'e', 'e', '0' + @as(u8, @intCast(n)) }, .{ .idle = ago(n) }, .{ .label = "E" });
@@ -8894,7 +8902,7 @@ fn activeRosterPaging() !void {
     try expectEffects(&.{.{ .list = .{ .since = null, .archive = .active } }}, restart);
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{ a, b, c, nine[0], nine[8] }, .answer = .{ .delta = .full, .since = testToken(6) } } } });
     try expectEachOnce(&state, &.{ "aaaaaa", "bbbbbb", "cccccc", "eeeee0", "eeeee8" });
-    try std.testing.expectEqual(testToken(6), state.walk.token.?);
+    try std.testing.expectEqual(testToken(6), state.walk.token().?);
 
     asked = try tickPast(&state, state.now_ms + list_interval_ms);
     try expectEffects(&.{.{ .list = .{ .since = testToken(6), .archive = .active } }}, asked);
@@ -9031,11 +9039,11 @@ fn activeRosterRetry() !void {
     const start = test_now_s * 1000;
     try expectEffects(&.{}, try tickPast(&state, start + 2 * list_interval_ms));
     try std.testing.expect(hasEffect(try respond(&state, .full, testToken(1), &mixed), .list));
-    try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
+    try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token());
     try expectEffects(&.{}, try tickPast(&state, start + 2 * list_interval_ms + 500));
     try expectEffects(&.{.{ .read_host = some_ticket }}, try step(&state, .{ .list = .failed }));
     try std.testing.expect(hasEffect(try testWalk(&state), .list));
-    try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
+    try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token());
     try expectEffects(&.{.{ .read_host = some_ticket }}, try step(&state, .{ .list = .failed }));
     try expectScreenLine(&state, 0, tab_row_80);
     var screen = try Frame.of(&state, 80, 24, .{}, 0);
@@ -10667,7 +10675,7 @@ fn activeRosterFullFallback() !void {
     try expectEffects(&.{.{ .list = .{ .since = null, .archive = .active } }}, walked);
     try std.testing.expect(state.find(archived.reference) == null);
     try std.testing.expectEqual(@as(usize, 0), state.walk.pending.items.len);
-    try std.testing.expectEqual(testToken(1), state.walk.token.?);
+    try std.testing.expectEqual(testToken(1), state.walk.token().?);
     try std.testing.expect(state.find(live.reference) != null);
 }
 
@@ -10762,7 +10770,7 @@ test "wheel scrolling through the Archived window reads each page edge, stays bo
         const at = position(&state, top_ref) orelse return error.TestExpectedEqual;
         const next = @min(at + 4, state.order.items.len -| 1);
         top_ref = state.rows.items[state.order.items[next]].reference;
-        const asked = try step(&state, .{ .viewport = .{ .first = next, .end = next + height } });
+        const asked = try step(&state, .{ .viewport = viewportRows(&state, .{ .first = next, .end = next + height }).? });
         try std.testing.expect(countReads(asked) <= 1);
         reads += countReads(asked);
         try serveWindowWith(page, &state, &host, asked);
@@ -10775,7 +10783,7 @@ test "wheel scrolling through the Archived window reads each page edge, stays bo
         const at = position(&state, top_ref) orelse return error.TestExpectedEqual;
         const next = at -| 4;
         top_ref = state.rows.items[state.order.items[next]].reference;
-        const asked = try step(&state, .{ .viewport = .{ .first = next, .end = next + height } });
+        const asked = try step(&state, .{ .viewport = viewportRows(&state, .{ .first = next, .end = next + height }).? });
         try std.testing.expect(countReads(asked) <= 1);
         try serveWindowWith(page, &state, &host, asked);
         most = @max(most, heldArchived(&state));
@@ -10827,7 +10835,7 @@ fn wheelRows(state: *State, host: []const Listed, top_ref: *Reference, down: boo
     const at = position(state, top_ref.*) orelse return error.TestExpectedEqual;
     const next = if (down) @min(at + 4, state.order.items.len -| 1) else at -| 4;
     top_ref.* = state.rows.items[state.order.items[next]].reference;
-    const asked = try step(state, .{ .viewport = .{ .first = next, .end = next + 10 } });
+    const asked = try step(state, .{ .viewport = viewportRows(state, .{ .first = next, .end = next + 10 }).? });
     try serveWindowWith(archived_page_rows, state, host, asked);
     return countReads(asked);
 }
@@ -10858,7 +10866,7 @@ test "archived window stays bounded on a terminal taller than the rows it reads 
         const next = @min(at + 64, state.order.items.len -| 1);
         top = state.rows.items[state.order.items[next]].reference;
         const line = Lines.lineOf(&state, next);
-        const asked = try step(&state, .{ .viewport = .{ .first = line, .end = line + height } });
+        const asked = try step(&state, .{ .viewport = viewportRows(&state, .{ .first = line, .end = line + height }).? });
         try serveWindowRounds(window_test_page, 64, &state, host, asked);
         most = @max(most, heldArchived(&state));
     }
@@ -10974,7 +10982,7 @@ test "archived window: a viewport's lines map to rows past a pinned gap" {
     for (state.order.items[0..3], 0..) |index, i| state.rows.items[index].pin_order = 3 - i;
     try arrange(&state);
     try std.testing.expectEqual(@as(?usize, 3), Lines.gapAt(&state));
-    _ = try step(&state, .{ .viewport = .{ .first = 2, .end = 6 } });
+    _ = try step(&state, .{ .viewport = viewportRows(&state, .{ .first = 2, .end = 6 }).? });
     try std.testing.expectEqual(Focus{ .first = 2, .end = 5 }, archivedFocus(&state));
 }
 
@@ -11034,7 +11042,7 @@ test "archive tab switches keep the roster traversal and its pages" {
     try std.testing.expectEqual(rows.len, state.rows.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.walk.pending.items.len);
     for (rows) |row| try std.testing.expect(state.find(row.reference) != null);
-    try std.testing.expectEqual(testToken(2), state.walk.token.?);
+    try std.testing.expectEqual(testToken(2), state.walk.token().?);
 }
 
 test "archive tab switches keep an unanswered not_modified roster walk" {
@@ -11047,10 +11055,10 @@ test "archive tab switches keep an unanswered not_modified roster walk" {
     try changeArchiveView(&state, .active, &effects);
     _ = try respond(&state, .not_modified, testToken(1), &.{});
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
-    try std.testing.expectEqual(testToken(1), state.walk.token.?);
+    try std.testing.expectEqual(testToken(1), state.walk.token().?);
     _ = try refresh(&state, .full, testToken(2), &.{row});
     try std.testing.expect(state.find(row.reference) != null);
-    try std.testing.expectEqual(testToken(2), state.walk.token.?);
+    try std.testing.expectEqual(testToken(2), state.walk.token().?);
 }
 
 test "conversation archive uses exact unlisted Session at once and shares guards and ledger" {
@@ -11439,7 +11447,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
         }
         const ticked = try testWalk(&state);
         try std.testing.expect(hasEffect(ticked, .list));
-        try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
+        try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token());
         if (hold == .reobserving) {
             _ = try respond(&state, .full, testToken(2), &.{});
             try std.testing.expect(!state.holdsHost());
@@ -14406,7 +14414,7 @@ test "overview search edges include continuation, exclude notice lines and stop 
         try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
         try std.testing.expectEqual(if (next != null) Overflow.directional else Overflow.none, edgeOverflow(&state, .below, 0));
         for (std.enums.values(Edge)) |side| try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, side, 1));
-        _ = search.step(.{ .remaining = 0 });
+        _ = search.step(.{ .viewport = .{ .generation = work.generation, .end = 1 } });
     }
     _ = search.step(.{ .key = .refresh });
     const work = search.step(.take_work).work.?;
@@ -14784,21 +14792,6 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     try std.testing.expect(state.band == .head);
     try std.testing.expect(state.find(refs[0]) != null);
     try std.testing.expect(!state.newer and state.older);
-}
-
-test "scrolling the mouse to the end of the held chats pages too" {
-    const total = max_rows + 8;
-    const rows = try std.testing.allocator.alloc(Listed, total);
-    defer std.testing.allocator.free(rows);
-    var refs: [total][6]u8 = undefined;
-    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "m{d:0>5}", .{i}) catch unreachable;
-    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
-    var state = try opened(rows);
-    defer testRelease(&state);
-    state.cursor.selected = .{ .session = refs[0] };
-    const lines = Lines.count(&state);
-    _ = try step(&state, .{ .viewport = .{ .first = lines - 10, .end = lines } });
-    try std.testing.expect(state.band == .below);
 }
 
 test "a later Turn's finish the open chat read first is still a done record when the next listing shows it" {
