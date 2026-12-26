@@ -296,7 +296,7 @@ pub const Store = struct {
         }
         if (next.pacing == owned.pauses.pacing) return;
         const serial = self.lanes().len == 1;
-        if (serial) self.queue().hold();
+        if (serial and !self.queue().holdOffline(self.bind())) self.queue().hold();
         defer if (serial) self.queue().release();
         owned.pauses = next;
     }
