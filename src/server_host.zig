@@ -1114,7 +1114,7 @@ pub const Probes = struct {
     pub inline fn traceActionDeadline(
         self: *Probes,
         phase: []const u8,
-        deadline_ns: u64,
+        deadline_ns: i96,
         failed: bool,
         binding: store_module.ActionAttemptBinding,
     ) void {
@@ -1124,7 +1124,7 @@ pub const Probes = struct {
     noinline fn writeActionDeadlineTrace(
         self: *Probes,
         phase: []const u8,
-        deadline_ns: u64,
+        deadline_ns: i96,
         failed: bool,
         binding: store_module.ActionAttemptBinding,
     ) void {

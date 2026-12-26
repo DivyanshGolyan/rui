@@ -9916,7 +9916,7 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     try std.testing.expect(advanceBash(run, fixture.work.value, later_deadline));
     try std.testing.expect(commands[0].lifecycle.view().phase != .running);
     try std.testing.expectEqual(@as(usize, 0), run.slots.table.count(.bash_quiet));
-    try std.testing.expectEqual(std.math.maxInt(u64), run.slots.quiet_deadline_ns);
+    try std.testing.expect(run.slots.dueBash(later_deadline) == null);
 }
 
 test "a settlement that a Stop superseded on the lane leaves the Host serving" {

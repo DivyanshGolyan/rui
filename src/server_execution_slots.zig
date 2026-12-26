@@ -3,7 +3,7 @@ const Slots = @This();
 table: SlotTable = .{},
 pool: *execution.CustodyPool,
 changes: u64 = 0,
-quiet_deadline_ns: u64 = std.math.maxInt(u64),
+quiet_deadline_ns: i96 = std.math.maxInt(i96),
 
 const server_host = @import("server_host.zig");
 const diagnostics = @import("diagnostic.zig");
@@ -639,7 +639,7 @@ fn slotOfTransfer(slots: *SlotTable, transfer: *provider.Transfer) ?*ExecutionSl
 
 pub fn dueBash(self: *Slots, now: std.Io.Clock.Timestamp) ?DueBash {
     if (now.raw.nanoseconds < self.quiet_deadline_ns) return null;
-    self.quiet_deadline_ns = std.math.maxInt(u64);
+    self.quiet_deadline_ns = std.math.maxInt(i96);
     return .{ .slots = self, .now = now, .walk = self.each(.bash_quiet) };
 }
 
@@ -740,7 +740,7 @@ test "Bash deadline traces report the original nanoseconds at launch and after l
     var command = testExecution(1, started, std.math.maxInt(i64), null);
     command.faults.lifecycle = .signal;
     const established = command.deadlineNs();
-    const late = std.Io.Timestamp.fromNanoseconds(@as(i96, established) + 1).withClock(.awake);
+    const late = std.Io.Timestamp.fromNanoseconds(established + 1).withClock(.awake);
     const expiry = command.applyDueDeadline(late) orelse return error.TestExpectedResult;
     const binding: store_module.ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = 1 };
     var probes = server_host.Probes.init(std.testing.io, .{ .phase_trace = true });
