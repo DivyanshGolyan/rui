@@ -1433,7 +1433,7 @@ while True:
             ({"absent": [""]}, "absent"), ({"absent": ["{session:Missing}"]}, "Missing"),
             ({"absent": [1]}, "absent"), ({"absent": ["a\0b"]}, "absent"),
             *(({"absent_regex": value}, "absent_regex") for value in ("x", ["("], [1], [""], ["a\0b"])),
-            ({"expect_regex": ["("]}, "expect_regex"), ({"expect_sidebar_regex": ["("]}, "expect_sidebar_regex"),
+            ({"expect_regex": ["("]}, "expect_regex"), ({"expect_regex": ["a{4294967296}"]}, "expect_regex"), ({"expect_sidebar_regex": ["("]}, "expect_sidebar_regex"),
             ({"expect_viewport": {"46x30": {"expect_regex": ["("]}}}, ("46x30", "expect_regex")),
             ({"expect_dim": [{"text": "Row", "dim": 1}]}, "expect_dim"),
             ({"expect_dim": [{"text": "Row", "dim": True, "unknown": 1}]}, "expect_dim"),
@@ -2445,7 +2445,7 @@ class UpgradeFramesTest(unittest.TestCase):
 
     def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
         journey = self.helper["frame_upgrade_journey"]
-        events, waits = [], []
+        events, waits, specimens, driven = [], [], [], []
         gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: "clicked Update failed" in events),
                                      release=types.SimpleNamespace(set=lambda: events.append("released")))
         releases = types.SimpleNamespace(status={"/releases/latest": 403}, gate_archive=lambda: gate)
@@ -2461,14 +2461,28 @@ class UpgradeFramesTest(unittest.TestCase):
                     events.remove("clicked Update failed")
                     self.assertFalse(waits[0](None), "captured before the retry reached the archive")
                 events.append(specimen["name"])
+                specimens.append(specimen)
                 return {"ok": True}
             with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture,
-                                                  "frame_steps": lambda *_a: None}):
+                                                  "frame_steps": lambda _run, _terminal, steps: driven.extend(steps)}):
                 journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
                         (releases, None, "0.70.10000"), root, (46, 30))
             self.assertNotIn("/releases/latest", releases.status)
             self.assertLess(events.index("retry-updating"), events.index("released"))
             self.assertLess(events.index("released"), events.index("retry-completed"))
+            self.assertEqual([step["mouse"]["at"] for step in driven if "mouse" in step], ["Settings", "Version"])
+            self.assertEqual(driven[-1], {"gone": "Notifications"})
+            def accepts(specimen, screen):
+                seen = []
+                self.helper["frame_ready"](types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.append(
+                    predicate(types.SimpleNamespace(completed=screen, frame=committed(screen))))), specimen)
+                return seen[0]
+            _updating, completed, version = specimens
+            for tail, settled in (("12 MB", True), ("Update to 0.70.10000", False), ("0.70.10000", False), ("Updating…", False)):
+                with self.subTest(tail=tail):
+                    self.assertEqual(accepts(completed, f" Chats  Archived\n╰──── Settings ─ {tail} ╯"), settled)
+            self.assertTrue(accepts(version, " Version  0.70.10000 · up to date"))
+            self.assertFalse(accepts(version, " Version  0.70.9999 · update available"))
             self.assertEqual(len(json.loads((root / "journeys/failure/journey.json").read_text())["records"]), 3)
 
     def upgrade_parent(self, root, **extra):
