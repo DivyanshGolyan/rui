@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { RuiRequestError, RuiStoreFailedError, RuiUnavailableError } from "./errors.ts";
 import type { Line, LineHandler } from "./line.ts";
 import { Session, type AppToolSpec, type Link } from "./sessions.ts";
 import { WIRE_VERSION } from "./transport.ts";
@@ -44,7 +45,7 @@ export interface ServeOptions {
 	signal?: AbortSignal;
 }
 
-/** A running `serve`. `done` waits for submitted answers and rejects if delivery fails. */
+/** A running `serve`. `done` waits for submitted answers and rejects if checking a call or delivering an answer fails. */
 export interface AppToolServer {
 	readonly done: Promise<void>;
 	close(): void;
@@ -59,6 +60,14 @@ async function pause(ms: number, signal: AbortSignal): Promise<void> {
 	} catch (error) {
 		if (!signal.aborted) throw error;
 	}
+}
+
+function retryStatusRead(error: unknown, attempt: number): boolean {
+	if (error instanceof RuiStoreFailedError) return false;
+	if (error instanceof RuiRequestError) {
+		return error.type === "busy" || (error.type === "observation_error" && error.code === "ReportScratchExhausted");
+	}
+	return error instanceof RuiUnavailableError || attempt === 0;
 }
 
 function singleFlight(pass: () => Promise<void>, fail: (error: unknown) => void): { kick(): void; idle(): Promise<void> } {
@@ -114,33 +123,51 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	const serveLine = async () => {
 		const departed = new AbortController();
 		const signal = AbortSignal.any([stopping, departed.signal]);
-		const runningCalls = new Map<string, { session: string; action: string; controller: AbortController }>();
+		const runningCalls = new Map<string, { session: string; recheck(): void }>();
 		let token: string | undefined;
 		let line: Line | undefined;
 
 		let changedDuringClaim = false;
 		const statusLink: Link = {
-			exchange: (path, build, environment, limits) => link.exchange(path, build, environment, limits, signal),
+			async exchange(path, build, environment, limits) {
+				for (let attempt = 0; ; attempt++) {
+					signal.throwIfAborted();
+					try {
+						return await link.exchange(path, build, environment, limits, signal);
+					} catch (error) {
+						if (signal.aborted || !retryStatusRead(error, attempt)) throw error;
+						await pause(Math.min(REOPEN_MS * 2 ** attempt, MAX_RETRY_MS), signal);
+					}
+				}
+			},
 		};
-		const abortIfResolved = async (handle: string) => {
-			const call = runningCalls.get(handle);
-			if (!call) return;
-			const status = await new Session(statusLink, call.session).readAction(call.action).catch(() => undefined);
-			if (status?.state === "resolved" && runningCalls.delete(handle)) call.controller.abort(new Error("the call ended"));
-		};
-		const abortResolvedHeld = async (session: string | undefined) => {
+		const recheckHeld = (session: string | undefined) => {
 			changedDuringClaim = true;
-			for (const [handle, call] of runningCalls) {
-				if (session === undefined || call.session === session) await abortIfResolved(handle);
+			for (const call of runningCalls.values()) {
+				if (session === undefined || call.session === session) call.recheck();
 			}
 		};
 
 		const answer = async (call: Schemas["ClaimedAppCall"]) => {
 			const tool = byName.get(call.name);
 			const controller = new AbortController();
-			runningCalls.set(call.handle, { session: call.session, action: call.action, controller });
 			const running = AbortSignal.any([controller.signal, signal]);
-			if (changedDuringClaim) await abortIfResolved(call.handle);
+			const status = singleFlight(async () => {
+				if (running.aborted) return;
+				const reply = await new Session(statusLink, call.session).readAction(call.action);
+				if (reply?.type !== "action_read") throw new Error("invalid Action status reply");
+				if (reply.state === "attempted") return;
+				if (reply.state !== "resolved") throw new Error("unexpected claimed Action state");
+				runningCalls.delete(call.handle);
+				controller.abort(new Error("the call ended"));
+			}, (error) => {
+				if (!running.aborted) fail(error);
+			});
+			runningCalls.set(call.handle, { session: call.session, recheck: status.kick });
+			if (changedDuringClaim) {
+				status.kick();
+				await status.idle();
+			}
 			if (running.aborted) return;
 			let outcome: "succeeded" | "failed" = "succeeded";
 			let text: string;
@@ -149,6 +176,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				const argumentsText = (await link.exchange("/v1/read-action-arguments", (store) => JSON.stringify({
 					version: WIRE_VERSION, kind: "read_action_arguments", store, session: call.session, action: call.action,
 				} satisfies Schemas["ReadActionArgumentsRequest"]), undefined, undefined, running)).toString("utf8");
+				await status.idle();
 				if (running.aborted) return;
 				const result = await tool.run(JSON.parse(argumentsText), {
 					session: call.session,
@@ -167,6 +195,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				outcome = "failed";
 				text = error instanceof Error ? error.message || error.name : String(error);
 			}
+			await status.idle();
 			if (running.aborted) return;
 			const delivery = submit(call.handle, outcome, text).catch(fail).finally(() => deliveries.delete(call.handle));
 			deliveries.set(call.handle, delivery);
@@ -204,8 +233,8 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 					if (signal.aborted) return;
 					switch (frame.type) {
 						case "hello": token = String(frame.line); break;
-						case "changed": void abortResolvedHeld(frame.session); break;
-						case "resync": void abortResolvedHeld(undefined); break;
+						case "changed": recheckHeld(frame.session); break;
+						case "resync": recheckHeld(undefined); break;
 						default: return;
 					}
 					if (line) claimer.kick();

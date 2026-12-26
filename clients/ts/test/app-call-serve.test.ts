@@ -465,3 +465,56 @@ for (const stage of ["claim", "arguments", "running tool"]) {
 		});
 	}
 }
+
+test("a change during a status read keeps an answer pending until the new status is known", async () => {
+	let reply: (() => void) | undefined;
+	let finish: (() => void) | undefined;
+	let running: AbortSignal | undefined;
+	const host = scripted({
+		calls: [firstCall],
+		resolved: new Set([firstCall.action]),
+		intercept(path) {
+			if (path !== "/v1/read-action" || reply) return;
+			return new Promise((resolve) => {
+				reply = () => resolve(Buffer.from('{"type":"action_read","state":"attempted"}'));
+			});
+		},
+	});
+	const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run(_input, context) {
+		running = context.signal;
+		return new Promise<string>((resolve) => { finish = () => resolve("late"); });
+	} }]);
+	await settle();
+	host.hello();
+	await settle();
+	host.changed(firstCall.session);
+	assert.ok(reply && running && finish);
+	finish();
+	await settle();
+	assert.ok(!host.requests.some((request) => request.kind === "app_call_result"));
+	host.changed(firstCall.session);
+	reply();
+	await settle();
+	assert.ok(running.aborted);
+	assert.ok(!host.requests.some((request) => request.kind === "app_call_result"));
+	server.close();
+	await server.done;
+});
+
+test("an invalid status cannot start a claimed tool and rejects done", async () => {
+	for (const invalid of ["{", "{}", '{"type":"action_read","state":"queued"}']) {
+		const host = scripted({
+			calls: [firstCall],
+			intercept: (path) => path === "/v1/read-action" ? Promise.resolve(Buffer.from(invalid)) : undefined,
+		});
+		let runs = 0;
+		const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run() { runs++; return "ok"; } }]);
+		const done = assert.rejects(server.done, Error);
+		await settle();
+		host.hello();
+		host.changed(firstCall.session);
+		await done;
+		assert.equal(runs, 0);
+		assert.ok(host.isClosed());
+	}
+});
