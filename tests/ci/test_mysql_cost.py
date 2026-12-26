@@ -86,7 +86,7 @@ def slot(name, runs, trips, cohorts=(), wait_ms=0):
 
 
 def record(index=0, lanes=1, groups=(), causes=None, inline=0, rounds=0, query_ms=0, wait_ms=0, holds=None,
-           slots=(), redos=0, rollbacks=0, homes=()):
+           slots=(), rollbacks=0, homes=()):
     groups = [*groups, *[0] * (66 - len(groups))]
     commits = sum(groups)
     calls = sum(size * count for size, count in enumerate(groups))
@@ -94,11 +94,11 @@ def record(index=0, lanes=1, groups=(), causes=None, inline=0, rounds=0, query_m
     for bucket, count in (holds or {}).items():
         hold_counts[bucket] = count
     words = [rounds, 10 * rounds, commits, inline, calls, query_ms * 1_000_000, *groups]
-    words += causes or [commits] + [0] * 13
-    words += [redos, rollbacks] + [n for counted in slots for n in counted] + [0] * (28 * (64 - len(slots)))
+    words += causes or [commits] + [0] * (len(mysql_cost._CAUSES) - 1)
+    words += [rollbacks] + [n for counted in slots for n in counted] + [0] * (28 * (64 - len(slots)))
     words += list(homes) or [0] * 7
     words += [index, lanes, wait_ms * 1_000_000, *hold_counts]
-    return struct.pack(f'=Q{len(words)}Q', 11, *words)
+    return struct.pack(f'=Q{len(words)}Q', 12, *words)
 
 
 def write_lanes(root, lanes, pid=77):
@@ -131,27 +131,31 @@ class WireCostTest(unittest.TestCase):
         measure([record()], [record(**good)], 5, 10)
         for reason, before, after in (
                 ('reset', record(rounds=42), record(**good)),
-                ('reconcile', record(), record(**good, causes=[9] + [0] * 13)),
+                ('reconcile', record(), record(**good, causes=[9] + [0] * (len(mysql_cost._CAUSES) - 1))),
                 ('exceed confirmed', record(), record(**good | {'inline': 11})),
                 ('64 calls', record(), record(**good | {'groups': [9] + [0] * 64 + [1]})),
                 ('Missing', record(), record(**good | {'rounds': 0}))):
             with self.subTest(reason), self.assertRaisesRegex(ValueError, reason):
                 measure([before], [after], 5, 10)
 
+    def test_causes_match_the_host_writer(self):
+        source = (Path(__file__).parents[2] / 'src/store/write_batch.zig').read_text()
+        body = source.split('pub const CommitCause = enum(u8) {')[1].split('}')[0]
+        self.assertEqual(mysql_cost._CAUSES, tuple(body.replace(',', ' ').split()))
+
     def test_one_reason_per_confirmed_commit_including_zero_call_groups(self):
-        causes = [0] * 14
-        causes[3], causes[11] = 6, 4
+        causes = [0] * len(mysql_cost._CAUSES)
+        causes[mysql_cost._CAUSES.index('observed_write')], causes[mysql_cost._CAUSES.index('group_idle')] = 6, 4
         cost = measure([record()], [record(rounds=1, query_ms=1, groups=[6, 3, 1], causes=causes)], 5, 10)
         row = mysql_cost.per_call(cost, 5)
         self.assertEqual((row['commit_observed_write_per_call'], row['commit_group_idle_per_call']), (1.2, 0.8))
 
-    def test_report_trips_per_transition_and_redos(self):
+    def test_report_trips_per_transition_and_group_rollbacks(self):
         first = record(slots=[slot('Admit', 1, 1)])
-        cost = measure([first], [record(rounds=41, query_ms=1, groups=[6, 3, 1], redos=2, rollbacks=1,
+        cost = measure([first], [record(rounds=41, query_ms=1, groups=[6, 3, 1], rollbacks=1,
                                         slots=[slot('Admit', 6, 11), slot('SettleAttempt', 4, 8)])], 5, 10)
         self.assertEqual(cost['transitions']['Admit'], {'runs': 5, 'trips': 10, 'wait_ms': 0, 'members_per_cohort': [0] * 18})
         row = mysql_cost.per_call(cost, 5)
-        self.assertEqual(row['redos_per_call'], 0.4)
         self.assertEqual(row['group_rollbacks_per_call'], 0.2)
         self.assertEqual(row['trips_SettleAttempt_per_call'], 1.6)
         self.assertEqual(row['trips_outside_transitions_per_call'], 4.6)

@@ -1545,7 +1545,6 @@ pub fn keepsPassBudget(point: EntryPoint, shape: RoundMeter.QueryShape) bool {
 
 pub const RoundMeter = struct {
     storage: *Store,
-    checked: bool = true,
     rounds_before: u16 = 0,
     content_before: u16 = 0,
     shape_before: QueryShape = .{},
@@ -1605,14 +1604,12 @@ pub const RoundMeter = struct {
         const entered = store_core.takeEnteredForTesting(meter.storage);
         if (!entered.transition and entered.points.count() != 0 and !entered.points.contains(if (point == .deriveHeads) .readPage else point)) return error.PointNotEntered;
         const shape = QueryShape.snapshot(meter.storage);
-        if (meter.checked) {
-            if (meter.storage.testing_content_work.rounds < meter.rounds_before) return error.CounterWentBack;
-            if (meter.storage.testing_content_work.content_rounds < meter.content_before) return error.CounterWentBack;
-            try shape.checkForward(meter.shape_before);
-        }
+        if (meter.storage.testing_content_work.rounds < meter.rounds_before) return error.CounterWentBack;
+        if (meter.storage.testing_content_work.content_rounds < meter.content_before) return error.CounterWentBack;
+        try shape.checkForward(meter.shape_before);
         meter.measured.set(point, .{
-            .rounds = meter.storage.testing_content_work.rounds -% meter.rounds_before,
-            .content_rounds = meter.storage.testing_content_work.content_rounds -% meter.content_before,
+            .rounds = meter.storage.testing_content_work.rounds - meter.rounds_before,
+            .content_rounds = meter.storage.testing_content_work.content_rounds - meter.content_before,
             .shape = shape.since(meter.shape_before),
         });
     }

@@ -129,9 +129,7 @@ pub const Connection = struct {
     send_buffer: [prefix_len + batch_bytes]u8,
     writer: std.Io.Writer,
     large_batch: ?[]u8,
-    commit_mark: usize = 0,
     tail_mark: usize = 0,
-    sent_mark: usize = 0,
     stream_left: ?usize,
     batch_limit: usize,
     settings: []const u8,
@@ -141,8 +139,6 @@ pub const Connection = struct {
     quiet: u16,
     quiet_due: u16,
     assign_end: usize,
-    assign_start: usize,
-    assign_last: usize,
     assigned: u16,
     context: ?tls.Context,
     session: ?tls.Session,
@@ -331,9 +327,7 @@ pub const Connection = struct {
         self.head = prefix_len;
         self.quiet = 0;
         self.quiet_due = 0;
-        self.assign_start = 0;
         self.assign_end = 0;
-        self.assign_last = 0;
         self.assigned = 0;
         self.session = null;
         self.cipher_len = 0;
@@ -572,7 +566,6 @@ pub const Connection = struct {
             const gap = self.quietStatement("SET ".len + len + 1);
             @memcpy(gap[0..4], "SET ");
             gap[gap.len - 1] = ';';
-            self.assign_start = self.head - gap.len;
             self.assign_end = self.head - 1;
             self.assigned = number;
             return .{ .number = number, .into = gap[4 .. gap.len - 1] };
@@ -598,14 +591,8 @@ pub const Connection = struct {
         std.mem.copyBackwards(u8, self.send_buffer[at + len .. end + len], self.send_buffer[at..end]);
         self.writer.end = end + len;
         if (self.head >= at) self.head += len;
-        inline for (.{ &self.commit_mark, &self.tail_mark }) |mark| {
-            if (mark.* >= at and mark.* <= end) mark.* += len;
-        }
+        if (self.tail_mark >= at and self.tail_mark <= end) self.tail_mark += len;
         return self.send_buffer[at..][0..len];
-    }
-
-    pub fn sentAssignments(self: *const Connection) []const u8 {
-        return if (self.assign_last == 0) "" else self.send_buffer[self.assign_start .. self.assign_last + 1];
     }
 
     pub fn limitBatch(self: *Connection, max_allowed_packet: u64) void {
@@ -624,15 +611,6 @@ pub const Connection = struct {
 
     pub fn writeCommit(self: *Connection) std.Io.Writer.Error!void {
         try self.batch().writeAll("COMMIT;");
-        self.commit_mark = self.writer.end;
-    }
-
-    pub fn markSentAtCommit(self: *Connection) void {
-        self.sent_mark = self.commit_mark;
-    }
-
-    pub fn dropCommitTail(self: *Connection) void {
-        self.writer.end = self.commit_mark;
     }
 
     pub fn markTail(self: *Connection) void {
@@ -642,10 +620,6 @@ pub const Connection = struct {
     pub fn dropTail(self: *Connection) void {
         std.debug.assert(self.tail_mark <= self.writer.end);
         self.writer.end = self.tail_mark;
-    }
-
-    pub fn copyCommitTail(self: *const Connection, allocator: std.mem.Allocator) ?[]u8 {
-        return allocator.dupe(u8, self.send_buffer[self.commit_mark..self.sent_mark]) catch null;
     }
 
     pub fn batch(self: *Connection) *std.Io.Writer {
@@ -692,7 +666,6 @@ pub const Connection = struct {
     }
 
     pub fn startBatch(self: *Connection) Error!void {
-        self.sent_mark = self.writer.end;
         if (self.lost) return error.ConnectionLost;
         std.debug.assert(self.isReady() and self.stream_left == null and self.batchLen() > 0);
         const end = self.writer.end;
@@ -701,7 +674,6 @@ pub const Connection = struct {
         self.recordQuery(end - prefix_len);
         self.settings_due = self.messageSettings().len != 0;
         self.quiet_due = self.quiet;
-        self.assign_last = self.assign_end;
         self.plaintext = self.writer.buffer[0..end];
     }
 
@@ -1422,9 +1394,6 @@ test "a statement longer than the send buffer streams behind its length, and a b
         w.writeAll("SET @b=2") catch |err| break :drive err;
         std.testing.expectEqual(batch_bytes - batch_text.len, connection.batchRoom()) catch |err| break :drive err;
         connection.sendBatch() catch |err| break :drive err;
-        const tail = connection.copyCommitTail(allocator) orelse break :drive error.OutOfMemory;
-        defer allocator.free(tail);
-        std.testing.expectEqualStrings("SET @b=2", tail) catch |err| break :drive err;
         transcript.untilReady(connection) catch |err| break :drive err;
         std.testing.expectEqual(2, connection.queries) catch |err| break :drive err;
         std.testing.expect(connection.meter.?.started == null) catch |err| break :drive err;
@@ -1830,16 +1799,14 @@ test "launch password is erased even when MySQL login options are refused" {
     for (connection.send_buffer[0..mysql.send_buffer_min]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 
-test "a COMMIT tail is copied after a sent, lost or dropped batch" {
+test "a COMMIT tail goes out on a sent batch and is lost with its connection" {
     const allocator = std.testing.allocator;
     const Loss = enum { none, disconnected, peer_closed };
     const Case = struct {
         tail: []const u8,
         loss: Loss,
-        drop_tail: bool = false,
         sent: []const u8 = "",
         replies: []const u8 = "",
-        copied: []const u8,
     };
     const cases = [_]Case{
         .{
@@ -1847,27 +1814,17 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
             .loss = .none,
             .sent = &([_]u8{ 25, 0, 0, 0, 3 } ++ "SET @a=1;COMMIT;SET @b=2".*),
             .replies = &(okPacket(1, 0, true) ++ okPacket(2, 0, true) ++ okPacket(3, 0, false)),
-            .copied = "SET @b=2",
         },
         .{
             .tail = "",
             .loss = .none,
             .sent = &([_]u8{ 17, 0, 0, 0, 3 } ++ "SET @a=1;COMMIT;".*),
             .replies = &(okPacket(1, 0, true) ++ okPacket(2, 0, false)),
-            .copied = "",
         },
-        .{
-            .tail = "SET @b=2",
-            .loss = .none,
-            .drop_tail = true,
-            .sent = &([_]u8{ 17, 0, 0, 0, 3 } ++ "SET @a=1;COMMIT;".*),
-            .replies = &(okPacket(1, 0, true) ++ okPacket(2, 0, false)),
-            .copied = "",
-        },
-        .{ .tail = "SET @b=2", .loss = .disconnected, .copied = "SET @b=2" },
-        .{ .tail = "", .loss = .disconnected, .copied = "" },
-        .{ .tail = "SET @b=2", .loss = .peer_closed, .copied = "SET @b=2" },
-        .{ .tail = "", .loss = .peer_closed, .copied = "" },
+        .{ .tail = "SET @b=2", .loss = .disconnected },
+        .{ .tail = "", .loss = .disconnected },
+        .{ .tail = "SET @b=2", .loss = .peer_closed },
+        .{ .tail = "", .loss = .peer_closed },
     };
 
     for (cases) |case| {
@@ -1890,10 +1847,6 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
             w.writeAll("SET @a=1;") catch |err| break :drive err;
             connection.writeCommit() catch |err| break :drive err;
             w.writeAll(case.tail) catch |err| break :drive err;
-            if (case.drop_tail) {
-                connection.dropCommitTail();
-                std.testing.expectEqual("SET @a=1;COMMIT;".len, connection.batchLen()) catch |err| break :drive err;
-            }
             switch (case.loss) {
                 .none => {},
                 .disconnected => connection.disconnect(),
@@ -1904,9 +1857,6 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
             } else {
                 std.testing.expectError(error.ConnectionLost, connection.sendBatch()) catch |err| break :drive err;
             }
-            const tail = connection.copyCommitTail(allocator) orelse break :drive error.OutOfMemory;
-            defer allocator.free(tail);
-            std.testing.expectEqualStrings(case.copied, tail) catch |err| break :drive err;
             connection.discardBatch();
             std.testing.expectEqual(0, connection.batchLen()) catch |err| break :drive err;
             if (case.loss == .none) {
@@ -1956,10 +1906,6 @@ test "head statements run after the settings and before the body, and only the b
         std.testing.expectEqual(2, second.number) catch |err| break :drive err;
         std.testing.expectEqual("DO 1;COMMIT;EXECUTE p USING @r1".len, connection.batchLen()) catch |err| break :drive err;
         connection.sendBatch() catch |err| break :drive err;
-        const tail = connection.copyCommitTail(allocator) orelse break :drive error.OutOfMemory;
-        defer allocator.free(tail);
-        std.testing.expectEqualStrings("EXECUTE p USING @r1", tail) catch |err| break :drive err;
-        std.testing.expectEqualStrings("SET @r1=7,@r2=8;", connection.sentAssignments()) catch |err| break :drive err;
         transcript.untilReady(connection) catch |err| break :drive err;
         std.testing.expectEqualStrings("ok 1 more\nok 0 more\nok 2", transcript.text.written()) catch |err| break :drive err;
         std.testing.expectEqual(1, connection.nextAssignment()) catch |err| break :drive err;

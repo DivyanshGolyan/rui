@@ -362,7 +362,6 @@ pub const SyncStall = @import("syncer.zig").Syncer.Stall;
 
 pub const Case = struct {
     engine: Engine,
-    rerun: bool = false,
 };
 
 pub const history_rows = if (@import("unit_test_options").pr_ci) 512 else 10_000;
@@ -406,7 +405,7 @@ pub const WorkBound = struct {
     allowance: u64,
 
     pub fn check(bound: WorkBound, case: *const Case, stats: HistoryStats, name: []const u8, small: u64, large: u64) !void {
-        std.debug.print("work {s} {s} rerun={} {s} {d} -> {d}\n", .{ @tagName(case.engine), @tagName(stats), case.rerun, name, small, large });
+        std.debug.print("work {s} {s} {s} {d} -> {d}\n", .{ @tagName(case.engine), @tagName(stats), name, small, large });
         try std.testing.expect(small > 0 and large > 0);
         try std.testing.expect(@max(small, large) <= bound.ceiling);
         try std.testing.expect(large <= small + bound.allowance);
@@ -416,12 +415,11 @@ pub const WorkBound = struct {
 pub const ReadWork = struct {
     storage: *Store = undefined,
     engine: Engine = undefined,
-    write_runs: u64 = 1,
     before: u64 = 0,
     steps: u64 = 0,
 
     pub fn begin(self: *ReadWork, case: *const Case, storage: *Store) !void {
-        self.* = .{ .storage = storage, .engine = case.engine, .write_runs = if (case.rerun) 2 else 1 };
+        self.* = .{ .storage = storage, .engine = case.engine };
         switch (self.engine) {
             .sqlite => sqlite.c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, self),
             .mysql => self.before = try mysql_testing.ActivityTables.reads(storage),
@@ -436,11 +434,6 @@ pub const ReadWork = struct {
             },
             .mysql => try mysql_testing.ActivityTables.reads(self.storage) - self.before,
         };
-    }
-
-    pub fn finishWrite(self: *ReadWork) !u64 {
-        const reads = try self.finish();
-        return (reads + self.write_runs - 1) / self.write_runs;
     }
 
     pub fn cancel(self: *ReadWork) void {
@@ -482,14 +475,7 @@ pub fn forEachEngineWith(arguments: anytype, comptime run: anytype) !void {
                 std.debug.print("conformance test failed on engine {s}\n", .{@tagName(engine)});
                 return err;
             };
-            if (engine == .mysql and growth.engine == null) {
-                mysql_dialect_check.conformancePassed();
-                case.rerun = true;
-                @call(.auto, run, arguments ++ .{&case}) catch |err| {
-                    std.debug.print("conformance test failed on engine mysql, every write run twice\n", .{});
-                    return err;
-                };
-            }
+            if (engine == .mysql and growth.engine == null) mysql_dialect_check.conformancePassed();
         }
     }
 }
@@ -535,25 +521,11 @@ pub fn openLiveMysqlLanes(storage: *Store, tmp: *std.testing.TmpDir) !void {
     try testingStoreLanes(&.{ .engine = .mysql }, storage, tmp, std.testing.io);
 }
 
-pub fn loseMysqlGroupOn(storage: *Store, lane: *store_core.Lane) !void {
-    try interruptMysqlGroupOn(storage, lane, 9000500);
-    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(mysql_testing.insertHeld, lane, .{@as(u64, 9000501)}));
-    try std.testing.expect(storage.redoPending());
-}
-
-pub fn interruptMysqlGroup(storage: *Store) !void {
-    try interruptMysqlGroupOn(storage, storage.testingLane(), 9000500);
-}
-
 pub fn interruptMysqlGroupOn(storage: *Store, lane: *store_core.Lane, id: u64) !void {
     try storage.queue().write(mysql_testing.insertHeld, lane, .{id});
     const engine = &engineOf(lane).mysql;
     try std.testing.expect(engine.inTransaction());
     try std.testing.expectEqual(.done, @import("os").socket.shutdown(engine.state.connection.fd, std.c.SHUT.RDWR));
-}
-
-pub fn mysqlReconnects(storage: *Store) u64 {
-    return engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects;
 }
 
 pub fn openMysql(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: TestingStoreOptions) !void {
@@ -578,7 +550,6 @@ pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.Tm
             try openMysql(storage, tmp, io, options);
             errdefer storage.close() catch unreachable;
             if (mysql_testing.neighbours != null) try mysql_testing.analyzeTables(storage);
-            for (storage.lanes()) |*lane| engineOf(lane).mysql.state.testing_drop_armed = case.rerun;
         },
         .sqlite => return openSqlite(storage, tmp, io, options),
     }
@@ -601,7 +572,6 @@ pub const StoreFork = struct {
                 const selector = root[0..try source_tmp.dir.realPath(std.testing.io, &root)];
                 const name = try mysql_testing.forkCurrent(source, tmp, std.testing.io);
                 try openMysqlDatabase(dest, std.testing.io, std.mem.sliceTo(&name, 0), selector, .{});
-                for (dest.lanes()) |*lane| engineOf(lane).mysql.state.testing_drop_armed = case.rerun;
             },
         }
     }
@@ -641,7 +611,6 @@ pub const StoreFork = struct {
                 try mysql_testing.installBuiltFixture(io, name);
                 const selector = root[0..try source_tmp.dir.realPath(io, &root)];
                 try openMysqlDatabase(dest, io, name, selector, .{});
-                for (dest.lanes()) |*lane| engineOf(lane).mysql.state.testing_drop_armed = case.rerun;
                 return fork;
             },
         }
@@ -1316,7 +1285,7 @@ pub fn storeIdentity(storage: *Store, arena: std.mem.Allocator) ![32]u8 {
     return id[0..32].*;
 }
 
-pub fn logicalDigest(storage: *Store, mask_link_id: bool) ![32]u8 {
+pub fn logicalDigest(storage: *Store) ![32]u8 {
     const schema = @import("schema.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1335,7 +1304,7 @@ pub fn logicalDigest(storage: *Store, mask_link_id: bool) ![32]u8 {
         const table = try tableRows(storage, arena, object.name);
         const kept = comptime sqliteColumns(object.sql);
         var encoded: std.ArrayList([]const u8) = .empty;
-        for (table.rows) |row| try encoded.append(arena, try logicalRow(arena, &ordinals, &content_digests, &store_id, object.name, table.names, row, kept, mask_link_id));
+        for (table.rows) |row| try encoded.append(arena, try logicalRow(arena, &ordinals, &content_digests, &store_id, object.name, table.names, row, kept));
         std.mem.sort([]const u8, encoded.items, {}, lessBytes);
         hasher.update(object.name);
         hashLength(&hasher, encoded.items.len);
@@ -1362,7 +1331,6 @@ fn hashLength(hasher: *std.crypto.hash.sha2.Sha256, length: usize) void {
 pub const ReplyDigest = struct {
     gpa: std.mem.Allocator,
     stream: std.ArrayList(u8) = .empty,
-    unforwarded: std.ArrayList(u8) = .empty,
     six: std.AutoHashMapUnmanaged([6]u8, u64) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) ReplyDigest {
@@ -1371,7 +1339,6 @@ pub const ReplyDigest = struct {
 
     pub fn deinit(self: *ReplyDigest) void {
         self.stream.deinit(self.gpa);
-        self.unforwarded.deinit(self.gpa);
         self.six.deinit(self.gpa);
     }
 
@@ -1404,13 +1371,9 @@ pub const ReplyDigest = struct {
             },
             .error_set => self.name(@errorName(value)),
             .@"union" => {
-                const tag_name = @tagName(std.meta.activeTag(value));
-                self.name(tag_name);
+                self.name(@tagName(std.meta.activeTag(value)));
                 switch (value) {
-                    inline else => |payload| {
-                        if (@typeInfo(@TypeOf(payload)) == .int and std.mem.eql(u8, tag_name, "forward")) return self.writeForward(payload);
-                        self.write(payload);
-                    },
+                    inline else => |payload| self.write(payload),
                 }
             },
             .@"struct" => {
@@ -1427,9 +1390,7 @@ pub const ReplyDigest = struct {
                         self.put(&.{@intFromBool(field_value.len != 0)});
                         continue;
                     }
-                    if (comptime std.mem.eql(u8, field_name, "inbox_id")) {
-                        self.writeForward(field_value);
-                    } else if (comptime isClockField(field_name)) {
+                    if (comptime isClockField(field_name)) {
                         self.put(&.{@intFromBool(clockSet(field_value))});
                     } else if (comptime counted != null and std.mem.eql(u8, field_name, counted.?)) {
                         self.write(field_value[0..@as(usize, @intCast(value.count))]);
@@ -1520,16 +1481,9 @@ pub const ReplyDigest = struct {
 
     fn put(self: *ReplyDigest, bytes: []const u8) void {
         self.stream.appendSlice(self.gpa, bytes) catch |err| @panic(@errorName(err));
-        self.unforwarded.appendSlice(self.gpa, bytes) catch |err| @panic(@errorName(err));
     }
 
-    fn writeForward(self: *ReplyDigest, value: anytype) void {
-        var bytes: [16]u8 = undefined;
-        std.mem.writeInt(u128, &bytes, @bitCast(@as(i128, value)), .little);
-        self.stream.appendSlice(self.gpa, &bytes) catch |err| @panic(@errorName(err));
-    }
-
-    pub fn finish(self: *const ReplyDigest, storage: *Store, mask_forward: bool) ![32]u8 {
+    pub fn finish(self: *const ReplyDigest, storage: *Store) ![32]u8 {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -1539,7 +1493,7 @@ pub const ReplyDigest = struct {
         const canon: Canon = .{ .store_id = try storeIdentity(storage, arena), .gpa = self.gpa, .sessions = &ordinals, .digests = &content_digests, .instance = &storage.instance };
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        try canon.apply(if (mask_forward) self.unforwarded.items else self.stream.items, &out);
+        try canon.apply(self.stream.items, &out);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(out.items, &digest, .{});
         return digest;
@@ -1695,7 +1649,7 @@ fn canonicalText(arena: std.mem.Allocator, ordinals: *const Ordinals, bytes: []c
     return out.toOwnedSlice(arena);
 }
 
-fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, store_id: *const [32]u8, table: []const u8, names: []const []const u8, row: []const ?[]const u8, kept: []const []const u8, mask_link_id: bool) ![]const u8 {
+fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, store_id: *const [32]u8, table: []const u8, names: []const []const u8, row: []const ?[]const u8, kept: []const []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const is_content = std.mem.eql(u8, table, "content");
     for (names, row) |name, field| {
@@ -1712,7 +1666,7 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
                 if (content_digests.get(copy[at + 8 ..][0..32].*)) |canonical| @memcpy(copy[at + 8 ..][0..32], &canonical);
             }
             value = copy;
-        } else if (masked(table, name, mask_link_id)) {
+        } else if (masked(table, name)) {
             value = if (field == null) null else "masked";
         } else if (field) |bytes| {
             value = try canonicalText(arena, ordinals, try std.mem.replaceOwned(u8, arena, bytes, store_id, "store"));
@@ -1763,9 +1717,8 @@ const clock_columns = [_][]const u8{
     "obligation_since", "observed_at", "retry_due_ms",
 };
 
-fn masked(table: []const u8, name: []const u8, mask_link_id: bool) bool {
+fn masked(table: []const u8, name: []const u8) bool {
     if (std.mem.eql(u8, table, "command") and std.mem.eql(u8, name, "input_digest")) return true;
-    if (mask_link_id and std.mem.eql(u8, table, "session_inbox") and std.mem.eql(u8, name, "inbox_id")) return true;
     if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
     if (std.mem.eql(u8, table, "action_operation") and std.mem.eql(u8, name, "sender_handle")) return true;
     for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;
