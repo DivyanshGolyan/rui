@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -49,7 +50,7 @@ func loadRuiProfile(t *testing.T) *Profile {
 func TestLoadProfileRui(t *testing.T) {
 	p := loadRuiProfile(t)
 	want := &Profile{
-		Name: "rui", Wire: "openai-responses", Route: "/responses", Users: "rui",
+		Name: "rui", Wire: "openai-responses", Route: url.URL{Path: "/responses"}, Users: "rui",
 		TLS: true, HTTP2: true, MaxStreams: 100,
 		Tools: map[string]Tool{
 			"shell": {
