@@ -476,7 +476,7 @@ pub fn failedBeyondCancel(f: Facts) bool {
 }
 
 pub fn windowGuidance(f: Facts, cleanup_retained: bool, path_selected: bool) bool {
-    if (failedBeyondCancel(f) or cleanup_retained or !path_selected) return true;
+    if (cleanup_retained or !path_selected or (f.resumed and failedBeyondCancel(f))) return true;
     const hosts = hostsOf(f);
     return switch (hosts.guidance) {
         .none => false,

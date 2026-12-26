@@ -10,8 +10,7 @@ report: ?std.Io.Writer.Allocating = null,
 guidance: bool = false,
 
 pub fn keep(self: *Self, gpa: std.mem.Allocator, job: *const UpgradeJob, script: upgrade_status.Script) !void {
-    const failed_check = job.life.operation() == .check and job.failure != null;
-    if (!failed_check or job.cleanup.any()) self.guidance = self.guidance or job.hasWindowGuidance();
+    self.guidance = self.guidance or job.hasWindowGuidance();
     self.forget(gpa);
     if (job.relaunchBuild()) |build| {
         self.build = try gpa.dupe(u8, build);

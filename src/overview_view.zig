@@ -2504,7 +2504,7 @@ pub const State = struct {
     }
 
     pub fn relaunchHeld(self: *State) state_marks.Say {
-        self.upgrade.run.?.ended.relaunch_held = true;
+        self.upgrade.relaunch_held = true;
         self.say(.attention, upgrade_status.recovery_notice, .{});
         return self.notice.?.said();
     }

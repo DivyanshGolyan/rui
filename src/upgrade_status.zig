@@ -97,11 +97,7 @@ pub const Run = union(enum) {
     checking,
     installing: struct { found: Found, step: Step = .preparing },
     cancelling,
-    ended: struct { how: Ended, outcome: Outcome, relaunch_held: bool = false },
-
-    pub fn recoveryNotice(self: Run) ?[]const u8 {
-        return if (self == .ended and self.ended.relaunch_held) recovery_notice else null;
-    }
+    ended: struct { how: Ended, outcome: Outcome },
 
     pub fn going(self: Run) bool {
         return self != .ended;
@@ -318,8 +314,10 @@ test "ASCII spells the ellipsis and dot" {
     try std.testing.expectEqualStrings("Preparing Upgrade - restarts every eligible Host (2 found) - esc cancels", line(.{ .installing = .{ .found = .{ .host = .{ .running = 2 } } } }, &buffer, .ascii).text);
 }
 
-pub fn versionTail(running: []const u8, run: ?Run, release: Release, buffer: *[max_line_bytes]u8) ?[]const u8 {
-    if (run) |shown| return fieldTail(running, shown, buffer);
+pub const Window = struct { running: []const u8, relaunch_held: bool = false };
+
+pub fn versionTail(window: Window, run: ?Run, release: Release, buffer: *[max_line_bytes]u8) ?[]const u8 {
+    if (run) |shown| return fieldTail(window, shown, buffer);
     return switch (release.latest) {
         .newer => |version| std.fmt.bufPrint(buffer, " · update to {f}", .{version}) catch unreachable,
         else => if (release.reading) " · checking for updates…" else switch (release.latest) {
@@ -340,15 +338,15 @@ test "SH-152 the Version row shows a run's own words while one shows, otherwise 
     const reading = [_]?[]const u8{ " · checking for updates…", " · checking for updates…", " · update to 0.80.2", " · checking for updates…" };
     for (runs) |run| for (latests, quiet, reading) |latest, idle_words, reading_words| for ([_]bool{ false, true }) |is_reading| {
         var expected_buffer: [max_line_bytes]u8 = undefined;
-        const expected: ?[]const u8 = if (run) |shown| fieldTail("0.80.1", shown, &expected_buffer) else if (is_reading) reading_words else idle_words;
-        const actual = versionTail("0.80.1", run, .{ .reading = is_reading, .latest = latest }, &buffer);
+        const expected: ?[]const u8 = if (run) |shown| fieldTail(.{ .running = "0.80.1" }, shown, &expected_buffer) else if (is_reading) reading_words else idle_words;
+        const actual = versionTail(.{ .running = "0.80.1" }, run, .{ .reading = is_reading, .latest = latest }, &buffer);
         if (expected) |text| try std.testing.expectEqualStrings(text, actual.?) else try std.testing.expect(actual == null);
     };
 }
 
-pub fn fieldTail(running: []const u8, run: Run, buffer: *[max_line_bytes]u8) []const u8 {
+pub fn fieldTail(window: Window, run: Run, buffer: *[max_line_bytes]u8) []const u8 {
     var writer = std.Io.Writer.fixed(buffer);
-    const reopen = if (run.recoveryNotice() == null) " · reopen" else "";
+    const reopen = if (window.relaunch_held) "" else " · reopen";
     const text: []const u8 = switch (run) {
         .checking => " · checking for updates…",
         .cancelling => " · cancelling…",
@@ -359,7 +357,7 @@ pub fn fieldTail(running: []const u8, run: Run, buffer: *[max_line_bytes]u8) []c
         },
         .ended => |ended| switch (ended.how) {
             .up_to_date, .superseded => |version| {
-                if (!version.matches(running)) return std.fmt.bufPrint(buffer, " running · {f} installed{s}", .{ version, reopen }) catch unreachable;
+                if (!version.matches(window.running)) return std.fmt.bufPrint(buffer, " running · {f} installed{s}", .{ version, reopen }) catch unreachable;
                 return if (ended.how == .up_to_date) " · up to date" else " · newer Rui installed";
             },
             .refused => |why| switch (why) {
@@ -374,7 +372,7 @@ pub fn fieldTail(running: []const u8, run: Run, buffer: *[max_line_bytes]u8) []c
                 .release, .other => " · upgrade failed",
             },
             .upgraded => |done| {
-                if (!done.version.matches(running)) return std.fmt.bufPrint(buffer, " running · upgraded to {f}{s}", .{ done.version, reopen }) catch unreachable;
+                if (!done.version.matches(window.running)) return std.fmt.bufPrint(buffer, " running · upgraded to {f}{s}", .{ done.version, reopen }) catch unreachable;
                 writer.print(" · upgraded to {f}", .{done.version}) catch unreachable;
                 return writer.buffered();
             },
@@ -389,17 +387,17 @@ pub fn fieldTail(running: []const u8, run: Run, buffer: *[max_line_bytes]u8) []c
 
 test "Upgrade settings field reports state without shell instructions" {
     var buffer: [max_line_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings(" · checking for updates…", fieldTail("0.61.0", .checking, &buffer));
-    try std.testing.expectEqualStrings(" · cancelling…", fieldTail("0.61.0", .cancelling, &buffer));
+    try std.testing.expectEqualStrings(" · checking for updates…", fieldTail(.{ .running = "0.61.0" }, .checking, &buffer));
+    try std.testing.expectEqualStrings(" · cancelling…", fieldTail(.{ .running = "0.61.0" }, .cancelling, &buffer));
     const found: Found = .{ .host = .none };
-    try std.testing.expectEqualStrings(" · preparing Upgrade…", fieldTail("0.61.0", .{ .installing = .{ .found = found } }, &buffer));
-    try std.testing.expectEqualStrings(" · publishing…", fieldTail("0.61.0", .{ .installing = .{ .found = found, .step = .publishing } }, &buffer));
-    try std.testing.expectEqualStrings(" · restarting Hosts…", fieldTail("0.61.0", .{ .installing = .{ .found = found, .step = .restarting } }, &buffer));
+    try std.testing.expectEqualStrings(" · preparing Upgrade…", fieldTail(.{ .running = "0.61.0" }, .{ .installing = .{ .found = found } }, &buffer));
+    try std.testing.expectEqualStrings(" · publishing…", fieldTail(.{ .running = "0.61.0" }, .{ .installing = .{ .found = found, .step = .publishing } }, &buffer));
+    try std.testing.expectEqualStrings(" · restarting Hosts…", fieldTail(.{ .running = "0.61.0" }, .{ .installing = .{ .found = found, .step = .restarting } }, &buffer));
     for ([_]struct { Failure, []const u8 }{
         .{ .download, " · couldn't reach GitHub" },
         .{ .release, " · upgrade failed" },
         .{ .other, " · upgrade failed" },
-    }) |case| try std.testing.expectEqualStrings(case[1], fieldTail("0.61.0", .{ .ended = .{ .how = .{ .failed = case[0] }, .outcome = .unchanged } }, &buffer));
+    }) |case| try std.testing.expectEqualStrings(case[1], fieldTail(.{ .running = "0.61.0" }, .{ .ended = .{ .how = .{ .failed = case[0] }, .outcome = .unchanged } }, &buffer));
     const endings = [_]Ended{
         .{ .up_to_date = .{ .schema = 61, .patch = 0 } },
         .{ .superseded = .{ .schema = 61, .patch = 0 } },
@@ -413,7 +411,7 @@ test "Upgrade settings field reports state without shell instructions" {
         .{ .incompatible = Version{ .schema = 61, .patch = 0 } },
     };
     for (endings) |ending| {
-        const text = fieldTail("0.61.0", .{ .ended = .{ .how = ending, .outcome = .unchanged } }, &buffer);
+        const text = fieldTail(.{ .running = "0.61.0" }, .{ .ended = .{ .how = ending, .outcome = .unchanged } }, &buffer);
         try std.testing.expect(std.mem.startsWith(u8, text, " · "));
         try std.testing.expect(std.mem.indexOf(u8, text, "shell") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "esc") == null);

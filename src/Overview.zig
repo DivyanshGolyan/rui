@@ -2129,12 +2129,6 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn upgrade(raw: *anyopaque) !void {
             return owner(raw).startUpgrade();
         }
-        fn run(raw: *anyopaque) ?upgrade_status.Run {
-            return owner(raw).state.upgradeRun();
-        }
-        fn release(raw: *anyopaque) upgrade_status.Release {
-            return owner(raw).state.release();
-        }
         fn checkUpdates(raw: *anyopaque) void {
             const overview = owner(raw);
             overview.release_watch.ask(overview.animationMs());
@@ -2218,7 +2212,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .profiling = .{ .io = self.init.io, .home = self.options.home }, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .ask_models = askModels, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .clipboard = &self.clipboard, .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .file = .{ .init = self.init, .named = self.options.selectors.store != null or self.init.environ_map.contains("RUI_STORE"), .store = self.options.store, .clipboard = &self.clipboard }, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .profiling = .{ .io = self.init.io, .home = self.options.home }, .upgrade = Callbacks.upgrade, .upgrade_facts = upgradeValue, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .ask_models = askModels, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .clipboard = &self.clipboard, .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .file = .{ .init = self.init, .named = self.options.selectors.store != null or self.init.environ_map.contains("RUI_STORE"), .store = self.options.store, .clipboard = &self.clipboard }, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -7436,7 +7430,7 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = false }));
     overview.commands = .{};
     try overview.startUpgrade();
-    try std.testing.expectEqual(@as(?upgrade_status.Run, .checking), backend.run(backend.context));
+    try std.testing.expectEqual(@as(?upgrade_status.Run, .checking), backend.upgrade_facts(backend.context).run);
     try std.testing.expect(!overview.upgrade_job.life.started());
     try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
     var ctx = rig.context();
@@ -7923,6 +7917,24 @@ fn controlsAboveProvider() !void {
         try std.testing.expect(std.mem.indexOf(u8, try shown.line(0), "Chats  Archived") != null);
     }
 }
+test "relaunch departure matrix retains the recovery notice through failed and cancelled rechecks" {
+    const rig = try openListed();
+    defer rig.close();
+    const state = &rig.overview.state;
+    const installed: upgrade_status.Version = .{ .schema = 191, .patch = 1 };
+    try std.testing.expect(state.upgrade.start());
+    state.upgrade.stand(.{ .ended = .{ .how = .{ .upgraded = .{ .version = installed, .restarted = true } }, .outcome = .compatible } });
+    _ = state.relaunchHeld();
+    const backend = rig.overview.settingsBackend();
+    for ([_]upgrade_status.Ended{ .{ .failed = .download }, .cancelled }) |ending| {
+        try std.testing.expect(state.upgrade.start());
+        state.upgrade.stand(.{ .ended = .{ .how = ending, .outcome = .unchanged } });
+        const shown = backend.upgrade_facts(backend.context);
+        try std.testing.expectEqualDeep(ending, shown.run.?.ended.how);
+        try std.testing.expect(shown.recoveryNotice() != null);
+    }
+}
+
 test "relaunch departure matrix preserves every screen and all unsent drafts" {
     const gpa = std.testing.allocator;
     for (std.enums.values(session_upgrade.Outcome)) |outcome| {
@@ -8010,7 +8022,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     overview.leaveForUpgrade(&ctx, outcome);
                     try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), ctx.quit);
                     const held = outcome == .compatible and guidance;
-                    try std.testing.expectEqual(held, overview.state.upgradeRun().?.recoveryNotice() != null);
+                    try std.testing.expectEqual(held, overview.state.upgradeFacts().recoveryNotice() != null);
                     if (held) try std.testing.expectEqualStrings(upgrade_status.recovery_notice, overview.state.noticeShown().?.text());
                     const request = try overview.finishApp({});
                     try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), request != null);

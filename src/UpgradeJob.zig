@@ -637,7 +637,7 @@ test "relaunch uses only an installed receipt selection and keeps every guidance
     const Installation = @import("Installation.zig");
     const receipt: Installation.Receipt = .{ .operation_build = "/downloaded/target", .selected_after = "/published/selection", .selected_version = .{ .schema = 60, .patch = 1 } };
     for ([_]bool{ false, true }) |installed| {
-        var job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .result = .{ .installation = if (installed) .{ .installed = receipt } else .{ .unchanged = receipt }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/store", .state = .{ .outcome = .not_needed } }}) }, .store = "/store" } };
+        var job: Self = .{ .life = .{ .stage = .{ .finished = .install } }, .result = .{ .installation = if (installed) .{ .installed = receipt } else .{ .unchanged = receipt }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/store", .state = .{ .outcome = .not_needed } }}) }, .store = "/store" } };
         if (installed) try std.testing.expectEqualStrings("/published/selection", job.relaunchBuild().?) else try std.testing.expect(job.relaunchBuild() == null);
         try std.testing.expect(!job.hasWindowGuidance());
         job.failure = error.ConnectionRefused;
@@ -709,15 +709,15 @@ test "window guidance ignores only other Store warnings after selected Host read
 test "a failed release check never offers a relaunch" {
     const job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .failure = error.ReleaseDownloadFailed };
     try std.testing.expect(job.relaunchBuild() == null);
-    try std.testing.expect(job.hasWindowGuidance());
+    try std.testing.expect(!job.hasWindowGuidance());
     try std.testing.expectEqualDeep(upgrade_status.Ended{ .failed = .download }, job.ending());
 }
 
 test "a failed release check keeps its diagnostic without blocking a later clean relaunch" {
     const gpa = std.testing.allocator;
     const session_upgrade = @import("session_upgrade.zig");
-    for ([_]Operation{ .check, .install }) |operation| for ([_]bool{ false, true }) |cleanup| {
-        var kept: @import("upgrade_kept.zig") = .{};
+    for ([_]Operation{ .check, .install }) |operation| for ([_]bool{ false, true }) |cleanup| for ([_]bool{ false, true }) |prior| {
+        var kept: @import("upgrade_kept.zig") = .{ .guidance = prior };
         defer kept.deinit(gpa);
         var checked = news_check;
         checked.path.state = .selected;
@@ -730,6 +730,7 @@ test "a failed release check keeps its diagnostic without blocking a later clean
             const reporter = failed.cleanup.reporter(.preparation);
             reporter.report(reporter.context, .{ .primary = null, .secondary = error.AccessDenied, .retained_path = "/retained" });
         }
+        try std.testing.expectEqual(operation == .install or cleanup, failed.hasWindowGuidance());
         try kept.keep(gpa, &failed, .unicode);
         try std.testing.expect(std.mem.indexOf(u8, kept.receipt(), if (operation == .check) "Upgrade check failed" else "Upgrade installation failed") != null);
 
@@ -738,7 +739,7 @@ test "a failed release check keeps its diagnostic without blocking a later clean
         endForTest(&retry);
         try kept.keep(gpa, &retry, .unicode);
         try std.testing.expectEqualStrings("/synthetic/installed", kept.build.?);
-        try std.testing.expectEqual(operation == .check and !cleanup, session_upgrade.relaunch(retry.outcome, kept.guidance));
+        try std.testing.expectEqual(operation == .check and !cleanup and !prior, session_upgrade.relaunch(retry.outcome, kept.guidance));
     };
 }
 

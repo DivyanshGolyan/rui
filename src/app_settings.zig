@@ -27,6 +27,7 @@ const defaults = @import("product_defaults.zig");
 const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const upgrade_status = @import("upgrade_status.zig");
+const Upgrade = @import("session_upgrade.zig").Upgrade;
 const Self = @This();
 const profile = @import("profile.zig");
 const Mcp = @import("McpPanel.zig");
@@ -39,8 +40,7 @@ pub const Backend = struct {
     save: *const fn (*anyopaque, preferences.Edit) anyerror!void,
     save_state: *const fn (*anyopaque) SaveState,
     upgrade: *const fn (*anyopaque) anyerror!void,
-    run: *const fn (*anyopaque) ?upgrade_status.Run,
-    release: ?*const fn (*anyopaque) upgrade_status.Release = null,
+    upgrade_facts: *const fn (*anyopaque) Upgrade,
     check_updates: ?*const fn (*anyopaque) void = null,
     caps: *const fn (*anyopaque) Caps,
     profiling: ?struct { io: std.Io, home: []const u8 } = null,
@@ -420,20 +420,18 @@ fn value(self: *const Self, row: Row) []const u8 {
     };
 }
 
-fn tail(self: *Self, row: Row, run: ?upgrade_status.Run) ?[]const u8 {
+fn tail(self: *Self, row: Row, facts: Upgrade) ?[]const u8 {
     if (self.requests.saving == row) return " · saving";
     if (self.failures.get(row)) |failure| return failure;
     if (row != .version) return null;
-    const backend = self.backend orelse return null;
-    const release: upgrade_status.Release = if (backend.release) |read| read(backend.context) else .{};
-    return upgrade_status.versionTail(self.version, run, release, &self.upgrade_buffer);
+    return upgrade_status.versionTail(.{ .running = self.version, .relaunch_held = facts.relaunch_held }, facts.run, facts.release, &self.upgrade_buffer);
 }
 
 fn bind(self: *Self) void {
     _ = self.model_choice.validate();
     const custom_choice = if (self.model_choice.isActive()) self.model_choice.field(@backingInt(Row.model)) else null;
     const startup_choice = self.startupModelOpen();
-    const run = if (self.backend) |backend| backend.run(backend.context) else null;
+    const facts: Upgrade = if (self.backend) |backend| backend.upgrade_facts(backend.context) else .{};
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
@@ -449,7 +447,7 @@ fn bind(self: *Self) void {
         },
         .value = self.value(row),
         .toggle = if (row == .notifications and !self.stored.failed) self.stored.values.notifications else null,
-        .tail = self.tail(row, run),
+        .tail = self.tail(row, facts),
         .selectable = row != .memory,
         .visible = row != .memory and (!startup_choice or row == .model) and (row != .profiling or (self.backend != null and self.backend.?.profiling != null)),
     };
@@ -467,7 +465,7 @@ fn bind(self: *Self) void {
     });
     self.panel.present(.{
         .title = if (startup_choice) self.model_choice.pickProvider().slice() else "Rui",
-        .status = if (!startup_choice and run != null) run.?.recoveryNotice() else null,
+        .status = if (startup_choice) null else facts.recoveryNotice(),
         .top_rule = false,
         .unicode = caps.unicode,
         .fields = &self.fields,
@@ -1424,11 +1422,7 @@ const Fixture = struct {
     update_asks: usize = 0,
 
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .restart_host = restartHost, .restart_of = restartOf, .seconds = seconds };
-    }
-    fn release(raw: *anyopaque) upgrade_status.Release {
-        const self: *Fixture = @ptrCast(@alignCast(raw));
-        return self.release_shown;
+        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .upgrade_facts = upgradeFacts, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .restart_host = restartHost, .restart_of = restartOf, .seconds = seconds };
     }
     fn checkUpdates(raw: *anyopaque) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1519,9 +1513,9 @@ const Fixture = struct {
         self.upgrades += 1;
         self.status = .checking;
     }
-    fn run(raw: *anyopaque) ?upgrade_status.Run {
+    fn upgradeFacts(raw: *anyopaque) Upgrade {
         const self: *Fixture = @ptrCast(@alignCast(raw));
-        return self.status;
+        return .{ .run = self.status, .release = self.release_shown };
     }
     fn memory(raw: *anyopaque) ?view.Memory {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1637,7 +1631,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     page.select(.version);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.upgrades);
-    try std.testing.expectEqualStrings(upgrade_status.fieldTail(page.version, .checking, &page.upgrade_buffer), page.tail(.version, fixture.status).?);
+    try std.testing.expectEqualStrings(upgrade_status.fieldTail(.{ .running = page.version }, .checking, &page.upgrade_buffer), page.tail(.version, Fixture.upgradeFacts(&fixture)).?);
 }
 
 test "App settings Enter and click toggle Notifications from a complete displayed value or a fresh read" {
@@ -1900,7 +1894,6 @@ test "App settings and nested Keys share Composer input lines and preserve the d
 test "opening Settings asks for an update check, and the Version row says what the release read found" {
     var fixture: Fixture = .{ .status = null };
     var backend = fixture.backend();
-    backend.release = Fixture.release;
     backend.check_updates = Fixture.checkUpdates;
     var page: Self = .{ .backend = backend, .version = "0.60.0" };
     try page.show();
@@ -1916,7 +1909,7 @@ test "opening Settings asks for an update check, and the Version row says what t
     };
     for (cases) |case| {
         fixture.release_shown = case[0];
-        if (case[1]) |words| try std.testing.expectEqualStrings(words, page.tail(.version, fixture.status).?) else try std.testing.expectEqual(null, page.tail(.version, fixture.status));
+        if (case[1]) |words| try std.testing.expectEqualStrings(words, page.tail(.version, Fixture.upgradeFacts(&fixture)).?) else try std.testing.expectEqual(null, page.tail(.version, Fixture.upgradeFacts(&fixture)));
     }
 }
 
