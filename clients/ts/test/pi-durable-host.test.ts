@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
-import { type Rui, Session } from "../src/index.ts";
+import { type Rui, Session, type SessionCreate } from "../src/index.ts";
 import { importAll, importConversation, sessionKeyOf, type PiImportOptions } from "../src/pi-durable/import.ts";
 import { PI_ENTRY, type PiAssistantMessage, type PiEntryRecord } from "../src/pi-durable/storage.ts";
 import { SCRIPTED_MODEL } from "../src/testing.ts";
@@ -126,6 +126,43 @@ test("PID-11 a run the storage stopped mid-conversation resumes in the same Sess
 	});
 });
 
+test("PID-11 a conflicting spec stops the import until the caller explicitly resumes in the original Session", { skip }, async (t) => {
+	await withHost(t, async ({ rui, session }, provider) => {
+		const storage = new FakePiStorage({
+			1: [
+				userEntry(1, "first"), assistantEntry(2, reply("one")),
+				userEntry(3, "second"), assistantEntry(4, reply("two")),
+				userEntry(5, "last"), assistantEntry(6, reply("three")),
+			],
+			2: [],
+		}, { conversationId: 1, onCall: 5 });
+		const spec = { ...session, metadata: { project: "maps" } };
+		await assert.rejects(importConversation(rui, storage, 1, options(spec)), /storage stopped/);
+		const id = await sessionOf(rui, spec, 1);
+		const prefix = await historyOf(rui, id, t);
+		assert.deepEqual(prefix, [["user", "first"], ["assistant", "one"]]);
+
+		await assert.rejects(importConversation(rui, storage, 1, options({ ...session, metadata: { project: "tickets" } })), {
+			code: "idempotency_key_conflict", message: /original spec.*Host upgrade.*"existing"/,
+		});
+		const existing = options("existing");
+		await assert.rejects(importConversation(rui, storage, 1, { ...existing, version: "another-release" }), { code: "source_format_changed" });
+		assert.deepEqual(await historyOf(rui, id, t), prefix);
+
+		const resumed = await importConversation(rui, storage, 1, existing);
+		assert.ok(resumed?.sealed);
+		assert.equal(resumed.session, id);
+		assert.equal(resumed.sent, 3);
+		assert.equal(resumed.landed, 6);
+		const repeated = await importAll(rui, storage, existing);
+		assert.deepEqual(repeated.conversations.map(c => [c.session, c.importId, c.sent, c.scan]), [[id, resumed.importId, 0, null]]);
+		assert.deepEqual(repeated.failed.map(f => f.conversationId), [2]);
+		assert.deepEqual((await rui.sessions.list()).map(s => s.id), [id]);
+		assert.deepEqual(await historyOf(rui, id, t), [...prefix, ["user", "second"], ["assistant", "two"], ["user", "last"], ["assistant", "three"]]);
+		assert.equal(provider.requests.length, 0);
+	});
+});
+
 test("PID-11 a Pi import interrupted after text cannot resume with a GIF inserted before it", { skip }, async (t) => {
 	await withHost(t, async ({ rui, session }) => {
 		const id = await sessionOf(rui, session, 1);
@@ -146,7 +183,7 @@ test("PID-11 a Pi import interrupted after text cannot resume with a GIF inserte
 	});
 });
 
-async function sessionOf(rui: Rui, spec: PiImportOptions["session"], conversationId: number): Promise<string> {
+async function sessionOf(rui: Rui, spec: SessionCreate, conversationId: number): Promise<string> {
 	const session = await rui.sessions.create(spec, { idempotencyKey: sessionKeyOf(NAMESPACE, conversationId) });
 	return session.id;
 }

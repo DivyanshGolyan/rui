@@ -1755,6 +1755,58 @@ test "App settings completion uses the backend outcome and reports read failures
     }
 }
 
+test "startup model choice needs an edit or another row after a Settings tick loses a browsed ID" {
+    const provider_name = connection.Name.parse("openai").?;
+    const offers = [_]picker.Offer{.{ .provider = provider_name }};
+    const before: picker.Menu = .{ .entries = &.{.{ .id = "old-a", .offers = &offers }} };
+    const after: picker.Menu = .{ .entries = &.{.{ .id = "old-b", .offers = &offers }} };
+    const overflow: [capability.max_model_bytes]u8 = @splat('v');
+    const insert: vxfw.Event = .{ .key_press = .{ .codepoint = 'x', .text = "x" } };
+    const unchanged = [_][]const vxfw.Event{
+        &.{.{ .key_press = .{ .codepoint = 'u', .mods = .{ .alt = true } } }},
+        &.{.{ .key_press = .{ .codepoint = vaxis.Key.right } }},
+        &.{ .{ .key_press = .{ .codepoint = vaxis.Key.left } }, .{ .key_press = .{ .codepoint = vaxis.Key.right } } },
+        &.{ .paste_start, .paste_end },
+        &.{ .paste_start, insert, .{ .key_press = .{ .codepoint = 'v', .text = &overflow } }, .paste_end },
+    };
+    const Recovery = enum { edit, paste, select };
+    for (unchanged) |events| for (std.enums.values(Recovery)) |recovery| {
+        var fixture: Fixture = .{ .model_menu = &before };
+        var backend = fixture.backend();
+        backend.models = Fixture.readModels;
+        backend.pick_startup_model = Fixture.pickStartupModel;
+        var page: Self = .{ .backend = backend };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        try page.refresh();
+        page.openStartupModel(provider_name);
+        _ = try pageText(&page, ctx.alloc, 72, 20);
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'o', .text = "old" } });
+        _ = try pageText(&page, ctx.alloc, 72, 20);
+        try press(&page, &ctx, vaxis.Key.tab);
+        fixture.model_menu = &after;
+        try page.widget().handleEvent(&ctx, .tick);
+        _ = try pageText(&page, ctx.alloc, 72, 20);
+        for (events) |input| try page.widget().handleEvent(&ctx, input);
+        _ = try pageText(&page, ctx.alloc, 72, 20);
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqualStrings("", fixture.startup_model.slice());
+        try std.testing.expectEqualStrings("Choose model", page.edgeLabels().title);
+        switch (recovery) {
+            .edit => try page.widget().handleEvent(&ctx, insert),
+            .paste => {
+                try page.widget().handleEvent(&ctx, .paste_start);
+                try page.widget().handleEvent(&ctx, insert);
+                try page.widget().handleEvent(&ctx, .paste_end);
+            },
+            .select => try press(&page, &ctx, vaxis.Key.down),
+        }
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqualStrings(if (recovery == .select) "old-b" else "oldx", fixture.startup_model.slice());
+    };
+}
+
 test "startup model choice survives a pending Settings save until a model edit succeeds" {
     const name = connection.Name.parse("openai").?;
     const menu: picker.Menu = .{ .entries = &.{.{

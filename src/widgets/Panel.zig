@@ -56,9 +56,16 @@ pub const Cursor = panel_cursor.State(List);
 pub const CustomChoice = struct {
     field: usize,
     widget: vxfw.Widget,
-    value_widget: ?vxfw.Widget = null,
+    draw_with_value: ?*const fn (*anyopaque, vxfw.DrawContext, u16) std.mem.Allocator.Error!Drawn = null,
     reset_draw: ?*const fn (*anyopaque) void = null,
     height: u16 = 8,
+
+    pub const Drawn = struct { rows: vxfw.Surface, value: ?vxfw.Surface = null };
+
+    fn draw(self: CustomChoice, ctx: vxfw.DrawContext, input_width: u16) std.mem.Allocator.Error!Drawn {
+        if (self.draw_with_value) |both| return both(self.widget.userdata, ctx, input_width);
+        return .{ .rows = try self.widget.draw(ctx) };
+    }
 };
 const Target = struct { row: u16, start: u16, end: u16, index: usize, choice: bool = false, toggle: ?bool = null };
 
@@ -330,7 +337,7 @@ fn rowOf(self: *const Self, field: usize) usize {
 }
 
 fn activeRow(self: *const Self) usize {
-    if (self.props.custom_choice) |choice| return self.rowOf(choice.field) + @as(usize, if (choice.value_widget == null) 1 else 0);
+    if (self.props.custom_choice) |choice| return self.rowOf(choice.field) + @as(usize, if (choice.draw_with_value == null) 1 else 0);
     if (self.cursor.choice) |choice| return self.rowOf(choice.field) + 1 + self.choiceOffset(choice.selected);
     return self.rowOf(@min(self.cursor.selected, (self.props.fields.len + self.props.actions.len) -| 1));
 }
@@ -351,11 +358,17 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     };
     const header: u16 = base_header + if (subtitle_surface) |surface| surface.size.height + 1 else @as(u16, 0);
     const available_body = available.height -| header -| bottom_padding;
-    var custom_surface: ?vxfw.Surface = null;
-    if (available.width > 0) if (self.props.custom_choice) |choice| if (available_body > 1) {
-        custom_surface = try choice.widget.draw(ctx.withConstraints(.{}, .{ .width = available.width, .height = @min(choice.height, available_body - 1) }));
-        self.custom_height = custom_surface.?.size.height;
-    };
+    const footer = if (self.props.footer) |bar| if (available_body > bar.height) bar else null else null;
+    const bar_height = if (footer) |bar| bar.height else 0;
+    var custom: ?CustomChoice.Drawn = null;
+    if (self.props.custom_choice) |choice| {
+        if (available.width > 0 and available_body > bar_height and self.props.fields[choice.field].visible) {
+            const list_height = @min(choice.height, available_body - bar_height - 1);
+            const input_width = valueEnd(available.width) -| self.props.field_value_column;
+            custom = try choice.draw(ctx.withConstraints(.{}, .{ .width = available.width, .height = list_height }), input_width);
+            self.custom_height = custom.?.rows.size.height;
+        }
+    }
     var status_surface: ?vxfw.Surface = null;
     self.status_height = 1;
     if (self.statusRows() != 0 and valueEnd(available.width) > 3) {
@@ -370,8 +383,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
         self.status_height = @max(self.props.min_status_height, status_surface.?.size.height);
     }
-    const footer = if (self.props.footer) |bar| if (available_body > bar.height) bar else null else null;
-    const bar_height = if (footer) |bar| bar.height else 0;
     var visible_fields: usize = 0;
     for (self.props.fields) |field| visible_fields += @intFromBool(field.visible);
     var rows = visible_fields + self.custom_height + self.statusRows();
@@ -420,7 +431,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const cell_style = if (live) self.look(self.cursor.selected == index, .{ .row = row, .width = size.width }) else self.look(null, .{ .row = row, .width = size.width });
             fillRow(surface, row, cell_style);
             const label_end = paintTo(ctx, surface, try displayText(ctx.arena, field.label, self.props.unicode), 3, row, if (field.quiet) quietOn(self.props.style.quiet, cell_style) else cell_style, @min(self.props.field_value_column, RowInset.bounds(size.width).end));
-            try self.drawFieldValue(ctx, &surface, index, row, label_end, self.props.field_value_column, cell_style, &children, &targets);
+            const value = if (custom) |drawn| if (self.props.custom_choice.?.field == index) drawn.value else null else null;
+            try self.drawFieldValue(ctx, &surface, index, row, label_end, self.props.field_value_column, cell_style, value, &children, &targets);
         }
         if (self.cursor.choice) |choice| if (choice.field == index and !self.props.overlay_choices) {
             for (choice.list.labels, 0..) |label, at| {
@@ -436,7 +448,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (self.props.custom_choice) |choice| if (self.custom_height > 0) {
         if (self.visible(self.rowOf(choice.field) + 1)) |row| {
             self.custom_origin = row;
-            try children.append(.{ .origin = .{ .row = row, .col = 0 }, .surface = custom_surface.? });
+            try children.append(.{ .origin = .{ .row = row, .col = 0 }, .surface = custom.?.rows });
         }
     };
     {
@@ -552,20 +564,20 @@ fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     return widest;
 }
 
-fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, index: usize, row: u16, label_end: u16, start: u16, cell_style: vaxis.Style, children: *std.array_list.Managed(vxfw.SubSurface), targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
+fn placeValue(surface: *vxfw.Surface, children: *std.array_list.Managed(vxfw.SubSurface), value: vxfw.Surface, row: u16, col: u16) std.mem.Allocator.Error!void {
+    try children.append(.{ .origin = .{ .row = row, .col = col }, .surface = value });
+    if (value.cursor) |cursor| {
+        surface.cursor = cursor;
+        surface.cursor.?.row += row;
+        surface.cursor.?.col += col;
+    }
+}
+
+fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, index: usize, row: u16, label_end: u16, start: u16, cell_style: vaxis.Style, value: ?vxfw.Surface, children: *std.array_list.Managed(vxfw.SubSurface), targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
     const field = self.props.fields[index];
-    const value_widget = if (self.props.custom_choice) |choice| if (choice.field == index) choice.value_widget else null else null;
     var toggle: ?bool = null;
-    if (value_widget) |value| {
-        if (valueEnd(surface.size.width) > start) {
-            const drawn = try value.draw(ctx.withConstraints(.{}, .{ .width = valueEnd(surface.size.width) - start, .height = 1 }));
-            try children.append(.{ .origin = .{ .row = row, .col = start }, .surface = drawn });
-            if (drawn.cursor) |cursor| {
-                surface.cursor = cursor;
-                surface.cursor.?.row += row;
-                surface.cursor.?.col += start;
-            }
-        }
+    if (value) |drawn| {
+        try placeValue(surface, children, drawn, row, start);
     } else {
         const tail = try displayText(ctx.arena, field.tail orelse "", self.props.unicode);
         const limit: u16 = @intCast(valueEnd(surface.size.width) -| ctx.stringWidth(tail));
@@ -594,28 +606,22 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
     const field = self.props.fields[index];
     var children: std.array_list.Managed(vxfw.SubSurface) = .init(ctx.arena);
     var targets: std.array_list.Managed(Target) = .init(ctx.arena);
-    var custom: ?vxfw.Surface = null;
-    const input_rows: u16 = if (self.props.custom_choice) |choice| @intFromBool(choice.value_widget != null) else 0;
+    var custom: ?CustomChoice.Drawn = null;
+    const input_rows: u16 = if (self.props.custom_choice) |choice| @intFromBool(choice.draw_with_value != null and available.height > 1) else 0;
     if (self.props.custom_choice) |choice| {
-        custom = try choice.widget.draw(ctx.withConstraints(.{}, .{ .width = available.width, .height = @min(choice.height, available.height -| 1 -| input_rows) }));
-        self.custom_height = custom.?.size.height;
+        const list_height = @min(choice.height, available.height - 1 - input_rows);
+        custom = try choice.draw(ctx.withConstraints(.{}, .{ .width = available.width, .height = list_height }), if (input_rows > 0) available.width else 0);
+        self.custom_height = custom.?.rows.size.height;
     }
     const rows: usize = if (self.cursor.choice) |choice| choice.list.labels.len else if (custom != null) self.custom_height + input_rows else 1;
     const size: vxfw.Size = .{ .width = available.width, .height = @intCast(@min(available.height, 1 + rows)) };
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.props.style.ground });
     _ = paint(ctx, surface, try displayText(ctx.arena, field.label, self.props.unicode), 1, 0, self.props.style.title);
-    if (self.props.custom_choice) |choice| {
-        if (choice.value_widget) |value| if (size.height > 1) {
-            const drawn = try value.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = 1 }));
-            try children.append(.{ .origin = .{ .row = 1, .col = 0 }, .surface = drawn });
-            if (drawn.cursor) |cursor| {
-                surface.cursor = cursor;
-                surface.cursor.?.row += 1;
-            }
-        };
-        self.custom_origin = @min(size.height, 1 + input_rows);
-        if (self.custom_height > 0) try children.append(.{ .origin = .{ .row = self.custom_origin, .col = 0 }, .surface = custom.? });
+    if (custom) |drawn| {
+        if (drawn.value) |value| try placeValue(&surface, &children, value, 1, 0);
+        self.custom_origin = 1 + input_rows;
+        if (self.custom_height > 0) try children.append(.{ .origin = .{ .row = self.custom_origin, .col = 0 }, .surface = drawn.rows });
     } else if (self.cursor.choice) |choice| {
         const range = fixedRange(self.scroll, choice.selected, choice.list.labels.len, size.height -| 1);
         self.scroll = range.first;
@@ -631,7 +637,7 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
     } else if (size.height > 1) {
         const cell_style = self.look(if (field.selectable) false else null, .{ .row = 1, .width = size.width });
         fillRow(surface, 1, cell_style);
-        try self.drawFieldValue(ctx, &surface, index, 1, 3, 3, cell_style, &children, &targets);
+        try self.drawFieldValue(ctx, &surface, index, 1, 3, 3, cell_style, null, &children, &targets);
     }
     try self.bindTargets(ctx.arena, targets.items);
     surface.children = children.items;
@@ -1065,11 +1071,13 @@ test "Panel natural custom choice measures once shrinks and keeps cursor and mou
             self.draws += 1;
             return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = ctx.max.width.?, .height = @min(self.count, ctx.max.height.?) });
         }
-        fn drawValue(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        fn drawBoth(raw: *anyopaque, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!CustomChoice.Drawn {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            var shown = try vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.max.size());
-            if (shown.size.width > 0 and shown.size.height > 0) shown.cursor = .{ .row = 0, .col = @min(2, shown.size.width - 1) };
-            return shown;
+            const rows = try drawList(raw, ctx);
+            if (width == 0) return .{ .rows = rows };
+            var shown = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = 1 });
+            shown.cursor = .{ .row = 0, .col = @min(2, width - 1) };
+            return .{ .rows = rows, .value = shown };
         }
         fn click(raw: *anyopaque, _: *vxfw.EventContext, input: vxfw.Event) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1080,7 +1088,7 @@ test "Panel natural custom choice measures once shrinks and keeps cursor and mou
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     var child: Child = .{};
-    var panel: Self = .{ .props = .{ .title = "Chat", .bottom_gap = true, .fields = &.{ .{ .label = "Effort", .value = "high" }, .{ .label = "Hidden", .value = "", .visible = false }, .{ .label = "Model", .value = "model" }, .{ .label = "Context", .value = "0 of 100" } }, .actions = &.{ "Rename", "Archive" }, .action_gap = 1, .custom_choice = .{ .field = 2, .widget = child.widget(), .value_widget = .{ .userdata = &child, .drawFn = Child.drawValue } } } };
+    var panel: Self = .{ .props = .{ .title = "Chat", .bottom_gap = true, .fields = &.{ .{ .label = "Effort", .value = "high" }, .{ .label = "Hidden", .value = "", .visible = false }, .{ .label = "Model", .value = "model" }, .{ .label = "Context", .value = "0 of 100" } }, .actions = &.{ "Rename", "Archive" }, .action_gap = 1, .custom_choice = .{ .field = 2, .widget = child.widget(), .draw_with_value = Child.drawBoth } } };
     const roomy: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{ .width = 99 }, .max = .{ .width = 99, .height = 40 }, .cell_size = .{} };
     const initial = try panel.widget().draw(roomy);
     try std.testing.expectEqual(@as(u16, 13), initial.size.height);

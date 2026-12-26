@@ -4031,6 +4031,54 @@ test "a client command cannot take a key Rui keeps for its own commands" {
     }
 }
 
+test "optional setting replay binds the field even for equal content and clears" {
+    const clear = Tested.ContentField{ .state = .explicit_null };
+    const object = Tested.ContentField{ .state = .value, .length = 2, .digest = contentDigest("{}") };
+    const list = Tested.ContentField{ .state = .value, .length = 2, .digest = contentDigest("[]") };
+    const inputs = [_]Tested.Configuration{
+        .{},
+        .{ .app_tools = clear },
+        .{ .compaction_instructions = clear },
+        .{ .metadata = clear },
+        .{ .app_tools = clear, .metadata = clear },
+        .{ .app_tools = clear, .compaction_instructions = clear },
+        .{ .compaction_instructions = clear, .metadata = clear },
+        .{ .compaction_instructions = object },
+        .{ .metadata = object },
+        .{ .app_tools = list },
+        .{ .compaction_instructions = list },
+    };
+    var identities: [inputs.len]struct { configure: [32]u8, message: [32]u8, preset: [32]u8 } = undefined;
+    for (&inputs, &identities, 0..) |*input, *identity, i| {
+        var configure: Tested.ConfigureCommand = .{ .configuration = input.*, .preset = .{} };
+        try configure.preset.?.set("base");
+        const message: Tested.MessageCommand = .{ .configuration = input.* };
+        identity.* = .{ .configure = configure.semanticDigest(), .message = message.semanticDigest(), .preset = configure.presetRequestDigest() };
+        for (identities[0..i]) |prior| {
+            try std.testing.expect(!std.mem.eql(u8, &prior.configure, &identity.configure));
+            try std.testing.expect(!std.mem.eql(u8, &prior.message, &identity.message));
+            try std.testing.expect(!std.mem.eql(u8, &prior.preset, &identity.preset));
+        }
+    }
+}
+
+test "optional setting replay keeps unambiguous historical bindings" {
+    var configure: Tested.ConfigureCommand = .{};
+    configure.configuration.loaded_tools = try .of(&.{"bash"});
+    try std.testing.expectEqualStrings("8b02372a4df8752f17af4502c50ef12d2dd153cedfaba3d98d98d46a5b4911d7", &std.fmt.bytesToHex(configure.semanticDigest(), .lower));
+    const clear = Tested.ContentField{ .state = .explicit_null };
+    configure.configuration = .{ .app_tools = clear, .compaction_instructions = clear, .metadata = clear };
+    try std.testing.expectEqualStrings("8f252bccf74b92504fb9d7a5d8d02bbc5657562a3965f88ac150aca650ea1f85", &std.fmt.bytesToHex(configure.semanticDigest(), .lower));
+    inline for (.{ "app_tools", "compaction_instructions", "metadata" }) |name| {
+        var pair = configure;
+        @field(pair.configuration, name).state = .omitted;
+        try std.testing.expect(!std.mem.eql(u8, "e31c739b3f31a957bb8e3b17bf07691c405e813ef274f01b4d6d5847d26c32a9", &std.fmt.bytesToHex(pair.semanticDigest(), .lower)));
+        var single: Tested.ConfigureCommand = .{};
+        @field(single.configuration, name) = clear;
+        try std.testing.expect(!std.mem.eql(u8, "a252baeac1b69d43cc8e3064e97176e030ad643cf15e65b7ab055e5feda1b4c0", &std.fmt.bytesToHex(single.semanticDigest(), .lower)));
+    }
+}
+
 test "omitted loaded tools preserve pre-T4a Configure and creating Message digests" {
     var configure: Tested.ConfigureCommand = .{};
     try std.testing.expectEqualStrings("e983bd4a7dce4a1ec777d065815928f654ac824dc57a57b397b8f78e7a4ede3a", &std.fmt.bytesToHex(configure.semanticDigest(), .lower));

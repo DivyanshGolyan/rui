@@ -142,10 +142,13 @@ class Run:
         result = subprocess.run([str(self.rui), *args], env=self.env(), cwd=self.project,
                                 capture_output=True, text=True, timeout=timeout, input=input)
         if log:
-            append_jsonl(self.evidence / "commands.jsonl", {
-                "t_ns": started, "t_end_ns": now_ns(), "argv": [str(self.rui), *args],
-                "rc": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
+            self.log_command(started, result)
         return result
+
+    def log_command(self, started, result):
+        append_jsonl(self.evidence / "commands.jsonl", {
+            "t_ns": started, "t_end_ns": now_ns(), "argv": result.args,
+            "rc": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
 
     def own(self, kind, pid, **facts):
         start = process_start(pid)
@@ -364,6 +367,15 @@ Open [sample clip](file:///tmp/sample%20clip.gif).
 [<https://a.test>](/b)
 
 Read [`` a]`b `` guide](/tmp/guide).
+"""
+    if "Mermaid label specimen" in text:
+        return """```mermaid
+flowchart TD
+    A[Build · local] --> B[Test • CI]
+    B --> C[Deploy ☁]
+```
+
+Diagram complete.
 """
     if "top-level fence specimen" in text:
         return """Run these lines:
@@ -1541,25 +1553,55 @@ def cmd_rui(args):
     sys.exit(result.returncode)
 
 
+def session_export_name(label):
+    stem = label if re.fullmatch(r"[a-z0-9][a-z0-9_. -]*", label) else "@" + label.encode().hex()
+    return f"{stem}-inspect"
+
+
 def cmd_evidence(args):
-    run = Run(args.run)
+    export_evidence(Run(args.run))
+
+
+def export_evidence(run):
     out = run.evidence / "export"
     out.mkdir(exist_ok=True)
     exports = {}
-    commands = {"request-list": ["request", "list"], "sessions": ["session", "list", "--store", run.store, "--all"]}
-    if not run.meta.get("no_sessions"):
-        for name in ("demo", "approve"):
-            commands[f"{name}-inspect"] = ["session", "inspect", "--store", run.store,
-                                           "--session", run.sid(name), "--profile", "full"]
-    for name, argv in commands.items():
-        result = run.rui_cmd(*argv)
+
+    def export(*argv):
+        started = now_ns()
+        try:
+            return run.rui_cmd(*argv)
+        except subprocess.TimeoutExpired as error:
+            stdout = (error.stdout or b"").decode(errors="replace")
+            stderr = (error.stderr or b"").decode(errors="replace")
+            result = subprocess.CompletedProcess(error.cmd, 124, stdout, f"{error}\n{stderr}")
+            run.log_command(started, result)
+            return result
+
+    def save_report(name, *argv):
+        result = export(*argv)
         (out / f"{name}.json").write_text(result.stdout)
+        diagnostic = out / f"{name}.stderr"
         if result.stderr:
-            (out / f"{name}.stderr").write_text(result.stderr)
+            diagnostic.write_text(result.stderr)
+        else:
+            diagnostic.unlink(missing_ok=True)
         exports[name] = result.returncode
+        return result.stdout
+
+    request_list = save_report("request-list", "request", "list")
+    save_report("sessions", "session", "list", "--store", run.store, "--all")
+    sessions = run.meta.get("sessions")
+    registry_error = None
+    if isinstance(sessions, dict):
+        for label, sid in sessions.items():
+            save_report(session_export_name(label), "session", "inspect", "--store", run.store,
+                        "--session", sid, "--profile", "full")
+    else:
+        registry_error = "Missing or invalid sessions map in run.json"
     captures = []
     try:
-        listed = json.loads((out / "request-list.json").read_text())
+        listed = json.loads(request_list)
         entries = listed if isinstance(listed, list) else listed.get("requests", listed.get("captures"))
         if not isinstance(entries, list):
             raise ValueError("missing request list")
@@ -1568,7 +1610,7 @@ def cmd_evidence(args):
             if not key:
                 captures.append({"error": "missing request key", "entry": entry})
                 continue
-            inspect = run.rui_cmd("request", "inspect", "--store", run.store, "--key", key)
+            inspect = export("request", "inspect", "--store", run.store, "--key", key)
             (out / f"request-{key}.json").write_text(inspect.stdout + inspect.stderr)
             captures.append({"key": key, "entry": entry, "inspect_rc": inspect.returncode,
                              "inspect": inspect.stdout[:4000]})
@@ -1596,10 +1638,12 @@ def cmd_evidence(args):
     summary = {"t_ns": now_ns(), "wall": wall(), "sha": run.meta["sha"], "exports_rc": exports,
                "captures": captures, "provider_requests": [{k: r[k] for k in ("n", "kind", "user_text", "t_ns")} for r in provider],
                "terms": terms, "injections": len(injections)}
+    if registry_error:
+        summary["registry_error"] = registry_error
     (run.evidence / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
     print(json.dumps(summary, indent=1, ensure_ascii=False)[:6000])
     print(f"timeline: {run.evidence / 'timeline.txt'}")
-    if any(exports.values()) or any(c.get("inspect_rc") != 0 for c in captures):
+    if registry_error or any(exports.values()) or any(c.get("inspect_rc") != 0 for c in captures):
         die(f"incomplete evidence export, see {run.evidence / 'summary.json'}", 1)
 
 
@@ -2497,6 +2541,7 @@ def validate_scenario(data, sizes=None):
         require("note" not in state or isinstance(state["note"], str) and "\n" not in state["note"], f"{name}: note must be one line")
         require(type(state.get("first_frame", False)) is bool, f"{name}: first_frame must be a boolean")
         require(type(state.get("clipboard_image", False)) is bool, f"{name}: clipboard_image must be a boolean")
+        require(type(state.get("expect_image", False)) is bool, f"{name}: expect_image must be a boolean")
         styles = state.get("expect_dim", [])
         require(isinstance(styles, list) and all(isinstance(rule, dict)
                 and set(rule) <= {"text", "dim", "min_columns"}
@@ -3502,10 +3547,12 @@ def frame_ready(terminal, state, allow_exit=False, sessions=None):
         return
     expected, absent = frame_expectations(state), frame_absences(state, sessions)
     terminal.wait(lambda c: (not state.get("final_full_overview", state.get("full_overview")) or is_full_overview(c.frame))
+                  and (not state.get("expect_image") or c.frame.images)
                   and all(frame_contains(text, c.completed) for text in expected)
                   and all(not frame_wording_contains(text, c.completed) for text in absent)
                   and frame_row_failure(state, c.completed) is None,
                   "state expectations: " + repr({
+                      "expect_image": state.get("expect_image", False),
                       "expect": expected, "absent": absent, "absent_regex": frame_absent_regex(state)}),
                   allow_exit=allow_exit)
 
@@ -3520,6 +3567,8 @@ def frame_capture(run, target, out, state, size, reason):
     plain, ansi, page = cells_render(frame)
     if state.get("final_full_overview", state.get("full_overview")) and not is_full_overview(frame) and reason is None:
         reason = "state left full overview before capture"
+    if state.get("expect_image") and not frame.images and reason is None:
+        reason = "missing image at capture"
     missing = next((text for text in frame_expectations(state) if not frame_contains(text, plain)), None)
     if missing is not None and reason is None:
         reason = f"state left before capture: {missing}"
@@ -4074,6 +4123,31 @@ def frame_run(args, scenario, chain):
             shutil.rmtree(clock_dir)
 
 
+def empty_capture_output(path, kind):
+    out = pathlib.Path(path).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise ValueError(f"{kind} output must be empty: {out}")
+    return out
+
+
+def frames_output(args, scenario):
+    try:
+        if args.out:
+            out = empty_capture_output(args.out, "frames")
+        else:
+            parent = (CACHE / "frames").resolve()
+            parent.mkdir(parents=True, exist_ok=True)
+            prefix = f"{time.strftime('%Y%m%dT%H%M%S')}-{args.sha[:7]}-"
+            out = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+        snapshot = out / "scenario.json"
+        with snapshot.open("x") as file:
+            file.write(json.dumps(scenario_snapshot(scenario), indent=2) + "\n")
+        return out, snapshot
+    except (OSError, ValueError) as error:
+        die(str(error))
+
+
 def frames_in_parallel(args, scenario, selected, jobs, spawn=subprocess.Popen):
     order = [state["name"] for state in scenario["states"] if state["name"] in selected]
     groups = [[] for _ in range(jobs)]
@@ -4081,23 +4155,19 @@ def frames_in_parallel(args, scenario, selected, jobs, spawn=subprocess.Popen):
         groups[0].append(name)
     for name in (name for name in order if not scenario_state(scenario, name).get("upgrade")):
         groups[min(range(jobs), key=lambda k: (len(groups[k]), k))].append(name)
-    out = (pathlib.Path(args.out) if args.out else
-           CACHE / "frames" / f"{time.strftime('%Y%m%dT%H%M%S')}-{args.sha[:7]}-{os.getpid()}").resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    out, snapshot = frames_output(args, scenario)
+    staging = pathlib.Path(tempfile.mkdtemp(prefix=".shard-", dir=out))
     children = []
     for index, group in enumerate(group for group in groups if group):
-        shard = out / f".shard-{index}"
+        shard = staging / str(index)
         argv = [sys.executable, str(pathlib.Path(__file__).resolve()), "frames", args.sha, "--only", ",".join(group),
-                "--out", str(shard), "--jobs", "1"]
-        for flag, value in (("--scenario", args.scenario), ("--sizes", args.sizes)):
-            if value:
-                argv += [flag, value]
+                "--out", str(shard), "--jobs", "1", "--worker-snapshot", str(snapshot)]
         argv += [flag for flag, on in (("--no-png", args.no_png), ("--record", getattr(args, "record", False)),
                                        ("--keep", args.keep)) if on]
-        children.append((shard, spawn(argv, stdout=subprocess.DEVNULL)))
+        children.append((group, shard, spawn(argv, stdout=subprocess.DEVNULL)))
     failed = False
     records = []
-    for (shard, child), group in zip(children, (group for group in groups if group)):
+    for group, shard, child in children:
         code = child.wait()
         failed = code != 0 or failed
         if not (shard / "frames.json").exists():
@@ -4106,17 +4176,15 @@ def frames_in_parallel(args, scenario, selected, jobs, spawn=subprocess.Popen):
                          "reason": f"capture process exited {code} without output", "sha": args.sha,
                          "note": scenario_state(scenario, name).get("note", "")}
                         for name in group for size in scenario_state(scenario, name)["sizes"]]
-            shutil.rmtree(shard, ignore_errors=True)
             continue
         for record in json.loads((shard / "frames.json").read_text()):
             for name in record["files"].values():
                 if (shard / name).exists():
                     shutil.move(shard / name, out / name)
             records.append(record)
-        shutil.copyfile(shard / "scenario.json", out / "scenario.json")
-        shutil.rmtree(shard)
     records.sort(key=lambda record: order.index(record["name"]))
     frames_index(out, records, not args.no_png)
+    shutil.rmtree(staging)
     print(out)
     if failed:
         raise SystemExit(1)
@@ -4128,8 +4196,11 @@ def scenario_state(scenario, name):
 
 def run_frames(args):
     try:
-        kind, where = recipe_source(getattr(args, "sha", None), args.scenario)
-        scenario = revision_scenario(where, args.sizes) if kind == "revision" else load_scenario(where, args.sizes)
+        if snapshot := getattr(args, "worker_snapshot", None):
+            scenario = validate_scenario(json.loads(snapshot.read_text()))
+        else:
+            kind, where = recipe_source(getattr(args, "sha", None), args.scenario)
+            scenario = revision_scenario(where, args.sizes) if kind == "revision" else load_scenario(where, args.sizes)
         selected = set(args.only.split(",")) if args.only else {s["name"] for s in scenario["states"]}
         unknown = selected - {s["name"] for s in scenario["states"]}
         if unknown:
@@ -4162,10 +4233,7 @@ def run_frames(args):
         jobs = 1
     if jobs > 1:
         return frames_in_parallel(args, scenario, selected, jobs)
-    out = (pathlib.Path(args.out) if args.out else
-           CACHE / "frames" / f"{time.strftime('%Y%m%dT%H%M%S')}-{args.sha[:7]}-{os.getpid()}").resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "scenario.json").write_text(json.dumps(scenario_snapshot(scenario), indent=2) + "\n")
+    out, _ = frames_output(args, scenario)
     records, evidence = [], {}
     failed = False
     for state in scenario["states"]:
@@ -4329,10 +4397,10 @@ def cmd_frames(args):
             after_path.write_text(json.dumps(scenario_snapshot(head_scenario)))
         except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
             die(f"cannot prepare comparison recipes: {error}")
-        out = pathlib.Path(args.out).resolve() if args.out else CACHE / "pairs" / f"{time.time_ns()}-{head[:7]}"
-        if out.exists() and any(out.iterdir()):
-            die(f"comparison output must be empty: {out}")
-        out.mkdir(parents=True, exist_ok=True)
+        try:
+            out = empty_capture_output(args.out or CACHE / "pairs" / f"{time.time_ns()}-{head[:7]}", "comparison")
+        except (OSError, ValueError) as error:
+            die(str(error))
         failed = False
         for side, sha in (("before", base), ("after", head)):
             child = argparse.Namespace(**{**vars(args), "sha": sha, "out": str(out / side), "before": None, "jobs": 1})
@@ -4426,12 +4494,7 @@ def shots_diff(out, records, baseline, selected=None):
 
 
 def shots_output(path):
-    out = pathlib.Path(path).resolve() if path else CACHE / "shots" / str(time.time_ns())
-    if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise ValueError(f"shots output must be empty: {out}")
-    out.mkdir(parents=True, exist_ok=True)
-    return out
-
+    return empty_capture_output(path or CACHE / "shots" / str(time.time_ns()), "shots")
 
 
 def cmd_shots(args):
@@ -4769,7 +4832,7 @@ def cmd_publish(args):
         die(f"publish failed: {error}")
 
 
-def main():
+def main(argv=None):
     if not CACHE.is_absolute():
         die("VERIFY_RUI_CACHE must be an absolute path")
     parser = argparse.ArgumentParser(prog="verify-rui", description=__doc__)
@@ -4794,9 +4857,10 @@ def main():
     p.add_argument("sha")
     p.add_argument("--before", help="compare the same states against this already-built commit")
     p.add_argument("--scenario", help="explicit recipe for both builds (default: each revision’s own recipe)")
+    p.add_argument("--worker-snapshot", type=pathlib.Path, help=argparse.SUPPRESS)
     p.add_argument("--only", metavar="NAME,...")
     p.add_argument("--sizes", metavar="WxH,...")
-    p.add_argument("--out")
+    p.add_argument("--out", help="new or empty directory for this capture")
     p.add_argument("--no-png", action="store_true")
     p.add_argument("--record", action="store_true", help="record committed transitions at each state's first size as GIF")
     p.add_argument("--keep", action="store_true")
@@ -4902,7 +4966,10 @@ def main():
     p = sub.add_parser("_fixture")
     p.add_argument("run")
     p.set_defaults(func=fixture_main)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.command == "frames" and args.worker_snapshot and any(
+            value is not None for value in (args.before, args.scenario, args.sizes)):
+        parser.error("--worker-snapshot cannot be combined with --before, --scenario or --sizes")
     if args.command in ("_tap",) and args.argv and args.argv[0] == "--":
         args.argv = args.argv[1:]
     if args.command == "term" and args.argv and args.argv[0] == "--":

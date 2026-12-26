@@ -24,56 +24,11 @@ pub const Colours = struct {
     no_depth: bool = false,
 };
 
-pub const RetainedStyle = u16;
-
-pub const user_bit: RetainedStyle = 1 << 6;
-pub const summary_bit: RetainedStyle = 1 << 7;
-pub const body_bit: RetainedStyle = 1 << 8;
-pub const user_message_bit: RetainedStyle = 1 << 10;
-pub const leader_bit: RetainedStyle = 1 << 9;
-pub const quoted_bit: RetainedStyle = 1 << 15;
-
-pub const foreground_mask: RetainedStyle = 0b111 << 3;
-pub const linked_index: u8 = 6;
-pub const address_index: u8 = 7;
-
-pub fn foregroundIndex(value: RetainedStyle) u8 {
-    return @intCast((value & foreground_mask) >> 3);
-}
-
-fn isLinked(value: RetainedStyle) bool {
-    const index = foregroundIndex(value);
-    return index == linked_index or (index >= 1 and index <= 4 and value & 4 != 0);
-}
-
-pub const CellStyle = struct {
-    bold: bool = false,
-    quiet: bool = false,
-    italic: bool = false,
-    underline: bool = false,
-    foreground: ?enum { attention, quiet, failure, user } = null,
-};
-pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
-    const index = foregroundIndex(value);
-    const sent_body = value & (body_bit | user_message_bit) == body_bit | user_message_bit;
-    const quiet = colour and (sent_body or value & (user_bit | summary_bit) != 0);
-    return .{
-        .bold = value & 1 != 0,
-        .quiet = quiet,
-        .italic = value & 2 != 0 and (sent_body or value & (user_bit | user_message_bit) == 0),
-        .underline = value & 4 != 0,
-        .foreground = if (colour) switch (index) {
-            1 => .attention,
-            2 => .quiet,
-            3 => .failure,
-            4 => .user,
-            else => null,
-        } else null,
-    };
-}
+const retained = @import("transcript_style.zig");
+pub const RetainedStyle = retained.RetainedStyle;
 
 fn tableMark(value: RetainedStyle) ?TerminalText.TableMark {
-    return if (value & (quoted_bit | leader_bit) == quoted_bit) @fromBackingInt(@intCast(@as(u2, @truncate(value)))) else null;
+    return if (value & (retained.quoted_bit | retained.leader_bit) == retained.quoted_bit) @fromBackingInt(@intCast(@as(u2, @truncate(value)))) else null;
 }
 
 pub fn mark(self: Run, position: usize) ?TerminalText.TableMark {
@@ -82,17 +37,17 @@ pub fn mark(self: Run, position: usize) ?TerminalText.TableMark {
 }
 
 pub fn address(self: Run, position: usize) []const u8 {
-    if (!isLinked(self.styles[position])) return "";
+    if (!retained.isLinked(self.styles[position])) return "";
     var end = position;
-    while (end > 0 and isLinked(self.styles[end - 1])) end -= 1;
+    while (end > 0 and retained.isLinked(self.styles[end - 1])) end -= 1;
     var start = end;
-    while (start > 0 and foregroundIndex(self.styles[start - 1]) == address_index) start -= 1;
+    while (start > 0 and retained.foregroundIndex(self.styles[start - 1]) == retained.address_index) start -= 1;
     if (start == 0 and self.origin != 0) return "";
     return self.bytes[start..end];
 }
 
 pub fn hidden(self: Run, position: usize) bool {
-    return self.styles.len != 0 and foregroundIndex(self.styles[position]) == address_index;
+    return self.styles.len != 0 and retained.foregroundIndex(self.styles[position]) == retained.address_index;
 }
 
 pub fn segment(self: Run, at: usize, text: []const u8, colour: bool, plain: vaxis.Style, colours: Colours) vaxis.Cell.Segment {
@@ -108,7 +63,7 @@ fn cellLink(self: Run, position: usize) vaxis.Cell.Hyperlink {
 
 fn segmentStyle(self: Run, position: usize, colour: bool, plain: vaxis.Style, colours: Colours) vaxis.Style {
     if (self.styles.len == 0) return plain;
-    const value = cellStyle(self.styles[position], colour);
+    const value = retained.cellStyle(self.styles[position], colour);
     return .{
         .bold = value.bold,
         .italic = value.italic,
@@ -119,7 +74,7 @@ fn segmentStyle(self: Run, position: usize, colour: bool, plain: vaxis.Style, co
             .failure => colours.failure,
             .user => colours.user,
         } else if (value.quiet) colours.quiet else plain.fg,
-        .bg = plain.bg,
+        .bg = if (colour and retained.messageRole(self.styles[position]) == .inline_code) colours.band else plain.bg,
         .reverse = plain.reverse,
         .dim = plain.dim,
     };
