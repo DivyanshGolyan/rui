@@ -485,15 +485,14 @@ class DeepModulesSelectionTest(unittest.TestCase):
                                 change_kind=ChangeKind.NORMAL).outputs
                 self.assertIn("deep-modules", promoted["targets"])
 
-    def test_the_tool_and_its_inputs_select_its_steps(self):
-        for path in named_paths(DEEP_MODULES_TEST):
+    def test_each_step_runs_for_exactly_the_paths_its_table_names(self):
+        tested = named_paths(DEEP_MODULES_TEST)
+        for path in {*named_paths(DEEP_MODULES), *tested, "README.md"}:
             with self.subTest(path=path):
-                self.assertLessEqual({"deep-modules", "deep-modules-test"},
-                                     set(select([path], "review", AVAILABLE)["fast_targets"]))
-        for path in named_paths(DEEP_MODULES):
-            if deep_modules_input(path):
-                with self.subTest(path=path):
-                    self.assertIn("deep-modules", select([path], "review", AVAILABLE)["fast_targets"])
+                expected = {step for step, named in (("deep-modules", deep_modules_input(path)),
+                                                     ("deep-modules-test", path in tested)) if named}
+                fast = set(select([path], "review", AVAILABLE)["fast_targets"])
+                self.assertEqual(fast & {"deep-modules", "deep-modules-test"}, expected)
 
 
 class RealTablesTest(unittest.TestCase):
