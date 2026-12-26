@@ -369,16 +369,21 @@ def measure():
         sys.stdin.readline()
         fail('aborted')
     agents = header['levels'][level]
+    calls = attempt.get('calls', agents)
     slow = attempt.get('delay_s', 0)
     rows = [{'agent': agent, 'turn': 0, 'call': 0, 'kind': 'shell', 'sleep_ns': 0, 'sent_ns': begin + NS,
-             'next_ns': begin + NS + int(slow * NS)} for agent in range(agents)]
+             'next_ns': begin + NS + int(slow * NS)} for agent in range(calls)]
+    if not calls:
+        rows = [{'agent': 0, 'kind': 'message', 'sleep_ns': 0, 'sent_ns': begin + 40 * NS - int(slow * NS)}]
     name = f'levels/{level}-{tries}.ndjson'
-    (out / name).write_text(''.join(json.dumps(row) + '\\n' for row in rows))
+    contents = attempt.get('contents', ''.join(json.dumps(row) + '\\n' for row in rows))
+    if contents is not None:
+        (out / name).write_text(contents)
     health = {'verdict': 'valid', 'reasons': []}
     if attempt.get('late'):
         health = {'verdict': 'invalid', 'reasons': ['frame late']}
     say(type='measured', level=level, agents=agents, begin_ns=begin, end_ns=begin + 40 * NS,
-        calls=attempt.get('calls', 100), ideal_calls=100, rows=name, health=health)
+        calls=calls, ideal_calls=100, rows=name, health=health)
 
 
 say(type='listening', url='https://127.0.0.1:1', ca_file='/dev/null', **script.get('listening', {'version': 2}))
@@ -478,6 +483,32 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
                          ('fail', 2, 3, 'delay'))
         self.assertEqual((len(result['levels']), result['files_checked'], result['adapter_exit']), (2, True, 0))
+
+    def test_measurement_rows_must_account_for_the_replies_sent_in_the_window(self):
+        answer = {'agent': 0, 'kind': None, 'sleep_ns': 0, 'sent_ns': 100 * NS, 'next_ns': 100 * NS}
+        cases = (
+            ('missing', 1, None),
+            ('missing even when idle', 0, None),
+            ('empty', 1, ''),
+            ('truncated', 1, '{"agent":'),
+            ('not a row', 0, 'null'),
+            ('missing step fields', 1, json.dumps({'agent': 0, 'sent_ns': 100 * NS})),
+            ('invalid timing', 1, json.dumps(dict(answer, next_ns='late'))),
+            ('too few replies', 2, json.dumps(answer)),
+            ('too many replies', 0, json.dumps(answer)),
+            ('message', 1, json.dumps(dict(answer, kind='message'))),
+            ('reply before the window', 1, json.dumps(dict(answer, sent_ns=100 * NS - 1))),
+        )
+        for name, calls, contents in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                result = self.played([[{'calls': calls, 'contents': contents}]])
+                self.assertEqual((result['outcome'], result['invalid_at'], result['broke_rule']), ('invalid', 2, None))
+
+    def test_zero_calls_still_counts_the_delay_of_a_pending_message(self):
+        result = self.played([[{'calls': 0, 'delay_s': .25}]])
+        level, = result['levels']
+        self.assertEqual((result['outcome'], level['steps'], level['delay_s']['p99']), ('pass', 1, .25))
 
     def test_a_late_generator_repeats_the_level_once(self):
         result = self.played([OK, [{'late': True}, {}]])
