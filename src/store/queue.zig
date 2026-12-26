@@ -52,9 +52,8 @@ pub const Queue = struct {
         offline: ?*const fn (*anyopaque) bool = null,
         yielded: if (builtin.is_test) ?*const fn (*anyopaque) bool else void = if (builtin.is_test) null else {},
         start: *const fn (*anyopaque) void,
-        finish: *const fn (*anyopaque, may_hold: bool) bool,
-        arm: *const fn (*anyopaque, bool) void,
-        recover: *const fn (*anyopaque) bool,
+        finish: *const fn (*anyopaque) bool,
+        allow_inline_commit: *const fn (*anyopaque, bool) void,
         request: *const fn (*anyopaque) Proof,
         wait: *const fn (*anyopaque, u64) Settlement,
     };
@@ -198,15 +197,10 @@ pub const Queue = struct {
         }
         self.observed = observed;
         self.batch.start(context);
-        self.batch.arm(context, true);
-        var answer = @call(.auto, body, .{context} ++ args);
-        var ok = self.batch.finish(context, true);
-        self.batch.arm(context, false);
-        if (self.batch.recover(context)) {
-            self.batch.start(context);
-            answer = @call(.auto, body, .{context} ++ args);
-            ok = self.batch.finish(context, false);
-        }
+        self.batch.allow_inline_commit(context, true);
+        const answer = @call(.auto, body, .{context} ++ args);
+        const ok = self.batch.finish(context);
+        self.batch.allow_inline_commit(context, false);
         self.observed = false;
         const proof = if (ok and observed) self.batch.request(context) else null;
         self.release();

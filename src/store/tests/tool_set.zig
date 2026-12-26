@@ -671,7 +671,7 @@ test "tool membership settlement covers builtin provider MCP withdrawn unknown a
                 const before = storage.testing_content_work.rounds;
                 try settleCallsForTesting(&storage, &tmp, binding, "membership-output", &calls);
                 const rounds = storage.testing_content_work.rounds - before;
-                if (!engine.rerun and test_case.outcome == .removed and std.mem.eql(u8, test_case.name, "bash"))
+                if (test_case.outcome == .removed and std.mem.eql(u8, test_case.name, "bash"))
                     try std.testing.expect(rounds <= 4);
                 const accepted = test_case.outcome == .accepted;
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND call_ordinal=0 AND name_content_id IN (SELECT content_id FROM content WHERE digest=?2)", .{ binding.operation_id, store_testing.Blob{ .bytes = &protocol.contentDigest(test_case.name) } }));
@@ -2335,7 +2335,6 @@ test "the lane timer passes an app call whose chat lost a row and expires the ne
 test "L1 T02b app call waits on every home expire once each through their home lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             try appHomes(case, false);
         }
     }.run);
@@ -2344,7 +2343,7 @@ test "L1 T02b app call waits on every home expire once each through their home l
 test "lane timer expires only the earliest local wait and rechecks the deadline" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (!case.rerun) try appHomes(case, true);
+            try appHomes(case, true);
         }
     }.run);
 }
@@ -2395,7 +2394,6 @@ fn appHomes(case: *store_testing.Case, units: bool) !void {
 test "L1 T02b an app call claim for a chat on the last home is taken once" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -2592,7 +2590,7 @@ test "SH-160 configure and start_agent resolve a lane's names alike: a Host tool
 }
 
 fn configureWriteRounds(case: *const store_testing.Case, per_attempt: u16) u16 {
-    return if (case.rerun) 2 * per_attempt else per_attempt;
+    return per_attempt;
 }
 
 test "SH-173 an app tool never shares a name with a Host tool: a clashing declaration is refused by name, and a later Host tool takes the name in the offer" {

@@ -1488,7 +1488,6 @@ test "MySQL plans the creator subtree's work through keyed probes" {
 test "Session list active page work stays bounded as other open turns and actions grow" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

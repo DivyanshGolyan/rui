@@ -30,7 +30,6 @@ const testingSessionReport = shared_fixtures.testingSessionReport;
 test "a negative content id in saved settings reads as damage" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             inline for (.{
                 "UPDATE session SET instructions_content_id=-1 WHERE session_ref=?1",
                 "UPDATE session SET output_schema_content_id=-1 WHERE session_ref=?1",

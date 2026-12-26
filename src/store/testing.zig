@@ -421,7 +421,7 @@ pub const ReadWork = struct {
     steps: u64 = 0,
 
     pub fn begin(self: *ReadWork, case: *const Case, storage: *Store) !void {
-        self.* = .{ .storage = storage, .engine = case.engine, .write_runs = if (case.rerun) 2 else 1 };
+        self.* = .{ .storage = storage, .engine = case.engine, .write_runs = 1 };
         switch (self.engine) {
             .sqlite => sqlite.c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, self),
             .mysql => self.before = try mysql_testing.ActivityTables.reads(storage),

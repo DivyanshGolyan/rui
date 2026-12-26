@@ -1311,7 +1311,7 @@ pub fn Plan(comptime T: type) type {
             fn begin(r: *Resumable) ?(Error!Selection) {
                 const entry = r.entry;
                 const options = r.options;
-                const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, cohort_max);
+                const cap = @min(options.cap, cohort_max);
                 const limit = if (r.attempt == 0) cap else 1;
                 const formed = form(r.inputs, limit, options.credit);
                 r.selected = if (lookups.len == 0) formed else fit(r.inputs, formed);

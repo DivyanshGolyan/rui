@@ -255,7 +255,6 @@ pub const Group = struct {
     fenced: bool,
     bytes: u64,
     announcements: u8,
-    alone: bool = false,
 };
 pub const group_bytes_cap: u64 = 4 * 1024 * 1024;
 pub const CommitCause = enum(u8) {
@@ -263,7 +262,6 @@ pub const CommitCause = enum(u8) {
     unbatched,
     fenced,
     observed_write,
-    alone,
     announcement,
     byte_cap,
     observation,
@@ -272,23 +270,21 @@ pub const CommitCause = enum(u8) {
     model_handoff,
     group_idle,
     explicit_close,
-    retry,
 };
 
 pub fn barrier(g: Group) ?CommitCause {
     if (!g.batches) return .unbatched;
     if (g.fenced) return .fenced;
     if (g.observed) return .observed_write;
-    if (g.alone) return .alone;
     if (g.announcements != 0) return .announcement;
     if (g.bytes >= group_bytes_cap) return .byte_cap;
     return null;
 }
-pub fn maybeCommitsWithWrites(s: State, engine_armed: bool) bool {
-    return engine_armed and s == .first;
+pub fn maybeCommitsWithWrites(s: State, inline_allowed: bool) bool {
+    return inline_allowed and s == .first;
 }
-pub fn commitsWithWrites(s: State, engine_armed: bool, g: Group) bool {
-    return maybeCommitsWithWrites(s, engine_armed) and barrier(g) != null;
+pub fn commitsWithWrites(s: State, inline_allowed: bool, g: Group) bool {
+    return maybeCommitsWithWrites(s, inline_allowed) and barrier(g) != null;
 }
 pub fn holds(s: State, g: Group) bool {
     return switch (s) {
@@ -928,11 +924,11 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
     var inline_commits: usize = 0;
     for (all_states) |s| for ([_]bool{ false, true }) |batches|
         for ([_]bool{ false, true }) |observed| for ([_]bool{ false, true }) |fenced|
-            for (byte_counts) |bytes| for ([_]u8{ 0, 1, 64 }) |announcements| for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |alone| {
-                const g: Group = .{ .batches = batches, .observed = observed, .fenced = fenced, .bytes = bytes, .announcements = announcements, .alone = alone };
-                const wants_open = batches and !observed and !fenced and !alone and
+            for (byte_counts) |bytes| for ([_]u8{ 0, 1, 64 }) |announcements| for ([_]bool{ false, true }) |armed| {
+                const g: Group = .{ .batches = batches, .observed = observed, .fenced = fenced, .bytes = bytes, .announcements = announcements };
+                const wants_open = batches and !observed and !fenced and
                     announcements == 0 and bytes < group_bytes_cap;
-                const cause: ?CommitCause = if (!batches) .unbatched else if (fenced) .fenced else if (observed) .observed_write else if (alone) .alone else if (announcements > 0) .announcement else if (bytes >= group_bytes_cap) .byte_cap else null;
+                const cause: ?CommitCause = if (!batches) .unbatched else if (fenced) .fenced else if (observed) .observed_write else if (announcements > 0) .announcement else if (bytes >= group_bytes_cap) .byte_cap else null;
                 try std.testing.expectEqual(cause, barrier(g));
                 const want_hold = s == .open and !savepointOf(s) and wants_open;
                 const want_inline = armed and s == .first and !wants_open;
@@ -954,10 +950,6 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
     try std.testing.expect(holds(open_fresh, groupFactsForTesting(.{ .batches = true })));
     try std.testing.expect(!holds(open_fresh, groupFactsForTesting(.{ .batches = true, .bytes = group_bytes_cap })));
     try std.testing.expect(commitsWithWrites(.first, true, groupFactsForTesting(.{ .batches = true, .bytes = group_bytes_cap })));
-    var alone = groupFactsForTesting(.{ .batches = true });
-    alone.alone = true;
-    try std.testing.expect(commitsWithWrites(.first, true, alone));
-    try std.testing.expect(!holds(open_fresh, alone));
 }
 
 fn groupFactsForTesting(overrides: struct { batches: bool, bytes: u64 = 0 }) Group {

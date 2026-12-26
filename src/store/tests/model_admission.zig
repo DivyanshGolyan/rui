@@ -182,7 +182,7 @@ test "continuations are admitted in the order surveys found them ready, and by S
             const by_key = [2]u64{ lower.turn_id, higher.turn_id };
             const by_arrival = [2]u64{ higher.turn_id, lower.turn_id };
             if (!survey_between) return std.testing.expectEqual(by_key, order);
-            if (!case.rerun) return std.testing.expectEqual(by_arrival, order);
+            return std.testing.expectEqual(by_arrival, order);
             if (!std.meta.eql(order, by_key)) try std.testing.expectEqual(by_arrival, order);
         }
     }.run);
@@ -605,7 +605,7 @@ test "a context exhaustion stop leaves child input ready until receipt" {
             try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).message);
             try storage.settleModelAttemptFailure(successor, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
             _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-            if (!case.rerun) try std.testing.expect(storage.testingLane().ready.trusted());
+            try std.testing.expect(storage.testingLane().ready.trusted());
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) != null);
             try store_testing.drainPeerMail(&storage);
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
@@ -1442,7 +1442,7 @@ test "an admission's commit reads the request's settings where its message carri
                 var settings: HistoricalSettings = undefined;
                 const admitted = (try @import("../testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
                 const binding = admitted.permit.binding;
-                if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
+                try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
                 if (!admitted.request_started) view.open(&storage, binding);
                 defer view.close();
                 const before = storage.testing_content_work.rounds;
@@ -1475,7 +1475,7 @@ test "an admission's commit reads the request's settings where its message carri
 test "an admission joining an open MySQL group still carries the request's settings read, so the start costs no round of its own" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun or case.engine != .mysql) return;
+            if (case.engine != .mysql) return;
             for ([_]bool{ false, true }) |attached| try admit(case, attached);
         }
 
@@ -1509,7 +1509,6 @@ test "an admission joining an open MySQL group still carries the request's setti
 test "a member admitted earlier and opened just before an admission reads its settings with that admission, and keeps a cold read when the admission writes nothing" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1568,7 +1567,6 @@ fn admitHomedChats(storage: *Store, tmp: *std.testing.TmpDir, prefix: []const u8
 }
 
 fn modelRoutes(case: *store_testing.Case) !void {
-    if (case.rerun) return;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1666,7 +1664,7 @@ test "a request start reads the first history round from where its caller rememb
                 };
                 const admitted = (try @import("../testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, start)).?;
                 binding = admitted.permit.binding;
-                if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
+                try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
                 try std.testing.expectEqualStrings(session.slice(), &admitted.session);
                 if (!admitted.request_started) {
                     view.open(&storage, binding);
@@ -2850,7 +2848,7 @@ test "model admission work stays bounded for one and sixteen Sessions with cover
                     const count = try storage.admitModels(.message, .{}, null, preparation, out[done..width]);
                     cost += try counter.finishWrite();
                     try std.testing.expect(count != 0 or preparation.pending());
-                    if (!case.rerun) try std.testing.expectEqual(@min(width - done, Store.AdmissionUnit.limit), count);
+                    try std.testing.expectEqual(@min(width - done, Store.AdmissionUnit.limit), count);
                     done += count;
                 }
                 try std.testing.expectEqual(width, done);
@@ -3283,7 +3281,7 @@ test "mixed admission freezes the selected provider and model limits on first an
                 for (sessions, 0..) |session, i| try ModelOracle.submit(&storage, &tmp, session, "mixed-turn", pass * rows.len + i);
                 var admitted: [rows.len]ModelOracle.Admission = undefined;
                 const progress = try ModelOracle.drain(&storage, .message, &admitted, rows.len);
-                if (pass == 1 and !case.rerun) try std.testing.expectEqual(Store.AdmissionUnit.limit, progress.first);
+                if (pass == 1) try std.testing.expectEqual(Store.AdmissionUnit.limit, progress.first);
                 for (admitted, sessions, rows) |admission, session, row| {
                     const binding = admission.permit.binding;
                     try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2 AND context_window=?3 AND output_limit=?4", .{ binding.operation_id, session.slice(), row.window, row.output }));
@@ -3338,7 +3336,6 @@ const ModelPlanTrial = struct {
     }
 
     fn removeBetween(removal: Removal, victim: usize, case: *store_testing.Case) !void {
-        if (case.rerun) return;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -3497,7 +3494,7 @@ test "model admission oracle keeps open Turn messages and tool continuations on 
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state WHERE effort_binding IS NOT NULL", .{}));
             var joined: [3]ModelOracle.Admission = undefined;
             const progress = try ModelOracle.drain(&storage, .open_turn_message, &joined, 2);
-            if (!case.rerun) try std.testing.expectEqual(2, progress.first);
+            try std.testing.expectEqual(2, progress.first);
             try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state WHERE effort_binding IS NOT NULL", .{}));
             for (first, joined) |binding, admission| {
                 try std.testing.expectEqual(binding.turn_id, admission.permit.binding.turn_id);
@@ -3606,7 +3603,7 @@ test "model admission oracle defers pressure in one pass and prepares only the c
                 try std.testing.expectEqual(5, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
             }
             var out: [4]ModelOracle.Admission = undefined;
-            const admitted = out[0..if (case.rerun) @as(usize, 4) else 3];
+            const admitted = out[0..3];
             const progress = try ModelOracle.drain(&storage, .message, admitted, 3);
             try std.testing.expect(progress.prepared);
             for (admitted) |admission| {
@@ -3739,7 +3736,6 @@ test "retry admission takes the same due calls from the ready set and from the s
 }
 
 fn retryRoutes(case: *store_testing.Case) !void {
-    if (case.rerun) return;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -4762,7 +4758,6 @@ test "one or two survivors after stopped admissions take bounded selection, impo
 test "Attempt admission leaves out a Session whose stored value the database refuses" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             inline for (.{
                 .{ "UPDATE session_state SET next_position=9223372036854775807 WHERE session_ref=?1", true },
                 .{ "UPDATE admission SET content_id=999999 WHERE session_ref=?1", true },
@@ -4829,7 +4824,6 @@ test "Attempt admission leaves out a Session whose stored value the database ref
 test "a model output save for damaged rows answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             inline for (.{
                 "UPDATE session_state SET effort_first='?' WHERE session_ref=?1",
                 "UPDATE session_state SET effort_last='?' WHERE session_ref=?1",
@@ -4867,7 +4861,6 @@ test "a model output save for damaged rows answers SessionDamaged without fencin
 test "a prefix seal save for a damaged label answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             inline for (.{
                 "UPDATE session SET label='' WHERE session_ref=?1",
             }) |damage| {
@@ -4904,7 +4897,6 @@ test "a prefix seal save for a damaged label answers SessionDamaged without fenc
 test "a Session stop over damaged operation rows leaves the Store open" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             inline for (.{
                 "DELETE FROM model_call WHERE session_ref=?1",
                 "UPDATE model_call SET operation_id=operation_id+100 WHERE session_ref=?1",
@@ -4947,7 +4939,6 @@ test "a Session stop over damaged operation rows leaves the Store open" {
 test "a Turn renumbered past the newest keeps its chat out of admission instead of compacting it again and again" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

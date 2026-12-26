@@ -131,7 +131,6 @@ pub const Connection = struct {
     large_batch: ?[]u8,
     commit_mark: usize = 0,
     tail_mark: usize = 0,
-    sent_mark: usize = 0,
     stream_left: ?usize,
     batch_limit: usize,
     settings: []const u8,
@@ -604,10 +603,6 @@ pub const Connection = struct {
         return self.send_buffer[at..][0..len];
     }
 
-    pub fn sentAssignments(self: *const Connection) []const u8 {
-        return if (self.assign_last == 0) "" else self.send_buffer[self.assign_start .. self.assign_last + 1];
-    }
-
     pub fn limitBatch(self: *Connection, max_allowed_packet: u64) void {
         std.debug.assert(self.writer.end == 0);
         self.batch_limit = @intCast(@min(batch_bytes, max_allowed_packet -| 1024));
@@ -627,10 +622,6 @@ pub const Connection = struct {
         self.commit_mark = self.writer.end;
     }
 
-    pub fn markSentAtCommit(self: *Connection) void {
-        self.sent_mark = self.commit_mark;
-    }
-
     pub fn dropCommitTail(self: *Connection) void {
         self.writer.end = self.commit_mark;
     }
@@ -642,10 +633,6 @@ pub const Connection = struct {
     pub fn dropTail(self: *Connection) void {
         std.debug.assert(self.tail_mark <= self.writer.end);
         self.writer.end = self.tail_mark;
-    }
-
-    pub fn copyCommitTail(self: *const Connection, allocator: std.mem.Allocator) ?[]u8 {
-        return allocator.dupe(u8, self.send_buffer[self.commit_mark..self.sent_mark]) catch null;
     }
 
     pub fn batch(self: *Connection) *std.Io.Writer {
@@ -692,7 +679,6 @@ pub const Connection = struct {
     }
 
     pub fn startBatch(self: *Connection) Error!void {
-        self.sent_mark = self.writer.end;
         if (self.lost) return error.ConnectionLost;
         std.debug.assert(self.isReady() and self.stream_left == null and self.batchLen() > 0);
         const end = self.writer.end;
@@ -1422,9 +1408,6 @@ test "a statement longer than the send buffer streams behind its length, and a b
         w.writeAll("SET @b=2") catch |err| break :drive err;
         std.testing.expectEqual(batch_bytes - batch_text.len, connection.batchRoom()) catch |err| break :drive err;
         connection.sendBatch() catch |err| break :drive err;
-        const tail = connection.copyCommitTail(allocator) orelse break :drive error.OutOfMemory;
-        defer allocator.free(tail);
-        std.testing.expectEqualStrings("SET @b=2", tail) catch |err| break :drive err;
         transcript.untilReady(connection) catch |err| break :drive err;
         std.testing.expectEqual(2, connection.queries) catch |err| break :drive err;
         std.testing.expect(connection.meter.?.started == null) catch |err| break :drive err;
@@ -1956,10 +1939,6 @@ test "head statements run after the settings and before the body, and only the b
         std.testing.expectEqual(2, second.number) catch |err| break :drive err;
         std.testing.expectEqual("DO 1;COMMIT;EXECUTE p USING @r1".len, connection.batchLen()) catch |err| break :drive err;
         connection.sendBatch() catch |err| break :drive err;
-        const tail = connection.copyCommitTail(allocator) orelse break :drive error.OutOfMemory;
-        defer allocator.free(tail);
-        std.testing.expectEqualStrings("EXECUTE p USING @r1", tail) catch |err| break :drive err;
-        std.testing.expectEqualStrings("SET @r1=7,@r2=8;", connection.sentAssignments()) catch |err| break :drive err;
         transcript.untilReady(connection) catch |err| break :drive err;
         std.testing.expectEqualStrings("ok 1 more\nok 0 more\nok 2", transcript.text.written()) catch |err| break :drive err;
         std.testing.expectEqual(1, connection.nextAssignment()) catch |err| break :drive err;

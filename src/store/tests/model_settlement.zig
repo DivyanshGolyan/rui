@@ -609,7 +609,7 @@ test "an item with more content than a batch holds saves each part's own text, a
             const contents = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
             const rounds = storage.testing_content_work.rounds;
             try item.settle(&storage, &tmp, binding, null);
-            if (!case.rerun) try std.testing.expectEqual(4, storage.testing_content_work.rounds - rounds);
+            try std.testing.expectEqual(4, storage.testing_content_work.rounds - rounds);
             const operation = binding.operation_id;
             try item.expectSaved(&storage, operation);
             for (0..OversizedItem.parts) |index| {
@@ -684,7 +684,7 @@ test "an item cut across settlement batches saves what the same output saves who
                 defer output.deinit();
                 const rounds = storage.testing_content_work.rounds;
                 try output.settle(&storage, &tmp, binding, null);
-                if (!case.rerun) try std.testing.expectEqual(entry.rounds, storage.testing_content_work.rounds - rounds);
+                try std.testing.expectEqual(entry.rounds, storage.testing_content_work.rounds - rounds);
                 try output.expectSaved(&storage, binding.operation_id);
             }
         }
@@ -1112,7 +1112,6 @@ test "a lane unit settles a model output as the single settlement does" {
 test "a lane unit admits the same Bash call as the single Bash settlement" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             const capacity = action_domain.Capacity.fromFree(1, false);
 
             var single_tmp = std.testing.tmpDir(.{});

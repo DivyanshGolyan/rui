@@ -142,7 +142,6 @@ test "a stop posted to a Store lane answers SessionDamaged for a damaged Session
         };
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -172,7 +171,6 @@ test "a stop posted to a Store lane answers SessionDamaged for a damaged Session
 test "readServerTasks returns a task handed on lane 1 inside an open group and after commit" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -222,7 +220,7 @@ test "client app loans claim across homes, replay publication and settle only on
         }
 
         fn exchange(case: *store_testing.Case, damaged: bool) !void {
-            if (case.rerun or case.engine != .mysql) return;
+            if (case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -317,7 +315,7 @@ test "a client app claim waits its chat's turn and reads the time when it scans"
         }
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun or case.engine != .mysql) return;
+            if (case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -395,7 +393,7 @@ test "a client app cut-off reuses its page and mutation across scans" {
         }
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun or case.engine != .mysql) return;
+            if (case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -454,7 +452,7 @@ test "concurrent client imports take separate ids, one per source, and share one
         }
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun or case.engine != .mysql) return;
+            if (case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -523,7 +521,6 @@ test "concurrent client imports take separate ids, one per source, and share one
 test "a damaged app call answers SessionDamaged and leaves other Sessions working" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -550,7 +547,6 @@ test "a damaged app call answers SessionDamaged and leaves other Sessions workin
 test "heldAppCall returns a claim made on lane 1 inside an open group and after commit" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -578,7 +574,6 @@ test "heldAppCall returns a claim made on lane 1 inside an open group and after 
 test "nextAppCallDue sees an app call settled on lane 1 inside an open group and after commit" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

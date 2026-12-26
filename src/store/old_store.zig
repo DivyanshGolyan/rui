@@ -229,7 +229,7 @@ pub fn openAt(case: *const store_testing.Case, storage: *store_core.Store, tmp: 
         }
     }
     var built = try build(io, case.engine, tmp, start);
-    if (migrates and !case.rerun) {
+    if (migrates) {
         errdefer built.deinit();
         try built.upgrade();
         try mysql_dialect_check.keepUpgradedHistory(key);

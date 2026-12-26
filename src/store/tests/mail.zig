@@ -296,7 +296,7 @@ test "Session mail posted without a settle is delivered by the next poll" {
 test "Session mail survives a lost inline commit reply after empty discovery" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            if (case.engine != .mysql or case.rerun) return;
+            if (case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

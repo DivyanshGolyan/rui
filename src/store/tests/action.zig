@@ -1600,7 +1600,6 @@ const NativePromotion = struct {
 test "a damaged Bash call is left out and every other call is launched and watched, before or after it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             for (0..3) |corrupt| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -1643,7 +1642,7 @@ test "a damaged Bash call is left out and every other call is launched and watch
 test "a lost Bash admission commit launches nothing and the next admission launches the call once" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.engine != .mysql or case.rerun) return;
+            if (case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1684,7 +1683,6 @@ test "a lost Bash admission commit launches nothing and the next admission launc
 test "Bash admissions keep the ready set" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -3483,7 +3481,6 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
 test "a direct Bash admission keeps the leading arguments bytes it imported, new or reused" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             const Arguments = enum { short, long, reused };
             const long_arguments = "{\"cmd\":\"printf " ++ @as([3000]u8, @splat('x')) ++ "\"}";
             const long_encoded = "{\\\"cmd\\\":\\\"printf " ++ @as([3000]u8, @splat('x')) ++ "\\\"}";
@@ -3519,7 +3516,6 @@ test "a direct Bash admission keeps the leading arguments bytes it imported, new
 test "direct and deferred Bash admissions refuse a reused argument stored as parts" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             for ([_]bool{ true, false }) |direct| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -3567,7 +3563,7 @@ test "direct and deferred Bash admissions preserve the same input and never rela
                 try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 _ = try storage.dispatchWork(false, available);
-                if (!case.rerun) try std.testing.expect(storage.testingLane().ready.trusted());
+                try std.testing.expect(storage.testingLane().ready.trusted());
                 var capacity = available;
                 switch (path) {
                     .no_credit => capacity.free_credit = .none,
@@ -3577,7 +3573,7 @@ test "direct and deferred Bash admissions preserve the same input and never rela
                 }
                 var input: action_domain.ActionExecutionInput = undefined;
                 const direct = try shared_fixtures.settleLaunchCall(&storage, &tmp, model, capacity, .{}, &input, path == .pair);
-                if (!case.rerun or path != .direct) try std.testing.expectEqual(path == .direct, direct != null);
+                if (!path != .direct) try std.testing.expectEqual(path == .direct, direct != null);
                 if (direct == null) {
                     try std.testing.expectEqual(@as(u64, if (path == .pair) 2 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=0 AND resolution_code IS NULL", .{}));
                     if (path == .approval) {
@@ -3702,7 +3698,6 @@ fn publishRoutes(case: *store_testing.Case, lanes: bool) !void {
 test "an uncertain-action recovery that picks a call homed on another lane hands it to that lane and writes nothing" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             try uncertainRoutes(case, false);
         }
     }.run);
@@ -3719,7 +3714,6 @@ test "a published action value reaches a call homed on another lane through that
 test "L1 T02a an uncertain-action recovery for a call homed on lane 1 is saved indeterminate once" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             try uncertainRoutes(case, true);
         }
     }.run);
@@ -3736,7 +3730,6 @@ test "L1 T02a a published action value for a call homed on lane 1 reaches it thr
 test "L1 T02a Bash calls pending on every home are each launched once" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -3778,7 +3771,7 @@ test "L1 T02a Bash calls pending on every home are each launched once" {
 test "a Bash admission plan's writes joining an open MySQL group carry the ready-set catch-up, so the ready set stays current" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun or case.engine != .mysql) return;
+            if (case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -3828,7 +3821,7 @@ test "a picked core call's arguments are read from the content the pick names, i
 test "L1 a core call's arguments read through readCoreArguments and decodeAgentMessage on each home lane, inside its open group and after commit" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun or case.engine != .mysql) return;
+            if (case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4206,7 +4199,6 @@ test "dispatch work read leaves a damaged Session out and still offers another S
         };
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var failed = false;
             inline for (damages) |damage| for (std.enums.values(Driver)) |driver| {
                 check(case, damage, driver) catch |err| {
@@ -4304,7 +4296,6 @@ test "dispatch work read leaves a damaged Session out and still offers another S
 test "restart recovery on every lane skips damaged Sessions and recovers the others" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             inline for (.{
                 "UPDATE session SET provider='' WHERE session_ref=?1",
                 "UPDATE session_state SET detail='?' WHERE session_ref=?1",
@@ -4361,7 +4352,6 @@ test "uncertain Action recovery skips a damaged Session and recovers another Ses
         };
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var failed = false;
             inline for (damages) |damage| {
                 check(case, damage) catch |err| {
@@ -4399,7 +4389,6 @@ test "uncertain Action recovery skips a damaged Session and recovers another Ses
 test "restart recovery leaves a Session's later Action alone after its first Action names another Session's model call" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4456,7 +4445,6 @@ test "a chat that lost one of its reply's calls, or is marked to continue too ea
         const Reading = enum { rebuilt, changed, stale_pick };
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             inline for (.{ lost_first, lost_second, continues }) |damage| {
                 for (std.enums.values(Reading)) |reading| try check(case, damage, reading);
             }
@@ -4509,7 +4497,6 @@ test "a core call that is gone or cannot be read gives way at once, and another 
         const gone: [:0]const u8 = "DELETE FROM action_operation WHERE session_ref=?1";
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             for ([_]bool{ false, true }) |rebuild| try check(case, unreadable, rebuild);
             try check(case, gone, false);
         }
@@ -4549,7 +4536,6 @@ test "a core call that is gone or cannot be read gives way at once, and another 
 test "a Store call waits while another thread's call drives its lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

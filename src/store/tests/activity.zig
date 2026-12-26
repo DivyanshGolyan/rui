@@ -1653,7 +1653,7 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
             try opening.session.set(session.slice());
             for (std.enums.values(Stats), &cost) |stats, *sample| {
                 try stats.apply(&storage);
-                const tables = try Stats.ActivityTables.hold(&storage, if (stats == .analyzed) .none else if (engine.rerun) .history else .calls);
+                const tables = try Stats.ActivityTables.hold(&storage, if (stats == .analyzed) .none else .calls);
                 defer tables.release();
                 const warm = try store_core.activityPageForTesting(&storage, opening);
                 var forward: protocol.ActivityPage = .{ .end = warm.end, .position = tail - 1 };
@@ -2986,7 +2986,7 @@ test "grouped Activity batch work stays bounded when one publication has many or
                 try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + calls + 2, session.slice() });
                 try store_testing.reloadIdentities(&storage);
                 const Tables = store_testing.HistoryStats.ActivityTables;
-                const tables = try Tables.hold(&storage, if (engine.rerun) .history else .none);
+                const tables = try Tables.hold(&storage, .none);
                 defer tables.release();
                 if (engine.engine == .mysql) try Tables.warmMetadata(&storage);
                 const conversation = @import("../../activity_read.zig").conversation;

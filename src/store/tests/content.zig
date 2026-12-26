@@ -214,7 +214,6 @@ test "a client's write that fails answers infrastructure_failure for every comma
         }
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             for (std.enums.values(Command)) |kind| for ([_]store_core.Faults{ .{ .content_read = true }, .{ .content_import = true }, .{ .before_commit = true } }) |faults| {
                 if (kind == .session_pin and !faults.before_commit) continue;
                 if (kind == .configure and !faults.before_commit) continue;
@@ -272,7 +271,6 @@ test "a client's write that fails answers infrastructure_failure for every comma
 test "content import reads once and rolls back sources that change during reading" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             const Probe = struct {
                 const Change = enum { none, truncate, grow };
                 var change: Change = .none;

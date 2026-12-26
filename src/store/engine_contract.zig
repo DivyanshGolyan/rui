@@ -744,7 +744,6 @@ test "Bash cohort oracle compares boundary widths and two calls in one Session" 
 }
 
 fn planTrips(case: *store_testing.Case) !void {
-    if (case.rerun) return;
     const T = TestingCohortDating;
     var seed: PlanSnapshot = undefined;
     try seed.open(case, transition.cohort_max);
@@ -881,7 +880,7 @@ fn planHeldRollback(case: *store_testing.Case) !void {
     for (0..inputs.len) |i| {
         var replay: PlanFailure = .{ .storage = storage, .kind = .count, .faults = 0 };
         const selected = try storage.queue().write(PlanFailure.apply, storage.testingLane(), .{ &replay, inputs[i..], answers[i..] });
-        try std.testing.expectEqualSlices(usize, if (case.rerun) &.{ 1, 1 } else &.{1}, replay.widths[0..replay.attempts]);
+        try std.testing.expectEqualSlices(usize, &.{1}, replay.widths[0..replay.attempts]);
         try std.testing.expectEqual(1, selected.len);
         try std.testing.expect(answers[i].verdict == .committed);
     }
@@ -896,7 +895,7 @@ fn planHeldRollback(case: *store_testing.Case) !void {
 }
 
 fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
-    if (case.engine != .mysql or case.rerun) return;
+    if (case.engine != .mysql) return;
     const T = TestingCohortDating;
     var seed: PlanSnapshot = undefined;
     try seed.open(case, 2);
@@ -1292,7 +1291,7 @@ fn sh103_a_transition_s_commit_lands_its_writes(case: *store_testing.Case) !void
     const rounds = storage.testing_content_work.rounds;
     const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
     try std.testing.expectEqual(TestingDating.Result{ .committed = before.next_position }, result);
-    if (!case.rerun) try std.testing.expectEqual(rounds + 2, storage.testing_content_work.rounds);
+    try std.testing.expectEqual(rounds + 2, storage.testing_content_work.rounds);
     const after: TestingDatingState = try .of(&storage);
     try std.testing.expectEqual(before.next_position + 2, after.next_position);
     try std.testing.expectEqual(before.content_id, try store_testing.queryU64(&storage, "SELECT content_id FROM content WHERE byte_length=5 AND digest=?1", .{store_testing.Blob{ .bytes = &protocol.contentDigest("dated") }}));
@@ -1806,10 +1805,10 @@ fn sh106_a_transition_with_a_wide_pass_steps(case: *store_testing.Case) !void {
         const rounds = storage.testing_content_work.rounds;
         try transition.apply(storage.testingLane(), TestingPassWidth(width), .{}, .{});
         taken.* = RoundMeter.QueryShape.snapshot(&storage).since(before).access_passes;
-        if (!case.rerun) try std.testing.expectEqual(rounds + (if (width == .wide) 1 else 2), storage.testing_content_work.rounds);
+        try std.testing.expectEqual(rounds + (if (width == .wide) 1 else 2), storage.testing_content_work.rounds);
     }
     try std.testing.expect(!storage.isFenced());
-    if (case.engine != .mysql or case.rerun) return;
+    if (case.engine != .mysql) return;
     try std.testing.expectEqual([2]u64{ 1, 2 }, passes);
 }
 
@@ -1851,7 +1850,6 @@ fn sh106_a_transition_s_follow_reads_ride_its(case: *store_testing.Case) !void {
     for ([_]bool{ false, true }) |follows| {
         const rounds = storage.testing_content_work.rounds;
         const seen = try storage.queue().write(TestingFollow.held, storage.testingLane(), .{ session.slice(), follows });
-        if (case.rerun) continue;
         try std.testing.expectEqual(rounds + 2, storage.testing_content_work.rounds);
         if (follows and case.engine == .mysql) {
             try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT updated_at FROM session", .{}), seen.?);
@@ -1873,7 +1871,7 @@ fn sh106_a_transition_s_rounds_before_begin_read(case: *store_testing.Case) !voi
 }
 
 fn sh106_a_success_settlement_sends_its_rows_in_declared_rounds(case: *store_testing.Case) !void {
-    if (case.engine != .mysql or case.rerun) return;
+    if (case.engine != .mysql) return;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -2411,7 +2409,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     vtable.now = MailClock.now;
     storage.io.vtable = &vtable;
     defer storage.io = std.testing.io;
-    var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
+    var meter: RoundMeter = .{ .storage = &storage, .checked = true };
     var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
     defer replies.deinit();
     meter.start();
@@ -2490,13 +2488,13 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     } else {
         const expected = sh110_sqlite_digest orelse return error.SqliteLegDigestMissing;
         const logical = try store_testing.logicalDigest(&storage, case.rerun);
-        const want = if (case.rerun) expected.masked else expected.plain;
+        const want = expected.plain;
         if (!std.mem.eql(u8, &want, &logical)) {
             std.debug.print("logical rows differ from the SQLite leg (rerun: {any})\n", .{case.rerun});
             return error.LogicalRowsChanged;
         }
         const reply = try replies.finish(&storage, case.rerun);
-        const want_reply = if (case.rerun) expected.replies_masked else expected.replies;
+        const want_reply = expected.replies;
         if (!std.mem.eql(u8, &want_reply, &reply)) {
             std.debug.print("replies differ from the SQLite leg (rerun: {any})\n", .{case.rerun});
             return error.RepliesChanged;
@@ -2509,15 +2507,15 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
             failed = true;
             continue;
         };
-        if (!case.rerun and measured.rounds != roundBudget(case.engine, point)) failed = true;
-        if (!case.rerun and measured.content_rounds != contentRoundBudget(case.engine, point)) failed = true;
-        if (case.engine == .mysql and !case.rerun) {
+        if (measured.rounds != roundBudget(case.engine, point)) failed = true;
+        if (measured.content_rounds != contentRoundBudget(case.engine, point)) failed = true;
+        if (case.engine == .mysql) {
             std.testing.expectEqual(measured.shape.expected(), measured.shape.queries) catch {
                 std.debug.print("{s}: COM_QUERY shape differs\n", .{@tagName(point)});
                 failed = true;
             };
         }
-        if (!case.rerun and !shared_fixtures.keepsPassBudget(point, measured.shape)) {
+        if (!shared_fixtures.keepsPassBudget(point, measured.shape)) {
             std.debug.print("{s}: Access passes {d}, budget {d}\n", .{ @tagName(point), measured.shape.access_passes, pass_budgets.get(point).? });
             failed = true;
         }
@@ -2532,9 +2530,9 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
                 measured.content_rounds,
                 contentRoundBudget(case.engine, point),
             });
-            if (!case.rerun) if (pass_budgets.get(point)) |budget|
+            if (pass_budgets.get(point)) |budget|
                 std.debug.print("  Access passes {d} (budget {d})\n", .{ measured.shape.access_passes, budget });
-            if (case.engine == .mysql and !case.rerun) std.debug.print(
+            if (case.engine == .mysql) std.debug.print(
                 "  COM_QUERY {d} = Access passes {d} + identity passes {d} + content queries {d} + controls {d} + prefix-only passes {d} (expected {d})\n",
                 .{
                     measured.shape.queries,
@@ -2775,13 +2773,13 @@ fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store
     const direct = try shared_fixtures.settleLaunchCall(&storage, &tmp, model, capacity, .{}, &input, false);
     try sample.stop(.settleModelSuccessForBash);
     meter.measured.set(.settleModelSuccessForBash, sample.measured.get(.settleModelSuccessForBash));
-    if (!case.rerun) try std.testing.expect(direct != null);
+    try std.testing.expect(direct != null);
     const bash = if (direct) |launched| launched.permit.binding else (try storage.admitNextBash(capacity, 1234, .{}, &input)).?.permit.binding;
     _ = replies.keep(&input);
     const settled = try replies.keep(storage.settleActionAttempt(bash, .succeeded, "Bash succeeded.", .{}));
     try std.testing.expect(settled.outcome == .effect);
     const admission = try replies.keep(storage.admitModelAttempt(.tool_continuation, .{}));
-    if (!case.rerun) try std.testing.expect(admission != null);
+    try std.testing.expect(admission != null);
 }
 
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {
@@ -3924,7 +3922,6 @@ test "SH-205 plan allocates only the selected width before reading and falls bac
         };
 
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var seed: PlanSnapshot = undefined;
             try seed.open(case, transition.cohort_max);
             defer seed.close();
@@ -3959,7 +3956,6 @@ test "SH-205 plan allocates only the selected width before reading and falls bac
 test "a failure after each Store acquisition returns its error and permits immediate reuse of the same database" {
     try store_testing.forEachEngine(struct {
         fn run(case: *const store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -4103,7 +4099,7 @@ test "a write batch that cannot fit retries alone without sending a partial pass
         };
 
         fn run(case: *store_testing.Case) !void {
-            if (case.engine != .mysql or case.rerun) return;
+            if (case.engine != .mysql) return;
             var seed: PlanSnapshot = undefined;
             try seed.open(case, 3);
             defer seed.close();
@@ -4155,7 +4151,7 @@ test "SH-205 plan skips a repeated Session and answers the later member in place
 test "SH-5 concurrent commands derive distinct ranks; a reused SQLite savepoint keeps earlier writes, and a MySQL Access that sent writes in a group rolls the group back" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.engine == .mysql and !case.rerun) try sh5_store_mysql_live_joined_access_rolls_back_its_group();
+            if (case.engine == .mysql) try sh5_store_mysql_live_joined_access_rolls_back_its_group();
             if (case.engine == .sqlite) try sh5_store_sqlite_reused_savepoint_nests_its(case);
             try sh5_session_pin_concurrent_commands_derive_distinct_ranks(case);
         }
@@ -4166,9 +4162,9 @@ test "SH-104 every value a statement binds reads back equal" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh104_model_fact_effort_masks_are_format_defined(case);
-            if (case.engine == .mysql and !case.rerun) try sh104_every_args_type_round_trips_through_a();
-            if (case.engine == .mysql and !case.rerun) try sh104_optional_args_round_trip_as_null_and();
-            if (case.engine == .mysql and !case.rerun) try sh104_text_literals_compare_binary_and_without_padding();
+            if (case.engine == .mysql) try sh104_every_args_type_round_trips_through_a();
+            if (case.engine == .mysql) try sh104_optional_args_round_trip_as_null_and();
+            if (case.engine == .mysql) try sh104_text_literals_compare_binary_and_without_padding();
         }
     }.run);
 }
@@ -4177,8 +4173,8 @@ test "SH-105 a write commits only when it changes the rows its caller states, an
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh105_a_counted_write_commits_only_when_it(case);
-            if (case.engine == .mysql and !case.rerun) try sh105_store_mysql_live_client_found_rows_counts();
-            if (case.engine == .mysql and !case.rerun) try sh105_store_mysql_live_first_access_guard_survives();
+            if (case.engine == .mysql) try sh105_store_mysql_live_client_found_rows_counts();
+            if (case.engine == .mysql) try sh105_store_mysql_live_first_access_guard_survives();
         }
     }.run);
     try sh105_an_each_visitor_supplies_storage_for_a();
@@ -4345,7 +4341,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
         }
         if (batches) engineOf(storage.testingLane()).mysql.state.testing_metrics = .{};
         try configureInPass(&storage, workspace, configured);
-        if (batches and !case.rerun) try expectGroupCommit(engineOf(storage.testingLane()).mysql.state, .observed_write);
+        if (batches) try expectGroupCommit(engineOf(storage.testingLane()).mysql.state, .observed_write);
         configured += 1;
         try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
         try std.testing.expectEqual(@as(u64, 0), engineOf(storage.testingLane()).groupBytes());
@@ -4534,7 +4530,7 @@ test "SH-109 every Session whose rows changed is named as touched, and only a ch
             try sh109_the_touch_oracle_names_a_session_whose(case);
             try sh109_an_entry_point_that_changed_rows_sets(case);
             try sh109_settlement_notifies_the_subscriber_once(case);
-            if (case.engine == .mysql and !case.rerun) try sh109_store_mysql_touch_oracle_observes_and_clears();
+            if (case.engine == .mysql) try sh109_store_mysql_touch_oracle_observes_and_clears();
         }
     }.run);
 }
@@ -4547,13 +4543,12 @@ test "SH-110 mail upgrade rehearses plain, compound and compacted Turns on the c
             var storage: Store = undefined;
             try @import("old_store.zig").openBeforeMail(case, &storage, &tmp);
             defer storage.close() catch unreachable;
-            var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
+            var meter: RoundMeter = .{ .storage = &storage, .checked = true };
             var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
             defer replies.deinit();
             try plainTurn(&storage, &tmp, &meter, &replies);
             try compoundTurn(&storage, &tmp, &meter, &replies);
             try compactedTurn(&storage, &tmp, &meter, &replies);
-            if (case.rerun) return;
             for (std.enums.values(EntryPoint)) |point| {
                 const measured = meter.measured.get(point) orelse continue;
                 errdefer std.debug.print("converted {s}\n", .{@tagName(point)});
@@ -4578,7 +4573,7 @@ test "SH-2 a COMMIT whose answer was lost is saved once or not at all, and the c
     if (!try mt.available()) return error.SkipZigTest;
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.engine != .mysql or case.rerun) return;
+            if (case.engine != .mysql) return;
             for ([_]bool{ false, true }) |converted| {
                 try sh2_store_mysql_live_a_connection_lost_around(converted);
                 try sh2_store_mysql_live_a_reconnect_onto_a(converted);
@@ -4599,15 +4594,15 @@ test "SH-27 a second owner fences the first at its next save" {
     if (!try mt.available()) return error.SkipZigTest;
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.engine == .mysql and !case.rerun) try sh27_store_mysql_live_get_lock_excludes_a();
-            if (case.engine == .mysql and !case.rerun) try sh27_store_mysql_live_epoch_backup_fence_works();
-            if (case.engine == .mysql and !case.rerun) try sh27_store_mysql_live_commit_sequence_backup_fence();
+            if (case.engine == .mysql) try sh27_store_mysql_live_get_lock_excludes_a();
+            if (case.engine == .mysql) try sh27_store_mysql_live_epoch_backup_fence_works();
+            if (case.engine == .mysql) try sh27_store_mysql_live_commit_sequence_backup_fence();
         }
     }.run);
 }
 
 fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void {
-    if (case.engine != .mysql or case.rerun) return;
+    if (case.engine != .mysql) return;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;

@@ -171,7 +171,6 @@ test "SH-110 a pass budget holds only at its exact passes, and pins every Sessio
 test "creating configuration with a receipt keeps the configure round budget" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -196,7 +195,6 @@ test "creating configuration with a receipt keeps the configure round budget" {
 test "creating Message with a receipt keeps the no-output creation rounds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

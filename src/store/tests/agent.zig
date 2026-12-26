@@ -1056,7 +1056,7 @@ test "configure parent inherits binding without a task, uses the create round bu
             child.configuration.parent.state = .value;
             try child.configuration.parent.value.set(parent.slice());
             var meter: RoundMeter = .{ .storage = &storage };
-            if (!case.rerun) meter.start();
+            meter.start();
             const result = try storage.configure(&child, .{});
             try std.testing.expect(result == .accepted);
             if (!case.rerun) {

@@ -128,30 +128,6 @@ pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connec
     try w.writeByte(';');
 }
 
-pub fn prepareTail(connection: *Connection, tail: []const u8, lane: usize, generation: u64) void {
-    var at = registry;
-    while (at) |node| : (at = node.next) {
-        var executes: [64]u8 = undefined;
-        const listed = node.statement.?;
-        const needle = std.fmt.bufPrint(&executes, "EXECUTE {s}", .{listed.name}) catch unreachable;
-        if (std.mem.indexOf(u8, tail, needle) == null) continue;
-        @memcpy(connection.quietStatement(listed.prepare.len), listed.prepare);
-        node.generations[lane] = generation;
-    }
-}
-
-pub fn tailPrepareLength(tail: []const u8) usize {
-    var total: usize = 0;
-    var at = registry;
-    while (at) |node| : (at = node.next) {
-        var executes: [64]u8 = undefined;
-        const listed = node.statement.?;
-        const needle = std.fmt.bufPrint(&executes, "EXECUTE {s}", .{listed.name}) catch unreachable;
-        if (std.mem.indexOf(u8, tail, needle) != null) total += listed.prepare.len;
-    }
-    return total;
-}
-
 fn variableLength(number: u16) usize {
     return "@r".len + std.fmt.count("{d}", .{number});
 }
@@ -252,9 +228,6 @@ test "a prepared read keeps each literal's meaning in its placeholder, quotes it
     building.sent(&reading, 0, 1);
     try std.testing.expect(!P.preparing(0, 1, &building) and P.preparing(0, 2, &building));
     try std.testing.expect(reading.leads(2) and !reading.leads(3) and building.len == 0);
-    const tail_execute = "EXECUTE " ++ P.name ++ " USING @r3;";
-    try std.testing.expectEqual(P.prepare.len, tailPrepareLength("DO 1;" ++ tail_execute));
-    try std.testing.expectEqual(0, tailPrepareLength("DO 1;"));
 }
 
 test "B7 a prepared statement keeps a generation per lane, so alternating lanes re-prepare only the lane whose generation changed" {

@@ -1433,7 +1433,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
             if (sent.commits) {
                 if (a.failure) |err| if (err == error.CommitOutcomeUnknown) a.lane.host.peerCommitted();
-                a.failure = pass_plan.afterSettle(Error, a.failure, a.lane.engine.settleCommit());
+                a.lane.engine.settleCommit() catch |err| {
+                    a.failure = err;
+                };
             }
             if (a.failure) |err| return err;
             return sent.carries;
@@ -1873,7 +1875,6 @@ test "SH-205 the set head write and record_state save the same Session claim" {
     const testing = @import("testing.zig");
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var scalar: Store = undefined;
