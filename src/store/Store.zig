@@ -6704,6 +6704,7 @@ test "L1 W2a eligible answers each request from a trusted and current lane's rea
     var storage: Store = undefined;
     try storage.initKindForTesting(std.testing.io, .sqlite);
     defer storage.deinitKindForTesting();
+    storage.servedSet().* = provider_route.builtIns(.endpoint);
     const lane = storage.bind();
     const session: change_ring.Id = "w2aone".*;
     const cases = [_]struct { row: ?ready_set.Readiness, want: TurnWant }{
