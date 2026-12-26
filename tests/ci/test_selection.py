@@ -585,6 +585,7 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(result["native_required"], bool(result["native_targets"]))
         self.assertLessEqual(set(result["server_targets"]), set(result["targets"]))
         if phase == "development":
+            self.assertEqual("test-logic" in result["targets"], bool(result["targets"]), "development always runs the logic tests")
             for review_only in ("native_targets", "mac_required", "upgrade_required", "cache_execution_checks"):
                 self.assertFalse(result[review_only], review_only)
             review = select(list(paths), "review", AVAILABLE | graph.tables.fixtures.keys(), graph, **options)
@@ -818,14 +819,14 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual(set(self.select(graph, "made/gate")["targets"]), {gate} | separate)
 
     def test_the_native_and_store_roots_together_are_one_gate_that_starts_the_store_server(self):
-        rule = (("src/store/live.zig",), ("test-store", "test-logic"), (), "A made-up server", frozenset({"test", "test-store"}))
+        rule = (("src/store/live.zig",), ("test-store",), (), "A made-up server", frozenset({"test", "test-store"}))
         graph = self.graph({"src/owned.zig": "", "src/store/live.zig": ""}, live_rules=(rule,),
                            unit_roots={"test-native": ("src/owned.zig",), "test-store": ("src/store/live.zig",)})
-        for phase in ("development", "review"):
+        for phase, others in (("development", {"test-logic"}), ("review", {"deep-modules"})):
             with self.subTest(phase=phase):
+                self.assertEqual(set(self.select(graph, "src/store/live.zig", phase=phase)["targets"]), {"test-store"} | others)
                 result = self.select(graph, "src/owned.zig", "src/store/live.zig", phase=phase)
-                self.assertIn("test", result["targets"])
-                self.assertFalse({"test-native", "test-store"} & set(result["targets"]))
+                self.assertEqual(set(result["targets"]), {"test"} | others)
                 self.assertEqual(result["server_targets"], ["test"])
         both = self.graph({"src/owned.zig": ""}, unit_roots=dict.fromkeys(("test-native", "test-store"), ("src/owned.zig",)))
         self.assertEqual(self.select(both, "src/owned.zig")["server_targets"], [])
