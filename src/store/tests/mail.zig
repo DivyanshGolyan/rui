@@ -311,9 +311,10 @@ test "Session mail posted without a settle is delivered by the next poll" {
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            try testing.drainNoticedMail(&storage);
             _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = vacant }, .event)});
             if (case.engine == .sqlite) try std.testing.expect(storage.settledGeneration() < storage.commitGeneration());
-            try testing.drainPeerMail(&storage);
+            try testing.drainNoticedMail(&storage);
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
         }
     }.run);
@@ -328,6 +329,7 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            try testing.drainNoticedMail(&storage);
             const state = storage.bindTo(&sender.ref).engineOf().mysql.state;
             state.testing_metrics = .{};
             state.testing_drop = .after_commit;
@@ -335,7 +337,7 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
             _ = try storage.queue().write(postHeld, storage.bindTo(&sender.ref), .{&letters});
             try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-            try testing.drainPeerMail(&storage);
+            try testing.drainNoticedMail(&storage);
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
         }
     }.run);

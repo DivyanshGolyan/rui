@@ -738,6 +738,10 @@ pub fn deliverMailReading(storage: *Store, files: @import("domain/mail_capture.z
     return testing_live.deliverMail(std.testing.allocator, storage, files, faults);
 }
 
+pub fn drainNoticedMail(storage: *Store) !void {
+    return testing_live.deliverNoticedMail(std.testing.allocator, storage);
+}
+
 pub fn drainPeerMail(storage: *Store) !void {
     return deliverMail(storage, null, .{});
 }
