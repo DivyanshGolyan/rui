@@ -31,6 +31,7 @@ from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BROAD, BUILD_HUB,
                           live_mysql_suites, matches, mysql_provisioning, select, setup_requirements, tooling,
                           tree_fixture_literals, tree_graph, unchanged_self_checks, unit_source, uses_live_mysql)
 from strict_paths import STRICT
+from platform_boundary import MAC_PATHS
 from qualification import LONG_GATES, NATIVE, SHARDS_BESIDE_LONG_GATE, qualification, shards
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
@@ -103,6 +104,10 @@ def named_paths(patterns):
     named = {pattern for pattern in included if not any(char in pattern for char in "*?[")}
     named |= {path for path in tracked if matches(path, patterns)}
     return sorted(path for path in named if matches(path, patterns))
+
+
+def sample_path(pattern):
+    return pattern.replace("*", "probe") + ("probe" if pattern.endswith("/") else "")
 
 
 class AssertedTextSelectionTest(unittest.TestCase):
@@ -818,17 +823,18 @@ class SelectionTest(unittest.TestCase):
         graph = self.graph({})
         for pattern in STRICT:
             with self.subTest(pattern=pattern):
-                path = pattern.replace("*", "probe") + ("probe" if pattern.endswith("/") else "")
+                path = sample_path(pattern)
                 self.assertFalse(self.select(graph, path)["retry"])
                 self.assertFalse(self.select(graph, "src/unnamed_probe.zig", path)["retry"])
         self.assertTrue(self.select(graph, "src/unnamed_probe.zig")["retry"])
 
     def test_a_mac_path_requires_the_mac_run_on_review_only(self):
         graph = self.graph({})
-        for phase, path, expected in (("review", "src/unnamed_probe.c", True), ("review", "src/unnamed_probe.zig", False),
-                                      ("development", "src/unnamed_probe.c", False)):
-            with self.subTest(phase=phase, path=path):
-                self.assertEqual(self.select(graph, path, phase=phase)["mac_required"], expected)
+        for path in map(sample_path, MAC_PATHS):
+            for phase in ("review", "development"):
+                with self.subTest(phase=phase, path=path):
+                    self.assertEqual(self.select(graph, path, phase=phase)["mac_required"], phase == "review")
+        self.assertFalse(self.select(graph, "src/unnamed_probe.zig")["mac_required"])
 
     def test_a_fixture_table_edit_selects_the_rows_it_changed_or_everything_the_table_builds(self):
         linux = min(LINUX_ONLY & FIXTURES.keys())
