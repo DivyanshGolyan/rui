@@ -577,6 +577,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         const Line = enum {
             plain,
             user_message,
+            code,
+            snippet,
             input,
             output,
             selected,
@@ -594,8 +596,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 result.bg = switch (kind) {
                     .plain => base.bg,
                     .user_message => colours.user_band,
-                    .input => colours.band,
-                    .output => colours.well,
+                    .code, .input => colours.band,
+                    .snippet, .output => colours.well,
                     .selected => colours.selection,
                 };
                 if (kind == .output) result.fg = colours.quiet;
@@ -685,7 +687,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         const Content = struct {
             start: usize,
             rails: usize = 0,
-            kind: union(enum) { prose, band, code, header: TerminalText.CodeHeader } = .prose,
+            kind: union(enum) { prose, code, snippet, header: TerminalText.CodeHeader } = .prose,
 
             fn actionCells(content: Content) u16 {
                 return if (content.kind == .header and content.kind.header.line != null) TerminalText.CodeHeader.action_cells else 0;
@@ -693,8 +695,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
 
             fn padding(content: Content) u16 {
                 return switch (content.kind) {
-                    .prose, .band => 0,
-                    .code => 2,
+                    .prose, .code => 0,
+                    .snippet => 2,
                     .header => 1 + content.actionCells(),
                 };
             }
@@ -747,7 +749,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (start >= self.length) return content;
             const style = self.styles[start];
             if (foregroundIndex(style) == code_index and messageRole(style) != .inline_code) {
-                content.kind = if (messageRole(style) == .code_block) .code else .band;
+                content.kind = if (messageRole(style) == .code_block) .snippet else .code;
             } else if (self.textRun().hidden(start)) {
                 var end = start;
                 while (end < self.length and self.textRun().hidden(end)) end += 1;
@@ -825,8 +827,12 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const body = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
             const fit = content.fit(body.width);
             const pane = body.child(.{ .x_off = fit.rails + fit.inset, .width = fit.text });
-            var code = plain;
-            if (colour) code.bg = if (content.kind == .band) colours.band else colours.well;
+            const inner: Line = switch (content.kind) {
+                .prose => .plain,
+                .code => .code,
+                .snippet, .header => .snippet,
+            };
+            var code = inner.style(colour, plain, colours);
             if (commit and (kind.paintsBand(colour) or content.kind != .prose or fit.rails != 0)) {
                 var measuring = window;
                 measuring.height = std.math.maxInt(u16);
@@ -863,7 +869,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 while (leading < end and (self.bytes[leading] == ' ' or self.bytes[leading] == '\t')) leading += 1;
                 const wanted = display_text.width(self.bytes[content_start..leading], .{ .viewport = self.width_method });
                 const wrap_indent = @min(pane.width / 2, pane.width -| 2);
-                const indent = if (content.kind == .band)
+                const indent = if (content.kind == .code)
                     @min(wanted, pane.width -| 1)
                 else if (wanted > wrap_indent and wanted + self.shownCells(leading, end, .word) > pane.width)
                     wrap_indent
