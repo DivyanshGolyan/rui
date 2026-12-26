@@ -10,7 +10,6 @@ const pass_plan = @import("pass_plan.zig");
 const write_batch = @import("write_batch.zig");
 const app_tools = @import("../tool_record.zig").app_tools;
 const tool_set = @import("domain/tool_set.zig");
-const effort_facts = @import("../effort_facts.zig");
 const admission_rule = @import("../admission_rule.zig");
 const history_totals = @import("../history_totals.zig");
 const session_state = @import("../session_state.zig");
@@ -38,7 +37,6 @@ pub const Positions = struct {
     taken: u64 = 0,
     claim: session_state.Claim = .unread,
     encoded: session_state.detail.Bytes = undefined,
-    effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
     opened_call: u64 = 0,
     messaged: bool = false,
     bound: readiness_rule.Bound = .{},
@@ -56,19 +54,9 @@ pub const Positions = struct {
         self.claim = self.claim.after(.{ .stated = stated orelse return });
     }
 
-    pub fn operationOpened(self: *Positions, turn: u64, operation: u64, response: bool, effort: effort_facts.Plan) void {
+    pub fn operationOpened(self: *Positions, turn: u64, operation: u64, response: bool) void {
         self.opened_call = operation;
-        self.effortMoved(.{ .opened = effort });
         self.event(.{ .operation_opened = .{ .turn = turn, .operation = operation, .response = response } });
-    }
-
-    pub fn effortMoved(self: *Positions, how: union(enum) { opened: effort_facts.Plan, uncertain }) void {
-        switch (how) {
-            .opened => |plan| if (plan == .known) {
-                self.effort = .{ .set = plan.known.next };
-            },
-            .uncertain => self.effort = .forget,
-        }
     }
 
     pub fn actionBound(self: *Positions, operation: u64, action: u64, runner: tool_record.Runner, authorized: bool, started: bool) void {
@@ -97,14 +85,13 @@ pub const Positions = struct {
     fn change(self: *const Positions) error{CorruptStore}!?HeadChange {
         const write = self.claim.write();
         if (write == .unknown) return error.CorruptStore;
-        if (self.taken == 0 and write == .keep and self.effort == .keep and self.context == null and self.offer == null and std.meta.eql(self.history, history_totals.Totals{})) return null;
+        if (self.taken == 0 and write == .keep and self.context == null and self.offer == null and std.meta.eql(self.history, history_totals.Totals{})) return null;
         return .{
             .head = self.head,
             .following = self.head.next_position.get() + self.taken,
             .state = if (write == .set) write.set else if (self.claim == .folded) self.claim.folded.state else .idle,
             .writes_open = write == .set,
             .history = self.history,
-            .effort = self.effort,
             .offer = self.offer,
             .opened_call = self.opened_call,
         };
@@ -171,12 +158,6 @@ pub const HeadChange = struct {
         result_parts: u64,
     };
     const Admission = struct {
-        writes_effort: bool,
-        effort_binding: ?u64,
-        effort_revision: u64,
-        effort_first: ?effort_facts.Effort,
-        effort_last: ?effort_facts.Effort,
-        effort_override: ?effort_facts.Effort,
         writes_offer: bool,
         offer_key: u64,
         offer_set: u64,
@@ -192,9 +173,7 @@ pub const HeadChange = struct {
     };
 
     pub const Statement = SetHead(Base, "");
-    pub const AdmissionStatement = SetHead(AdmissionRow, ",effort_binding=CASE WHEN r.writes_effort THEN r.effort_binding ELSE session_state.effort_binding END,effort_revision=CASE WHEN r.writes_effort THEN r.effort_revision ELSE session_state.effort_revision END," ++
-        "effort_first=CASE WHEN r.writes_effort THEN r.effort_first ELSE session_state.effort_first END,effort_last=CASE WHEN r.writes_effort THEN r.effort_last ELSE session_state.effort_last END," ++
-        "effort_override=CASE WHEN r.writes_effort THEN r.effort_override ELSE session_state.effort_override END,offer_key=CASE WHEN r.writes_offer THEN r.offer_key ELSE session_state.offer_key END," ++
+    pub const AdmissionStatement = SetHead(AdmissionRow, ",offer_key=CASE WHEN r.writes_offer THEN r.offer_key ELSE session_state.offer_key END," ++
         "offer_set=CASE WHEN r.writes_offer THEN r.offer_set ELSE session_state.offer_set END");
 
     pub fn isStatement(comptime S: type) bool {
@@ -232,7 +211,6 @@ pub const HeadChange = struct {
     state: session_state.State,
     writes_open: bool,
     history: history_totals.Totals,
-    effort: @FieldType(Positions, "effort"),
     offer: @FieldType(Positions, "offer"),
     opened_call: u64,
     owed: Obligation = .unknown,
@@ -266,12 +244,6 @@ pub const HeadChange = struct {
             .detail = encoded.slice(),
             .continues = open.continues,
             .expected = expected,
-            .writes_effort = self.effort != .keep,
-            .effort_binding = if (self.effort == .set) self.effort.set.binding else null,
-            .effort_revision = if (self.effort == .set) self.effort.set.revision else 0,
-            .effort_first = if (self.effort == .set) self.effort.set.first else null,
-            .effort_last = if (self.effort == .set) self.effort.set.last else null,
-            .effort_override = if (self.effort == .set) self.effort.set.override else null,
             .writes_context = projection != null,
             .context = if (projection) |context| context.text else "",
             .context_base_position = if (projection) |context| context.base_position else 0,
@@ -296,7 +268,7 @@ pub const HeadChange = struct {
 
     fn asRow(self: *const HeadChange, comptime S: type, encoded: *session_state.detail.Bytes, heads: *rsql.HeadsRead) S.Args.Row {
         const wide = S == AdmissionStatement;
-        if (!wide) std.debug.assert(self.effort == .keep and self.offer == null and self.opened_call == 0);
+        if (!wide) std.debug.assert(self.offer == null and self.opened_call == 0);
         const values = self.args(encoded, null);
         heads.wrote(&self.head.ref, self.state, null);
         const base: Base = .{
@@ -326,14 +298,13 @@ pub const HeadChange = struct {
 const record_state = rsql.Write(.{
     .sql = "UPDATE session_state SET next_position=?2,open_turn_id=CASE WHEN ?5 THEN ?3 ELSE open_turn_id END," ++
         "open_operation_id=CASE WHEN ?5 THEN ?4 ELSE open_operation_id END," ++
-        "detail=CASE WHEN ?5 THEN ?6 ELSE detail END,turn_continues=CASE WHEN ?5 THEN ?8 ELSE turn_continues END,effort_binding=CASE WHEN ?9 THEN ?10 ELSE effort_binding END,effort_revision=CASE WHEN ?9 THEN ?11 ELSE effort_revision END," ++
-        "effort_first=CASE WHEN ?9 THEN ?12 ELSE effort_first END,effort_last=CASE WHEN ?9 THEN ?13 ELSE effort_last END,effort_override=CASE WHEN ?9 THEN ?14 ELSE effort_override END," ++
-        "context=CASE WHEN ?15 THEN ?16 ELSE context END,context_base_position=CASE WHEN ?15 THEN ?17 ELSE context_base_position END," ++
-        "history_entry_bytes=history_entry_bytes+?18,history_entry_parts=history_entry_parts+?19,history_item_bytes=history_item_bytes+?20," ++
-        "history_result_bytes=history_result_bytes+?21,history_result_parts=history_result_parts+?22,queue_first=CASE WHEN ?5 THEN ?23 ELSE queue_first END," ++
-        "first_parts_position=CASE WHEN first_parts_position=0 AND ?19+?22<>0 THEN ?7 ELSE first_parts_position END," ++
-        "context_base_operation=CASE WHEN ?24<>0 THEN ?24 ELSE context_base_operation END," ++
-        "offer_key=CASE WHEN ?25 THEN ?26 ELSE offer_key END,offer_set=CASE WHEN ?25 THEN ?27 ELSE offer_set END " ++
+        "detail=CASE WHEN ?5 THEN ?6 ELSE detail END,turn_continues=CASE WHEN ?5 THEN ?8 ELSE turn_continues END," ++
+        "context=CASE WHEN ?9 THEN ?10 ELSE context END,context_base_position=CASE WHEN ?9 THEN ?11 ELSE context_base_position END," ++
+        "history_entry_bytes=history_entry_bytes+?12,history_entry_parts=history_entry_parts+?13,history_item_bytes=history_item_bytes+?14," ++
+        "history_result_bytes=history_result_bytes+?15,history_result_parts=history_result_parts+?16,queue_first=CASE WHEN ?5 THEN ?17 ELSE queue_first END," ++
+        "first_parts_position=CASE WHEN first_parts_position=0 AND ?13+?16<>0 THEN ?7 ELSE first_parts_position END," ++
+        "context_base_operation=CASE WHEN ?18<>0 THEN ?18 ELSE context_base_operation END," ++
+        "offer_key=CASE WHEN ?19 THEN ?20 ELSE offer_key END,offer_set=CASE WHEN ?19 THEN ?21 ELSE offer_set END " ++
         "WHERE session_ref=@session(?1) AND next_position=?7",
     .Args = struct {
         session: rsql.SessionHead,
@@ -344,12 +315,6 @@ const record_state = rsql.Write(.{
         detail: []const u8,
         expected: u64,
         continues: bool,
-        writes_effort: bool,
-        effort_binding: ?u64,
-        effort_revision: u64,
-        effort_first: ?effort_facts.Effort,
-        effort_last: ?effort_facts.Effort,
-        effort_override: ?effort_facts.Effort,
         writes_context: bool,
         context: []const u8,
         context_base_position: u64,
@@ -1935,8 +1900,6 @@ test "SH-205 the set head write and record_state save the same Session claim" {
 
             claim.writeOffer(0, 0, 31, 37);
             try compare(HeadChange.AdmissionStatement, &scalar, &grouped, &claim);
-            claim.effort = .{ .set = .{ .binding = 41, .revision = 43, .first = .low, .last = .high, .override = .medium } };
-            try compare(HeadChange.AdmissionStatement, &scalar, &grouped, &claim);
             claim.writeOffer(31, 37, 31, 37);
             try std.testing.expect(try HeadChange.of(&claim) == null);
             claim.event(.{ .turn_continued = .{ .input_cutoff = 11, .operation = 47 } });
@@ -1948,10 +1911,6 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             try std.testing.expectEqual(47, (try HeadChange.of(&claim)).?.opened_call);
             try compare(HeadChange.AdmissionStatement, &scalar, &grouped, &claim);
             claim.writeOffer(31, 37, 31, 61);
-            claim.effort = .{ .set = .{ .binding = 41, .revision = 43, .first = .low, .last = null, .override = null } };
-            try compare(HeadChange.AdmissionStatement, &scalar, &grouped, &claim);
-            claim.effort = .forget;
-            try compare(HeadChange.AdmissionStatement, &scalar, &grouped, &claim);
         }
 
         fn loadClaimForTesting(self: *Store, session: []const u8) !rsql.SessionHead {

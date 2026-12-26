@@ -1756,7 +1756,7 @@ fn entriesSql(comptime paging: Paging) []const u8 {
             "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position>?2 AND e.session_position<current.admission_position " ++ result_keys_where ++ ") ",
         .seek => "WITH page_entries AS (SELECT e.session_position AS page_position " ++ entry_from ++ entry_where ++ "ORDER BY e.session_position " ++ page_limit ++ ")," ++
             "page_calls AS (SELECT earlier.session_ref,earlier.settings_revision,earlier.admission_position,earlier.tool_set_id," ++
-            "earlier.operation_id,earlier.effort_source_revision,earlier.previous_reasoning_effort,earlier.reasoning_effort," ++ previous ++ " AS previous_tool_set " ++
+            "earlier.operation_id,earlier.previous_reasoning_effort,earlier.reasoning_effort," ++ previous ++ " AS previous_tool_set " ++
             page_calls_from ++ call_where ++ page_calls_revision ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
             "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries CROSS JOIN model_call current ON current.operation_id=?1 " ++
             "CROSS JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") ",
