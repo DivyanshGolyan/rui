@@ -1776,18 +1776,6 @@ test "MySQL content query shape counts causes independently of wire sends" {
     try std.testing.expectEqual(@as(u64, 0), state.testing_shape.identity_passes);
 }
 
-test "MySQL dispatch returns before reading a sibling when one pass has settled" {
-    const settled = try createState(null, std.testing.io);
-    defer destroyState(settled);
-    const waiting = try createState(null, std.testing.io);
-    defer destroyState(waiting);
-    settled.pass_settled = true;
-    var first: Mysql = .{ .state = settled };
-    var second: Mysql = .{ .state = waiting };
-    const settled_lanes = [_]*Mysql{ &first, &second };
-    awaitDispatch(&settled_lanes, .{});
-}
-
 test {
     _ = mysql_open;
 }

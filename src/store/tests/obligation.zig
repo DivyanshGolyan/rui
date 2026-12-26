@@ -195,7 +195,7 @@ const TreeAdmission = struct {
             try std.testing.expectEqualStrings(session.slice(), &many.watch.?.session);
             try std.testing.expectEqualDeep(one.permit, many.permit);
         }
-        try std.testing.expectEqualDeep(try store_testing.logicalDigest(&serial, case.rerun), try store_testing.logicalDigest(&storage, case.rerun));
+        try std.testing.expectEqualDeep(try store_testing.logicalDigest(&serial), try store_testing.logicalDigest(&storage));
         try store_testing.drainPeerMail(&storage);
         try std.testing.expect((try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{sessions[root].slice()})) > 11);
         var refs: [sessions.len][]const u8 = undefined;

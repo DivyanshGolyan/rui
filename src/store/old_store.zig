@@ -219,28 +219,12 @@ pub fn openBeforeMail(case: *const store_testing.Case, storage: *store_core.Stor
 
 pub fn openAt(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir, io: std.Io, start: *const Start) !void {
     const migrates = case.engine == .mysql and start.format < schema.schema_version;
-    const key = if (migrates) upgradeKey(start) else 0;
-    if (migrates and case.rerun) {
-        var root_storage: [platform.max_bytes]u8 = undefined;
-        const root = root_storage[0..try tmp.dir.realPath(io, &root_storage)];
-        if (try mysql_dialect_check.takeUpgradedHistory(key, root)) {
-            try mysql_testing.installBuiltFixture(io, mysql_dialect_check.historyDatabase());
-            return openHistoryDatabase(case, storage, io, root);
-        }
-    }
     var built = try build(io, case.engine, tmp, start);
     if (migrates) {
         errdefer built.deinit();
         try built.upgrade();
-        try mysql_dialect_check.keepUpgradedHistory(key);
     }
     try upgradeAndOpen(case, storage, tmp, &built);
-}
-
-fn upgradeKey(start: *const Start) u64 {
-    var hash: std.hash.Wyhash = .init(@as(u64, start.format) << 1 | @intFromBool(start.baseline_rows));
-    hash.update(start.sql.text(.mysql));
-    return hash.final();
 }
 
 fn upgradeAndOpen(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir, built: *Built) !void {
@@ -252,7 +236,7 @@ fn upgradeAndOpen(case: *const store_testing.Case, storage: *store_core.Store, t
         .sqlite => try store_testing.testingStore(case, storage, tmp, io),
         .mysql => {
             try mysql_testing.installBuiltFixture(io, mysql_dialect_check.historyDatabase());
-            try openHistoryDatabase(case, storage, io, built.root());
+            try openHistoryDatabase(storage, io, built.root());
         },
     }
 }
@@ -263,14 +247,13 @@ pub fn reopen(case: *const store_testing.Case, storage: *store_core.Store, tmp: 
         .mysql => {
             var root_storage: [platform.max_bytes]u8 = undefined;
             const root_length = try tmp.dir.realPath(io, &root_storage);
-            try openHistoryDatabase(case, storage, io, root_storage[0..root_length]);
+            try openHistoryDatabase(storage, io, root_storage[0..root_length]);
         },
     }
 }
 
-fn openHistoryDatabase(case: *const store_testing.Case, storage: *store_core.Store, io: std.Io, selector: []const u8) !void {
+fn openHistoryDatabase(storage: *store_core.Store, io: std.Io, selector: []const u8) !void {
     try store_testing.openMysqlDatabase(storage, io, mysql_dialect_check.historyDatabase(), selector, .{});
-    store_testing.engineOf(storage.testingLane()).mysql.state.testing_drop_armed = case.rerun;
 }
 
 fn nextSqliteHistory(seed: *Built, format: u32) !void {

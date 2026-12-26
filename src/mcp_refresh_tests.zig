@@ -487,8 +487,7 @@ test "MCP find_tools discovers live additions only under inherited or root defau
                 try store.settleCallsForTesting(&storage, &tmp, model, "discover-call", &.{.{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{\\\"words\\\":\\\"fetch_a FETCH.PAGE\\\"}", .decoded_arguments = "{\"words\":\"fetch_a FETCH.PAGE\"}" }});
                 const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                 const found = try @import("find_tools.zig").read(&storage, arena.allocator(), &input);
-                const attempts: usize = 1;
-                var search = std.heap.FixedBufferAllocator.init(try alloc.alloc(u8, attempts * 512 * 1024));
+                var search = std.heap.FixedBufferAllocator.init(try alloc.alloc(u8, 512 * 1024));
                 try @import("find_tools.zig").settle(&storage, &input, &found, null, search.allocator(), .{});
                 const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const permitted = switch (scenario) {

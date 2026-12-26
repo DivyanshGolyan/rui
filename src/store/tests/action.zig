@@ -3573,7 +3573,7 @@ test "direct and deferred Bash admissions preserve the same input and never rela
                 }
                 var input: action_domain.ActionExecutionInput = undefined;
                 const direct = try shared_fixtures.settleLaunchCall(&storage, &tmp, model, capacity, .{}, &input, path == .pair);
-                if (!path != .direct) try std.testing.expectEqual(path == .direct, direct != null);
+                try std.testing.expectEqual(path == .direct, direct != null);
                 if (direct == null) {
                     try std.testing.expectEqual(@as(u64, if (path == .pair) 2 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=0 AND resolution_code IS NULL", .{}));
                     if (path == .approval) {

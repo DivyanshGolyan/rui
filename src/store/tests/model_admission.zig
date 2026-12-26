@@ -182,8 +182,7 @@ test "continuations are admitted in the order surveys found them ready, and by S
             const by_key = [2]u64{ lower.turn_id, higher.turn_id };
             const by_arrival = [2]u64{ higher.turn_id, lower.turn_id };
             if (!survey_between) return std.testing.expectEqual(by_key, order);
-            return std.testing.expectEqual(by_arrival, order);
-            if (!std.meta.eql(order, by_key)) try std.testing.expectEqual(by_arrival, order);
+            try std.testing.expectEqual(by_arrival, order);
         }
     }.run);
 }
@@ -1881,7 +1880,6 @@ test "model admission work excludes accepted compaction base history, in rounds"
             defer sqlite_seed.deinit();
             const seed = if (case.engine == .mysql) shared_mysql_seed else &sqlite_seed;
             if (seed.history == null) {
-                try std.testing.expect(!case.rerun);
                 try seed.build(case, history_rounds);
             }
             var reference: Seed = .{};
@@ -1996,7 +1994,6 @@ test "model admission work excludes usage-covered accepted tool and instruction 
                 defer sqlite_seed.deinit();
                 const seed = if (case.engine == .mysql) mysql_seed else &sqlite_seed;
                 if (seed.session == null) {
-                    try std.testing.expect(!case.rerun);
                     try seed.build(case, history_count, kind);
                 }
                 var reference: Seed = .{};
@@ -2005,7 +2002,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
                 for ([_]bool{ false, true }) |compact| {
                     const small = try measureBranch(&reference, case, 8, kind, compact);
                     const large = try measureBranch(seed, case, history_count, kind, compact);
-                    if (small != large) std.debug.print("usage-history round bound failed engine={s} replay={} kind={s} compact={} small={d} large={d}\n", .{ @tagName(case.engine), case.rerun, @tagName(kind), compact, small, large });
+                    if (small != large) std.debug.print("usage-history round bound failed engine={s} kind={s} compact={} small={d} large={d}\n", .{ @tagName(case.engine), @tagName(kind), compact, small, large });
                     try std.testing.expectEqual(small, large);
                 }
             }
@@ -2517,7 +2514,7 @@ const DeferredAdmission = struct {
         return transition.applyGroup(lane, T, inputs, answers, .{});
     }
 
-    fn apply(storage: *Store, kind: ModelAdmissionKind, sessions: []const Session, answers: []Answer, grouped: bool, replay: bool) !void {
+    fn apply(storage: *Store, kind: ModelAdmissionKind, sessions: []const Session, answers: []Answer, grouped: bool) !void {
         var contexts: [3]T.Context = undefined;
         var inputs: [3]T.Input = undefined;
         for (sessions, 0..) |session, i| inputs[i] = T.input(storage.testingLane(), kind, session.slice()[0..change_ring.id_bytes].*, i + 1, null, &contexts[i]);
@@ -2526,7 +2523,7 @@ const DeferredAdmission = struct {
             const end = if (grouped) sessions.len else start + 1;
             const selected = try storage.queue().write(held, storage.testingLane(), .{ inputs[start..end], answers[start..end] });
             try std.testing.expect(selected.len > 0);
-            if (!replay) try std.testing.expectEqual(if (answers[start].verdict == .deferred) @as(usize, 1) else end - start, selected.len);
+            try std.testing.expectEqual(if (answers[start].verdict == .deferred) @as(usize, 1) else end - start, selected.len);
             for (selected.slice(), 0..) |index, i| try std.testing.expectEqual(i, index);
             start += selected.len;
         }
@@ -2570,10 +2567,8 @@ const DeferredAdmission = struct {
                 }
                 var many: [3]Answer = @splat(.{ .verdict = .gone });
                 var one: [3]Answer = @splat(.{ .verdict = .gone });
-                const reconnects = if (case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
-                try apply(&storage, kind, members[0..width], many[0..width], true, case.rerun);
-                if (case.rerun) try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
-                try apply(&serial, kind, members[0..width], one[0..width], false, false);
+                try apply(&storage, kind, members[0..width], many[0..width], true);
+                try apply(&serial, kind, members[0..width], one[0..width], false);
                 for (many[0..width], one[0..width], 0..) |actual, expected, i| {
                     if (i == position) {
                         try std.testing.expect(actual.verdict == .deferred and expected.verdict == .deferred);
@@ -2642,14 +2637,12 @@ test "model admission oracle refreshes a deleted oldest input when a live third 
             var out: [3]ModelOracle.Admission = undefined;
             try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
             const live_first = std.mem.eql(u8, peers[1].slice(), &out[0].watch.?.session);
-            if (!case.rerun) {
-                try std.testing.expect(live_first);
-                _ = try storage.dispatchWork(false, .fromFree(3, true));
-                var picks: [3]ready_set.Pick = undefined;
-                const remaining = storage.testingLane().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), .message, &picks);
-                try std.testing.expectEqual(1, remaining.len);
-                try std.testing.expectEqualStrings(second.slice(), &remaining[0].session);
-            } else if (!live_first) try std.testing.expectEqualStrings(second.slice(), &out[0].watch.?.session);
+            try std.testing.expect(live_first);
+            _ = try storage.dispatchWork(false, .fromFree(3, true));
+            var picks: [3]ready_set.Pick = undefined;
+            const remaining = storage.testingLane().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), .message, &picks);
+            try std.testing.expectEqual(1, remaining.len);
+            try std.testing.expectEqualStrings(second.slice(), &remaining[0].session);
             try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
             try std.testing.expectEqualStrings(if (live_first) second.slice() else peers[1].slice(), &out[0].watch.?.session);
         }
@@ -2736,7 +2729,7 @@ const ModelOracle = struct {
     }
 
     fn expectSameStore(serial: *Store, grouped: *Store) !void {
-        try std.testing.expectEqualSlices(u8, &try store_testing.logicalDigest(serial, false), &try store_testing.logicalDigest(grouped, false));
+        try std.testing.expectEqualSlices(u8, &try store_testing.logicalDigest(serial), &try store_testing.logicalDigest(grouped));
     }
 
     fn wide(case: *store_testing.Case) !void {
@@ -2846,7 +2839,7 @@ test "model admission work stays bounded for one and sixteen Sessions with cover
                     try counter.begin(case, &storage);
                     defer counter.cancel();
                     const count = try storage.admitModels(.message, .{}, null, preparation, out[done..width]);
-                    cost += try counter.finishWrite();
+                    cost += try counter.finish();
                     try std.testing.expect(count != 0 or preparation.pending());
                     try std.testing.expectEqual(@min(width - done, Store.AdmissionUnit.limit), count);
                     done += count;
@@ -2899,7 +2892,7 @@ fn MeasuredWrite(comptime S: type) type {
             try work.begin(case, storage);
             defer work.cancel();
             try storage.queue().write(write, storage.testingLane(), .{&self});
-            return work.finishWrite();
+            return work.finish();
         }
     };
 }
@@ -3428,9 +3421,6 @@ const ModelPlanTrial = struct {
             var trial: ModelPlanTrial = .{ .storage = &storage };
             const selected = try trial.apply(inputs[0..width], &answers);
             try std.testing.expectEqualSlices(usize, expected[0..count], selected.slice());
-            if (case.rerun and (seen.contains(.ready) or seen.contains(.peer))) {
-                try std.testing.expectEqualSlices(usize, &.{ count, count }, trial.widths[0..trial.attempts]);
-            }
             for (members[0..width], 0..) |state, i| {
                 if (std.mem.indexOfScalar(usize, expected[0..count], i) == null) {
                     try std.testing.expect(answers[i].verdict == .gone);
@@ -3587,24 +3577,21 @@ test "model admission oracle defers pressure in one pass and prepares only the c
                 } else try submitTestMessage(&storage, &tmp, key, key, session.slice(), text[0..if (i == 2) @as(usize, 40) else 39]);
                 try DeferredAdmission.settleUsage(&storage, &tmp, binding);
             }
-            if (!case.rerun) {
-                var trial: ModelPlanTrial = .{ .storage = &storage };
-                var contexts: [2]ModelPlanTrial.T.Context = undefined;
-                const inputs = [_]ModelPlanTrial.T.Input{
-                    ModelPlanTrial.input(&storage, sessions[0], 1, &contexts[0]),
-                    ModelPlanTrial.input(&storage, sessions[1], 2, &contexts[1]),
-                };
-                var answers: [2]ModelPlanTrial.Plan.Answer = @splat(.{ .verdict = .gone });
-                const selected = try trial.apply(&inputs, &answers);
-                try std.testing.expectEqualSlices(usize, &.{2}, trial.widths[0..trial.attempts]);
-                try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, selected.slice());
-                try std.testing.expect(answers[1].verdict == .deferred and answers[1].verdict.deferred == .pressure);
-                try ModelOracle.checkBinding(&storage, answers[0].verdict.committed);
-                try std.testing.expectEqual(5, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
-            }
-            var out: [4]ModelOracle.Admission = undefined;
-            const admitted = out[0..3];
-            const progress = try ModelOracle.drain(&storage, .message, admitted, 3);
+            var trial: ModelPlanTrial = .{ .storage = &storage };
+            var contexts: [2]ModelPlanTrial.T.Context = undefined;
+            const inputs = [_]ModelPlanTrial.T.Input{
+                ModelPlanTrial.input(&storage, sessions[0], 1, &contexts[0]),
+                ModelPlanTrial.input(&storage, sessions[1], 2, &contexts[1]),
+            };
+            var answers: [2]ModelPlanTrial.Plan.Answer = @splat(.{ .verdict = .gone });
+            const selected = try trial.apply(&inputs, &answers);
+            try std.testing.expectEqualSlices(usize, &.{2}, trial.widths[0..trial.attempts]);
+            try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, selected.slice());
+            try std.testing.expect(answers[1].verdict == .deferred and answers[1].verdict.deferred == .pressure);
+            try ModelOracle.checkBinding(&storage, answers[0].verdict.committed);
+            try std.testing.expectEqual(5, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
+            var admitted: [3]ModelOracle.Admission = undefined;
+            const progress = try ModelOracle.drain(&storage, .message, &admitted, 3);
             try std.testing.expect(progress.prepared);
             for (admitted) |admission| {
                 const session = &admission.watch.?.session;
@@ -4283,19 +4270,6 @@ pub fn admitUnit(lane: *store_core.Lane, kind: @import("../domain/model_admissio
     return completed.result;
 }
 
-fn loseWarmAdmission(lane: *store_core.Lane, preparation: *model_admission_domain.AdmissionPreparation, width: usize, attempts: *usize) !void {
-    attempts.* += 1;
-    if (attempts.* > 1) return;
-    const T = model_admission_domain.AdmitModel;
-    var picks: [Store.AdmissionUnit.limit]ready_set.Pick = undefined;
-    var contexts: [Store.AdmissionUnit.limit]T.Context = undefined;
-    var inputs: [Store.AdmissionUnit.limit]T.Input = undefined;
-    var answers: [Store.AdmissionUnit.limit]T.Group.Answer = undefined;
-    const cohort = T.Input.cohort(lane, .message, preparation, null, picks[0..width], &inputs, &contexts);
-    try std.testing.expectEqual(width, cohort.len);
-    _ = try @import("../transition.zig").applyGroup(lane, T, cohort, &answers, T.Input.options(cohort, .{}));
-}
-
 fn admitFixture(case: *store_testing.Case, count: usize, comptime state: LaneState, faults: Faults, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4334,21 +4308,8 @@ fn admitFixture(case: *store_testing.Case, count: usize, comptime state: LaneSta
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
         return 0;
     }
-    const replay = case.rerun and state == .warm;
-    const before = if (replay) store_testing.mysqlReconnects(&storage) else 0;
-    if (replay) {
-        var attempts: usize = 0;
-        try storage.queue().write(loseWarmAdmission, storage.testingLane(), .{ mapped.value, count, &attempts });
-        try std.testing.expectEqual(@as(usize, 2), attempts);
-        try std.testing.expect(!storage.testingLane().current());
-        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
-    }
     const admitted = try admitUnit(storage.testingLane(), .message, .{ .admission_timing = faults.admission_timing }, mapped.value, &batch);
     try std.testing.expectEqual(admitted, batch.items().len);
-    if (replay) {
-        try std.testing.expect(store_testing.mysqlReconnects(&storage) > before);
-        try std.testing.expectEqual(@as(usize, 1), admitted);
-    }
     try std.testing.expectEqual(admitted, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
     for (batch.items()) |admission| {
         try ModelOracle.checkBinding(&storage, admission);
@@ -4581,7 +4542,7 @@ test "store.mysql cohort write binds each lane's pending admissions through the 
 
 test "store.mysql registered unit admission keeps only proven Session reservations" {
     if (store_core.compiled_lanes < 2 or Store.AdmissionUnit.limit < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
-    const Case = enum { full, partial, stale, failed, lost };
+    const Case = enum { full, stale, failed, lost };
     for (std.enums.values(Case)) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -4596,7 +4557,6 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
             try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{first.slice()});
             lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
         }
-        if (case == .partial) lane.loss.redo_alone = true;
         if (case == .lost) store_testing.engineOf(lane).mysql.state.testing_drop = .before_commit;
         var wake = try @import("../../DispatchWake.zig").init();
         defer wake.deinit();
@@ -4632,7 +4592,7 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         if (case == .failed) try std.testing.expectError(error.InjectedAttemptCommitFailure, completed.result);
         const expected: usize = switch (case) {
             .full => 2,
-            .partial, .stale => 1,
+            .stale => 1,
             .failed, .lost => 0,
         };
         try std.testing.expectEqual(expected, lane.inbox.protected.count());
@@ -4650,7 +4610,7 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         if (!lost) {
             try std.testing.expectEqual(expected, try completed.result);
             try std.testing.expectEqual(case != .lost and case != .stale, lane.inbox.protected.contains(.{ .session = first_id }));
-            try std.testing.expectEqual(case != .lost and case != .partial, lane.inbox.protected.contains(.{ .session = second_id }));
+            try std.testing.expectEqual(case != .lost, lane.inbox.protected.contains(.{ .session = second_id }));
         }
         for (completed.saved) |answer| try std.testing.expectEqual(!lost, lane.authorized(answer.permit.binding));
     }

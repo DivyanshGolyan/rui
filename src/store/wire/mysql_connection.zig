@@ -1813,7 +1813,7 @@ test "launch password is erased even when MySQL login options are refused" {
     for (connection.send_buffer[0..mysql.send_buffer_min]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 
-test "a COMMIT tail is copied after a sent, lost or dropped batch" {
+test "a COMMIT tail goes out on a sent, lost or dropped batch" {
     const allocator = std.testing.allocator;
     const Loss = enum { none, disconnected, peer_closed };
     const Case = struct {
@@ -1822,7 +1822,6 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
         drop_tail: bool = false,
         sent: []const u8 = "",
         replies: []const u8 = "",
-        copied: []const u8,
     };
     const cases = [_]Case{
         .{
@@ -1830,14 +1829,12 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
             .loss = .none,
             .sent = &([_]u8{ 25, 0, 0, 0, 3 } ++ "SET @a=1;COMMIT;SET @b=2".*),
             .replies = &(okPacket(1, 0, true) ++ okPacket(2, 0, true) ++ okPacket(3, 0, false)),
-            .copied = "SET @b=2",
         },
         .{
             .tail = "",
             .loss = .none,
             .sent = &([_]u8{ 17, 0, 0, 0, 3 } ++ "SET @a=1;COMMIT;".*),
             .replies = &(okPacket(1, 0, true) ++ okPacket(2, 0, false)),
-            .copied = "",
         },
         .{
             .tail = "SET @b=2",
@@ -1845,12 +1842,11 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
             .drop_tail = true,
             .sent = &([_]u8{ 17, 0, 0, 0, 3 } ++ "SET @a=1;COMMIT;".*),
             .replies = &(okPacket(1, 0, true) ++ okPacket(2, 0, false)),
-            .copied = "",
         },
-        .{ .tail = "SET @b=2", .loss = .disconnected, .copied = "SET @b=2" },
-        .{ .tail = "", .loss = .disconnected, .copied = "" },
-        .{ .tail = "SET @b=2", .loss = .peer_closed, .copied = "SET @b=2" },
-        .{ .tail = "", .loss = .peer_closed, .copied = "" },
+        .{ .tail = "SET @b=2", .loss = .disconnected },
+        .{ .tail = "", .loss = .disconnected },
+        .{ .tail = "SET @b=2", .loss = .peer_closed },
+        .{ .tail = "", .loss = .peer_closed },
     };
 
     for (cases) |case| {
@@ -1887,9 +1883,6 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
             } else {
                 std.testing.expectError(error.ConnectionLost, connection.sendBatch()) catch |err| break :drive err;
             }
-            const tail = connection.copyCommitTail(allocator) orelse break :drive error.OutOfMemory;
-            defer allocator.free(tail);
-            std.testing.expectEqualStrings(case.copied, tail) catch |err| break :drive err;
             connection.discardBatch();
             std.testing.expectEqual(0, connection.batchLen()) catch |err| break :drive err;
             if (case.loss == .none) {

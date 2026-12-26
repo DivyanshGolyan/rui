@@ -469,7 +469,7 @@ test "Session list capture and cursor storage stay page bounded as dormant Sessi
                 const key = try std.fmt.bufPrint(&key_buffer, "dormant-key-{d}", .{i});
                 var config = try completeConfiguration(key, "", workspace, "model");
                 const reply = try storage.configure(&config, .{});
-                errdefer std.debug.print("dormant Session {d} (every write run twice: {}): {any}\n", .{ i, case.rerun, reply });
+                errdefer std.debug.print("dormant Session {d}: {any}\n", .{ i, reply });
                 try std.testing.expect(reply == .accepted);
                 if (i == 99 or i == 999) {
                     _ = storage.commit_generation.fetchAdd(if (i == 99) 900 else 100000, .release);

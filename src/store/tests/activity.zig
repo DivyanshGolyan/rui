@@ -1528,7 +1528,7 @@ test "a compaction-only Activity page skips ordinary assistant messages" {
             const small = try measure(engine, 10);
             const large = try measure(engine, 10_000);
             for (std.enums.values(Stats), small, large) |stats, a, b| {
-                std.debug.print("work {t} {t} rerun={} compaction-only {d} -> {d}\n", .{ engine.engine, stats, engine.rerun, a, b });
+                std.debug.print("work {t} {t} compaction-only {d} -> {d}\n", .{ engine.engine, stats, a, b });
                 try std.testing.expect(a > 0);
                 try std.testing.expectEqual(a, b);
             }
@@ -2964,8 +2964,6 @@ test "grouped Activity batch work stays bounded when one publication has many or
                 var storage: Store = undefined;
                 try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                if (engine.rerun) try store_testing.HistoryStats.beforeSeed(&storage);
-                defer if (engine.rerun) store_testing.HistoryStats.restore(&storage);
                 const session = try configureTestSession(&storage, "batch-config");
                 const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
                 const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});

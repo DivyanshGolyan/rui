@@ -6144,28 +6144,6 @@ test "corpus damage distinguishes unavailable Session rows, visitor stops and en
     }
 }
 
-test "only the failed lane's connection can defer fencing or request a rewind" {
-    var storage: Store = undefined;
-    try storage.initKindForTesting(std.testing.io, .sqlite);
-    defer storage.deinitKindForTesting();
-    const state = try std.testing.allocator.create(Mysql.State);
-    defer std.testing.allocator.destroy(state);
-    state.* = .{ .connection = undefined, .login = .{ .address = .unix_socket, .deadline_ms = 1 }, .armed = true, .rerunnable = true, .failure = error.StoreConnectionLost };
-    const other = try std.testing.allocator.create(Lane);
-    defer std.testing.allocator.destroy(other);
-    other.* = .{ .host = &storage, .index = 0, .engine = .{ .mysql = .{ .state = state } }, .syncer = Store.laneSyncer(other, std.testing.io) };
-    const entry: Entry = .{ .lane = other, .trace = .none, .changes = 0 };
-    const lost: EngineFailure!void = error.StoreConnectionLost;
-    try std.testing.expectError(error.StoreConnectionLost, entry.finish(Ordinary.none, lost));
-    try std.testing.expect(!storage.isFenced() and !storage.redoPending());
-    state.armed = false;
-    try std.testing.expectError(error.StoreConnectionLost, entry.finish(Ordinary.none, lost));
-    try std.testing.expect(!storage.isFenced() and storage.redoPending());
-    const local: Entry = .{ .lane = storage.testingLane(), .trace = .none, .changes = 0 };
-    try std.testing.expectError(error.StoreConnectionLost, local.finish(Ordinary.none, lost));
-    try std.testing.expect(storage.isFenced() and !storage.redoPending());
-}
-
 test "the published prefix stops at the oldest unproven lane write" {
     const untouched = [_]Proof{.{ .written = 0, .covered = 0 }};
     const proven_one = [_]Proof{.{ .written = 5, .covered = 5 }};
