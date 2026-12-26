@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "mermaid-labels",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "mermaid-labels",
+        "size": "140x40",
+        "files": {
+          "png": "mermaid-labels@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8febbcd9702147c269db11f687186158ea62fa96",
+        "note": "A Mermaid preview keeps a middle dot, a bullet and a marker for an unavailable character in a readable label",
+        "cells_sha256": "d7dc76b831a9754e4b76ddf2671abbbacd7a1b9110229af103b20a8e1f0638c5"
+      }
+    },
+    {
+      "name": "mermaid-labels",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "mermaid-labels",
+        "size": "46x30",
+        "files": {
+          "png": "mermaid-labels@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8febbcd9702147c269db11f687186158ea62fa96",
+        "note": "A Mermaid preview keeps a middle dot, a bullet and a marker for an unavailable character in a readable label",
+        "cells_sha256": "94b71b7a2a8478bb868f378d78c58bdfb61e69a7a481ee6136f41fb2ed33c433"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
