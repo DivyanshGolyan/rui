@@ -103,7 +103,7 @@ pub fn Pieces(comptime Row: type) type {
             length: u64 = 0,
             resume_state: viewport.Resume = .{},
             scalar_left: u3 = 0,
-            full: bool = false,
+            has_body: bool = false,
             line: Line = .{},
             line_index: u64 = 0,
             first: Line = .{},
@@ -143,10 +143,10 @@ pub fn Pieces(comptime Row: type) type {
             }
 
             pub fn feed(self: *Writer, bytes: []const u8) !void {
-                if (self.full) return;
+                if (self.pieces.count == max_pieces) return;
                 var from: usize = 0;
                 for (bytes, 0..) |byte, index| {
-                    self.resume_state.feed(bytes[index .. index + 1]);
+                    if (self.resume_state.feed(byte) == .text) self.has_body = true;
                     self.track(byte);
                     self.line.add(byte);
                     if (byte == '\n') self.endLine(self.length + (index + 1 - from));
@@ -156,10 +156,9 @@ pub fn Pieces(comptime Row: type) type {
                     if (!self.resume_state.atBoundary() or !(line_end or forced)) continue;
                     try self.write(bytes[from .. index + 1]);
                     from = index + 1;
-                    if (self.pieces.count + 1 == max_pieces) {
+                    if (self.has_body and self.pieces.count + 1 == max_pieces) {
                         try self.write(omitted);
-                        self.full = true;
-                        return;
+                        return self.close();
                     }
                     try self.close();
                     self.owed = self.headNow();
@@ -201,11 +200,16 @@ pub fn Pieces(comptime Row: type) type {
             }
 
             fn close(self: *Writer) !void {
+                if (!self.has_body and self.pieces.count != 0) {
+                    self.length = self.pieces.starts[self.pieces.count];
+                    return;
+                }
                 const body_end = self.length;
                 try self.writeHead();
                 self.pieces.head_bytes[self.pieces.count] = @intCast(self.length - body_end);
                 self.pieces.count += 1;
                 self.pieces.starts[self.pieces.count] = self.length;
+                self.has_body = false;
             }
 
             fn writeHead(self: *Writer) !void {

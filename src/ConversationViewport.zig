@@ -138,29 +138,34 @@ pub const Resume = struct {
 
     pub const escapes_capacity = transcript_style.escapes_capacity;
 
-    pub fn feed(self: *Resume, bytes: []const u8) void {
-        for (bytes) |byte| {
-            if (self.control_length == 0 and byte != 0x1b) {
-                if (self.link == .address) self.address_empty = false;
-                continue;
-            }
-            if (self.control_length == self.control.len) {
-                self.control_length = 0;
-                continue;
-            }
-            self.control[self.control_length] = byte;
-            self.control_length += 1;
-            const code = self.control[0..self.control_length];
-            if (byte == 'm') {
-                _ = transcript_style.applyCode(&self.style, code);
-            } else if (std.mem.eql(u8, code, TerminalText.link_open)) {
-                self.link = self.link.next(.open);
-                self.address_empty = true;
-            } else if (std.mem.eql(u8, code, TerminalText.link_end)) {
-                self.link = self.link.next(.{ .close = .{ .empty = self.address_empty } });
-            } else continue;
-            self.control_length = 0;
+    pub fn feed(self: *Resume, byte: u8) enum { text, control } {
+        if (self.control_length == 0 and byte != 0x1b) {
+            if (self.link != .address) return .text;
+            self.address_empty = false;
+            return .control;
         }
+        if (self.control_length == self.control.len) {
+            self.control_length = 0;
+            return .control;
+        }
+        self.control[self.control_length] = byte;
+        self.control_length += 1;
+        const code = self.control[0..self.control_length];
+        if (byte == 'm') {
+            self.control_length = 0;
+            return switch (transcript_style.applyCode(&self.style, code)) {
+                .table => .text,
+                .none, .user_start, .user_end, .tiles => .control,
+            };
+        }
+        if (std.mem.eql(u8, code, TerminalText.link_open)) {
+            self.link = self.link.next(.open);
+            self.address_empty = true;
+        } else if (std.mem.eql(u8, code, TerminalText.link_end)) {
+            self.link = self.link.next(.{ .close = .{ .empty = self.address_empty } });
+        } else return .control;
+        self.control_length = 0;
+        return .control;
     }
 
     pub fn atBoundary(self: *const Resume) bool {
@@ -1390,7 +1395,7 @@ test "a text cut at any line end and resumed with Resume's escapes styles its re
     var tracker: Resume = .{};
     var cuts: usize = 0;
     for (stream, 0..) |byte, at| {
-        tracker.feed(stream[at .. at + 1]);
+        _ = tracker.feed(byte);
         if (byte != '\n' or !tracker.atBoundary()) continue;
         var buffer: [Resume.escapes_capacity]u8 = undefined;
         var cut: Sized(1024, true) = .{};
