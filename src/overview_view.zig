@@ -5008,6 +5008,10 @@ const Glyphs = struct { prompt: []const u8, dot: []const u8, arrows: []const u8,
 const unicode_glyphs: Glyphs = .{ .prompt = "›", .dot = glyph_set.get(.unicode).dot, .arrows = "↑↓", .sides = "←→", .up = "↑", .down = "↓", .newline = "↵" };
 const ascii_glyphs: Glyphs = .{ .prompt = ">", .dot = glyph_set.get(.ascii).dot, .arrows = "^v", .sides = "<>", .up = "^", .down = "v", .newline = "|" };
 
+pub fn settingsRows(state: *const State) u16 {
+    return if (state.card) 1 else 2;
+}
+
 const Spans = struct {
     arena: Allocator,
     caps: Caps,

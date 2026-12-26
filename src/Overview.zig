@@ -1796,7 +1796,7 @@ fn settingsWidget(self: *Self) vxfw.Widget {
 
 fn drawSettings(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const height = @min(ctx.max.height.?, @as(u16, if (self.state.card) 1 else 2));
+    const height = @min(ctx.max.height.?, view.settingsRows(&self.state));
     const drawn = try self.app_settings_line.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = height }));
     if (height <= drawn.size.height) return drawn;
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
