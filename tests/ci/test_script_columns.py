@@ -37,6 +37,7 @@ class ScriptColumnsTest(unittest.TestCase):
             ("plain.sh", 'sqlite3 "$db" <<SQL\nSELECT size FROM gadget;\nSELECT colour FROM gadget;\nSQL\n', ["gadget.colour"]),
             ("quoted.sh", "sqlite3 db <<'SQL'\nDELETE FROM doohickey;\nSQL\n", ["doohickey"]),
             ("literal.py", """q = "SELECT 'colour',size AS colour FROM gadget\"""", []),
+            ("alias.py", 'q = "SELECT colour.size FROM widget_old JOIN gadget colour ON 1"', []),
             ("temporary.py", 'q = "SELECT * FROM temp.current_rows"', []),
             ("docstring.py", '"""select the colour from the gadget"""', []),
             ("elsewhere.py", 'q = "SELECT w.colour FROM gadget g JOIN widget w"', []),

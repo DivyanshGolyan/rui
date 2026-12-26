@@ -13,6 +13,7 @@ SHARED = re.compile(r"^const (\w+_columns?)\b(.*?)(?=^(?:pub )?const |\Z)", re.M
 ALTER = re.compile(r"ALTER TABLE (\w+) ((?:(?!ALTER TABLE).)*)", re.DOTALL)
 SQL = re.compile(r"\bSELECT\b.*\bFROM\b|\bUPDATE\b.*\bSET\b|\bINSERT INTO\b|\bDELETE FROM\b", re.DOTALL | re.IGNORECASE)
 NOT_READ = re.compile(r"'(?:[^']|'')*'|\bAS\s+\w+", re.IGNORECASE)
+ALIAS = re.compile(r"\b(?:from|join)\s+\S+\s+(?=(?:as\s+)?(\w+))")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)^\s*\2$", re.DOTALL | re.MULTILINE)
 SHELL = re.compile(r'""".*?"""|(?:"(?:[^"\\]|\\.)*"\s*)+|\'[^\']*\'', re.DOTALL)
 
@@ -69,7 +70,7 @@ def reads(sql, tables, columns, gone):
     if not SQL.search(sql):
         return
     sql = NOT_READ.sub(" ", sql).lower()
-    words = set(re.findall(r"\w+", sql))
+    words = set(re.findall(r"\w+", sql)) - set(ALIAS.findall(sql))
     for (table, column), number in columns.items():
         if {table, column} <= words and not any(column in tables.get(word, ()) for word in words - {table}):
             yield column, f"{table}.{column}", number
