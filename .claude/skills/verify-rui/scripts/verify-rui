@@ -920,14 +920,18 @@ SERVABLE_PROVIDERS = ("codex", "openai", "chatgpt")
 LAUNCH_ATTEMPTS = 5
 
 
-def host_status(run):
-    result = run.rui_cmd("host", "status", "--store", run.store, log=False)
-    ready = result.returncode == 0 and "unavailable" not in result.stdout + result.stderr
+def host_reply(result):
     try:
-        body = json.loads(result.stdout) if ready else None
+        body = json.loads(result.stdout)
     except ValueError:
-        body = None
-    return result, ready, body
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def host_status(run, *, timeout=30, log=False):
+    result = run.rui_cmd("host", "status", "--store", run.store, timeout=timeout, log=log)
+    body = host_reply(result)
+    return result, body.get("status") if result.returncode == 0 else None, body
 
 
 def served_providers(body):
@@ -984,7 +988,8 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
             if host.poll() is not None:
                 verdict = f"child exited rc={host.poll()}"
             else:
-                result, ready, body = host_status(run)
+                result, status, body = host_status(run)
+                ready = status == "ready"
                 if ready and not processes.holds_store(run, host.pid):
                     verdict = "another Host serves this Store"
                 elif ready and served_providers(body) != expected:
@@ -1009,21 +1014,55 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
         f"see {run.evidence / 'host-launch.jsonl'}")
 
 
-def stop_host(run, processes=PROCESSES):
-    stopped = [r for r in run.owned() if r["kind"] == "host" and process_start(r["pid"])
-               and process_start(r["pid"])[0] == r["lstart"]]
-    for _ in range(LAUNCH_ATTEMPTS):
-        _, ready, _ = host_status(run)
-        if not ready:
-            return stopped
-        pause = run.rui_cmd("host", "pause", "--store", run.store)
-        if pause.returncode != 0:
-            die(f"host pause failed: {pause.stderr}")
-        deadline = processes.clock() + 15
-        while host_status(run)[1]:
-            if processes.clock() > deadline:
-                die("a Host still serves this Store after host pause")
+def active_hosts(records):
+    return [entry for entry in records if entry["kind"] == "host"
+            and (start := process_start(entry["pid"])) and start[0] == entry["lstart"]]
+
+
+def retire_host(run, *, processes=PROCESSES, timeout=0, wait_for_exit=()):
+    instance = None
+
+    def failure(reason, result):
+        detail = (result.stderr or result.stdout).strip()
+        return {"retirement": "unconfirmed", "instance": instance, "rc": result.returncode,
+                "error": f"{reason}: {detail}"}
+
+    try:
+        observed, status, before = host_status(run, timeout=5, log=True)
+        if status == "ready":
+            instance = before.get("instance")
+            if not isinstance(instance, str) or not instance:
+                return failure("host status did not identify the current Host", observed)
+            pause = run.rui_cmd("host", "pause", "--store", run.store, "--instance", instance)
+            if pause.returncode:
+                return failure("host pause failed", pause)
+            receipt = host_reply(pause)
+            if (receipt.get("instance") != instance or receipt.get("status") != "acknowledged"
+                    or receipt.get("retirement") != "confirmed"):
+                return failure("current Host instance retirement was not confirmed", pause)
+        elif status != "unavailable":
+            return failure("host status left current Host ownership unresolved", observed)
+
+        deadline = processes.clock() + timeout
+        while True:
+            observed, status, _ = host_status(run, timeout=2, log=True)
+            if status == "unavailable" and not active_hosts(wait_for_exit):
+                return {"retirement": "confirmed" if instance else "already-unavailable", "instance": instance, "rc": 0}
+            if processes.clock() >= deadline:
+                return failure("host status did not confirm retirement", observed)
             processes.sleep(0.1)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        return {"retirement": "unconfirmed", "instance": instance, "error": repr(error)}
+
+
+def stop_host(run, processes=PROCESSES):
+    stopped = active_hosts(run.owned())
+    for _ in range(LAUNCH_ATTEMPTS):
+        result = retire_host(run, processes=processes, timeout=15)
+        if "error" in result:
+            die(result["error"])
+        if result["retirement"] == "already-unavailable":
+            return stopped
     die("a Host kept serving this Store after repeated pauses")
 
 
@@ -2065,7 +2104,10 @@ def cmd_cleanup(args, *, verify=verify_child):
 
     def act(what, **facts):
         report["actions"].append({"action": what, **facts})
-        print(what, json.dumps(facts)[:300], file=sys.stderr if "error" in facts else sys.stdout)
+        if "error" in facts:
+            print(what, json.dumps(facts), file=sys.stderr)
+        else:
+            print(what, json.dumps(facts)[:300])
 
     export_status = "skipped"
     if not args.no_export:
@@ -2080,13 +2122,13 @@ def cmd_cleanup(args, *, verify=verify_child):
                 os.kill(int(child), signal.SIGTERM)
                 act("SIGTERM live client of owned terminal", term=meta_path.parent.name, pid=int(child))
             time.sleep(0.5)
-    tmux, pause = {}, {}
+    tmux, host = {}, {"retirement": "skipped"}
     if run.sock.exists():
         tmux = teardown_status(lambda: run.tmux("kill-server", check=False))
         act("tmux kill-server (private socket)", socket=str(run.sock), **tmux)
     if run.store.exists():
-        pause = teardown_status(lambda: run.rui_cmd("host", "pause", "--store", run.store))
-        act("rui host pause", **pause)
+        host = retire_host(run)
+        act("Host retirement", **host)
     deadline = time.monotonic() + 15
     for record in reversed(run.owned()):
         pid = record["pid"]
@@ -2110,14 +2152,15 @@ def cmd_cleanup(args, *, verify=verify_child):
             archive.add(run.store, arcname="store")
         act("archived Store into evidence", path=str(run.evidence / "store-after.tgz"))
     survivors = [r for r in run.owned() if (current := process_start(r["pid"])) and current[0] == r["lstart"]]
-    teardown = "failed" if survivors or "error" in tmux or "error" in pause else "succeeded"
+    teardown = "failed" if survivors or "error" in tmux or "error" in host else "succeeded"
     failed = export_status == "failed" or teardown == "failed"
     if failed:
         act("kept scratch after cleanup failure", path=str(run.scratch))
     elif run.scratch.exists() and str(run.scratch.resolve()).startswith(str(SCRATCH_PARENT.resolve() / "vr.")):
         shutil.rmtree(run.scratch)
         act("removed scratch (synthetic HOME, Store, project, sockets)", path=str(run.scratch))
-    summary = {"export": export_status, "teardown": teardown, "failed": failed, "survivors": survivors,
+    summary = {"export": export_status, "teardown": teardown, "retirement": host["retirement"],
+               "failed": failed, "survivors": survivors,
                "evidence": str(run.evidence), "evidence_files": sum(1 for path in run.evidence.rglob("*") if path.is_file())}
     append_jsonl(run.root / "cleanup.jsonl", {**report, **summary})
     print(json.dumps(summary))
@@ -3262,13 +3305,16 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
             else:
                 frame_host_suspension(run, True)
         elif step["host"] == "pause":
-            frame_command(run.rui_cmd("host", "pause", "--store", run.store), "pause Host")
+            retirement = retire_host(run, processes=processes)
+            if retirement["retirement"] != "confirmed":
+                raise FrameFailure(retirement.get("error", "cannot pause an already unavailable Host"))
         elif step["host"] == "invalid_settings":
             settings = run.store / "host.json"
             settings.write_text("{")
             settings.chmod(0o600)
         elif step["host"] == "serves":
-            _, ready, body = host_status(run)
+            _, status, body = host_status(run)
+            ready = status == "ready"
             served = served_providers(body)
             if not ready or served != set(step["serve"]):
                 raise FrameFailure(f"Host serves {sorted(served) if ready else 'nothing'}, expected {sorted(step['serve'])}")
@@ -3509,27 +3555,12 @@ def frames_index(out, frames, png):
 
 
 def frame_pause_owned_host(run):
-    sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
-    from host_process import wait_for
-    active = [entry for entry in run.owned() if entry["kind"] == "host"
-              and (start := process_start(entry["pid"])) and start[0] == entry["lstart"]]
-    before = json.loads(frame_command(run.rui_cmd("host", "status", "--store", run.store, timeout=5), "observe current Host instance").stdout)
-    instance = before.get("instance")
-    if before["status"] == "ready":
-        paused = json.loads(frame_command(run.rui_cmd("host", "pause", "--store", run.store, "--instance", instance),
-                                          "pause current Host before UID-global Upgrade").stdout)
-        if paused.get("instance") != instance or paused.get("status") != "acknowledged" or paused.get("retirement") != "confirmed":
-            raise FrameFailure("current Host instance retirement was not confirmed; another UID-global Upgrade is unsafe")
-    elif before["status"] != "unavailable":
-        raise FrameFailure("current Host ownership is unresolved; another UID-global Upgrade is unsafe")
-    def retired():
-        status = run.rui_cmd("host", "status", "--store", run.store, timeout=2)
-        return (status.returncode == 0 and json.loads(status.stdout)["status"] == "unavailable"
-                and all(not (start := process_start(entry["pid"])) or start[0] != entry["lstart"] for entry in active))
-    wait_for(retired, "current Host retirement before UID-global Upgrade", timeout=30)
+    active = active_hosts(run.owned())
+    result = retire_host(run, timeout=30, wait_for_exit=active)
+    if "error" in result:
+        raise FrameFailure(f"{result['error']}; another UID-global Upgrade is unsafe")
     append_jsonl(run.evidence / "upgrade-host-lifecycle.jsonl", {"event": "paused", "store": str(run.store),
-                                                              "instance": instance, "retirement": "confirmed" if instance else "already-unavailable",
-                                                              "pids": [entry["pid"] for entry in active]})
+                                                              **result, "pids": [entry["pid"] for entry in active]})
 
 
 @contextlib.contextmanager
