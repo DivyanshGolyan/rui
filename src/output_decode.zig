@@ -508,7 +508,7 @@ const IndexedPlan = struct {
     candidates: [capacity]Candidate = undefined,
     active: usize = 0,
     next_index: u64 = 0,
-    cut_index: ?u64 = null,
+    last_call: enum { whole, cut, discard } = .whole,
     indices: [capacity]u64 = undefined,
     items: [capacity]Item = undefined,
     count: usize = 0,
@@ -560,6 +560,8 @@ const IndexedPlan = struct {
         const entry = normalized.indexed.call;
         const at = std.mem.indexOfScalar(u64, self.indices[0..self.count], entry.index) orelse return error.InvalidProviderIndex;
         if (at < self.group or at > self.opened) return error.InvalidProviderIndex;
+        const disposition = if (at + 1 == self.count) self.last_call else .whole;
+        if (disposition == .discard) return;
         const item = &self.items[at];
         const file = sse.event_data;
         if (at == self.opened) {
@@ -567,7 +569,7 @@ const IndexedPlan = struct {
             item.raw = sse.raw_start;
             try appendFragments(file, sse.events.len, source, normalized);
             item.cursor = file.length;
-            const ending = codecs.indexedCallEnding(item.length, self.cut_index == entry.index);
+            const ending = codecs.indexedCallEnding(item.length, disposition == .cut);
             if (item.length + ending.len > sse.events.len - file.length) return error.EventDataScratchExhausted;
             try file.charge(item.length);
             file.length += item.length;
@@ -585,7 +587,13 @@ const IndexedPlan = struct {
 
     fn boundary(self: *IndexedPlan, sse: *SseEvents, normalized: *const codec_abi.Normalized) !void {
         if (self.planning) {
-            if (normalized.indexed == .length_limit and self.active != 0) self.cut_index = self.candidates[self.active - 1].index;
+            if (self.active != 0 and self.candidates[self.active - 1].overlap) {
+                self.last_call = switch (normalized.indexed) {
+                    .finish => |ending| if (ending == .length_limit) .cut else .whole,
+                    .provider_error => .discard,
+                    else => .whole,
+                };
+            }
             try self.retire(self.active);
             if (normalized.indexed == .provider_error) return error.ReplayProviderFailure;
             return;
@@ -640,7 +648,8 @@ const SseEvents = struct {
                 switch (normalized.indexed) {
                     .invalid => return error.InvalidProviderIndex,
                     .call => |entry| if (plan.planning) try plan.measure(source, entry) else try plan.place(self, source, &normalized),
-                    .none, .length_limit, .provider_error => if (normalized.whole or normalized.len != 0) try plan.boundary(self, &normalized),
+                    .none => if (normalized.whole or normalized.len != 0) try plan.boundary(self, &normalized),
+                    .finish, .provider_error => try plan.boundary(self, &normalized),
                 }
                 if (plan.planning or normalized.indexed == .call) {
                     if (normalized.again) continue;

@@ -748,7 +748,9 @@ fn metaOf(scan: *const Scan) anyerror!Meta {
 fn render(move: Move, stream: *const Stream, tail: *[max_completed_bytes]u8, data: []const u8, out: *codec_abi.Normalized) void {
     out.* = .{ .whole = move.emit.whole(), .discard = move.discard, .again = move.again };
     switch (move.emit) {
-        .nothing => {},
+        .nothing => {
+            if (stream.progress.phase == .finished) out.indexed = .{ .finish = if (stream.progress.finish_reason == .length) .length_limit else .whole };
+        },
         .open => |opening| switch (opening) {
             .text => |range| {
                 out.literal("{\"type\":\"text\",\"text\":\"");
@@ -770,7 +772,6 @@ fn render(move: Move, stream: *const Stream, tail: *[max_completed_bytes]u8, dat
         },
         .close => |ending| out.literal(endingText(ending)),
         .complete => {
-            if (stream.progress.finish_reason == .length) out.indexed = .length_limit;
             var writer: std.Io.Writer = .fixed(tail);
             writeCompleted(stream, &writer) catch unreachable;
             out.literal(writer.buffered());

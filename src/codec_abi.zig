@@ -349,7 +349,7 @@ pub const Indexed = struct {
 };
 
 pub const Normalized = struct {
-    indexed: union(enum) { none, call: Indexed, length_limit, provider_error, invalid } = .none,
+    indexed: union(enum) { none, call: Indexed, finish: Ending, provider_error, invalid } = .none,
     len: u8 = 0,
     items: [max_fragments]Fragment = undefined,
     whole: bool = false,
