@@ -224,7 +224,9 @@ code_bytes: Inline.Bits = @splat(0),
 syntax_bytes: Inline.Bits = @splat(0),
 inline_state: Inline = .{},
 diagrams: ?Diagrams = null,
-mermaid: bool = false,
+source_line: u64 = 0,
+opening_line: u64 = 0,
+preview: enum { full, folded, code } = .full,
 fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
@@ -286,6 +288,7 @@ const Drawn = struct {
 
     pub fn put(self: *Drawn, byte: u8) !void {
         try self.renderer.drawBytes(&.{byte});
+        if (byte == '\n') self.renderer.source_line += 1;
     }
 };
 
@@ -307,7 +310,8 @@ fn drawBytes(self: *Renderer, bytes: []const u8) !void {
                 continue;
             }
         }
-        if (self.line_start and self.prefix_len == 0 and self.fence == null and byte == '|') {
+        if (self.line_start and self.prefix_len == 0 and byte == '|' and (self.fence == null or self.fence.?.quote.depth != 0)) {
+            if (self.fence != null) try self.interruptFence();
             try self.advanceTable(.begin);
             try self.collectTableByte(byte);
             continue;
@@ -317,14 +321,20 @@ fn drawBytes(self: *Renderer, bytes: []const u8) !void {
 }
 
 fn markdownByte(self: *Renderer, byte: u8) !void {
-    if (self.fence != null) return self.fencedByte(byte);
+    if (self.fence) |fence| {
+        if (!self.line_start or fence.quote.depth == 0) return self.fencedByte(byte);
+    }
     if (self.line_start) {
         if (byte != '\n') {
             self.prefix[self.prefix_len] = byte;
             self.prefix_len += 1;
             if (Block.holdPrefix(self.prefix[0..self.prefix_len])) return;
-            return self.flushPrefix(.held);
         }
+        if (self.fence != null and try self.continueFence()) {
+            if (byte == '\n') try self.fencedByte(byte);
+            return;
+        }
+        if (byte != '\n') return self.flushPrefix(.held);
         try self.flushPrefix(.line_end);
     }
     if (self.block.retainedLength() != 0) {
@@ -396,6 +406,7 @@ fn releaseParagraph(self: *Renderer, length: u16, heading: bool) !void {
 }
 
 pub fn previewSource(self: *Renderer, bytes: []const u8, visible_bytes: usize) void {
+    if (self.destination == .viewport) self.preview = .folded;
     if (self.commands) |commands| {
         commands.preview = true;
         commands.scan(bytes, visible_bytes);
@@ -407,13 +418,17 @@ pub fn finish(self: *Renderer) !void {
     if (self.commands) |commands| commands.finish();
     try self.citations.finish(&drawn);
     if (self.table_progress == .fallback) try self.endTableFallback();
-    if (self.fence_literal and self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
     if (self.table_len != 0) try self.flushTable();
-    if (self.line_start and self.prefix_len != 0) try self.flushPrefix(.eof);
-    if (self.fence != null and !self.fence_literal) {
-        if (self.fence_closer.matches(self.fence.?)) {
-            try self.renderFenceBody();
-        } else try self.literalBlock(self.held[0..self.fence_len]);
+    if (self.line_start and self.prefix_len != 0 and (self.fence == null or !try self.continueFence())) {
+        if (self.preview == .folded and Fence.open(self.prefix[0..self.prefix_len]) != null) {
+            try self.markdownByte('\n');
+        } else try self.flushPrefix(.eof);
+    }
+    if (self.fence) |fence| {
+        const closed = self.fence_closer.matches(fence);
+        if (!self.fence_literal and (closed or self.preview == .folded)) {
+            try self.renderFenceBody(if (closed) self.fence_line_start else self.fence_len);
+        } else try self.interruptFence();
     }
     try self.releaseParagraph(self.block.release(.boundary), false);
     try self.endProseLine();
@@ -422,11 +437,14 @@ pub fn finish(self: *Renderer) !void {
 
 fn flushPrefix(self: *Renderer, end: Block.End) !void {
     self.line_start = false;
-    const prefix = self.prefix[0..self.prefix_len];
+    const raw = self.prefix[0..self.prefix_len];
     self.prefix_len = 0;
-    const kind = self.block.classify(prefix, end);
+    const line = self.block.classify(raw, end);
+    const kind = line.kind;
+    const prefix = raw[line.quote.offset..];
     if (kind == .paragraph) return self.appendParagraph(prefix);
     try self.releaseParagraph(self.block.release(.boundary), kind == .setext);
+    if (kind != .fence) try self.quoteLeaders(raw, line.quote);
     switch (kind) {
         .paragraph => unreachable,
         .setext => {},
@@ -453,16 +471,18 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
             try self.sourceSlice(prefix[marker.end + 1 ..]);
         },
         .fence => |fence| {
-            self.skipSource(prefix);
-            @memcpy(self.held[0..prefix.len], prefix);
-            self.fence_len = @intCast(prefix.len);
+            self.skipSource(raw);
+            @memcpy(self.held[0..raw.len], raw);
+            self.fence_len = @intCast(raw.len);
             self.fence = fence;
-            if (self.diagrams != null and self.destination == .viewport and end == .line_end) {
-                var words = std.mem.tokenizeAny(u8, prefix[@as(usize, fence.indent) + fence.run ..], &std.ascii.whitespace);
-                self.mermaid = std.ascii.eqlIgnoreCase(words.next() orelse "", "mermaid");
-            }
+            self.opening_line = self.source_line;
         },
     }
+}
+
+fn quoteLeaders(self: *Renderer, raw: []const u8, quote: Block.Quote) !void {
+    if (self.destination == .terminal) return self.safeSlice(raw[0..quote.offset]);
+    for (0..quote.depth) |_| try self.out.writeAll(TerminalText.quote_leader);
 }
 
 pub const LastCode = struct {
@@ -473,7 +493,10 @@ pub const LastCode = struct {
     offset: u64 = 0,
     line_start: u64 = 0,
     citations: citation_marker.Filter = .{ .drop_printable = true },
-    active: ?struct { body: u64, fence: Fence, closer: Fence.Closer = .{} } = null,
+    wanted: ?u64 = null,
+    quote_depth: u8 = 0,
+    source_line: u64 = 0,
+    active: ?struct { body: u64, line: u64, fence: Fence, closer: Fence.Closer = .{} } = null,
     last: ?Range = null,
 
     pub fn feed(self: *LastCode, bytes: []const u8) void {
@@ -487,12 +510,21 @@ pub const LastCode = struct {
         if (byte == '\n') {
             self.endLine(true);
             self.line_start = self.offset;
+            self.source_line += 1;
             self.line_len = 0;
-        } else if (self.active) |*active| {
-            active.closer.push(active.fence, byte);
         } else if (self.line_len < prefix_limit) {
             self.line[self.line_len] = byte;
             self.line_len += 1;
+            if (self.line_len == prefix_limit) self.startLine();
+        } else if (self.active) |*active| active.closer.push(active.fence, byte);
+    }
+
+    fn startLine(self: *LastCode) void {
+        if (self.active) |*active| {
+            active.closer = Fence.Closer.start(active.fence, self.line[0..self.line_len]) orelse {
+                self.active = null;
+                return;
+            };
         }
     }
 
@@ -503,20 +535,44 @@ pub const LastCode = struct {
     }
 
     fn endLine(self: *LastCode, opens: bool) void {
-        if (self.active) |*active| {
-            if (active.closer.matches(active.fence)) {
+        if (self.line_len < prefix_limit) self.startLine();
+        if (self.active) |active| {
+            if (!active.closer.matches(active.fence)) return;
+            if (self.wanted == null or self.wanted.? == active.line) {
                 self.last = .{ .start = active.body, .length = (self.line_start - active.body) -| 1 };
-                self.active = null;
-            } else active.closer = .{};
+                self.quote_depth = active.fence.quote.depth;
+            }
+            self.active = null;
         } else if (opens) {
-            if (Fence.open(self.line[0..self.line_len])) |fence| self.active = .{ .fence = fence, .body = self.offset };
+            if (Fence.open(self.line[0..self.line_len])) |fence| {
+                self.active = .{ .fence = fence, .body = self.offset, .line = self.source_line };
+            }
         }
     }
 };
 
-fn fencedByte(self: *Renderer, byte: u8) !void {
+fn continueFence(self: *Renderer) !bool {
+    const line = self.prefix[0..self.prefix_len];
+    self.fence_closer = Fence.Closer.start(self.fence.?, line) orelse {
+        try self.interruptFence();
+        return false;
+    };
+    self.prefix_len = 0;
+    for (line) |byte| try self.keepFenceByte(byte);
+    self.line_start = false;
+    return true;
+}
+
+fn interruptFence(self: *Renderer) !void {
+    if (self.fence_literal) {
+        if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
+    } else try self.literalBlock(self.held[0..self.fence_len]);
+    self.fence_literal = false;
+    self.fence = null;
+}
+
+fn keepFenceByte(self: *Renderer, byte: u8) !void {
     self.skipSource(&.{byte});
-    const fence = self.fence.?;
     if (!self.fence_literal and self.fence_len == fence_limit) {
         if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
         try self.literalBlock(self.held[0..self.fence_len]);
@@ -528,30 +584,79 @@ fn fencedByte(self: *Renderer, byte: u8) !void {
         self.held[self.fence_len] = byte;
         self.fence_len += 1;
     }
-    if (byte != '\n') {
+}
+
+fn fencedByte(self: *Renderer, byte: u8) !void {
+    try self.keepFenceByte(byte);
+    const fence = self.fence.?;
+    self.line_start = byte == '\n';
+    if (!self.line_start) {
         self.fence_closer.push(fence, byte);
         return;
     }
     if (self.fence_closer.matches(fence)) {
         if (self.fence_literal) {
-            if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
-        } else try self.renderFenceBody();
-        self.fence = null;
-        self.mermaid = false;
-        self.fence_literal = false;
+            try self.interruptFence();
+        } else {
+            try self.renderFenceBody(self.fence_line_start);
+            self.fence = null;
+        }
     }
     self.fence_closer = .{};
     self.fence_line_start = self.fence_len;
 }
 
-fn renderFenceBody(self: *Renderer) !void {
-    const body = self.held[self.fence_body_start..self.fence_line_start];
-    if (self.mermaid and body.len != 0) {
+fn renderFenceBody(self: *Renderer, end: usize) !void {
+    const fence = self.fence.?;
+    const opening = self.held[0 .. self.fence_body_start - 1];
+    const language = fence.language(opening);
+    const body = stripFenceQuotes(self.held[self.fence_body_start..end], fence.quote.depth);
+    const viewport = self.destination == .viewport;
+    const capture = self.diagrams != null and viewport and self.preview == .full and body.len != 0 and std.ascii.eqlIgnoreCase(language, "mermaid");
+    if (capture) {
         try self.out.flush();
         const diagrams = self.diagrams.?;
         diagrams.capture(diagrams.context, body);
     }
-    try self.codeBlock(body, self.fence.?.indent);
+    if (viewport) {
+        try self.out.writeAll(TerminalText.full_width_on);
+        if (!capture) {
+            try self.quoteLeaders(opening, fence.quote);
+            if (self.preview == .folded) self.preview = .code;
+            try (TerminalText.CodeHeader{ .language = language, .line = if (self.preview == .full) self.opening_line else null }).write(self.out);
+        }
+    }
+    const zig = viewport and std.ascii.eqlIgnoreCase(language, "zig");
+    var start: usize = 0;
+    while (start < body.len) {
+        const stop = std.mem.indexOfScalarPos(u8, body, start, '\n') orelse body.len;
+        const line = body[start..stop];
+        const content = line[@min(fence.indent, Fence.indentLength(line))..];
+        try self.quoteLeaders(opening, fence.quote);
+        if (viewport) try self.out.writeAll(Tone.plain.code()) else try self.safeSlice("  ");
+        if (zig) try self.zigLine(content) else try self.safeSlice(content);
+        try self.safe('\n');
+        try self.terminal_text.finish(self.out);
+        if (viewport) try self.out.writeAll("\x1b[0m");
+        start = stop + 1;
+    }
+    if (viewport) try self.out.writeAll(TerminalText.full_width_off);
+    self.line_start = true;
+}
+
+fn stripFenceQuotes(body: []u8, depth: u8) []u8 {
+    if (depth == 0) return body;
+    var start: usize = 0;
+    var written: usize = 0;
+    while (start < body.len) {
+        const end = if (std.mem.indexOfScalarPos(u8, body, start, '\n')) |at| at + 1 else body.len;
+        const line = body[start..end];
+        const content = line[Block.Quote.strip(line, depth).?..];
+        std.mem.copyForwards(u8, body[written..][0..content.len], content);
+        written += content.len;
+        start = end;
+    }
+    return body[0..written];
 }
 
 fn collectTableByte(self: *Renderer, byte: u8) !void {
@@ -833,20 +938,43 @@ const CellWidth = struct {
     }
 };
 
-fn codeBlock(self: *Renderer, bytes: []const u8, indent: u2) !void {
-    const band = self.destination == .viewport and self.colour;
-    if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
-    var start: usize = 0;
-    while (start < bytes.len) {
-        const end = if (std.mem.indexOfScalarPos(u8, bytes, start, '\n')) |at| at + 1 else bytes.len;
-        if (band) try self.out.writeAll("\x1b[40m") else if (self.destination == .viewport) try self.out.writeAll(TerminalText.gutter) else try self.safeSlice("  ");
-        const line = bytes[start..end];
-        try self.literalBlock(line[@min(indent, Fence.indentLength(line))..]);
-        try self.terminal_text.finish(self.out);
-        if (band) try self.out.writeAll("\x1b[0m");
-        start = end;
+const Tone = TerminalText.CodeTone;
+
+fn zigLine(self: *Renderer, line: []const u8) !void {
+    var storage: [fence_limit:0]u8 = undefined;
+    @memcpy(storage[0..line.len], line);
+    storage[line.len] = 0;
+    var tokens = std.zig.Tokenizer.init(storage[0..line.len :0]);
+    var offset: usize = 0;
+    var tone = Tone.plain;
+    while (true) {
+        const token = tokens.next();
+        const gap = line[offset..token.loc.start];
+        if (std.mem.indexOf(u8, gap, "//")) |comment| {
+            try self.codePart(&tone, .plain, gap[0..comment]);
+            return self.codePart(&tone, .comment, line[offset + comment ..]);
+        }
+        try self.codePart(&tone, .plain, gap);
+        const next: Tone = switch (token.tag) {
+            .eof, .invalid => return self.codePart(&tone, .plain, line[token.loc.start..]),
+            .doc_comment, .container_doc_comment => .comment,
+            .string_literal, .multiline_string_literal_line, .char_literal, .number_literal => .literal,
+            .builtin => .keyword,
+            else => if (std.mem.startsWith(u8, @tagName(token.tag), "keyword_")) .keyword else .plain,
+        };
+        try self.codePart(&tone, next, line[token.loc.start..token.loc.end]);
+        offset = token.loc.end;
     }
-    if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
+}
+
+fn codePart(self: *Renderer, tone: *Tone, next: Tone, bytes: []const u8) !void {
+    if (bytes.len == 0) return;
+    if (tone.* != next) {
+        try self.terminal_text.finish(self.out);
+        try self.out.writeAll(next.code());
+        tone.* = next;
+    }
+    try self.safeSlice(bytes);
 }
 
 fn literalBlock(self: *Renderer, bytes: []const u8) !void {
@@ -1452,16 +1580,20 @@ fn transition(self: *Renderer, requested: Style) !void {
     var previous = self.active_style;
     var next = requested;
     if (!self.colour) {
-        previous.code = false;
+        if (self.destination != .viewport) {
+            previous.code = false;
+            next.code = false;
+        }
         previous.quiet = false;
-        next.code = false;
         next.quiet = false;
     }
     if (!std.meta.eql(previous, Style{})) try self.out.writeAll("\x1b[0m");
     if (next.bold) try self.out.writeAll("\x1b[1m");
     if (next.italic) try self.out.writeAll("\x1b[3m");
     if (next.underline) try self.out.writeAll("\x1b[4m");
-    if (next.code) try self.out.writeAll("\x1b[94m") else if (next.quiet) try self.out.writeAll("\x1b[90m");
+    if (next.code) {
+        try self.out.writeAll(if (self.destination == .viewport) TerminalText.inline_code else "\x1b[94m");
+    } else if (next.quiet) try self.out.writeAll("\x1b[90m");
     self.active_style = requested;
 }
 
@@ -1628,15 +1760,59 @@ test "bounded ordered list prefixes keep their indentation and marker when rende
     }
 }
 
+fn headerBytes(comptime line: ?u64, comptime language: []const u8) []const u8 {
+    comptime {
+        var storage: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&storage);
+        (TerminalText.CodeHeader{ .line = line, .language = language }).write(&writer) catch unreachable;
+        const header = storage[0..writer.end].*;
+        return &header;
+    }
+}
+
+test "nested quote rails surround links, blank lines and the chosen fence at every split" {
+    const rail = TerminalText.quote_leader;
+    const pair = rail ++ rail;
+    const body = "> # Outer\n>\n> > [docs](/x) `x`\n> > ```zig extra\n>>   return x > 0; // ok\n> >\n> > > 雪\t\x1b\n> > ```\n" ++
+        "\\> escaped\n~~~other\n> return 4;\n~~~";
+    const plain = comptime Tone.plain.code();
+    const end = "\n\x1b[0m";
+    const expected = comptime rail ++ "\x1b[1mOuter\x1b[0m\n" ++ rail ++ "\n" ++ pair ++ linked("file:///x", "docs") ++
+        " " ++ TerminalText.inline_code ++ "x\x1b[0m\n" ++ TerminalText.full_width_on ++ pair ++ headerBytes(3, "zig") ++
+        pair ++ plain ++ "  " ++ Tone.keyword.code() ++ "return" ++ plain ++ " x > " ++ Tone.literal.code() ++ "0" ++ plain ++ "; " ++ Tone.comment.code() ++ "// ok" ++ end ++
+        pair ++ plain ++ end ++ pair ++ plain ++ "> 雪\t\\x1b" ++ end ++ TerminalText.full_width_off ++
+        "\\> escaped\n" ++ TerminalText.full_width_on ++ headerBytes(9, "other") ++ plain ++ "> return 4;" ++ end ++ TerminalText.full_width_off;
+    try expectRendered(body, expected);
+    try expectCited(.{ .viewport = .unicode }, true, "【0†source】" ++ body, expected);
+}
+
+test "an interrupted or oversized quoted fence stays literal and releases the next block" {
+    const broken = "> > ```zig\n> > \x1b\n";
+    const literal = "> > ```zig\n> > \\x1b\n";
+    try expectRendered(broken, literal);
+    try expectRendered(broken ++ "> # Outside", literal ++ TerminalText.quote_leader ++ "\x1b[1mOutside\x1b[0m");
+    try expectRendered(broken ++ "```\nok\n```", comptime literal ++ TerminalText.full_width_on ++ headerBytes(2, "") ++ Tone.plain.code() ++ "ok\n\x1b[0m" ++ TerminalText.full_width_off);
+    const large = "> ~~~\n> " ++ @as([fence_limit]u8, @splat('x')) ++ "\n> ~~~\n";
+    try expectRendered(large ++ "# Outside", TerminalText.full_width_on ++ large ++ TerminalText.full_width_off ++ "\x1b[1mOutside\x1b[0m");
+}
+
+test "Zig token colors preserve gaps, comments and malformed bytes without exposing terminal controls" {
+    const input = "```Zig\nconst x = \"//\";\n/// docs\n\t\x00\x1b e\u{301} 雪\n```";
+    const expected = comptime TerminalText.full_width_on ++ headerBytes(0, "Zig") ++ Tone.plain.code() ++ Tone.keyword.code() ++ "const" ++
+        Tone.plain.code() ++ " x = " ++ Tone.literal.code() ++ "\"//\"" ++ Tone.plain.code() ++ ";\n\x1b[0m" ++
+        Tone.plain.code() ++ Tone.comment.code() ++ "/// docs\n\x1b[0m" ++ Tone.plain.code() ++ "\t\\x00\\x1b e\u{301} 雪\n\x1b[0m" ++ TerminalText.full_width_off;
+    try expectRendered(input, expected);
+}
+
 test "top-level fence display deindents complete blocks and replays incomplete or overlong input" {
-    const code_on = TerminalText.full_width_on ++ "\x1b[40m";
+    const code_on = comptime TerminalText.full_width_on ++ headerBytes(0, "sh") ++ Tone.plain.code();
     const code_off = "\x1b[0m" ++ TerminalText.full_width_off;
-    const row_break = "\x1b[0m\x1b[40m";
+    const row_break = comptime "\x1b[0m" ++ Tone.plain.code();
     const cases = [_]struct { []const u8, []const u8 }{
-        .{ "   ```sh extra-info\n    echo `hello`\n   ```  \t\n`inline`\n", code_on ++ " echo `hello`\n" ++ code_off ++ "\x1b[94minline\x1b[0m\n" },
+        .{ "   ```sh extra-info\n    echo `hello`\n   ```  \t\n`inline`\n", code_on ++ " echo `hello`\n" ++ code_off ++ TerminalText.inline_code ++ "inline\x1b[0m\n" },
         .{ "   ```sh\n  echo hi\n   ```", code_on ++ "echo hi\n" ++ code_off },
-        .{ "~~~~ example `quoted`\n~~~\n````\n    ~~~~\n~~~~ trailing\n ~~~~~ \t", code_on ++ "~~~\n" ++ row_break ++ "````\n" ++ row_break ++ "    ~~~~\n" ++ row_break ++ "~~~~ trailing\n" ++ code_off },
-        .{ "````\nx\n```\n`````\n", code_on ++ "x\n" ++ row_break ++ "```\n" ++ code_off },
+        .{ "~~~~ example `quoted`\n~~~\n````\n    ~~~~\n~~~~ trailing\n ~~~~~ \t", comptime TerminalText.full_width_on ++ headerBytes(0, "example") ++ Tone.plain.code() ++ "~~~\n" ++ row_break ++ "````\n" ++ row_break ++ "    ~~~~\n" ++ row_break ++ "~~~~ trailing\n" ++ code_off },
+        .{ "````\nx\n```\n`````\n", comptime TerminalText.full_width_on ++ headerBytes(0, "") ++ Tone.plain.code() ++ "x\n" ++ row_break ++ "```\n" ++ code_off },
         .{ "```bad `info`\n# Next\n", "```bad `info`\n\x1b[1mNext\x1b[0m\n" },
         .{ "    ~~~bad indent\n# Next\n", "    ~~~bad indent\n\x1b[1mNext\x1b[0m\n" },
         .{ "```\r\nx\r\n```\r\n# Next\n", "```\\x0d\nx\\x0d\n```\\x0d\n\x1b[1mNext\x1b[0m\n" },
@@ -1644,7 +1820,7 @@ test "top-level fence display deindents complete blocks and replays incomplete o
         .{ "~~~ pending\n# Literal\n", "~~~ pending\n# Literal\n" },
         .{ "~~~", "~~~" },
         .{ "", "" },
-        .{ "```\n```\n", TerminalText.full_width_on ++ TerminalText.full_width_off },
+        .{ "```\n```\n", comptime TerminalText.full_width_on ++ headerBytes(0, "") ++ TerminalText.full_width_off },
     };
     for (cases) |case| try expectRendered(case[0], case[1]);
     try expectSplitRendering("```\n```\n", "");
@@ -1660,7 +1836,7 @@ test "top-level fence display deindents complete blocks and replays incomplete o
     const prefix_fill: [125]u8 = @splat('i');
     const short = "```" ++ prefix_fill[0..124].*;
     const long = "```" ++ prefix_fill;
-    try expectRendered(short ++ "\nx\n```\n# next\n", code_on ++ "x\n" ++ code_off ++ "\x1b[1mnext\x1b[0m\n");
+    try expectRendered(short ++ "\nx\n```\n# next\n", comptime TerminalText.full_width_on ++ headerBytes(0, "code") ++ Tone.plain.code() ++ "x\n" ++ code_off ++ "\x1b[1mnext\x1b[0m\n");
     try expectRendered(long ++ "\n# next\n", long ++ "\n\x1b[1mnext\x1b[0m\n");
     try expectSplitRendering(long ++ "\n", long ++ "\n");
 
@@ -1766,6 +1942,25 @@ test "the last code block is the last complete fenced block" {
             } else try std.testing.expect(found == null);
         }
     }
+}
+
+test "chosen and latest fences use opening source lines and original quoted byte ranges" {
+    const first = "> >   return x > 0;\n>>\n> > > literal【0†source】";
+    const source = "\n> > ~~~zig【0†source】\n" ++ first ++ "\n> > " ++ @as([300]u8, @splat('~')) ++
+        "\n> ```broken\n> interrupted\n```text\n> unquoted\n```";
+    for ([_]struct { ?u64, ?[]const u8, u8 }{
+        .{ 1, first, 2 }, .{ 2, null, 0 }, .{ 6, null, 0 }, .{ 8, "> unquoted", 0 }, .{ null, "> unquoted", 0 },
+    }) |case| for (0..source.len + 1) |split| {
+        var code: LastCode = .{ .wanted = case[0] };
+        code.feed(source[0..split]);
+        code.feed(source[split..]);
+        const result = code.finish();
+        try std.testing.expectEqual(case[2], code.quote_depth);
+        if (case[1]) |expected| {
+            const range = result orelse return error.MissingCode;
+            try std.testing.expectEqualStrings(expected, source[range.start..][0..range.length]);
+        } else try std.testing.expectEqual(null, result);
+    };
 }
 
 fn expectRendered(input: []const u8, expected: []const u8) !void {
@@ -1974,7 +2169,7 @@ test "content_link_render SUI-26 link targets and labels" {
     {
         try expectRendered("See [github.com](https://github.com/a/b).", "See " ++ comptime linked("https://github.com/a/b", "github.com") ++ ".");
         try expectRendered("Zig 0.17 ([ziglang.org](https://ziglang.org/download/))\n", "Zig 0.17 (" ++ comptime linked("https://ziglang.org/download/", "ziglang.org") ++ ")\n");
-        try expectRendered("[`main.zig`](https://x.dev/m) and [*a* b](http://y.dev/(1))", TerminalText.link_open ++ "https://x.dev/m" ++ TerminalText.link_end ++ "\x1b[4m\x1b[0m\x1b[4m\x1b[94mmain.zig\x1b[0m\x1b[4m\x1b[0m" ++ TerminalText.link_close ++ " and " ++
+        try expectRendered("[`main.zig`](https://x.dev/m) and [*a* b](http://y.dev/(1))", TerminalText.link_open ++ "https://x.dev/m" ++ TerminalText.link_end ++ "\x1b[4m\x1b[0m\x1b[4m" ++ TerminalText.inline_code ++ "main.zig\x1b[0m\x1b[4m\x1b[0m" ++ TerminalText.link_close ++ " and " ++
             TerminalText.link_open ++ "http://y.dev/(1)" ++ TerminalText.link_end ++ "\x1b[4m\x1b[0m\x1b[3m\x1b[4ma\x1b[0m\x1b[4m b\x1b[0m" ++ TerminalText.link_close);
         try expectRendered("# [Rui](https://r.dev)\n", "\x1b[1m" ++ TerminalText.link_open ++ "https://r.dev" ++ TerminalText.link_end ++ "\x1b[0m\x1b[1m\x1b[4mRui\x1b[0m\x1b[1m" ++ TerminalText.link_close ++ "\x1b[0m\n");
     }
@@ -2004,7 +2199,7 @@ test "content_link_render SUI-26 link targets and labels" {
         }
         try expectRendered("[a](./b) [c](https://d.dev)", "[a](./b) " ++ comptime linked("https://d.dev", "c"));
         try expectRendered("[a](https://x\x1b)", "[a](" ++ comptime linked("https://x", "https://x") ++ "\\x1b)");
-        try expectRendered("`https://x.dev` ok", "\x1b[94mhttps://x.dev\x1b[0m ok");
+        try expectRendered("`https://x.dev` ok", TerminalText.inline_code ++ "https://x.dev\x1b[0m ok");
         try expectRendered("[a](https://x\nnext", "[a](" ++ comptime linked("https://x", "https://x") ++ "\nnext");
     }
     {
@@ -2044,7 +2239,7 @@ test "content_link_render SUI-26 link targets and labels" {
             "\\/tmp/a \\~/a",
         }) |input| try expectRenderedHome(input, input, "/home/test");
         try expectRenderedHome("~user/a;/tmp/b //host/~/b /tmp/ok;", "~user/a;/tmp/b //host/~/b " ++ comptime linked("file:///tmp/ok", "/tmp/ok") ++ ";", "/home/test");
-        try expectRenderedHome("`~/a` *~/b* **/tmp/c**\n```\n/tmp/d ~/e\n```\n", "\x1b[94m~/a\x1b[0m \x1b[3m~/b\x1b[0m \x1b[1m/tmp/c\x1b[0m\n" ++ TerminalText.full_width_on ++ "\x1b[40m/tmp/d ~/e\n\x1b[0m" ++ TerminalText.full_width_off, "/home/test");
+        try expectRenderedHome("`~/a` *~/b* **/tmp/c**\n```\n/tmp/d ~/e\n```\n", TerminalText.inline_code ++ "~/a\x1b[0m \x1b[3m~/b\x1b[0m \x1b[1m/tmp/c\x1b[0m\n" ++ comptime TerminalText.full_width_on ++ headerBytes(1, "") ++ Tone.plain.code() ++ "/tmp/d ~/e\n\x1b[0m" ++ TerminalText.full_width_off, "/home/test");
         try expectRendered("[a](https://x y)", "[a](" ++ comptime linked("https://x", "https://x") ++ " y)");
     }
     {
@@ -2136,7 +2331,7 @@ test "content_link_render emphasis preserves validated links and restores the su
         };
         try expectRendered(marker ++ "[x](https://x.y) ok" ++ marker ++ ".", style ++ TerminalText.link_open ++ "https://x.y" ++ TerminalText.link_end ++ reset ++ style ++ "\x1b[4mx" ++ reset ++ style ++ TerminalText.link_close ++ " ok" ++ reset ++ ".");
     }
-    try expectRendered("**`[x](/a)` [y](bad)**", "\x1b[1m\x1b[0m\x1b[1m\x1b[94m[x](/a)\x1b[0m\x1b[1m [y](bad)\x1b[0m");
+    try expectRendered("**`[x](/a)` [y](bad)**", "\x1b[1m\x1b[0m\x1b[1m" ++ TerminalText.inline_code ++ "[x](/a)\x1b[0m\x1b[1m [y](bad)\x1b[0m");
 }
 
 test "content_link_render emphasized images, autolinks and escaped brackets obey label boundaries" {
@@ -2279,7 +2474,7 @@ test "content_link_render balanced quotes preserve exact local bytes" {
 
 test "content_link_render delimiter ownership keeps markers in targets" {
     try expectRendered("**\\[x](**)", "\x1b[1m\\[x](\x1b[0m)");
-    try expectRendered("**`[x](`**)", "\x1b[1m\x1b[0m\x1b[1m\x1b[94m[x](\x1b[0m\x1b[1m\x1b[0m)");
+    try expectRendered("**`[x](`**)", "\x1b[1m\x1b[0m\x1b[1m" ++ TerminalText.inline_code ++ "[x](\x1b[0m\x1b[1m\x1b[0m)");
     try expectRendered("**\\\\[x](/a**b)**", "\x1b[1m\\\\" ++ TerminalText.link_open ++ "file:///a%2A%2Ab" ++ TerminalText.link_end ++ "\x1b[0m\x1b[1m\x1b[4mx\x1b[0m\x1b[1m" ++ TerminalText.link_close ++ "\x1b[0m");
     try expectRendered("**[x](bad** after", "\x1b[1m[x](bad\x1b[0m after");
     try expectRendered("*[x](https://x.y/a*b)*", "\x1b[3m" ++ TerminalText.link_open ++ "https://x.y/a*b" ++ TerminalText.link_end ++ "\x1b[0m\x1b[3m\x1b[4mx\x1b[0m\x1b[3m" ++ TerminalText.link_close ++ "\x1b[0m");
@@ -2301,7 +2496,7 @@ test "content_link_render labels own matching emphasis, escaped markers and code
             const end = " c](https://x.y) tail" ++ marker;
             try expectRendered(start ++ marker ++ "b" ++ marker ++ end, prefix ++ "a b c" ++ suffix ++ " tail" ++ reset);
             const label_style = if (linked_label) style ++ "\x1b[4m" else style;
-            try expectRendered(start ++ "`" ++ marker ++ "]`" ++ end, prefix ++ "a " ++ reset ++ label_style ++ "\x1b[94m" ++ marker ++ "]" ++ reset ++ label_style ++ " c" ++ suffix ++ " tail" ++ reset);
+            try expectRendered(start ++ "`" ++ marker ++ "]`" ++ end, prefix ++ "a " ++ reset ++ label_style ++ TerminalText.inline_code ++ marker ++ "]" ++ reset ++ label_style ++ " c" ++ suffix ++ " tail" ++ reset);
             try expectRendered(start ++ "\\" ++ marker[0..1] ++ end, prefix ++ "a \\" ++ marker[0..1] ++ " c" ++ suffix ++ " tail" ++ reset);
             inline for (.{ "", "]" }) |closer| {
                 const label = opener ++ "bad" ++ closer;
@@ -2327,7 +2522,7 @@ test "content_link_render both destination forms own internal emphasis markers" 
         inline for (.{ "<https://x.y/a", "[x](https://x.y/a" }) |prefix| {
             const tail = if (prefix[0] == '<') ">" else ")";
             try expectRendered(marker ++ "\\" ++ prefix ++ marker ++ tail, style ++ "\\" ++ prefix ++ reset ++ tail);
-            try expectRendered(marker ++ "`" ++ prefix ++ "`" ++ marker ++ tail, style ++ reset ++ style ++ "\x1b[94m" ++ prefix ++ reset ++ style ++ reset ++ tail);
+            try expectRendered(marker ++ "`" ++ prefix ++ "`" ++ marker ++ tail, style ++ reset ++ style ++ TerminalText.inline_code ++ prefix ++ reset ++ style ++ reset ++ tail);
         }
     }
 }
@@ -2597,11 +2792,11 @@ test "code foreground and complete fenced rows distinguish only links by underli
         var shown = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer shown.deinit();
         try visible(output.written(), &shown.writer);
-        try std.testing.expectEqualStrings(if (colour) "name bold soft link\nabc defghijklmnop\n\nz\nafter\n" else "name bold soft link\n  abc defghijklmnop\n  \n  z\nafter\n", shown.written());
+        try std.testing.expectEqualStrings("name bold soft link\n\nabc defghijklmnop\n\nz\nafter\n", shown.written());
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), "\x1b[4m"));
-        try std.testing.expectEqual(colour, std.mem.indexOf(u8, output.written(), "\x1b[94m") != null);
-        try std.testing.expectEqual(if (colour) @as(usize, 3) else 0, std.mem.count(u8, output.written(), "\x1b[40m"));
-        if (colour) try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b[40m\n\x1b[0m") != null);
+        try std.testing.expect(std.mem.startsWith(u8, output.written(), TerminalText.inline_code ++ "name\x1b[0m"));
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output.written(), Tone.plain.code()));
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), comptime Tone.plain.code() ++ "\n\x1b[0m") != null);
     };
 }
 
@@ -2868,7 +3063,7 @@ test "content_link_render abandoned openers release local paths only in prose" {
     const path = comptime linked("file:///tmp/demo.zig", "/tmp/demo.zig");
     inline for (.{ "text *open ", "text _open ", "text [open " }) |prefix| {
         try expectSplitRendering(prefix ++ "/tmp/demo.zig.", prefix ++ path ++ ".");
-        try expectRendered(prefix ++ "`/code` word/no /tmp/demo.zig", prefix ++ "\x1b[94m/code\x1b[0m word/no " ++ path);
+        try expectRendered(prefix ++ "`/code` word/no /tmp/demo.zig", prefix ++ TerminalText.inline_code ++ "/code\x1b[0m word/no " ++ path);
         try expectRenderedHome(prefix ++ "~/demo.zig", prefix ++ comptime linked("file:///tmp/demo.zig", "~/demo.zig"), "/tmp");
     }
     const repeated = comptime blk: {
@@ -3050,7 +3245,7 @@ test "table overflow preserves cell targets across the buffer boundary and resum
     const oversized = "|/skip " ++ fill ++ "|\n";
     const input = head ++ row ++ prefix ++ "|雪\\|x|/path|\n" ++ oversized ++ row ++ "|/last|";
     inline for ([_]bool{ false, true }) |colour| {
-        const code = if (colour) "\x1b[94m/skip|x\x1b[0m" else "/skip|x";
+        const code = TerminalText.inline_code ++ "/skip|x\x1b[0m";
         const shown = comptime "|" ++ code ++ "|" ++ linked("file:///target", "雪") ++ "|\n";
         const rendered = comptime TerminalText.full_width_on ++ head ++ shown ++ prefix ++
             "|雪\\|x|" ++ linked("file:///path", "/path") ++ "|\n" ++ oversized ++ shown ++
@@ -3162,7 +3357,7 @@ test "nested angle links follow inner link priority outside images and code" {
         try expectRendered("[![see " ++ angle ++ "](/image)](/outer)", comptime linked(outer, "see " ++ angle));
         try expectRendered("[![see " ++ angle ++ "] z](/outer)", "[![see " ++ inner ++ "] z" ++ tail);
         try expectRendered("[\\" ++ angle ++ "](/outer)", comptime linked(outer, "\\" ++ angle));
-        try expectRendered("[`" ++ angle ++ "`](/outer)", TerminalText.link_open ++ outer ++ TerminalText.link_end ++ "\x1b[4m\x1b[0m\x1b[4m\x1b[94m" ++ angle ++ "\x1b[0m\x1b[4m\x1b[0m" ++ TerminalText.link_close);
+        try expectRendered("[`" ++ angle ++ "`](/outer)", TerminalText.link_open ++ outer ++ TerminalText.link_end ++ "\x1b[4m\x1b[0m\x1b[4m" ++ TerminalText.inline_code ++ angle ++ "\x1b[0m\x1b[4m\x1b[0m" ++ TerminalText.link_close);
     }
     try expectRendered("[see <file://host/a>](/outer)", comptime linked(outer, "see <file://host/a>"));
 }
@@ -3210,6 +3405,7 @@ test "Mermaid captures only complete bounded fences with the source as drawn acr
             try renderer.finish();
             if (expected) |source| {
                 try std.testing.expectEqualStrings(source, probe.seen orelse return error.MissingSource);
+                try std.testing.expect(std.mem.indexOf(u8, output.written(), TerminalText.link_open) == null);
             } else try std.testing.expect(probe.seen == null);
         }
     };
@@ -3221,6 +3417,7 @@ test "Mermaid captures only complete bounded fences with the source as drawn acr
     const range = copy.finish().?;
     try std.testing.expectEqualStrings(raw[0 .. raw.len - 1], input[range.start..][0..range.length]);
     for ([_][]const u8{ "```mermaid-js\nx\n```", "```text mermaid\nx\n```", "~~~mermaid\nx\n```", "```mermaid\nx", "```mermaid\nx\n```junk" }) |bad| try Probe.check(bad, 2, null);
+    try Probe.check("> ```mermaid\n> graph LR\n> A --> B\n> ```", 7, "graph LR\nA --> B\n");
     const open = "```mermaid\n";
     for (4095..4098) |n| for ([_][]const u8{ "\n```", "\n```\n" }) |end| {
         var bytes: [4097]u8 = @splat('x');
