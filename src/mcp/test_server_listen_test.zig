@@ -218,3 +218,17 @@ test "EXR-86 a second listen subscribe closes the first stream and the pushes re
     try readUntil(&second, "notifications/tools/list_changed", &second_got, &second_length);
     try std.testing.expectEqual(@as(u64, 2), listening.accepted());
 }
+
+test "a scripted server stops while a client holds a connection without sending" {
+    const io = std.testing.io;
+    var script: Script = .{ .reply = jsonReply("{}") };
+    try script.start();
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(script.port) };
+    const silent = address.connect(io, .{ .mode = .stream }) catch |err| {
+        script.stop();
+        return err;
+    };
+    defer silent.close(io);
+    script.stop();
+    try std.testing.expect(!script.request_received.load(.acquire));
+}
