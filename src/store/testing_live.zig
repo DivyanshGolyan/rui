@@ -207,7 +207,10 @@ pub fn prepareModels(allocator: std.mem.Allocator, storage: *Store, preparation:
 }
 
 pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart, preparation: *admission.AdmissionPreparation, out: []admission.AttemptAdmission) !usize {
+    if (out.len == 0) return 0;
     errdefer preparation.deinit();
+    var opened = false;
+    errdefer if (opened) start.?.view.close();
     for (0..16) |step| switch (preparation.next()) {
         .pressure, .floor => return if (step == 0) blk: {
             try prepareModels(allocator, storage, preparation);
@@ -226,7 +229,10 @@ pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admissio
                 try borrowed.init(allocator, lane);
                 defer borrowed.deinit();
                 const done = (try borrowed.run(.{ .admit = .{ .kind = kind, .preparation = preparation, .width = width, .first = start, .faults = faults } })).?.admission;
-                for (done.saved) |saved| lane.finishAttempt(.of(saved.permit.binding), null);
+                for (done.saved) |saved| {
+                    opened = opened or saved.request_started;
+                    lane.finishAttempt(.of(saved.permit.binding), null);
+                }
                 const saved = try done.result;
                 @memcpy(out[0..saved], done.saved);
                 fallback = done.fallback;
