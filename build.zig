@@ -545,9 +545,9 @@ pub fn build(b: *std.Build) void {
         run.addFileArg(release_safe);
         run.addFileArg(ci.path(units.native_binaries[1]));
         run.has_side_effects = true;
-        const over_half_of_16_gb = 8 << 30;
+        const over_half_of_memory = (std.process.totalSystemMemory() catch 0) / 5 * 3;
         if (!pr_ci) for ([_]*std.Build.Step.Compile{ release_safe_compile, units.native_binaries[1] }) |compile| {
-            compile.step.max_rss = over_half_of_16_gb;
+            compile.step.max_rss = over_half_of_memory;
         };
         break :check &run.step;
     } else null;
