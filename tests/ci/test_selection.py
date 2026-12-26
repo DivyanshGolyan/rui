@@ -776,7 +776,8 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(result["native_targets"], [])
         self.assertFalse(result["mac_required"] or result["upgrade_required"])
         self.assertEqual(self.select(graph, script, phase="development")["targets"], ["test-logic"])
-        for path, fixture in (("src/UpgradeProbe.zig", "upgrade-integration"), ("src/cli_args.zig", "installer-integration")):
+        for fixture, patterns in (("upgrade-integration", UPGRADE_PATHS), ("installer-integration", INSTALLER_PATHS)):
+            path = next(path for path in named_paths(patterns) if path.startswith("src/") and path.endswith(".zig"))
             graph = self.graph({path: ""}, unit_roots={"test-native": (path,)})
             self.assertLessEqual({"test-native", fixture}, set(self.select(graph, path, phase="development")["targets"]))
 
