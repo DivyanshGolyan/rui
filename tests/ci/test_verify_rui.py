@@ -2319,6 +2319,40 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         return ran, json.loads((root / "out/pairs.json").read_text()), publishable
 
 
+class SettingsTerminal:
+    rows = ("Notifications", "", "", "", "Version")
+    status = None
+
+    def __init__(self, keys, activated, screen):
+        self.names = {data: key for key, data in keys.items()}
+        self.activated, self.screen = activated, screen
+        self.open, self.row = False, 0
+
+    @property
+    def capture(self):
+        text = self.screen() + ("\nNotifications" if self.open else "")
+        return types.SimpleNamespace(completed=text, frame=committed(text), generation=3)
+
+    def mouse(self, event, repaint=True):
+        if event["do"] == "click" and event.get("button", "left") == "left":
+            self.activate(event["at"])
+
+    def write(self, data):
+        key = self.names.get(data)
+        if key == "Esc":
+            self.open = False
+        elif key in ("Up", "Down"):
+            self.row += 1 if key == "Down" else -1
+        elif key == "Enter" and self.open:
+            self.activate(self.rows[self.row])
+
+    def activate(self, name):
+        if name == "Settings":
+            self.open, self.row = True, 0
+        if name != "Version" or self.open:
+            self.activated.append(name)
+
+
 class UpgradeFramesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -2504,18 +2538,21 @@ class UpgradeFramesTest(unittest.TestCase):
                             tempfile.TemporaryDirectory() as directory:
                         chat = ("! Couldn't reach GitHub; nothing changed\ncouldn't reach GitHub\nUpdate failed\n"
                                 " · publishing\nUpdating…\n" + "\n".join(drawn_composer([placeholder])))
-                        waits, sent = [], []
+                        waits, activated = [], []
+                        updates = upgrade in ("updating", "failure")
+                        terminal = SettingsTerminal(self.helper["KEYS"], activated, lambda: chat if (
+                            "Version" in activated or not updates) else "\n".join(drawn_composer([placeholder])))
                         def wait(predicate, description, *_args, **_kwargs):
                             waits.append(predicate)
-                            self.assertTrue(predicate(types.SimpleNamespace(completed=chat)), description)
+                            self.assertTrue(predicate(terminal.capture), description)
+                        terminal.wait = wait
                         releases = types.SimpleNamespace(version="1", requests=["/releases/redirect"])
                         gate = object() if upgrade == "updating" else None
-                        drive(types.SimpleNamespace(home=Path(directory)), types.SimpleNamespace(wait=wait),
-                              {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"),
-                              steps=lambda _run, _terminal, steps: sent.extend(steps))
-                        update_row = 4
-                        self.assertEqual(self.rows_chosen_in_settings(sent),
-                                         [update_row] if upgrade in ("updating", "failure") else [])
+                        with patch("time.sleep"):
+                            drive(types.SimpleNamespace(home=Path(directory)), terminal,
+                                  {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"))
+                        self.assertEqual(activated, ["Settings", "Version"] if updates else [])
+                        self.assertFalse(terminal.open)
                         for marker in ([" · publishing"] + ["Updating…"] * (side == "after") if gate else []):
                             unmarked = types.SimpleNamespace(completed=chat.replace(marker, ""))
                             self.assertFalse(all(accepts(unmarked) for accepts in waits), marker)
@@ -2523,26 +2560,6 @@ class UpgradeFramesTest(unittest.TestCase):
                         self.assertFalse(waits[0](types.SimpleNamespace(completed=drafted)))
                         if upgrade == "failure":
                             self.assertFalse(waits[-1](types.SimpleNamespace(completed=chat + "\nHost paused")))
-
-    def rows_chosen_in_settings(self, steps):
-        settings, row, chosen = "closed", 0, []
-        for step in steps:
-            if step.get("mouse") == {"at": "Settings", "do": "click"}:
-                settings, row = "open", 0
-            elif step.get("wait") == "Notifications":
-                self.assertEqual(settings, "open")
-            elif step.get("gone") == "Notifications":
-                self.assertEqual(settings, "closing")
-                settings = "closed"
-            for key in step.get("keys", ()):
-                if key == "Esc":
-                    settings = "closing"
-                elif key == "Down":
-                    row += 1
-                elif key == "Enter" and settings == "open":
-                    chosen.append(row)
-        self.assertEqual(settings, "closed")
-        return chosen
 
     def test_upgrade_viewport_reveals_the_list_only_when_a_chat_hides_it(self):
         reveal = self.helper["frame_upgrade_viewport"]
@@ -2569,7 +2586,7 @@ class UpgradeFramesTest(unittest.TestCase):
 
     def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
         journey = self.helper["frame_upgrade_journey"]
-        events, specimens, driven = [], [], []
+        events, specimens = [], []
         gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: "archive requested" in events),
                                      release=types.SimpleNamespace(set=lambda: events.append("released")))
         releases = types.SimpleNamespace(status={"/releases/latest": 403}, gate_archive=lambda: gate)
@@ -2577,35 +2594,30 @@ class UpgradeFramesTest(unittest.TestCase):
             root = Path(directory)
             run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
                 rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
-            def click(event):
-                self.assertNotIn("/releases/latest", releases.status, "retried while GitHub still refused")
-                if event["do"] == "click":
-                    events.append(f"clicked {event['at']}")
-            def wait(predicate, *_args, **_kwargs):
+            terminal = SettingsTerminal(self.helper["KEYS"], events, lambda: (
+                sidebar_card("12 MB", "overview") if "released" in events else "Update failed")
+                + ("\n Version  0.70.10000 · up to date" if "Version" in events else ""))
+            def wait(predicate, description, *_args, **_kwargs):
                 if "retry-updating" not in events:
-                    self.assertFalse(predicate(None), "went on before the server saw the archive request")
+                    self.assertNotIn("/releases/latest", releases.status, "retried while GitHub still refused")
+                    self.assertFalse(predicate(terminal.capture), "went on before the server saw the archive request")
                     events.append("archive requested")
-                    self.assertTrue(predicate(None))
-            terminal = types.SimpleNamespace(capture=types.SimpleNamespace(generation=3), mouse=click,
-                                             wait=wait)
-            def drive(_run, _terminal, steps):
-                driven.extend(steps)
-                for step in steps:
-                    if "mouse" in step:
-                        click(step["mouse"])
+                self.assertTrue(predicate(terminal.capture), description)
+            terminal.wait = wait
             def capture(_run, _terminal, _out, specimen, _size, _reason):
+                self.assertEqual(terminal.open, specimen["name"] == "settings-version-up-to-date")
                 events.append(specimen["name"])
                 specimens.append(specimen)
                 return {"ok": True}
-            with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture,
-                                                  "frame_steps": drive}):
+            with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture}), \
+                    patch("time.sleep"):
                 journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
                         (releases, None, "0.70.10000"), root, (46, 30))
+            self.assertFalse(terminal.open)
             order = [events.index(event) for event in (
-                "clicked Update failed", "archive requested", "retry-updating", "released", "retry-completed",
-                "clicked Settings", "clicked Version", "settings-version-up-to-date")]
+                "Update failed", "archive requested", "retry-updating", "released", "retry-completed",
+                "Settings", "Version", "settings-version-up-to-date")]
             self.assertEqual(order, sorted(order))
-            self.assertEqual(self.rows_chosen_in_settings(driven), [])
             def accepts(specimen, screen):
                 seen = []
                 self.helper["frame_ready"](types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.append(
