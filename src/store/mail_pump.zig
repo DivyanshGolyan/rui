@@ -120,14 +120,6 @@ pub fn clientBirth(db: *Store, comptime T: type, input: T.Input, faults: core.Fa
 fn Producer(comptime T: type) type {
     return struct {
         const job = if (T == commands.Configure) configureHeld else if (T == commands.SubmitMessage) submitMessageWithModelHeld else startAgentHeld;
-        fn reserve(lane: *Lane, pending: Submission, birth: *mail_round.Birth) !?commands.AgentStart {
-            if (birth.state == .selection) try birth.step(.{ .selected = try Submission.selectBirthHeld(lane, pending) });
-            if (birth.state != .reservation) return null;
-            const input = if (T == commands.StartAgent) birth.command.agent else if (T == commands.Configure) birth.command.configure else birth.command.message;
-            const result = try job(lane, input, birth.faults);
-            return if (T == commands.StartAgent) result else null;
-        }
-
         fn destination(db: *Store, input: T.Input, pending: ?Submission) !*Lane {
             if (T == commands.StartAgent) return db.bindTo(&input.binding.session);
             if (pending) |value| return db.bindTo(&value.parent);
@@ -153,24 +145,10 @@ fn Producer(comptime T: type) type {
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
             var birth = makeBirth(db, T, pending, input, faults);
             if (!try birth.submit(db)) {
-                if (dispatch == .host) return error.MultiLaneDispatchUnavailable;
-                const owner = &db.mailState().owner;
-                owner.claim(db.io);
-                defer owner.release(db.io);
-                try drive(db, lane, pending, &birth);
+                if (dispatch == .host or !@import("builtin").is_test) return error.MultiLaneDispatchUnavailable;
+                try @import("testing_live.zig").birth(std.testing.allocator, db, &birth);
             }
             if (T == commands.StartAgent) return birth.agent;
-        }
-
-        fn drive(db: *Store, lane: *Lane, pending: Submission, birth: *mail_round.Birth) !void {
-            const reserved = try db.queue().write(reserve, lane, .{ pending, birth });
-            if (birth.state == .reservation) try birth.step(.{ .reserved = reserved });
-            if (!db.queue().groupedForTesting() or birth.next() != null) try db.settle();
-            while (birth.next()) |key| {
-                var work: mail_round.Work = .{ .create = birth.hook() };
-                try mail_round.deliverWaiting(db, &work, &.{key}, .{});
-                try birth.step(.{ .delivered = try work.delivered() });
-            }
         }
     };
 }

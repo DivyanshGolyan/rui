@@ -153,12 +153,6 @@ pub const Work = struct {
         return wrote;
     }
 
-    pub fn delivered(self: *const Work) !@FieldType(Birth.Event, "delivered") {
-        if (self.outcomes[0] == .blocked) return error.CorruptStore;
-        if (self.outcomes[0] == .damaged) return error.SessionDamaged;
-        return .{ .token = if (self.count == 0) null else self.tokens[0], .result = self.create.result };
-    }
-
     pub fn forget(self: *Work, db: *Store) !void {
         if (self.count == 0) return;
         try forgetWrite(db, self.tokens[0..self.count]);
@@ -339,14 +333,6 @@ fn release(db: *Store, round: *Round) void {
     if (parkedRound(self) != round) return;
     self.parked = null;
     alloc.destroy(round);
-}
-
-pub fn deliverWaiting(db: *Store, work: *Work, keys: []const ready.Key, faults: core.Faults) !void {
-    if (try work.receive(db, keys, 0, null, null, faults)) try wait(db);
-    if (work.count != 0) {
-        try work.forget(db);
-        try wait(db);
-    }
 }
 
 pub fn parkedRound(self: *core.MailState) ?*Round {

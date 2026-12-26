@@ -10,6 +10,8 @@ const action_domain = @import("domain/action.zig");
 const admission = @import("domain/model_admission.zig");
 const historical = @import("domain/historical.zig");
 const DispatchWork = admission.DispatchWork;
+const mail_round = @import("mail_round.zig");
+const capture = @import("domain/mail_capture.zig");
 
 const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
 
@@ -153,6 +155,103 @@ pub fn publishActionValue(storage: *Store, handle: []const u8, key: []const u8, 
 
 pub fn publishActionValueFaulted(storage: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
     return storage.publishActionValueFrom(null, handle, key, payload, faults);
+}
+
+fn noDirectories(_: std.mem.Allocator, _: std.Io, _: []const u8) ![]const []const u8 {
+    return &.{};
+}
+
+fn noCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig").Entry, _: []const []const u8) !?@import("domain/skills.zig").MessageCapture {
+    return null;
+}
+
+pub const no_files: capture.Files = .{ .directories = noDirectories, .capture = noCapture };
+
+const Home = struct {
+    lane: *Lane,
+    loop: mail_round.MailLoop,
+    own: Unit,
+    wake: DispatchWake,
+    unit: *Unit,
+    attached: bool,
+    noticed: bool,
+
+    fn step(home: *Home) !bool {
+        const moved = try home.loop.advance();
+        if (!home.unit.receive(false)) return moved;
+        while (!home.unit.idle()) if (!home.unit.advance()) home.unit.awaitForTesting();
+        return true;
+    }
+};
+
+const Homes = struct {
+    allocator: std.mem.Allocator,
+    all: []Home,
+    was_driving: bool,
+
+    fn open(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults, rescan: bool) !Homes {
+        serial.lockUncancelable(storage.io);
+        errdefer serial.unlock(storage.io);
+        const all = try allocator.alloc(Home, storage.lanes().len);
+        errdefer allocator.free(all);
+        var opened: usize = 0;
+        const homes: Homes = .{ .allocator = allocator, .all = all, .was_driving = driving };
+        errdefer for (all[0..opened]) |*home| closeHome(home);
+        for (all, storage.lanes()) |*home, *lane| {
+            home.lane = lane;
+            home.noticed = lane.takeMailNotice() or rescan;
+            if (linkTo(lane).*) |held| {
+                home.unit = held.unit;
+                home.attached = false;
+            } else {
+                home.wake = try DispatchWake.init();
+                home.own.init(lane);
+                home.unit = &home.own;
+                home.attached = true;
+                lane.attachForTesting(home.unit, home.wake.sender());
+                _ = lane.takeMailNotice();
+            }
+            if (rescan) lane.noticeMail();
+            home.loop.init(storage, lane, faults, files);
+            opened += 1;
+        }
+        driving = true;
+        return homes;
+    }
+
+    fn closeHome(home: *Home) void {
+        if (home.attached) home.unit.stop();
+        drive(home.unit);
+        std.debug.assert(home.loop.drain());
+        if (home.attached) {
+            home.unit.detach();
+            home.wake.deinit();
+        }
+        if (home.noticed) home.lane.noticeMail();
+    }
+
+    fn deinit(homes: Homes, storage: *Store) void {
+        for (homes.all) |*home| closeHome(home);
+        homes.allocator.free(homes.all);
+        driving = homes.was_driving;
+        serial.unlock(storage.io);
+    }
+
+    fn sweep(homes: Homes) !bool {
+        var moved = false;
+        for (homes.all) |*home| moved = try home.step() or moved;
+        return moved;
+    }
+};
+
+pub fn birth(allocator: std.mem.Allocator, storage: *Store, pending: *mail_round.Birth) !void {
+    {
+        const homes = try Homes.open(allocator, storage, no_files, .{}, false);
+        defer homes.deinit(storage);
+        if (!try pending.enqueue(storage)) return error.MultiLaneDispatchUnavailable;
+        while (!pending.loan.returned()) if (!try homes.sweep()) std.Thread.yield() catch {};
+    }
+    try pending.loan.wait(storage.io);
 }
 
 const Borrowed = struct {
