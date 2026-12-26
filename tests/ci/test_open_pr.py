@@ -5,17 +5,82 @@ import subprocess
 import tempfile
 from pathlib import Path
 import unittest
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import chdir, redirect_stdout, redirect_stderr
 from datetime import datetime, timezone
 from unittest.mock import call, patch
 
 import open_pr
 import pr_shape
+from git_command import git
 from pr_timeline import review_outcomes
 from test_pr_shape import GOAL
 
 
 class OpenPrTest(unittest.TestCase):
+    def pushed_checkout(self, branch="fix-x"):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(chdir(directory))
+        git("init", "-q", "-b", branch)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base")
+        git("update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+        return git("rev-parse", "HEAD")
+
+    def test_pr_writes_require_a_readable_clean_checkout(self):
+        head = self.pushed_checkout()
+        git("update-ref", "refs/remotes/origin/parent", "HEAD")
+        git("config", "status.showUntrackedFiles", "no")
+        body = Path(self.enterContext(tempfile.TemporaryDirectory())) / "body.md"
+        body.write_text(GOAL)
+        draft = {"number": 9, "draft": True, "body": GOAL, "head": {"sha": head}, "base": {"ref": "parent"}}
+        run = subprocess.run
+
+        def read(method, path):
+            self.assertEqual(method, "GET")
+            return [draft] if "head=example:fix-x" in path else []
+
+        def check(command, refusal=None, failed=None):
+            def fault(args, **kwargs):
+                if args[:2] == ["git", failed]:
+                    return subprocess.CompletedProcess(args, 128, "", "checkout unavailable")
+                return run(args, **kwargs)
+
+            argv = ["open_pr.py", command]
+            if command == "open":
+                argv.extend(["--title", "Test", "--body-file", str(body), "--base", "parent"])
+            stderr = io.StringIO()
+            with self.subTest(command=command, refusal=refusal, failed=failed), \
+                 patch("sys.argv", argv), patch.object(subprocess, "run", fault), \
+                 patch.object(open_pr, "origin_repo", return_value="example/rui"), \
+                 patch.object(open_pr, "github", read), \
+                 patch.object(open_pr, "gh", return_value='{"number": 9, "html_url": "url"}') as gh, \
+                 redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                code = open_pr.main()
+                if refusal is None:
+                    self.assertEqual(code, 0, stderr.getvalue())
+                    gh.assert_called_once()
+                else:
+                    gh.assert_not_called()
+                    self.assertEqual(code, 1, stderr.getvalue())
+                    self.assertIn(refusal, stderr.getvalue())
+                    self.assertNotIn("Cannot reach GitHub", stderr.getvalue())
+
+        for command in ("open", "ready"):
+            check(command)
+            for failed in ("branch", "rev-parse", "status"):
+                check(command, "checkout unavailable", failed)
+        Path("unrelated").touch()
+        for command in ("open", "ready"):
+            check(command, "local changes")
+        Path("unrelated").unlink()
+        git("update-ref", "-d", "refs/remotes/origin/fix-x")
+        check("open", "no upstream")
+        git("tag", "origin/fix-x")
+        check("open", "no upstream")
+        check("ready")
+        git("tag", "-d", "origin/fix-x")
+        git("symbolic-ref", "refs/remotes/origin/fix-x", "refs/heads/missing")
+        check("open", "refs/remotes/origin/fix-x")
+
     def test_opens_ready_over_rest_when_requested(self):
         args = open_pr.create_args("o/r", "Title", "Description", "main", "fix-x", draft=False)
         self.assertEqual(args[:4], ["api", "-X", "POST", "repos/o/r/pulls"])
@@ -32,6 +97,7 @@ class OpenPrTest(unittest.TestCase):
         self.assertIn("body=Description", args)
 
     def test_open_only_requests_codex_when_selected(self):
+        self.pushed_checkout()
         url = "https://github.com/example/rui/pull/9"
         for draft in (False, True):
             for codex, comment_error in ((False, None), (True, None),
@@ -45,7 +111,6 @@ class OpenPrTest(unittest.TestCase):
                     if not draft:
                         argv.append("--ready")
                     with patch("sys.argv", argv), \
-                         patch.object(open_pr, "git", side_effect=["fix-x", "a" * 40, "a" * 40, ""]), \
                          patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                          patch.object(open_pr, "gh", return_value=created) as gh, \
                          patch.object(open_pr, "github", side_effect=[comment_error or None]) as github, \
@@ -131,6 +196,7 @@ class OpenPrTest(unittest.TestCase):
                 self.assertEqual(refusal is not None, refused)
 
     def test_open_validates_body_before_github_with_the_selected_base(self):
+        self.pushed_checkout()
         cases = (
             ({"src/cli.zig"}, "Description", False),
             ({"src/cli.zig"}, "## Summary\n```text\ninput -> owner\n```", True),
@@ -150,7 +216,6 @@ class OpenPrTest(unittest.TestCase):
 
                 with patch("sys.argv", ["open_pr.py", "open", "--title", "Title",
                                         "--body-file", str(body_file), "--base", "parent"]), \
-                     patch.object(open_pr, "git", side_effect=["fix-x", "a" * 40, "a" * 40, ""]), \
                      patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                      patch.object(open_pr, "branch_changes", return_value=(paths, removed)) as changes, \
                      patch.object(open_pr, "screens_required", return_value=False), \
@@ -174,6 +239,7 @@ class OpenPrTest(unittest.TestCase):
                     github.assert_not_called()
 
     def test_a_ui_pr_opens_only_when_its_body_names_the_screens_ci_captures(self):
+        self.pushed_checkout()
         with tempfile.TemporaryDirectory() as directory:
             body = Path(directory, "body.md")
             for named in (False, True):
@@ -181,7 +247,6 @@ class OpenPrTest(unittest.TestCase):
                                 encoding="utf-8")
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with patch("sys.argv", ["open_pr.py", "open", "--title", "Title", "--body-file", str(body)]), \
-                     patch.object(open_pr, "git", side_effect=["fix-x", "a" * 40, "a" * 40, ""]), \
                      patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                      patch.object(open_pr, "branch_changes", return_value=({"src/overview_view.zig"}, {})), \
                      patch.object(open_pr, "screens_required", return_value=True), \
@@ -194,12 +259,12 @@ class OpenPrTest(unittest.TestCase):
                     self.assertIn("Screens: state-a, state-b", stderr.getvalue())
 
     def test_open_reports_unreadable_body_without_github(self):
+        self.pushed_checkout()
         for error in (FileNotFoundError("missing body"), PermissionError("unreadable body"),
                       UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid body")):
             with self.subTest(error=error):
                 stderr = io.StringIO()
                 with patch("sys.argv", ["open_pr.py", "open", "--title", "Title", "--body-file", "body.md"]), \
-                     patch.object(open_pr, "git", side_effect=["fix-x", "a" * 40, "a" * 40, ""]), \
                      patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                      patch.object(open_pr.Path, "read_text", side_effect=error), \
                      patch.object(open_pr, "branch_changes") as changes, \
@@ -213,7 +278,7 @@ class OpenPrTest(unittest.TestCase):
                 github.assert_not_called()
 
     def test_both_ready_paths_require_final_parent_heads_on_main(self):
-        head, base = "c" * 40, "b" * 40
+        head, base = self.pushed_checkout("fix/x"), "b" * 40
         for command in ("ready", "review"):
             for target, status, blocked in (("main", "ahead", False), ("main", "diverged", True),
                                             ("parent", "ahead", False), ("parent", "diverged", False),
@@ -247,7 +312,7 @@ class OpenPrTest(unittest.TestCase):
 
                 output = io.StringIO()
                 with self.subTest(command=command, target=target, status=status), \
-                     patch("sys.argv", argv), patch.object(open_pr, "git", side_effect=["fix/x", head, ""]), \
+                     patch("sys.argv", argv), \
                      patch.object(open_pr, "origin_repo", return_value="example/rui"), \
                      patch.object(open_pr, "branch_changes", return_value=(["docs/a.md"], [])), \
                      patch.object(open_pr, "github", api), patch.object(open_pr, "gh") as gh, \

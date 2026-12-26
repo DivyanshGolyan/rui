@@ -38,6 +38,48 @@ class TypescriptPolicyTest(unittest.TestCase):
             inventory.write_text("{}")
             example.write_text("different example")
             self.assertFalse(owner.clean_inputs())
+            git_command.git("add", str(example))
+            self.assertFalse(owner.clean_inputs())
+            example.write_text("original example")
+            self.assertFalse(owner.clean_inputs())
+
+    def test_verified_source_skips_npm_only_for_readable_unchanged_inputs(self):
+        with TemporaryDirectory() as directory, chdir(directory):
+            git_command.git("init", "-q")
+            git_command.git("config", "status.showUntrackedFiles", "no")
+            Path(".gitignore").write_text("node_modules/\n")
+            git_command.git("add", ".gitignore")
+            git_command.git("-c", "user.name=Policy", "-c", "user.email=policy@example.invalid", "commit", "-qm", "base")
+            client = Path("clients/ts")
+            client.mkdir(parents=True)
+            npm = Path("npm")
+            npm.write_text("#!/bin/sh\nexit 23\n")
+            npm.chmod(0o755)
+            environment = dict(PATH=f"{directory}:{os.defpath}", GITHUB_EVENT_NAME="pull_request",
+                               RUI_VERIFIED_TYPESCRIPT_SOURCE=git_command.git("rev-parse", "HEAD"))
+
+            def check(expected):
+                result = subprocess.run([sys.executable, "-B", owner.__file__], env=environment,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+            check(0)
+            for path, expected in (("node_modules/pkg/index.js", 0), ("src/added.ts", 23), ("test/added.test.ts", 23)):
+                added = client / path
+                added.parent.mkdir(parents=True)
+                added.touch()
+                with self.subTest(path=path):
+                    check(expected)
+                added.unlink()
+            index = Path(".git/index")
+            saved = index.read_bytes()
+            index.write_bytes(b"invalid index")
+            with self.subTest(failure="status"):
+                check(23)
+            index.write_bytes(saved)
+            git_command.git("symbolic-ref", "HEAD", "refs/heads/unborn")
+            with self.subTest(failure="HEAD"):
+                check(23)
 
     def test_live_native_client_tests_and_other_publishers_take_the_fresh_path(self):
         main = dict(RUI_CI_VERIFIED_TYPESCRIPT="true", GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="schedule",
