@@ -439,7 +439,7 @@ class SeedFixtureTest(unittest.TestCase):
                     received.append(args)
                     raise Stopped()
                 args = argparse.Namespace(sha='abc', scenario=str(path), sizes=None, only=None,
-                    no_png=True, keep=True, record=False, shots_fixture=shots, out=temp)
+                    no_png=True, keep=True, record=False, shots_fixture=shots, out=str(path.parent / 'output'))
                 with patch.dict(frames.__globals__, {'cmd_new': new,
                         'load_build': lambda _: {'screen_library': '/test'}, 'require_screen': lambda _: None,
                         'shots_fixture_env': lambda _: {'fixture': 'shot'}}), \

@@ -350,9 +350,18 @@ fn readProfile(self: *Self) void {
 
 fn setProfile(self: *Self, mode: profile.Mode) void {
     const local = self.backend.?.profiling.?;
-    const result = profile.setMode(local.io, local.home, mode);
+    var changes: profile.Changes = .{};
+    const result = profile.setMode(local.io, local.home, mode, &changes);
     self.readProfile();
-    result catch self.failures.set(.profiling, " · change failed");
+    result catch {
+        if (self.profile_mode == null and (changes.timings == .committed or changes.timings == .cleanup_uncertain)) self.profile_mode = mode;
+        self.profile_text = if (self.profile_mode) |saved| switch (saved) {
+            .off => "Off",
+            .timings => "Time",
+            .timings_memory => "Both",
+        } else "?";
+        self.failures.set(.profiling, profile.outcome(.settings, changes));
+    };
 }
 
 pub fn refresh(self: *Self) !void {
@@ -406,7 +415,7 @@ fn value(self: *const Self, row: Row) []const u8 {
         .model => self.model(),
         .effort => setting_words.effort(self.choiceEffort()),
         .permissions => setting_words.permission(self.permissionMode()),
-        .notifications => if (self.stored.values.notifications) "on" else "off",
+        .notifications => "",
         .version, .memory, .profiling, .keys, .connections, .mcp => unreachable,
     };
 }
@@ -434,10 +443,11 @@ fn bind(self: *Self) void {
             .mcp => Mcp.heading,
             .version => "Version",
             .memory => "Memory",
-            .profiling => "Profiling",
+            .profiling => if (self.failures.get(.profiling) != null) "Profiling error" else "Profiling",
             .keys => "Keys",
         },
         .value = self.value(row),
+        .toggle = if (row == .notifications and !self.stored.failed) self.stored.values.notifications else null,
         .tail = self.tail(row),
         .selectable = row != .memory,
         .visible = row != .memory and (!startup_choice or row == .model) and (row != .profiling or (self.backend != null and self.backend.?.profiling != null)),
@@ -532,7 +542,10 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         },
         .effort => self.showEfforts(),
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
-        .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
+        .notifications => {
+            const enabled = self.panel.drawnToggle(index) orelse self.stored.values.notifications;
+            try self.save(ctx, row, .{ .notifications = !enabled });
+        },
         .version, .memory, .profiling, .keys, .connections, .mcp => {},
     }
     ctx.redraw = true;
@@ -1625,6 +1638,55 @@ test "App settings choices submit typed edits and show saved values after the ba
     try std.testing.expectEqualStrings(upgrade_status.fieldTail(.checking, &page.upgrade_buffer), page.tail(.version).?);
 }
 
+test "App settings Enter and click toggle Notifications from a complete displayed value or a fresh read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const Change = enum { none, saved, refreshed };
+    const Frame = struct { width: u16, visible: bool, failure: bool = false };
+    for ([_]bool{ true, false }) |initial| for ([_]Frame{
+        .{ .width = 80, .visible = true },
+        .{ .width = 21, .visible = false },
+        .{ .width = 22, .visible = false },
+        .{ .width = 23, .visible = initial },
+        .{ .width = 24, .visible = true },
+        .{ .width = 30, .visible = false, .failure = true },
+        .{ .width = 40, .visible = true, .failure = true },
+    }) |frame| for (std.enums.values(Change)) |change| for ([_]bool{ false, true }) |click| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        var fixture: Fixture = .{ .home = home, .values = .{ .notifications = initial } };
+        var page: Self = .{ .backend = fixture.backend() };
+        try page.show();
+        if (!click) page.select(.notifications);
+        if (frame.failure) page.failures.set(.notifications, " · couldn't save");
+        const before = try pageText(&page, ctx.alloc, frame.width, 20);
+        try std.testing.expect(std.mem.indexOf(u8, before, "Notifications") != null);
+        const complete = if (initial) "Notifications   on" else "Notifications   off";
+        try std.testing.expectEqual(frame.visible, std.mem.indexOf(u8, before, complete) != null);
+
+        fixture.values = try preferences.update(home, .{
+            .notifications = if (change == .none) initial else !initial,
+            .permission_mode = .{ .set = .ask },
+        }, &.initFill(.configured));
+        const expected = if (frame.visible) !initial else !fixture.values.notifications;
+        if (change == .refreshed) try page.refresh();
+        if (click) {
+            const row = page.panel.fieldRow(@backingInt(Row.notifications)).?;
+            try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(row), .col = 1, .button = .left, .type = .press, .mods = .{} } });
+        } else try press(&page, &ctx, vaxis.Key.enter);
+
+        try std.testing.expectEqualDeep(preferences.Edit{ .notifications = expected }, fixture.last_edit.?);
+        const saved = try preferences.load(home);
+        try std.testing.expectEqual(expected, saved.notifications);
+        try std.testing.expectEqual(protocol.PermissionMode.ask, saved.permission_mode.?);
+        const after = try pageText(&page, ctx.alloc, 80, 20);
+        try std.testing.expect(std.mem.indexOf(u8, after, if (expected) "Notifications   on" else "Notifications   off") != null);
+    };
+}
+
 test "App settings failures stay on the field and can recover" {
     var fixture: Fixture = .{};
     var page: Self = .{ .backend = fixture.backend() };
@@ -1691,6 +1753,58 @@ test "App settings completion uses the backend outcome and reports read failures
             }
         }
     }
+}
+
+test "startup model choice needs an edit or another row after a Settings tick loses a browsed ID" {
+    const provider_name = connection.Name.parse("openai").?;
+    const offers = [_]picker.Offer{.{ .provider = provider_name }};
+    const before: picker.Menu = .{ .entries = &.{.{ .id = "old-a", .offers = &offers }} };
+    const after: picker.Menu = .{ .entries = &.{.{ .id = "old-b", .offers = &offers }} };
+    const overflow: [capability.max_model_bytes]u8 = @splat('v');
+    const insert: vxfw.Event = .{ .key_press = .{ .codepoint = 'x', .text = "x" } };
+    const unchanged = [_][]const vxfw.Event{
+        &.{.{ .key_press = .{ .codepoint = 'u', .mods = .{ .alt = true } } }},
+        &.{.{ .key_press = .{ .codepoint = vaxis.Key.right } }},
+        &.{ .{ .key_press = .{ .codepoint = vaxis.Key.left } }, .{ .key_press = .{ .codepoint = vaxis.Key.right } } },
+        &.{ .paste_start, .paste_end },
+        &.{ .paste_start, insert, .{ .key_press = .{ .codepoint = 'v', .text = &overflow } }, .paste_end },
+    };
+    const Recovery = enum { edit, paste, select };
+    for (unchanged) |events| for (std.enums.values(Recovery)) |recovery| {
+        var fixture: Fixture = .{ .model_menu = &before };
+        var backend = fixture.backend();
+        backend.models = Fixture.readModels;
+        backend.pick_startup_model = Fixture.pickStartupModel;
+        var page: Self = .{ .backend = backend };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        try page.refresh();
+        page.openStartupModel(provider_name);
+        _ = try pageText(&page, ctx.alloc, 72, 20);
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'o', .text = "old" } });
+        _ = try pageText(&page, ctx.alloc, 72, 20);
+        try press(&page, &ctx, vaxis.Key.tab);
+        fixture.model_menu = &after;
+        try page.widget().handleEvent(&ctx, .tick);
+        _ = try pageText(&page, ctx.alloc, 72, 20);
+        for (events) |input| try page.widget().handleEvent(&ctx, input);
+        _ = try pageText(&page, ctx.alloc, 72, 20);
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqualStrings("", fixture.startup_model.slice());
+        try std.testing.expectEqualStrings("Choose model", page.edgeLabels().title);
+        switch (recovery) {
+            .edit => try page.widget().handleEvent(&ctx, insert),
+            .paste => {
+                try page.widget().handleEvent(&ctx, .paste_start);
+                try page.widget().handleEvent(&ctx, insert);
+                try page.widget().handleEvent(&ctx, .paste_end);
+            },
+            .select => try press(&page, &ctx, vaxis.Key.down),
+        }
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqualStrings(if (recovery == .select) "old-b" else "oldx", fixture.startup_model.slice());
+    };
 }
 
 test "startup model choice survives a pending Settings save until a model edit succeeds" {
@@ -2101,7 +2215,8 @@ test "App settings Profiling applies explicit choices locally without saving cha
     try page.show();
     page.select(.profiling);
     try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), "Off ·"));
-    try profile.enableMemory(std.testing.io, home);
+    var changes: profile.Changes = .{};
+    try profile.setMode(std.testing.io, home, .timings_memory, &changes);
     const modes = [_]profile.Mode{ .timings_memory, .timings, .off, .timings, .timings_memory };
     for (modes[0 .. modes.len - 1], modes[1..]) |before, after| {
         try press(&page, &ctx, vaxis.Key.enter);
@@ -2123,6 +2238,38 @@ test "App settings Profiling applies explicit choices locally without saving cha
         try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), prefix));
         try std.testing.expectEqual(0, fixture.save_calls);
     }
+}
+
+test "App settings Profiling shows the committed disable and stops the local writer when memory is refused" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(io, &path)];
+    var fixture: Fixture = .{};
+    var backend = fixture.backend();
+    backend.profiling = .{ .io = io, .home = home };
+    var page: Self = .{ .backend = backend };
+    try profile.start(io, home);
+    defer profile.stop();
+    page.setProfile(.timings_memory);
+    try std.testing.expect(profile.enabled());
+    const side = try tmp.dir.openFile(io, ".rui-profile/memory.bin", .{ .mode = .read_write });
+    defer side.close(io);
+    try side.setPermissions(io, .fromMode(0o640));
+    page.setProfile(.off);
+    try std.testing.expect(!profile.enabled());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u16{ 46, 80 }) |width| {
+        const rendered = try pageText(&page, arena.allocator(), width, 20);
+        try std.testing.expect(std.mem.indexOf(u8, rendered, "Profiling error Off Time saved Mem same") != null);
+    }
+    try side.setPermissions(io, .fromMode(0o600));
+    page.readProfile();
+    try std.testing.expectEqual(profile.Mode.off, page.profile_mode.?);
+    try std.testing.expectEqual(0, fixture.save_calls);
 }
 
 test "App settings Keys, Connections and MCP servers are last and Keys opens by Enter or click without a backend" {

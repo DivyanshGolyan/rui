@@ -8,6 +8,21 @@ import (
 	"testing"
 )
 
+func TestReadinessPaths(t *testing.T) {
+	for _, c := range []struct{ field, path string }{
+		{"/plain%0A", "/plain%0A"},
+		{"file:/two%0D%0Alines%250A", "/two\r\nlines%0A"},
+	} {
+		var h host
+		if err := h.parseReady("ready instance=id store=" + c.field + " socket=" + c.field + "/rui.sock active_capacity=1 execution=enabled"); err != nil {
+			t.Fatal(err)
+		}
+		if h.store != c.path || h.socket != c.path+"/rui.sock" {
+			t.Fatalf("got store %q, socket %q", h.store, h.socket)
+		}
+	}
+}
+
 func TestStopReportsHowTheHostExited(t *testing.T) {
 	for _, c := range []struct {
 		name, script, want string

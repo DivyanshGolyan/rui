@@ -73,13 +73,13 @@ test "detached launcher reports exec failure before claiming Host readiness" {
 }
 
 pub fn main(init: std.process.Init) !void {
-    fixture_reach.start();
-    defer fixture_reach.finish();
-    run(init) catch |err| {
-        settleFailure(.of(err));
-        fixture_reach.finish();
-        std.process.exit(@backingInt(exit_status));
-    };
+    {
+        var recording: fixture_reach.Recording = .{};
+        try recording.start(init.io);
+        defer recording.finish(init.io);
+        if (run(init)) |_| return else |err| settleFailure(.of(err));
+    }
+    std.process.exit(@backingInt(exit_status));
 }
 
 fn settleFailure(failure: caller_exit.FinalFailure) void {
@@ -294,19 +294,16 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
         .store_schema => {
             if (!std.mem.eql(u8, parsed.get("engine").?, "mysql")) return error.InvalidArguments;
             const store_schema = @import("store.zig");
-            const text = if (try parsed.number(u64, "from")) |from|
-                store_schema.mysqlMigrationFrom(from) orelse {
-                    reportParseProblem(.{
-                        .code = .count_malformed,
-                        .token = "from",
-                        .value = parsed.get("from"),
-                        .accepted = .{ .grammar = std.fmt.comptimePrint("a decimal from {d} to {d}", .{ store_schema.minimum_schema_version, store_schema.schema_version }) },
-                    }, "store", "schema", null);
-                    return error.InvalidInvocation;
-                }
-            else
-                store_schema.mysql_schema;
-            try std.Io.File.stdout().writeStreamingAll(init.io, text);
+            const parts = store_schema.mysqlSchemaExport(try parsed.number(u64, "from")) orelse {
+                reportParseProblem(.{
+                    .code = .count_malformed,
+                    .token = "from",
+                    .value = parsed.get("from"),
+                    .accepted = .{ .grammar = std.fmt.comptimePrint("a decimal from {d} to {d}", .{ store_schema.minimum_schema_version, store_schema.schema_version }) },
+                }, "store", "schema", null);
+                return error.InvalidInvocation;
+            };
+            for (parts) |part| try std.Io.File.stdout().writeStreamingAll(init.io, part);
         },
         .store_check => if (parsed.get("engine")) |engine| {
             if (!std.mem.eql(u8, engine, "mysql")) return error.InvalidArguments;
@@ -863,37 +860,46 @@ noinline fn runProfile(init: std.process.Init, request: cli_invocation.Profile) 
     const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    profileCommand(init.io, home, init.arena.allocator(), request, &output.interface) catch |err| {
+    const profile = @import("profile.zig");
+    var changes: ?profile.Changes = null;
+    profileCommand(init.io, home, init.arena.allocator(), request, &output.interface, &changes) catch |err| {
         if (err == error.InvalidInvocation or err == error.Reported) return err;
-        stderr.diagnostic("rui: profile {s} failed. {s}\n", .{ @tagName(request), @import("profile.zig").advice(err) });
+        stderr.diagnostic("rui: profile {s} failed.{s} {s}\n", .{ @tagName(request), profile.outcome(.cli, changes), profile.advice(err) });
         return error.Reported;
     };
-    try output.interface.flush();
 }
 
-fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, request: cli_invocation.Profile, writer: *std.Io.Writer) !void {
+fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, request: cli_invocation.Profile, writer: *std.Io.Writer, changes: *?@import("profile.zig").Changes) !void {
     const profile = @import("profile.zig");
-    switch (request) {
+    const action: ?profile.Action = switch (request) {
         .help, .invalid => unreachable,
-        .status => {},
-        .enable => |limit| try profile.enable(io, home, limit),
-        .enable_memory => try profile.enableMemory(io, home),
-        .memory => |count| return profile.writeMemory(io, home, allocator, count, writer),
-        .disable => try profile.disable(io, home),
-        .clear => try profile.clear(io, home),
-        .record => {
-            switch (try recordProfile(io, home, writer)) {
-                .finished => return,
-                .disabled => stderr.diagnosticBytes("rui: run rui profile enable before connecting the SDK.\n"),
-                .malformed => stderr.diagnosticBytes("rui: invalid timing stream. Use the matching Rui SDK.\n"),
-            }
-            return error.InvalidInvocation;
-        },
-        .read => |count| return profile.writeRecent(io, home, allocator, count, writer),
+        .enable => |limit| .{ .enable = limit },
+        .enable_memory => .memory,
+        .disable => .disable,
+        .clear => .clear,
+        .status, .read, .memory, .record => null,
+    };
+    if (action) |update| {
+        changes.* = .{};
+        try profile.configure(io, home, update, &changes.*.?);
     }
-    const status = try profile.status(io, home, allocator);
-    try std.json.Stringify.value(status, .{ .escape_unicode = true }, writer);
-    try writer.writeByte('\n');
+    switch (request) {
+        .read => |count| try profile.writeRecent(io, home, allocator, count, writer),
+        .memory => |count| try profile.writeMemory(io, home, allocator, count, writer),
+        .record => switch (try recordProfile(io, home, writer)) {
+            .finished => {},
+            .disabled => {
+                stderr.diagnosticBytes("rui: run rui profile enable before connecting the SDK.\n");
+                return error.InvalidInvocation;
+            },
+            .malformed => {
+                stderr.diagnosticBytes("rui: invalid timing stream. Use the matching Rui SDK.\n");
+                return error.InvalidInvocation;
+            },
+        },
+        else => try profile.writeStatus(io, home, allocator, writer),
+    }
+    try writer.flush();
 }
 
 const RecordingResult = enum { finished, disabled, malformed };
@@ -983,6 +989,29 @@ test "profile record validates the entire timing tuple before recording any phas
         try std.testing.expectEqual(1, profile.testCount(phase));
 }
 
+test "rui profile output keeps both committed results when only the final flush fails" {
+    const profile = @import("profile.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var changes: ?profile.Changes = null;
+    var buffer: [4096]u8 = undefined;
+    var output: std.Io.Writer = .{
+        .buffer = &buffer,
+        .vtable = &.{ .drain = std.Io.Writer.fixedDrain, .flush = struct {
+            fn fail(_: *std.Io.Writer) std.Io.Writer.Error!void {
+                return error.WriteFailed;
+            }
+        }.fail },
+    };
+    try std.testing.expectError(error.WriteFailed, profileCommand(std.testing.io, home, std.testing.allocator, .enable_memory, &output, &changes));
+    try std.testing.expectEqual(profile.Changes{ .timings = .committed, .memory = .committed }, changes.?);
+    const report = try std.json.parseFromSlice(profile.Status, std.testing.allocator, output.buffered(), .{});
+    defer report.deinit();
+    try std.testing.expectEqual(profile.Mode.timings_memory, report.value.mode());
+}
+
 test "rui profile commands report persisted state and location in a temporary home" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1000,7 +1029,9 @@ test "rui profile commands report persisted state and location in a temporary ho
         .{ .request = .clear, .enabled = false },
     }) |case| {
         var output: std.Io.Writer.Allocating = .init(allocator);
-        try profileCommand(std.testing.io, home, allocator, case.request, &output.writer);
+        var changes: ?@import("profile.zig").Changes = null;
+        try profileCommand(std.testing.io, home, allocator, case.request, &output.writer, &changes);
+        try std.testing.expectEqual(case.request != .status, changes != null);
         const Report = struct { enabled: bool, path: []const u8, limit_bytes: u64 };
         const report = try std.json.parseFromSliceLeaky(Report, allocator, output.written(), .{ .ignore_unknown_fields = true });
         try std.testing.expectEqual(case.enabled, report.enabled);
@@ -2370,7 +2401,11 @@ fn requireInteractiveTerminal(init: std.process.Init, purpose: []const u8) !void
 fn newSession(init: std.process.Init, args: []const []const u8) !void {
     const options = try NewSessionOptions.parse(args) orelse return std.Io.File.stdout().writeStreamingAll(init.io, usage_text);
     try requireInteractiveTerminal(init, "to open the overview");
-    if (try RelaunchStartup.read(init, options.store)) |restored| {
+    const restoration = RelaunchStartup.read(init, options.store) catch |err| {
+        stderr.diagnosticBytes("rui: Could not restore the open Session and drafts after relaunch.\n");
+        return reportedFailure(err);
+    };
+    if (restoration) |restored| {
         defer restored.handoff.deinit();
         return openExistingOverview(init, restored.paths.selector(), if (restored.handoff.value.open) |id| id[0..protocol.session_id_bytes].* else null, .{
             .store = restored.paths.selector(),
@@ -2424,18 +2459,84 @@ const RelaunchStartup = struct {
     handoff: std.json.Parsed(@import("relaunch_handoff.zig").Payload),
 
     fn read(init: std.process.Init, explicit_store: ?[]const u8) !?RelaunchStartup {
-        const named = init.environ_map.get("RUI_RELAUNCH") orelse return null;
-        if (named.len == 0) return null;
-        const home = init.environ_map.get("HOME") orelse return null;
         const handoff = @import("relaunch_handoff.zig");
+        if (!handoff.pending(init.environ_map)) return null;
+        const home = init.environ_map.get("HOME") orelse return null;
         const destination = explicit_store orelse {
-            if (handoff.read(init, home, "")) |value| value.deinit();
+            if (try handoff.read(init, home, "")) |value| value.deinit();
             return null;
         };
         const paths = try preflightExistingOverview(init.io, destination);
-        return .{ .paths = paths, .handoff = handoff.read(init, home, paths.selector()) orelse return null };
+        return .{ .paths = paths, .handoff = try handoff.read(init, home, paths.selector()) orelse return null };
     }
 };
+
+test "relaunch startup consumes drafts once and reports failures to restore them" {
+    const Fault = struct {
+        fn read(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+            return error.InputOutput;
+        }
+
+        fn stat(_: ?*anyopaque, _: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            return error.SystemResources;
+        }
+    };
+    const handoff = @import("relaunch_handoff.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+    var init: std.process.Init = undefined;
+    init.gpa = gpa;
+    init.io = io;
+    init.environ_map = &environment;
+    const store = try std.fs.path.join(gpa, &.{ home, "store" });
+    defer gpa.free(store);
+    var lease = try platform.StoreLease.acquire(io, store);
+    lease.release();
+    const payload: handoff.Payload = .{
+        .v = 1,
+        .store = store,
+        .open = "aaaaaa",
+        .overview = .{ .bytes = "", .cursor = 0 },
+        .drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "draft", .cursor = 2 } }},
+        .line = "",
+    };
+    const bytes = try handoff.encode(gpa, payload);
+    defer gpa.free(bytes);
+    for (std.enums.values(enum { restore, allocation, read, stat })) |mode| {
+        const path = try handoff.writeEncoded(init, home, bytes);
+        defer gpa.free(path);
+        try environment.put("RUI_RELAUNCH", path);
+        var startup = init;
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        var table = io.vtable.*;
+        startup.io.vtable = &table;
+        switch (mode) {
+            .restore => {},
+            .allocation => startup.gpa = failing.allocator(),
+            .read => table.fileReadPositional = Fault.read,
+            .stat => table.fileStat = Fault.stat,
+        }
+        const result = RelaunchStartup.read(startup, store);
+        defer if (result) |restored| {
+            if (restored) |value| value.handoff.deinit();
+        } else |_| {};
+        try std.testing.expectEqualStrings("", environment.get("RUI_RELAUNCH").?);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
+        switch (mode) {
+            .restore => try std.testing.expectEqualDeep(payload, (try result).?.handoff.value),
+            .allocation => try std.testing.expectError(error.OutOfMemory, result),
+            .read => try std.testing.expectError(error.InputOutput, result),
+            .stat => try std.testing.expectError(error.SystemResources, result),
+        }
+    }
+}
 
 fn relaunchArguments(executable: []const u8, store: []const u8, selectors: new_session_selection.Intent, buffer: *[7][]const u8) []const []const u8 {
     buffer[0] = executable;

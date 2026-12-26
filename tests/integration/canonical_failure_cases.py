@@ -276,8 +276,10 @@ def interactive_cases(state, binding=False, null_code=False):
     home = state / ("null-interactive" if null_code else "binding-interactive" if binding else "interactive")
     home.mkdir()
     store = home / "store"
-    endpoint = fixture.SuccessEndpoint([fixture.sse_tool_calls("canonical-tool", [("bash", "canonical-call",
-        '{"cmd":"true","timeout_ms":null,"description":"Check successful shell exit"}')]),
+    tool = fixture.sse_tool_calls("canonical-tool", [("bash", "canonical-call",
+        '{"cmd":"true","timeout_ms":null,"description":"Check successful shell exit"}')])
+    release_tool = threading.Event()
+    endpoint = fixture.SuccessEndpoint([(tool, release_tool) if binding else tool,
         fixture.sse_answer("canonical-answer", "canonical-reason", "canonical-message", "denied tool saved")[0],
         fixture.sse_answer("confirmed-answer", "confirmed-reason", "confirmed-message", "accepted work remains accepted")[0],
         fixture.sse_answer("first-answer", "first-reason", "first-message", "created work remains accepted")[0]])
@@ -424,6 +426,7 @@ def interactive_cases(state, binding=False, null_code=False):
                         assert recovered["status"] == "accepted" and recovered["replayed"] is True, recovered
                         assert record.read_bytes() == original
                         if route == "/v1/message":
+                            release_tool.set()
                             output += human.await_screen(master, human.CHOICE)
                             output += human.action_ready(ready_read, master)
                     card = binding and route == "/v1/message"
@@ -515,6 +518,7 @@ def interactive_cases(state, binding=False, null_code=False):
                 os.close(ready_read)
                 os.close(ready_write)
     finally:
+        release_tool.set()
         fixture.stop_host(host)
         endpoint.retire()
     print(f"{'null' if null_code else 'binding' if binding else 'canonical'} PTY: Configure/Message/Permission/first send fail before outcome interpretation, restore terminal and retain original capture", flush=True)

@@ -1707,6 +1707,17 @@ noinline fn reportWrongStoreVersion(store_path: []const u8, found_schema_version
     _ = rui_write_readiness(2, text.ptr, text.len);
 }
 
+const ReadinessPath = struct {
+    bytes: []const u8,
+
+    pub fn format(self: ReadinessPath, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (std.mem.findAny(u8, self.bytes, "\r\n") == null) return writer.writeAll(self.bytes);
+        try writer.writeAll("file:");
+        const path: std.Uri.Component = .{ .raw = self.bytes };
+        try path.formatPath(writer);
+    }
+};
+
 noinline fn writeReadiness(
     paths: *const platform.Paths,
     instance: protocol.InstanceId,
@@ -1719,10 +1730,10 @@ noinline fn writeReadiness(
 ) !void {
     var ready: protocol.DiagnosticBuffer = .{};
     const instance_hex = std.fmt.bytesToHex(instance, .lower);
-    try ready.appendFmt("ready instance={s} store={s} socket={s} active_capacity={d} intake_capacity={d} descriptor_requirement={d} descriptor_limit={s} custody_record_bytes={d} execution_slot_bytes={d} model_preparation_bytes={d} scratch_limit_bytes={d} retention_entry_bytes={d} retention_capacity={d} bash_execution=enabled execution={s}", .{
+    try ready.appendFmt("ready instance={s} store={f} socket={f} active_capacity={d} intake_capacity={d} descriptor_requirement={d} descriptor_limit={s} custody_record_bytes={d} execution_slot_bytes={d} model_preparation_bytes={d} scratch_limit_bytes={d} retention_entry_bytes={d} retention_capacity={d} bash_execution=enabled execution={s}", .{
         &instance_hex,
-        paths.store_identity.slice(),
-        paths.socket.slice(),
+        ReadinessPath{ .bytes = paths.store_identity.slice() },
+        ReadinessPath{ .bytes = paths.socket.slice() },
         active_capacity,
         intake_capacity,
         descriptor_requirement,
@@ -4148,7 +4159,7 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
         .{ .path = "observe-command", .body = try std.fmt.allocPrint(arena, head ++ "observe_command\",\"store\":\"s\",\"key\":\"parts-message\"}}", .{}), .has = "\"type\":\"parts\"" },
         .{ .path = "inspect-session", .body = try std.fmt.allocPrint(arena, head ++ "inspect_session\",\"store\":\"s\",\"session\":\"{s}\"}}", .{session.slice()}) },
         .{ .path = "activity-search", .body = try std.fmt.allocPrint(arena, head ++ "activity_search\",\"store\":\"s\",\"session\":\"{s}\",\"query\":\"after\",\"kinds\":[\"admission\",\"user\",\"tool_result\"],\"before_position\":null,\"before_ordinal\":null,\"limit\":\"16\"}}", .{session.slice()}), .has = "\"part\":\"2\"" },
-        .{ .path = "list-sessions", .body = try std.fmt.allocPrint(arena, head ++ "list_sessions\",\"store\":\"s\",\"workspace\":null,\"after\":\"0\",\"ceiling\":\"0\"}}", .{}) },
+        .{ .path = "list-sessions", .body = try std.fmt.allocPrint(arena, head ++ "list_sessions\",\"store\":\"s\",\"workspace\":null,\"before\":\"0\"}}", .{}) },
         .{ .path = "read-action-arguments", .body = try std.fmt.allocPrint(arena, head ++ "read_action_arguments\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }) },
         .{ .path = "read-action-call-id", .body = try std.fmt.allocPrint(arena, head ++ "read_action_call_id\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }) },
         .{ .path = "read-result", .body = try std.fmt.allocPrint(arena, head ++ "read_result\",\"store\":\"s\",\"key\":\"parts-message\"}}", .{}), .status = "409", .has = "result_not_ready" },

@@ -100,8 +100,8 @@ fn expectArchived(storage: *Store, tmp: *std.testing.TmpDir, expected: []const p
 
 fn expectListed(page: *const protocol_reply.SessionListPage, ids: *const Ids) !void {
     try std.testing.expectEqual(2, page.count);
-    try std.testing.expectEqualStrings(ids[0].slice(), page.rows[0].reference.slice());
-    try std.testing.expectEqualStrings(ids[2].slice(), page.rows[1].reference.slice());
+    try std.testing.expectEqualStrings(ids[2].slice(), page.rows[0].reference.slice());
+    try std.testing.expectEqualStrings(ids[0].slice(), page.rows[1].reference.slice());
 }
 
 const View = enum { live, archived_left_out, archived_bare };
@@ -290,7 +290,7 @@ test "a session list pages past chats with unusable references, full pages stayi
         const page = try readScopedPage(&storage, &tmp, null, cursor);
         pages += 1;
         for (page.rows[0..page.count]) |*row| {
-            try std.testing.expectEqualStrings(healthy[shown].slice(), row.reference.slice());
+            try std.testing.expectEqualStrings(healthy[total - 1 - shown].slice(), row.reference.slice());
             shown += 1;
         }
         cursor = page.next orelse break;
@@ -352,9 +352,9 @@ test "an unreadable member of a creator cycle leaves the list alone" {
     try damage(&storage, "UPDATE session SET created_at=0 WHERE session_ref=?1", .{right.slice()});
     const page = try readScopedPage(&storage, &tmp, null, .{});
     try std.testing.expectEqual(2, page.count);
-    try std.testing.expectEqualStrings(left.slice(), page.rows[0].reference.slice());
-    try std.testing.expectEqual(0, page.rows[0].descendant_count);
-    try std.testing.expectEqualStrings(healthy.slice(), page.rows[1].reference.slice());
+    try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
+    try std.testing.expectEqualStrings(left.slice(), page.rows[1].reference.slice());
+    try std.testing.expectEqual(0, page.rows[1].descendant_count);
 }
 
 test "a chat with a negative creation number leaves every page and the Host keeps running" {
@@ -629,7 +629,7 @@ fn damage(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
 }
 
 fn readScopedPage(storage: *Store, tmp: *std.testing.TmpDir, scope: ?[]const u8, cursor: protocol_reply.SessionListCursor) !protocol_reply.SessionListPage {
-    var request: protocol.ListSessions = .{ .after = cursor.after, .ceiling = cursor.ceiling, .since = cursor.since };
+    var request: protocol.ListSessions = .{ .before = cursor.before, .since = cursor.since };
     if (scope) |path| {
         request.workspace = .{};
         try request.workspace.?.set(path);
@@ -664,11 +664,11 @@ fn expectUncounted(comptime sql: [:0]const u8, state: Child, between: usize) !vo
     var storage: Store = undefined;
     try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const parent = try configureTestSession(&storage, "cause-parent");
     var key: [32]u8 = undefined;
     for (0..between) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "cause-between-{d}", .{index}));
     const child = try configureTestSession(&storage, "cause-child");
     const sibling = try configureTestSession(&storage, "cause-sibling");
+    const parent = try configureTestSession(&storage, "cause-parent");
     if (state == .retrying) {
         try submitTestMessage(&storage, &tmp, "cause-input", "cause-message", child.slice(), "q");
         const model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;

@@ -562,7 +562,7 @@ pub fn leafMatches(pattern: []const u8, setting: []const u8) bool {
     return b.next() == null;
 }
 
-pub fn pathLeaf(setting: []const u8) ?Leaf {
+fn pathLeaf(setting: []const u8) ?Leaf {
     for (leaves) |leaf| if (std.mem.eql(u8, leaf.kind, "path") and leafMatches(leaf.pattern, setting)) return leaf;
     return null;
 }
@@ -1384,34 +1384,70 @@ fn readPresets(dest: *Presets, value: std.json.Value, at: []const u8, read: *con
     dest.* = .{ .specs = retained, .memory = memory };
 }
 
+const Assignment = union(enum) {
+    cli: []const u8,
+    json: std.json.Value,
+
+    fn value(self: Assignment, comptime T: type, at: []const u8, read: *const Read) Error!std.json.Value {
+        const arg = switch (self) {
+            .json => |parsed| return parsed,
+            .cli => |raw| raw,
+        };
+        const Bare = if (@typeInfo(T) == .optional) Held(T) else T;
+        if (comptime isKind(Bare) and Bare.kind == .path) return .{ .string = arg };
+        if (self.isNull()) return .null;
+        if (arg.len != 0) switch (arg[0]) {
+            '"', '{', '[' => return parseJson(read, arg, at),
+            else => {},
+        };
+        if (comptime isKind(Bare)) switch (Bare.kind) {
+            .text, .url, .choice => return .{ .string = arg },
+            .secret => {
+                var source: std.json.ObjectMap = .{};
+                if (std.mem.startsWith(u8, arg, "env:")) {
+                    try source.put(read.arena, "env", .{ .string = arg["env:".len..] });
+                } else if (std.mem.startsWith(u8, arg, "file:")) {
+                    try source.put(read.arena, "file", .{ .string = arg["file:".len..] });
+                } else return refuse(read.failure, at, "CLI secrets must name env:NAME or file:PATH");
+                return .{ .object = source };
+            },
+            else => {},
+        };
+        return parseJson(read, arg, at);
+    }
+
+    fn isNull(self: Assignment) bool {
+        return switch (self) {
+            .cli => |arg| std.mem.eql(u8, arg, "null"),
+            .json => |parsed| parsed == .null,
+        };
+    }
+};
+
 pub fn assign(settings: *Settings, gpa: std.mem.Allocator, leaf_path: []const u8, value: []const u8, checks: Checks, failure: *start_report.Failure) Error!void {
+    return assignBytes(.cli, settings, gpa, leaf_path, value, checks, failure);
+}
+
+pub fn assignJson(settings: *Settings, gpa: std.mem.Allocator, leaf_path: []const u8, bytes: []const u8, checks: Checks, failure: *start_report.Failure) Error!void {
+    return assignBytes(.json, settings, gpa, leaf_path, bytes, checks, failure);
+}
+
+fn assignBytes(format: std.meta.Tag(Assignment), settings: *Settings, gpa: std.mem.Allocator, leaf_path: []const u8, bytes: []const u8, checks: Checks, failure: *start_report.Failure) Error!void {
     var wiping: secret_value.WipingAllocator = .{ .backing = gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
     const read: Read = .{ .arena = memory.allocator(), .gpa = gpa, .origin = .file, .checks = checks, .failure = failure };
     errdefer settings.wipe();
     if (leaf_path.len == 0) return unknown(failure, leaf_path);
-    try assignAt(Settings, settings, leaf_path, value, leaf_path, &read);
-}
-fn cliValue(comptime T: type, input: []const u8, at: []const u8, read: *const Read) Error!std.json.Value {
-    const Bare = if (@typeInfo(T) == .optional) Held(T) else T;
-    if (comptime isKind(Bare) and Bare.kind == .path) return .{ .string = input };
-    if (std.mem.eql(u8, input, "null") or std.mem.startsWith(u8, input, "\"") or std.mem.startsWith(u8, input, "{") or std.mem.startsWith(u8, input, "[")) return parseJson(read, input, at);
-    if (@typeInfo(T) == .optional) return cliValue(Held(T), input, at, read);
-    if (comptime isKind(T)) switch (T.kind) {
-        .text, .path, .url, .choice => return .{ .string = input },
-        .count, .flag => return parseJson(read, input, at),
-        .secret => {
-            var source: std.json.ObjectMap = .{};
-            if (std.mem.startsWith(u8, input, "env:")) try source.put(read.arena, "env", .{ .string = input["env:".len..] }) else if (std.mem.startsWith(u8, input, "file:")) try source.put(read.arena, "file", .{ .string = input["file:".len..] }) else return refuse(read.failure, at, "CLI secrets must name env:NAME or file:PATH");
-            return .{ .object = source };
-        },
-        else => {},
+    const input: Assignment = switch (format) {
+        .cli => .{ .cli = bytes },
+        .json => .{ .json = try parseJson(&read, bytes, leaf_path) },
     };
-    return parseJson(read, input, at);
+    try assignAt(Settings, settings, leaf_path, input, leaf_path, &read);
 }
-fn assignAt(comptime T: type, dest: *T, remaining: []const u8, input: []const u8, full: []const u8, read: *const Read) Error!void {
-    if (remaining.len == 0) return readValue(T, dest, try cliValue(T, input, full, read), full, read);
+
+fn assignAt(comptime T: type, dest: *T, remaining: []const u8, input: Assignment, full: []const u8, read: *const Read) Error!void {
+    if (remaining.len == 0) return readValue(T, dest, try input.value(T, full, read), full, read);
     if (comptime isList(T)) return unknown(read.failure, full);
     if (@typeInfo(T) == .optional) {
         try ensurePresent(T, dest, read.gpa);
@@ -1434,7 +1470,7 @@ fn assignAt(comptime T: type, dest: *T, remaining: []const u8, input: []const u8
                 if (!validName(head)) return refuse(read.failure, full, "invalid entry name");
                 var index: usize = 0;
                 while (index < dest.len and !std.mem.eql(u8, dest.names[index].slice(), head)) : (index += 1) {}
-                if (tail.len == 0 and std.mem.eql(u8, input, "null")) {
+                if (tail.len == 0 and input.isNull()) {
                     if (index < dest.len) {
                         vacate(T.Child, &dest.values[index], .{});
                         vacate(@TypeOf(dest.names[index]), &dest.names[index], .{});
@@ -1462,7 +1498,7 @@ fn assignAt(comptime T: type, dest: *T, remaining: []const u8, input: []const u8
                 if (!preset_value.validPresetName(head)) return refuse(read.failure, full, "invalid preset name");
                 var entries: std.json.ObjectMap = .{};
                 for (dest.specs) |preset| if (!std.mem.eql(u8, preset.name, head)) try entries.put(read.arena, preset.name, .{ .object = preset.spec });
-                const value = try parseJson(read, input, full);
+                const value = try input.value(T, full, read);
                 if (value != .null) try entries.put(read.arena, head, value);
                 return readPresets(dest, .{ .object = entries }, "presets", read);
             },
@@ -2957,7 +2993,7 @@ const VacancyWitness = struct {
             if (Child == McpServer) {
                 var path_buffer: [64]u8 = undefined;
                 try checkedAssign(owner, gpa, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}", .{at}), "null", &failure);
-            } else try assignAt(Set, values, at, "null", at, &read);
+            } else try assignAt(Set, values, at, .{ .cli = "null" }, at, &read);
             try std.testing.expectEqual(population - 1, values.len);
             var total = copies(std.mem.asBytes(owner));
             if (Child == McpServer) total += copies(std.mem.sliceAsBytes(values.values));
@@ -2973,7 +3009,7 @@ const VacancyWitness = struct {
             }
             try std.testing.expectEqual((population - 1) * @as(usize, if (Child == McpServer) 2 else 5), total);
             const key_name = if (Child == McpServer) "bearerToken" else "key";
-            try assignAt(Set, values, "replacement." ++ key_name, "env:NEW_\xff", "replacement." ++ key_name, &read);
+            try assignAt(Set, values, "replacement." ++ key_name, .{ .cli = "env:NEW_\xff" }, "replacement." ++ key_name, &read);
             try std.testing.expectEqual(population, values.len);
             try readValue(Set, values, try parseJson(&read, "{\"new\":{}}", "set"), "set", &read);
             try std.testing.expectEqual(@as(usize, 0), copies(std.mem.asBytes(owner)));

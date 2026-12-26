@@ -12,13 +12,15 @@ const TRANSLATION_VERSION = 4;
 
 export const RESUME_GUIDANCE = `Resuming requires the same pi-durable release and translation version, and a
 conversation that nothing has added to since. If any of them changes, restart only unfinished imports. Call importConversation with each
-conversation ID and a new namespace. The CLI would also copy sealed conversations.`;
+conversation ID, a new namespace and a Session spec. The CLI would also copy sealed conversations.`;
 
 /** What this spoke needs of a Host: a Session by idempotency key, and the import driver over the
  * three doors. `Rui` has both. */
 export interface PiImportHost {
 	readonly sessions: {
 		create(spec: SessionCreate, options: { idempotencyKey: string }): Promise<{ readonly id: string }>;
+		/** Required only for `session: "existing"`. Look up the accepted creation without submitting a spec. */
+		createdBy?(key: string, signal?: AbortSignal): Promise<{ readonly id: string } | undefined>;
 	};
 	importHistory(options: ImportHistoryOptions): Promise<ImportedHistory>;
 }
@@ -39,12 +41,11 @@ export interface PiImportOptions {
 	 */
 	readonly context: unknown;
 	/**
-	 * The spec each imported conversation's Session is created with. It stays the same across the
-	 * runs of one namespace: a Session is found by its idempotency key, and the Host refuses a
-	 * repeat of a key whose content changed (`idempotency_key_conflict`), so a spec edited while
-	 * an import is open leaves that import unfinished until the old spec is passed again.
+	 * Pass the same spec on each run to create or replay the Session. To resume after a Host
+	 * upgrade that refuses the original spec, pass `"existing"` to use only the Session created
+	 * under the conversation's key. This never creates a Session or submits new settings.
 	 */
-	readonly session: SessionCreate;
+	readonly session: SessionCreate | "existing";
 	/**
 	 * The pi-durable release to record, defaulting to `piDurableVersion()`. The source format
 	 * also includes the translation version. Pinning the release cannot resume an import
@@ -173,6 +174,21 @@ export function readConversation(storage: PiStorage, conversationId: number, opt
 	return { items: items(), skipped: translator.skipped, get scan() { return scan; } };
 }
 
+async function importSessionId(sessions: PiImportHost["sessions"], key: string, { session, signal }: PiImportOptions): Promise<string> {
+	if (session === "existing") {
+		if (!sessions.createdBy) throw new Error(`Recovering ${key} requires a Host client with sessions.createdBy`);
+		const saved = await sessions.createdBy(key, signal);
+		if (!saved) throw new Error(`No Session was created under ${key}. Check the namespace and conversation ID.`);
+		return saved.id;
+	}
+	try {
+		return (await sessions.create(session, { idempotencyKey: key })).id;
+	} catch (error) {
+		if (!(error instanceof RuiRequestError) || error.code !== "idempotency_key_conflict") throw error;
+		throw new RuiRequestError(error.type, error.code, `The Session key ${key} conflicts. Check the original spec. If that spec conflicts after a Host upgrade, pass session: "existing" to resume with the saved Session. [${error.code}]`);
+	}
+}
+
 /**
  * Imports one conversation into its Session and seals it. Undefined when `storage` holds no such
  * conversation, which is the answer a lazy open gives for an unknown id.
@@ -189,15 +205,10 @@ export async function importConversation(
 	if (await storage.conversation(conversationId, options.context) === undefined) return undefined;
 	const { namespace, signal } = options;
 	const key = sessionKeyOf(namespace, conversationId);
-	const session = await host.sessions.create(options.session, { idempotencyKey: key }).catch((error: unknown) => {
-		if (error instanceof RuiRequestError && error.code === "idempotency_key_conflict") {
-			throw new RuiRequestError(error.type, error.code, `The Session of pi-durable conversation ${conversationId} (${key}) was created with another spec: pass the spec its import began with. [${error.code}]`);
-		}
-		throw error;
-	});
+	const session = await importSessionId(host.sessions, key, options);
 	const read = readConversation(storage, conversationId, options);
 	const imported = await host.importHistory({
-		session: session.id,
+		session,
 		source: sourceOf(namespace, conversationId, options.version ?? piDurableVersion()),
 		items: read.items,
 		...(signal === undefined ? {} : { signal }),
@@ -211,7 +222,7 @@ export async function importConversation(
 		throw error;
 	});
 	return {
-		conversationId, namespace, session: session.id, importId: imported.importId, sealed: imported.sealed,
+		conversationId, namespace, session, importId: imported.importId, sealed: imported.sealed,
 		scan: read.scan, sent: imported.sent, landed: imported.landed, droppedReasoning: imported.droppedReasoning, skipped: read.skipped,
 	};
 }

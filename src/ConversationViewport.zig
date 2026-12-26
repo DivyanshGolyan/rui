@@ -80,32 +80,28 @@ fn rowsUsed(result: vaxis.Window.PrintResult) u16 {
 }
 
 pub const Colours = TranscriptRun.Colours;
-pub const RetainedStyle = TranscriptRun.RetainedStyle;
-pub const CellStyle = TranscriptRun.CellStyle;
-pub const cellStyle = TranscriptRun.cellStyle;
-
-const foregroundIndex = TranscriptRun.foregroundIndex;
-const body_bit = TranscriptRun.body_bit;
-const user_start_bit: RetainedStyle = 1 << 11;
-const user_end_bit: RetainedStyle = 1 << 12;
-const full_width_bit: RetainedStyle = 1 << 13;
-const tiles_bit: RetainedStyle = 1 << 14;
-const code_index: u8 = 5;
-const user_message_bit = TranscriptRun.user_message_bit;
-const leader_bit = TranscriptRun.leader_bit;
-const quoted_bit = TranscriptRun.quoted_bit;
-const foreground_mask = TranscriptRun.foreground_mask;
-const linked_index = TranscriptRun.linked_index;
-const address_index = TranscriptRun.address_index;
-const user_bit = TranscriptRun.user_bit;
-const summary_bit = TranscriptRun.summary_bit;
-
-pub fn seamStyle(value: RetainedStyle) RetainedStyle {
-    return (value & (body_bit | user_message_bit | user_start_bit | user_end_bit | full_width_bit | leader_bit | quoted_bit)) | (if (foregroundIndex(value) == code_index) @as(RetainedStyle, code_index) << 3 else 0);
-}
+const transcript_style = @import("transcript_style.zig");
+pub const RetainedStyle = transcript_style.RetainedStyle;
+pub const CellStyle = transcript_style.CellStyle;
+pub const cellStyle = transcript_style.cellStyle;
+pub const seamStyle = transcript_style.seamStyle;
+const foregroundIndex = transcript_style.foregroundIndex;
+const body_bit = transcript_style.body_bit;
+const user_start_bit = transcript_style.user_start_bit;
+const user_end_bit = transcript_style.user_end_bit;
+const full_width_bit = transcript_style.full_width_bit;
+const tiles_bit = transcript_style.tiles_bit;
+const code_index = transcript_style.code_index;
+const user_message_bit = transcript_style.user_message_bit;
+const leader_bit = transcript_style.leader_bit;
+const quoted_bit = transcript_style.quoted_bit;
+const foreground_mask = transcript_style.foreground_mask;
+const linked_index = transcript_style.linked_index;
+const address_index = transcript_style.address_index;
+const messageRole = transcript_style.messageRole;
 
 fn isSidenote(value: RetainedStyle) bool {
-    return value & (user_bit | summary_bit) == summary_bit;
+    return messageRole(value) == .sidenote;
 }
 
 pub const Summaries = struct { count: usize = 0, first: ?usize = null, last: ?usize = null };
@@ -133,68 +129,6 @@ const Link = enum {
     }
 };
 
-const CodeEffect = union(enum) { none, user_start, user_end, tiles, table: TerminalText.TableMark };
-
-fn applyCode(style: *RetainedStyle, code: []const u8) CodeEffect {
-    const eql = std.mem.eql;
-    if (eql(u8, code, TerminalText.user_message_on)) {
-        style.* |= user_message_bit;
-        return .user_start;
-    }
-    if (eql(u8, code, TerminalText.user_message_resume)) {
-        style.* |= user_message_bit;
-        return .none;
-    }
-    if (eql(u8, code, TerminalText.user_message_off)) {
-        style.* &= ~user_message_bit;
-        return .user_end;
-    }
-    inline for (std.enums.values(TerminalText.TableMark)) |mark| {
-        if (eql(u8, code, mark.code())) return .{ .table = mark };
-    }
-    if (eql(u8, code, TerminalText.tiles_on)) return .tiles;
-    style.* = if (eql(u8, code, TerminalText.leader_on))
-        style.* | leader_bit
-    else if (eql(u8, code, TerminalText.quoted_leader_on))
-        style.* | leader_bit | quoted_bit
-    else if (eql(u8, code, TerminalText.leader_off))
-        style.* & ~(leader_bit | quoted_bit)
-    else if (eql(u8, code, TerminalText.full_width_on))
-        style.* | full_width_bit
-    else if (eql(u8, code, TerminalText.full_width_off))
-        style.* & ~full_width_bit
-    else if (eql(u8, code, TerminalText.body_on))
-        style.* | body_bit
-    else if (eql(u8, code, TerminalText.body_off))
-        style.* & ~(body_bit | full_width_bit)
-    else if (eql(u8, code, "\x1b[0m"))
-        style.* & (body_bit | user_message_bit | full_width_bit)
-    else if (eql(u8, code, "\x1b[1m"))
-        style.* | 1
-    else if (eql(u8, code, "\x1b[3m"))
-        style.* | 2
-    else if (eql(u8, code, "\x1b[4m"))
-        style.* | 4
-    else if (eql(u8, code, "\x1b[2m"))
-        style.* | user_bit
-    else if (eql(u8, code, "\x1b[2;8m"))
-        style.* | user_bit | summary_bit
-    else if (eql(u8, code, "\x1b[8m"))
-        (style.* & ~user_bit) | summary_bit
-    else if (eql(u8, code, "\x1b[39m"))
-        style.* & ~foreground_mask
-    else
-        (style.* & ~foreground_mask) | (@as(RetainedStyle, colourIndex(code)) << 3);
-    return .none;
-}
-
-fn colourIndex(code: []const u8) u8 {
-    for (colour_codes, 1..) |known, index| if (std.mem.eql(u8, code, known)) return @intCast(index);
-    unreachable;
-}
-
-const colour_codes = [_][]const u8{ "\x1b[33m", "\x1b[90m", "\x1b[91m", "\x1b[94m", "\x1b[40m" };
-
 pub const Resume = struct {
     style: RetainedStyle = 0,
     control: [8]u8 = undefined,
@@ -202,7 +136,7 @@ pub const Resume = struct {
     link: Link = .none,
     address_empty: bool = true,
 
-    pub const escapes_capacity = 64;
+    pub const escapes_capacity = transcript_style.escapes_capacity;
 
     pub fn feed(self: *Resume, bytes: []const u8) void {
         for (bytes) |byte| {
@@ -218,7 +152,7 @@ pub const Resume = struct {
             self.control_length += 1;
             const code = self.control[0..self.control_length];
             if (byte == 'm') {
-                _ = applyCode(&self.style, code);
+                _ = transcript_style.applyCode(&self.style, code);
             } else if (std.mem.eql(u8, code, TerminalText.link_open)) {
                 self.link = self.link.next(.open);
                 self.address_empty = true;
@@ -234,27 +168,7 @@ pub const Resume = struct {
     }
 
     pub fn escapes(self: *const Resume, buffer: *[escapes_capacity]u8) []const u8 {
-        var out: std.Io.Writer = .fixed(buffer);
-        const style = self.style;
-        const flags = [_]struct { bit: RetainedStyle, code: []const u8 }{
-            .{ .bit = body_bit, .code = TerminalText.body_on },
-            .{ .bit = full_width_bit, .code = TerminalText.full_width_on },
-            .{ .bit = user_message_bit, .code = TerminalText.user_message_resume },
-            .{ .bit = 1, .code = "\x1b[1m" },
-            .{ .bit = 2, .code = "\x1b[3m" },
-            .{ .bit = 4, .code = "\x1b[4m" },
-        };
-        for (flags) |flag| if (style & flag.bit != 0) out.writeAll(flag.code) catch unreachable;
-        if (style & leader_bit != 0) out.writeAll(if (style & quoted_bit != 0) TerminalText.quoted_leader_on else TerminalText.leader_on) catch unreachable;
-        out.writeAll(switch (style & (user_bit | summary_bit)) {
-            0 => "",
-            user_bit => "\x1b[2m",
-            summary_bit => "\x1b[8m",
-            else => "\x1b[2;8m",
-        }) catch unreachable;
-        const index = foregroundIndex(style);
-        if (index != 0) out.writeAll(colour_codes[index - 1]) catch unreachable;
-        return out.buffered();
+        return transcript_style.escapes(self.style, buffer);
     }
 };
 
@@ -337,7 +251,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                     self.control[self.control_length] = byte;
                     self.control_length += 1;
                     if (byte == 'm') {
-                        switch (applyCode(&self.style, self.control[0..self.control_length])) {
+                        switch (transcript_style.applyCode(&self.style, self.control[0..self.control_length])) {
                             .none => {},
                             .user_start => self.user_start_pending = true,
                             .user_end => {
@@ -408,7 +322,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const index: u8 = switch (self.link) {
                 .none => return self.style,
                 .address => address_index,
-                .text => if (self.style & 4 != 0 and foregroundIndex(self.style) >= 1 and foregroundIndex(self.style) <= 4) return self.style else linked_index,
+                .text => if (transcript_style.isLinked(self.style)) return self.style else linked_index,
             };
             return (self.style & ~foreground_mask) | (@as(RetainedStyle, index) << 3);
         }
@@ -482,7 +396,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (value & quoted == quoted) return false;
             if (self.bytes[position] != ' ') return true;
             if (value & leader_bit != 0) return false;
-            return position == 0 or self.styles[position - 1] & quoted != quoted;
+            return position == 0 or self.bytes[position - 1] == '\n' or self.styles[position - 1] & quoted != quoted;
         }
 
         pub fn clear(self: *Self) void {
@@ -664,6 +578,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             plain,
             user_message,
             code,
+            snippet,
             input,
             output,
             selected,
@@ -682,7 +597,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                     .plain => base.bg,
                     .user_message => colours.user_band,
                     .code, .input => colours.band,
-                    .output => colours.well,
+                    .snippet, .output => colours.well,
                     .selected => colours.selection,
                 };
                 if (kind == .output) result.fg = colours.quiet;
@@ -708,7 +623,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 .heading => if (self.headingOpen(offset)) return .selected,
             };
             if (self.lineHas(offset, user_message_bit)) return .user_message;
-            if (styled and offset < self.length and foregroundIndex(self.styles[offset]) == code_index) return .code;
             return .plain;
         }
 
@@ -745,8 +659,13 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var widest: usize = if (self.lineHas(head, tiles_bit)) bubble_text_width else 0;
             var line: ?usize = head;
             while (line) |start| {
-                if (self.tableStart(start) != null) return bubble_text_width;
-                widest = @max(widest, self.shownCells(start, self.lineEnd(start), .word));
+                const content = self.lineContent(self.skipSidenote(start));
+                if (self.textRun().mark(content.start) != null) return bubble_text_width;
+                const cells = switch (content.kind) {
+                    .header => |header| header.language.len,
+                    else => self.shownCells(content.start, self.lineEnd(start), .word),
+                };
+                widest = @max(widest, content.rails * 2 + content.padding() + cells);
                 if (self.lineHas(start, user_end_bit)) break;
                 line = self.nextLine(start);
                 if (line) |next| if (self.lineKind(next, self.lineMarker(next)) != .user_message) break;
@@ -765,8 +684,91 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return start;
         }
 
+        const Content = struct {
+            start: usize,
+            rails: usize = 0,
+            kind: union(enum) { prose, code, snippet, header: TerminalText.CodeHeader } = .prose,
+
+            fn actionCells(content: Content) u16 {
+                return if (content.kind == .header and content.kind.header.line != null) TerminalText.CodeHeader.action_cells else 0;
+            }
+
+            fn padding(content: Content) u16 {
+                return switch (content.kind) {
+                    .prose, .code => 0,
+                    .snippet => 2,
+                    .header => 1 + content.actionCells(),
+                };
+            }
+
+            fn fit(content: Content, width: u16) Interior {
+                const action = content.actionCells();
+                const room = if (width >= action) width - action else width;
+                const rails: u16 = @intCast(@min(content.rails, (room -| 2) / 2) * 2);
+                const available = room - rails;
+                const pad = content.padding() - action;
+                const inset = if (available >= 2 * pad) pad else 0;
+                return .{ .rails = rails, .inset = @intFromBool(inset != 0), .text = available - inset };
+            }
+        };
+
+        const Interior = struct {
+            rails: u16,
+            inset: u16,
+            text: u16,
+
+            fn decorate(fit: Interior, line: vaxis.Window, row: i32, plain: vaxis.Style, code: vaxis.Style, quiet: vaxis.Color) void {
+                if (fit.rails == 0 and fit.inset == 0) return;
+                var rail = plain;
+                rail.fg = quiet;
+                var continuation = code;
+                continuation.fg = quiet;
+                for (0..line.height) |y| {
+                    const wrapped = row < 0 or y > 0;
+                    for (0..fit.rails / 2) |depth| {
+                        line.writeCell(@intCast(depth * 2), @intCast(y), .{ .char = .{ .grapheme = if (wrapped) "┆" else "│", .width = 1 }, .style = rail });
+                    }
+                    if (wrapped and fit.inset != 0) line.writeCell(fit.rails, @intCast(y), .{ .char = .{ .grapheme = "↳", .width = 1 }, .style = continuation });
+                }
+            }
+        };
+
+        fn lineContent(self: *const Self, from: usize) Content {
+            var content: Content = .{ .start = from };
+            if (!styled or from >= self.length) return content;
+            const quote = leader_bit | quoted_bit;
+            const rail = "│ ";
+            while (content.start + rail.len <= self.length and self.styles[content.start] & quote == quote and
+                (self.styles[content.start] & (body_bit | full_width_bit) != 0 or self.quotes) and
+                std.mem.startsWith(u8, self.bytes[content.start..self.length], rail))
+            {
+                content.rails += 1;
+                content.start += rail.len;
+            }
+            const start = content.start;
+            if (start >= self.length) return content;
+            const style = self.styles[start];
+            if (foregroundIndex(style) == code_index and messageRole(style) != .inline_code) {
+                content.kind = if (messageRole(style) == .code_block) .snippet else .code;
+            } else if (self.textRun().hidden(start)) {
+                var end = start;
+                while (end < self.length and self.textRun().hidden(end)) end += 1;
+                if (end < self.length and self.bytes[end] == '\n' and self.styles[end] & quote == quote) {
+                    content.kind = .{ .header = TerminalText.CodeHeader.parse(self.bytes[start..end]) orelse return content };
+                }
+            }
+            return content;
+        }
+
+        pub fn codeHeader(self: *const Self, offset: usize) ?TerminalText.CodeHeader {
+            return switch (self.lineContent(self.skipSidenote(offset)).kind) {
+                .header => |header| header,
+                else => null,
+            };
+        }
+
         pub fn tableStart(self: *const Self, offset: usize) ?usize {
-            const start = self.skipSidenote(offset);
+            const start = self.lineContent(self.skipSidenote(offset)).start;
             return if (self.textRun().mark(start) != null) start else null;
         }
 
@@ -818,60 +820,90 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         fn printBody(self: *const Self, window: vaxis.Window, row: i32, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8, projection: ?*Grid.Projection, open_heading: bool) RowCount {
             const end = self.lineEnd(offset);
             const mark = self.lineMarker(offset);
-            const content_start = if (mark) |value| value.end else self.skipSidenote(offset);
+            const content: Content = if (mark) |value| .{ .start = value.end } else self.lineContent(self.skipSidenote(offset));
+            const content_start = content.start;
             const kind: Line = if (open_heading) .selected else self.lineKind(offset, mark);
             const plain = kind.style(colour, base, colours);
-            if (commit and kind.paintsBand(colour)) {
+            const body = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
+            const fit = content.fit(body.width);
+            const pane = body.child(.{ .x_off = fit.rails + fit.inset, .width = fit.text });
+            const inner: Line = switch (content.kind) {
+                .prose => .plain,
+                .code => .code,
+                .snippet, .header => .snippet,
+            };
+            var code = inner.style(colour, plain, colours);
+            if (commit and (kind.paintsBand(colour) or content.kind != .prose or fit.rails != 0)) {
                 var measuring = window;
                 measuring.height = std.math.maxInt(u16);
                 const used = self.printBody(measuring, 0, offset, false, colour, base, colours, geometry, suffix, null, open_heading);
                 const first_row: i32 = @max(row, 0);
                 const last_row: i32 = @min(row + @as(i32, @intCast(used)), window.height);
-                if (last_row > first_row) window.child(.{ .x_off = geometry.band.x, .y_off = @intCast(first_row), .width = geometry.band.width, .height = @intCast(last_row - first_row) }).fill(.{ .style = plain });
+                if (last_row > first_row) {
+                    const band = window.child(.{ .y_off = @intCast(first_row), .height = @intCast(last_row - first_row) });
+                    if (kind.paintsBand(colour)) band.child(.{ .x_off = geometry.band.x, .width = geometry.band.width }).fill(.{ .style = plain });
+                    const line = band.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
+                    if (colour and content.kind != .prose) line.child(.{ .x_off = fit.rails }).fill(.{ .style = code });
+                    fit.decorate(line, row, plain, code, if (colour) colours.quiet else plain.fg);
+                }
             }
-            if (self.tableStart(offset)) |start| {
-                const pane = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
-                const source = self.textRun().slice(start, end);
+            if (self.textRun().mark(content_start) != null) {
+                const source = self.textRun().slice(content_start, end);
                 const grid: Grid = .{ .projection = projection, .fingerprint = if (projection != null) answer_grid.fingerprint(source.bytes, source.styles) else 0, .source = source, .window = pane, .top = @intCast(row), .commit = commit, .colour = colour, .base = plain, .colours = colours };
                 const rows = answer_grid.layout(grid.source.bytes, pane.width, self.width_method, grid);
                 if (suffix.len == 0 or pane.width == 0) return rows;
                 const lower = pane.child(.{ .y_off = @intCast(@min(std.math.maxInt(i17), row + rows)), .height = std.math.maxInt(u16) });
                 return rows +| rowsUsed(lower.print(&.{.{ .text = suffix, .style = plain }}, .{ .commit = commit }));
             }
-            if (kind == .code) {
-                const line = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
-                var leading: usize = offset;
+            if (content.kind == .header) {
+                const header = content.kind.header;
+                if (commit and row >= 0 and row < pane.height and pane.width > 0) {
+                    if (colour) code.fg = colours.quiet;
+                    const label = header.language[0..@min(header.language.len, pane.width)];
+                    _ = pane.child(.{ .y_off = @intCast(row), .height = 1 }).printSegment(.{ .text = label, .style = code }, .{ .wrap = .none });
+                }
+                return 1;
+            }
+            if (content.kind != .prose) {
+                var leading = content_start;
                 while (leading < end and (self.bytes[leading] == ' ' or self.bytes[leading] == '\t')) leading += 1;
-                const indent = @min(display_text.width(self.bytes[offset..leading], .{ .viewport = self.width_method }), line.width -| 1);
-                if (commit and row >= 0) _ = self.printRange(line.child(.{ .y_off = @intCast(row), .width = indent, .height = 1 }), offset, leading, .word, false, true, colour, plain, colours, "");
-                return self.wrapRows(line.child(.{ .x_off = indent }), row, leading, end, commit, colour, plain, colours, "");
+                const wanted = display_text.width(self.bytes[content_start..leading], .{ .viewport = self.width_method });
+                const wrap_indent = @min(pane.width / 2, pane.width -| 2);
+                const indent = if (content.kind == .code)
+                    @min(wanted, pane.width -| 1)
+                else if (wanted > wrap_indent and wanted + self.shownCells(leading, end, .word) > pane.width)
+                    wrap_indent
+                else
+                    wanted;
+                if (commit and row >= 0 and indent > 0) _ = self.printRange(pane.child(.{ .y_off = @intCast(row), .width = indent, .height = 1 }), content_start, leading, .word, false, true, colour, code, colours, "");
+                return self.wrapRows(pane.child(.{ .x_off = indent }), row, leading, end, commit, colour, code, colours, "");
             }
             var single = styled and end != offset;
             var note: ?struct { start: usize, end: usize } = null;
             if (styled) for (self.styles[offset..end], offset..) |value, index| {
-                if (!isSidenote(value)) {
-                    if (value & (user_bit | summary_bit) != user_bit | summary_bit) single = false;
+                const role = messageRole(value);
+                if (role != .sidenote) {
+                    if (role != .summary) single = false;
                     continue;
                 }
                 if (note == null) note = .{ .start = index, .end = index + 1 } else if (note.?.end == index) note.?.end += 1;
             };
             const shown = if (note) |range| (if (range.end == end) range.start else end) else end;
-            const body = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
             if (single) {
                 if (commit) {
-                    const line = body.child(.{ .y_off = @intCast(row), .height = 1 });
+                    const line = pane.child(.{ .y_off = @intCast(row), .height = 1 });
                     self.printTruncated(line, offset, shown, colour, plain, colours);
                 }
                 return 1;
             }
-            const split = self.hanging(content_start, end, body.width);
-            if (commit and row >= 0) _ = self.printRange(body.child(.{ .y_off = @intCast(row), .height = 1 }), content_start, content_start + split.bytes, .none, false, true, colour, plain, colours, "");
-            const rows = self.wrapRows(body.child(.{ .x_off = split.cells }), row, content_start + split.bytes, end, commit, colour, plain, colours, suffix);
+            const split = self.hanging(content_start, end, pane.width);
+            if (commit and row >= 0) _ = self.printRange(pane.child(.{ .y_off = @intCast(row), .height = 1 }), content_start, content_start + split.bytes, .none, false, true, colour, plain, colours, "");
+            const rows = self.wrapRows(pane.child(.{ .x_off = split.cells }), row, content_start + split.bytes, end, commit, colour, plain, colours, suffix);
             if (commit and self.quotes and split.quoted) {
                 const first_row = @max(row + 1, 0);
-                const last = @min(row + @as(i32, @intCast(rows)), body.height);
+                const last = @min(row + @as(i32, @intCast(rows)), pane.height);
                 if (last > first_row) for (@as(usize, @intCast(first_row))..@as(usize, @intCast(last))) |y| {
-                    const quote_mark = body.child(.{ .x_off = split.mark_column, .y_off = @intCast(y), .width = 1, .height = 1 });
+                    const quote_mark = pane.child(.{ .x_off = split.mark_column, .y_off = @intCast(y), .width = 1, .height = 1 });
                     _ = quote_mark.printSegment(.{ .text = "┆", .style = self.textRun().segment(split.mark, "┆", colour, plain, colours).style }, .{ .wrap = .none });
                 };
             }
@@ -1168,14 +1200,13 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
 
         pub fn collapsed(self: *const Self, from: usize, to: usize) Summaries {
             comptime std.debug.assert(styled);
-            const run = user_bit | summary_bit;
             const bytes = self.text();
             var result: Summaries = .{};
             var index = from;
             const end = @min(to, bytes.len);
             while (index < end) : (index += 1) {
-                if (self.styles[index] & run != run) continue;
-                if (index != 0 and self.styles[index - 1] & run == run) continue;
+                if (messageRole(self.styles[index]) != .summary) continue;
+                if (index != 0 and messageRole(self.styles[index - 1]) == .summary) continue;
                 if (!startsWithMark(bytes[index..end])) continue;
                 if (result.first == null) result.first = index;
                 result.count += 1;
@@ -1352,7 +1383,8 @@ test "a text cut at any line end and resumed with Resume's escapes styles its re
     const T = TerminalText;
     const stream = T.user_message_on ++ T.body_on ++ "sent \x1b[1mbold\nstill bold\x1b[0m plain\n" ++ T.body_off ++ T.user_message_off ++
         T.body_on ++ T.leader_on ++ "\x1b[33mlead\nnext\x1b[39m\n" ++ T.leader_off ++ T.quoted_leader_on ++ "\x1b[2mquiet\n\x1b[8mnote\n" ++
-        T.link_open ++ "https://x" ++ T.link_end ++ "link" ++ T.link_close ++ "\n" ++ T.full_width_on ++ "\x1b[40mcode\n\x1b[3m\x1b[4mlast\n";
+        T.link_open ++ "https://x" ++ T.link_end ++ "link" ++ T.link_close ++ "\n" ++ T.full_width_on ++ "\x1b[40mcode\n\x1b[3m\x1b[4mlast\n\x1b[0m" ++
+        comptime T.CodeTone.keyword.code() ++ "const\nx" ++ T.CodeTone.comment.code() ++ "// comment\nnext\x1b[0m" ++ T.full_width_off ++ "\x1b[3m\x1b[4m" ++ T.inline_code ++ "one\ntwo";
     var whole: Sized(1024, true) = .{};
     try whole.append(stream);
     var tracker: Resume = .{};
@@ -1371,7 +1403,7 @@ test "a text cut at any line end and resumed with Resume's escapes styles its re
         for (cut.styles[0..rest.len], whole.styles[whole.text().len - rest.len ..][0..rest.len]) |got, want|
             try std.testing.expectEqual(want & ~user_start_bit, got);
     }
-    try std.testing.expectEqual(9, cuts);
+    try std.testing.expectEqual(12, cuts);
 }
 
 test "an Action's wrapped description, command and stdin rows carry a wrap mark, so none passes for a field or a new line" {
@@ -2258,7 +2290,7 @@ test "rendered table headers restore quiet around inline styles and only linked 
 
 test "rendered fences carry blank and wrapped bands through the real renderer viewport boundary" {
     const plain: vaxis.Style = .{ .fg = .{ .index = 255 }, .bg = .{ .index = 19 } };
-    const colours: Colours = .{ .band = .{ .index = 61 } };
+    const colours: Colours = .{ .band = .{ .index = 61 }, .well = .{ .index = 61 } };
     for ([_]bool{ false, true }) |colour| {
         var output = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer output.deinit();
@@ -2268,14 +2300,20 @@ test "rendered fences carry blank and wrapped bands through the real renderer vi
         var view: Sized(128, true) = .{};
         for (output.written()) |byte| try view.append(&.{byte});
         try view.prepare();
-        try std.testing.expectEqualStrings(if (colour) "abcdefghijkl\n\nz\nafter\n" else "  abcdefghijkl\n  \n  z\nafter\n", view.text());
+        const after = std.mem.indexOf(u8, view.text(), "after").?;
+        const z = view.previousLine(after).?;
+        const blank = view.previousLine(z).?;
+        const code = view.previousLine(blank).?;
+        try std.testing.expectEqualStrings("abcdefghijkl", std.mem.trim(u8, view.bytes[code..view.lineEnd(code)], " "));
         for (1..17) |width_value| {
             var screen: TestScreen = undefined;
-            const window = screen.window(@intCast(width_value), 12);
+            const window = screen.window(@intCast(width_value), 20);
             window.fill(.{ .style = plain });
             _ = view.draw(window, .{}, true, colour, plain, colours);
-            const band_rows = (12 + width_value - 1) / width_value + 2;
-            for (0..12) |row| for (0..width_value) |column| {
+            const layout: Layout = .{ .width = @intCast(width_value), .method = .wcwidth };
+            const band_rows = view.lineRows(layout, code) + view.lineRows(layout, blank) + view.lineRows(layout, z) + @as(u16, @intFromBool(code != 0));
+            try std.testing.expectEqualStrings("a", screen.screen.readCell(0, band_rows).?.char.grapheme);
+            for (0..20) |row| for (0..width_value) |column| {
                 const cell = screen.screen.readCell(@intCast(column), @intCast(row)).?;
                 try std.testing.expectEqual(if (colour and row < band_rows) colours.band else plain.bg, cell.style.bg);
             };
@@ -2320,25 +2358,22 @@ fn prepareAtEverySplit(comptime limit: usize, input: []const u8, reference: *Siz
 }
 
 test "wrapped code keeps its own indent across widths clipping and scripts without line metadata" {
-    const Renderer = @import("AnswerRenderer.zig");
+    const tone = comptime TerminalText.CodeTone.plain.code();
     const content = "abcdefghijkl";
     const plain: vaxis.Style = .{ .fg = .{ .index = 255 }, .bg = .{ .index = 19 } };
-    const colours: Colours = .{ .band = .{ .rgb = .{ 28, 29, 35 } } };
+    const colours: Colours = .{ .well = .{ .rgb = .{ 28, 29, 35 } } };
     for ([_][]const u8{ "", " ", "    ", "\t\t", "                                " }) |prefix| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer, .destination = .{ .viewport = .unicode } };
-        try renderer.feed("```\n");
-        try renderer.feed(prefix);
-        try renderer.feed(content ++ "\n\n```\nafter\n");
-        try renderer.finish();
+        var output: [256]u8 = undefined;
+        const input = try std.fmt.bufPrint(&output, TerminalText.full_width_on ++ tone ++ "{s}" ++ content ++ "\n\x1b[0m" ++ tone ++ "\n\x1b[0m" ++ TerminalText.full_width_off ++ "after\n", .{prefix});
         var view: Sized(256, true) = undefined;
-        try prepareAtEverySplit(256, output.written(), &view);
+        try prepareAtEverySplit(256, input, &view);
         try std.testing.expectEqual(2 * @sizeOf(@TypeOf(view.bytes)), @sizeOf(@TypeOf(view.styles)));
         for (1..21) |width_value| {
             const width: u16 = @intCast(width_value);
-            const indent = @min(if (std.mem.indexOfScalar(u8, prefix, '\t') != null) prefix.len * 8 else prefix.len, width - 1);
-            const body_width = width - indent;
+            const inset: u16 = @intFromBool(width >= 4);
+            const inner = width - 2 * inset;
+            const indent = @min(if (std.mem.indexOfScalar(u8, prefix, '\t') != null) prefix.len * 8 else prefix.len, inner / 2, inner -| 2);
+            const body_width = inner - indent;
             const wrapped = (content.len + body_width - 1) / body_width;
             for ([_]bool{ false, true }) |colour| for (0..wrapped) |skip| {
                 var screen: TestScreen = undefined;
@@ -2348,14 +2383,14 @@ test "wrapped code keeps its own indent across widths clipping and scripts witho
                 const measured = view.measure(.{ .width = width, .method = .unicode }, .{ .row = @intCast(skip) }, 14);
                 try std.testing.expectEqual(measured.rows, drawn.rows);
                 for (0..wrapped - skip) |row| {
-                    for (0..indent) |col| try std.testing.expectEqualStrings(" ", screen.screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
+                    for (0..indent) |col| try std.testing.expectEqualStrings(" ", screen.screen.readCell(@intCast(col + inset), @intCast(row)).?.char.grapheme);
                     const from = (row + skip) * body_width;
                     for (0..@min(body_width, content.len - from)) |col| {
-                        try std.testing.expectEqualStrings(content[from + col ..][0..1], screen.screen.readCell(@intCast(col + indent), @intCast(row)).?.char.grapheme);
+                        try std.testing.expectEqualStrings(content[from + col ..][0..1], screen.screen.readCell(@intCast(col + indent + inset), @intCast(row)).?.char.grapheme);
                     }
                 }
                 for (0..wrapped - skip + 1) |row| for (0..width) |col| {
-                    try std.testing.expectEqual(if (colour) colours.band else plain.bg, screen.screen.readCell(@intCast(col), @intCast(row)).?.style.bg);
+                    try std.testing.expectEqual(if (colour) colours.well else plain.bg, screen.screen.readCell(@intCast(col), @intCast(row)).?.style.bg);
                 };
                 try std.testing.expectEqual(plain.bg, screen.screen.readCell(0, @intCast(wrapped - skip + 1)).?.style.bg);
             };
@@ -2750,7 +2785,8 @@ test "SUI-31 answer prose, code and tables share the 84-column measure" {
         const list = view.nextLine(paragraph).?;
         const quote = view.nextLine(list).?;
         const heading = view.nextLine(quote).?;
-        const code = view.nextLine(heading).?;
+        const code_word = std.mem.indexOfPos(u8, view.text(), view.nextLine(heading).?, word).?;
+        const code = view.previousLine(code_word + 1).?;
         const table = view.nextLine(code).?;
         for ([_]struct { width: u16, row_len: usize }{ .{ .width = 84, .row_len = 84 }, .{ .width = 86, .row_len = 86 }, .{ .width = 88, .row_len = 88 }, .{ .width = 89, .row_len = 89 } }) |case| {
             const width = case.width;
@@ -3314,4 +3350,182 @@ test "long wrapped lines reach the next logical line exactly once across the ter
         try std.testing.expectEqualStrings("z", screen.screen.readCell(0, 0).?.char.grapheme);
         try std.testing.expectEqualStrings("!", screen.screen.readCell(0, 1).?.char.grapheme);
     }
+}
+
+test "code header retains the source line and hides decorations from selection" {
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try out.writeAll(TerminalText.body_on ++ TerminalText.quote_leader ++ TerminalText.quote_leader);
+    try (TerminalText.CodeHeader{ .line = 42, .language = "c++" }).write(&out);
+    try (TerminalText.CodeHeader{ .line = null, .language = "x\x1b]" }).write(&out);
+    var doc: Sized(256, true) = .{};
+    for (out.buffered()) |byte| try doc.append(&.{byte});
+    const first = doc.codeHeader(0).?;
+    try std.testing.expectEqual(42, first.line.?);
+    try std.testing.expectEqualStrings("c++", first.language);
+    const next = doc.codeHeader(doc.nextLine(0).?).?;
+    try std.testing.expect(next.line == null);
+    try std.testing.expectEqualStrings("code", next.language);
+    for (0..doc.length) |i| try std.testing.expect(!doc.selectable(i));
+}
+
+test "nested quotes hang on clipped continuations and blank lines, giving up rails before text" {
+    const nested = TerminalText.quote_leader ++ TerminalText.quote_leader;
+    var doc: Sized(128, true) = .{ .quotes = true };
+    try doc.append(TerminalText.body_on ++ nested ++ "abcdef\n" ++ nested ++ "\nend\n");
+    try doc.prepare();
+    var screen: TestScreen = undefined;
+    var storage: [80]u8 = undefined;
+    _ = doc.draw(screen.window(7, 5), .{}, true, false, .{}, .{});
+    try std.testing.expectEqualStrings("│ │ abc", screen.row(0, &storage));
+    try std.testing.expectEqualStrings("┆ ┆ def", screen.row(1, &storage));
+    try std.testing.expectEqualStrings("│ │", screen.row(2, &storage));
+    try std.testing.expectEqualStrings("end", screen.row(3, &storage));
+    _ = doc.draw(screen.window(5, 2), .{ .row = 1 }, true, false, .{}, .{});
+    try std.testing.expectEqualStrings("┆ def", screen.row(0, &storage));
+    try std.testing.expectEqualStrings("│", screen.row(1, &storage));
+    _ = doc.draw(screen.window(2, 1), .{}, true, false, .{}, .{});
+    try std.testing.expectEqualStrings("ab", screen.row(0, &storage));
+}
+
+test "quoted code in either message keeps its language, action space, indent and syntax inside the text box" {
+    const T = TerminalText;
+    const nested = T.quote_leader ++ T.quote_leader;
+    const plain: vaxis.Style = .{ .fg = .{ .index = 255 }, .bg = .{ .index = 19 } };
+    const palette: Colours = .{ .user_band = .{ .index = 20 }, .well = .{ .index = 21 }, .quiet = .{ .index = 22 }, .user = .{ .index = 23 }, .attention = .{ .index = 24 } };
+    for ([_]bool{ false, true }) |sent| {
+        var storage: [512]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&storage);
+        if (sent) try out.writeAll(T.user_message_on ++ "\x1b[8m14:05\x1b[0m\x1b[2m");
+        try out.writeAll(T.body_on ++ T.full_width_on ++ nested);
+        try (T.CodeHeader{ .line = 9, .language = "zig" }).write(&out);
+        try out.writeAll(nested ++ comptime T.CodeTone.plain.code() ++ "  " ++ T.CodeTone.keyword.code() ++ "abcd" ++ T.CodeTone.literal.code() ++ "12" ++ T.CodeTone.comment.code() ++ "ef\n\x1b[0m");
+        try out.writeAll(nested ++ comptime T.CodeTone.plain.code() ++ "\n\x1b[0m" ++ T.full_width_off ++ "end\n" ++ T.body_off);
+        if (sent) try out.writeAll(T.user_message_off);
+        var doc: Sized(512, true) = .{};
+        for (out.buffered()) |byte| try doc.append(&.{byte});
+        doc.quotes = true;
+        try doc.prepare();
+        const header_y: u16 = @intFromBool(sent);
+        var screen: TestScreen = undefined;
+        for (1..22) |n| {
+            const width: u16 = @intCast(n);
+            const text = doc.contentBand(0, width, 0).box.text;
+            const header = doc.codeHeader(0).?;
+            try std.testing.expectEqual(9, header.line.?);
+            const window = screen.window(width, 18);
+            window.fill(.{ .style = plain });
+            const drawn = doc.draw(window, .{}, true, true, plain, palette);
+            const measured = doc.measure(.{ .width = width, .method = .unicode }, .{}, 18);
+            try std.testing.expectEqualDeep(measured, drawn);
+            if (text.width >= T.CodeHeader.action_cells) {
+                const right = text.x + text.width;
+                for (right - T.CodeHeader.action_cells..right) |x| {
+                    const cell = screen.screen.readCell(@intCast(x), header_y).?;
+                    try std.testing.expectEqualStrings(" ", cell.char.grapheme);
+                    try std.testing.expectEqual(palette.well, cell.style.bg);
+                }
+            }
+        }
+        const wide = screen.window(32, 8);
+        wide.fill(.{ .style = plain });
+        _ = doc.draw(wide, .{}, true, true, plain, palette);
+        const x: u16 = if (sent) 14 else 0;
+        try std.testing.expectEqualStrings("z", screen.screen.readCell(x + 5, header_y).?.char.grapheme);
+        try std.testing.expectEqual(palette.quiet, screen.screen.readCell(x + 5, header_y).?.style.fg);
+        try std.testing.expectEqual(palette.user, screen.screen.readCell(x + 7, header_y + 1).?.style.fg);
+        try std.testing.expectEqual(palette.attention, screen.screen.readCell(x + 11, header_y + 1).?.style.fg);
+        try std.testing.expectEqual(palette.quiet, screen.screen.readCell(x + 13, header_y + 1).?.style.fg);
+        try std.testing.expectEqual(palette.well, screen.screen.readCell(x + 4, header_y + 2).?.style.bg);
+        const outside = if (sent) palette.user_band else plain.bg;
+        try std.testing.expectEqual(outside, screen.screen.readCell(x, header_y + 1).?.style.bg);
+        try std.testing.expectEqual(outside, screen.screen.readCell(x + 4, header_y + 3).?.style.bg);
+        if (sent) try std.testing.expectEqual(palette.user_band, screen.screen.readCell(31, header_y + 1).?.style.bg);
+        const narrow = screen.window(if (sent) 16 else 12, 8);
+        _ = doc.draw(narrow, .{}, true, true, plain, .{ .no_depth = true });
+        const left: u16 = if (sent) 2 else 0;
+        try std.testing.expectEqualStrings("┆", screen.screen.readCell(left + 2, header_y + 2).?.char.grapheme);
+        try std.testing.expectEqualStrings("↳", screen.screen.readCell(left + 4, header_y + 2).?.char.grapheme);
+        const continued = screen.screen.readCell(left + 7, header_y + 2).?;
+        try std.testing.expectEqualStrings("1", continued.char.grapheme);
+        try std.testing.expectEqual(plain.bg, continued.style.bg);
+        try std.testing.expectEqual(sent, continued.style.reverse);
+    }
+}
+
+test "inline code keeps linked emphasis and colours only its cells in sent and assistant prose" {
+    const T = TerminalText;
+    const palette: Colours = .{ .user_band = .{ .index = 18 }, .band = .{ .index = 19 }, .user = .{ .index = 20 } };
+    const uri = "https://x.dev";
+    for ([_]bool{ false, true }) |sent| {
+        var doc: Sized(256, true) = .{};
+        if (sent) try doc.append(T.user_message_on);
+        try doc.append(T.body_on ++ T.inline_code ++ "x\x1b[0m.\x1b[94my\x1b[0m" ++ T.link_open ++ uri ++ T.link_end ++ "\x1b[3m\x1b[4m" ++ T.inline_code ++ "z\x1b[0m" ++ T.link_close ++ "\n");
+        if (sent) try doc.append(T.user_message_off);
+        try doc.prepare();
+        for ([_]bool{ false, true }) |colour| {
+            var screen: TestScreen = undefined;
+            _ = doc.draw(screen.window(12, 3), .{}, true, colour, .{}, palette);
+            const x: u16 = if (sent) 6 else 0;
+            const y: u16 = @intFromBool(sent);
+            const first = screen.screen.readCell(x, y).?;
+            try std.testing.expectEqualStrings("x", first.char.grapheme);
+            try std.testing.expectEqual(!colour, first.style.bold);
+            try std.testing.expect(first.style.ul_style == .off);
+            try std.testing.expectEqual(if (colour) palette.user else vaxis.Color.default, first.style.fg);
+            try std.testing.expectEqual(if (colour) palette.band else vaxis.Color.default, first.style.bg);
+            for (1..3) |i| try std.testing.expectEqual(if (sent and colour) palette.user_band else vaxis.Color.default, screen.screen.readCell(x + @as(u16, @intCast(i)), y).?.style.bg);
+            const linked = screen.screen.readCell(x + 3, y).?;
+            try std.testing.expectEqualStrings(uri, linked.link.uri);
+            try std.testing.expectEqual(first.style.bg, linked.style.bg);
+            try std.testing.expect(linked.style.italic and linked.style.ul_style == .single);
+        }
+    }
+}
+
+test "a sent code block fits the header and preserves leading spaces and tabs on shorter lines" {
+    const T = TerminalText;
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try out.writeAll(T.user_message_on ++ T.body_on ++ T.full_width_on);
+    try (T.CodeHeader{ .line = 0, .language = "typescript" }).write(&out);
+    try out.writeAll(comptime T.CodeTone.plain.code() ++ " \tz\n\x1b[0m" ++ T.full_width_off ++ T.body_off ++ T.user_message_off);
+    var doc: Sized(128, true) = .{};
+    try doc.append(out.buffered());
+    try doc.prepare();
+    try std.testing.expectEqual(@as(?u8, ' '), doc.shownByte(doc.nextLine(0).?));
+    var screen: TestScreen = undefined;
+    _ = doc.draw(screen.window(23, 4), .{}, true, false, .{}, .{});
+    try std.testing.expectEqualStrings("     typescript", screen.row(1, &buffer));
+    try std.testing.expectEqualStrings("z", screen.screen.readCell(14, 2).?.char.grapheme);
+}
+
+test "a direct code band retains dim and underlined text without becoming Markdown" {
+    const colours: Colours = .{ .quiet = .{ .index = 33 }, .band = .{ .index = 17 }, .well = .{ .index = 18 } };
+    for ([_][]const u8{ "\x1b[2m\x1b[40m", "\x1b[40m\x1b[4m" }, 0..) |prefix, i| {
+        var doc: Sized(128, true) = .{};
+        try doc.append(prefix);
+        try doc.append("xy\n");
+        var screen: TestScreen = undefined;
+        _ = doc.draw(screen.window(10, 1), .{}, true, true, .{}, colours);
+        const x = screen.screen.readCell(0, 0).?;
+        try std.testing.expectEqualStrings("x", x.char.grapheme);
+        try std.testing.expectEqual(colours.band, x.style.bg);
+        try std.testing.expectEqual(i == 1, x.style.ul_style == .single);
+        if (i == 0) try std.testing.expectEqual(colours.quiet, x.style.fg);
+    }
+}
+
+test "a literal fold marker in code neither toggles a fold nor becomes a timestamp" {
+    const T = TerminalText;
+    const tone = comptime T.CodeTone.plain.code();
+    var doc: Sized(128, true) = .{};
+    try doc.append(T.body_on ++ T.inline_code ++ more_lines.mark ++ "\x1b[0m\n" ++ T.full_width_on ++ tone ++ more_lines.mark ++ "\n\x1b[0m" ++ T.full_width_off ++ T.body_off);
+    const summary = doc.length;
+    try doc.append("\x1b[2;8m" ++ more_lines.mark ++ " show less\x1b[0m\n");
+    try doc.prepare();
+    try std.testing.expectEqual(@as(?[]const u8, null), doc.sidenote(0, doc.length));
+    try std.testing.expectEqual(@as(?usize, null), doc.summaryAt(0));
+    try std.testing.expectEqual(@as(?usize, null), doc.summaryAt(doc.nextLine(0).?));
+    try std.testing.expectEqual(@as(?usize, 0), doc.summaryAt(summary));
 }

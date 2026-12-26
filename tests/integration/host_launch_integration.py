@@ -1395,6 +1395,26 @@ def contended_starters(root, env):
     print("contended starters: delayed ready owner adopted; absent and retired winners preserve typed refusal", flush=True)
 
 
+def multiline_readiness(root, env):
+    store = root / "store%0A\r\nname"
+    store.mkdir(mode=0o700)
+    alias = root / "store-alias"
+    alias.symlink_to(store)
+    with host_process.short_interface_directory() as directory:
+        interface = directory / "socket%0D\nname"
+        settings = root / "multiline.json"
+        settings.write_text(json.dumps({"providers": {}, "models": {"catalogUrl": host_process.UNREACHABLE_CATALOG},
+                                        "interface": {"dir": str(interface)}, "store": {"sqlite": {"dir": str(alias)}}}))
+        settings.chmod(0o600)
+        process, fields = start_ready_process([RUI, "host", "serve", "--settings", settings], env=env)
+        try:
+            assert fields["store"] == str(store), fields
+            assert fields["socket"] == str(interface / "rui.sock"), fields
+            assert pathlib.Path(fields["socket"]).is_socket(), fields
+        finally:
+            stop_process(process)
+
+
 def host_refusal_receipts(root, env):
     directory = root / "saved-path-refusal"
     directory.mkdir(mode=0o700)
@@ -1467,6 +1487,8 @@ def main():
         home.mkdir(mode=0o700)
         credential = root / "credentials" / "missing.json"
         env = environment(home, credential)
+        if len(sys.argv) == 2 or sys.argv[2] == "typed-refusal":
+            multiline_readiness(root, env)
         if len(sys.argv) == 3 and sys.argv[2] == "typed-refusal":
             host_refusal_receipts(root, env)
             return

@@ -13,6 +13,35 @@ container: ?Container = null,
 pub const End = enum { held, line_end, eof };
 pub const Release = enum { boundary, table, overflow };
 
+pub const Quote = struct {
+    depth: u8 = 0,
+    offset: u8 = 0,
+
+    pub fn parse(line: []const u8) Quote {
+        return prefix(line, prefix_limit);
+    }
+
+    pub fn strip(line: []const u8, depth: u8) ?usize {
+        const quote = prefix(line, depth);
+        return if (quote.depth == depth) quote.offset else null;
+    }
+
+    fn prefix(line: []const u8, levels: u8) Quote {
+        const bytes = line[0..@min(line.len, prefix_limit)];
+        var quote: Quote = .{};
+        while (quote.depth < levels) {
+            const marker = quote.offset + Fence.indentLength(bytes[quote.offset..]);
+            if (marker >= bytes.len or marker + 1 == prefix_limit or bytes[marker] != '>') break;
+            quote.depth += 1;
+            quote.offset = marker + 1;
+            if (quote.offset < bytes.len and (bytes[quote.offset] == ' ' or bytes[quote.offset] == '\t')) quote.offset += 1;
+        }
+        return quote;
+    }
+};
+
+pub const Line = struct { quote: Quote, kind: Prefix };
+
 pub const Prefix = union(enum) {
     pub const List = struct { start: u8, end: u8, unordered: bool };
 
@@ -28,7 +57,10 @@ pub const Prefix = union(enum) {
 };
 
 pub fn holdPrefix(bytes: []const u8) bool {
-    return bytes.len < 10 or (bytes.len < prefix_limit and (Fence.candidate(bytes) or Marker.parse(bytes) != null));
+    if (bytes.len >= prefix_limit) return false;
+    if (bytes.len < 10) return true;
+    const content = bytes[Quote.parse(bytes).offset..];
+    return content.len < 10 or Fence.candidate(content) or Marker.parse(content) != null;
 }
 
 pub fn retainedLength(self: *const Block) u16 {
@@ -55,7 +87,14 @@ pub fn endIndentation(self: *Block, blank: bool) void {
     if (self.container) |*container| container.after_blank = blank;
 }
 
-pub fn classify(self: *Block, bytes: []const u8, end: End) Prefix {
+pub fn classify(self: *Block, line: []const u8, end: End) Line {
+    const quote = Quote.parse(line);
+    if (quote.depth != 0) self.container = .{ .indent = 1 };
+    return .{ .quote = quote, .kind = self.classifyContent(line, quote, end) };
+}
+
+fn classifyContent(self: *Block, line: []const u8, quote: Quote, end: End) Prefix {
+    const bytes = line[quote.offset..];
     const content = std.mem.trimStart(u8, bytes, " \t");
     const indentation = bytes.len - content.len;
     if (content.len == 0) {
@@ -72,11 +111,11 @@ pub fn classify(self: *Block, bytes: []const u8, end: End) Prefix {
     }
     if (Fence.candidate(bytes)) {
         if (!nested) self.container = null;
-        if (end == .line_end) if (Fence.open(bytes)) |fence| return .{ .fence = fence };
+        if (end == .line_end) if (Fence.open(line)) |fence| return .{ .fence = fence };
         return .literal;
     }
     if (Marker.parse(bytes)) |marker| {
-        if (end == .held or nested) return .literal;
+        if (end == .held or nested or quote.depth != 0) return .literal;
         if (!marker.separated and (marker.marker == '-' or marker.marker == '=')) {
             switch (self.paragraph) {
                 .retained => return .setext,
@@ -99,7 +138,6 @@ pub fn classify(self: *Block, bytes: []const u8, end: End) Prefix {
         if (!nested) self.container = .{ .indent = marker.end + 1 };
         return .{ .list = marker };
     }
-    if (content[0] == '>') self.container = .{ .indent = 1 };
     if (self.container != null or indentation > 3 or bytes[0] == '\t') return .prose;
     return .paragraph;
 }
@@ -143,6 +181,7 @@ pub const Fence = struct {
     marker: u8,
     run: u8,
     indent: u2,
+    quote: Quote = .{},
 
     pub fn indentLength(line: []const u8) u2 {
         var indent: u2 = 0;
@@ -156,22 +195,38 @@ pub const Fence = struct {
     }
 
     pub fn open(line: []const u8) ?Fence {
-        if (line.len >= prefix_limit or !candidate(line)) return null;
-        const indent = indentLength(line);
-        const content = line[indent..];
+        if (line.len >= prefix_limit) return null;
+        const quote = Quote.parse(line);
+        const bytes = line[quote.offset..];
+        if (!candidate(bytes)) return null;
+        const indent = indentLength(bytes);
+        const content = bytes[indent..];
         const marker = content[0];
         var run: u8 = 3;
         while (run < content.len and content[run] == marker) : (run += 1) {}
         const info = content[run..];
         if (std.mem.indexOfScalar(u8, info, '\r') != null) return null;
         if (marker == '`' and std.mem.indexOfScalar(u8, info, '`') != null) return null;
-        return .{ .marker = marker, .run = run, .indent = indent };
+        return .{ .marker = marker, .run = run, .indent = indent, .quote = quote };
+    }
+
+    pub fn language(self: Fence, line: []const u8) []const u8 {
+        const info = line[self.quote.offset + self.indent + self.run ..];
+        var words = std.mem.tokenizeAny(u8, info, &std.ascii.whitespace);
+        return words.next() orelse "";
     }
 
     pub const Closer = struct {
         phase: enum { indent, run, trailing, invalid } = .indent,
         indent: u2 = 0,
         run: u8 = 0,
+
+        pub fn start(fence: Fence, line: []const u8) ?Closer {
+            const offset = Quote.strip(line, fence.quote.depth) orelse return null;
+            var closer: Closer = .{};
+            for (line[offset..]) |byte| closer.push(fence, byte);
+            return closer;
+        }
 
         pub fn push(self: *Closer, fence: Fence, byte: u8) void {
             switch (self.phase) {
@@ -203,6 +258,25 @@ pub const Fence = struct {
     };
 };
 
+test "explicit quote prefixes keep the byte offset and strip only required levels" {
+    for ([_]struct { []const u8, u8, []const u8 }{
+        .{ ">", 1, "" },                        .{ "> >", 2, "" },                  .{ "   >>\t> word", 3, "word" },
+        .{ " >   >   more", 2, "  more" },      .{ "    > deep", 0, "    > deep" }, .{ "\\> escaped", 0, "\\> escaped" },
+        .{ "> \\> escaped", 1, "\\> escaped" },
+    }) |case| {
+        var block: Block = .{};
+        const line = block.classify(case[0], .line_end);
+        try std.testing.expectEqual(case[1], line.quote.depth);
+        try std.testing.expectEqualStrings(case[2], case[0][line.quote.offset..]);
+        try std.testing.expectEqual(line.quote.offset, Quote.strip(case[0], case[1]).?);
+        try std.testing.expectEqual(null, Quote.strip(case[0], case[1] + 1));
+    }
+    const input = "> > > 0;";
+    try std.testing.expectEqualStrings("> 0;", input[Quote.strip(input, 2).?..]);
+    const deep = @as([prefix_limit + 1]u8, @splat('>'));
+    try std.testing.expectEqual(null, Quote.strip(&deep, prefix_limit));
+}
+
 test "marker precedence distinguishes empty, retained, overflowed, and nested blocks" {
     const limit: [prefix_limit]u8 = @splat('-');
     const cases = [_]struct { line: []const u8, end: End, empty: Prefix, retained: Prefix }{
@@ -217,27 +291,27 @@ test "marker precedence distinguishes empty, retained, overflowed, and nested bl
     var storage: [payload_limit]u8 = undefined;
     for (cases) |case| {
         var block: Block = .{};
-        try std.testing.expectEqualDeep(case.empty, block.classify(case.line, case.end));
+        try std.testing.expectEqualDeep(case.empty, block.classify(case.line, case.end).kind);
         try std.testing.expectEqual(null, block.append(&storage, "Text\n"));
-        try std.testing.expectEqualDeep(case.retained, block.classify(case.line, case.end));
+        try std.testing.expectEqualDeep(case.retained, block.classify(case.line, case.end).kind);
     }
     var block: Block = .{};
     try std.testing.expectEqual(null, block.append(&storage, "Text\n"));
     try std.testing.expectEqual(@as(u16, 5), block.release(.overflow));
-    try std.testing.expectEqual(Prefix.literal, block.classify("---", .line_end));
+    try std.testing.expectEqual(Prefix.literal, block.classify("---", .line_end).kind);
     _ = block.release(.boundary);
-    _ = block.classify("- item", .line_end);
-    try std.testing.expectEqual(Prefix.literal, block.classify("  - - -", .eof));
+    _ = block.classify("- item", .line_end).kind;
+    try std.testing.expectEqual(Prefix.literal, block.classify("  - - -", .eof).kind);
 }
 
 test "only a complete blank releases a container before an unindented line" {
     for ([_][]const u8{ "- item", "> item" }) |opener| {
         for ([_]bool{ false, true }) |blank| {
             var block: Block = .{};
-            _ = block.classify(opener, .line_end);
-            try std.testing.expectEqual(Prefix.indentation, block.classify("          ", .held));
+            _ = block.classify(opener, .line_end).kind;
+            try std.testing.expectEqual(Prefix.indentation, block.classify("          ", .held).kind);
             block.endIndentation(blank);
-            try std.testing.expectEqualDeep(@as(Prefix, if (blank) .paragraph else .prose), block.classify("Title", .line_end));
+            try std.testing.expectEqualDeep(@as(Prefix, if (blank) .paragraph else .prose), block.classify("Title", .line_end).kind);
         }
     }
 }
@@ -249,7 +323,7 @@ test "Markdown block prefixes classify the bounded ATX and list marker domains" 
             var buffer: [12]u8 = undefined;
             @memset(buffer[0..width], '#');
             buffer[width] = separator;
-            const outcome = block.classify(buffer[0 .. width + 1], .line_end);
+            const outcome = block.classify(buffer[0 .. width + 1], .line_end).kind;
             const opens = width >= 1 and width <= 6 and separator == ' ';
             try std.testing.expectEqual(opens, outcome == .atx);
             if (opens) try std.testing.expectEqual(width + 1, outcome.atx);
@@ -262,7 +336,7 @@ test "Markdown block prefixes classify the bounded ATX and list marker domains" 
                 var buffer: [8]u8 = undefined;
                 @memset(buffer[0..indent], ' ');
                 @memcpy(buffer[indent..][0..3], &[_]u8{ marker, separator, 'x' });
-                const outcome = block.classify(buffer[0 .. indent + 3], .line_end);
+                const outcome = block.classify(buffer[0 .. indent + 3], .line_end).kind;
                 const opens = indent <= 3 and marker != '_' and separator == ' ';
                 try std.testing.expectEqual(opens, outcome == .list);
                 if (opens) try std.testing.expectEqualDeep(Prefix.List{ .start = @intCast(indent), .end = @intCast(indent + 1), .unordered = true }, outcome.list);
@@ -275,7 +349,7 @@ test "Markdown block prefixes classify the bounded ATX and list marker domains" 
                 @memset(buffer[0..indent], ' ');
                 @memcpy(buffer[indent..][0..digits], "123456"[0..digits]);
                 @memcpy(buffer[indent + digits ..][0..ending.len], ending);
-                const outcome = block.classify(buffer[0 .. indent + digits + ending.len], .line_end);
+                const outcome = block.classify(buffer[0 .. indent + digits + ending.len], .line_end).kind;
                 const opens = indent <= 3 and digits >= 1 and digits <= 5 and std.mem.eql(u8, ending, ". x");
                 try std.testing.expectEqual(opens, outcome == .list);
                 if (opens) try std.testing.expectEqualDeep(Prefix.List{ .start = @intCast(indent), .end = @intCast(indent + digits + 1), .unordered = false }, outcome.list);
@@ -296,14 +370,14 @@ test "a Markdown paragraph's bounded retention includes line endings" {
             if (size <= 4096) {
                 try std.testing.expectEqualStrings(body[0 .. size - 1], storage[0 .. size - 1]);
                 try std.testing.expectEqual(@as(u8, '\n'), storage[size - 1]);
-                try std.testing.expectEqual(Prefix.setext, block.classify("---", .eof));
+                try std.testing.expectEqual(Prefix.setext, block.classify("---", .eof).kind);
             } else {
                 try std.testing.expectEqual(@as(?u16, 0), block.append(&storage, "more"));
-                try std.testing.expectEqual(Prefix.literal, block.classify("---", .eof));
+                try std.testing.expectEqual(Prefix.literal, block.classify("---", .eof).kind);
             }
             try std.testing.expectEqual(if (size <= 4096) @as(u16, @intCast(size)) else 0, block.release(.boundary));
             try std.testing.expectEqual(null, block.append(&storage, "next\n"));
-            try std.testing.expectEqual(Prefix.setext, block.classify("=", .eof));
+            try std.testing.expectEqual(Prefix.setext, block.classify("=", .eof).kind);
         }
     }
 }

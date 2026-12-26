@@ -723,7 +723,7 @@ pub fn workColumns() []const u8 {
         actionProbeSql("min(a.action_id)", work_live_operation, awaiting_action) ++ " AS actions_first_awaiting," ++
         actionProbeSql("count(*)", work_live_operation, running_action) ++ " AS actions_running," ++
         latestResolutionAtSql(work_session_ref, work_live_operation) ++ " AS actions_latest_resolution_at," ++
-        "(SELECT max(a.decided_at) FROM action_operation a @mysql_unique(parent_operation_id) JOIN " ++ session_revision_of_action ++ " " ++
+        "(SELECT @ordered max(a.decided_at) FROM action_operation a @mysql_unique(parent_operation_id) JOIN " ++ session_revision_of_action ++ " " ++
         "WHERE a.parent_operation_id=" ++ work_live_operation ++ " AND " ++ decided_action ++ ") AS actions_latest_decision_at," ++
         "work_running.action_id AS running_action," ++ runningAt("work_running") ++ " AS running_at," ++
         reads_domain.call_line_columns("work_running_call", "work_running_name", "work_running_subject", "running_") ++ ",work_running.call_ordinal AS running_call," ++

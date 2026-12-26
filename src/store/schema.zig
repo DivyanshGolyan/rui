@@ -153,6 +153,14 @@ pub fn formatWrite(buffer: []u8, format: u32) ![:0]const u8 {
     return std.fmt.bufPrintSentinel(buffer, store_meta_format_write, .{format}, 0);
 }
 
+fn mysqlPreflight(comptime from: u32) []const u8 {
+    if (from != 175) return "";
+    return "CREATE TEMPORARY TABLE upgrade_mail_identity(failure VARCHAR(64) PRIMARY KEY) AS " ++
+        "SELECT 'MissingStoreForPendingMail' AS failure UNION ALL SELECT 'MissingStoreForPendingMail' " ++
+        "WHERE NOT EXISTS(SELECT 1 FROM store WHERE slot=1) AND EXISTS(SELECT 1 FROM session_outbox WHERE answer IS NULL);\n" ++
+        "DROP TEMPORARY TABLE upgrade_mail_identity;\n";
+}
+
 fn mysqlFormatSave(comptime format: u32) []const u8 {
     return std.fmt.comptimePrint(if (format >= store_row_format) store_row_format_write else store_meta_format_write, .{format}) ++ ";\n";
 }
@@ -169,8 +177,9 @@ pub fn mysqlMigration(comptime from: u32) [:0]const u8 {
         const index = from - migration_baseline;
         if (rsql.generatedSchema()) |generated| {
             const starts = generated.mysql_migration_starts;
+            const start = starts[index] + mysqlPreflight(from).len;
             const end = starts[index + 1] - mysqlFormatSave(from + 1).len;
-            const terminated = generated.mysql_migration[starts[index]..end] ++ "\x00";
+            const terminated = generated.mysql_migration[start..end] ++ "\x00";
             break :blk terminated[0 .. terminated.len - 1 :0];
         }
         var text: []const u8 = "";
@@ -190,6 +199,23 @@ pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
     return migration.script.ptr[start..migration.script.len :0];
 }
 
+const mysql_migration_limits = "SESSION group_concat_max_len=@@session.max_allowed_packet" ++
+    std.fmt.comptimePrint(",SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit});
+
+pub fn mysqlSchemaExport(from: ?u64) ?[3][]const u8 {
+    const format = from orelse return .{ "", ddlIn(.mysql, .plain), "" };
+    const script = mysqlMigrationFrom(format) orelse return null;
+    if (script.len == 0) return .{ "", "", "" };
+    return .{
+        "SET @rui_export_gcml=COALESCE(@rui_export_gcml,@@SESSION.group_concat_max_len)," ++
+            "@rui_export_depth=COALESCE(@rui_export_depth,@@SESSION.cte_max_recursion_depth);\n" ++
+            "SET " ++ mysql_migration_limits ++ ";\n",
+        script,
+        "SET SESSION group_concat_max_len=@rui_export_gcml,SESSION cte_max_recursion_depth=@rui_export_depth;\n" ++
+            "SET @rui_export_gcml=NULL,@rui_export_depth=NULL;\n",
+    };
+}
+
 fn mysqlMigrations() MysqlMigrations {
     return comptime blk: {
         @setEvalBranchQuota(1_000_000);
@@ -201,7 +227,7 @@ fn mysqlMigrations() MysqlMigrations {
         var script: []const u8 = "";
         for (migrations, starts[0..migrations.len]) |step, *start| {
             start.* = script.len;
-            script = script ++ mysqlMigration(step.from) ++ mysqlFormatSave(step.from + 1);
+            script = script ++ mysqlPreflight(step.from) ++ mysqlMigration(step.from) ++ mysqlFormatSave(step.from + 1);
         }
         starts[migrations.len] = script.len;
         const terminated = script ++ "\x00";
@@ -231,6 +257,7 @@ test "SH-8 MySQL schema export emits bootstrap and requested migrations" {
         defer expected.deinit();
         inline for (migrations) |step| {
             if (step.from >= from) {
+                try expected.writer.writeAll(mysqlPreflight(step.from));
                 for (step.mysql) |statement| {
                     try expected.writer.writeAll(statement);
                     try expected.writer.writeAll(";\n");
@@ -241,10 +268,10 @@ test "SH-8 MySQL schema export emits bootstrap and requested migrations" {
         }
         try std.testing.expectEqualStrings(expected.written(), mysqlMigrationFrom(@intCast(from)).?);
     }
-    try std.testing.expectEqualStrings("", mysqlMigrationFrom(schema_version).?);
-    try std.testing.expect(mysqlMigrationFrom(migration_baseline - 1) == null);
-    try std.testing.expect(mysqlMigrationFrom(schema_version + 1) == null);
-    try std.testing.expect(mysqlMigrationFrom(std.math.maxInt(u64)) == null);
+    for (mysqlSchemaExport(schema_version).?) |part| try std.testing.expectEqualStrings("", part);
+    try std.testing.expect(mysqlSchemaExport(migration_baseline - 1) == null);
+    try std.testing.expect(mysqlSchemaExport(schema_version + 1) == null);
+    try std.testing.expect(mysqlSchemaExport(std.math.maxInt(u64)) == null);
 }
 
 const catalog = @import("catalog.zig");
@@ -563,8 +590,7 @@ pub const mysql_sql_mode = "ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ZERO_IN_DATE
 
 pub const mysql_session = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin" ++
     ",SESSION sql_mode='" ++ mysql_sql_mode ++ "'" ++
-    ",SESSION group_concat_max_len=@@session.max_allowed_packet" ++
-    std.fmt.comptimePrint(",SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}) ++
+    "," ++ mysql_migration_limits ++
     ",SESSION autocommit=1" ++
     // MySQL: REPEATABLE READ takes next-key locks under a NOT EXISTS read, which blocks other connections'
     // inserts into the scanned index range; READ COMMITTED takes none.
