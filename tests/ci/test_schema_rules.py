@@ -40,6 +40,20 @@ class SchemaRulesTest(unittest.TestCase):
             self.assertEqual(side_table_violations({7: step(7, ["SELECT 1"], [stamps + other])}), [(7, "mysql", "command")])
         self.assertTrue(copy_forcing(step(7, ["SELECT 1"], [stamps + ", ADD CHECK(created_at>0)"])))
 
+    def test_an_approved_column_passes_only_at_its_step_on_its_table_and_alone(self):
+        def rebuild(table, column):
+            return [f"ALTER TABLE {table} RENAME TO {table}_1", f"CREATE TABLE {table}(\n a BIGINT PRIMARY KEY,\n {column} TEXT\n)",
+                    f"INSERT INTO {table}(a) SELECT a FROM {table}_1"]
+
+        for start, table, column, refused in ((189, "command", "reply", False), (190, "command", "reply", True),
+                                              (189, "admission", "reply", True), (189, "command", "extra", True)):
+            for texts in ([f"ALTER TABLE {table} ADD COLUMN {column} TEXT"], rebuild(table, column)):
+                with self.subTest((start, table, column, len(texts))):
+                    self.assertEqual(side_table_violations({start: step(start, texts, [])}),
+                                     [(start, "sqlite", table)] if refused else [])
+        both = "ALTER TABLE command ADD COLUMN reply TEXT, ADD COLUMN extra TEXT"
+        self.assertEqual(side_table_violations({189: step(189, ["SELECT 1"], [both])}), [(189, "mysql", "command")])
+
     def test_a_rebuild_that_keeps_the_columns_passes(self):
         table = SIDE_TABLE_ONLY[0]
         rebuild = [f"ALTER TABLE {table} RENAME TO {table}_7", f"CREATE TABLE {table}(\n a BIGINT PRIMARY KEY,\n b TEXT,\n CHECK(a>0)\n)",

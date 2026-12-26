@@ -7,6 +7,7 @@ from release_numbers import (ZIG_STRING, format_source, git, main_base, migratio
 
 ROOT = Path(__file__).resolve().parents[2]
 SIDE_TABLE_ONLY = ("command", "tool_record", "admission")
+OWNER_APPROVED = {(189, "command"): {"reply"}}
 STAMP_COLUMNS = frozenset(re.findall(r'"(\w+)"', re.search(r"pub const stamp_columns = \[_\]\[\]const u8\{([^}]*)\}",
                                                            (ROOT / "src/store/catalog.zig").read_text())[1]))
 ALTER = re.compile(r"ALTER TABLE (\w+) ", re.IGNORECASE)
@@ -40,10 +41,10 @@ def added_to(sql):
     return match[1] if match and ADD_COLUMN.search(sql) else None
 
 
-def adds_only_stamps(sql):
+def adds_only(sql, allowed):
     clauses = CLAUSE.findall(sql)
     names = ADDED_NAME.findall(sql)
-    return len(names) == len(clauses) and all(name.lower() in STAMP_COLUMNS for name in names)
+    return len(names) == len(clauses) and all(name.lower() in allowed for name in names)
 
 
 def created_columns(sql):
@@ -67,7 +68,7 @@ def side_table_violations(steps, base=None):
             texts = [sql for sql in statements(step, dialect) if sql not in old[dialect]]
             for sql in texts:
                 table = added_to(sql)
-                if table in SIDE_TABLE_ONLY and not adds_only_stamps(sql):
+                if table in SIDE_TABLE_ONLY and not adds_only(sql, STAMP_COLUMNS | OWNER_APPROVED.get((start, table), set())):
                     found.append((start, dialect, table))
                 rename = MYSQL_RENAME.match(sql)
                 if dialect == "mysql" and rename and rename[1] in SIDE_TABLE_ONLY:
@@ -76,7 +77,7 @@ def side_table_violations(steps, base=None):
                 if dialect == "sqlite" and created and created[0] in SIDE_TABLE_ONLY:
                     listed = next((set(name.strip().lower() for name in m[2].split(",")) for later in texts
                                    if (m := INSERT.match(later)) and m[1] == created[0]), set())
-                    if any(name.lower() not in listed for name in created[1]):
+                    if any(name.lower() not in listed | OWNER_APPROVED.get((start, created[0]), set()) for name in created[1]):
                         found.append((start, dialect, created[0]))
     return found
 
