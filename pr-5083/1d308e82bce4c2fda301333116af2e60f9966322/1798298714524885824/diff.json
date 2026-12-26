@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "140x40",
+        "files": {
+          "png": "settings@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1d308e82bce4c2fda301333116af2e60f9966322",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "8f3115f35f74793fc56cd1bb1891223ded4bfaf9009c3dad3674c7a97354feb0"
+      }
+    },
+    {
+      "name": "settings",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "46x30",
+        "files": {
+          "png": "settings@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1d308e82bce4c2fda301333116af2e60f9966322",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "b1c1fb64bbe97ea2e5fdb7f9055d3f584e7e6ceb11cf78fb991bfd49e1870022"
+      }
+    },
+    {
+      "name": "mouse-settings",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "mouse-settings",
+        "size": "140x40",
+        "files": {
+          "png": "mouse-settings@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1d308e82bce4c2fda301333116af2e60f9966322",
+        "note": "Click the pinned Settings row using terminal mouse modes",
+        "cells_sha256": "8f3115f35f74793fc56cd1bb1891223ded4bfaf9009c3dad3674c7a97354feb0"
+      }
+    },
+    {
+      "name": "mouse-settings",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "mouse-settings",
+        "size": "46x30",
+        "files": {
+          "png": "mouse-settings@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1d308e82bce4c2fda301333116af2e60f9966322",
+        "note": "Click the pinned Settings row using terminal mouse modes",
+        "cells_sha256": "b1c1fb64bbe97ea2e5fdb7f9055d3f584e7e6ceb11cf78fb991bfd49e1870022"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
