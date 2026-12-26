@@ -117,8 +117,8 @@ test "scoped lookups count cancellable actions only in the stopped Session" {
 }
 
 pub fn otherLanes(db: *Store, size: usize, ref: []const u8) !void {
-    try testing.withoutForeignKeys(db, "INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key,app_lane) " ++ sequence ++
-        "SELECT value+100000,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode,revision,created_at,value+100000,value+100000,workspace_digest,workspace_key,value+100000 FROM session CROSS JOIN sequence WHERE session_ref=?2", .{ size, ref });
+    try testing.withoutForeignKeys(db, "INSERT INTO session(session_ref,workspace,provider,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key,app_lane) " ++ sequence ++
+        "SELECT value+100000,workspace,provider,revision,created_at,value+100000,value+100000,workspace_digest,workspace_key,value+100000 FROM session CROSS JOIN sequence WHERE session_ref=?2", .{ size, ref });
     try otherActions(db, size);
 }
 
