@@ -130,32 +130,29 @@ pub fn released(allocator: std.mem.Allocator, lane: *Lane) void {
     freed.broadcast(lane.host.io);
 }
 
-fn answer(lane: *Lane, request: Unit.Request) !Unit.Result {
-    var unit: Unit = .{ .lane = lane };
-    try std.testing.expect(try unit.submit(request));
-    unit.settleForTesting();
-    return unit.completion();
-}
-
 const Waiting = struct { lane: *Lane, due: Unit.AppDeadline };
 
-fn firstAppWait(storage: *Store) !?Waiting {
+fn firstAppWait(driver: Driver) !?Waiting {
     var first: ?Waiting = null;
-    for (storage.lanes()) |*lane| {
-        const due = try (try answer(lane, .app_wait)).app_wait orelse continue;
+    for (driver.storage.lanes()) |*lane| {
+        const due = try (try driver.run(lane, .app_wait)).?.app_wait orelse continue;
         if (first == null or due.wait_until < first.?.due.wait_until) first = .{ .lane = lane, .due = due };
     }
     return first;
 }
 
 pub fn nextAppCallDue(storage: *Store) !?u64 {
-    const first = try firstAppWait(storage) orelse return null;
+    const driver = try Driver.open(std.testing.allocator, storage);
+    defer driver.close();
+    const first = try firstAppWait(driver) orelse return null;
     return first.due.wait_until;
 }
 
 pub fn expireAppCall(storage: *Store, now_ms: u64, faults: Faults) !bool {
-    const first = try firstAppWait(storage) orelse return false;
-    return (try answer(first.lane, .{ .expire = .{ .action_id = first.due.action_id, .now_ms = now_ms, .faults = faults } })).expire;
+    const driver = try Driver.open(std.testing.allocator, storage);
+    defer driver.close();
+    const first = try firstAppWait(driver) orelse return false;
+    return (try driver.run(first.lane, .{ .expire = .{ .action_id = first.due.action_id, .now_ms = now_ms, .faults = faults } })).?.expire;
 }
 
 pub fn publishActionValue(storage: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
