@@ -5451,9 +5451,10 @@ pub const Entry = struct {
         self.lane.engine.releaseEntry();
         self.lane.releaseScratch();
         const reruns = self.lane.unit == null and self.lane.engine == .mysql and self.lane.engine.mysql.defersFence();
-        const rolled_back = self.lane.unit != null and self.lane.shard.batch == .ready;
-        if (rolled_back) Store.invalidateReadiness(self.lane);
-        if (self.lane.engine.totalChanges() != self.changes and !reruns and !rolled_back) {
+        const changed = self.lane.engine.totalChanges() != self.changes and !reruns;
+        if (changed and self.lane.unit != null and self.lane.shard.batch == .ready) {
+            Store.invalidateReadiness(self.lane);
+        } else if (changed) {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             self.lane.staged += 1;
