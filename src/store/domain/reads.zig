@@ -1975,14 +1975,11 @@ const approval_request = rsql.Read(.{
 const session_change = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT r.revision,CASE WHEN r.change_position=?2 THEN r.changed_fields END AS changed_fields,CASE WHEN r.change_position=?2 THEN r.changed_at ELSE r.refused_at END AS changed_at," ++
-        "CASE WHEN r.refused_position=?2 THEN g.refusal_report_code END AS report_code," ++
-        "CASE WHEN r.refused_position=?2 THEN g.refusal_report_message END AS report_message," ++
-        "CASE WHEN r.refused_position=?2 THEN coalesce(g.refusal_report_code_cut,0) ELSE 0 END AS report_code_cut," ++
-        "CASE WHEN r.refused_position=?2 THEN coalesce(g.refusal_report_message_cut,0) ELSE 0 END AS report_message_cut,r.provider " ++
+        "CASE WHEN r.refused_position=?2 THEN g.refusal_report END AS report,r.provider " ++
         "FROM session_revision r LEFT JOIN model_call g ON g.operation_id=r.refused_operation_id AND g.session_ref=r.session_ref " ++
         "WHERE r.session_ref=?1 AND (r.change_position=?2 OR r.refused_position=?2 AND ?3=0)",
     .Args = struct { session: []const u8, position: u64, ordinal: u64 },
-    .Row = struct { revision: rsql.Positive, changed_fields: ?u64, changed_at: rsql.Positive, report_code: ?Bounded(failure_report.max_part_bytes), report_message: ?Bounded(failure_report.max_stored_bytes), report_code_cut: bool, report_message_cut: bool, provider: *?connection.Name },
+    .Row = struct { revision: rsql.Positive, changed_fields: ?u64, changed_at: rsql.Positive, report: ?Bounded(failure_report.json.max_bytes), provider: *?connection.Name },
     .cardinality = .optional,
 });
 
@@ -2332,7 +2329,7 @@ fn checkCallDetails(details: *const call_details.Row, metadata: *const activity_
 
 const turn_outcome = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT t.session_ref,t.turn_id,t.operation_id,t.outcome_code,t.outcome_content_id," ++ turn_domain.report_columns ++ ",o.session_ref=t.session_ref AND o.turn_id=t.turn_id " ++
+    .sql = "SELECT t.session_ref,t.turn_id,t.operation_id,t.outcome_code,t.outcome_content_id,t.outcome_report,o.session_ref=t.session_ref AND o.turn_id=t.turn_id " ++
         "AND o.resolution_code IS NOT NULL AS consistent,o.resolution_content_id,t.outcome_at," ++
         "EXISTS(SELECT 1 FROM command stop @index(command_stop_turn) WHERE stop.selected_turn_id=t.turn_id) AS stopped " ++
         "FROM turn t LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
@@ -2344,10 +2341,7 @@ const turn_outcome = rsql.Read(.{
         operation_id: rsql.Positive,
         outcome_code: Bounded(outcome_code.max_bytes),
         outcome_content_id: ?rsql.Positive,
-        outcome_report_code: ?Bounded(failure_report.max_part_bytes),
-        outcome_report_message: ?Bounded(failure_report.max_stored_bytes),
-        outcome_report_code_cut: bool,
-        outcome_report_message_cut: bool,
+        outcome_report: ?Bounded(failure_report.json.max_bytes),
         consistent: bool,
         resolution_content_id: ?rsql.Positive,
         outcome_at: rsql.Positive,
@@ -2451,7 +2445,7 @@ const OutcomeRead = struct {
             .completed => |answer| if (row.resolution_content_id == null or row.resolution_content_id.?.get() != answer) return error.CorruptStore,
             .cancelled, .retry_exhausted, .resource_exceeded, .failed => {},
         }
-        const report = try outcome.decodeReport(&.{ .code = row.outcome_report_code, .message = row.outcome_report_message, .code_cut = row.outcome_report_code_cut, .message_cut = row.outcome_report_message_cut });
+        const report = try outcome.decodeReport(if (row.outcome_report) |*saved| saved.slice() else null);
         read.outcome.* = .{ .session = .{}, .turn = row.turn_id.get(), .operation = row.operation_id.get(), .ending = outcome.ending(row.stopped), .code = .{}, .content = null, .report = report };
         read.outcome.code.set(row.outcome_code.slice()) catch return error.CorruptStore;
         read.outcome.session.set(row.session_ref.slice()) catch return error.CorruptStore;
@@ -2792,12 +2786,7 @@ const ItemRead = struct {
                 const field = try changedField(row.changed_fields, read.ordinal);
                 item.value.session_changed.field = field;
                 if (field != .provider) item.value.session_changed.provider = null;
-                item.value.session_changed.report = failure_report.Report.restore(
-                    if (row.report_code) |*part| part.slice() else null,
-                    row.report_code_cut,
-                    if (row.report_message) |*part| part.slice() else null,
-                    row.report_message_cut,
-                ) catch return error.CorruptStore;
+                item.value.session_changed.report = if (row.report) |*text| failure_report.json.decode(text.slice()) orelse return error.CorruptStore else .empty;
                 if (field != .reasoning_effort_refused and !item.value.session_changed.report.isEmpty()) return error.CorruptStore;
                 item.at = row.changed_at.get();
             },
@@ -3057,7 +3046,7 @@ const ForwardedItems = struct {
                 const result = try forwardedEnding(bytes, row.source_ref.slice(), item.value.turn_ended.turn);
                 const f = &result.facts;
                 const outcome = try TurnOutcome.decode(f.outcome_code.slice(), if (f.outcome_content_id) |id| @intCast(id) else null);
-                const report = try outcome.decodeReport(&.{ .code = f.outcome_report_code, .message = f.outcome_report_message, .code_cut = f.outcome_report_code_cut, .message_cut = f.outcome_report_message_cut });
+                const report = try f.report(outcome);
                 item.at = result.at;
                 item.value = .{ .turn_ended = .{ .session = try .from(&result.origin.ref), .turn = result.turn, .operation = result.operation, .ending = outcome.ending(f.stopped), .code = try .from(f.outcome_code.slice()), .content = null, .report = report } };
                 self.historical[row.slot] = .{ .outcome = f.outcome_content_id };

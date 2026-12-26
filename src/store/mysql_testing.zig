@@ -293,17 +293,25 @@ fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptim
 }
 
 pub fn queryU64(storage: *Store, comptime sql: []const u8, args: anytype) !u64 {
+    return queryValue(u64, storage, sql, args);
+}
+
+pub fn queryValue(comptime Value: type, storage: *Store, comptime sql: []const u8, args: anytype) !Value {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
     try send(sql, args);
-    return readU64(&root);
+    return readValue(Value, &root);
 }
 
 pub fn readU64(source: *wire.Connection) !u64 {
-    const Row = struct { value: u64 };
+    return readValue(u64, source);
+}
+
+fn readValue(comptime Value: type, source: *wire.Connection) !Value {
+    const Row = struct { value: Value };
     var columns: rows.Columns(Row) = undefined;
-    var result: ?u64 = null;
+    var result: ?Value = null;
     while (!source.isReady()) switch (try source.next()) {
         .columns => |n| columns = try rows.readColumns(Row, source, n),
         .row => {
@@ -2070,10 +2078,6 @@ test "store.mysql live an Access pass sent, then received once answered, reads w
         try std.testing.expectEqual(@as(?anyerror, null), access.failure);
         if (queued == 1) try std.testing.expectEqual(blocking.epoch, resumed.epoch);
     }
-}
-
-pub fn handlerReads(storage: *Store) !u64 {
-    return connectionReads(&engineOf(storage.testingLane()).mysql.state.connection);
 }
 
 pub fn connectionReads(source: *wire.Connection) !u64 {

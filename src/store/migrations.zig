@@ -3536,4 +3536,24 @@ pub const steps = [_]Step{
             "SET @rui_drop=NULL",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE turn ADD COLUMN outcome_report TEXT CHECK(outcome_report IS NULL OR length(CAST(outcome_report AS BLOB)) BETWEEN 1 AND 1114)",
+            "ALTER TABLE model_call ADD COLUMN refusal_report TEXT CHECK(refusal_report IS NULL OR length(CAST(refusal_report AS BLOB)) BETWEEN 1 AND 1114)",
+            "UPDATE turn SET outcome_report=json_patch('{\"v\":1}',json_object('code',outcome_report_code,'message',outcome_report_message,'code_cut',json(CASE outcome_report_code_cut WHEN 0 THEN NULL WHEN 1 THEN 'true' ELSE outcome_report_code_cut END),'message_cut',json(CASE outcome_report_message_cut WHEN 0 THEN NULL WHEN 1 THEN 'true' ELSE outcome_report_message_cut END))) WHERE outcome_report_code IS NOT NULL OR outcome_report_message IS NOT NULL OR outcome_report_code_cut<>0 OR outcome_report_message_cut<>0",
+            "UPDATE model_call SET refusal_report=json_patch('{\"v\":1}',json_object('code',refusal_report_code,'message',refusal_report_message,'code_cut',json(CASE refusal_report_code_cut WHEN 0 THEN NULL WHEN 1 THEN 'true' ELSE refusal_report_code_cut END),'message_cut',json(CASE refusal_report_message_cut WHEN 0 THEN NULL WHEN 1 THEN 'true' ELSE refusal_report_message_cut END))) WHERE refusal_report_code IS NOT NULL OR refusal_report_message IS NOT NULL OR refusal_report_code_cut<>0 OR refusal_report_message_cut<>0",
+        },
+        .mysql = &.{
+            "SET @rui_add=(SELECT IF(COUNT(*)=0,'ALTER TABLE turn ADD COLUMN outcome_report TEXT','DO 0') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='turn' AND COLUMN_NAME='outcome_report')",
+            "PREPARE rui_add FROM @rui_add",
+            "EXECUTE rui_add",
+            "SET @rui_add=(SELECT IF(COUNT(*)=0,'ALTER TABLE model_call ADD COLUMN refusal_report TEXT','DO 0') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='model_call' AND COLUMN_NAME='refusal_report')",
+            "PREPARE rui_add FROM @rui_add",
+            "EXECUTE rui_add",
+            "UPDATE turn SET outcome_report=JSON_MERGE_PATCH('{\"v\":1}',JSON_OBJECT('code',CONVERT(outcome_report_code USING utf8mb4),'message',outcome_report_message,'code_cut',CASE outcome_report_code_cut WHEN 0 THEN NULL WHEN 1 THEN CAST('true' AS JSON) ELSE CAST(outcome_report_code_cut AS JSON) END,'message_cut',CASE outcome_report_message_cut WHEN 0 THEN NULL WHEN 1 THEN CAST('true' AS JSON) ELSE CAST(outcome_report_message_cut AS JSON) END)) WHERE outcome_report_code IS NOT NULL OR outcome_report_message IS NOT NULL OR outcome_report_code_cut<>0 OR outcome_report_message_cut<>0",
+            "UPDATE model_call SET refusal_report=JSON_MERGE_PATCH('{\"v\":1}',JSON_OBJECT('code',CONVERT(refusal_report_code USING utf8mb4),'message',refusal_report_message,'code_cut',CASE refusal_report_code_cut WHEN 0 THEN NULL WHEN 1 THEN CAST('true' AS JSON) ELSE CAST(refusal_report_code_cut AS JSON) END,'message_cut',CASE refusal_report_message_cut WHEN 0 THEN NULL WHEN 1 THEN CAST('true' AS JSON) ELSE CAST(refusal_report_message_cut AS JSON) END)) WHERE refusal_report_code IS NOT NULL OR refusal_report_message IS NOT NULL OR refusal_report_code_cut<>0 OR refusal_report_message_cut<>0",
+            "DEALLOCATE PREPARE rui_add",
+            "SET @rui_add=NULL",
+        },
+    },
 };
