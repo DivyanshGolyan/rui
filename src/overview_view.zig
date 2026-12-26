@@ -3691,7 +3691,7 @@ fn updateFromPending(state: *State) void {
 fn showArrived(state: *State) error{OutOfMemory}!void {
     try appendPending(state);
     updateFromPending(state);
-    for (state.rows.items) |*row| row.listed = row.listed and creatorsArrived(state, row);
+    for (state.rows.items) |*row| row.listed = row.listed and (row.archive_state == .archived or creatorsArrived(state, row));
     _ = capListed(state);
     try retainRows(state);
     try arrange(state);
@@ -8645,6 +8645,26 @@ test "an opening walk holds an open child back until its creator arrives, whiche
         try std.testing.expectEqual(1, state.nodes.items[state.order.items[position(&state, child).?]].depth);
         try std.testing.expectEqualDeep(observed.work.state, state.find(child).?.state);
     }
+}
+
+test "an opening walk leaves the Archived window's chats as that window read them" {
+    var rows: [2 * max_page_rows]Listed = undefined;
+    for (&rows, 0..) |*row, at| row.* = session(&.{ 'f', 'f', 'f', 'f', '0' + @as(u8, @intCast(at / 10)), '0' + @as(u8, @intCast(at % 10)) }, .{ .idle = ago(at + 1) }, .{ .read_version = testToken(1) });
+    var archived = session("arch01", .{ .stopped = .{ .since = test_now_s, .cause = .stop } }, .{ .label = "Kept archived", .archive_state = .archived, .archive_seq = 10 });
+    archived.creator = "gone01".*;
+    var state = try testState();
+    defer testRelease(&state);
+    _ = try testWalk(&state);
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
+    var effects: Effects = .{};
+    try changeArchiveView(&state, .archived, &effects);
+    const read = effects.slice()[0].read_archived;
+    _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(1), .rows = &.{archived}, .first = 10, .last = 10, .more_above = false, .more_below = false } } });
+    try std.testing.expect(state.find(archived.reference) != null);
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[max_page_rows..], .answer = null } } });
+    try std.testing.expectEqual(rows.len, state.walk.shown);
+    try std.testing.expect(state.find(archived.reference).?.listed);
+    try std.testing.expectEqual(1, state.order.items.len);
 }
 
 test "stopping or archiving a selection waits until the opening walk has every chat" {
