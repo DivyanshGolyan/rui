@@ -415,7 +415,7 @@ fn value(self: *const Self, row: Row) []const u8 {
         .model => self.model(),
         .effort => setting_words.effort(self.choiceEffort()),
         .permissions => setting_words.permission(self.permissionMode()),
-        .notifications => if (self.stored.values.notifications) "on" else "off",
+        .notifications => "",
         .version, .memory, .profiling, .keys, .connections, .mcp => unreachable,
     };
 }
@@ -447,6 +447,7 @@ fn bind(self: *Self) void {
             .keys => "Keys",
         },
         .value = self.value(row),
+        .toggle = if (row == .notifications and !self.stored.failed) self.stored.values.notifications else null,
         .tail = self.tail(row),
         .selectable = row != .memory,
         .visible = row != .memory and (!startup_choice or row == .model) and (row != .profiling or (self.backend != null and self.backend.?.profiling != null)),
@@ -541,7 +542,10 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         },
         .effort => self.showEfforts(),
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
-        .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
+        .notifications => {
+            const enabled = self.panel.drawnToggle(index) orelse self.stored.values.notifications;
+            try self.save(ctx, row, .{ .notifications = !enabled });
+        },
         .version, .memory, .profiling, .keys, .connections, .mcp => {},
     }
     ctx.redraw = true;
@@ -1632,6 +1636,55 @@ test "App settings choices submit typed edits and show saved values after the ba
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.upgrades);
     try std.testing.expectEqualStrings(upgrade_status.fieldTail(.checking, &page.upgrade_buffer), page.tail(.version).?);
+}
+
+test "App settings Enter and click toggle Notifications from a complete displayed value or a fresh read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const Change = enum { none, saved, refreshed };
+    const Frame = struct { width: u16, visible: bool, failure: bool = false };
+    for ([_]bool{ true, false }) |initial| for ([_]Frame{
+        .{ .width = 80, .visible = true },
+        .{ .width = 21, .visible = false },
+        .{ .width = 22, .visible = false },
+        .{ .width = 23, .visible = initial },
+        .{ .width = 24, .visible = true },
+        .{ .width = 30, .visible = false, .failure = true },
+        .{ .width = 40, .visible = true, .failure = true },
+    }) |frame| for (std.enums.values(Change)) |change| for ([_]bool{ false, true }) |click| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        var fixture: Fixture = .{ .home = home, .values = .{ .notifications = initial } };
+        var page: Self = .{ .backend = fixture.backend() };
+        try page.show();
+        if (!click) page.select(.notifications);
+        if (frame.failure) page.failures.set(.notifications, " · couldn't save");
+        const before = try pageText(&page, ctx.alloc, frame.width, 20);
+        try std.testing.expect(std.mem.indexOf(u8, before, "Notifications") != null);
+        const complete = if (initial) "Notifications   on" else "Notifications   off";
+        try std.testing.expectEqual(frame.visible, std.mem.indexOf(u8, before, complete) != null);
+
+        fixture.values = try preferences.update(home, .{
+            .notifications = if (change == .none) initial else !initial,
+            .permission_mode = .{ .set = .ask },
+        }, &.initFill(.configured));
+        const expected = if (frame.visible) !initial else !fixture.values.notifications;
+        if (change == .refreshed) try page.refresh();
+        if (click) {
+            const row = page.panel.fieldRow(@backingInt(Row.notifications)).?;
+            try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(row), .col = 1, .button = .left, .type = .press, .mods = .{} } });
+        } else try press(&page, &ctx, vaxis.Key.enter);
+
+        try std.testing.expectEqualDeep(preferences.Edit{ .notifications = expected }, fixture.last_edit.?);
+        const saved = try preferences.load(home);
+        try std.testing.expectEqual(expected, saved.notifications);
+        try std.testing.expectEqual(protocol.PermissionMode.ask, saved.permission_mode.?);
+        const after = try pageText(&page, ctx.alloc, 80, 20);
+        try std.testing.expect(std.mem.indexOf(u8, after, if (expected) "Notifications   on" else "Notifications   off") != null);
+    };
 }
 
 test "App settings failures stay on the field and can recover" {
