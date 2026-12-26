@@ -139,7 +139,7 @@ pub const Calls = struct {
             .attempt => |attempt| attempt,
             .declined => |declined| {
                 active.freeLocal(results.allocator);
-                return declined.answer(.hosted_call);
+                return declined.answer();
             },
         };
         prepare(results, servers, active) catch |err| {

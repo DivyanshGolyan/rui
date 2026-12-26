@@ -3,7 +3,7 @@ pub const DispatchCapacity = @import("execution.zig").DispatchCapacity;
 
 pub const retained_cleanup_retry_ms = 100;
 
-pub const Admission = enum { no_work, retry_later, progress, admitted };
+pub const Admission = enum { retry_later, admitted };
 
 pub const Kind = enum { bash, retry, message, tool_continuation };
 
