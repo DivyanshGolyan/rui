@@ -357,6 +357,13 @@ const Idle = struct {
         try std.testing.expect(batch.finish(idle.lane));
         return answer;
     }
+
+    fn writeUnrelated(idle: *Idle, bytes: []const u8) !void {
+        const generation = idle.lane.host.commitGeneration();
+        var body: Private = .{ .bytes = bytes, .value = .ofBytes(bytes, true) };
+        try idle.write(Private, &body);
+        try std.testing.expect(idle.lane.host.commitGeneration() != generation);
+    }
 };
 
 test "Session mail loop stays idle after an access undoes its own writes, and wakes for the next post" {
@@ -386,7 +393,7 @@ test "Session mail loop stays idle after an access undoes its own writes, and wa
     }.run);
 }
 
-test "Session mail loop tries a blocked pair again after an unrelated commit with no new mail" {
+test "Session mail loop sleeps through an unrelated commit, and tries a blocked pair again after one" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -395,20 +402,21 @@ test "Session mail loop tries a blocked pair again after an unrelated commit wit
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const live = try installed(&storage);
-            _ = try post(storage.testingLane(), &.{.{ .pair = .{ .from = sender, .to = live }, .kind = .reply, .value = .{ .small = .clear } }});
             var idle: Idle = .{ .lane = storage.testingLane() };
             try idle.open(&storage);
             defer idle.close();
-            const blocked = "SELECT count(*) FROM session_mail WHERE delivered IS NULL";
-            try std.testing.expectEqual(1, try count(&storage, blocked, .{}));
-            try std.testing.expect(idle.loop.blocked and !try idle.moves());
-            const bytes = "unrelated";
-            var unrelated: Private = .{ .bytes = bytes, .value = .ofBytes(bytes, true) };
-            try idle.write(Private, &unrelated);
+            try idle.writeUnrelated("with no mail");
+            try std.testing.expect(!try idle.moves());
+            const letters = [_]mail.Letter{.{ .pair = .{ .from = sender, .to = live }, .kind = .reply, .value = .{ .small = .clear } }};
+            var send: Send = .{ .letters = &letters };
+            try idle.write(Send, &send);
+            try idle.settle();
+            try std.testing.expectEqual(1, try undelivered(&storage));
+            try std.testing.expect(!try idle.moves());
+            try idle.writeUnrelated("with a blocked pair");
             try std.testing.expect(try idle.moves());
             try idle.settle();
-            try std.testing.expect(idle.loop.blocked);
-            try std.testing.expectEqual(1, try count(&storage, blocked, .{}));
+            try std.testing.expectEqual(1, try undelivered(&storage));
         }
     }.run);
 }
@@ -660,7 +668,7 @@ fn drain(storage: *Store, target: protocol.Birth, faults: @import("../Store.zig"
     return storage.queue().write(Job.commit, storage.testingLane(), .{ Drain.Input{ .target = target }, faults });
 }
 
-test "Session mail claimed Message reply completes archive while the child ending stays in custody" {
+test "Session mail claimed Message reply completes archive while the child ending stays in custody, and the loop delivers it once an import lets go" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -715,7 +723,20 @@ test "Session mail claimed Message reply completes archive while the child endin
             const page = try discoverResults(&storage);
             try std.testing.expectEqual(1, page.len);
             try std.testing.expectEqual(target, page.targets[0]);
-            try testing.drainPeerMail(&storage);
+            try testing.exec(&storage, "UPDATE session SET import_id=1,import_source_system='pi-durable',import_source_version='1.6.0',import_source_id='held',import_transcript_version=1,import_next_ordinal=0 WHERE session_ref=?1", .{parent.slice()});
+            {
+                var idle: Idle = .{ .lane = storage.testingLane() };
+                try idle.open(&storage);
+                defer idle.close();
+                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered IS NULL", .{}));
+                try std.testing.expect(!try idle.moves());
+                try testing.exec(&storage, "UPDATE session SET import_id=NULL,import_source_system=NULL,import_source_version=NULL,import_source_id=NULL,import_transcript_version=NULL,import_next_ordinal=NULL WHERE session_ref=?1", .{parent.slice()});
+                _ = idle.lane.takeMailNotice();
+                try std.testing.expect(!try idle.moves());
+                try idle.writeUnrelated("after the import");
+                try std.testing.expect(try idle.moves());
+                try idle.settle();
+            }
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered=1", .{}));
             try std.testing.expectEqual(0, (try discoverResults(&storage)).len);
             try std.testing.expectEqual(.empty, try drain(&storage, target, .{}));
