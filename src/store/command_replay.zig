@@ -2,6 +2,10 @@ const std = @import("std");
 const cli_value = @import("../cli_value.zig");
 const SkillsReloadStatus = @import("../mutation_answer.zig").SkillsReloadStatus;
 
+// MySQL: JSON text it builds has a space after each colon and comma.
+const widest_reply = "{\"v\": 1, \"selection\": \"background\", \"position\": 18446744073709551615}";
+pub const max_stored_reply_bytes = widest_reply.len;
+
 pub fn codeOf(kind: cli_value.CommandKind) u8 {
     return switch (kind) {
         .configure => 1,

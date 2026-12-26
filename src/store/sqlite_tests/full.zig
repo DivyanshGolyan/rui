@@ -435,7 +435,7 @@ test "Full Messages refuse a position that leaves one out or lists one before an
 test "Full history refuses a decision or interruption command without the ids it named" {
     const faults = [_][:0]const u8{
         "UPDATE command SET action_id=NULL WHERE command_key='missing-row-decision'",
-        "UPDATE command SET decision=NULL WHERE command_key='missing-row-decision'",
+        "UPDATE command SET reply=NULL WHERE command_key='missing-row-decision'",
         "UPDATE command SET turn_id=NULL WHERE command_key='missing-row-interruption'",
         "UPDATE command SET operation_id=NULL WHERE command_key='missing-row-interruption'",
     };

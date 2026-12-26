@@ -780,7 +780,7 @@ pub const Unit = struct {
         mcp_input: struct { binding: action.ActionAttemptBinding, out: *action.ActionExecutionInput, bytes: ?*McpBytes },
         hosted_check: action.ActionAttemptBinding,
         mcp_hand: struct { input: task.HandToServer.Input, faults: core.Faults },
-        mcp_tasks: struct { after: u64, out: []task.Open },
+        mcp_tasks: struct { after: u64, out: []task.Open, decoded: *task.open_tasks.Row },
         pick_core: action.Capacity,
         decline: struct { decision: @import("../command_input.zig").PermissionDecisionCommand, faults: core.Faults },
         skill_context: struct { session: []const u8, arena: std.mem.Allocator, reload: bool },
@@ -891,7 +891,7 @@ pub const Unit = struct {
                         const stamp = Store.stampWatch(u.lane, &input.session);
                         break :blk .{ .binding = input, .generation = stamp.generation, .staged = stamp.staged };
                     },
-                    .mcp_tasks => .{ .after = input.after, .page = .{ .out = input.out } },
+                    .mcp_tasks => .{ .after = input.after, .page = .{ .out = input.out, .decoded = input.decoded } },
                     else => unreachable,
                 };
                 if (tag == .mcp_input) assert(u.lane.homes(&input.binding.session));
@@ -1886,7 +1886,7 @@ pub const Unit = struct {
             },
             .pick_core => |*job| _ = try u.submit(.{ .pick_core = job.t.capacity }),
             .hosted_check => |*job| _ = try u.submit(.{ .hosted_check = job.t.binding }),
-            .mcp_tasks => |*job| _ = try u.submit(.{ .mcp_tasks = .{ .after = job.t.after, .out = job.t.page.out } }),
+            .mcp_tasks => |*job| _ = try u.submit(.{ .mcp_tasks = .{ .after = job.t.after, .out = job.t.page.out, .decoded = job.t.page.decoded } }),
             .mcp_input => |*job| _ = try u.submit(.{ .mcp_input = .{ .binding = job.t.facts.binding, .out = job.t.facts.out, .bytes = job.t.bytes } }),
             inline .catalog, .skill_context, .transcript, .parts, .action_read => |*job, tag| {
                 switch (tag) {
