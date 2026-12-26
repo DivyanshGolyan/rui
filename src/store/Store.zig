@@ -1839,6 +1839,7 @@ pub const Store = struct {
     fn catchUpCorpusHeld(lane: *Lane) !bool {
         const entry = try enter(lane, .catchUpCorpus, .none);
         defer entry.release();
+        lane.owesAnswer();
         return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(&entry));
     }
 
@@ -1854,6 +1855,7 @@ pub const Store = struct {
         }
         const entry = try enter(lane, .searchSessions, .none);
         defer entry.release();
+        lane.owesAnswer();
         return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(&entry, request, out));
     }
 

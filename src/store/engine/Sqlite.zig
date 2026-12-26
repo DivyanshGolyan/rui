@@ -507,12 +507,10 @@ pub fn registerCorpusPublication(self: *Sqlite, session: []const u8, position: u
 }
 
 pub fn catchUpCorpus(self: *Sqlite, source: *const store_core.Entry) !bool {
-    source.lane.owesAnswer();
     return Corpus.catchUp(self, source);
 }
 
 pub fn searchCorpus(self: *Sqlite, source: *const store_core.Entry, request: *const api.Request, out: *api.Page) !void {
-    source.lane.owesAnswer();
     return Corpus.search(self, source, request, out);
 }
 
