@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"harnessbench/loadgen/core"
+	"harnessbench/loadgen/users"
 )
 
 const testSleep = 10 * time.Millisecond
@@ -109,6 +110,41 @@ func TestRunFixedPlan(t *testing.T) {
 	}
 	if r.Health == nil || (r.Health.Verdict != "valid" && r.Health.Verdict != "invalid") {
 		t.Errorf("run.json health = %+v", r.Health)
+	}
+}
+
+type failingClose struct{ users.Client }
+
+func (failingClose) Close() error { return os.ErrDeadlineExceeded }
+
+func TestRunRequiresUsersCloseBeforeSuccess(t *testing.T) {
+	for _, command := range []string{"seal", "abort"} {
+		t.Run(command, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			dir := t.TempDir()
+			d, err := newDriver(writePlan(t, dir, 1, 1, testSleep), writeProfile(t, dir), filepath.Join(dir, "out"), "", 2, &stdout, &stderr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.shutdown()
+			d.client = failingClose{}
+			d.sampler = startSampler(2)
+			d.sampler.finish()
+			d.phase, d.drained = "running", true
+			d.control(ctlMsg{Type: command, Reason: "cancelled"})
+			phase, reason := "close", os.ErrDeadlineExceeded.Error()
+			if command == "abort" {
+				phase, reason = "runner", "cancelled"
+			}
+			var msg failedOut
+			if err := json.Unmarshal(stdout.Bytes(), &msg); err != nil || d.result != 1 || msg.Type != "failed" || msg.Phase != phase || !strings.Contains(msg.Reason, reason) {
+				t.Errorf("exit %d, control %s, stderr %s", d.result, stdout.String(), stderr.String())
+			}
+			r := readRun(t, d.out)
+			if r.Status != "failed" || r.Failure == nil || r.Failure.Phase != phase || r.Failure.Reason != msg.Reason {
+				t.Errorf("run.json status %s, failure %+v", r.Status, r.Failure)
+			}
+		})
 	}
 }
 

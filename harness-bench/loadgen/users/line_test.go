@@ -3,8 +3,10 @@ package users
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -146,6 +148,66 @@ func waitEnded(t *testing.T, log *hostLog) {
 	case <-log.ended:
 	case <-time.After(5 * time.Second):
 		t.Fatal("fake host did not see the connection end")
+	}
+}
+
+type peerClosingConn struct {
+	net.Conn
+	readDone <-chan struct{}
+}
+
+func (c peerClosingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	<-c.readDone
+	return n, err
+}
+
+func TestCloseRequiresAllLinesWritten(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		agents []int
+	}{
+		{"peer exits after last close", []int{0}},
+		{"peer exits before last close", []int{0, 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			defer peer.Close()
+			c := &line{opened: tt.agents, wdone: make(chan struct{}), rdone: make(chan struct{})}
+			c.conn = peerClosingConn{conn, c.rdone}
+			c.cond = sync.NewCond(&c.mu)
+			go c.read()
+			go c.write()
+			done := make(chan error, 1)
+			go func() { done <- c.Close() }()
+			var msg wire
+			if err := json.NewDecoder(peer).Decode(&msg); err != nil || msg.Type != "close" || msg.Agent != 0 {
+				t.Fatalf("first close = %+v, err = %v", msg, err)
+			}
+			peer.Close()
+			if err := <-done; (err == nil) != (len(tt.agents) == 1) {
+				t.Fatalf("Close after writing one of %d lines = %v", len(tt.agents), err)
+			}
+		})
+	}
+}
+
+func TestCloseRequiresWriterToDrain(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	c := &line{conn: conn, opened: []int{0, 1}, wdone: make(chan struct{}), rdone: make(chan struct{})}
+	c.cond = sync.NewCond(&c.mu)
+	go c.read()
+	go c.write()
+	if err := c.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Close with a blocked writer = %v, want deadline exceeded", err)
+	}
+	for worker, done := range map[string]<-chan struct{}{"reader": c.rdone, "writer": c.wdone} {
+		select {
+		case <-done:
+		default:
+			t.Errorf("%s still running after Close", worker)
+		}
 	}
 }
 
