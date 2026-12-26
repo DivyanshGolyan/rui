@@ -575,8 +575,10 @@ class SelectionTest(unittest.TestCase):
         rules_agree = all(set(native) == set(checks) - LINUX_ONLY for _, checks, native, _ in graph.tables.rules)
         if phase == "review" and rules_agree:
             self.assertEqual(set(result["native_targets"]), set(result["targets"]) - LINUX_ONLY - linux_only)
-        if phase == "review" and "check-full" not in result["targets"]:
-            self.assertLessEqual((PR_UNIT_ROOTS - {"test-store"}) & set(result["targets"]), set(result["fast_targets"]))
+        if phase == "review" and not result["whole_suite_gates"]:
+            roots = {*result["targets"], *(("test-native",) if "test" in result["targets"] else ())}
+            self.assertEqual(PR_UNIT_ROOTS & set(result["fast_targets"]) - {"test-store"},
+                             PR_UNIT_ROOTS & roots - {"test-store"})
         return result
 
     def test_a_script_selects_the_fixtures_that_import_or_read_it(self):
@@ -745,6 +747,14 @@ class SelectionTest(unittest.TestCase):
             result = self.select(graph, *scripts)
         for family in ("targets", "native_targets", "fast_targets"):
             self.assertEqual(result[family], ["one", "outside"])
+
+    def test_only_a_gate_that_runs_a_unit_root_stands_in_for_it(self):
+        ran = {"test": {"test-native", "test-store"}, "check": {"test", "test-native", "test-store", "test-http"},
+               "check-full": {"test", "test-native", "test-store", "test-http", "check"}}
+        gates = {"test", "test-full", "test-logic", "test-native", "test-store", "test-http", "check", "check-full"}
+        for gate in gates:
+            with self.subTest(gate=gate):
+                self.assertEqual({target for target in gates if covers(target, {gate})}, {gate} | ran.get(gate, set()))
 
     def test_a_broad_gate_keeps_the_logic_root_and_every_fixture_it_does_not_cover(self):
         nested = set().union(*FIXTURE_COVERS.values())
