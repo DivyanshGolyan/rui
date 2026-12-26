@@ -1024,8 +1024,10 @@ const Walk = struct {
         self.archived = .{};
     }
 
-    fn showingDue(self: *const Walk, arrived: usize) bool {
-        return !self.listed and !self.asksChangesOnly() and arrived != 0 and arrived >= 2 * self.shown;
+    fn showingDue(self: *const Walk) bool {
+        const arrived = self.pending.items.len;
+        const window_holds_all = self.seen_above == 0 and self.seen_below == 0;
+        return !self.listed and !self.asksChangesOnly() and window_holds_all and arrived != 0 and arrived >= 2 * self.shown;
     }
 
     fn stage(self: *Walk, row: Row, window: Window) void {
@@ -3552,7 +3554,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         state.walk.stage(row, windowOf(state));
     }
     const answer = page.answer orelse {
-        if (!state.walk.showingDue(state.multi.staged.items.len)) return;
+        if (!state.walk.showingDue()) return;
         try showArrived(state);
         try readFirstLines(state, effects);
         return;
@@ -3700,11 +3702,11 @@ fn updateFromPending(state: *State) void {
 fn showArrived(state: *State) error{OutOfMemory}!void {
     try appendPending(state);
     updateFromPending(state);
-    for (state.rows.items) |*row| row.listed = row.listed and (row.archive_state == .archived or creatorsArrived(state, row));
     _ = capListed(state);
+    for (state.rows.items) |*row| row.listed = row.listed and (row.archive_state == .archived or creatorsArrived(state, row));
     try retainRows(state);
     try arrange(state);
-    state.walk.shown = state.multi.staged.items.len;
+    state.walk.shown = state.walk.pending.items.len;
     state.presentation_revision +%= 1;
 }
 
@@ -8704,7 +8706,7 @@ test "stopping or archiving a selection waits until the opening walk has every c
     };
 }
 
-test "an opening walk past the row window still shows a pinned chat before the last page" {
+test "an opening walk drops no chat it has shown: past the row window it waits for the last page" {
     const rows = try std.testing.allocator.alloc(Listed, 2 * max_rows + max_page_rows);
     defer std.testing.allocator.free(rows);
     for (rows, 0..) |*row, at| {
@@ -8718,10 +8720,14 @@ test "an opening walk past the row window still shows a pinned chat before the l
     defer testRelease(&state);
     _ = try testWalk(&state);
     var at: usize = 0;
-    while (at < 2 * max_rows) : (at += max_page_rows) _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[at..][0..max_page_rows], .answer = null } } });
-    try std.testing.expect(!state.listedOnce());
-    try std.testing.expect(state.find(pinned.reference) != null);
-    try std.testing.expectEqual(max_rows, state.rows.items.len);
+    while (at < 2 * max_rows) : (at += max_page_rows) {
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[at..][0..max_page_rows], .answer = null } } });
+        if (at + max_page_rows < max_rows) continue;
+        try std.testing.expectEqual(max_rows, state.order.items.len);
+        try std.testing.expect(state.find(rows[max_rows - 1].reference) != null and state.find(pinned.reference) == null);
+    }
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[at..], .answer = .{ .delta = .full, .since = testToken(1) } } } });
+    try std.testing.expect(state.find(rows[max_rows - 1].reference) == null and state.find(pinned.reference) != null);
 }
 
 test "pinning and unpinning a selection work while the opening walk loads" {
