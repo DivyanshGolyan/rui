@@ -1004,15 +1004,22 @@ const Walk = struct {
     stale: bool = false,
     token: ?Token = null,
     pending: Vec(Row) = .{},
+    shown: usize = 0,
     seen_above: u32 = 0,
     seen_below: u32 = 0,
     archived: ArchivedKeys = .{},
 
     fn clear(self: *Walk) void {
         self.pending.items.len = 0;
+        self.shown = 0;
         self.seen_above = 0;
         self.seen_below = 0;
         self.archived = .{};
+    }
+
+    fn showingDue(self: *const Walk) bool {
+        const staged = self.pending.items.len;
+        return !self.listed and !self.asksChangesOnly() and staged != 0 and staged >= 2 * self.shown;
     }
 
     fn stage(self: *Walk, row: Row, window: Window) void {
@@ -2360,6 +2367,7 @@ pub const State = struct {
 
     fn walked(self: *State, event: WalkEvent, effects: *Effects) WalkEffect {
         self.multi.staged.clearRetainingCapacity();
+        if (self.walk.shown != 0) self.presentation_revision +%= 1;
         const effect = self.walk.apply(event);
         if (effect.became_stale) self.presentation_revision +%= 1;
         if (effect.ended) |ended| self.linked(if (ended.read) .{ .read_done = ended.ticket } else .{ .read_failed = ended.ticket }, effects);
@@ -3530,7 +3538,12 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         }
         state.walk.stage(row, windowOf(state));
     }
-    const answer = page.answer orelse return;
+    const answer = page.answer orelse {
+        if (!state.walk.showingDue()) return;
+        try showArrived(state);
+        try readFirstLines(state, effects);
+        return;
+    };
     if (answer.delta == .full and state.walk.asksChangesOnly()) {
         const restart = state.walked(.restart, effects);
         state.full_restarts +%= 1;
@@ -3585,21 +3598,48 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         if (row.archive_state != .archived) row.listed = false;
     };
     if (answer.delta != .not_modified) {
-        const before = state.rows.items.len;
-        for (state.walk.pending.items) |incoming| if (incoming.hasMembership() and incoming.archive_state != .archived and lookup(state.by_reference.items, incoming.reference) == null) {
-            var row = incoming;
-            row.read_version = null;
-            row.born_held = holding(state);
-            try state.rows.append(row);
-            if (classOf(state, &row).visible) state.presentation_revision +%= 1;
-        };
-        if (before != state.rows.items.len) try reindex(state);
+        try appendPending(state);
+        for (state.walk.pending.items) |*incoming| {
+            if (incoming.hasMembership() and incoming.archive_state == .archived) try routeArchived(state, incoming);
+        }
+        refreshArchived(state, state.walk.archived);
+        updateFromPending(state);
     }
-    if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
-        if (incoming.hasMembership() and incoming.archive_state == .archived) try routeArchived(state, incoming);
+    const dropped = capListed(state);
+    if (answer.delta == .full) {
+        state.older = state.walk.seen_below != 0 or dropped.below;
+        state.newer = state.walk.seen_above != 0 or dropped.above;
+        if (state.band == .above and !state.newer) state.band = .head;
+    } else {
+        state.older = state.older or dropped.below;
+        state.newer = state.newer or dropped.above;
+    }
+    for (state.rows.items) |row| if (!row.listed) {
+        if (state.entryOf(row.reference)) |entry| {
+            state.want(entry, null, false);
+            entry.listed = null;
+        }
     };
-    if (answer.delta != .not_modified) refreshArchived(state, state.walk.archived);
-    if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
+    try retainRows(state);
+    try arrange(state);
+    selectCursor(state, .{ .listed = .{ .opening = opening } });
+    if (stale or count != state.order.items.len or !std.meta.eql(selected, state.cursor.selected) or !std.meta.eql(summary, state.summary) or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
+}
+
+fn appendPending(state: *State) error{OutOfMemory}!void {
+    const before = state.rows.items.len;
+    for (state.walk.pending.items) |incoming| if (incoming.hasMembership() and incoming.archive_state != .archived and lookup(state.by_reference.items, incoming.reference) == null) {
+        var row = incoming;
+        row.read_version = null;
+        row.born_held = holding(state);
+        try state.rows.append(row);
+        if (classOf(state, &row).visible) state.presentation_revision +%= 1;
+    };
+    if (before != state.rows.items.len) try reindex(state);
+}
+
+fn updateFromPending(state: *State) void {
+    for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership()) {
             if (lookup(state.by_reference.items, incoming.reference)) |at| {
                 const row = &state.rows.items[at];
@@ -3641,26 +3681,31 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         retitle(state, row, title(state, &was).text);
         const after = RowPresentation.of(state, row);
         if (was_visible and classOf(state, row).visible and !before.eql(&after)) state.presentation_revision +%= 1;
-    };
-    const dropped = capListed(state);
-    if (answer.delta == .full) {
-        state.older = state.walk.seen_below != 0 or dropped.below;
-        state.newer = state.walk.seen_above != 0 or dropped.above;
-        if (state.band == .above and !state.newer) state.band = .head;
-    } else {
-        state.older = state.older or dropped.below;
-        state.newer = state.newer or dropped.above;
     }
-    for (state.rows.items) |row| if (!row.listed) {
-        if (state.entryOf(row.reference)) |entry| {
-            state.want(entry, null, false);
-            entry.listed = null;
-        }
-    };
+}
+
+fn showArrived(state: *State) error{OutOfMemory}!void {
+    const known = state.rows.items.len;
+    try appendPending(state);
+    updateFromPending(state);
+    for (state.rows.items[known..]) |*row| {
+        if (!creatorsArrived(state, row, known)) row.listed = false;
+    }
+    _ = capListed(state);
     try retainRows(state);
     try arrange(state);
-    selectCursor(state, .{ .listed = .{ .opening = opening } });
-    if (stale or count != state.order.items.len or !std.meta.eql(selected, state.cursor.selected) or !std.meta.eql(summary, state.summary) or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
+    state.walk.shown = state.walk.pending.items.len;
+    state.presentation_revision +%= 1;
+}
+
+fn creatorsArrived(state: *const State, row: *const Row, known: usize) bool {
+    var creator = row.creator;
+    for (known..state.rows.items.len) |_| {
+        const at = lookup(state.by_reference.items, creator orelse return true) orelse return false;
+        if (at < known) return true;
+        creator = state.rows.items[at].creator;
+    }
+    return false;
 }
 
 fn readableLine(first: ?First) FirstLineRead {
@@ -5375,7 +5420,8 @@ pub const Lines = struct {
     const Entry = union(enum) { gap, heading: usize, row: usize, empty, loading_older };
 
     fn loadingOlder(state: *const State) bool {
-        return state.band == .below and state.walk.phase == .walking and state.walk.token == null;
+        const under_arrivals = state.walk.shown != 0 and state.archive == .active and state.order.items.len != 0;
+        return state.walk.phase == .walking and state.walk.token == null and (state.band == .below or under_arrivals);
     }
 
     fn gapAt(state: *const State) ?usize {
@@ -6206,7 +6252,7 @@ fn answerWalk(state: *State, delta: Delta, since: Token, rows: []const Listed) !
         }
         const effects = try step(state, .{ .list = .{ .page = .{ .rows = stamped[0 .. end - at], .answer = last } } });
         if (end == rows.len) return effects;
-        try std.testing.expectEqual(@as(usize, 0), effects.len);
+        for (effects.slice()) |effect| try std.testing.expect(effect == .read_first_lines);
         at = end;
     }
 }
@@ -8123,12 +8169,17 @@ test "a first line arriving titles its unlabelled row" {
     var state = try testState();
     defer testRelease(&state);
     _ = try step(&state, .{ .tick = test_now_s * 1000 });
-    var reads: Reads = .{};
-    for ([_]struct { *const [6]u8, u64 }{ .{ "f6g7h8", 9 }, .{ "h8q2mz", 4 }, .{ "p3q4r5", 4 } }) |read| {
-        reads.items[reads.len] = .{ .reference = read[0].*, .position = 1, .admission = read[1], .content = test_first };
-        reads.len += 1;
-    }
-    try expectEffects(&.{.{ .read_first_lines = reads }}, try respond(&state, .full, testToken(1), &mixed));
+    _ = try testWalk(&state);
+    const first: Read = .{ .reference = "h8q2mz".*, .position = 1, .admission = 4, .content = test_first };
+    const second: Read = .{ .reference = "f6g7h8".*, .position = 1, .admission = 9, .content = test_first };
+    const third: Read = .{ .reference = "p3q4r5".*, .position = 1, .admission = 4, .content = test_first };
+    var early: Reads = .{ .len = 1 };
+    early.items[0] = first;
+    var later: Reads = .{ .len = 2 };
+    later.items[0..2].* = .{ second, third };
+    try expectEffects(&.{.{ .read_first_lines = early }}, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[0..max_page_rows], .answer = null } } }));
+    try expectEffects(&.{.{ .read_first_lines = later }}, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[max_page_rows .. 2 * max_page_rows], .answer = null } } }));
+    try expectEffects(&.{}, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[2 * max_page_rows ..], .answer = .{ .delta = .full, .since = testToken(1) } } } }));
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "h8q2mz".*, .admission = 4, .line = "  summarize yesterday's CI failures\r\nand say which are new" } }));
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "f6g7h8".*, .admission = 9, .line = null } }));
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "p3q4r5".*, .admission = 5, .line = "not this one" } }));
@@ -8503,6 +8554,84 @@ test "a click that names a Session gone from the list since it was drawn changes
     const selected = state.cursor.selected.session;
     try expectEffects(&.{}, try clickRow(&state, "n0n0n0".*));
     try expectSelected(&state, &selected);
+}
+
+test "an opening walk shows chats as they arrive and ends as the same walk shown once" {
+    var refs: [20 * max_page_rows]Reference = undefined;
+    var rows: [refs.len]Listed = undefined;
+    for (&rows, &refs, 0..) |*row, *ref, at| {
+        _ = try std.fmt.bufPrint(ref, "c{d:0>5}", .{at});
+        row.* = session(ref, .{ .idle = ago(at + 1) }, .{ .read_version = testToken(1) });
+    }
+    rows[2].creator = refs[20];
+    rows[3].creator = refs[2];
+
+    for ([_]?usize{ null, 5 }) |picked| {
+        var shown = try testState();
+        defer testRelease(&shown);
+        var once = try testState();
+        defer testRelease(&once);
+        _ = try testWalk(&shown);
+        _ = try testWalk(&once);
+        once.walk.shown = rows.len;
+
+        var showings: usize = 0;
+        var at: usize = 0;
+        while (at < rows.len) : (at += max_page_rows) {
+            const end = at + max_page_rows;
+            const page: Page = .{ .rows = rows[at..end], .answer = if (end == rows.len) .{ .delta = .full, .since = testToken(1) } else null };
+            const before = shown.walk.shown;
+            const effects = try step(&shown, .{ .list = .{ .page = page } });
+            _ = try step(&once, .{ .list = .{ .page = page } });
+            if (end == rows.len) break;
+            showings += @intFromBool(shown.walk.shown != before);
+            try std.testing.expectEqual(@as(usize, 0), shown.arrivals.items.len);
+            try std.testing.expect(!shown.listedOnce());
+            if (at == 0) {
+                try std.testing.expect(hasEffect(effects, .read_first_lines));
+                try std.testing.expectEqual(max_page_rows - 2, shown.order.items.len);
+                try std.testing.expect(shown.find(refs[2]) == null and shown.find(refs[3]) == null);
+                const text = try screenText(&shown, 46, 30, .{});
+                defer std.testing.allocator.free(text);
+                try std.testing.expect(std.mem.indexOf(u8, text, "Loading older chats") != null);
+                if (picked) |row| selectCursor(&shown, .{ .row = refs[row] });
+            }
+            if (shown.walk.shown >= 32) try std.testing.expect(shown.find(refs[3]) != null);
+        }
+        try std.testing.expectEqual(@as(usize, 5), showings);
+        if (picked) |row| selectCursor(&once, .{ .row = refs[row] });
+
+        try std.testing.expect(shown.listedOnce());
+        try std.testing.expectEqual(rows.len, shown.order.items.len);
+        for (shown.order.items, once.order.items) |left, right| {
+            try std.testing.expectEqualStrings(&once.rows.items[right].reference, &shown.rows.items[left].reference);
+            try std.testing.expectEqual(once.nodes.items[right].depth, shown.nodes.items[left].depth);
+        }
+        try std.testing.expectEqualDeep(once.cursor.selected, shown.cursor.selected);
+        try std.testing.expectEqualDeep(once.summary, shown.summary);
+        try std.testing.expectEqual(once.older, shown.older);
+        try std.testing.expectEqual(once.newer, shown.newer);
+        const text = try screenText(&shown, 46, 30, .{});
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Loading older chats") == null);
+    }
+}
+
+test "chats shown by a failed opening walk stay stale until a walk that omits them drops them" {
+    var rows: [max_page_rows + 1]Listed = undefined;
+    for (&rows, 0..) |*row, at| row.* = session(&.{ 'b', 'b', 'b', 'b', 'b', '0' + @as(u8, @intCast(at)) }, .{ .idle = ago(at + 1) }, .{ .label = "kept", .read_version = testToken(1) });
+    var state = try testState();
+    defer testRelease(&state);
+    _ = try testWalk(&state);
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
+    const revision = state.presentation_revision;
+    _ = try step(&state, .{ .list = .failed });
+    try std.testing.expect(state.presentation_revision != revision);
+    try std.testing.expect(state.walk.stale and !state.listedOnce());
+    try std.testing.expectEqual(max_page_rows, state.order.items.len);
+    _ = try refresh(&state, .full, testToken(2), rows[1..]);
+    try std.testing.expectEqual(max_page_rows, state.order.items.len);
+    try std.testing.expect(state.find(rows[0].reference) == null);
 }
 
 test "SUI-130 Active roster walks commit one complete listing at a time" {

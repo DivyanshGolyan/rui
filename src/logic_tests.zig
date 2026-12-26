@@ -771,7 +771,7 @@ test "the overview core reads session list pages as the client decodes them" {
     try std.testing.expect(restarted.restarts);
     try std.testing.expectEqual(overview_view.Answer{ .delta = .full, .since = full.since }, restarted.answer.?);
     _ = try overview_view.step(&state, .{ .list = .{ .page = restarted } });
-    try std.testing.expectEqual(@as(usize, 0), state.rows.items.len);
+    try std.testing.expect(state.walk.stale and !state.listedOnce());
     try std.testing.expect(state.walk.token == null);
     _ = try overview_view.step(&state, .{ .host = .{ .instance = full.since.instance, .started_at = 1_792_925_501, .slots = 2, .slots_in_use = 0 } });
     _ = try overview_view.testWalk(&state);
