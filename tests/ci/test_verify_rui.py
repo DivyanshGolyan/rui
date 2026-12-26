@@ -421,74 +421,80 @@ class CleanupTest(unittest.TestCase):
         self.root = self.cache / "runs" / f"run-abcdefg-{os.getpid()}"
         self.evidence = self.root / "evidence"
         self.evidence.mkdir(parents=True)
-        self.scratch = self.cache / "vr.example"
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vr.", dir=self.module["SCRATCH_PARENT"])))
         for name in ("home", "project", "store"):
             (self.scratch / name).mkdir(parents=True)
         self.capture = self.scratch / "home/capture"
         self.capture.write_text("saved request")
         self.args = types.SimpleNamespace(run=self.root, no_export=False, sha="abcdefg", keep=False)
+        binary = self.cache / "rui"
+        binary.write_text("""#!/bin/sh
+case "$1 $2" in
+    'request list')
+        if [ "$FAIL" = parse ]; then echo invalid; else echo '["one", "two"]'; fi ;;
+    'request inspect')
+        if [ "$FAIL" = request ] && [ "$6" = one ]; then exit 9; fi
+        cat "$HOME/capture" ;;
+    'session inspect')
+        [ "$5" = --session ] || exit 2
+        [ "$FAIL" != session ] || exit 9
+        echo '{}' ;;
+    'session list') echo '[]' ;;
+    'host pause') [ "$FAIL" != pause ] || exit 6 ;;
+    *) exit 64 ;;
+esac
+""")
+        binary.chmod(0o700)
         self.meta = dict(scratch=str(self.scratch), home=str(self.scratch / "home"), store=str(self.scratch / "store"),
-                         project=str(self.scratch / "project"), binary="/unused/rui", sha=self.args.sha,
+                         project=str(self.scratch / "project"), binary=str(binary), sha=self.args.sha,
                          binary_sha256="synthetic", sessions={"demo": "k7m2qx", "approve": "a6hzpf"})
         (self.root / "run.json").write_text(json.dumps(self.meta))
-        self.enterContext(patch.dict(self.module["cmd_cleanup"].__globals__, CACHE=self.cache, SCRATCH_PARENT=self.cache))
+        self.env = dict(os.environ, VERIFY_RUI_CACHE=str(self.cache))
         self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
     def test_evidence_reports_incomplete_exports_and_keeps_inspection_results(self):
-        def command(*args):
-            if args[:2] == ("request", "list"):
-                listing = "invalid" if failure == "parse" else '["one", "two"]'
-                return subprocess.CompletedProcess(args, 0, listing, "")
-            if failure in ("none", "empty") and args[:2] == ("session", "inspect"):
-                self.assertIn("--session", args)
-                self.assertFalse(self.meta.get("no_sessions"))
-            failed = args[:2] == (failure, "inspect") and args[-1] != "two"
-            return subprocess.CompletedProcess(args, 9 if failed else 0, "{}", "failed" if failed else "")
-
         for failure in ("request", "session", "parse", "none", "empty"):
-            with self.subTest(failure=failure), patch.object(self.module["Run"], "rui_cmd", side_effect=command):
-                if failure not in ("none", "empty"):
+            with self.subTest(failure=failure):
+                self.meta["frame_env"] = {"FAIL": failure}
+                if failure == "empty":
+                    self.meta.update(no_sessions=True, sessions={})
+                (self.root / "run.json").write_text(json.dumps(self.meta))
+                if failure in ("none", "empty"):
+                    self.module["cmd_evidence"](self.args)
+                else:
                     with self.assertRaises(SystemExit) as error:
                         self.module["cmd_evidence"](self.args)
                     self.assertNotEqual(error.exception.code, 0)
-                else:
-                    if failure == "empty":
-                        self.meta.update(no_sessions=True, sessions={})
-                        (self.root / "run.json").write_text(json.dumps(self.meta))
-                    self.module["cmd_evidence"](self.args)
                 summary = json.loads((self.evidence / "summary.json").read_text())
                 if failure == "parse":
                     self.assertIn("error", summary["captures"][0])
                 else:
                     self.assertEqual([c["inspect_rc"] for c in summary["captures"]], [9 if failure == "request" else 0, 0])
-                if failure == "session":
-                    self.assertEqual(summary["exports_rc"]["demo-inspect"], 9)
+                if failure == "empty":
+                    self.assertEqual(summary["exports_rc"], {"request-list": 0, "sessions": 0})
+                else:
+                    for name in ("demo-inspect", "approve-inspect"):
+                        self.assertEqual(summary["exports_rc"][name], 9 if failure == "session" else 0)
 
     def test_cleanup_stops_the_fixture_and_keeps_captures_until_export_succeeds(self):
-        real_run = subprocess.run
-
-        def child(argv, **kwargs):
-            if argv[2:3] != ["evidence"]:
-                return real_run(argv, **kwargs)
+        def child(*argv, **kwargs):
             if rc == "timeout":
-                raise subprocess.TimeoutExpired(argv, 120)
-            if rc == 0:
-                shutil.copy(self.capture, self.evidence)
-            return subprocess.CompletedProcess(argv, rc, "", "refused" if rc else "")
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            if rc:
+                return subprocess.CompletedProcess(argv, rc, "", "refused")
+            return self.module["verify_child"](*argv, **kwargs)
 
-        pause = subprocess.CompletedProcess([], 0, "", "")
         with subprocess.Popen(["sleep", "60"]) as fixture:
             self.module["Run"](self.root).own("fixture", fixture.pid)
             try:
                 for rc in (7, "timeout", 0):
-                    with patch("subprocess.run", child), patch.object(self.module["Run"], "rui_cmd", return_value=pause), \
-                            self.assertRaises(SystemExit) as status:
-                        self.module["cmd_cleanup"](self.args)
+                    with self.assertRaises(SystemExit) as status:
+                        self.module["cmd_cleanup"](self.args, verify=child)
                     self.assertIsNotNone(fixture.poll())
                     self.assertEqual(bool(status.exception.code), bool(rc))
                     self.assertEqual(self.scratch.exists(), bool(rc))
-                    self.assertEqual((self.capture if rc else self.evidence / "capture").read_text(), "saved request")
+                    self.assertEqual((self.capture if rc else self.evidence / "export/request-one.json").read_text(), "saved request")
                     if rc:
                         self.assertNotIn("exported evidence", self.output.getvalue())
                         last = (self.root / "cleanup.jsonl").read_text().splitlines()[-1]
@@ -499,26 +505,25 @@ class CleanupTest(unittest.TestCase):
 
     def test_cleanup_reports_failed_host_pause_even_without_survivors(self):
         self.args.no_export = True
-        pause = subprocess.CompletedProcess([], 6, "", "cannot pause")
-        with patch.object(self.module["Run"], "rui_cmd", return_value=pause), self.assertRaises(SystemExit) as status:
+        self.meta["frame_env"] = {"FAIL": "pause"}
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        with self.assertRaises(SystemExit) as status:
             self.module["cmd_cleanup"](self.args)
         self.assertNotEqual(status.exception.code, 0)
-        self.module["cmd_list"](None)
-        self.assertNotIn("cleaned", self.output.getvalue())
+        listing = subprocess.check_output([sys.executable, SCRIPT, "list"], text=True, env=self.env)
+        self.assertIn("cleanup failed", listing)
 
     def test_rehearsal_reports_cleanup_failure_even_after_all_steps_pass(self):
-        def child(argv, **kwargs):
-            if argv[2] == "cleanup":
+        def child(*argv, **kwargs):
+            if argv[0] == "cleanup":
                 return subprocess.CompletedProcess(argv, 8, "", "teardown refused")
             return subprocess.CompletedProcess(argv, 0, str(self.root), "")
 
         self.args.rehearse = self.args.no_tmux = True
         self.args.smoke = False
         self.args.app = "test"
-        physical = self.module["cmd_physical"]
-        with patch.dict(physical.__globals__, PHYSICAL_STEPS=[], Grader=lambda *_: None), \
-                patch("subprocess.run", child), self.assertRaises(SystemExit) as status:
-            physical(self.args)
+        with self.assertRaises(SystemExit) as status:
+            self.module["cmd_physical"](self.args, verify=child, physical_steps=[])
         self.assertNotEqual(status.exception.code, 0)
         self.assertNotIn("cleaned up", self.output.getvalue())
         self.assertIn("teardown refused", self.errors.getvalue())
@@ -526,19 +531,22 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "REHEARSAL-ISSUES")
 
     def test_frame_setup_error_survives_cleanup_failure(self):
-        def setup(_):
-            self.module["die"]("configuration failed")
-
-        def cleanup(_):
-            raise SystemExit(8)
-
-        with patch.dict(self.module["cmd_new"].__globals__, cmd_new=setup, cmd_cleanup=cleanup), \
-                self.assertRaises(SystemExit) as status:
-            with self.module["frame_run"](self.args, {}, []):
-                self.fail("setup failed")
-        self.assertEqual(status.exception.code, 2)
-        self.assertIn("configuration failed", self.errors.getvalue())
-        self.assertRegex(self.errors.getvalue(), r"cleanup.*8")
+        self.meta["frame_env"] = {"FAIL": "pause"}
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        scenario = """
+import os, runpy, sys, types
+from pathlib import Path
+module = runpy.run_path(sys.argv[1])
+root = Path(sys.argv[2])
+root.rename(root.with_name(f"run-aaaaaaa-{os.getpid()}"))
+with module["frame_run"](types.SimpleNamespace(sha="a" * 40, keep=False), {}, []):
+    raise AssertionError("no build installed")
+"""
+        result = subprocess.run([sys.executable, "-c", scenario, SCRIPT, self.root], env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no build", result.stderr)
+        self.assertRegex(result.stderr, r"cleanup.*exit 1")
 
 
 class FramesTest(unittest.TestCase):

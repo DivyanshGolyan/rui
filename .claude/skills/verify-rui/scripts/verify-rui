@@ -1918,13 +1918,18 @@ def teardown_status(command):
     return {"rc": 0}
 
 
-def cmd_physical(args):
-    created = subprocess.run([sys.executable, str(HERE), "new", args.sha, "--seed", "4",
-                              "--label", "physical-rehearsal" if args.rehearse else "physical"], capture_output=True, text=True)
+def verify_child(*args, **kwargs):
+    return subprocess.run([sys.executable, str(HERE), *args], capture_output=True, **kwargs)
+
+
+def cmd_physical(args, *, verify=verify_child, physical_steps=None):
+    if physical_steps is None:
+        physical_steps = PHYSICAL_STEPS
+    created = verify("new", args.sha, "--seed", "4", "--label", "physical-rehearsal" if args.rehearse else "physical", text=True)
     if created.returncode != 0:
         die(f"new run failed: {created.stderr}")
     run = Run(created.stdout.strip().splitlines()[-1])
-    doctor = subprocess.run([sys.executable, str(HERE), "doctor", str(run.root), "--expect-sha", args.sha], capture_output=True, text=True)
+    doctor = verify("doctor", str(run.root), "--expect-sha", args.sha, text=True)
     if doctor.returncode != 0:
         print(doctor.stdout)
         die("doctor failed; not driving this run")
@@ -1981,8 +1986,7 @@ def cmd_physical(args):
                       "input_layer": "L1-FIFO synthetic" if args.rehearse and via == "fifo" else ("L3 synthetic client bytes" if args.rehearse else "L4 physical")}
             results["steps"].append(record)
             append_jsonl(physical / "steps.jsonl", record)
-            subprocess.run([sys.executable, str(HERE), "screen", str(run.root), term, "--label", f"phys-{index:02d}-{step_id}"],
-                           capture_output=True)
+            verify("screen", str(run.root), term, "--label", f"phys-{index:02d}-{step_id}")
             print(f"   -> {record['result']} {json.dumps(facts, ensure_ascii=False)[:300]}", flush=True)
             if not done and step_id in ("ctrl-c", "tmux-exit"):
                 pass
@@ -1992,8 +1996,7 @@ def cmd_physical(args):
 
     try:
         if args.rehearse:
-            subprocess.run([sys.executable, str(HERE), "term", str(run.root), "phys", "--surface", "pty", "--session", "approve",
-                            "--size", "100x30"], check=True, capture_output=True)
+            verify("term", str(run.root), "phys", "--surface", "pty", "--session", "approve", "--size", "100x30", check=True)
         else:
             open_gui_tap("phys", [str(run.rui), "session", "resume", "--store", str(run.store), "--", "approve"])
             coach_script = run.scratch / "coach.command"
@@ -2007,11 +2010,10 @@ def cmd_physical(args):
                 time.sleep(0.1)
             if (physical / "coach-view.pid").exists():
                 run.own("coach-view", int((physical / "coach-view.pid").read_text()))
-        subprocess.run([sys.executable, str(HERE), "wait", str(run.root), "phys", "--composer", "--timeout", "30"],
-                       check=True, capture_output=True)
+        verify("wait", str(run.root), "phys", "--composer", "--timeout", "30", check=True)
         if args.smoke:
-            subprocess.run([sys.executable, str(HERE), "screen", str(run.root), "phys", "--label", "smoke-composer"], capture_output=True)
-            subprocess.run([sys.executable, str(HERE), "signal", str(run.root), "phys", "TERM"], check=True, capture_output=True)
+            verify("screen", str(run.root), "phys", "--label", "smoke-composer")
+            verify("signal", str(run.root), "phys", "TERM", check=True)
             deadline = time.monotonic() + 10
             while not (run.term_dir("phys") / "exit.json").exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
@@ -2023,20 +2025,17 @@ def cmd_physical(args):
                                                "terminal_replies_received": [c["text"] for c in received]}})
             print(json.dumps(results["steps"][-1], ensure_ascii=False))
         else:
-            run_steps("phys", PHYSICAL_STEPS, "fifo")
+            run_steps("phys", physical_steps, "fifo")
         if not args.smoke and not args.no_tmux:
-            subprocess.run([sys.executable, str(HERE), "term", str(run.root), "phys-tmux", "--surface",
-                            "tmux-attached" if args.rehearse else "tmux-detached", "--session", "demo", "--size", "100x30"],
-                           check=True, capture_output=True)
+            verify("term", str(run.root), "phys-tmux", "--surface", "tmux-attached" if args.rehearse else "tmux-detached",
+                   "--session", "demo", "--size", "100x30", check=True)
             if not args.rehearse:
-                subprocess.run([sys.executable, str(HERE), "gui", str(run.root), "phys-tmux", "--open", "--app", args.app],
-                               check=True, capture_output=True)
-            subprocess.run([sys.executable, str(HERE), "wait", str(run.root), "phys-tmux", "--composer", "--timeout", "30"],
-                           check=True, capture_output=True)
+                verify("gui", str(run.root), "phys-tmux", "--open", "--app", args.app, check=True)
+            verify("wait", str(run.root), "phys-tmux", "--composer", "--timeout", "30", check=True)
             run_steps("phys-tmux", TMUX_STEPS, "client")
     finally:
         missing = [s["step"] for s in results["steps"] if s["result"] != "PASS"]
-        expected = 1 if args.smoke else len(PHYSICAL_STEPS) + (0 if args.no_tmux else len(TMUX_STEPS))
+        expected = 1 if args.smoke else len(physical_steps) + (0 if args.no_tmux else len(TMUX_STEPS))
         results["ended"] = wall()
         results["missing"] = missing
         results["incomplete"] = len(results["steps"]) < expected
@@ -2044,8 +2043,7 @@ def cmd_physical(args):
         if not args.keep:
             if not args.rehearse:
                 coach_write(run, ["DONE with input. Check the terminal running verify-rui for the final verdict."])
-            cleanup = teardown_status(lambda: subprocess.run([sys.executable, str(HERE), "cleanup", str(run.root)],
-                                                              capture_output=True, text=True))
+            cleanup = teardown_status(lambda: verify("cleanup", str(run.root), text=True))
             results["cleanup"] = cleanup
             if "error" in cleanup:
                 passed = False
@@ -2061,7 +2059,7 @@ def cmd_physical(args):
     sys.exit(0 if passed else 1)
 
 
-def cmd_cleanup(args):
+def cmd_cleanup(args, *, verify=verify_child):
     run = Run(args.run)
     report = {"t_ns": now_ns(), "wall": wall(), "actions": []}
 
@@ -2070,8 +2068,7 @@ def cmd_cleanup(args):
         print(what, json.dumps(facts)[:300], file=sys.stderr if "error" in facts else sys.stdout)
 
     if not args.no_export:
-        export = teardown_status(lambda: subprocess.run([sys.executable, str(HERE), "evidence", str(run.root)],
-                                                       capture_output=True, text=True, timeout=120))
+        export = teardown_status(lambda: verify("evidence", str(run.root), text=True, timeout=120))
         act("export failed" if "error" in export else "exported evidence", **export)
     for meta_path in sorted((run.evidence / "terms").glob("*/meta.json")) if (run.evidence / "terms").exists() else []:
         meta = json.loads(meta_path.read_text())
