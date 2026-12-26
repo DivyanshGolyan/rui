@@ -515,9 +515,12 @@ def read_ndjson(path):
 def valid_step(row, agents):
     if not isinstance(row, dict) or type(row.get('agent')) is not int or not 0 <= row['agent'] < agents:
         return False
-    if 'kind' not in row or (row['kind'] is not None and not isinstance(row['kind'], str)):
+    kind = row.get('kind', '')
+    if kind is not None and (not isinstance(kind, str) or not kind):
         return False
-    if 'sent_ns' not in row and (row['kind'] == 'message' or 'next_ns' in row):
+    if kind in (None, 'message') and row.get('sleep_ns') != 0:
+        return False
+    if 'sent_ns' not in row and (kind == 'message' or 'next_ns' in row):
         return False
     return (type(row.get('history', False)) is bool and 'sleep_ns' in row and
             all(type(row[key]) is int and 0 <= row[key] < 2**63
