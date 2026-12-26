@@ -259,12 +259,20 @@ pub fn writeEncoded(init: std.process.Init, home: []const u8, bytes: []const u8)
     return path;
 }
 
+fn pendingSlot(environment: *std.process.Environ.Map) ?*[]const u8 {
+    const slot = environment.getPtr("RUI_RELAUNCH") orelse return null;
+    return if (slot.*.len == 0) null else slot;
+}
+
+pub fn pending(environment: *std.process.Environ.Map) bool {
+    return pendingSlot(environment) != null;
+}
+
 pub fn read(init: std.process.Init, home: []const u8, store: []const u8) !?std.json.Parsed(Payload) {
-    const slot = init.environ_map.getPtr("RUI_RELAUNCH") orelse return null;
+    const slot = pendingSlot(init.environ_map) orelse return null;
     const path = slot.*;
     slot.* = "";
     defer init.environ_map.allocator.free(path);
-    if (path.len == 0) return null;
     const name = handoffName(home, path) catch return null;
     var directory = openDirectory(init.io, home, false) catch |err| switch (err) {
         error.InvalidHandoffHome, error.InsecureHandoffDirectory, error.HandoffNotOwned => return null,

@@ -2428,10 +2428,9 @@ const RelaunchStartup = struct {
     handoff: std.json.Parsed(@import("relaunch_handoff.zig").Payload),
 
     fn read(init: std.process.Init, explicit_store: ?[]const u8) !?RelaunchStartup {
-        const named = init.environ_map.get("RUI_RELAUNCH") orelse return null;
-        if (named.len == 0) return null;
-        const home = init.environ_map.get("HOME") orelse return null;
         const handoff = @import("relaunch_handoff.zig");
+        if (!handoff.pending(init.environ_map)) return null;
+        const home = init.environ_map.get("HOME") orelse return null;
         const destination = explicit_store orelse {
             if (try handoff.read(init, home, "")) |value| value.deinit();
             return null;
