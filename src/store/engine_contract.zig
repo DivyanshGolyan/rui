@@ -2809,6 +2809,7 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
         .{ .item_id = "mcp-item", .name = "fetch_page", .encoded_call_id = "mcp-call", .decoded_call_id = "mcp-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
         .{ .item_id = "mcp-item-two", .name = "fetch_page", .encoded_call_id = "mcp-call-two", .decoded_call_id = "mcp-call-two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     });
+    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     meter.start();
     const action = (try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))).?;
     try meter.stop(.nextAction);

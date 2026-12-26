@@ -1185,6 +1185,7 @@ test "runner action seam covers selection admission input settlement stop and re
                     moved.configuration.metadata = try shared_fixtures.testingBytesContent(&tmp, "seam-metadata-moved", "{\"drift/map\":\"5678\"}");
                     defer moved.removeTemporaryContent(std.testing.io) catch unreachable;
                     try std.testing.expect(try storage.configure(&moved, .{}) == .accepted);
+                    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
                     const selection_rounds = storage.testing_content_work.rounds;
                     const selected = (try storage.nextAction(runner, .{ .free_credit = .one, .mcp_open = true })).?;
                     if (runner == .bash) try std.testing.expectEqual(selection_rounds + 1, storage.testing_content_work.rounds);
