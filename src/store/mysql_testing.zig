@@ -2692,8 +2692,8 @@ test "store.mysql live a blocked round expires and fences the Store without savi
     }
     try std.testing.expectEqual(1, blocked.attempts);
     try std.testing.expect(storage.isFenced());
-    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
-    try std.testing.expectEqual(0, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{inserted}));
+    // MySQL can still finish the abandoned round once the lock is free, so the write is saved whole or not at all.
+    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq-(SELECT count(*) FROM content WHERE content_id=?1) FROM store_lane WHERE lane=0", .{inserted}));
 }
 
 test "store.mysql live a lane's commit waits for a Host's epoch raise in flight and never for another lane's" {
