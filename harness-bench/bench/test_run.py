@@ -279,6 +279,14 @@ class SamplingTest(unittest.TestCase):
                         expected = ('fail', 'memory', [*reasons, 'the kernel killed 1 process(es) for memory'])
                     self.assertEqual((result['outcome'], result['broke_rule'], result['reasons']), expected)
 
+    def test_a_kill_confirmed_before_close_survives_a_later_sampler_failure(self):
+        with mock.patch.object(sample, 'Sampler', return_value=FailingSampler('joined', 0)), \
+                mock.patch.object(run.Run, 'oom_kills', side_effect=[1, 0]), mock.patch.object(run, 'SETTLE_EXIT_S', 0):
+            result = LevelsTest.played(self, [[{'die': 'failed'}]])
+        self.assertEqual((result['outcome'], result['broke_rule']), ('fail', 'memory'))
+        self.assertCountEqual(result['reasons'], ['turn: level 0 turn lost', 'sampling failed',
+                                                   'the kernel killed 1 process(es) for memory'])
+
 
 class ReadyTimeoutTest(unittest.TestCase):
     def test_an_exit_whose_stdout_a_descendant_holds_is_known_before_the_timeout_is_judged(self):
