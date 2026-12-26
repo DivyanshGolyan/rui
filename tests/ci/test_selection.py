@@ -1071,8 +1071,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_prepush_leaves_server_targets_to_ci(self):
         import prepush
-        for patterns, *_ in LIVE_RULES:
-            path = next(iter(named_paths(patterns)))
+        for path in {path for patterns, *_ in LIVE_RULES for path in named_paths(patterns)[:1]}:
             with self.subTest(path=path):
                 selected = select([path], "development", AVAILABLE)
                 self.assertTrue(selected["server_targets"])
