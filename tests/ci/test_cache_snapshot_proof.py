@@ -214,6 +214,64 @@ class CheckpointTests(unittest.TestCase):
             detached.rename(original)
             fixture.checkpoint.restore()
 
+    def test_unreadable_frozen_subtree_prevents_checkpoint_and_validation(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            fixture = Fixture(base)
+            nested = fixture.candidate / "nested"
+            nested.mkdir()
+            (nested / "input").write_bytes(b"unbacked")
+            roots = [fixture.local, fixture.global_cache]
+            checkpoint = proof.Checkpoint(roots, base / "complete", reserve_bytes=0)
+            independent = fixture.global_cache / "b" / "builtin.zig"
+            independent.write_bytes(b"changed")
+            scandir = os.scandir
+
+            def scan(path):
+                if path == nested or path == str(nested):
+                    raise PermissionError(13, "scan denied", str(nested))
+                return scandir(path)
+
+            with patch.object(os, "scandir", scan):
+                with self.subTest(phase="setup"), self.assertRaisesRegex(proof.ProofError, "scan denied"):
+                    proof.Checkpoint(roots, base / "incomplete", reserve_bytes=0)
+                for check in (checkpoint.validate, checkpoint.restore):
+                    with self.subTest(phase=check.__name__):
+                        with self.assertRaisesRegex(proof.ProofError, "scan denied") as error:
+                            check()
+                        self.assertIn(str(nested), str(error.exception))
+            self.assertEqual(independent.read_bytes(), b"original builtin")
+
+    def test_incomplete_backup_listing_preserves_live_entries_and_restores_other_root(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial), tempfile.TemporaryDirectory() as scratch:
+                fixture = Fixture(Path(scratch))
+                checkpoint = fixture.checkpoint
+                saved = checkpoint.destination / "0" / "non-o"
+                manifest = fixture.local / "h" / "manifest"
+                builtin = fixture.local / "b" / "builtin.zig"
+                independent = fixture.global_cache / "b" / "builtin.zig"
+                manifest.write_bytes(b"live manifest")
+                builtin.write_bytes(b"live builtin")
+                independent.write_bytes(b"changed")
+                iterdir = Path.iterdir
+
+                def entries(path):
+                    if path == saved:
+                        if partial:
+                            yield saved / "b"
+                        raise PermissionError("backup listing failed")
+                    yield from iterdir(path)
+
+                with patch.object(Path, "iterdir", entries), self.assertRaisesRegex(proof.ProofError, "backup listing failed"):
+                    checkpoint.restore()
+                self.assertEqual(independent.read_bytes(), b"original builtin")
+                self.assertEqual(builtin.read_bytes(), b"live builtin")
+                self.assertEqual(manifest.read_bytes(), b"live manifest")
+                checkpoint.restore()
+                self.assertEqual(builtin.read_bytes(), b"original builtin")
+                self.assertEqual(manifest.read_bytes(), b"original manifest")
+
     def test_new_file_inside_old_output_is_an_unknown_write(self):
         with tempfile.TemporaryDirectory() as scratch:
             fixture = Fixture(Path(scratch))
