@@ -1839,7 +1839,7 @@ pub const Store = struct {
     fn catchUpCorpusHeld(lane: *Lane) !bool {
         const entry = try enter(lane, .catchUpCorpus, .none);
         defer entry.release();
-        return entry.finish(Ordinary.none, lane.corpusReader().catchUpCorpus(&entry));
+        return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(entry.owing()));
     }
 
     pub fn searchSessions(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
@@ -1854,7 +1854,7 @@ pub const Store = struct {
         }
         const entry = try enter(lane, .searchSessions, .none);
         defer entry.release();
-        return entry.finish(Ordinary.corpus_search, lane.corpusReader().searchCorpus(&entry, request, out));
+        return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(entry.owing(), request, out));
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
@@ -4786,12 +4786,6 @@ pub const Lane = struct {
         if (@import("builtin").is_test and lane.entry_owes == .answered) lane.entry_owes = .answer;
     }
 
-    /// Corpus reads query SQLite without opening an Access, so taking the reader is what owes the answer.
-    fn corpusReader(lane: *Lane) *Sqlite {
-        lane.owesAnswer();
-        return &lane.engine.sqlite;
-    }
-
     pub fn noticeMail(lane: *Lane) void {
         lane.mail_notice.store(true, .release);
     }
@@ -6140,6 +6134,12 @@ pub const Entry = struct {
         };
         var read: Read = .{ .query = .{ .input = input } };
         return transition.run(self, Read, &read, .{});
+    }
+
+    /// The entry, owing an answer again, for an engine read that opens no Access.
+    pub fn owing(self: *const Entry) *const Entry {
+        self.lane.owesAnswer();
+        return self;
     }
 
     pub fn answering(self: Entry) void {
