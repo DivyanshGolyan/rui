@@ -319,9 +319,10 @@ class VerifyRuiTest(unittest.TestCase):
                     launch(run, restartable=restartable, without_preload=without_preload,
                            processes=host_processes(real_spawn))
                 argv = captured["argv"]
-                settings = {value for flag, value in zip(argv, argv[1:]) if flag == "--set"}
-                self.assertLessEqual({"providers={}", "providers.codex.unauthenticated=true",
-                                      "providers.codex.endpoint=http://127.0.0.1:1234/responses"}, settings)
+                settings = [value for flag, value in zip(argv, argv[1:]) if flag == "--set"]
+                self.assertLessEqual({"providers.codex.unauthenticated=true",
+                                      "providers.codex.endpoint=http://127.0.0.1:1234/responses"},
+                                     set(settings[settings.index("providers={}") + 1:]), "providers={} clears earlier ones")
                 self.assertTrue([value for value in settings if value.startswith("models.catalogUrl=http://127.0.0.1:")])
                 self.assertEqual(bool(set(argv) & hidden_serve_options()), not restartable,
                                  "Upgrade refuses to restart a Host launched with a hidden serve option")
@@ -1533,7 +1534,7 @@ while True:
         for override in ({"expect": 17}, {"expect_dim": [{"text": "x", "dim": "yes"}]}):
             with self.subTest(before=override):
                 self.refused({"comparison": {"before": override}}, "expect")
-        for needs in (["chat"], ["missing"], "empty"):
+        for needs in (["empty"], ["chat"], ["missing"], "empty"):
             with self.subTest(needs=needs):
                 self.refused({"needs": needs}, "needs", state=0)
 
@@ -1774,8 +1775,10 @@ while True:
         for failing, outcome in ((None, "movie.mp4"), (".mp4", None), (".gif", "error")):
             with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
                 gif = Path(directory) / "movie.gif"
+                gif.with_name("frames.concat").touch()
                 ffmpeg = Path(directory) / "ffmpeg"
-                ffmpeg.write_text(f'#!/bin/sh\nfor out; do :; done\ncase "$out" in *{failing or "nothing"}) echo broken >&2; exit 1;; esac\n')
+                ffmpeg.write_text('#!/bin/sh\nfor out; do [ "$before" != -i ] || cat "$out" || exit 1; before=$out; done\n'
+                                  f'case "$out" in *{failing or "nothing"}) echo broken >&2; exit 1;; esac\n: > "$out"\n')
                 ffmpeg.chmod(0o700)
                 with patch.dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}"), contextlib.redirect_stderr(io.StringIO()):
                     if outcome == "error":
