@@ -80,16 +80,16 @@ fn runList(a: anytype) !void {
 const list_limit = session_list.session_list_page_size + 1;
 
 pub const list_page = rsql.Read(.{
-    .sql = "SELECT created_seq,session_ref FROM session @mysql_unique(created_seq) WHERE created_seq>0 AND created_seq<?1" ++ archive_membership.filterSql("session", "?2") ++ " ORDER BY created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
-    .Args = struct { before: u64, archive: session_archive.Filter },
+    .sql = "SELECT created_seq,session_ref FROM session @mysql_unique(created_seq) WHERE created_seq>0 AND created_seq<=?1" ++ archive_membership.filterSql("session", "?2") ++ " ORDER BY created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
+    .Args = struct { newest: u64, archive: session_archive.Filter },
     .Row = ListPage.Row,
     .cardinality = .each,
 });
 
 const workspace_list_page = rsql.Read(.{
     .sql = "SELECT created_seq,session_ref FROM session @index(session_workspace_list) " ++
-        "WHERE workspace_digest=?2 AND workspace=?3 AND created_seq>0 AND created_seq<?1" ++ archive_membership.filterSql("session", "?4") ++ " ORDER BY created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
-    .Args = struct { before: u64, digest: [32]u8, workspace: []const u8, archive: session_archive.Filter },
+        "WHERE workspace_digest=?2 AND workspace=?3 AND created_seq>0 AND created_seq<=?1" ++ archive_membership.filterSql("session", "?4") ++ " ORDER BY created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
+    .Args = struct { newest: u64, digest: [32]u8, workspace: []const u8, archive: session_archive.Filter },
     .Row = ListPage.Row,
     .cardinality = .each,
 });
@@ -476,13 +476,13 @@ pub const Reading = struct {
         self.kept = 0;
         self.left = 0;
         const request = self.request;
-        const before: u64 = if (request.before == 0) std.math.maxInt(i64) else request.before;
+        const newest: u64 = if (request.before == 0) std.math.maxInt(i64) else request.before - 1;
         const page = &self.scratch.page;
         page.* = .{};
         if (request.workspace) |*workspace|
-            a.readEach(workspace_list_page, .{ .before = before, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, page)
+            a.readEach(workspace_list_page, .{ .newest = newest, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, page)
         else
-            a.readEach(list_page, .{ .before = before, .archive = request.archive }, list_limit, page);
+            a.readEach(list_page, .{ .newest = newest, .archive = request.archive }, list_limit, page);
         return .page;
     }
 

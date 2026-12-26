@@ -812,12 +812,12 @@ pub fn testingSessionList(storage: *Store, tmp: *std.testing.TmpDir, request: pr
 pub fn expectActiveWalk(case: *store_testing.Case, storage: *Store, total: usize) !void {
     const Page = session_list_read_domain.list_page;
     const Cursor = struct {
-        before: u64 = std.math.maxInt(i64),
+        newest: u64 = std.math.maxInt(i64),
         count: usize = 0,
 
         pub fn visit(cursor: *@This(), row: *const Page.Row) bool {
             if (cursor.count == protocol.session_list_page_size) return false;
-            cursor.before = row.created_seq.get();
+            cursor.newest = row.created_seq.get() - 1;
             cursor.count += 1;
             return true;
         }
@@ -833,10 +833,10 @@ pub fn expectActiveWalk(case: *store_testing.Case, storage: *Store, total: usize
     defer counter.cancel();
     while (seen < total) {
         cursor.count = 0;
-        const previous = cursor.before;
-        access.readEach(Page, .{ .before = previous, .archive = .active }, protocol.session_list_page_size + 1, &cursor);
+        const previous = cursor.newest;
+        access.readEach(Page, .{ .newest = previous, .archive = .active }, protocol.session_list_page_size + 1, &cursor);
         try access.run();
-        try std.testing.expect(cursor.before < previous);
+        try std.testing.expect(cursor.newest < previous);
         seen += cursor.count;
     }
     const cost = try counter.finish();

@@ -317,6 +317,32 @@ test "a lane publishing a retry crossing proves it for line subscribers with no 
     }.run);
 }
 
+test "a Session at the highest creation sequence starts every full walk" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const older = try configureTestSession(&storage, "highest-older");
+            const highest = try configureTestSession(&storage, "highest");
+            try store_testing.exec(&storage, "UPDATE session SET created_seq=9223372036854775807 WHERE session_ref=?1", .{highest.slice()});
+            var workspace: protocol.ListSessions = .{ .workspace = .{} };
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            try workspace.workspace.?.set(try store_testing.canonicalCwd(std.testing.io, &workspace_buffer));
+            for ([_]protocol.ListSessions{ .{}, workspace }) |scope| {
+                var request = scope;
+                const all = try TestingListing.read(&storage, &tmp, request);
+                try all.expectReferences(&.{ highest.slice()[0..protocol.session_id_bytes].*, older.slice()[0..protocol.session_id_bytes].* });
+                request.before = std.math.maxInt(i64);
+                const below = try TestingListing.read(&storage, &tmp, request);
+                try below.expectReferences(&.{older.slice()[0..protocol.session_id_bytes].*});
+            }
+        }
+    }.run);
+}
+
 test "a full walk lists newest first and leaves a Session created during it to the first page's since token" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -1657,10 +1657,11 @@ pub const SessionListPage = struct {
             },
             .full => {
                 const keyset: SessionListCursor = if (cursor.since == null) cursor else .{};
+                if (keyset.before == 1 and result.count != 0) return error.InvalidSessionPage;
                 if (wire.next) |next| {
                     if (next.through != null or next.after_reference != null) return error.InvalidSessionPage;
                     const before = decimalId(next.before orelse return error.InvalidSessionPage, false) catch return error.InvalidSessionPage;
-                    if (before > std.math.maxInt(i64) or (keyset.before != 0 and before >= keyset.before)) return error.InvalidSessionPage;
+                    if (before <= 1 or before > std.math.maxInt(i64) or (keyset.before != 0 and before >= keyset.before)) return error.InvalidSessionPage;
                     result.next = .{ .before = before };
                 }
             },
@@ -3713,6 +3714,7 @@ fn listValidationCase1() !void {
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[]}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}false",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "{\"before\":\"0\"}}",
+        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "{\"before\":\"1\"}}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ row ++ "," ++ row ++ testing_list_facts ++ "null}",
     }, 0..) |wire, index| {
         const file = try tmp.dir.createFile(io, std.fmt.comptimePrint("page-{d}", .{index}), .{ .read = true });
@@ -3918,9 +3920,10 @@ test "Session list page without a next cursor ends both initial and continuing w
         try std.testing.expectEqual(@as(usize, 1), reply.page.count);
         try std.testing.expectEqual(@as(?SessionListCursor, null), reply.page.next);
     }
+    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, null, .{ .before = 1 }, .{ .report = .{ .bytes = wire.len } }));
     const empty = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, empty, 0);
-    const reply = try SessionListReply.decode(io, file, null, .{ .before = 7 }, .{ .report = .{ .bytes = empty.len } });
+    const reply = try SessionListReply.decode(io, file, null, .{ .before = 1 }, .{ .report = .{ .bytes = empty.len } });
     try std.testing.expectEqual(@as(usize, 0), reply.page.count);
     try std.testing.expectEqual(@as(?SessionListCursor, null), reply.page.next);
 }
@@ -4016,7 +4019,7 @@ fn listValidationCase2() !void {
     try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, null, .{ .before = 11 }));
     const tail = testing_list_facts ++ "{\"before\":\"19\"}}";
     const prefix_length = length - tail.len;
-    try file.writePositionalAll(io, testing_list_facts ++ "{\"before\":\"00\"}}", prefix_length);
+    try file.writePositionalAll(io, testing_list_facts ++ "{\"before\":\"01\"}}", prefix_length);
     try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, &workspace, .{}, .{ .report = .{ .bytes = length } }));
     const terminal = testing_list_facts ++ "null}";
     try file.writePositionalAll(io, terminal, prefix_length);

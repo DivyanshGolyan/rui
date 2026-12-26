@@ -317,7 +317,7 @@ fn attachedFamily(storage: *Store, tmp: *std.testing.TmpDir) !Family {
     const listing = try fixtures.TestingListing.read(storage, tmp, .{ .archive = .all });
     try std.testing.expectEqual(@as(usize, 2), listing.count);
     var child: protocol.Bounded(protocol.max_session_bytes) = .{};
-    try child.set(&listing.references[1]);
+    try child.set(&listing.references[0]);
     return .{ .parent = parent, .child = child };
 }
 
