@@ -219,12 +219,17 @@ func TestNeighboursKeepsLatestToolResult(t *testing.T) {
 }
 
 func TestUnknownRequestAfterTurn(t *testing.T) {
+	const route = "/v1/res%70onses?beta=true&opt=x%26y&opt=z"
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
-	s := startSession(t, "--plan", writePlan(t, dir, 1, 1, testSleep), "--harness", writeProfile(t, dir), "--out", out, "--cpus", "2")
+	prof := writeProfile(t, dir, map[string]any{"route": route})
+	s := startSession(t, "--plan", writePlan(t, dir, 1, 1, testSleep), "--harness", prof, "--out", out, "--cpus", "2")
 	host := handshake(t, s, dir, "", 1)
+	if !strings.HasSuffix(host.url, route) {
+		t.Fatalf("advertised URL %q lost route %q", host.url, route)
+	}
 	s.expect("drained")
-	late := fakeHost{url: host.url + "?key=SECRET", client: host.client}
+	late := fakeHost{url: host.url + "&key=SECRET", client: host.client}
 	_, _ = late.call([]any{
 		map[string]any{"role": "user", "content": "agent 0 turn 0"},
 		map[string]any{"type": "function_call_output", "call_id": "r1-call", "output": "SECRET"},
@@ -233,7 +238,7 @@ func TestUnknownRequestAfterTurn(t *testing.T) {
 	f := s.expect("failed")
 	s.end()
 	reason := fmt.Sprint(f["reason"])
-	for _, want := range []string{"unknown request", "POST /responses", "body sha256=",
+	for _, want := range []string{"unknown request", "POST /v1/responses tools ", "body sha256=",
 		"prompt agent 0 turn 0", "result r1 agent 0 turn 0 call 0", "now turn 0 Done", "background final"} {
 		if !strings.Contains(reason, want) {
 			t.Errorf("reason %q lacks %q", reason, want)
