@@ -1484,8 +1484,9 @@ while True:
             ({"absent": [""]}, "absent"), ({"absent": ["{session:Missing}"]}, "Missing"),
             ({"absent": [1]}, "absent"), ({"absent": ["a\0b"]}, "absent"),
             *(({"absent_regex": value}, "absent_regex") for value in ("x", ["("], [1], [""], ["a\0b"])),
-            *(({"expect_regex": [bad]}, "expect_regex") for bad in ("(", "(" * 600, "a{4294967296}", "a{" + "9" * 4301 + "}")), ({"expect_sidebar_regex": ["("]}, "expect_sidebar_regex"),
-            ({"expect_viewport": {"46x30": {"expect_regex": ["("]}}}, ("46x30", "expect_regex")),
+            *(({"expect_regex": [bad]}, "expect_regex") for bad in ("(", "(" * 600, "a{4294967296}", "a{" + "9" * 4301 + "}")),
+            *(({field: ["("]}, field) for field in ("expect_sidebar_regex", "absent_sidebar_regex")),
+            *(({"expect_viewport": {"46x30": {field: ["("]}}}, ("46x30", field)) for field in ("expect_regex", "absent_regex")),
             ({"expect_dim": [{"text": "Row", "dim": 1}]}, "expect_dim"),
             ({"expect_dim": [{"text": "Row", "dim": True, "unknown": 1}]}, "expect_dim"),
             ({"expect_background": {"x": "#fff"}}, "expect_background"),
@@ -2026,9 +2027,11 @@ class EvidencePublicationTest(unittest.TestCase):
 from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(args) + '\\n')
-if args[:1] == ['api'] and args[1] == 'repos/DivyanshGolyan/rui/pulls/1549':
+method = args[args.index('--method') + 1] if '--method' in args else 'GET'
+endpoint = [arg.removeprefix('repos/DivyanshGolyan/rui/') for arg in args if arg.startswith('repos/')]
+if (args[0], method, endpoint) == ('api', 'GET', ['pulls/1549']):
     print(json.dumps({'state': os.environ.get('PUBLISH_STATE', 'open'), 'head': {'sha': os.environ['PUBLISH_HEAD']}}))
-elif args[:4] != ['api', '--method', 'POST', 'repos/DivyanshGolyan/rui/actions/workflows/screens-comment.yml/dispatches']:
+elif (args[0], method, endpoint) != ('api', 'POST', ['actions/workflows/screens-comment.yml/dispatches']):
     raise AssertionError(args)
 """)
         gh.chmod(0o755)
@@ -2069,7 +2072,7 @@ os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *args])
     def dispatches(self, log):
         calls = [json.loads(line) for line in log.read_text().splitlines()]
         found = [dict(value.split("=", 1) for flag, value in zip(call, call[1:]) if flag == "-f")
-                 for call in calls if "--method" in call]
+                 for call in calls if any(arg.endswith("/dispatches") for arg in call)]
         for fields in found:
             self.assertEqual({name: fields[name] for name in ("ref", "inputs[pr]", "inputs[head]")},
                              {"ref": "main", "inputs[pr]": "1549", "inputs[head]": self.head})
