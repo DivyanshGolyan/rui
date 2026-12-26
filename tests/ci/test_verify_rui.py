@@ -1835,13 +1835,14 @@ while True:
                                          style=lambda _text: cells[1][1])
         for bold in (False, True):
             self.assertFalse(self.helper["overview_selected"](painted(False, bold), "Root"))
-        written = []
-        terminal = types.SimpleNamespace(status=None, write=written.append,
+        written = bytearray()
+        terminal = types.SimpleNamespace(status=None, write=written.extend,
                                          wait=lambda predicate, *_a, **_k: self.assertTrue(predicate(painted(True))))
         for head in ("Chats  Archived".ljust(41), "Chats  Archived\n"):
             terminal.frame = committed(head + "\n Root\nSettings", columns=140)
+            written.clear()
             steps(None, terminal, [{"select_row": "Root"}])
-            self.assertEqual(written[-1], keys["Home"] + keys["S-Down"] * 2)
+            self.assertEqual(bytes(written), keys["Home"] + keys["S-Down"] * 2)
         terminal.frame = committed("Chats  Archived\n↑ 1 needs you\n Root\nSettings", columns=140)
         with self.assertRaisesRegex(self.helper["FrameFailure"], "Root"):
             steps(None, terminal, [{"select_row": "Root"}])
@@ -2355,8 +2356,8 @@ class SettingsTerminal:
             self.activated.append(name)
 
     def wait(self, predicate, description, *_args, **_kwargs):
-        self.waits.append(predicate)
         self.open = self.asked
+        self.waits.append((predicate, self.capture.completed))
         if not predicate(self.capture):
             raise AssertionError(description)
 
@@ -2544,26 +2545,33 @@ class UpgradeFramesTest(unittest.TestCase):
                 for upgrade in ("current", "available", "updating", "failure"):
                     with self.subTest(side=side, placeholder=placeholder, upgrade=upgrade), \
                             tempfile.TemporaryDirectory() as directory:
-                        chat = ("! Couldn't reach GitHub; nothing changed\ncouldn't reach GitHub\nUpdate failed\n"
-                                " · publishing\nUpdating…\n" + "\n".join(drawn_composer([placeholder])))
+                        composer = "\n".join(drawn_composer([placeholder]))
+                        inside, after = {"updating": (" · publishing", "" if side == "before" else "Updating…"), "failure": (
+                            "couldn't reach GitHub", "! Couldn't reach GitHub; nothing changed" if side == "before" else "Update failed")
+                            }.get(upgrade, ("", ""))
                         activated = []
-                        updates = upgrade in ("updating", "failure")
-                        terminal = SettingsTerminal(self.helper["KEYS"], activated, lambda: chat if (
-                            "Version" in activated or not updates) else "\n".join(drawn_composer([placeholder])))
+                        def screen():
+                            if terminal.open:
+                                return inside if "Version" in activated else ""
+                            shown = after if "Version" in activated else ""
+                            return shown if shown == "Updating…" else shown + "\n" + composer
+                        terminal = SettingsTerminal(self.helper["KEYS"], activated, screen)
                         releases = types.SimpleNamespace(version="1", requests=["/releases/redirect"])
                         gate = object() if upgrade == "updating" else None
                         with patch("time.sleep"):
                             drive(types.SimpleNamespace(home=Path(directory)), terminal,
                                   {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"))
-                        self.assertEqual(activated, ["Settings", "Version"] if updates else [])
+                        self.assertEqual(activated, ["Settings", "Version"] if inside else [])
                         self.assertFalse(terminal.open)
-                        for marker in ([" · publishing"] + ["Updating…"] * (side == "after") if gate else []):
-                            unmarked = types.SimpleNamespace(completed=chat.replace(marker, ""))
-                            self.assertFalse(all(accepts(unmarked) for accepts in terminal.waits), marker)
-                        drafted = chat.replace(placeholder, "a draft".ljust(len(placeholder)))
-                        self.assertFalse(terminal.waits[0](types.SimpleNamespace(completed=drafted)))
+                        accepts = lambda predicate, text: predicate(types.SimpleNamespace(completed=text))
+                        for marker in filter(None, (inside, after)):
+                            self.assertFalse(all(accepts(predicate, text.replace(marker, ""))
+                                                 for predicate, text in terminal.waits if marker in text), marker)
+                        opened, text = terminal.waits[0]
+                        self.assertFalse(accepts(opened, text.replace(placeholder, "a draft".ljust(len(placeholder)))))
                         if upgrade == "failure":
-                            self.assertFalse(terminal.waits[-1](types.SimpleNamespace(completed=chat + "\nHost paused")))
+                            settled, text = terminal.waits[-1]
+                            self.assertFalse(accepts(settled, text + "\nHost paused"))
 
     def test_upgrade_viewport_reveals_the_list_only_when_a_chat_hides_it(self):
         reveal = self.helper["frame_upgrade_viewport"]
