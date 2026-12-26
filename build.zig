@@ -542,15 +542,12 @@ pub fn build(b: *std.Build) void {
     const unread_schema: ?*std.Build.Step = if (units.native_binaries.len == 2 and target.result.os.tag == .linux) check: {
         const run = b.addSystemCommand(&.{ "python3", "-B" });
         run.addFileArg(b.path("tests/ci/unread_schema.py"));
-        run.addFileArg(release_safe);
+        run.addFileArg(if (ci_mode or rui_under_test != null) release_safe else ci.path(debug));
         run.addFileArg(ci.path(units.native_binaries[1]));
         run.has_side_effects = true;
-        const large_compile_bytes = 8 << 30;
-        const taking_turns: []const *std.Build.Step.Compile = if (pr_ci)
-            &.{ pr_actor_core orelse release_safe_compile, debug, pause_rui }
-        else
-            &.{ release_safe_compile, units.native_binaries[1] };
-        for (taking_turns) |compile| compile.step.max_rss = large_compile_bytes;
+        if (pr_ci) for ([_]*std.Build.Step.Compile{ pr_actor_core orelse release_safe_compile, debug, pause_rui }) |compile| {
+            compile.step.max_rss = 8 << 30;
+        };
         break :check &run.step;
     } else null;
     if (unread_schema) |step| {
