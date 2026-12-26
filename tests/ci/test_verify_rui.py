@@ -1830,7 +1830,7 @@ while True:
         self.assertIn("enter open", narrow["absent"])
         self.assertIn("+ New chat", narrow["absent"])
         failure = self.helper["frame_row_failure"]
-        tabs = "╭──── Chats  Archived ─── ⌕ Search ─ ✚ New ──╮\n╰──── Settings ─────────────────────── 10 MB ╯"
+        tabs = "╭──── Chats  Archived ─── ⌕ Search ─ ✚ New ──╮\n╰──── Settings ───────── Rui footprint 10 MB ╯"
         self.assertIsNone(failure(narrow, tabs))
         self.assertIsNone(failure(narrow, "+---- Chats  Archived --- S Search - + New --+"))
         self.assertIsNotNone(failure(narrow, "╭──── Chats  Archived ────────────── ⌕  + ──╮"))
@@ -3938,18 +3938,20 @@ class UpgradeFramesTest(unittest.TestCase):
         for state in (entry for entry in scenario["states"] if entry.get("upgrade") not in (None, "chat") and entry["name"] != "settings-available"):
             oracle = {"expect_sidebar_regex": [pattern.replace("{available_version}", r"0\.99\.99999") for pattern in state["expect_sidebar_regex"]],
                       "expect_sidebar_rule": state["expect_sidebar_rule"]}
-            label = {"current": "", "available": "Update to 0.99.99999", "updating": "Updating…", "failure": "Update failed"}[state["upgrade"]]
+            label = {"current": "Rui footprint 8.3 MB", "available": "Update to 0.99.99999", "updating": "Updating…", "failure": "Update failed"}[state["upgrade"]]
             for layout in ("chat", "ascii-chat", "overview", "ascii-overview"):
                 rendered = "Updating..." if layout.startswith("ascii") and label == "Updating…" else label
-                screen = sidebar_card(rendered or "8.3 MB", layout)
+                screen = sidebar_card(rendered, layout)
                 with self.subTest(theme=state["theme"], kind=state["upgrade"], layout=layout):
                     self.assertIn("{upgrade_version}", state["absent"])
                     self.assertIsNone(row_failure(oracle, screen))
                     for wrong in (screen.replace("Settings", "Settings rui", 1), screen.replace(" Settings ", " ", 1),
-                                  screen.replace(rendered or "8.3 MB", "0.78.10000", 1),
+                                  screen.replace(rendered, "0.78.10000", 1),
                                   screen.replace("\n+", "\n|", 1).replace("\n╰", "\n│", 1)):
                         self.assertIsNotNone(row_failure(oracle, wrong))
-                    if rendered:
+                    if state["upgrade"] == "current":
+                        self.assertIsNotNone(row_failure(oracle, screen.replace("Rui footprint ", "")))
+                    else:
                         self.assertIsNotNone(row_failure(oracle, screen.replace(rendered, "7 MB " + rendered, 1)))
                     if state["upgrade"] == "available":
                         self.assertIsNotNone(row_failure(oracle, screen.replace("0.99.99999", "0x99x99999")))
@@ -4008,7 +4010,7 @@ class UpgradeFramesTest(unittest.TestCase):
                     self.assertIn("0.70.10000", specimen["absent"])
                     for layout in ("chat", "ascii-chat", "overview", "ascii-overview"):
                         with self.subTest(retry_completed=layout):
-                            rows = sidebar_card("7 MB", layout)
+                            rows = sidebar_card("Rui footprint 7 MB", layout)
                             self.assertIsNone(self.helper["frame_row_failure"](specimen, rows))
                             self.assertIsNotNone(self.helper["frame_row_failure"](specimen, rows.replace("7 MB", "0.70.10000")))
                     self.assertIsNotNone(self.helper["frame_row_failure"](specimen, "Settings\n7 MB 0.70.10000"))

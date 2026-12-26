@@ -327,12 +327,14 @@ pub fn sui4BottomControls() !void {
         const busy = if (run) |active| active.going() else false;
         const failed = if (run) |active| active == .ended and active.ended.how == .failed else false;
         const done = if (run) |active| active == .ended and active.ended.how == .upgraded else false;
-        const wording = if (busy) (if (caps.unicode) "Updating…" else "Updating...") else if (failed) "Update failed" else if (!done and available != null) "Update to 0.76.0" else "38 MB";
+        const update: ?[]const u8 = if (busy) (if (caps.unicode) "Updating…" else "Updating...") else if (failed) "Update failed" else if (!done and available != null) "Update to 0.76.0" else null;
+        const wording = update orelse try @import("memory_text.zig").sidebar(arena.allocator(), settings.props.memory, width -| 15);
         const label_width = @import("display_text.zig").width(wording, .terminal);
-        if (height >= 2 and width >= label_width + 15) {
+        if (height >= 2 and update != null) try std.testing.expect(std.mem.indexOf(u8, try cells(arena.allocator(), frame, 1), "MB") == null);
+        if (height >= 2 and label_width > 0 and width >= label_width + 15) {
             const row = try cells(arena.allocator(), frame, 1);
             try std.testing.expect(std.mem.endsWith(u8, row, try std.fmt.allocPrint(arena.allocator(), "{s} ", .{wording})));
-            try std.testing.expect(std.mem.indexOf(u8, row, "rui") == null);
+            try std.testing.expect(std.mem.indexOf(u8, row, "tools") == null);
             const colour: overview_view.Colour = if (failed) .attention else if (!busy and !done and available != null) .ink else .quiet;
             try std.testing.expectEqual(widget_style.of(caps, .{ .colour = colour, .background = .ground }), frame.readCell(@intCast(width - label_width - 1), 1).style);
         }
