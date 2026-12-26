@@ -884,7 +884,7 @@ pub fn historyExpectUpgraded(selector: []const u8, compare_rows: bool) !void {
     if (compare_rows) try expectSameResults(comptime rowQueries(history_sql), comptime rowQueries(history_fresh_sql));
 }
 
-fn expectMysqlExport(from: u32, rows: []const u8, comptime check: []const u8) !void {
+fn expectMysqlExport(from: u32, start: enum { fresh, retry }, rows: []const u8, comptime check: []const u8) !void {
     if (try rootConfig() == null) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -898,15 +898,19 @@ fn expectMysqlExport(from: u32, rows: []const u8, comptime check: []const u8) !v
     try setup("SET @original_limit=@@SESSION.group_concat_max_len,@original_depth=@@SESSION.cte_max_recursion_depth," ++
         "SESSION group_concat_max_len=1024,SESSION cte_max_recursion_depth=1");
     defer restore("SET SESSION group_concat_max_len=@original_limit,SESSION cte_max_recursion_depth=@original_depth");
-    for (schema.mysqlSchemaExport(from).?) |part| try load(history_sql, part, false);
+    const parts = schema.mysqlSchemaExport(from).?;
+    if (start == .retry) try load(history_sql, parts[0], false);
+    for (parts) |part| try load(history_sql, part, false);
+    try expectSameResults(&.{"SELECT @rui_export_gcml IS NULL,@rui_export_depth IS NULL"}, &.{"SELECT 1,1"});
     try expectSameResults(&.{ "SELECT format,@@SESSION.group_concat_max_len,@@SESSION.cte_max_recursion_depth FROM store", check }, &.{
         std.fmt.comptimePrint("SELECT {d},1024,1", .{schema.schema_version}), "SELECT 1",
     });
 }
 
-test "MySQL export preserves app lanes beyond the session recursion limit" {
+test "MySQL export preserves app lanes beyond the session recursion limit and restores both limits on same-session retry" {
     try expectMysqlExport(
         93,
+        .retry,
         "UPDATE session SET parent_ref='brhkcj' WHERE session_ref='rhvzwc';" ++
             "UPDATE session SET parent_ref='rhvzwc' WHERE session_ref='d8mv7p'",
         "SELECT count(*)=3 FROM session WHERE app_lane='brhkcj'",
@@ -916,6 +920,7 @@ test "MySQL export preserves app lanes beyond the session recursion limit" {
 test "MySQL export preserves ordered tool names beyond the session group limit" {
     try expectMysqlExport(
         148,
+        .fresh,
         "INSERT INTO tool_set(tool_set_id,digest,member_count) VALUES(100,REPEAT('x',32),16);" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) " ++
             "WITH RECURSIVE tools(id) AS (SELECT 100 UNION ALL SELECT id+1 FROM tools WHERE id<115) " ++
@@ -929,6 +934,7 @@ test "MySQL export preserves ordered tool names beyond the session group limit" 
 test "MySQL export preserves Message text from escaped arguments beyond the session group limit" {
     try expectMysqlExport(
         175,
+        .fresh,
         "SET @args=CONCAT('{\"id\":\"rhvzwc\",\"text\":\"',REPEAT(CONCAT(CHAR(92),'u0061'),45000),'end\"}');" ++
             "INSERT INTO content(content_id,digest,byte_length,private,head) VALUES" ++
             "(100,UNHEX(SHA2(CONCAT(X'000000000000000e','rui/content/v1','message_agent'),256)),13,0,'message_agent')," ++
