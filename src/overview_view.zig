@@ -1938,6 +1938,7 @@ fn batchBlock(state: *const State, batch: *const Multi.Batch) ?ArchiveBlock {
 
 fn runBatch(gpa: Allocator, state: *State, operation: Multi.Operation, root: ?Reference, preview: ?*const Multi.Batch, effects: *Effects) !void {
     if (state.multi.busy()) return state.say(.attention, "Selection action in progress.", .{});
+    if (operation != .pin and state.walk.shown != 0 and !state.listedOnce()) return state.say(.attention, "Still loading chats; try again shortly.", .{});
     if (operation != .archive and !admitHostRequest(state)) return;
     var plan = try resolveBatch(gpa, state, operation, root);
     defer plan.targets.deinit(gpa);
@@ -3685,12 +3686,9 @@ fn updateFromPending(state: *State) void {
 }
 
 fn showArrived(state: *State) error{OutOfMemory}!void {
-    const known = state.rows.items.len;
     try appendPending(state);
     updateFromPending(state);
-    for (state.rows.items[known..]) |*row| {
-        if (!creatorsArrived(state, row, known)) row.listed = false;
-    }
+    for (state.rows.items) |*row| row.listed = row.listed and creatorsArrived(state, row);
     _ = capListed(state);
     try retainRows(state);
     try arrange(state);
@@ -3698,11 +3696,11 @@ fn showArrived(state: *State) error{OutOfMemory}!void {
     state.presentation_revision +%= 1;
 }
 
-fn creatorsArrived(state: *const State, row: *const Row, known: usize) bool {
+fn creatorsArrived(state: *const State, row: *const Row) bool {
     var creator = row.creator;
-    for (known..state.rows.items.len) |_| {
+    for (0..state.rows.items.len) |_| {
         const at = lookup(state.by_reference.items, creator orelse return true) orelse return false;
-        if (at < known) return true;
+        if (!state.rows.items[at].listed) return false;
         creator = state.rows.items[at].creator;
     }
     return false;
@@ -8573,32 +8571,28 @@ test "an opening walk shows chats as they arrive and ends as the same walk shown
         defer testRelease(&once);
         _ = try testWalk(&shown);
         _ = try testWalk(&once);
-        once.walk.shown = rows.len;
+        _ = try step(&once, .{ .list = .{ .page = .{ .rows = &rows, .answer = .{ .delta = .full, .since = testToken(1) } } } });
 
-        var showings: usize = 0;
+        const visible_after = [_]usize{ 6, 14, 14 } ++ @as([4]usize, @splat(32)) ++ @as([8]usize, @splat(64)) ++ @as([4]usize, @splat(128));
         var at: usize = 0;
         while (at < rows.len) : (at += max_page_rows) {
             const end = at + max_page_rows;
             const page: Page = .{ .rows = rows[at..end], .answer = if (end == rows.len) .{ .delta = .full, .since = testToken(1) } else null };
-            const before = shown.walk.shown;
             const effects = try step(&shown, .{ .list = .{ .page = page } });
-            _ = try step(&once, .{ .list = .{ .page = page } });
             if (end == rows.len) break;
-            showings += @intFromBool(shown.walk.shown != before);
+            try std.testing.expectEqual(visible_after[at / max_page_rows], shown.order.items.len);
             try std.testing.expectEqual(@as(usize, 0), shown.arrivals.items.len);
             try std.testing.expect(!shown.listedOnce());
             if (at == 0) {
                 try std.testing.expect(hasEffect(effects, .read_first_lines));
-                try std.testing.expectEqual(max_page_rows - 2, shown.order.items.len);
                 try std.testing.expect(shown.find(refs[2]) == null and shown.find(refs[3]) == null);
                 const text = try screenText(&shown, 46, 30, .{});
                 defer std.testing.allocator.free(text);
                 try std.testing.expect(std.mem.indexOf(u8, text, "Loading older chats") != null);
                 if (picked) |row| selectCursor(&shown, .{ .row = refs[row] });
             }
-            if (shown.walk.shown >= 32) try std.testing.expect(shown.find(refs[3]) != null);
+            if (end >= 32) try std.testing.expect(shown.find(refs[3]) != null);
         }
-        try std.testing.expectEqual(@as(usize, 5), showings);
         if (picked) |row| selectCursor(&once, .{ .row = refs[row] });
 
         try std.testing.expect(shown.listedOnce());
@@ -8614,6 +8608,57 @@ test "an opening walk shows chats as they arrive and ends as the same walk shown
         const text = try screenText(&shown, 46, 30, .{});
         defer std.testing.allocator.free(text);
         try std.testing.expect(std.mem.indexOf(u8, text, "Loading older chats") == null);
+    }
+}
+
+test "an opening walk holds an open child back until its creator arrives, whichever is read first" {
+    var rows: [2 * max_page_rows]Listed = undefined;
+    for (&rows, 0..) |*row, at| row.* = session(&.{ 'd', 'd', 'd', 'd', '0' + @as(u8, @intCast(at / 10)), '0' + @as(u8, @intCast(at % 10)) }, .{ .idle = ago(at + 1) }, .{ .read_version = testToken(1) });
+    const child = rows[0].reference;
+    rows[0].creator = rows[max_page_rows].reference;
+    rows[1].creator = child;
+    const observed: Observed = .{ .read_version = testToken(3), .reference = child, .work = fixtureWork(.{ .state = .{ .working = ago(0) } }), .opening = false };
+    for ([_]bool{ false, true }) |observed_first| {
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .conversation = child });
+        if (observed_first) _ = try step(&state, .{ .observed = observed });
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
+        if (!observed_first) _ = try step(&state, .{ .observed = observed });
+        try std.testing.expectEqual(max_page_rows - 2, state.order.items.len);
+        try std.testing.expect(position(&state, child) == null and position(&state, rows[1].reference) == null);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[max_page_rows..], .answer = null } } });
+        try std.testing.expectEqual(rows.len, state.order.items.len);
+        try std.testing.expectEqual(1, state.nodes.items[state.order.items[position(&state, child).?]].depth);
+        try std.testing.expectEqualDeep(observed.work.state, state.find(child).?.state);
+    }
+}
+
+test "stopping or archiving a selection waits until the opening walk has every chat" {
+    var rows: [max_page_rows + 1]Listed = undefined;
+    for (&rows, 0..) |*row, at| row.* = session(&.{ 'e', 'e', 'e', 'e', 'e', '0' + @as(u8, @intCast(at)) }, .{ .working = ago(at + 1) }, .{ .read_version = testToken(1) });
+    rows[0].descendant_count = 1;
+    rows[max_page_rows].creator = rows[0].reference;
+    for ([_]struct { Action, std.meta.Tag(Effect) }{ .{ .bulk_stop, .stop }, .{ .bulk_archive, .archive } }) |case| {
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
+        state.cursor.selected = .{ .session = rows[0].reference };
+        _ = try press(&state, .toggle_row);
+        const early = try press(&state, case[0]);
+        try std.testing.expect(!hasEffect(early, case[1]));
+        try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "Still loading chats") != null);
+        try std.testing.expect(state.marked(rows[0].reference));
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[max_page_rows..], .answer = .{ .delta = .full, .since = testToken(1) } } } });
+        _ = try press(&state, .collapse_tree);
+        const target = switch ((try press(&state, case[0])).slice()[0]) {
+            .stop => |reference| reference,
+            .archive => |request| request.reference,
+            else => return error.UnexpectedEffect,
+        };
+        try std.testing.expectEqualStrings(&rows[max_page_rows].reference, &target);
     }
 }
 
