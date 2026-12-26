@@ -590,6 +590,7 @@ const Corpus = struct {
     }
 
     fn search(self: *Sqlite, source: *const store_core.Entry, request: *const api.Request, out: *api.Page) !void {
+        source.lane.owesAnswer();
         const db = self.database;
         const current = try checkpoint(self);
         var cursor: CursorState = undefined;
@@ -649,6 +650,7 @@ const Corpus = struct {
     }
 
     fn catchUp(self: *Sqlite, source: *const store_core.Entry) !bool {
+        source.lane.owesAnswer();
         var state = try checkpoint(self);
         if (state.indexed == state.latest) return false;
         try advanceCorpus(self, source, &state);
