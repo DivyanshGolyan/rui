@@ -120,7 +120,6 @@ test "closed value columns accept exactly their values" {
             .accepted = &.{ "3", "6" },
             .rejected = &.{ "0", "1", "2", "4", "5", "7" },
         },
-        .{ .update = "UPDATE session SET reasoning_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{ .update = "UPDATE session_revision SET reasoning_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{ .update = "UPDATE model_call SET reasoning_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{ .update = "UPDATE model_call SET starting_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
@@ -309,7 +308,7 @@ test "a reference is checked when its row is written, not at commit" {
             try sqlite.exec(database, try std.fmt.bufPrintSentinel(
                 &sql,
                 "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
-                    "SELECT 1000,session_ref,'{1s}',instructions_content_id,1,1 FROM session WHERE session_ref='{0s}'",
+                    "SELECT 1000,session_ref,'{1s}',instructions_content_id,1,1 FROM session_revision WHERE session_ref='{0s}'",
                 .{ session_ref, command_key },
                 0,
             ));

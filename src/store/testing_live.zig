@@ -204,11 +204,13 @@ const Home = struct {
 };
 
 const Homes = struct {
+    const Notices = enum { hold, serve, rescan };
+
     allocator: std.mem.Allocator,
     all: []Home,
     was_driving: bool,
 
-    fn open(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults, rescan: bool) !?Homes {
+    fn open(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults, notices: Notices) !?Homes {
         lockDriver(storage);
         errdefer serial.unlock(storage.io);
         for (storage.lanes()) |*lane| if (lane.unit != null and linkTo(lane).* == null) {
@@ -222,7 +224,8 @@ const Homes = struct {
         errdefer closeHomes(all[0..opened]);
         for (all, storage.lanes()) |*home, *lane| {
             home.lane = lane;
-            home.noticed = lane.takeMailNotice() or rescan;
+            const noticed = lane.takeMailNotice();
+            home.noticed = notices == .rescan or (notices == .hold and noticed);
             if (linkTo(lane).*) |held| {
                 home.unit = &held.unit;
                 home.attached = false;
@@ -235,7 +238,7 @@ const Homes = struct {
                 if (!lane.attachForTesting(home.unit, home.wake.sender())) return error.StoreFenced;
                 _ = lane.takeMailNotice();
             }
-            if (rescan) lane.noticeMail();
+            if (notices == .rescan or (notices == .serve and noticed)) lane.noticeMail();
             home.loop.init(storage, lane, faults, files);
             opened += 1;
         }
@@ -277,7 +280,7 @@ const Homes = struct {
 
 pub fn birth(allocator: std.mem.Allocator, storage: *Store, pending: *mail_round.Birth) !bool {
     {
-        const homes = try Homes.open(allocator, storage, no_files, .{}, false) orelse return false;
+        const homes = try Homes.open(allocator, storage, no_files, .{}, .hold) orelse return false;
         defer homes.deinit(storage);
         std.debug.assert(try pending.enqueue(storage));
         while (!pending.returned()) {
@@ -305,7 +308,15 @@ pub fn deliverCaptured(allocator: std.mem.Allocator, storage: *Store, captured: 
 }
 
 pub fn deliverMail(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults) !void {
-    const homes = try Homes.open(allocator, storage, files, faults, true) orelse return error.StoreAlreadyDriven;
+    return deliver(allocator, storage, files, faults, .rescan);
+}
+
+pub fn deliverNoticedMail(allocator: std.mem.Allocator, storage: *Store) !void {
+    return deliver(allocator, storage, no_files, .{}, .serve);
+}
+
+fn deliver(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults, notices: Homes.Notices) !void {
+    const homes = try Homes.open(allocator, storage, files, faults, notices) orelse return error.StoreAlreadyDriven;
     defer homes.deinit(storage);
     while (try homes.sweep() or homes.waiting()) for (homes.all) |*home| home.lane.awaitAnswers();
 }

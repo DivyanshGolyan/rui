@@ -876,7 +876,7 @@ const admission_context = rsql.Read(.{
 });
 
 const context_oracle = rsql.Read(.{
-    .sql = "WITH " ++ contextCtesSql("SELECT @operand(session.session_ref,?1) AS session_ref,?2 AS boundary,@operand(session.provider,?3) AS provider,@operand(session.model,?4) AS model,@operand(session_revision.codec,?5) AS codec") ++ " SELECT ?4 AS model," ++ context_columns_sql ++ " FROM measured",
+    .sql = "WITH " ++ contextCtesSql("SELECT @operand(session.session_ref,?1) AS session_ref,?2 AS boundary,@operand(session.provider,?3) AS provider,@operand(session_revision.model,?4) AS model,@operand(session_revision.codec,?5) AS codec") ++ " SELECT ?4 AS model," ++ context_columns_sql ++ " FROM measured",
     .Args = struct { session: []const u8, boundary: u64, provider: connection.Name, model: []const u8, codec: provider_name.Codec },
     .Row = ContextRow,
     .cardinality = .one,

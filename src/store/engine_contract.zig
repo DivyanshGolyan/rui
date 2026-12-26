@@ -214,7 +214,7 @@ pub const TestingContentPlan = struct {
     const Effort = enum { low, xhigh };
     const Instructions = struct { session: change_ring.Id, content_id: u64, label: Bounded(64), reservation: ?u64, effort: ?Effort };
     pub const writes = .{rsql.Write(.{
-        .sql = "UPDATE session SET instructions_content_id=r.content_id,label=r.label,output_reservation=r.reservation,reasoning_effort=r.effort FROM @rows(?1) r WHERE session.session_ref=r.session",
+        .sql = "UPDATE session_revision SET instructions_content_id=r.content_id,label=r.label,output_reservation=r.reservation,reasoning_effort=r.effort FROM @rows(?1) r WHERE session_revision.session_ref=r.session",
         .Args = rsql.RowList(Instructions),
         .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
     })};
@@ -293,10 +293,10 @@ fn planInterning(case: *store_testing.Case) !void {
     try std.testing.expectEqual(contents + 2, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
     try expectContent(&storage, .{ .length = fresh.len, .digest = protocol.contentDigest(fresh) }, fresh);
     const ref: []const u8 = &sessions[1];
-    try std.testing.expectEqual(shared, try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{ref}));
-    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND label=?2 AND output_reservation=4096 AND reasoning_effort='xhigh'", .{ ref, label }));
+    try std.testing.expectEqual(shared, try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session_revision WHERE session_ref=?1", .{ref}));
+    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND label=?2 AND output_reservation=4096 AND reasoning_effort='xhigh'", .{ ref, label }));
     const first: []const u8 = &sessions[0];
-    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND output_reservation IS NULL AND reasoning_effort IS NULL", .{first}));
+    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND output_reservation IS NULL AND reasoning_effort IS NULL", .{first}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -1197,7 +1197,7 @@ const TestingBegin = struct {
 };
 
 const counted_dating = rsql.Write(.{
-    .sql = "UPDATE session SET compaction_trigger=?2 WHERE session_ref=@session(?1) AND revision=?3",
+    .sql = "UPDATE session SET parent_seq=?2 WHERE session_ref=@session(?1) AND revision=?3",
     .Args = struct { session: rsql.SessionHead, at: u64, revision: u64 },
     .expect = .{ .counted = .{ .otherwise = error.TestingGuard } },
 });
@@ -1660,7 +1660,7 @@ fn sh105_a_counted_write_commits_only_when_it(case: *store_testing.Case) !void {
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "counted-config");
-    const dated = "SELECT coalesce(compaction_trigger,0) FROM session";
+    const dated = "SELECT coalesce(parent_seq,0) FROM session";
     const created = try store_testing.queryU64(&storage, dated, .{});
     for ([_]u64{ 0, 2 }) |rows| {
         try std.testing.expectError(error.TestingGuard, countedDatingForTesting(&storage, session.slice(), 7, 1, rows));

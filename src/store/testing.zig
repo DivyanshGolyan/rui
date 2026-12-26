@@ -707,6 +707,10 @@ pub fn deliverMailReading(storage: *Store, files: @import("domain/mail_capture.z
     return testing_live.deliverMail(std.testing.allocator, storage, files, faults);
 }
 
+pub fn drainNoticedMail(storage: *Store) !void {
+    return testing_live.deliverNoticedMail(std.testing.allocator, storage);
+}
+
 pub fn drainPeerMail(storage: *Store) !void {
     return deliverMail(storage, null, .{});
 }
@@ -955,14 +959,14 @@ pub fn queryText(comptime max: usize, storage: *Store, comptime sql: [:0]const u
     return .from(try sqlite.columnText(statement, 0));
 }
 
-pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
+pub fn fixtureRevisions(database: *sqlite.c.sqlite3, comptime model: []const u8, comptime tool_set: []const u8) !void {
     const foreign_keys = try sqlite.pragmaInt(database, "PRAGMA foreign_keys");
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF");
     defer sqlite.exec(database, if (foreign_keys == 0) "PRAGMA foreign_keys=OFF" else "PRAGMA foreign_keys=ON") catch @panic("foreign keys stayed off");
     try sqlite.exec(database, "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,model,instructions_content_id," ++
         "instructions_updated,tool_set_id,permission_mode,effort_source_revision) " ++
-        "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1',s.model,s.instructions_content_id," ++
-        "0,s.tool_set_id,s.permission_mode,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
+        "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1','" ++ model ++ "',1," ++
+        "0," ++ tool_set ++ ",0,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
     try sqlite.exec(database, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,detail) " ++
         "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,'{\"v\":3}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
     try sqlite.exec(database, "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":3}' AND session_ref IN " ++
@@ -1028,7 +1032,6 @@ pub fn refusesDamage(storage: *Store, comptime sql: [:0]const u8) bool {
         "UPDATE model_output_item SET field_metadata=",
         "UPDATE content SET digest=",
         "UPDATE session SET label='",
-        "UPDATE session SET reasoning_effort='",
         "UPDATE session_revision SET reasoning_effort='",
         "UPDATE session_state SET effort_",
         "UPDATE session_mail SET target_ref='é",
