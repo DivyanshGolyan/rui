@@ -1009,7 +1009,7 @@ pub const Store = struct {
     };
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        self.queue().hold();
+        if (!self.queue().holdOffline(self.bind())) return error.StoreFenced;
         const asked = requestAllHeld(self.bind(), .settle);
         self.queue().release();
         return waitAsked(self, &asked);
@@ -4521,7 +4521,7 @@ pub const Lane = struct {
     }
 
     fn served(lane: *Lane) bool {
-        if (@import("builtin").is_test) _ = yieldedForTesting(lane);
+        if (@import("builtin").is_test and yieldedForTesting(lane)) return false;
         return lane.unit != null;
     }
 

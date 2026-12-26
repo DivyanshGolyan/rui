@@ -205,7 +205,9 @@ const Driver = struct {
     }
 
     fn close(d: Driver) void {
-        for (d.seats) |*seat| leave(seat);
+        // The first lane goes last: an offline call that covers every lane waits for it.
+        var left = d.seats.len;
+        while (left != 0) : (left -= 1) leave(&d.seats[left - 1]);
         d.allocator.free(d.seats);
         driving = false;
         serial.unlock(d.storage.io);
