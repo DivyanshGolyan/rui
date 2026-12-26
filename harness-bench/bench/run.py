@@ -520,7 +520,7 @@ def check_files(work, expected):
         name = f'agent-{agent}/{path}'
         try:
             found = (work / name).read_bytes()
-        except FileNotFoundError:
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             found = None
         except OSError as error:
             errors.append(f'{name}: {type(error).__name__}: {error}')
