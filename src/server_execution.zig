@@ -11685,6 +11685,8 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         if (unrelated) |next| try store_module.settleCallsForTesting(&storage, &tmp, next, "other-call", &.{.{ .item_id = "time", .name = "list_models", .encoded_call_id = "time", .decoded_call_id = "time", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
         var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
         defer host.model_lists.deinit();
+        host.lifecycle.dispatch_wake = try DispatchWake.init();
+        defer host.lifecycle.dispatch_wake.deinit();
         var parts: TestParts = undefined;
         parts.attach(&host, undefined);
         var dispatch: Run = testing_parts.dispatchOf(&host);
@@ -11724,7 +11726,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                     const other = target.?;
                     const cut = loss != .normal and !other_saved;
                     if (cut) {
-                        testing.engineOf(other.lane).mysql.state.testing_drop = .next_pass;
+                        const connection_state = testing.engineOf(other.lane).mysql.state;
+                        connection_state.testing_drop = .next_pass;
+                        connection_state.testing_hold_recovery = true;
+                        defer connection_state.testing_hold_recovery = false;
                         try std.testing.expect(other.receive(false));
                         while (other.phase != .reclaiming) {
                             try std.testing.expect(!other.advance());
@@ -11732,6 +11737,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                         }
                         try std.testing.expect(storage.redoPending() and home.takeParked() == null);
                         if (loss == .shutdown) {
+                            connection_state.testing_hold_recovery = false;
                             drained = true;
                             drainHomes(&native, homes);
                             try std.testing.expect(caller.ready.parked == null and !storage.redoPending());
