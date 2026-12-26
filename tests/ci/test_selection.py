@@ -4,6 +4,7 @@ import json
 import re
 import os
 from contextlib import ExitStack
+from itertools import combinations
 from pathlib import Path
 import signal
 import shutil
@@ -649,6 +650,22 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("deep-modules", result["targets"])
         self.assertNotIn("deep-modules", result["native_targets"])
         self.assertIn("Import graph: the unit roots and fixtures that reach the changed file", result["reasons"])
+
+    def test_every_mix_of_suites_that_reach_a_file_all_run(self):
+        roots = {"test-logic": "src/logic.zig", "test-native": "src/native.zig"}
+        fixtures = {name: ((f"tests/integration/{name}.py",), (), ()) for name in ("one", "two")}
+        importers = {**roots, **{name: scripts[0] for name, (scripts, _, _) in fixtures.items()}}
+        for size in range(1, len(importers) + 1):
+            for reaching in combinations(importers, size):
+                sources = {path: "" if suite not in reaching else 'const s = @import("shared.zig");' if suite in roots
+                           else 'read("src/shared.zig")\n' for suite, path in importers.items()}
+                graph = self.graph({**sources, "src/shared.zig": ""}, fixtures,
+                                   unit_roots={suite: (path,) for suite, path in roots.items()})
+                result = self.select(graph, "src/shared.zig")
+                for family, expected in (("targets", set(reaching)), ("native_targets", set(reaching)),
+                                         ("fast_targets", roots.keys() & set(reaching))):
+                    with self.subTest(reaching=reaching, family=family):
+                        self.assertEqual(importers.keys() & set(result[family]), expected)
 
     def test_only_a_store_path_keeps_the_store_root_on_a_pr(self):
         graph = self.graph({"src/store/owned.zig": "", "src/outside.zig": ""},
