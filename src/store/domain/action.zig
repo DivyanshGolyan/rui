@@ -113,10 +113,6 @@ pub fn mcpCallSql(comptime action_alias: []const u8, comptime operation_alias: [
     return "EXISTS(" ++ mcpCallSelectSql(action_alias, operation_alias, "1") ++ ")";
 }
 
-pub fn mcpServerSql(comptime action_alias: []const u8, comptime operation_alias: []const u8) []const u8 {
-    return "(" ++ mcpCallSelectSql(action_alias, operation_alias, "tool.server") ++ ")";
-}
-
 pub fn mcpServerForNameSql(comptime operation_alias: []const u8, comptime name_content: []const u8) []const u8 {
     return "(" ++ mcpToolSelectSql(operation_alias, name_content, "tool.server") ++ ")";
 }
