@@ -84,15 +84,20 @@ pub fn tabNextValue(comptime T: type, order: []const T, current: T, reverse: boo
 pub const ChoiceFocus = union(enum) {
     filter: ?usize,
     row: usize,
+    lost,
 
     pub fn selected(self: ChoiceFocus) ?usize {
         return switch (self) {
             .filter => |at| at,
             .row => |at| at,
+            .lost => null,
         };
     }
     pub fn select(self: *ChoiceFocus, at: ?usize) void {
-        self.* = if (self.* == .filter or at == null) .{ .filter = at } else .{ .row = at.? };
+        self.* = switch (self.*) {
+            .filter => .{ .filter = at },
+            .row, .lost => if (at) |index| .{ .row = index } else .lost,
+        };
     }
     pub fn edit(self: *ChoiceFocus) void {
         self.* = .{ .filter = self.selected() };
@@ -102,7 +107,10 @@ pub const ChoiceFocus = union(enum) {
     }
     pub fn tab(self: *ChoiceFocus, hits: []const usize, reverse: bool) void {
         if (hits.len == 0) return;
-        const at = if (self.* == .filter) @as(usize, 0) else (std.mem.indexOfScalar(usize, hits, self.row) orelse 0) + 1;
+        const at: usize = switch (self.*) {
+            .filter, .lost => 0,
+            .row => |index| (std.mem.indexOfScalar(usize, hits, index) orelse 0) + 1,
+        };
         const count = hits.len + 1;
         const next = (at + (if (reverse) count - 1 else @as(usize, 1))) % count;
         self.* = if (next == 0) .{ .filter = self.selected() } else .{ .row = hits[next - 1] };

@@ -183,18 +183,32 @@ pub const State = struct {
         return beside(self.context(query), entries, from, down);
     }
 
-    pub const Pick = union(enum) { none, refused, typed, entry: usize };
+    pub const Pick = union(enum) {
+        none,
+        refused,
+        typed: []const u8,
+        entry: []const u8,
 
-    pub fn pick(self: *State, query: []const u8, filter_drawn: bool) Pick {
-        const use_input = self.accept_typed and filter_drawn and self.focus == .filter and (query.len != 0 or self.focus.selected() == null);
-        if (use_input) {
-            if (!capability.validModelSyntax(query)) {
-                _ = self.update(.{ .noted = " · enter a model ID" });
-                return .refused;
-            }
-            return .typed;
+        pub fn highlights(self: Pick, id: []const u8) bool {
+            return switch (self) {
+                .typed, .entry => |chosen| std.mem.eql(u8, chosen, id),
+                .none, .refused => false,
+            };
         }
-        return .{ .entry = self.focus.selected() orelse return .none };
+    };
+
+    pub fn target(self: *const State, entries: []const picker.Entry, query: []const u8, filter_drawn: bool) Pick {
+        const selected = self.focus.selected();
+        if (self.accept_typed and filter_drawn and self.focus == .filter and (query.len != 0 or selected == null)) {
+            return if (capability.validModelSyntax(query)) .{ .typed = query } else .refused;
+        }
+        return .{ .entry = entries[selected orelse return .none].id };
+    }
+
+    pub fn pick(self: *State, entries: []const picker.Entry, query: []const u8, filter_drawn: bool) Pick {
+        const choice = self.target(entries, query, filter_drawn);
+        if (choice == .refused) _ = self.update(.{ .noted = " · enter a model ID" });
+        return choice;
     }
 };
 
@@ -401,17 +415,19 @@ test "Model choice state typing refocuses a match, reverts a closed list's dead 
 test "Model choice state picks the typed ID only from a drawn startup filter, and refuses one that is not an ID" {
     const Case = struct { accept_typed: bool, focus: app_input.ChoiceFocus, query: []const u8, drawn: bool, pick: State.Pick, failure: bool = false };
     for ([_]Case{
-        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = true, .pick = .typed },
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = true, .pick = .{ .typed = "my-model" } },
         .{ .accept_typed = true, .focus = .{ .filter = null }, .query = "", .drawn = true, .pick = .refused, .failure = true },
         .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "two words", .drawn = true, .pick = .refused, .failure = true },
-        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "", .drawn = true, .pick = .{ .entry = 0 } },
-        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = false, .pick = .{ .entry = 0 } },
-        .{ .accept_typed = true, .focus = .{ .row = 1 }, .query = "my-model", .drawn = true, .pick = .{ .entry = 1 } },
-        .{ .accept_typed = false, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = true, .pick = .{ .entry = 0 } },
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "", .drawn = true, .pick = .{ .entry = "old-a" } },
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = false, .pick = .{ .entry = "old-a" } },
+        .{ .accept_typed = true, .focus = .{ .row = 1 }, .query = "my-model", .drawn = true, .pick = .{ .entry = "old-b" } },
+        .{ .accept_typed = false, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = true, .pick = .{ .entry = "old-a" } },
         .{ .accept_typed = false, .focus = .{ .filter = null }, .query = "", .drawn = true, .pick = .none },
     }) |case| {
         var state: State = .{ .active = true, .accept_typed = case.accept_typed, .focus = case.focus };
-        try std.testing.expectEqualDeep(case.pick, state.pick(case.query, case.drawn));
+        try std.testing.expectEqualDeep(case.pick, state.target(&Fixture.old, case.query, case.drawn));
+        try std.testing.expectEqual(@as(?[]const u8, null), state.failure);
+        try std.testing.expectEqualDeep(case.pick, state.pick(&Fixture.old, case.query, case.drawn));
         try std.testing.expectEqual(case.failure, state.failure != null);
     }
 }
