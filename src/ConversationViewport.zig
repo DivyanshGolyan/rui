@@ -963,8 +963,14 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (content.kind != .prose) {
                 var leading = content_start;
                 while (leading < end and (self.bytes[leading] == ' ' or self.bytes[leading] == '\t')) leading += 1;
-                const limit_indent = if (content.kind == .band) pane.width -| 1 else @min(pane.width / 2, pane.width -| 2);
-                const indent = @min(display_text.width(self.bytes[content_start..leading], .{ .viewport = self.width_method }), limit_indent);
+                const wanted = display_text.width(self.bytes[content_start..leading], .{ .viewport = self.width_method });
+                const wrap_indent = @min(pane.width / 2, pane.width -| 2);
+                const indent = if (content.kind == .band)
+                    @min(wanted, pane.width -| 1)
+                else if (wanted > wrap_indent and wanted + self.shownCells(leading, end, .word) > pane.width)
+                    wrap_indent
+                else
+                    wanted;
                 if (commit and row >= 0 and indent > 0) _ = self.printRange(pane.child(.{ .y_off = @intCast(row), .width = indent, .height = 1 }), content_start, leading, .word, false, true, colour, code, colours, "");
                 return self.wrapRows(pane.child(.{ .x_off = indent }), row, leading, end, commit, colour, code, colours, "");
             }
@@ -3571,4 +3577,21 @@ test "inline code keeps linked emphasis and colours only its cells in sent and a
             try std.testing.expect(linked.style.italic and linked.style.ul_style == .single);
         }
     }
+}
+
+test "a sent code block fits the header and preserves leading spaces and tabs on shorter lines" {
+    const T = TerminalText;
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try out.writeAll(T.user_message_on ++ T.body_on ++ T.full_width_on);
+    try (T.CodeHeader{ .line = 0, .language = "typescript" }).write(&out);
+    try out.writeAll(comptime T.CodeTone.plain.code() ++ " \tz\n\x1b[0m" ++ T.full_width_off ++ T.body_off ++ T.user_message_off);
+    var doc: Sized(128, true) = .{};
+    try doc.append(out.buffered());
+    try doc.prepare();
+    try std.testing.expectEqual(@as(?u8, ' '), doc.shownByte(doc.nextLine(0).?));
+    var screen: TestScreen = undefined;
+    _ = doc.draw(screen.window(23, 4), .{}, true, false, .{}, .{});
+    try std.testing.expectEqualStrings("     typescript", screen.row(1, &buffer));
+    try std.testing.expectEqualStrings("z", screen.screen.readCell(14, 2).?.char.grapheme);
 }
