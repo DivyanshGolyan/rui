@@ -224,8 +224,6 @@ const Homes = struct {
         errdefer closeHomes(all[0..opened]);
         for (all, storage.lanes()) |*home, *lane| {
             home.lane = lane;
-            const noticed = lane.takeMailNotice();
-            home.noticed = notices == .rescan or (notices == .hold and noticed);
             if (linkTo(lane).*) |held| {
                 home.unit = &held.unit;
                 home.attached = false;
@@ -236,8 +234,9 @@ const Homes = struct {
                 home.unit = &home.own;
                 home.attached = true;
                 if (!lane.attachForTesting(home.unit, home.wake.sender())) return error.StoreFenced;
-                _ = lane.takeMailNotice();
             }
+            const noticed = lane.takeMailNotice();
+            home.noticed = notices == .rescan or (notices == .hold and noticed);
             if (notices == .rescan or (notices == .serve and noticed)) lane.noticeMail();
             home.loop.init(storage, lane, faults, files);
             opened += 1;

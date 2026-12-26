@@ -5344,10 +5344,9 @@ pub const Entry = struct {
         if (@import("builtin").is_test) self.lane.entry_owes = .free;
         self.lane.engine.releaseEntry();
         self.lane.releaseScratch();
-        const changed = self.lane.engine.totalChanges() != self.changes;
-        if (changed and self.lane.unit != null and self.lane.shard.batch == .ready) {
-            Store.invalidateReadiness(self.lane);
-        } else if (changed) {
+        const rolled_back = self.lane.unit != null and self.lane.shard.batch == .ready;
+        if (rolled_back) self.lane.ready.distrust();
+        if (self.lane.engine.totalChanges() != self.changes and !rolled_back) {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             self.lane.staged += 1;
