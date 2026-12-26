@@ -1,4 +1,5 @@
 const std = @import("std");
+const gwidth = @import("terminal_width");
 const glyphs = @import("widgets/glyphs.zig");
 
 pub const Outcome = enum { unchanged, compatible, incompatible };
@@ -326,6 +327,7 @@ pub const Window = struct {
     relaunch_held: bool = false,
     columns: usize = max_line_bytes,
     unicode: bool = true,
+    width: gwidth.Method = .unicode,
 
     fn installed(self: Window, version: Version, result: enum { installed, upgraded, incompatible }, buffer: *[max_line_bytes]u8) []const u8 {
         const reopen = if (self.relaunch_held) "" else " · reopen";
@@ -334,11 +336,11 @@ pub const Window = struct {
             .upgraded => std.fmt.bufPrint(buffer, " running · upgraded to {f}{s}", .{ version, reopen }),
             .incompatible => std.fmt.bufPrint(buffer, " · {f} installed · restart needed", .{version}),
         } catch unreachable;
-        const space = self.columns -| self.running.len;
-        if (space >= (std.unicode.utf8CountCodepoints(detail) catch unreachable)) return detail;
+        const space = self.columns -| gwidth.gwidth(self.running, self.width);
+        if (space >= gwidth.gwidth(detail, self.width)) return detail;
         if (result == .incompatible) return " · restart";
         const compact = std.fmt.bufPrint(buffer, "{s}{f}", .{ if (self.unicode) " → " else " ->", version }) catch unreachable;
-        if (space >= (std.unicode.utf8CountCodepoints(compact) catch unreachable)) return compact;
+        if (space >= gwidth.gwidth(compact, self.width)) return compact;
         return if (self.relaunch_held) " · held" else reopen;
     }
 };

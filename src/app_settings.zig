@@ -437,7 +437,7 @@ fn bindWidth(self: *Self, columns: usize) void {
     const startup_choice = self.startupModelOpen();
     const facts: Upgrade = if (self.backend) |backend| backend.upgrade_facts(backend.context) else .{};
     const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
-    const window: upgrade_status.Window = .{ .running = self.version, .relaunch_held = facts.relaunch_held, .columns = columns, .unicode = caps.unicode };
+    const window: upgrade_status.Window = .{ .running = self.version, .relaunch_held = facts.relaunch_held, .columns = columns, .unicode = caps.unicode, .width = caps.width };
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
