@@ -219,7 +219,7 @@ const Homes = struct {
         errdefer allocator.free(all);
         var opened: usize = 0;
         const homes: Homes = .{ .allocator = allocator, .all = all, .was_driving = driving };
-        errdefer for (all[0..opened]) |*home| closeHome(home);
+        errdefer closeHomes(all[0..opened]);
         for (all, storage.lanes()) |*home, *lane| {
             home.lane = lane;
             home.noticed = lane.takeMailNotice() or rescan;
@@ -243,19 +243,21 @@ const Homes = struct {
         return homes;
     }
 
-    fn closeHome(home: *Home) void {
-        if (home.attached) home.unit.stop();
-        drive(home.unit);
-        std.debug.assert(home.loop.drain());
-        if (home.attached) {
-            home.unit.detach();
-            home.wake.deinit();
+    fn closeHomes(all: []Home) void {
+        for (all) |*home| if (home.attached) home.unit.stop();
+        for (all) |*home| drive(home.unit);
+        for (all) |*home| std.debug.assert(home.loop.drain());
+        for (all) |*home| {
+            if (home.attached) {
+                home.unit.detach();
+                home.wake.deinit();
+            }
+            if (home.noticed) home.lane.noticeMail();
         }
-        if (home.noticed) home.lane.noticeMail();
     }
 
     fn deinit(homes: Homes, storage: *Store) void {
-        for (homes.all) |*home| closeHome(home);
+        closeHomes(homes.all);
         homes.allocator.free(homes.all);
         driving = homes.was_driving;
         serial.unlock(storage.io);

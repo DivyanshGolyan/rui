@@ -1098,26 +1098,52 @@ test "L1 T07a mail between chats on different lanes is delivered once" {
     }.run);
 }
 
-fn answerBindings(case: *testing.Case, cross: bool) !void {
+const NamedSkills = struct {
+    const initial: skills_domain.Initial = .{ .ready = .{
+        .encoded = "{\"entries\":[{\"name\":\"demo\",\"description\":\"Demo\",\"path\":\"/skills/demo/SKILL.md\"}]}",
+        .instruction = "Available skills: demo at /skills/demo/SKILL.md",
+    } };
+
+    fn fail(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry, _: []const []const u8) !?skills_domain.MessageCapture {
+        return error.OutOfMemory;
+    }
+
+    fn capture(arena: std.mem.Allocator, _: std.Io, named: []const @import("../../skills.zig").Entry, _: []const []const u8) !?skills_domain.MessageCapture {
+        if (named.len == 0) return null;
+        const skills = try arena.alloc(skills_domain.BoundSkill, named.len);
+        for (skills, named) |*skill, entry| skill.* = .{ .name = entry.name, .bytes = entry.name };
+        return .{ .bound = .{ .skills = skills } };
+    }
+};
+
+fn answerBindings(case: *testing.Case, cross: bool, text: []const u8, named: u64) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const width: u8 = @intCast(storage.lanes().len);
-    const parent = try peerOnHome(&storage, 0, width, "parent");
+    const parent = for (0..testing.homeDraws(width)) |index| {
+        var key: [32]u8 = undefined;
+        var workspace: [wire_protocol.max_workspace_bytes]u8 = undefined;
+        const create = try testing.completeConfiguration(try std.fmt.bufPrint(&key, "parent-{d}", .{index}), "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+        const candidate = (try storage.configureWithInitialSkills(&create, null, &NamedSkills.initial, .{})).accepted.session;
+        if (storage.homeOf(candidate.slice()[0..change_ring.id_bytes]) == 0) break candidate;
+    } else return error.TestUnexpectedResult;
     const child = try testing.configureTestSessionHomedOn(&storage, if (cross and width > 1) 1 else 0, width, "child");
     try testing.attach(&storage, parent.slice(), child.slice());
-    try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
-    const captured: skills_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo" }} } };
-    try testing.deliverMail(&storage, &captured, .{});
-    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission a JOIN content c ON c.content_id=a.content_id JOIN context_capture k ON k.admission_id=a.admission_id WHERE a.session_ref=?1 AND k.name='demo' AND c.digest=?2", .{ parent.slice(), testing.Blob{ .bytes = &content_string.digest("answer") } }));
+    try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = text, .decoded = text }});
+    try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, .{ .directories = Independent.directories, .capture = NamedSkills.fail }, .{}));
+    try testing.deliverMailReading(&storage, .{ .directories = Independent.directories, .capture = NamedSkills.capture }, .{});
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission a JOIN content c ON c.content_id=a.content_id WHERE a.session_ref=?1 AND c.digest=?2", .{ parent.slice(), testing.Blob{ .bytes = &content_string.digest(text) } }));
+    try std.testing.expectEqual(named, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{parent.slice()}));
 }
 
 test "L1 T07a a child's answer on another lane reaches its parent with the skills its text names" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            try answerBindings(case, true);
+            try answerBindings(case, true, "answer", 0);
+            try answerBindings(case, true, "answer /demo", 1);
         }
     }.run);
 }
@@ -1125,7 +1151,8 @@ test "L1 T07a a child's answer on another lane reaches its parent with the skill
 test "L1 T07a a child's answer on the same lane reaches its parent with the skills its text names" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            try answerBindings(case, false);
+            try answerBindings(case, false, "answer", 0);
+            try answerBindings(case, false, "answer /demo", 1);
         }
     }.run);
 }
