@@ -32,6 +32,10 @@ Frame states: `markdown-blocks`
 
 Run `$V frames FULLSHA --only markdown-blocks --sizes 140x40,46x30`. Check that the heading includes the pipe line, the thematic break draws a rule, and the list keeps its literal `---` continuation. The confirmed table shows its cells without the separator markup.
 
+Frame states: `markdown-code`, `markdown-code-copied`
+
+Run `$V frames FULLSHA --only markdown-code,markdown-code-copied --sizes 140x40,46x30`. Check the sent snippet inside its bubble, the two quote rails and the `zig` and `sh` headers. After the click, the sent header shows `✓` and the reply still shows `⧉`.
+
 Frame states: `mermaid-labels`
 
 Run `$V frames FULLSHA --only mermaid-labels --sizes 140x40,46x30`. Check that the chart shows a middle dot after `Build`, a larger bullet after `Test` and a hollow box for the missing cloud symbol after `Deploy`.
