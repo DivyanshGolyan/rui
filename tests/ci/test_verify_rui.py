@@ -2648,24 +2648,28 @@ class UpgradeFramesTest(unittest.TestCase):
         events, specimens = [], []
         gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: "archive requested" in events),
                                      release=types.SimpleNamespace(set=lambda: events.append("released")))
-        releases = types.SimpleNamespace(status={"/releases/latest": 403}, gate_archive=lambda: gate)
+        releases = types.SimpleNamespace(status={"/releases/latest": 403}, gate_archive=lambda: events.append("gate set") or gate)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
-                rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
+                rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="",
+                    stdout=json.dumps({"status": "ready", "instance": "new" if "installed" in events else "old"})))
             terminal = SettingsTerminal(self.helper["KEYS"], events, lambda: (
-                sidebar_card("12 MB", "overview") if "released" in events else
+                sidebar_card("12 MB", "overview") if "installed" in events else
                 "Updating…" if "Update failed" in events else "Update failed")
                 + ("\n Version  0.70.10000 · up to date" if "Version" in events else ""))
             settle, activate = terminal.wait, terminal.activate
             def click(name):
-                self.assertFalse(name == "Update failed" and releases.status, "retried while GitHub still refused")
+                if name == "Update failed":
+                    self.assertFalse(releases.status, "retried while GitHub still refused")
+                    self.assertIn("gate set", events, "retried before the server could hold the archive")
                 activate(name)
             terminal.activate = click
             def wait(predicate, *args, **kwargs):
-                if "archive requested" not in events:
-                    self.assertFalse(predicate(terminal.capture), "went on before the server saw the archive request")
-                    events.append("archive requested")
+                for cause, effect in (("Update failed", "archive requested"), ("released", "installed")):
+                    if cause in events and effect not in events:
+                        self.assertFalse(predicate(terminal.capture), f"went on before: {effect}")
+                        events.append(effect)
                 settle(predicate, *args, **kwargs)
             terminal.wait = wait
             def capture(_run, _terminal, _out, specimen, _size, _reason):
@@ -2679,7 +2683,7 @@ class UpgradeFramesTest(unittest.TestCase):
                         (releases, None, "0.70.10000"), root, (46, 30))
             self.assertFalse(terminal.open)
             order = [events.index(event) for event in (
-                "Update failed", "archive requested", "retry-updating", "released", "retry-completed",
+                "Update failed", "archive requested", "retry-updating", "released", "installed", "retry-completed",
                 "Settings", "Version", "settings-version-up-to-date")]
             self.assertEqual(order, sorted(order))
             def accepts(specimen, screen):
