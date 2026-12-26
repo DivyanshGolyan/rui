@@ -2264,7 +2264,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
 
         def git(*argv):
             return subprocess.check_output(["git", "-C", str(scripts), "-c", "user.name=t", "-c", "user.email=t@t.invalid",
-                                            *argv], text=True).strip()
+                                            "-c", "commit.gpgsign=false", *argv], text=True).strip()
         git("init", "-q", str(root / "checkout"))
         shas = {}
         later_recipe = {**head_recipe, "states": [{**state, "expect": ["Later"]} for state in head_recipe["states"]]}
