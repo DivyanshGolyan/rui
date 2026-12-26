@@ -207,10 +207,13 @@ def noting_edits(rows, edits):
 
 
 def final_files(seed, agents, edits, calls):
-    expected = {(agent, path): first_line(data) for agent, path, data in files(agents, seed)}
+    replacements = {}
     ran = sorted((row['agent'], row['turn'], row['call']) for row in calls
                  if row['kind'] == 'edit' and row['proof'] != 'none')
     for place in ran:
         path, new = edits[place]
-        expected[place[0], path] = new
-    return expected
+        replacements[place[0], path] = new
+    for agent, path, data in files(agents, seed):
+        if (agent, path) in replacements:
+            data = replacements[agent, path].encode('ascii') + data[data.index(b'\n'):]
+        yield agent, path, data
