@@ -345,7 +345,7 @@ test "a due retry starts behind any number of damaged ones, and damaged ones alo
                 for (1..@as(u64, damaged) + 1 + @intFromBool(healthy)) |due| {
                     var name: [32]u8 = undefined;
                     const key = try std.fmt.bufPrint(&name, "retry-{d}", .{due});
-                    const session = try configureTestSession(&storage, key);
+                    const session = try configureTestSession(&storage, key["re".len..]);
                     try submitTestMessage(&storage, &tmp, key, key, session.slice(), "retry");
                     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = retry_policy.default_waits_ms } }, .{});
