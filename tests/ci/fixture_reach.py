@@ -140,23 +140,28 @@ def collect(directory, binaries, root):
     return reach(root, located)
 
 
+def record_fixture(command, recorded, binaries, root):
+    shutil.rmtree(recorded, ignore_errors=True)
+    recorded.mkdir(mode=0o1777, parents=True)
+    recorded.chmod(0o1777)
+    status = recorded / RECORDING_STATUS
+    status.mkdir()
+    (status / "ok").touch()
+    status.chmod(0o777)
+    result = subprocess.run(command, cwd=root)
+    return result.returncode, collect(recorded, binaries, root)
+
+
 def run(targets, directory, root):
     directory, recorded = Path(directory), Path(directory) / "pcs"
     zig = ["zig", "build", f"-Dfixture-reach={recorded}"]
     subprocess.run([*zig, "fixture-reach-binaries", "--prefix", str(directory / "bin")], cwd=root, check=True)
     fixtures, failed = {}, []
     for target in targets:
-        shutil.rmtree(recorded, ignore_errors=True)
-        recorded.mkdir(mode=0o1777, parents=True)
-        recorded.chmod(0o1777)
-        status = recorded / RECORDING_STATUS
-        status.mkdir()
-        (status / "ok").touch()
-        status.chmod(0o777)
         print(f"fixture-reach: {target}", file=sys.stderr, flush=True)
-        if subprocess.run([*zig, target], cwd=root).returncode != 0:
+        status, fixtures[target] = record_fixture([*zig, target], recorded, directory / "bin" / "bin", root)
+        if status != 0:
             failed.append(target)
-        fixtures[target] = collect(recorded, directory / "bin" / "bin", root)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
     return {"commit": commit, "failed": failed, "fixtures": fixtures}
 

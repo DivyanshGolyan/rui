@@ -16,6 +16,7 @@ pub const Recording = struct {
         if (comptime prefix.len == 0) return;
         const count = @intFromPtr(&Sections.__stop___sancov_cntrs) - @intFromPtr(&Sections.__start___sancov_cntrs);
         const counters: [*]const volatile u8 = @ptrCast(&Sections.__start___sancov_cntrs);
+        errdefer std.log.err("fixture reach setup failed", .{});
         self.thread = try Snapshot.spawn(io, prefix, counters[0..count], &self.stop);
     }
 

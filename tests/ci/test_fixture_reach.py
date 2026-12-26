@@ -1,8 +1,8 @@
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import fixture_reach
 
@@ -152,35 +152,30 @@ class LoadTest(unittest.TestCase):
 
 class RecordingsTest(unittest.TestCase):
     def test_a_failed_setup_invalidates_the_batch_even_with_covered_siblings(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(fixture_reach, "pc_table", return_value=[0x10]):
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "src/x.zig"
-            source.parent.mkdir()
-            source.write_text("fn ran() void {}\n")
             (root / "rui-1.pcs").write_bytes(b"\0")
-            self.assertEqual(fixture_reach.collect(root, root, root), {})
+            self.assertEqual(fixture_reach.addresses(fixture_reach.recordings(root)["rui"], [0x10]), [])
             (root / "rui-2.pcs").write_bytes(b"\1")
-            with patch.object(fixture_reach, "lines", return_value={str(source): {1}}):
-                self.assertEqual(fixture_reach.collect(root, root, root), {"src/x.zig": ["ran"]})
-                (root / fixture_reach.RECORDING_STATUS).mkdir()
-                with self.assertRaises(SystemExit):
-                    fixture_reach.collect(root, root, root)
+            self.assertEqual(fixture_reach.addresses(fixture_reach.recordings(root)["rui"], [0x10]), [0x10])
+            (root / fixture_reach.RECORDING_STATUS).mkdir()
+            with self.assertRaisesRegex(SystemExit, "fixture reach recording failed"):
+                fixture_reach.collect(root, root, root)
 
     def test_a_fixture_failure_is_distinct_from_a_recording_failure_before_any_file(self):
         with tempfile.TemporaryDirectory() as directory:
-            status = Path(directory) / "pcs" / fixture_reach.RECORDING_STATUS
+            root = Path(directory)
+            recorded = root / "pcs"
+            status = recorded / fixture_reach.RECORDING_STATUS / "ok"
 
-            def execute(command, **kwargs):
-                if command[-1] == "recorder-failed":
-                    (status / "ok").unlink()
-                return subprocess.CompletedProcess(command, int(command[-1] == "fixture-failed"), stdout="revision")
+            def record(source):
+                command = [sys.executable, "-c", source, str(status)]
+                return fixture_reach.record_fixture(command, recorded, root, root)
 
-            with patch.object(subprocess, "run", side_effect=execute):
-                result = fixture_reach.run(["fixture-failed", "no-edges"], directory, directory)
-                self.assertEqual(result["failed"], ["fixture-failed"])
-                self.assertEqual(result["fixtures"], {"fixture-failed": {}, "no-edges": {}})
-                with self.assertRaises(SystemExit):
-                    fixture_reach.run(["no-edges", "recorder-failed"], directory, directory)
+            self.assertEqual(record("raise SystemExit(1)"), (1, {}))
+            with self.assertRaisesRegex(SystemExit, "fixture reach recording failed"):
+                record("import os, sys; os.unlink(sys.argv[1])")
+            self.assertEqual(record("pass"), (0, {}))
 
     def test_recordings_group_by_the_binary_that_wrote_them(self):
         with tempfile.TemporaryDirectory() as directory:

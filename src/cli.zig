@@ -75,10 +75,7 @@ test "detached launcher reports exec failure before claiming Host readiness" {
 pub fn main(init: std.process.Init) !void {
     {
         var recording: fixture_reach.Recording = .{};
-        recording.start(init.io) catch |err| {
-            stderr.diagnostic("rui: fixture reach setup failed ({t})\n", .{err});
-            std.process.exit(1);
-        };
+        try recording.start(init.io);
         defer recording.finish(init.io);
         if (run(init)) |_| return else |err| settleFailure(.of(err));
     }
