@@ -225,8 +225,13 @@ test "a saved tool set whose text no longer matches its digest fences the Store"
     try std.testing.expectError(error.StoreFenced, storage.readHostToolSet(std.testing.allocator));
 }
 
-test "find_tools answers damage for a description whose bytes no longer match its digest, searched or listed" {
-    for ([_][]const u8{ "fetch", "absent" }) |word| {
+test "find_tools answers damage for a description that no longer matches its digest, searched or listed, and for a missing newest revision" {
+    const reworded = "UPDATE content SET payload=CAST(upper(CAST(payload AS TEXT)) AS BLOB) WHERE content_id=(SELECT description_content_id FROM tool_record WHERE owner='mcp')";
+    for ([_]struct { word: []const u8, damage: [:0]const u8 }{
+        .{ .word = "fetch", .damage = reworded },
+        .{ .word = "absent", .damage = reworded },
+        .{ .word = "fetch", .damage = "PRAGMA foreign_keys=OFF; UPDATE session SET revision=revision+1" },
+    }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -243,11 +248,11 @@ test "find_tools answers damage for a description whose bytes no longer match it
         try settleCallsForTesting(&storage, &tmp, model, "find-corrupt", &calls);
         const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
         try std.testing.expect(input.tool == .find_tools);
-        try sqlite.exec(storage.sqliteDatabase(), "UPDATE content SET payload=CAST(upper(CAST(payload AS TEXT)) AS BLOB) WHERE content_id=(SELECT description_content_id FROM tool_record WHERE owner='mcp')");
+        try sqlite.exec(storage.sqliteDatabase(), case.damage);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var words: @import("../../find_tools_words.zig").FindTools = .{ .count = 1 };
-        words.words[0] = word;
+        words.words[0] = case.word;
         try std.testing.expectError(error.SessionDamaged, storage.findTools(input.binding, arena.allocator(), &words, null, .{}));
         try std.testing.expect(!storage.isFenced());
     }

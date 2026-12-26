@@ -193,7 +193,8 @@ class BuildWiringTest(unittest.TestCase):
         self.assertIn('unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs)', gate)
         self.assertIn('if (full_execution != .units and execution_schedule != .exclusive and '
                       'unit_module.includes("check-full", check_part, .native_pair))', gate)
-        self.assertEqual(re.findall(r"native_gate\.dependOn\(([^;]+)\);", gate), ["&units.run_renderer_allocation.step", "&units.run_os_tests.step"])
+        self.assertEqual(re.findall(r"native_gate\.dependOn\(([^;]+)\);", gate), ["&units.run_renderer_allocation.step", "&units.run_os_tests.step", "step"])
+        self.assertIn("if (unread_schema) |step| native_gate.dependOn(step);", gate)
         for row in build_files.unit_roots():
             if row["name"] in ("unit-native", "unit-store") or row["source"] == "src/http/http.zig":
                 self.assertIn(("check-full", "all"), row["owners"])

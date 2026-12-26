@@ -519,8 +519,8 @@ test "deleted Session instructions and output schema read as unavailable in ever
         const Damage = enum { deleted, private };
         const Target = struct { bytes: []const u8, lookup: [:0]const u8, current: bool };
         const targets = [_]Target{
-            .{ .bytes = instructions, .lookup = "SELECT instructions_content_id FROM session WHERE session_ref=?1", .current = true },
-            .{ .bytes = schema, .lookup = "SELECT output_schema_content_id FROM session WHERE session_ref=?1", .current = true },
+            .{ .bytes = instructions, .lookup = store_testing.head_settings ++ "SELECT instructions_content_id FROM head_settings session WHERE session_ref=?1", .current = true },
+            .{ .bytes = schema, .lookup = store_testing.head_settings ++ "SELECT output_schema_content_id FROM head_settings session WHERE session_ref=?1", .current = true },
             .{ .bytes = earlier, .lookup = "SELECT instructions_content_id FROM session_revision WHERE session_ref=?1 AND revision=1", .current = false },
         };
 

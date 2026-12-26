@@ -3,6 +3,7 @@ import os_semantics
 import socketserver
 import threading
 import time
+from typing import NamedTuple
 
 import h2.config
 import h2.connection
@@ -15,6 +16,11 @@ import fixture_socket
 import host_process
 import model_fixture as dispatch
 from product_defaults import compaction_trigger
+
+
+class NamedAnswer(NamedTuple):
+    payload: bytes
+    request_id: str
 
 
 class Endpoint(socketserver.ThreadingTCPServer):
@@ -263,14 +269,16 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         return
                     if self.server.script is not None:
                         payload = self.server.script(request, event.stream_id)
-                        status, content_type = "200", "text/event-stream"
-                        if isinstance(payload, tuple):
+                        status, content_type, headers = "200", "text/event-stream", self.server.script_headers
+                        if isinstance(payload, NamedAnswer):
+                            payload, headers = payload.payload, [*headers, ("x-request-id", payload.request_id)]
+                        elif isinstance(payload, tuple):
                             status, payload = payload
                             content_type = "application/json"
                         if payload is not None:
                             conn.send_headers(event.stream_id, [
                                 (":status", status), ("content-type", content_type),
-                                ("content-length", str(len(payload))), *self.server.script_headers,
+                                ("content-length", str(len(payload))), *headers,
                             ])
                             outgoing_bodies[event.stream_id] = payload
                         continue

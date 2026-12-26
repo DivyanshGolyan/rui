@@ -606,6 +606,9 @@ UNIT_HARNESS = ("tests/ci/query_growth.py", "tests/ci/query_growth.txt",
                 "tests/ci/unit_test_names.py")
 RULES += ((UNIT_HARNESS, ("test-native", "test-store"), ("test-native", "test-store"),
            "Unit harness: the generated test runner and shard launcher of the sharded unit roots"),)
+UNREAD_SCHEMA = "tests/ci/unread_schema.py"
+RULES += (((UNREAD_SCHEMA,), ("test-store",), ("test-store",),
+           "Unread schema check: test-store runs it over the shipped rui and the Store test binary"),)
 STORE_MYSQL_TIMES = "tests/ci/unit_store_mysql_times.json"
 RULES += (((STORE_MYSQL_TIMES,), ("test-store",), (),
            "Live MySQL Store shard timing profile"),)
@@ -847,7 +850,7 @@ WHOLE_SUITE_GATES = frozenset({"check", "check-full", "test", "test-full"})
 
 CI_RUNNABLE = frozenset(PR_UNIT_ROOTS | CHECK_COVERS | {covered for cases in FIXTURE_COVERS.values() for covered in cases}
                         | set(FIXTURE_COVERS) | {"test-vaxis-clipboard"})
-STORE_PATHS = ("src/store.zig", "src/store/*", STORE_MYSQL_TIMES, *UNIT_HARNESS)
+STORE_PATHS = ("src/store.zig", "src/store/*", STORE_MYSQL_TIMES, UNREAD_SCHEMA, *UNIT_HARNESS)
 
 
 PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "dispatch-retention-integration"})

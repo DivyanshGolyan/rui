@@ -4766,9 +4766,8 @@ test "Attempt admission leaves out a Session whose stored value the database ref
                 .{ "UPDATE admission SET content_id=999999 WHERE session_ref=?1", true },
                 .{ "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", true },
                 .{ "UPDATE admission SET admission_id=admission_id+100 WHERE session_ref=?1", false },
-                .{ "UPDATE session SET tool_set_id=999999 WHERE session_ref=?1", false },
-                .{ "UPDATE session_revision SET reasoning_effort='?' WHERE session_ref=?1", false },
-                .{ "UPDATE session SET reasoning_effort='?' WHERE session_ref=?1", true },
+                .{ "UPDATE session_revision SET tool_set_id=999999 WHERE session_ref=?1", false },
+                .{ "UPDATE session_revision SET reasoning_effort='?' WHERE session_ref=?1", true },
                 .{ "UPDATE session_state SET effort_override='?' WHERE session_ref=?1", true },
                 .{ "UPDATE session_revision SET instructions_updated=0 WHERE session_ref=?1", true },
             }) |row| {

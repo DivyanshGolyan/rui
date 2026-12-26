@@ -367,14 +367,14 @@ const ToolNames = struct {
 };
 
 const app_names = rsql.Read(.{
-    .sql = "SELECT lane.app_tool_set_id AS set_id," ++ tool_set.namesSql("lane.app_tool_set_id") ++ " AS names FROM session lane WHERE lane.session_ref=?1",
+    .sql = "SELECT head.app_tool_set_id AS set_id," ++ tool_set.namesSql("head.app_tool_set_id") ++ " AS names FROM session lane" ++ rsql.headRevisionSql("lane", "head") ++ "WHERE lane.session_ref=?1",
     .Args = struct { lane: []const u8 },
     .Row = struct { set_id: ?u64, names: ?Bounded(app_tools.max_names_bytes) },
     .cardinality = .optional,
 });
 
 const set_names = rsql.Read(.{
-    .sql = "SELECT " ++ tool_set.currentNamesSql("s", false) ++ " AS names,CASE WHEN s.loaded_tool_set_id IS NULL THEN NULL ELSE " ++ tool_set.currentNamesSql("s", true) ++ " END AS loaded_names FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT " ++ tool_set.currentNamesSql("s", "head", false) ++ " AS names,CASE WHEN head.loaded_tool_set_id IS NULL THEN NULL ELSE " ++ tool_set.currentNamesSql("s", "head", true) ++ " END AS loaded_names FROM session s" ++ rsql.headRevisionSql("s", "head") ++ "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { names: ?Bounded(tool_set.max_names_bytes), loaded_names: ?Bounded(tool_set.max_names_bytes) },
     .cardinality = .optional,

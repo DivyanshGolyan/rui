@@ -287,15 +287,16 @@ test "a due retry whose call contradicts itself is left out, and another chat's 
             const damage: [:0]const u8 = "UPDATE model_call SET resolved_at=1 WHERE operation_id<>?1";
             if (store_testing.refusesDamage(&storage, damage)) return;
             var last: @import("../../attempt.zig").AttemptBinding = undefined;
-            inline for (.{ "damaged", "healthy" }) |name| {
+            inline for (.{ "damaged", "damaged-too", "healthy" }, 1..) |name, due| {
                 const session = try configureTestSession(&storage, name);
                 try submitTestMessage(&storage, &tmp, name ++ "-input", name ++ "-message", session.slice(), "retry");
                 last = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try storage.settleModelAttemptFailure(last, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = retry_policy.default_waits_ms } }, .{});
-                if (std.mem.eql(u8, name, "damaged")) try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{last.operation_id});
+                try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?1 WHERE operation_id=?2", .{ @as(u64, due), last.operation_id });
             }
             storage.testing_oracles = false;
             try store_testing.handDelete(&storage, damage, .{last.operation_id});
+            try std.testing.expectEqual(last.operation_id, (try storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?.permit.binding.operation_id);
             const lane = &storage.lanes()[0];
             lane.ready.distrust();
             var wake = try @import("../../DispatchWake.zig").init();
@@ -324,7 +325,7 @@ test "a due retry whose call contradicts itself is left out, and another chat's 
                     admitted += 1;
                 }
             } else return error.DispatchNeverSettled;
-            try std.testing.expectEqual(retry_policy.maximum_attempts - 1, admitted);
+            try std.testing.expectEqual(retry_policy.maximum_attempts - 2, admitted);
             try std.testing.expect(!storage.isFenced());
         }
     }.run);

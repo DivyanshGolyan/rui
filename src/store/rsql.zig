@@ -245,6 +245,10 @@ pub fn sessionHeadColumnsOf(comptime session: []const u8) []const u8 {
 
 pub const session_head_columns = sessionHeadColumnsOf("s");
 
+pub fn headRevisionSql(comptime session: []const u8, comptime head: []const u8) []const u8 {
+    return " LEFT JOIN session_revision " ++ head ++ " ON " ++ head ++ ".session_ref=" ++ session ++ ".session_ref AND " ++ head ++ ".revision=" ++ session ++ ".revision ";
+}
+
 pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "next_position", "detail", "provider", "importing" };
 
 pub const SessionHead = statement_inputs.SessionHead;

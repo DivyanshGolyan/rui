@@ -89,7 +89,7 @@ pub fn roundTripDigestsOf(a: anytype, set: u64, freeze: *Freeze, selection: *too
 }
 
 pub fn laneAppSetSql(comptime session_alias: []const u8) []const u8 {
-    return "(SELECT lane.app_tool_set_id FROM session lane WHERE lane.session_ref=" ++ session_alias ++ ".app_lane)";
+    return "(SELECT lane_head.app_tool_set_id FROM session lane" ++ rsql.headRevisionSql("lane", "lane_head") ++ "WHERE lane.session_ref=" ++ session_alias ++ ".app_lane)";
 }
 
 fn appNamesSql(comptime set: []const u8) []const u8 {
@@ -108,23 +108,23 @@ fn eligibleAppSql(comptime allowed: []const u8, comptime tool: []const u8) []con
         " AND " ++ eligibleExternalSql(allowed, tool);
 }
 
-pub const lane_join_sql = " LEFT JOIN session offer_lane ON offer_lane.session_ref=s.app_lane ";
+pub const lane_join_sql = rsql.headRevisionSql("s", "head") ++ "LEFT JOIN session offer_lane ON offer_lane.session_ref=s.app_lane" ++ rsql.headRevisionSql("offer_lane", "offer_head");
 
-const offered = tool_set.offeredSetSql("s");
+const offered = tool_set.offeredSetSql("head");
 const obsolete_record_sql = "EXISTS(SELECT 1 FROM tool_set_member tm JOIN tool_record tool ON tool.tool_record_id=tm.tool_record_id " ++
     "WHERE tm.tool_set_id=" ++ offered ++ " AND (" ++ tools.sql.retired("tool.owner", "tool.name") ++
     " OR (tool.owner='mcp' AND tm.tool_record_id NOT IN " ++
     "(SELECT hm.tool_record_id FROM store host JOIN tool_set_member hm ON hm.tool_set_id=host.host_tool_set_id WHERE host.slot=1))" ++
     " OR (tool.owner='app' AND tm.tool_record_id NOT IN " ++
-    "(SELECT am.tool_record_id FROM tool_set_member am WHERE am.tool_set_id=offer_lane.app_tool_set_id))))";
+    "(SELECT am.tool_record_id FROM tool_set_member am WHERE am.tool_set_id=offer_head.app_tool_set_id))))";
 
 const lane_mismatch_sql = "EXISTS(SELECT 1 FROM tool_set_member lm JOIN tool_record lt ON lt.tool_record_id=lm.tool_record_id " ++
-    "WHERE lm.tool_set_id=offer_lane.app_tool_set_id AND lt.owner='app' AND (" ++ eligibleAppSql("s.tool_set_id", "lt") ++ ") <> " ++
+    "WHERE lm.tool_set_id=offer_head.app_tool_set_id AND lt.owner='app' AND (" ++ eligibleAppSql("head.tool_set_id", "lt") ++ ") <> " ++
     "(lm.tool_record_id IN (SELECT om.tool_record_id FROM tool_set_member om WHERE om.tool_set_id=" ++ offered ++ ")))";
 
 const changed_defaults_sql = "(coalesce(s.follow_defaults,0)=1 AND EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record def ON def.tool_record_id=member.tool_record_id " ++
     "JOIN store catalog_defaults ON catalog_defaults.slot=1 WHERE member.tool_set_id IN (" ++ offered ++ ",catalog_defaults.host_tool_set_id) AND def.owner IN ('rui','provider') AND " ++
-    tool_set.effectiveSql("def", offered, "catalog_defaults.host_tool_set_id", "(CASE WHEN s.loaded_tool_set_id IS NULL THEN " ++ tool_set.modeSql("s") ++ " ELSE 2 END)") ++ " <> (member.tool_set_id=" ++ offered ++ ")))";
+    tool_set.effectiveSql("def", offered, "catalog_defaults.host_tool_set_id", "(CASE WHEN head.loaded_tool_set_id IS NULL THEN " ++ tool_set.modeSql("s") ++ " ELSE 2 END)") ++ " <> (member.tool_set_id=" ++ offered ++ ")))";
 
 pub const stale_sql = obsolete_record_sql ++ " OR " ++ lane_mismatch_sql ++ " OR " ++ changed_defaults_sql;
 
@@ -133,18 +133,18 @@ fn offeredAppSql(comptime set: []const u8) []const u8 {
         "WHERE o_member.tool_set_id=" ++ set ++ " AND o_tool.owner='app'";
 }
 
-fn expectedAppSql(comptime session_alias: []const u8) []const u8 {
+fn expectedAppSql(comptime session_alias: []const u8, comptime head_alias: []const u8) []const u8 {
     return "SELECT e_member.tool_record_id FROM tool_set_member e_member JOIN tool_record e_tool ON e_tool.tool_record_id=e_member.tool_record_id " ++
-        "WHERE e_member.tool_set_id=" ++ laneAppSetSql(session_alias) ++ " AND e_tool.owner='app' AND " ++ eligibleAppSql(session_alias ++ ".tool_set_id", "e_tool");
+        "WHERE e_member.tool_set_id=" ++ laneAppSetSql(session_alias) ++ " AND e_tool.owner='app' AND " ++ eligibleAppSql(head_alias ++ ".tool_set_id", "e_tool");
 }
 
 pub const stale_oracle_sql = "EXISTS(SELECT 1 FROM tool_set_member rm JOIN tool_record rt ON rt.tool_record_id=rm.tool_record_id " ++
-    "WHERE rm.tool_set_id=" ++ tool_set.offeredSetSql("s") ++ " AND " ++ tools.sql.retired("rt.owner", "rt.name") ++ ") OR " ++
+    "WHERE rm.tool_set_id=" ++ tool_set.offeredSetSql("head") ++ " AND " ++ tools.sql.retired("rt.owner", "rt.name") ++ ") OR " ++
     "EXISTS(SELECT 1 FROM tool_set_member tm JOIN tool_record tool ON tool.tool_record_id=tm.tool_record_id " ++
-    "WHERE tm.tool_set_id=" ++ tool_set.offeredSetSql("s") ++ " AND tool.owner='mcp' AND tm.tool_record_id NOT IN " ++
+    "WHERE tm.tool_set_id=" ++ tool_set.offeredSetSql("head") ++ " AND tool.owner='mcp' AND tm.tool_record_id NOT IN " ++
     "(SELECT hm.tool_record_id FROM store host JOIN tool_set_member hm ON hm.tool_set_id=host.host_tool_set_id WHERE host.slot=1)) OR " ++
-    "EXISTS(" ++ offeredAppSql(tool_set.offeredSetSql("s")) ++ " AND o_member.tool_record_id NOT IN (" ++ expectedAppSql("s") ++ ")) OR " ++
-    "EXISTS(" ++ expectedAppSql("s") ++ " AND e_member.tool_record_id NOT IN (" ++ offeredAppSql(tool_set.offeredSetSql("s")) ++ "))";
+    "EXISTS(" ++ offeredAppSql(tool_set.offeredSetSql("head")) ++ " AND o_member.tool_record_id NOT IN (" ++ expectedAppSql("s", "head") ++ ")) OR " ++
+    "EXISTS(" ++ expectedAppSql("s", "head") ++ " AND e_member.tool_record_id NOT IN (" ++ offeredAppSql(tool_set.offeredSetSql("head")) ++ "))";
 
 pub const Offered = struct {
     allowed: u64,
