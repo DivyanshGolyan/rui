@@ -3129,18 +3129,13 @@ const Capture = struct {
         return err;
     }
 
-    fn scratchFile(self: *Capture, suffix: []const u8) !std.Io.File {
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(self.final_name.slice(), &digest, .{});
-        var name_buffer: [128]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buffer, ".input-{s}-{s}", .{ std.fmt.bytesToHex(digest, .lower), suffix });
-        self.parent.deleteFile(self.io, name) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
-        const file = try self.parent.createFile(self.io, name, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+    fn scratchFile(self: *Capture) !std.Io.File {
+        var random: [16]u8 = undefined;
+        self.io.random(&random);
+        const name = ".input-".* ++ std.fmt.bytesToHex(random, .lower);
+        const file = try self.parent.createFile(self.io, &name, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
         errdefer file.close(self.io);
-        try self.parent.deleteFile(self.io, name);
+        try self.parent.deleteFile(self.io, &name);
         return file;
     }
 
@@ -3167,8 +3162,8 @@ const Capture = struct {
     fn writeMessageOperands(self: *Capture, operands: []const MessageOperand, input_stdin: OperandStdin) !void {
         const InputCapture = @import("InputCapture.zig");
         const survey: message_operands.Survey = try .of(operands);
-        const spool = try self.scratchFile("spool");
-        const index = self.scratchFile("index") catch |err| {
+        const spool = try self.scratchFile();
+        const index = self.scratchFile() catch |err| {
             spool.close(self.io);
             return err;
         };
