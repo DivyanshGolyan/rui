@@ -4533,7 +4533,7 @@ test "a core call that is gone or cannot be read gives way at once, and another 
     }.run);
 }
 
-test "a test admission leaves a lane that its owner has stopped alone until it is detached" {
+test "a test admission is refused while the lane's owner is using or has stopped it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -4546,6 +4546,12 @@ test "a test admission leaves a lane that its owner has stopped alone until it i
             var unit: LaneUnit = undefined;
             unit.init(storage.bind());
             unit.attach(wake.sender());
+            try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = .{ .free_credit = .one, .mcp_open = false } } }));
+            try std.testing.expect(!unit.idle());
+            try std.testing.expectError(error.StoreFenced, storage.admitNextModelAttempt(.{}));
+            unit.settleForTesting();
+            try unit.completion().survey;
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
             unit.stop();
             try std.testing.expectError(error.StoreFenced, storage.admitNextModelAttempt(.{}));
             unit.detach();
