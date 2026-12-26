@@ -2605,6 +2605,9 @@ class UpgradeFramesTest(unittest.TestCase):
                         self.assertEqual(activated, ["Settings", "Version"] if inside else [])
                         self.assertFalse(terminal.open)
                         accepts = lambda predicate, text: predicate(types.SimpleNamespace(completed=text))
+                        if not inside:
+                            releases.requests.clear()
+                            self.assertEqual(all(accepts(*wait) for wait in terminal.waits), side == "before")
                         for marker in filter(None, (inside, after)):
                             self.assertFalse(all(accepts(predicate, text.replace(marker, ""))
                                                  for predicate, text in terminal.waits if marker in text), marker)
@@ -2654,10 +2657,13 @@ class UpgradeFramesTest(unittest.TestCase):
                 sidebar_card("12 MB", "overview") if "released" in events else
                 "Updating…" if "Update failed" in events else "Update failed")
                 + ("\n Version  0.70.10000 · up to date" if "Version" in events else ""))
-            settle = terminal.wait
+            settle, activate = terminal.wait, terminal.activate
+            def click(name):
+                self.assertFalse(name == "Update failed" and releases.status, "retried while GitHub still refused")
+                activate(name)
+            terminal.activate = click
             def wait(predicate, *args, **kwargs):
                 if "archive requested" not in events:
-                    self.assertNotIn("/releases/latest", releases.status, "retried while GitHub still refused")
                     self.assertFalse(predicate(terminal.capture), "went on before the server saw the archive request")
                     events.append("archive requested")
                 settle(predicate, *args, **kwargs)
