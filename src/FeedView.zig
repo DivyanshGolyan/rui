@@ -1374,7 +1374,7 @@ pub fn labelsError(self: *const Self) bool {
 }
 
 fn drawCodeCopy(self: *const Self, win: vaxis.Window, row: usize, index: usize, position: viewport.Position) ?CodeRegion {
-    const entry = self.window.entries[index];
+    const entry = &self.window.entries[index];
     if (!entry.has_source) return null;
     const header = self.window.document.codeHeader(position.offset) orelse return null;
     const target: CodeTarget = .{ .key = entry.key, .line = header.line orelse return null };
@@ -1386,7 +1386,7 @@ fn drawCodeCopy(self: *const Self, win: vaxis.Window, row: usize, index: usize, 
     const rect: Hover.Rect = .{ .row = @intCast(row), .col = end - width, .width = width };
     const done = if (self.copied_code) |copied| std.meta.eql(copied.target, target) else false;
     const mark = self.copyMark(done);
-    const cells: u16 = @intCast(display_text.width(mark, .{ .viewport = self.look.method }));
+    const cells = display_text.width(mark, .{ .viewport = self.look.method });
     const col = end - 1 - cells;
     var ink = win.readCell(col, @intCast(row)).?.style;
     ink.fg = self.look.quiet.fg;
@@ -3045,16 +3045,165 @@ fn clickCell(view: *Self, ctx: *vxfw.EventContext, buffer: *[32]u8, col: u16, ro
 }
 
 const CopyFixture = struct {
-    view: *Self = undefined,
+    view: ?*Self = null,
     last: ?resident.MessageCopy = null,
     count: usize = 0,
+
+    fn handler(self: *@This()) Handler {
+        return .{ .userdata = self, .on_copy = take, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll };
+    }
+
     fn take(raw: *anyopaque, ctx: *vxfw.EventContext, message: resident.MessageCopy) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.last = message;
         self.count += 1;
-        self.view.copiedMessage(message, ctx.io);
+        if (self.view) |view| view.copiedMessage(message, ctx.io);
     }
 };
+
+fn codeMessage(sent: bool, lines: []const ?u64) !viewport.Sized(512, true) {
+    const T = PendingText;
+    var buffer: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    if (sent) try out.writeAll(T.user_message_on ++ View.Mark.sidenote ++ "09:05" ++ View.Mark.reset);
+    try out.writeAll(T.body_on);
+    for (lines, 0..) |line, i| {
+        const prefix: []const u8 = if (i == 0) "" else T.quote_leader;
+        try out.writeAll(T.full_width_on);
+        try out.writeAll(prefix);
+        try (T.CodeHeader{ .line = line, .language = "zig" }).write(&out);
+        try out.writeAll(prefix);
+        try out.writeAll(T.CodeTone.plain.code());
+        try out.writeAll("return 1;\n" ++ View.Mark.reset ++ T.full_width_off);
+    }
+    try out.writeAll(T.body_off);
+    if (sent) try out.writeAll(T.user_message_off);
+    var doc: viewport.Sized(512, true) = .{};
+    try doc.append(out.buffered());
+    try doc.prepare();
+    return doc;
+}
+
+test "FeedView code copy confirms only the requested header after success across a resize" {
+    const Clock = struct {
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .fromNanoseconds(0);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    const t = std.testing;
+    for ([_]bool{ false, true }) |sent| {
+        const window = try testWindow();
+        defer t.allocator.destroy(window);
+        defer window.deinit();
+        const key: resident.Key = .{ .position = 7, .ordinal = 2 };
+        const doc = try codeMessage(sent, &.{ 0, 3 });
+        try window.append(&.{.{ .key = key, .has_source = true, .text = resident.Text.fromDocument(&doc) }});
+        var anchor: Feed = .{};
+        var fixture: CopyFixture = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = .direct } });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var ctx: vxfw.EventContext = .{ .io = t.io, .alloc = alloc, .cmds = .empty };
+        ctx.io.vtable = &vtable;
+        var report: [32]u8 = undefined;
+        const initial = try testFrame(&view, alloc, 32, 12);
+        const end: u16 = if (sent) 30 else 32;
+        const first: u16 = for (0..initial.size.height) |row| {
+            if (std.mem.eql(u8, testCell(initial, row, end - 2), "⧉")) break @intCast(row);
+        } else return error.MissingCodeAction;
+        const second = first + 2;
+        try t.expectEqualStrings("⧉", testCell(initial, second, end - 2));
+        try t.expectEqual(view.look.quiet.fg, initial.readCell(end - 2, first).style.fg);
+        try t.expectEqual(initial.readCell(end - 1, first).style.bg, initial.readCell(end - 2, first).style.bg);
+        try clickCell(&view, &ctx, &report, end - 7, first);
+        const shown = try testFrame(&view, alloc, 32, 12);
+        const whole_col: u16 = if (sent) end - 1 else 0;
+        try t.expectEqualStrings("⧉", testCell(shown, 11, whole_col));
+        try t.expectEqual(0, fixture.count);
+        try clickCell(&view, &ctx, &report, end - 6, first);
+        try t.expectEqualDeep(resident.MessageCopy{ .key = key, .code_line = 0, .tiles = false }, fixture.last.?);
+        try t.expectEqualStrings("⧉", testCell(try testFrame(&view, alloc, 32, 12), first, end - 2));
+        try clickCell(&view, &ctx, &report, end - 1, second);
+        try t.expectEqualDeep(resident.MessageCopy{ .key = key, .code_line = 3, .tiles = false }, fixture.last.?);
+        view.copiedMessage(fixture.last.?, ctx.io);
+        const due = @import("message_reveal.zig").copied_ms;
+        try view.expireReveal(&ctx, due - 1);
+        const wider = try testFrame(&view, alloc, 46, 12);
+        const mark = wider.size.width - (initial.size.width - end) - 2;
+        try t.expectEqualStrings("⧉", testCell(wider, first, mark));
+        try t.expectEqualStrings("✓", testCell(wider, second, mark));
+        const whole: u16 = if (sent) mark + 1 else 0;
+        try t.expectEqualStrings("⧉", testCell(wider, 11, whole));
+        try view.expireReveal(&ctx, due);
+        try t.expectEqualStrings("⧉", testCell(try testFrame(&view, alloc, 46, 12), second, mark));
+        try clickCell(&view, &ctx, &report, whole, 11);
+        try t.expectEqualDeep(resident.MessageCopy{ .key = key, .tiles = false }, fixture.last.?);
+        try t.expectEqual(3, fixture.count);
+    }
+}
+
+test "FeedView code copy needs six cells and a fresh plain click on a complete header" {
+    const t = std.testing;
+    const window = try testWindow();
+    defer t.allocator.destroy(window);
+    defer window.deinit();
+    const key: resident.Key = .{ .position = 4 };
+    const doc = try codeMessage(false, &.{ 3, null });
+    try window.append(&.{.{ .key = key, .has_source = true, .text = resident.Text.fromDocument(&doc) }});
+    var anchor: Feed = .{};
+    var fixture: CopyFixture = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+    fixture.view = &view;
+    view.present(.{ .caps = .{ .width = .unicode, .unicode = false, .depth = .none }, .colour = false });
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = t.io, .alloc = alloc, .cmds = .empty };
+    const narrow = try testFrame(&view, alloc, 5, 20);
+    for (0..20) |row| for (0..2) |col| {
+        try t.expect(!std.mem.eql(u8, testCell(narrow, row, col), "c"));
+    };
+    const frame = try testFrame(&view, alloc, 6, 20);
+    var copy_row: ?u16 = null;
+    for (0..20) |row| {
+        if (!std.mem.eql(u8, testCell(frame, row, 1), "c")) continue;
+        try t.expect(copy_row == null);
+        try expectTextAt(frame, row, 1, "copy");
+        copy_row = @intCast(row);
+    }
+    const row = copy_row orelse return error.MissingCodeAction;
+    const at: Cell = .{ .row = row, .col = 1 };
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 1, .row = @intCast(row), .button = .left, .mods = .{ .ctrl = true }, .type = kind } });
+    try retryMouse(&view, &ctx, at, .press);
+    _ = try testFrame(&view, alloc, 7, 20);
+    try retryMouse(&view, &ctx, at, .release);
+    _ = try testFrame(&view, alloc, 6, 20);
+    try retryMouse(&view, &ctx, at, .press);
+    const updated = try codeMessage(false, &.{ 9, null });
+    try window.replace(key, resident.Text.fromDocument(&updated));
+    _ = try testFrame(&view, alloc, 6, 20);
+    try retryMouse(&view, &ctx, at, .release);
+    const end: Cell = for (0..frame.size.width) |col| {
+        if (std.mem.eql(u8, testCell(frame, row + 1, col), "t")) break .{ .row = row + 1, .col = @intCast(col) };
+    } else return error.MissingCodeBody;
+    try retryMouse(&view, &ctx, at, .press);
+    try retryMouse(&view, &ctx, end, .drag);
+    try retryMouse(&view, &ctx, end, .release);
+    try t.expectEqual(1, clipboardCommands(&ctx));
+    for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) {
+        try t.expectEqualStrings("ret", command.copy_to_clipboard);
+    };
+    try t.expectEqual(0, fixture.count);
+    try retryMouse(&view, &ctx, at, .press);
+    try retryMouse(&view, &ctx, at, .release);
+    try t.expectEqual(1, fixture.count);
+    try t.expectEqual(9, fixture.last.?.code_line.?);
+    try expectTextAt(try testFrame(&view, alloc, 6, 20), row, 1, "sent");
+}
 
 test "FeedView reveals a clicked message's time and copy mark in the blank row below it without moving any row" {
     const T = @import("TerminalText.zig");
@@ -3090,7 +3239,7 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         });
         var anchor: Feed = .{};
         var fixture: CopyFixture = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &fixture, .on_copy = CopyFixture.take, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
         fixture.view = &view;
         view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .colour = colour });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -3187,16 +3336,9 @@ test "FeedView whole message source mark requests the original instead of displa
     defer window.deinit();
     try appendQuoteTestRow(window, 1, "\n\n  answer\n" ++ T.gutter ++ "  code\n" ++ T.quoted_leader_on ++ "│" ++ T.leader_off ++ " note\n" ++ col ++ "A" ++ col ++ "B" ++ row ++ "x" ++ col ++ "y\n\n\n");
     var anchor: Feed = .{};
-    const Capture = struct {
-        queued: ?resident.MessageCopy = null,
-        fn take(raw: *anyopaque, _: *vxfw.EventContext, message: resident.MessageCopy) !void {
-            const capture: *@This() = @ptrCast(@alignCast(raw));
-            capture.queued = message;
-        }
-    };
-    var capture: Capture = .{};
+    var capture: CopyFixture = .{};
     window.entries[0].has_source = true;
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &capture, .on_copy = Capture.take, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = capture.handler() };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -3207,7 +3349,7 @@ test "FeedView whole message source mark requests the original instead of displa
     _ = try testFrame(&view, alloc, 20, 13);
     try clickCell(&view, &ctx, &report, 0, 12);
     try std.testing.expectEqual(0, clipboardCommands(&ctx));
-    const queued = capture.queued orelse return error.MissingMessageCopy;
+    const queued = capture.last orelse return error.MissingMessageCopy;
     try std.testing.expectEqualDeep(window.entries[0].key, queued.key);
     try std.testing.expect(!view.reveal.done());
     view.copiedMessage(.{ .key = .{ .position = 2 }, .tiles = false }, ctx.io);

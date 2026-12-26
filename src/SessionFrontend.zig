@@ -13775,6 +13775,41 @@ test "chat standalone accepted departure ends presentation before handing back a
     try std.testing.expectEqualStrings("kept draft", saved.snapshot.bytes);
 }
 
+test "FeedView code copy confirms the clicked message only after the clipboard accepts it" {
+    const t = std.testing;
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.caps.unicode = false;
+    const self = &held.self;
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try out.writeAll(TerminalText.body_on ++ TerminalText.full_width_on);
+    try (TerminalText.CodeHeader{ .line = 0, .language = "zig" }).write(&out);
+    try out.writeAll("return 1;\n" ++ TerminalText.full_width_off ++ TerminalText.body_off);
+    for (0..2) |index| {
+        try seedFeed(held.screen, out.buffered());
+        held.screen.feed.entries[index].has_source = true;
+    }
+    const frame = try held.draw();
+    const at = screenTextPoint(frame, "copy", 0, 0) orelse return error.MissingCodeAction;
+    var ctx = held.context();
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
+    const message = self.pending.takeCopy() orelse return error.MissingMessageCopy;
+    try t.expectEqualDeep(held.screen.feed.entries[0].key, message.key);
+    try t.expectEqual(0, message.code_line.?);
+    self.job.request.read = .{ .inspection = .{ .copy_message = message } };
+    self.job.result.copied = .{ .clipboard = .{ .start = 0, .length = 10 } };
+    try t.expectError(error.UnexpectedCopy, self.showCopy(.other));
+    try t.expectEqual(at, screenTextPoint(try held.draw(), "copy", 0, 0).?);
+    self.app_hooks.copy = struct {
+        fn take(_: *anyopaque, _: std.Io.File, _: u64, _: u64) !void {}
+    }.take;
+    try self.showCopy(.other);
+    const accepted = try held.draw();
+    try t.expectEqual(at, screenTextPoint(accepted, "sent", 0, 0).?);
+    try t.expect(screenTextPoint(accepted, "copy", 0, 0).?.row > at.row);
+}
+
 test "whole message source cannot overwrite a newer drag selection" {
     const held = try HeldFrontend.create();
     defer held.destroy();
