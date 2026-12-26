@@ -14982,6 +14982,30 @@ test "multi-select toggles independent rows, adjusts a range and clears on Escap
     try std.testing.expect(!state.hasMarks());
 }
 
+test "multi-select pin clicks keep the drawn direction while the key follows the refreshed selection" {
+    for ([_]bool{ false, true }) |pinned| for ([_]bool{ false, true }) |changed| {
+        var row = session("c00001", .{ .finished = ago(2) }, .{ .pin_order = if (pinned) 7 else null });
+        var state = try opened(&.{row});
+        defer testRelease(&state);
+        _ = try step(&state, .{ .clicked = .{ .target = .{ .mark = .{ .reference = row.reference, .range = false } } } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const line = try selectionControls(arena.allocator(), &state, 60, .{});
+        const label = if (pinned) "P Unpin" else "P Pin";
+        try std.testing.expect(std.mem.indexOf(u8, try segmentText(arena.allocator(), line.segments), label) != null);
+        const click: Event = .{ .clicked = .{ .target = line.regions[1].target } };
+        if (changed) row.pin_order = if (pinned) null else 7;
+        _ = try refresh(&state, .changed, testToken(2), &.{row});
+        const effects = try step(&state, click);
+        if (changed) {
+            try expectEffects(&.{}, effects);
+            try expectEffects(&.{.{ .pin = .{ .reference = row.reference, .pinned = pinned } }}, try press(&state, .bulk_pin));
+        } else {
+            try expectEffects(&.{.{ .pin = .{ .reference = row.reference, .pinned = !pinned } }}, effects);
+        }
+    };
+}
+
 test "multi-select mixed pin skips pinned rows and a rejected request keeps only its target" {
     var rows = mixed[0..3].*;
     rows[0].pin_order = 9;
