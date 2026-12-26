@@ -579,6 +579,12 @@ class SelectionTest(unittest.TestCase):
             roots = {*result["targets"], *(("test-native",) if "test" in result["targets"] else ())}
             self.assertEqual(PR_UNIT_ROOTS & set(result["fast_targets"]) - {"test-store"},
                              PR_UNIT_ROOTS & roots - {"test-store"})
+        if options.get("contents"):
+            unread = select(list(paths), phase, AVAILABLE | graph.tables.fixtures.keys(), graph, fixture_literals={})
+            decided_by_path = ("mac_required", "typecheck_macos", "upgrade_required", "unit_compile_required",
+                               "linux_memory_checks", "manual_checks", "policy_skips", "loadgen", "retry")
+            for field in decided_by_path:
+                self.assertGreaterEqual(result[field], unread[field], f"{field}: reading {paths} turned it off")
         return result
 
     def test_a_script_selects_the_fixtures_that_import_or_read_it(self):
