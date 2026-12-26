@@ -34,6 +34,7 @@ import tempfile
 import types
 import unicodedata
 import zlib
+from dataclasses import dataclass
 from urllib.parse import quote
 
 CACHE = pathlib.Path(os.environ.get("VERIFY_RUI_CACHE", pathlib.Path.home() / ".cache/verify-rui"))
@@ -2741,6 +2742,10 @@ class FrameFailure(Exception):
     pass
 
 
+class FrameRunFailed(SystemExit):
+    pass
+
+
 def frame_command(result, description):
     if result.returncode:
         raise FrameFailure(f"{description}: {(result.stderr or result.stdout).strip()}")
@@ -4073,12 +4078,11 @@ def frame_state(args, run, build, out, state, records, *, capture, shot_clock=No
             try:
                 upgrade_scope.close()
             except (Exception, SystemExit) as error:
-                failed = True
                 for record in records[first_record:]:
                     record.update(ok=False, status="failed", reason=record["reason"] or str(error))
                 print(f"verify-rui: {state['name']}: upgrade disposal failed: {error}", file=sys.stderr)
                 frames_index(out, records, False)
-                raise SystemExit(1)
+                raise FrameRunFailed(1)
             finally:
                 run = parent_run
                 if capture and timing:
@@ -4437,7 +4441,7 @@ def run_frames(args):
         return frames_in_parallel(args, scenario, selected, jobs)
     out, _ = frames_output(args, scenario)
     records, evidence = [], {}
-    failed = False
+    capture_failed = run_failed = False
     for state in scenario["states"]:
         if state["name"] not in selected:
             continue
@@ -4449,10 +4453,15 @@ def run_frames(args):
                     if shot_clock is not None:
                         shot_clock.ordinal = sum(sum(1 for _ in cast_entries(earlier.get("cast", [])))
                                                  for earlier in chain[:position])
-                    failed = frame_state(args, run, build, out, member, records, capture=member is state,
-                                         shot_clock=shot_clock) or failed
+                    capture = member is state
+                    state_failed = frame_state(args, run, build, out, member, records, capture=capture,
+                                               shot_clock=shot_clock)
+                    if capture:
+                        capture_failed = capture_failed or state_failed
+                    else:
+                        run_failed = run_failed or state_failed
                 evidence[state["name"]] = run.evidence / "frames-pty" / state["name"]
-            failed = failed or run.cleanup_failed
+            run_failed = run_failed or run.cleanup_failed
         except ValueError as error:
             die(str(error))
         frames_index(out, records, False)
@@ -4472,12 +4481,12 @@ def run_frames(args):
                                                 state.get("theme", "night"), out / (stem + ".recording"), jobs)
                         movies.append((record, concat, out / (stem + ".gif")))
                     except Exception as error:
-                        failed = True
+                        capture_failed = True
                         record.update(ok=False, status="failed", reason=record["reason"] or f"recording replay failed: {error}")
                         print(f"verify-rui: {record['name']}: recording replay failed: {error}", file=sys.stderr)
         result = subprocess.run(["node", str(HERE.with_name("frames_png.js")), str(jobs_path)], capture_output=True, text=True)
         if result.returncode:
-            failed = True
+            run_failed = True
             print("verify-rui: PNG rendering failed: " + " ".join(result.stderr.strip().splitlines()), file=sys.stderr)
         for record in records:
             png = f"{record['name']}@{record['size']}.png"
@@ -4492,12 +4501,14 @@ def run_frames(args):
                 if mp4:
                     record["files"]["mp4"] = mp4.name
             except Exception as error:
-                failed = True
+                capture_failed = True
                 record.update(ok=False, status="failed", reason=record["reason"] or f"recording encoding failed: {error}")
                 print(f"verify-rui: {record['name']}: recording encoding failed: {error}", file=sys.stderr)
     frames_index(out, records, not args.no_png)
     print(out)
-    if failed:
+    if run_failed:
+        raise FrameRunFailed(1)
+    if capture_failed:
         raise SystemExit(1)
 
 
@@ -4632,23 +4643,45 @@ def cmd_frames(args):
         raise SystemExit(1)
 
 
+@dataclass(frozen=True)
+class ShotFailures:
+    run: bool
+    states: frozenset[str]
+
+    def __bool__(self):
+        return self.run or bool(self.states)
+
+
+def failed_states(records):
+    return frozenset(r["name"] for r in records if not r["ok"])
+
+
+def shot_failures(records, *, failed=False, run_failed=False, baseline_failures=()):
+    states = failed_states(records).union(baseline_failures)
+    return ShotFailures(run_failed or (failed and not states), states)
+
+
 def read_shots(path):
     groups = capture_groups(json.loads((path / "shots.json").read_text()))
     records = [single_capture(key, rows) for key, rows in groups.items()]
     meta_path = path / "shots-meta.json"
     if not meta_path.exists():
-        return records, {}, False
+        return records, {}, shot_failures(records)
     meta = json.loads(meta_path.read_text())
-    if not isinstance(meta, dict) or not isinstance(meta.get("failed", False), bool):
+    if not isinstance(meta, dict) or not meta:
         raise ValueError(f"invalid shots metadata: {meta_path}")
-    provenance = {key: value for key, value in meta.items() if key != "failed"}
-    if not provenance and "failed" in meta:
-        return records, {}, meta["failed"]
-    if (provenance.keys() != {"build", "tree", "recipe_sha256"}
-            or not all(isinstance(value, str) and value for value in provenance.values())
-            or not re.fullmatch(r"[0-9a-f]{64}", provenance["recipe_sha256"])):
+    status = {key: meta.pop(key) for key in ("failed", "run_failed", "baseline_failures") if key in meta}
+    if (not isinstance(status.get("failed", False), bool)
+            or not isinstance(status.get("run_failed", False), bool)
+            or not isinstance(status.get("baseline_failures", []), list)
+            or not all(isinstance(name, str) and name for name in status.get("baseline_failures", []))
+            or (status.keys() - {"failed"} and not status.get("failed"))):
+        raise ValueError(f"invalid shots metadata: {meta_path}")
+    if meta and (meta.keys() != {"build", "tree", "recipe_sha256"}
+                 or not all(isinstance(value, str) and value for value in meta.values())
+                 or not re.fullmatch(r"[0-9a-f]{64}", meta["recipe_sha256"])):
         raise ValueError(f"invalid shots provenance: {meta_path}")
-    return records, provenance, meta.get("failed", False)
+    return records, meta, shot_failures(records, **status)
 
 
 def copy_shot_files(records, source, target, prefix="", *, build=None):
@@ -4666,9 +4699,10 @@ def copy_shot_files(records, source, target, prefix="", *, build=None):
 
 
 def shots_diff(out, records, baseline, selected=None):
-    previous, provenance, _ = read_shots(baseline)
+    previous, provenance, failures = read_shots(baseline)
     if selected is not None:
         previous = [record for record in previous if record["name"] in selected]
+        failures = ShotFailures(failures.run, failures.states & selected)
     previous = copy_shot_files(previous, baseline, out, "baseline", build=provenance.get("build"))
     old = {(r["name"], r["size"]): r for r in previous}
     new = {(r["name"], r["size"]): r for r in records}
@@ -4693,7 +4727,26 @@ def shots_diff(out, records, baseline, selected=None):
     pairs.sort(key=lambda pair: (pair["label"] != "failed", pair["name"], pair["size"]))
     (out / "diff.json").write_text(json.dumps(diff, indent=2) + "\n")
     render_paired_frames(out, pairs)
-    return bool(diff["failed"])
+    if failures.run:
+        print(f"verify-rui: baseline run failed: {baseline}", file=sys.stderr)
+    return failures
+
+
+def finish_shots(out, records, provenance, failures, baseline, selected=None):
+    (out / "shots.json").write_text(json.dumps(records, indent=2) + "\n")
+    if baseline:
+        failures = [*failures, shots_diff(out, records, pathlib.Path(baseline).resolve(), selected)]
+    run_failed = any(f.run for f in failures)
+    states = set().union(*(f.states for f in failures))
+    meta = {**provenance, "failed": any(failures)}
+    if run_failed and states:
+        meta["run_failed"] = True
+    if inherited := states - failed_states(records):
+        meta["baseline_failures"] = sorted(inherited)
+    (out / "shots-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(out)
+    if meta["failed"]:
+        raise SystemExit(1)
 
 
 def shots_output(path):
@@ -4733,7 +4786,7 @@ def cmd_shots(args):
             for state in states:
                 state["record"] = False
         out = shots_output(args.out)
-        failed = False
+        failed = run_failed = False
         with tempfile.TemporaryDirectory(prefix="verify-rui-shots-") as temporary:
             recipe = pathlib.Path(temporary) / "frames.json"
             recipe.write_text(json.dumps(scenario_snapshot(scenario)))
@@ -4748,6 +4801,7 @@ def cmd_shots(args):
                         if error.code != 1:
                             raise
                         failed = True
+                        run_failed = isinstance(error, FrameRunFailed)
                 frames = json.loads((out / "frames.json").read_text())
             else:
                 frames = []
@@ -4755,15 +4809,9 @@ def cmd_shots(args):
         records = [{"name": r["name"], "size": r["size"], "ok": r["ok"],
                     "reason": r["reason"], "fingerprint": r.get("cells_sha256"), "files": r["files"]}
                    for r in frames]
-        (out / "shots.json").write_text(json.dumps(records, indent=2) + "\n")
-        if args.baseline:
-            scope = selected if args.only or args.shard else None
-            failed = shots_diff(out, records, pathlib.Path(args.baseline).resolve(), scope) or failed
-        failed = failed or any(not r["ok"] for r in records)
-        (out / "shots-meta.json").write_text(json.dumps({**metadata, "failed": failed}, indent=2) + "\n")
-        print(out)
-        if failed:
-            raise SystemExit(1)
+        scope = selected if args.only or args.shard else None
+        failures = shot_failures(records, failed=failed, run_failed=run_failed)
+        finish_shots(out, records, metadata, [failures], args.baseline, scope)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         die(f"cannot capture shots: {error}")
 
@@ -4772,16 +4820,14 @@ def cmd_shots_merge(args):
     try:
         inputs = []
         metadata = None
-        failed = False
         seen = set()
         for directory in args.directories:
             source = pathlib.Path(directory).resolve()
-            records, provenance, shard_failed = read_shots(source)
+            records, provenance, shard_failures = read_shots(source)
             if metadata is not None and metadata != provenance:
                 raise ValueError("shots inputs have different or missing build provenance")
             metadata = provenance
-            failed = failed or shard_failed
-            inputs.append((source, records))
+            inputs.append((source, records, shard_failures))
             for record in records:
                 key = (record["name"], record["size"])
                 if key in seen:
@@ -4789,19 +4835,12 @@ def cmd_shots_merge(args):
                 seen.add(key)
         out = shots_output(args.out)
         records = []
-        for source, shard in inputs:
+        for source, shard, _ in inputs:
             records.extend(copy_shot_files(shard, source, out, build=metadata.get("build")))
         records.sort(key=lambda r: (r["name"], r["size"]))
-        (out / "shots.json").write_text(json.dumps(records, indent=2) + "\n")
-        if args.baseline:
-            failed = shots_diff(out, records, pathlib.Path(args.baseline).resolve()) or failed
-        else:
+        if not args.baseline:
             frames_index(out, [{**r, "status": "ok" if r["ok"] else "failed", "note": ""} for r in records], True)
-        failed = failed or any(not r["ok"] for r in records)
-        (out / "shots-meta.json").write_text(json.dumps({**metadata, "failed": failed}, indent=2) + "\n")
-        print(out)
-        if failed:
-            raise SystemExit(1)
+        finish_shots(out, records, metadata, [failures for _, _, failures in inputs], args.baseline)
     except (OSError, ValueError, TypeError, KeyError) as error:
         die(f"cannot merge shots: {error}")
 

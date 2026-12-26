@@ -285,9 +285,12 @@ class ShotsTest(unittest.TestCase):
                 head = self.check_shots(root / 'candidate', 'shots', 'head', *options, failed=False)
                 self.assertEqual((head['build'], head['tree']), ('head', 'tree-head'))
                 self.assertEqual(len(head['recipe_sha256']), 64)
-                for case in ('healthy', 'capture', 'run', 'empty'):
+                for case in ('healthy', 'capture', 'legacy', 'run', 'empty'):
                     baseline = root / case
-                    self.check_shots(baseline, 'shots', case, *options, failed=case != 'healthy')
+                    if case == 'legacy':
+                        write_shots(baseline, [shot('screen', 'old', False)])
+                    else:
+                        self.check_shots(baseline, 'shots', case, *options, failed=case != 'healthy')
                     for command in (['shots', 'head', *options], ['shots-merge', root / 'candidate']):
                         with self.subTest(case=case, command=command[0]):
                             out = root / (case + '-' + command[0])
@@ -295,11 +298,12 @@ class ShotsTest(unittest.TestCase):
                             for field in ('build', 'tree', 'recipe_sha256'):
                                 self.assertEqual(meta[field], head[field])
                             diff = json.loads((out / 'diff.json').read_text())
-                            self.assertEqual(len(diff['failed']), int(case == 'capture'))
+                            self.assertEqual(len(diff['failed']), int(case in ('capture', 'legacy')))
                             self.assertEqual(len(diff['new']), int(case == 'empty'))
                             self.assertEqual(diff['same_count'], int(case in ('healthy', 'run')))
                             if case != 'empty':
-                                self.assertEqual((out / 'baseline/screen.html').read_text(), case)
+                                self.assertEqual((out / 'baseline/screen.html').read_text(),
+                                                 'screen' if case == 'legacy' else case)
 
     def test_run_failure_survives_merge_with_successful_or_empty_captures(self):
         scenario = json.loads(SCRIPT.with_name('frames.json').read_text())
