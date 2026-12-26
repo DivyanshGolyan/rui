@@ -493,7 +493,7 @@ pub const HostSeen = struct {
 
 pub const Click = union(enum) {
     mark: struct { reference: Reference, range: bool },
-    bulk: Action,
+    bulk: Multi.Operation,
     restore: Reference,
     open: Reference,
     fold: Fold,
@@ -1910,16 +1910,6 @@ fn pruneMarks(gpa: Allocator, state: *const State, which: union(enum) { unlisted
     for (removed.items) |ref| state.multi.remove(ref);
 }
 
-fn beginBulk(gpa: Allocator, state: *State, action: Action, effects: *Effects) !void {
-    const operation: Multi.Operation = switch (action) {
-        .bulk_archive => .archive,
-        .bulk_pin => if (state.allPinned()) .unpin else .pin,
-        .bulk_stop => .stop,
-        else => unreachable,
-    };
-    try runBatch(gpa, state, operation, null, null, effects);
-}
-
 fn batchBlock(state: *const State, batch: *const Multi.Batch) ?ArchiveBlock {
     for (batch.targets.items) |target| {
         if (batch.retrying and !target.retry) continue;
@@ -2303,10 +2293,10 @@ pub const State = struct {
         return self.multi.marked.count() != 0 and self.markable();
     }
 
-    pub fn allPinned(self: *const State) bool {
+    fn pinOperation(self: *const State) Multi.Operation {
         var refs = self.multi.marked.keyIterator();
-        while (refs.next()) |ref| if (!(self.selectionMember(ref.*) orelse return false).pinned) return false;
-        return self.hasMarks();
+        while (refs.next()) |ref| if (!(self.selectionMember(ref.*) orelse return .pin).pinned) return .pin;
+        return if (self.hasMarks()) .unpin else .pin;
     }
 
     pub const Options = struct {
@@ -3100,7 +3090,13 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.started(.engaged);
             endCarry(gpa, state);
             switch (input.target) {
-                .bulk => |action| if (state.hasMarks()) try beginBulk(gpa, state, action, &effects),
+                .bulk => |operation| if (state.hasMarks()) {
+                    const current = switch (operation) {
+                        .pin, .unpin => operation == state.pinOperation(),
+                        .archive, .stop => true,
+                    };
+                    if (current) try runBatch(gpa, state, operation, null, null, &effects);
+                },
                 .mark => |choice| try markRow(gpa, state, choice.reference, choice.range, state.cursor.selected),
                 .restore => |reference| if (std.meta.eql(restoreTarget(state), @as(?Reference, reference))) restoreSession(state, reference, &effects),
                 .open => |reference| {
@@ -4704,7 +4700,15 @@ fn listInput(gpa: Allocator, state: *State, delivery: InputDelivery, effects: *E
             .restore => if (delivery.list_origin) {
                 if (restoreTarget(state)) |ref| restoreSession(state, ref, effects);
             },
-            .bulk_archive, .bulk_pin, .bulk_stop => if (delivery.list_origin and state.hasMarks()) try beginBulk(gpa, state, action, effects),
+            .bulk_archive, .bulk_pin, .bulk_stop => if (delivery.list_origin and state.hasMarks()) {
+                const operation: Multi.Operation = switch (action) {
+                    .bulk_archive => .archive,
+                    .bulk_pin => state.pinOperation(),
+                    .bulk_stop => .stop,
+                    else => unreachable,
+                };
+                try runBatch(gpa, state, operation, null, null, effects);
+            },
             .select_previous, .select_next => {
                 const before = state.cursor.selected;
                 select(state, if (action == .select_previous) .previous else .next);
@@ -5907,13 +5911,14 @@ pub fn selectionControls(arena: Allocator, state: *const State, width: u16, caps
         const region = try button.put(&built, at, worded, false, .{ .restore = ref });
         return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, &.{region}) };
     }
-    const pin: []const u8 = if (state.allPinned()) "Unpin" else "Pin";
+    const operation = state.pinOperation();
+    const pin: []const u8 = if (operation == .unpin) "Unpin" else "Pin";
     const buttons = [_]Button{
         .{ .icon = "A", .word = "Archive", .room = "Archive".len },
         .{ .icon = "P", .word = pin, .room = pin.len },
         .{ .icon = "X", .word = "Stop", .room = "Stop".len },
     };
-    const actions = [_]Action{ .bulk_archive, .bulk_pin, .bulk_stop };
+    const operations = [_]Multi.Operation{ .archive, operation, .stop };
     var regions: [buttons.len]Region = undefined;
     const words = buttons[0].cells(true) + buttons[1].cells(true) + buttons[2].cells(true);
     const worded = width >= words + 2;
@@ -5921,9 +5926,9 @@ pub fn selectionControls(arena: Allocator, state: *const State, width: u16, caps
     const gap: usize = @min(3, (width -| cells) / 2);
     var at: usize = @min(text_column, width -| (cells + gap * 2));
     var count: usize = 0;
-    for (buttons, actions) |button, action| {
+    for (buttons, operations) |button, op| {
         if (at >= width) break;
-        regions[count] = try button.put(&built, at, worded, false, .{ .bulk = action });
+        regions[count] = try button.put(&built, at, worded, false, .{ .bulk = op });
         count += 1;
         at += button.cells(worded) + gap;
     }
@@ -15012,7 +15017,7 @@ test "multi-select mixed pin skips pinned rows and a rejected request keeps only
     var state = try opened(&rows);
     defer testRelease(&state);
     for (rows) |row| _ = try step(&state, .{ .clicked = .{ .target = .{ .mark = .{ .reference = row.reference, .range = false } } } });
-    try std.testing.expect(!state.allPinned());
+    try std.testing.expectEqual(.pin, state.pinOperation());
     const first = (try press(&state, .bulk_pin)).slice()[0].pin;
     try std.testing.expect(first.pinned and !std.meta.eql(first.reference, rows[0].reference));
     const next = try step(&state, .{ .pin = .{ .request = first, .outcome = .{ .failed = "denied" } } });
@@ -15050,7 +15055,7 @@ test "archive scope follows marked roots and folded visual ancestry across keys 
         if (via != .unmarked) _ = try press(&state, .toggle_row);
         var effects = switch (via) {
             .key => try press(&state, .bulk_archive),
-            .footer => try step(&state, .{ .clicked = .{ .target = .{ .bulk = .bulk_archive } } }),
+            .footer => try step(&state, .{ .clicked = .{ .target = .{ .bulk = .archive } } }),
             .marked, .unmarked => blk: {
                 try holdRow(&state, root.reference, .archived);
                 break :blk try dropOn(&state, .archived);
@@ -15320,7 +15325,7 @@ test "multi-select all pinned shows Unpin and compact controls retain distinct h
     state.cursor.selected = .{ .session = root.reference };
     _ = try press(&state, .collapse_tree);
     _ = try press(&state, .toggle_row);
-    try std.testing.expect(state.allPinned());
+    try std.testing.expectEqual(.unpin, state.pinOperation());
     for (0..48) |width| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -15329,7 +15334,7 @@ test "multi-select all pinned shows Unpin and compact controls retain distinct h
         var last: u16 = 0;
         for (line.regions, 0..) |region, i| {
             try std.testing.expect(region.start >= last and region.end <= width and region.start < region.end);
-            try std.testing.expectEqual(([_]Action{ .bulk_archive, .bulk_pin, .bulk_stop })[i], region.target.bulk);
+            try std.testing.expectEqual(([_]Multi.Operation{ .archive, .unpin, .stop })[i], region.target.bulk);
             last = region.end;
         }
         if (width >= 24) {
