@@ -216,8 +216,12 @@ pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool,
 }
 
 pub fn pickCore(allocator: std.mem.Allocator, lane: *Lane, capacity: action_domain.Capacity) !?action_domain.CoreWork {
-    try surveyStale(allocator, lane.host, false, capacity);
-    return (try borrowedRun(allocator, lane, .{ .pick_core = capacity })).core_pick;
+    while (true) {
+        try surveyStale(allocator, lane.host, false, capacity);
+        const left = lane.ready.leftOut().count();
+        if (try (try borrowedRun(allocator, lane, .{ .pick_core = capacity })).core_pick) |work| return work;
+        if (lane.ready.leftOut().count() == left) return null;
+    }
 }
 
 pub fn coreWrite(allocator: std.mem.Allocator, lane: *Lane, faults: Faults, input: @FieldType(Unit.CoreWrite, "input")) !void {
