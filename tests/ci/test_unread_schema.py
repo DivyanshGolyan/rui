@@ -34,13 +34,14 @@ class UnreadSchemaTest(unittest.TestCase):
             ('UPDATE t SET k=n', {'u.n'}),
             ('UPDATE t AS x SET n=x.n+1', {'t.n', 'u.n'}),
             ('UPDATE t SET n=n+(SELECT 1)', {'t.n', 'u.n'}),
-            ('UPDATE t SET n=(SELECT max(n) FROM t)', {'u.n'}),
+            ('UPDATE t SET n=(SELECT max(n) FROM t)', {'t.n', 'u.n'}),
             ('WITH v(k) AS (SELECT 1) UPDATE t SET n=t.n+1 WHERE id=(SELECT k FROM v)', {'t.n', 'u.n'}),
             ('WITH v(k) AS (SELECT 1) UPDATE t SET n=n+1 WHERE id=(SELECT k FROM v)', {'t.n', 'u.n'}),
             ('WITH v(k) AS (SELECT n FROM u) UPDATE t AS x SET n=x.n+1 WHERE id=(SELECT k FROM v)', {'t.n'}),
             ('UPDATE t SET n=n+(SELECT 1 FROM u WHERE u.n=2),k=k+1 WHERE id=1', {'t.n'}),
             ('INSERT INTO t AS x(id,n) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET n=x.n+excluded.n', {'t.n', 'u.n'}),
             ('UPDATE t SET k=1 WHERE n=2', {'u.n'}),
+            ('UPDATE  t SET n=t.n+1 WHERE n=2', {'t.n', 'u.n'}),
             ('SELECT t.id FROM t JOIN u ON t.n=u.n', set()),
             ('SELECT id FROM t WHERE k=?1 ORDER BY n', {'u.n'}),
         ):
@@ -48,8 +49,9 @@ class UnreadSchemaTest(unittest.TestCase):
                 self.assertEqual(set(findings(ddl, (*reads, sql))), unread)
 
     def test_using_is_refused_because_sqlite_does_not_report_its_reads(self):
-        with self.assertRaisesRegex(SystemExit, 'Join with ON'):
-            findings(DDL, ('SELECT 1 FROM turn JOIN log USING(updated_at)',))
+        for join in ('JOIN log USING(updated_at)', 'JOIN log using (updated_at)', 'NATURAL JOIN log'):
+            with self.subTest(join), self.assertRaisesRegex(SystemExit, 'Join with ON'):
+                findings(DDL, (f'SELECT 1 FROM turn {join}',))
         self.assertEqual(findings(DDL, SHIPPED, untested=('SELECT 1 FROM turn JOIN log USING(updated_at)',)), findings(DDL, SHIPPED))
 
     def test_message_names_the_column_and_fix_and_a_stale_entry_fails(self):
