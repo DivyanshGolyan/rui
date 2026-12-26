@@ -15,7 +15,7 @@ SQL = re.compile(r"\bSELECT\b.*\bFROM\b|\bUPDATE\b.*\bSET\b|\bINSERT INTO\b|\bDE
 NOT_READ = re.compile(r"'(?:[^']|'')*'|\bAS\s+\w+", re.IGNORECASE)
 ALIAS = re.compile(r"\b(?:from|join)\s+\S+\s+(?=(?:as\s+)?(\w+))")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)^\s*\2$", re.DOTALL | re.MULTILINE)
-SHELL = re.compile(r'""".*?"""|(?:"(?:[^"\\]|\\.)*"\s*)+|\'[^\']*\'', re.DOTALL)
+SHELL = re.compile(r'""".*?"""|"(?:[^"\\]|\\.)*"(?:[ \t]*\n\s*"(?:[^"\\]|\\.)*")*|\'[^\']*\'', re.DOTALL)
 
 
 def current_tables(catalog):
@@ -63,7 +63,7 @@ def shell_strings(source):
     for match in HEREDOC.finditer(code):
         yield from ((code.count("\n", 0, match.start(3)) + 1, sql) for sql in match[3].split(";"))
     for match in SHELL.finditer(code):
-        yield code.count("\n", 0, match.start()) + 1, re.sub(r'"\s*"', "", match[0])
+        yield code.count("\n", 0, match.start()) + 1, re.sub(r'"\s*"', "", match[0]).strip("\"'")
 
 
 def reads(sql, tables, columns, gone):
