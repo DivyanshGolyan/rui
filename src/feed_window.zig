@@ -40,7 +40,7 @@ pub const Key = struct {
         return .{ .position = key.position, .ordinal = key.ordinal };
     }
 };
-pub const MessageCopy = struct { key: Key, tiles: bool, selection_revision: u64 = 0 };
+pub const MessageCopy = struct { key: Key, tiles: bool, code_line: ?u64 = null, selection_revision: u64 = 0 };
 pub const Point = struct { key: Key, offset: usize };
 pub const MessageTarget = struct { offset: usize, target: View.Collapsed };
 pub fn markTargets(document: anytype, written: []const View.Collapsed, targets: []MessageTarget) []const MessageTarget {

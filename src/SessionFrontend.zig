@@ -6081,7 +6081,7 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
         .no_code => .quiet("No code block"),
         .clipboard => |range| {
             try self.app_hooks.copy(self.app_hooks.context, self.files.scratch, range.start, range.length);
-            if (self.job.request.read.messageCopy()) |message| self.app_content.copiedMessage(message.key, self.init.io);
+            if (self.job.request.read.messageCopy()) |message| self.app_content.copiedMessage(message, self.init.io);
             self.notice.update(.withdraw);
             self.notice.update(.{ .copied = .{ .now_ms = self.nowMs(), .answers = answers } });
             return;

@@ -78,6 +78,7 @@ retry_press: ?struct { cell: Cell, offer: u64 } = null,
 screen_origin: Origin = .{},
 tile_press: ?struct { cell: Cell, opened: Opened } = null,
 reveal: Reveal.State = .{},
+copied_code: ?struct { target: CodeTarget, until_ms: u64 } = null,
 landing: ?struct { key: resident.Key, draft_revision: u64 } = null,
 drawn: Drawn = .{},
 tile_images: TileImages = .{},
@@ -140,6 +141,7 @@ const Drawn = struct {
     messages: []const Hover.Rect = &.{},
     links: []const LinkRegion = &.{},
     errors: []const ErrorRegion = &.{},
+    code: []const CodeRegion = &.{},
     retry_regions: []const RetryRegion = &.{},
     reveal: ?Revealed = null,
     actions: []const ActionRegion = &.{},
@@ -156,7 +158,12 @@ const ActionRegion = struct {
 const ActionClick = struct { action: Action, rect: Hover.Rect, frame: QuoteFrame, anchor: Feed.Anchor };
 const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
 const ErrorRegion = struct { rect: Hover.Rect, key: resident.Key, copy: View.ErrorCopy, focused: bool };
-const ErrorClick = struct { region: ErrorRegion, frame: QuoteFrame, anchor: Feed.Anchor };
+const CodeTarget = struct { key: resident.Key, line: u64 };
+const CodeRegion = struct { rect: Hover.Rect, target: CodeTarget };
+
+fn RegionClick(comptime Region: type) type {
+    return struct { region: Region, frame: QuoteFrame, anchor: Feed.Anchor };
+}
 const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
 const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
 
@@ -414,7 +421,8 @@ const Hit = union(enum) {
     tile: Opened,
     retry: u64,
     web: resident.Point,
-    error_copy: ErrorClick,
+    error_copy: RegionClick(ErrorRegion),
+    code_copy: RegionClick(CodeRegion),
     copy: resident.Key,
     peer,
     action: ActionClick,
@@ -450,6 +458,9 @@ fn hitAt(self: *const Self, value: vaxis.Mouse) ?Hit {
         return .{ .error_copy = .{ .region = region, .frame = self.drawn.quote, .anchor = self.drawn.anchor } };
     };
     if (retry != null) return null;
+    if (handler.on_copy != null) if (regionAt(self.drawn.code, at)) |region| {
+        return .{ .code_copy = .{ .region = region, .frame = self.drawn.quote, .anchor = self.drawn.anchor } };
+    };
     if (handler.on_external != null) if (regionAt(self.drawn.links, at)) |link| return .{ .web = link.point };
     if (self.drawn.reveal) |shown| if (shown.mark) |mark| if (mark.contains(value.col, value.row)) return .{ .copy = shown.key };
     if (handler.on_open != null and regionAt(self.drawn.peers, at) != null) return .peer;
@@ -1028,7 +1039,8 @@ fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Sel
 
 const ClickTarget = union(enum) {
     elsewhere,
-    error_copy: ErrorClick,
+    error_copy: RegionClick(ErrorRegion),
+    code_copy: RegionClick(CodeRegion),
     copy: resident.Key,
     message: @FieldType(Reveal.Event, "message"),
     peer: [@import("session_id.zig").bytes]u8,
@@ -1047,6 +1059,7 @@ fn clickTarget(self: *const Self, at: Cell, spot: Spot, hit: ?Hit) ClickTarget {
             if (self.resolved(spot)) |cell| if (selecting.opens(&self.window.document, cell)) |peer| return .{ .peer = peer[0..@import("session_id.zig").bytes].* };
         },
         .error_copy => |click| return .{ .error_copy = click },
+        .code_copy => |click| return .{ .code_copy = click },
         .action => |action| return .{ .action = action },
         else => {},
     };
@@ -1065,6 +1078,12 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell
         if (plain) if (handler.on_error_copy) |copy| try copy(handler.userdata, ctx, target.error_copy.region.copy);
         return;
     }
+    if (target == .code_copy) {
+        self.reveal.interrupt();
+        const code = target.code_copy.region.target;
+        if (plain) try self.requestCopy(ctx, code.key, code.line);
+        return;
+    }
     const reveal: Reveal.Event = switch (target) {
         .message => |m| .{ .message = .{ .key = m.key, .copyable = m.copyable and plain } },
         .copy => |key| .{ .copy = key },
@@ -1076,7 +1095,7 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell
         self.anchor.show(self.laidEntries(), self.drawn.height, spot.start.key, .{ .click = self.laidVisible() }, self.window.edges());
     }
     switch (target) {
-        .error_copy => unreachable,
+        .error_copy, .code_copy => unreachable,
         .copy, .elsewhere => {},
         .message, .select => if (handler.on_focus) |focus| try focus(handler.userdata, ctx),
         .peer => |peer| if (handler.on_open) |open| try open(handler.userdata, ctx, &peer),
@@ -1141,7 +1160,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     try self.drawnTiles(measured, ctx, &surface);
     try self.drawnLinks(ctx.arena, surface);
     try self.drawnRetry(ctx.arena, surface);
-    try self.drawHover(ctx, surface, pin_caret);
+    try self.drawHover(ctx, surface, win, pin_caret);
     if (self.selection) |*held| {
         if (held.cancelled()) return surface;
         const anchor = self.resolved(held.anchor) orelse {
@@ -1194,6 +1213,10 @@ pub fn select(self: *Self, at: Window.Spot) void {
 
 pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     _ = try self.revealEvent(ctx, .tick, now_ms);
+    if (self.copied_code) |done| if (now_ms >= done.until_ms) {
+        self.copied_code = null;
+        ctx.redraw = true;
+    };
 }
 
 pub fn advanceDrag(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
@@ -1207,9 +1230,24 @@ fn nowMs(io: std.Io) u64 {
     return @intCast(@max(std.Io.Clock.awake.now(io).toMilliseconds(), 0));
 }
 
-pub fn copiedMessage(self: *Self, key: resident.Key, io: std.Io) void {
+pub fn copiedMessage(self: *Self, message: resident.MessageCopy, io: std.Io) void {
+    if (message.code_line) |line| {
+        self.copied_code = .{ .target = .{ .key = message.key, .line = line }, .until_ms = nowMs(io) +| @import("message_reveal.zig").copied_ms };
+        return;
+    }
     const revealed_key = self.reveal.revealed() orelse return;
-    if (std.meta.eql(revealed_key, key)) self.reveal = Reveal.update(self.reveal, .{ .copy = key }, nowMs(io)).state;
+    if (std.meta.eql(revealed_key, message.key)) self.reveal = Reveal.update(self.reveal, .{ .copy = message.key }, nowMs(io)).state;
+}
+
+fn requestCopy(self: *Self, ctx: *vxfw.EventContext, key: resident.Key, code_line: ?u64) !void {
+    const handler = self.handler orelse return;
+    const copy = handler.on_copy orelse return;
+    const said = self.window.said(key) orelse return;
+    if (code_line == null) {
+        if (!said.copyable) return;
+        self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = key } }, 0).state;
+    }
+    try copy(handler.userdata, ctx, .{ .key = key, .code_line = code_line, .selection_revision = self.selection_revision, .tiles = said.tiled and self.props.caps.placesImages() });
 }
 
 fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now_ms: u64) !bool {
@@ -1219,16 +1257,16 @@ fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now
         .none => self.reveal = step.state,
         .copy => |key| {
             self.reveal.interrupt();
-            const said = self.window.said(key) orelse return true;
-            if (!said.copyable) return true;
-            const handler = self.handler orelse return true;
-            const copy = handler.on_copy orelse return true;
-            self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = key } }, now_ms).state;
-            try copy(handler.userdata, ctx, .{ .key = key, .selection_revision = self.selection_revision, .tiles = said.tiled and self.props.caps.placesImages() });
+            try self.requestCopy(ctx, key, null);
         },
     }
     if (!std.meta.eql(before.mark, self.reveal.mark)) ctx.redraw = true;
     return step.effect == .copy;
+}
+
+fn copyMark(self: *const Self, done: bool) []const u8 {
+    if (done) return if (self.look.unicode) "✓" else "sent";
+    return if (self.look.unicode) "⧉" else "copy";
 }
 
 fn drawReveal(self: *const Self, arena: std.mem.Allocator, win: vaxis.Window, tail_gap: bool) !?Revealed {
@@ -1237,7 +1275,7 @@ fn drawReveal(self: *const Self, arena: std.mem.Allocator, win: vaxis.Window, ta
     const index = self.window.indexOf(key).?;
     const row = self.gapBelow(key, tail_gap and index + 1 == self.window.count) orelse return null;
     const time: []const u8 = if (said.time) |value| try arena.dupe(u8, &value) else "";
-    const mark: []const u8 = if (!said.copyable) "" else if (self.reveal.done()) (if (self.look.unicode) "✓" else "sent") else (if (self.look.unicode) "⧉" else "copy");
+    const mark = if (said.copyable) self.copyMark(self.reveal.done()) else "";
     const space: []const u8 = if (time.len != 0 and mark.len != 0) "  " else "";
     const mark_cells: u16 = @intCast(display_text.width(mark, .{ .viewport = self.look.method }));
     const cells: u16 = @intCast(time.len + space.len + mark_cells);
@@ -1335,7 +1373,29 @@ pub fn labelsError(self: *const Self) bool {
     return self.copySelected(at.key) and self.window.errorAt(.{ .key = at.key, .offset = 0 }) != null;
 }
 
-fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_caret: ?u16) !void {
+fn drawCodeCopy(self: *const Self, win: vaxis.Window, row: usize, index: usize, position: viewport.Position) ?CodeRegion {
+    const entry = self.window.entries[index];
+    if (!entry.has_source) return null;
+    const header = self.window.document.codeHeader(position.offset) orelse return null;
+    const target: CodeTarget = .{ .key = entry.key, .line = header.line orelse return null };
+    const content = self.window.contentBand(index, position.offset, self.layout(), self.presentation()) orelse return null;
+    const text = content.box.text;
+    const width = PendingText.CodeHeader.action_cells;
+    if (position.row != content.top or text.width < width) return null;
+    const end = text.x + text.width;
+    const rect: Hover.Rect = .{ .row = @intCast(row), .col = end - width, .width = width };
+    const done = if (self.copied_code) |copied| std.meta.eql(copied.target, target) else false;
+    const mark = self.copyMark(done);
+    const cells: u16 = @intCast(display_text.width(mark, .{ .viewport = self.look.method }));
+    const col = end - 1 - cells;
+    var ink = win.readCell(col, @intCast(row)).?.style;
+    ink.fg = self.look.quiet.fg;
+    if (self.hover.contains(rect)) ink = Hover.underlined(ink);
+    _ = win.print(&.{.{ .text = mark, .style = ink }}, .{ .row_offset = @intCast(row), .col_offset = col, .wrap = .none });
+    return .{ .rect = rect, .target = target };
+}
+
+fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, win: vaxis.Window, pin_caret: ?u16) !void {
     const arena = ctx.arena;
     const handler = self.handler orelse return;
     const width = surface.size.width;
@@ -1344,12 +1404,16 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
     var peers: std.ArrayList(Hover.Rect) = .empty;
     var messages: std.ArrayList(Hover.Rect) = .empty;
     var errors: std.ArrayList(ErrorRegion) = .empty;
+    var code: std.ArrayList(CodeRegion) = .empty;
     var actions: std.ArrayList(ActionRegion) = .empty;
     var rows = self.window.rowsWith(self.drawn.visible, self.layout(), self.presentation());
     for (0..surface.size.height) |row| {
         const position = (rows.next() orelse break) orelse continue;
         const cells = surface.buffer[row * width ..][0..width];
         rows.recordPin(&self.drawn.pinned, row, position, cells);
+        if (handler.on_copy != null) if (self.drawCodeCopy(win, row, rows.index, position)) |region| {
+            try code.append(arena, region);
+        };
         const source = self.window.pointAt(position.offset);
         if (handler.on_error_copy != null) if (source) |point| {
             if (self.window.errorAt(point)) |copy| {
@@ -1386,6 +1450,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
         if (handler.on_open != null) try peer_hover.row(&self.window.document, cells, row, &self.hover, &peers, arena);
     }
     self.drawn.errors = errors.items;
+    self.drawn.code = code.items;
     self.drawn.actions = actions.items;
     if (handler.on_retry != null) for (self.drawn.retry_regions) |region| {
         if (region.padding) continue;
@@ -2987,7 +3052,7 @@ const CopyFixture = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.last = message;
         self.count += 1;
-        self.view.copiedMessage(message.key, ctx.io);
+        self.view.copiedMessage(message, ctx.io);
     }
 };
 
@@ -3145,9 +3210,9 @@ test "FeedView whole message source mark requests the original instead of displa
     const queued = capture.queued orelse return error.MissingMessageCopy;
     try std.testing.expectEqualDeep(window.entries[0].key, queued.key);
     try std.testing.expect(!view.reveal.done());
-    view.copiedMessage(.{ .position = 2 }, ctx.io);
+    view.copiedMessage(.{ .key = .{ .position = 2 }, .tiles = false }, ctx.io);
     try std.testing.expect(!view.reveal.done());
-    view.copiedMessage(queued.key, ctx.io);
+    view.copiedMessage(queued, ctx.io);
     try std.testing.expect(view.reveal.done());
 }
 
