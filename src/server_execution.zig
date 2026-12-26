@@ -9085,7 +9085,7 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     try std.testing.expect(!storage.isFenced());
 }
 
-test "a find_tools reload that runs out of heap saves nothing, and its asks fold into one more list once it runs" {
+test "a find_tools reload that runs out of heap stops dispatch and saves nothing, and its asks fold into one more list once the call runs again" {
     const testing = store_module.testing;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -9134,8 +9134,9 @@ test "a find_tools reload that runs out of heap saves nothing, and its asks fold
         run.shared.allocator = failing.allocator();
         const ran = runCoreCall(&run);
         run.shared.allocator = std.testing.allocator;
-        try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+        try std.testing.expect(!storage.isFenced());
         if (!failing.has_induced_failure) break try ran;
+        try std.testing.expect(!host.lifecycle.launchAllowed());
         if (ran) |_| return error.TestExpectedError else |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => {},
             else => return err,
@@ -9432,7 +9433,9 @@ fn runCoreCall(run: *Run) !void {
         unit.stop();
         unit.detach();
     }
-    try home.picked(&native, (try store_module.testing.pickHomeTool(unit)) orelse return error.MissingCoreCall);
+    try LaunchHost.survey(unit);
+    if (!unit.lane.ready.coreWorkReady()) return error.MissingCoreCall;
+    try std.testing.expect(try unit.submit(.{ .pick_core = .fromFree(1, true) }));
     while (!unit.idle() or unit.lane.ready.parked != null) {
         if (!unit.idle()) {
             while (!unit.advance()) unit.awaitForTesting();
