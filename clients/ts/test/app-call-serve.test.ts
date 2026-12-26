@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { appTool, recordDigest, serveAppTools, type AppTool, type ServeLink } from "../src/app-tools.ts";
+import { RuiRequestError, RuiUnavailableError } from "../src/errors.ts";
 import type { Line, LineHandler } from "../src/line.ts";
 import type { AppToolSpec } from "../src/sessions.ts";
 
@@ -403,3 +404,64 @@ test("a change before the claim reply rechecks the Action before starting the to
 		assert.equal(host.requests.filter((request) => request.kind === "app_call_result").length, runs);
 	}
 });
+
+for (const stage of ["claim", "arguments", "running tool"]) {
+	for (const outcome of ["resolved", "attempted", "refused", "disconnected"]) {
+		test(`a lost Action read during ${stage} waits for a definite outcome (${outcome})`, async (t) => {
+			const refusal = new RuiRequestError("action_unavailable", "action_not_found");
+			let reads = 0;
+			let retry: AbortSignal | undefined;
+			let reply: (() => void) | undefined;
+			let releaseArguments: (() => void) | undefined;
+			let finish: (() => void) | undefined;
+			const runs: AbortSignal[] = [];
+			const host = scripted({
+				calls: [firstCall],
+				intercept(path, signal) {
+					if (stage === "arguments" && path === "/v1/read-action-arguments") {
+						return new Promise((resolve) => { releaseArguments = () => resolve(Buffer.from("{}")); });
+					}
+					if (path !== "/v1/read-action") return;
+					if (++reads === 1) return Promise.reject(new RuiUnavailableError("lost read"));
+					retry = signal;
+					return new Promise((resolve, reject) => {
+						reply = () => {
+							if (outcome === "refused") return reject(refusal);
+							const state = outcome === "resolved" ? "resolved" : "attempted";
+							resolve(Buffer.from(JSON.stringify({ type: "action_read", state })));
+						};
+					});
+				},
+			});
+			const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run(_input, context) {
+				runs.push(context.signal);
+				return new Promise<string>((resolve) => { finish = () => resolve("ok"); });
+			} }]);
+			t.after(() => server.close());
+			const done = server.done.catch((error: unknown) => error);
+			await settle();
+			host.hello();
+			if (stage !== "claim") await settle();
+			host.changed(firstCall.session);
+			releaseArguments?.();
+			await settle();
+			const started = stage === "running tool";
+			assert.equal(runs.length, started ? 1 : 0, "a failed read cannot authorize execution");
+			await until(() => reply !== undefined || host.isClosed());
+			assert.ok(reply && retry);
+			if (outcome === "disconnected") host.closeLine();
+			assert.equal(retry.aborted, outcome === "disconnected");
+			reply();
+			await settle();
+			const active = outcome === "attempted";
+			assert.equal(runs.length, started || active ? 1 : 0);
+			if (started || active) assert.equal(runs[0]?.aborted, !active);
+			finish?.();
+			await settle();
+			assert.equal(host.requests.filter((request) => request.kind === "app_call_result").length, active ? 1 : 0);
+			assert.equal(host.isClosed(), outcome === "refused" || outcome === "disconnected");
+			server.close();
+			assert.equal(await done, outcome === "refused" ? refusal : undefined);
+		});
+	}
+}
