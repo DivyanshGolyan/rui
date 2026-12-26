@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import html
 import io
 import json
 import os
@@ -1383,7 +1384,11 @@ while True:
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
             record = self.helper["frame_capture"](run, types.SimpleNamespace(frame=frame), out, state, size, None)
-            self.assertEqual((out / record["files"]["txt"]).read_text().rstrip("\n"), frame.text.rstrip("\n"))
+            ansi, page = ((out / record["files"][kind]).read_text() for kind in ("ansi", "html"))
+            for kind, saved in (("txt", (out / record["files"]["txt"]).read_text()),
+                                ("ansi", re.sub(r"\x1b\[[?0-9;:]*[A-Za-z]", "", ansi)),
+                                ("html", html.unescape(re.sub(r"<style>.*?</style>|<[^>]+>", "", page, flags=re.S)))):
+                self.assertEqual("".join(saved.split()), "".join(frame.text.split()), kind)
             self.assertEqual(record["ok"], record["reason"] is None)
             self.assertEqual(record["status"], "ok" if record["ok"] else "failed")
         return record["reason"]
@@ -1621,6 +1626,12 @@ while True:
                 self.assertEqual(seen, answers)
         ready(types.SimpleNamespace(wait=lambda *_a, **_k: self.fail("polled past the first frame")),
               {**state, "first_frame": True})
+
+    def test_a_first_frame_capture_still_checks_its_screen(self):
+        for screen, ok in (("Stopped Stopping…", False), ("Working", False), ("Stopped", True)):
+            with self.subTest(screen=screen):
+                reason = self.capture(screen, first_frame=True, expect=["Stopped"], absent=["Stopping"])
+                self.assertEqual(reason is None, ok)
 
     def initially_ready(self, screen, first_wait=None):
         seen = []
