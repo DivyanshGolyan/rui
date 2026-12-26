@@ -1245,9 +1245,9 @@ test "L1 L15 a MySQL Store opens every compiled lane and closes them" {
     try reopened.close();
 }
 
-test "store.mysql offline close proves every held group" {
+test "store.mysql offline settle proves every held group" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
-    const End = enum { settle, explicit, interrupted };
+    const End = enum { settle, interrupted };
     for (std.enums.values(End)) |end| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1266,9 +1266,7 @@ test "store.mysql offline close proves every held group" {
         }
         if (end == .settle) {
             try storage.settle();
-        } else if (end == .interrupted) {
-            try std.testing.expectError(error.StoreFenced, storage.closeGroup());
-        } else try storage.closeGroup();
+        } else try std.testing.expectError(error.StoreFenced, storage.settle());
         try std.testing.expectEqual(end == .interrupted, storage.isFenced());
         for (lanes, 0..) |*lane, i| {
             const saved = end != .interrupted or i != 1;
@@ -2555,7 +2553,7 @@ test "store.mysql live a held write keeps its message whole whether or not the b
         id += 1;
     }
     try std.testing.expect(carried[0] and carried[1]);
-    try storage.closeGroup();
+    try storage.settle();
     try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
     try std.testing.expectEqual(id - 9000950, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id>=?1", .{9000950}));
 }

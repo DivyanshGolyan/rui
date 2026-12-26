@@ -802,16 +802,12 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) !void {
-        var failure: ?error{ StoreFenced, StoreCloseFailed } = null;
-        const group = if (self.isFenced()) {} else self.closeGroup();
         self.queue().hold();
-        stopAndClose(self.lanes()) catch |err| {
-            if (failure == null) failure = err;
-        };
+        if (!self.isFenced()) for (self.lanes()) |*lane| std.debug.assert(!write_batch.outlived(lane.shard.batch));
+        const closed = stopAndClose(self.lanes());
         destroyRing(self.changes);
         self.* = undefined;
-        if (failure) |err| return err;
-        group catch return error.StoreCloseFailed;
+        return closed;
     }
 
     pub fn peerCommitted(self: *Store) void {
@@ -1006,19 +1002,6 @@ pub const Store = struct {
 
     pub fn launchGate(self: *Store) *RecoveryGate {
         return &self.loss().redo;
-    }
-
-    pub fn closeGroup(self: *Store) error{StoreFenced}!void {
-        return self.queue().runSettled(closeAllHeld, self.bind(), .{CommitCause.explicit_close});
-    }
-
-    fn closeAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
-        var failed = false;
-        for (first.host.lanes()) |*lane| {
-            if (lane.unit != null) return error.StoreFenced;
-            if (!closeHeld(lane, cause)) failed = true;
-        }
-        if (failed) return error.StoreFenced;
     }
 
     fn closeHeld(lane: *Lane, cause: CommitCause) bool {
@@ -6527,7 +6510,7 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     var notice: Notice = .{};
     announce(second, .{ .creation = .{ .callback = .{ .context = &notice, .call = Notice.receive }, .session = "second" } });
     while (try undo.advance(&a)) a.awaitAnswer();
-    try std.testing.expect(a.finishGroup(null, .explicit_close));
+    try std.testing.expect(a.finishGroup(null, .settle));
     try std.testing.expect(first.shard.touched.everything);
     try std.testing.expectEqual(0, notice.calls);
     try std.testing.expect(second.shard.batch.open.savepoint);

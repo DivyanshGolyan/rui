@@ -3,8 +3,8 @@ import struct
 
 _VERSION = 12
 _CAUSES = (
-    'standalone', 'unbatched', 'fenced', 'observed_write', 'alone', 'announcement', 'byte_cap',
-    'observation', 'settle', 'action_handoff', 'model_handoff', 'group_idle', 'explicit_close', 'retry',
+    'standalone', 'unbatched', 'fenced', 'observed_write', 'announcement', 'byte_cap',
+    'observation', 'settle', 'action_handoff', 'model_handoff', 'group_idle',
 )
 _HOMES = ('changed', 'everything', 'no_session', 'one_session', 'many_one_home2', 'span_home2', 'span_home4')
 _COHORT_BUCKETS = 18

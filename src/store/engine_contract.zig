@@ -882,7 +882,7 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     const sent = queries.* - before;
     _ = try storage.dispatchWork(false, capacity);
     try std.testing.expectEqual(before + sent, queries.*);
-    try storage.closeGroup();
+    try storage.settle();
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -4079,10 +4079,10 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
                     try std.testing.expectEqual(batches, engineOf(storage.testingLane()).inTransaction());
                     if (batches) try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketSetState(&set));
                     if (batches) try expectGroupCommit(engineOf(storage.testingLane()).mysql.state, null);
-                    try storage.closeGroup();
+                    try storage.settle();
                     if (!batches) try std.testing.expect(storage.syncerForTesting().wait(ticket.serial));
                     try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketSetState(&set));
-                    break :blk .explicit_close;
+                    break :blk .settle;
                 },
                 .settle => blk: {
                     try storage.settle();
@@ -4107,48 +4107,12 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
     }
 }
 
-test "SH-201 an offline group shares one MySQL transaction until settlement or explicit close" {
+test "SH-201 an offline group shares one MySQL transaction until settlement" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh201_a_pass_of_accesses_shares_one_transaction(case);
         }
     }.run);
-}
-
-fn expectMysqlShutdown(drop: Drop) !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
-    {
-        errdefer storage.close() catch |err| std.debug.print("Store cleanup failed: {s}\n", .{@errorName(err)});
-        const deferral = storage.queue().groupForTesting();
-        defer deferral.end();
-        var root: [protocol.max_store_bytes]u8 = undefined;
-        try configureInPass(&storage, root[0..try tmp.dir.realPath(std.testing.io, &root)], 0);
-        const set = try storage.durableTicket();
-        try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketSetState(&set));
-        storage.testingLane().engineOf().mysql.state.testing_drop = drop;
-    }
-    const closed = storage.close();
-    var waited_ms: u32 = 0;
-    while (true) : (waited_ms += 5) {
-        mt.openLive(&storage, &tmp) catch |err| {
-            if (err != error.StoreLocked or waited_ms >= 5000) return err;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
-            continue;
-        };
-        break;
-    }
-    defer storage.close() catch unreachable;
-    const saved = drop != .before_commit;
-    try std.testing.expectEqual(saved, try storage.commandExists("pass-0"));
-    try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
-    if (drop == .none) try closed else try std.testing.expectError(error.StoreCloseFailed, closed);
-}
-
-test "store.mysql live shutdown reports whether its group committed across disconnects" {
-    for ([_]Drop{ .none, .after_commit, .before_commit }) |drop| try expectMysqlShutdown(drop);
 }
 
 fn sh204_a_held_write_carries_the_survey() !void {
@@ -4176,7 +4140,7 @@ fn sh204_a_held_write_carries_the_survey() !void {
         try std.testing.expectEqual(before + sent, queries.*);
         try std.testing.expectEqual(asked, found);
     }
-    try storage.closeGroup();
+    try storage.settle();
     try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
     try std.testing.expect(!storage.isFenced());
 }

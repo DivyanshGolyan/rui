@@ -1500,7 +1500,7 @@ test "an admission joining an open MySQL group still carries the request's setti
             const before = storage.testing_content_work.rounds;
             try view.settings(&settings);
             try std.testing.expectEqual(before, storage.testing_content_work.rounds);
-            try storage.closeGroup();
+            try storage.settle();
         }
     }.run);
 }

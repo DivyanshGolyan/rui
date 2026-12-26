@@ -8,7 +8,7 @@
 (*   src/store/engine/mysql_open.zig  open, reclaim                        *)
 (*   src/store/engine/Mysql.zig       writeSave, lost, Recovery            *)
 (*   src/store/lane_unit.zig          tryRecovery, resumeRecovery          *)
-(*   src/store/Store.zig              classify, fence, closeGroup          *)
+(*   src/store/Store.zig              classify, fence, closeHeld           *)
 (*   src/store/write_batch.zig        commitsWithWrites, holds             *)
 (*                                                                         *)
 (* One transaction covers one Access or a group of them. Its one          *)
@@ -22,7 +22,7 @@
 (* messages: each carries one Access's writes, with no savepoint (an      *)
 (* Access that fails after sending writes rolls the whole group back and  *)
 (* gives it up, as `rewind` below), and the last carries the fence and     *)
-(* COMMIT alone (`closeGroup`). Writes take no lock on the `store` row,   *)
+(* COMMIT alone (`closeHeld`).  Writes take no lock on the `store` row,   *)
 (* so another Host may open the Store while a group is open; the group's   *)
 (* fence then fails. A failed fence keeps the row locked until its        *)
 (* session ends.                                                           *)
@@ -188,7 +188,7 @@ HostWrote(h) ==
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
                    conn, held, batch, gfrom, gto, outcome, losses>>
 
-(* `closeGroup`: a durability ticket, an outside thread's settle, the byte   *)
+(* `closeHeld`: a durability ticket, an outside thread's settle, the byte   *)
 (* cap or the loop's pass end sends the group's fence and COMMIT alone.    *)
 HostCommitsGroup(h) ==
     /\ pc[h] = "ready" /\ gfrom[h] # None /\ conn[h] # None

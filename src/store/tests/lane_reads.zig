@@ -184,7 +184,7 @@ test "readServerTasks returns a task handed on lane 1 inside an open group and a
                 defer deferral.end();
                 try storage.handActionToServer(held, handle, .{});
                 try expectOneServerTask(&storage, held, "lane-read-task-1");
-                try storage.closeGroup();
+                try storage.settle();
             }
             try expectOneServerTask(&storage, held, "lane-read-task-1");
         }
@@ -564,7 +564,7 @@ test "heldAppCall returns a claim made on lane 1 inside an open group and after 
                 defer deferral.end();
                 try std.testing.expect((try storage.claimAppCall(session.slice(), &served, &handle, due - 1, .{})) != null);
                 try std.testing.expect((try storage.heldAppCall(&handle)) != null);
-                try storage.closeGroup();
+                try storage.settle();
             }
             try std.testing.expect((try storage.heldAppCall(&handle)) != null);
         }
@@ -588,7 +588,7 @@ test "nextAppCallDue sees an app call settled on lane 1 inside an open group and
                 defer deferral.end();
                 try settleAppCalls(&storage, &tmp, model);
                 inside = try appCallDue(&storage);
-                try storage.closeGroup();
+                try storage.settle();
             }
             try std.testing.expectEqual(inside, try appCallDue(&storage));
         }

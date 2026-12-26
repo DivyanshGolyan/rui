@@ -269,7 +269,6 @@ pub const CommitCause = enum(u8) {
     action_handoff,
     model_handoff,
     group_idle,
-    explicit_close,
 };
 
 pub fn barrier(g: Group) ?CommitCause {

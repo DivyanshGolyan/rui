@@ -3822,7 +3822,7 @@ test "a Bash admission plan's writes joining an open MySQL group carry the ready
             defer deferral.end();
             _ = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
             try std.testing.expect(storage.testingLane().ready.current(storage.recordedGeneration()));
-            try storage.closeGroup();
+            try storage.settle();
         }
     }.run);
 }
@@ -3889,7 +3889,7 @@ test "L1 a core call's arguments read through readCoreArguments and decodeAgentM
                     const location = try storage.openContent(storage.bindToRef(sender.slice()), reference);
                     input.arguments = .{ .content_id = @intCast(location.content_id), .reference = reference };
                     try expectCoreArguments(&storage, arena.allocator(), &input, expected, text);
-                    try storage.closeGroup();
+                    try storage.settle();
                 }
                 try expectCoreArguments(&storage, arena.allocator(), &input, expected, text);
             }

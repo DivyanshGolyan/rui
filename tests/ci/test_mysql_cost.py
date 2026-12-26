@@ -94,7 +94,7 @@ def record(index=0, lanes=1, groups=(), causes=None, inline=0, rounds=0, query_m
     for bucket, count in (holds or {}).items():
         hold_counts[bucket] = count
     words = [rounds, 10 * rounds, commits, inline, calls, query_ms * 1_000_000, *groups]
-    words += causes or [commits] + [0] * 13
+    words += causes or [commits] + [0] * (len(mysql_cost._CAUSES) - 1)
     words += [rollbacks] + [n for counted in slots for n in counted] + [0] * (28 * (64 - len(slots)))
     words += list(homes) or [0] * 7
     words += [index, lanes, wait_ms * 1_000_000, *hold_counts]
@@ -131,16 +131,21 @@ class WireCostTest(unittest.TestCase):
         measure([record()], [record(**good)], 5, 10)
         for reason, before, after in (
                 ('reset', record(rounds=42), record(**good)),
-                ('reconcile', record(), record(**good, causes=[9] + [0] * 13)),
+                ('reconcile', record(), record(**good, causes=[9] + [0] * (len(mysql_cost._CAUSES) - 1))),
                 ('exceed confirmed', record(), record(**good | {'inline': 11})),
                 ('64 calls', record(), record(**good | {'groups': [9] + [0] * 64 + [1]})),
                 ('Missing', record(), record(**good | {'rounds': 0}))):
             with self.subTest(reason), self.assertRaisesRegex(ValueError, reason):
                 measure([before], [after], 5, 10)
 
+    def test_causes_match_the_host_writer(self):
+        source = (Path(__file__).parents[2] / 'src/store/write_batch.zig').read_text()
+        body = source.split('pub const CommitCause = enum(u8) {')[1].split('}')[0]
+        self.assertEqual(mysql_cost._CAUSES, tuple(body.replace(',', ' ').split()))
+
     def test_one_reason_per_confirmed_commit_including_zero_call_groups(self):
-        causes = [0] * 14
-        causes[3], causes[11] = 6, 4
+        causes = [0] * len(mysql_cost._CAUSES)
+        causes[mysql_cost._CAUSES.index('observed_write')], causes[mysql_cost._CAUSES.index('group_idle')] = 6, 4
         cost = measure([record()], [record(rounds=1, query_ms=1, groups=[6, 3, 1], causes=causes)], 5, 10)
         row = mysql_cost.per_call(cost, 5)
         self.assertEqual((row['commit_observed_write_per_call'], row['commit_group_idle_per_call']), (1.2, 0.8))
