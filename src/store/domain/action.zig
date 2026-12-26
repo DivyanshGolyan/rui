@@ -181,7 +181,7 @@ fn messageDeclinesApproval(comptime action: []const u8) rules.Expr {
 }
 
 pub fn externalDecisionEligible(comptime action: []const u8, comptime turn: []const u8) rules.Expr {
-    return rules.of("{action}.authorized=0 AND {action}.resolved_at=0 AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND NOT {declines}", .{
+    return rules.of("{action}.authorized=0 AND {action}.resolved_at IS NULL AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND NOT {declines}", .{
         .action = action,
         .turn = turn,
         .declines = messageDeclinesApproval(action),
@@ -192,7 +192,7 @@ test "approval rules render the text the approval statements were built from" {
     const latest = "coalesce((SELECT m.admission_position FROM admission m @index(admission_activity) WHERE m.session_ref=a.session_ref AND m.source_kind=";
     const after = " ORDER BY m.session_ref DESC,m.source_kind DESC,m.admission_position DESC LIMIT 1),0)>a.approval_position";
     try std.testing.expectEqualStrings(
-        "a.authorized=0 AND a.resolved_at=0 AND (t.outcome_code IS NULL OR a.background_position IS NOT NULL) AND NOT (a.approval_position IS NOT NULL AND (" ++ latest ++ "1" ++ after ++ " OR " ++ latest ++ "2" ++ after ++ "))",
+        "a.authorized=0 AND a.resolved_at IS NULL AND (t.outcome_code IS NULL OR a.background_position IS NOT NULL) AND NOT (a.approval_position IS NOT NULL AND (" ++ latest ++ "1" ++ after ++ " OR " ++ latest ++ "2" ++ after ++ "))",
         comptime rules.render(externalDecisionEligible("a", "t")),
     );
 }
@@ -238,7 +238,7 @@ test "stop rules render the text the stop statements were built from" {
 }
 
 pub fn unresolved(comptime action: []const u8) rules.Expr {
-    return rules.of("{action}.resolved_at=0", .{ .action = action });
+    return rules.of("{action}.resolved_at IS NULL", .{ .action = action });
 }
 
 // MySQL: comparing EXISTS to 0 or 1 keeps the stop and offer probes out of the outer join-order search.
@@ -436,7 +436,7 @@ pub fn readyDeclineSql(comptime session: []const u8) []const u8 {
         "JOIN turn active ON active.turn_id=operation.turn_id WHERE action.session_ref=" ++ session ++ " AND " ++ declined_sql ++ ")";
 }
 
-const declined_sql = "action.resolved_at=0 AND action.authorized=0 " ++
+const declined_sql = "action.resolved_at IS NULL AND action.authorized=0 " ++
     "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
     "AND " ++ rules.render(messageDeclinesApproval("action"));
 
@@ -1417,7 +1417,7 @@ const uncertain_actions = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.action_id,action.sender_handle,action.session_ref AS session FROM action_operation action @index(action_operation_ready) " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN session_state state ON state.session_ref=action.session_ref WHERE action.resolved_at=0 AND action." ++ action_attempted_sql ++
+        "JOIN session_state state ON state.session_ref=action.session_ref WHERE action.resolved_at IS NULL AND action." ++ action_attempted_sql ++
         " AND NOT (action.sender_handle IS NOT NULL AND action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
         " AND action.task_handed_at IS NULL AND action.action_id>?3 ORDER BY action.action_id LIMIT ?4",
     .Args = struct { live_low: []const u8, live_high: []const u8, after: u64, limit: u64 },

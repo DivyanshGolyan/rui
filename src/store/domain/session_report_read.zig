@@ -112,7 +112,7 @@ const selected_active = rsql.Read(.{
         "(SELECT m.command_key FROM admission m @index(admission_session_order) " ++
         "WHERE m.session_ref=t.session_ref AND m.turn_id=t.turn_id AND m.retry_turn_id IS NULL ORDER BY m.admission_id LIMIT 1) END AS command_key " ++
         "FROM turn t @index(turn_open) JOIN admission first ON first.admission_id=t.first_admission_id " ++
-        "WHERE t.outcome_at=0 AND t.session_ref=?1",
+        "WHERE t.outcome_at IS NULL AND t.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = SelectedRow,
     .cardinality = .each,
@@ -154,7 +154,7 @@ const background_actions = rsql.Read(.{
         reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         "LEFT JOIN action_value latest ON latest.action_id=a.action_id AND latest.ordinal=(SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=a.action_id) " ++
         content_domain.Field.join("value", "latest.content_id") ++
-        "WHERE a.resolved_at=0 AND a.session_ref=?1 AND a.background_position IS NOT NULL ORDER BY a.background_position",
+        "WHERE a.resolved_at IS NULL AND a.session_ref=?1 AND a.background_position IS NOT NULL ORDER BY a.background_position",
     .Args = struct { session: []const u8 },
     .Row = struct {
         action_id: rsql.Positive,
@@ -233,7 +233,7 @@ const publications_sql = "WITH publications AS (SELECT operation.operation_id," 
     "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
     "CROSS JOIN model_output_item sibling ON sibling.operation_id=operation.operation_id AND sibling.item_kind=3 " ++
     "LEFT JOIN action_operation sibling_action ON sibling_action.parent_operation_id=sibling.operation_id AND sibling_action.call_ordinal=sibling.call_ordinal " ++
-    "WHERE active.outcome_at=0 AND active.session_ref=?1 GROUP BY operation.operation_id) ";
+    "WHERE active.outcome_at IS NULL AND active.session_ref=?1 GROUP BY operation.operation_id) ";
 
 const resolved_actions = rsql.Read(.{
     .sql = publications_sql ++ "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolution_code,a.acceptance_position," ++
@@ -245,7 +245,7 @@ const resolved_actions = rsql.Read(.{
         content_domain.Field.join("result", "a.resolution_content_id") ++
         reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         reads_domain.outcome_join ++ " LEFT JOIN publications ON publications.operation_id=operation.operation_id " ++
-        "WHERE active.outcome_at=0 AND active.session_ref=?1 AND a.resolution_code IS NOT NULL ORDER BY a.action_id",
+        "WHERE active.outcome_at IS NULL AND active.session_ref=?1 AND a.resolution_code IS NOT NULL ORDER BY a.action_id",
     .Args = struct { session: []const u8 },
     .Row = struct {
         action_id: rsql.Positive,
@@ -285,7 +285,7 @@ const rejected_calls = rsql.Read(.{
         content_domain.Field.join("name", "tool_call.name_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++
         content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++
         "LEFT JOIN publications ON publications.operation_id=operation.operation_id " ++
-        "WHERE active.outcome_at=0 AND active.session_ref=?1 AND tool_call.rejection_code IS NOT NULL " ++
+        "WHERE active.outcome_at IS NULL AND active.session_ref=?1 AND tool_call.rejection_code IS NOT NULL " ++
         "ORDER BY tool_call.operation_id,tool_call.call_ordinal",
     .Args = struct { session: []const u8 },
     .Row = struct {

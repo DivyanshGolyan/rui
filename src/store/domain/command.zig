@@ -1434,7 +1434,7 @@ const positioned_input = rsql.Read(.{
 });
 
 const dependency = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM action_operation a @index(action_operation_open) WHERE a.session_ref=?1 AND a.resolved_at=0 AND a.peer_outbox_id IS NOT NULL) AS claimed," ++
+    .sql = "SELECT EXISTS(SELECT 1 FROM action_operation a @index(action_operation_open) WHERE a.session_ref=?1 AND a.resolved_at IS NULL AND a.peer_outbox_id IS NOT NULL) AS claimed," ++
         "EXISTS(SELECT 1 FROM pending_child_result p WHERE p.delivered IS NULL AND p.target_ref=?1 AND p.target_birth=?2 AND p.source_ref=?3 AND p.source_birth=?4) AS earlier",
     .Args = struct { target: []const u8, birth: u64, source: []const u8, child: u64 },
     .Row = struct { claimed: bool, earlier: bool },
@@ -2326,8 +2326,8 @@ pub const ResolveCoreCall = struct {
 pub const stop_target = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
-        "(SELECT count(*) FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
-        "EXISTS(SELECT 1 FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
+        "(SELECT count(*) FROM action_operation @index(action_operation_open) WHERE resolved_at IS NULL AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
+        "EXISTS(SELECT 1 FROM action_operation @index(action_operation_open) WHERE resolved_at IS NULL AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
         "session.birth_id," ++ child_domain.Children.countSql("session.session_ref", "session.birth_id") ++ " AS child_count " ++
         "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -2347,7 +2347,7 @@ const stop_turn = rsql.Read(.{
     .sql = "SELECT t.turn_id,t.operation_id,(o.session_ref=t.session_ref AND o.turn_id=t.turn_id) AS own,o.resolution_code IS NULL AS running," ++
         "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_read.unstarted("a") ++ ") AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_read.inFlight("a") ++ ") AS in_flight " ++
-        "FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND t.outcome_at=0 LIMIT 1",
+        "FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND t.outcome_at IS NULL LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, own: bool, running: bool, cancellable: u64, in_flight: bool },
     .cardinality = .optional,
@@ -2355,7 +2355,7 @@ const stop_turn = rsql.Read(.{
 
 const cancellable_actions = rsql.Read(.{
     .plan_debt = .mysql,
-    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++
+    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE resolved_at IS NULL AND session_ref=?1 AND " ++ action_read.unstarted("") ++
         " AND action_id>=?2 AND action_id<=?3 ORDER BY action_id",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, background: bool },
@@ -3206,7 +3206,7 @@ pub fn queuePermissionTarget(a: anytype, command: *const command_input.Permissio
 }
 
 const decision_action = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_at=0 OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_at IS NULL OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id " ++
         "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1 AND a.session_ref=?2",
     .Args = struct { action_id: u64, session: []const u8 },

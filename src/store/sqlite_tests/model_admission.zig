@@ -230,7 +230,7 @@ test "tool continuation selection walks only open Turns, never closed history" {
     for (&steps, 0..) |*cost, round| {
         try store_testing.sqlite_only.exec(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
             "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM n WHERE v<?1) " ++
-            "SELECT ?2+v,open.session_ref,open.first_admission_id,open.input_cutoff,open.operation_id,'completed',?2+v,1 FROM n,(SELECT * FROM turn WHERE outcome_at=0) open", .{ @as(u64, if (round == 0) 1 else 200), @as(u64, 1000 * (round + 1)) });
+            "SELECT ?2+v,open.session_ref,open.first_admission_id,open.input_cutoff,open.operation_id,'completed',?2+v,1 FROM n,(SELECT * FROM turn WHERE outcome_at IS NULL) open", .{ @as(u64, if (round == 0) 1 else 200), @as(u64, 1000 * (round + 1)) });
         const select = try sqlite.prepare(storage.sqliteDatabase(), tool_continuation_selection.sql);
         defer _ = c.sqlite3_finalize(select);
         try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(select));

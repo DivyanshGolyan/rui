@@ -59,7 +59,7 @@ def report_retry_rows(store, endpoint, host, processes):
         for row in database.execute(
             "SELECT o.operation_id,o.session_ref,o.attempt_ordinal,o.retry_due_at_ms,o.resolution_code,o.attempt_at,"
             "t.operation_id=o.operation_id AS current,t.outcome_code FROM model_call o LEFT JOIN turn t ON t.turn_id=o.turn_id "
-            "WHERE o.retry_due_at_ms IS NOT NULL AND o.retry_due_at_ms<9000000000000000000"
+            "WHERE o.resolution_code IS NULL AND (o.retry_due_at_ms IS NULL OR o.retry_due_at_ms<9000000000000000000)"
         ):
             print(f"retry row: {row}", file=sys.stderr)
     finally:
@@ -1675,7 +1675,7 @@ def failed_response_retention_cases(state, endpoint, processes):
         if path != "/large-422":
             with sqlite3.connect(transient_store / "rui.sqlite3") as database:
                 retry = database.execute(
-                    "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,last_failure_code,retry_due_at_ms>? FROM model_call",
+                    "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code,last_failure_code,retry_due_at_ms>? FROM model_call",
                     (retry_observed_at_ms,),
                 ).fetchall()
                 expected_code = (
@@ -2121,7 +2121,7 @@ def main(mode="all", correlation_case="all"):
         assert continuation_after_admission_crash["returncode"] == -signal.SIGKILL
         with sqlite3.connect(continuation_store / "rui.sqlite3") as database:
             assert database.execute(
-                "SELECT operation_id,attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code "
+                "SELECT operation_id,attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code "
                 "FROM model_call ORDER BY operation_id"
             ).fetchall() == [(1, 1, 0, "tool_proposals"), (2, 1, 1, None)]
 
@@ -2524,7 +2524,7 @@ def main(mode="all", correlation_case="all"):
         processes.remove(retry_host)
         database = sqlite3.connect(retry_store / "rui.sqlite3")
         assert database.execute(
-            "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),retry_due_at_ms,last_failure_code,resolution_code FROM model_call"
+            "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS NULL),retry_due_at_ms,last_failure_code,resolution_code FROM model_call"
         ).fetchone() == (
             3,
             0,
@@ -2732,7 +2732,7 @@ def main(mode="all", correlation_case="all"):
         processes.remove(local_read_host)
         database = sqlite3.connect(local_read_store / "rui.sqlite3")
         assert database.execute(
-            "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code FROM model_call"
+            "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code FROM model_call"
         ).fetchone() == (1, 1, None)
         database.close()
         assert len(local_read_endpoint.requests) <= 1
@@ -2894,7 +2894,7 @@ def main(mode="all", correlation_case="all"):
         processes.remove(contradictory_host)
         database = sqlite3.connect(contradictory_store / "rui.sqlite3")
         saved = database.execute(
-            "SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,model_evidence,request_id FROM model_call"
+            "SELECT (resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code,model_evidence,request_id FROM model_call"
         ).fetchone()
         assert (*saved[:2], decode_model_evidence(saved[2]), saved[3]) == (
             0, "answer",
@@ -2930,7 +2930,7 @@ def main(mode="all", correlation_case="all"):
         processes.remove(contradictory_reopened)
         with sqlite3.connect(contradictory_store / "rui.sqlite3") as database:
             assert database.execute(
-                "SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,model_evidence,request_id FROM model_call"
+                "SELECT (resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code,model_evidence,request_id FROM model_call"
             ).fetchone() == saved, "restart changed source evidence"
         assert len(contradictory_endpoint.requests) == 1
         stop_endpoint(contradictory_endpoint, endpoints)
@@ -3381,7 +3381,7 @@ def main(mode="all", correlation_case="all"):
             database = sqlite3.connect(fault_store / "rui.sqlite3")
             assert database.execute("SELECT count(*) FROM model_output_item").fetchone()[0] == 0
             assert database.execute(
-                "SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code FROM model_call"
+                "SELECT (resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code FROM model_call"
             ).fetchone() == (1, None)
             assert database.execute("SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL").fetchone()[0] == 0
             assert database.execute("SELECT count(*) FROM action_operation").fetchone()[0] == 0
@@ -3840,7 +3840,7 @@ def main(mode="all", correlation_case="all"):
         database = sqlite3.connect(preparation_store / "rui.sqlite3")
         try:
             preparation_fact = database.execute(
-                "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),retry_due_at_ms,last_failure_code,resolution_code FROM model_call"
+                "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS NULL),retry_due_at_ms,last_failure_code,resolution_code FROM model_call"
             ).fetchone()
         finally:
             database.close()
@@ -3930,7 +3930,7 @@ def main(mode="all", correlation_case="all"):
         database = sqlite3.connect(prelaunch_store / "rui.sqlite3")
         try:
             prelaunch_fact = database.execute(
-                "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code FROM model_call"
+                "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code FROM model_call"
             ).fetchone()
         finally:
             database.close()
@@ -4063,7 +4063,7 @@ def main(mode="all", correlation_case="all"):
         sealed_result.close()
         database = sqlite3.connect(sealed_store / "rui.sqlite3")
         assert database.execute(
-            "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code FROM model_call"
+            "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code FROM model_call"
         ).fetchone() == (1, 1, None)
         assert database.execute("SELECT count(*) FROM model_output_item").fetchone()[0] == 0
         database.close()
@@ -4480,7 +4480,7 @@ def main(mode="all", correlation_case="all"):
                 "SELECT operation_id FROM model_call WHERE session_ref=?", (recovery_sessions["sentinel"],)
             ).fetchone()[0]
             database.execute(
-                "UPDATE model_call SET attempt_ordinal=4,retry_due_at_ms=0,attempt_at=1,retry_scheduled_at=NULL "
+                "UPDATE model_call SET attempt_ordinal=4,retry_due_at_ms=NULL,attempt_at=1,retry_scheduled_at=NULL "
                 "WHERE operation_id<=100 OR operation_id=?",
                 (sentinel_operation,),
             )
@@ -4621,7 +4621,7 @@ def main(mode="all", correlation_case="all"):
         database = sqlite3.connect(recovery_store / "rui.sqlite3")
         try:
             assert database.execute(
-                "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_ordinal=4"
+                "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND retry_due_at_ms IS NULL AND attempt_ordinal=4"
             ).fetchone()[0] == 0
         finally:
             database.close()
@@ -4838,7 +4838,7 @@ def main(mode="all", correlation_case="all"):
         silent_release.set()
         with sqlite3.connect(slow_store / "rui.sqlite3") as database:
             retry = database.execute(
-                "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),retry_due_at_ms FROM model_call "
+                "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS NULL),retry_due_at_ms FROM model_call "
                 "WHERE session_ref=?", (slow_second_session,)
             ).fetchone()
         assert retry[0] == 1 and retry[1] == 0 and retry[2] is not None, retry
@@ -5367,7 +5367,7 @@ def main(mode="all", correlation_case="all"):
         assert (stalled_record["code"], stalled_record["http_status"]) == ("provider_transport_failure", None), stalled_record
         with sqlite3.connect(stall_store / "rui.sqlite3") as database:
             retry = database.execute(
-                "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,last_failure_code,retry_due_at_ms>? "
+                "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code,last_failure_code,retry_due_at_ms>? "
                 "FROM model_call",
                 (int(time.time() * 1000),),
             ).fetchall()
@@ -5533,7 +5533,7 @@ def main(mode="all", correlation_case="all"):
             assert len(leftovers) == 1, leftovers
             database = sqlite3.connect(owned_store / "rui.sqlite3")
             assert database.execute(
-                "SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code FROM model_call"
+                "SELECT (resolution_code IS NULL AND retry_due_at_ms IS NULL),resolution_code FROM model_call"
             ).fetchone() == (1, None)
             assert database.execute("SELECT count(*) FROM model_output_item").fetchone()[0] == 0
             database.close()

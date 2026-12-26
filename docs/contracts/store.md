@@ -62,7 +62,6 @@ Migration choices a reader of the step text cannot recover:
 The schema writes each closed value set as fixed literals, so the Store format never silently follows a code enum, and changing a set is a format change.
 Provider labels and codec names are open by design (Divyansh, 2026-10-31 provider-plugin design).
 NULL means absent or not yet: 0 or an empty string is stored only where it is an ordinary value, such as a count, an ordinal or a flag, or where a unique key needs a non-null value, never as a stand-in for a missing id or time.
-The close times `turn.outcome_at`, `model_call.resolved_at` and `action_operation.resolved_at` still store 0 while open, and `model_call.retry_due_at_ms` still stores 0 while an attempt is in flight.
 
 Some facts are stored although derivable, because they key an index or because the rationale is not recoverable from code:
 
@@ -73,7 +72,7 @@ Some facts are stored although derivable, because they key an index or because t
 `session.parent_ref` and `parent_birth` repeat the edge in `session_child`, whose keys lead with the parent, so a child reads its parent from its own row.
 They also remain after the parent retires that edge.
 
-A retry allowance derives from `attempt_ordinal`, and an Operation's uncertainty from an absent Resolution with a zero `retry_due_at_ms`; neither has a column.
+A retry allowance derives from `attempt_ordinal`, and an Operation's uncertainty from an absent Resolution with no retry scheduled (a null `retry_due_at_ms`); neither has a column.
 Four lifecycle CHECKs are null-total, because SQLite accepts a CHECK that evaluates to NULL.
 
 Model Operation outcomes record output facts (`answer`, `tool_proposals`, `compacted`) independently of whether the Turn completes or continues.

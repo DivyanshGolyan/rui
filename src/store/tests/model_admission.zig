@@ -3678,7 +3678,7 @@ test "retry admission takes the same due calls from the ready set and from the s
                         displaced => 0,
                         else => 1 + (sessions - index),
                     };
-                    try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?2,attempt_at=CASE WHEN ?2=0 THEN 1 END,retry_scheduled_at=CASE WHEN ?2>0 THEN 1 END WHERE operation_id=?1", .{ operation, due });
+                    try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=nullif(?2,0),attempt_at=CASE WHEN ?2=0 THEN 1 END,retry_scheduled_at=CASE WHEN ?2>0 THEN 1 END WHERE operation_id=?1", .{ operation, due });
                 }
                 try store_testing.exec(&storage, "UPDATE model_call SET attempt_ordinal=?1 WHERE operation_id=?2", .{ retry_policy.maximum_attempts, operations[0] });
                 storage.testingLane().ready.distrust();

@@ -101,7 +101,7 @@ fn SessionFacts() type {
             "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last,min(m.admitted_at) AS earliest_at," ++ waiting_totals_sql ++
             " FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++ content_domain.Field.join("message", "m.content_id") ++
             "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
-            "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN " ++ action_read.unstarted("") ++ " THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
+            "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN " ++ action_read.unstarted("") ++ " THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at IS NULL AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
             "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last,coalesce(queued.skills,0) AS queued_skills," ++
             "coalesce(queued.message_bytes,0) AS message_bytes,coalesce(queued.message_parts,0) AS message_parts,coalesce(queued.skill_bytes,0) AS skill_bytes," ++
             "NOT " ++ changedSinceStoredBaseSql("s.session_ref", "state.context_base_position") ++ " AS at_base," ++
@@ -123,7 +123,7 @@ fn SessionFacts() type {
             "coalesce(opened.actions,0) AS open_actions,coalesce(opened.unattempted,0) AS unattempted " ++
             "FROM session s " ++
             "JOIN session_state state ON state.session_ref=s.session_ref " ++
-            "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
+            "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at IS NULL " ++
             "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
             "LEFT JOIN model_call current ON current.operation_id=active.operation_id " ++
             "LEFT JOIN queued ON queued.session_ref=s.session_ref " ++
@@ -307,7 +307,7 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
             .current = if (row.attempt_ordinal) |attempt_ordinal| .{
                 .own = row.own,
                 .resolution = if (row.resolution_code) |code| .{ .resolved = turn_policy.Resolution.parse(code.slice()) } else .unresolved,
-                .retry_due_at_ms = row.retry_due_at_ms,
+                .retry_due_at_ms = if (row.resolution_code == null) row.retry_due_at_ms orelse 0 else null,
                 .attempt_ordinal = attempt_ordinal,
                 .proposals = row.proposals,
                 .calls = row.calls,
@@ -397,10 +397,10 @@ const stored_heads = rsql.Read(.{
 
 const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.session_ref IS NOT NULL AS has_state," ++
     "COALESCE(state.next_position,0) AS stored_next,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0) AS entry_end," ++
-    "state.open_turn_id AS stored_turn,(SELECT max(t.turn_id) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_at=0) AS open_turn," ++
-    "(SELECT count(*) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_at=0) AS open_turns," ++
+    "state.open_turn_id AS stored_turn,(SELECT max(t.turn_id) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_at IS NULL) AS open_turn," ++
+    "(SELECT count(*) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_at IS NULL) AS open_turns," ++
     "state.open_operation_id AS stored_call,(SELECT max(m.operation_id) FROM turn t JOIN model_call m ON m.operation_id=t.operation_id AND m.session_ref=t.session_ref " ++
-    "WHERE t.session_ref=s.session_ref AND t.outcome_at=0 AND m.resolution_code IS NULL) AS open_call " ++
+    "WHERE t.session_ref=s.session_ref AND t.outcome_at IS NULL AND m.resolution_code IS NULL) AS open_call " ++
     "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch ++ ") " ++
     "SELECT touched_oracle.session_ref,touched_oracle.has_state,touched_oracle.stored_next,touched_oracle.entry_end,touched_oracle.stored_turn,touched_oracle.open_turn,touched_oracle.open_turns," ++
     "touched_oracle.stored_call,touched_oracle.open_call FROM summary touched_oracle " ++

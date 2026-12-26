@@ -13,7 +13,7 @@ const per_access = @import("../access.zig").max_claims;
 const unchecked = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE s.session_ref>?1 AND " ++ @import("../access.zig").sessionRefSql("s.session_ref") ++ " AND (s_state.detail IS NULL OR s_state.detail<>?2 OR s_state.context_base_position IS NOT NULL OR " ++
-        "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_at=0) OR " ++
+        "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_at IS NULL) OR " ++
         "EXISTS(SELECT 1 FROM session_revision r WHERE " ++ session_facts.unappliedInstructionsSql("s.session_ref") ++ ") OR " ++
         agents_md.pendingCountSql("s.session_ref") ++ ">0) ORDER BY s.session_ref LIMIT " ++
         std.fmt.comptimePrint("{d}", .{per_access}),

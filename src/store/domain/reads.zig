@@ -414,7 +414,7 @@ fn Publications(comptime forward: bool) type {
             "UNION ALL SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=3 AND e.session_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++
-            "coalesce(b.background_at,nullif(a.resolved_at,0),nullif(op.resolved_at,0)) " ++ publication_source ++ "BETWEEN ?2 AND ?3 " ++
+            "coalesce(b.background_at,a.resolved_at,op.resolved_at) " ++ publication_source ++ "BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT i.session_position,0,CASE WHEN i.hosted_action IS NOT NULL THEN 1 END,op.resolved_at FROM model_output_item i @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=i.operation_id " ++
             "WHERE i.session_ref=?1 AND i.item_kind=5 AND i.session_position BETWEEN ?2 AND ?3 " ++
             "), events(position,ordinal,steps,at) AS (SELECT admission_position,0,CASE WHEN source_kind IN (" ++ feedSources(false, true) ++ ") THEN 1 ELSE 0 END,admitted_at FROM admission @index(admission_activity) " ++
@@ -484,8 +484,8 @@ pub const activity_sequence_guard = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT admitted_at>0 AS found FROM " ++ unpositioned_admission ++ " " ++
         "UNION ALL SELECT 1 FROM command @index(command_stop_position) WHERE session_ref=?1 AND stop_position IS NULL " ++
-        "UNION ALL SELECT 1 FROM turn @index(turn_open) WHERE outcome_at=0 AND session_ref=?1 AND outcome_position IS NOT NULL " ++
-        "UNION ALL SELECT 1 FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_position IS NULL AND outcome_at<>0 LIMIT 1",
+        "UNION ALL SELECT 1 FROM turn @index(turn_open) WHERE outcome_at IS NULL AND session_ref=?1 AND outcome_position IS NOT NULL " ++
+        "UNION ALL SELECT 1 FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_position IS NULL AND outcome_at IS NOT NULL LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { found: bool },
     .cardinality = .optional,
@@ -705,7 +705,7 @@ fn resolutionActionSql(comptime call: []const u8, comptime action: []const u8) [
 }
 
 fn timeSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "coalesce(" ++ action ++ ".background_at,nullif(" ++ action ++ ".resolved_at,0),nullif(" ++ operation ++ ".resolved_at,0))";
+    return "coalesce(" ++ action ++ ".background_at," ++ action ++ ".resolved_at," ++ operation ++ ".resolved_at)";
 }
 
 fn codeSql(comptime call: []const u8, comptime action: []const u8) []const u8 {
@@ -1819,7 +1819,7 @@ const ItemAt = struct {
 
 const candidate_operations = "FROM ops LEFT JOIN model_call op ON op.operation_id=ops.operation_id AND op.session_ref=?1 AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " ";
 
-const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND background_position IS NULL " ++
+const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE resolved_at IS NULL AND session_ref=?1 AND background_position IS NULL " ++
     "UNION SELECT operation_id FROM model_output_item @index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 AND call_ordinal IS NOT NULL " ++
     "UNION SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 AND background_position IS NULL UNION SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position>=?4), " ++
     "tool_groups AS (SELECT op.operation_id,max(" ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ ") AS position " ++
