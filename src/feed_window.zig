@@ -4290,10 +4290,10 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         .{ .body = out ++ "  five\n" ++ out ++ "  six\n" ++ out ++ "  seven\n" ++ out ++ "  eight\n", .head = carried_tool, .pinned = &.{ "Run tests", "Output" } },
         .{ .body = TerminalText.user_message_resume ++ "five\nsix\nseven\neight\n", .head = carried_message, .pinned = &.{"first"} },
     };
-    for (cases) |case| {
+    for (cases) |case| for ([_]bool{ true, false }) |terminated| {
         const item: Key = .{ .position = 10 };
         var prepared: viewport.Sized(512, true) = .{};
-        try prepared.append(case.body);
+        try prepared.append(if (terminated) case.body else case.body[0 .. case.body.len - 1]);
         try prepared.append(case.head);
         try prepared.prepare();
         var window: Window = .{};
@@ -4340,7 +4340,7 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         try testing.expect(window.selection(pin, from, null, to) == null);
         window.trim(0, 1);
         try testing.expect(window.selection(pin, from, null, to) == null);
-    }
+    };
 }
 
 test "feed_window pins bound text before and after their exposed body in source order" {

@@ -343,7 +343,7 @@ test "feed_pieces carries an open tool's heading and its part's label, or a mess
     defer file.close(io);
     const line: [1009]u8 = (@as([1008]u8, @splat('x')) ++ "\n").*;
     const output: View.Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = .output };
-    inline for (.{ true, false }) |tool| {
+    inline for (.{ true, false }) |tool| for ([_]bool{ false, true }) |forced| {
         var pieces: Pieces(TestRow) = .{};
         const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .wcwidth, .tiles = false };
         var writer = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
@@ -354,29 +354,36 @@ test "feed_pieces carries an open tool's heading and its part's label, or a mess
             writer.mark(output);
             try writer.feed("▾ Output\n" ++ Text.tiles_on ++ View.Mark.body);
         }
-        for (0..40) |_| {
+        if (forced) {
+            const body: [2 * feed_window.row_capacity]u8 = @splat('x');
+            try writer.feed(&body);
+            try writer.feed("\n");
+        } else for (0..40) |_| {
             if (tool) try writer.feed(tool_fold.output_marker);
             try writer.feed(&line);
         }
         try writer.finish(.{});
-        try std.testing.expectEqual(3, pieces.count);
-        try std.testing.expectEqual(0, pieces.heads[0]);
+        const count = pieces.of(drawn).?;
+        try std.testing.expectEqual(3, count);
+        try std.testing.expectEqual(0, pieces.rowOf(0, 0).head_lines);
         var bytes: [feed_window.row_capacity]u8 = undefined;
-        for (1..3) |piece| {
-            const part = pieces.span(@intCast(piece));
+        for (1..count) |i| {
+            const piece: u32 = @intCast(i);
+            const row = pieces.rowOf(piece, 0);
+            const part = pieces.span(piece);
             const text = bytes[0..@intCast(part.length)];
-            _ = try file.readPositionalAll(io, text, part.start);
+            try std.testing.expectEqual(text.len, try file.readPositionalAll(io, text, part.start));
             const want = if (tool)
                 head_reset ++ first ++ tool_fold.output_marker ++ "▾ Output\n"
             else
                 head_reset ++ Text.user_message_resume ++ "hello\n";
             try std.testing.expect(std.mem.endsWith(u8, text, want));
-            try std.testing.expectEqual(@as(u2, if (tool) 2 else 1), pieces.heads[piece]);
-            const marks = pieces.marksIn(@intCast(piece));
+            try std.testing.expectEqual(@as(u2, if (tool) 2 else 1), row.head_lines);
+            const marks = pieces.marksIn(piece);
             try std.testing.expectEqual(@as(usize, @intFromBool(tool)), marks.len);
             if (tool) try std.testing.expectEqual(part.start + part.length - (tool_fold.output_marker ++ "▾ Output\n").len, marks[0].at);
-            const row = pieces.rowOf(@intCast(piece), 0);
-            try std.testing.expectEqual(pieces.heads[piece], row.head_lines);
+            try std.testing.expectEqual(@as(usize, @intFromBool(tool)), row.collapsed_count);
+            if (tool) try std.testing.expectEqualDeep(output, row.collapsed_targets[0]);
         }
-    }
+    };
 }

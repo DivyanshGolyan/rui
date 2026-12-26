@@ -10365,6 +10365,49 @@ fn firstRows(text: []const u8, count: usize) []const u8 {
     return text[0..end];
 }
 
+test "feed selection joins forced cuts and copies each displayed body byte once" {
+    const io = std.testing.io;
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const segments = try fixture.held.tmp.dir.createFile(io, "segments", .{ .read = true });
+    defer segments.close(io);
+    const pieces = try std.testing.allocator.create(reads.Env.Pieces);
+    defer std.testing.allocator.destroy(pieces);
+    const drawn: reads.Env.Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .unicode, .tiles = false };
+    const left: [feed_window.row_capacity]u8 = @splat('a');
+    const right: [feed_window.row_capacity]u8 = @splat('b');
+    const tool = tool_fold.heading_marker ++ "Run\n" ++ tool_fold.output_marker ++ "  Output\n" ++ tool_fold.output_marker;
+    const sent = TerminalText.user_message_on ++ "Sent\n";
+    const window = &fixture.held.screen.feed;
+    try window.tools.set(drawn.key, .{ .open = true });
+    for ([_]bool{ true, false }) |is_tool| for ([_][]const u8{ "\n", "" }) |separator| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var writer = reads.Env.Pieces.Writer.begin(io, segments, pieces, drawn);
+        try writer.feed(if (is_tool) tool else sent);
+        try writer.feed(&left);
+        try writer.feed(separator);
+        try writer.feed("\x1b[1m\u{200b}\x1b[0m");
+        try writer.feed(&right);
+        try writer.feed("\n");
+        try writer.finish(.{ .key = drawn.key, .offset = 0, .length = writer.length, .tight = true });
+        const rows = try alloc.alloc(reads.RenderedRow, pieces.of(drawn).?);
+        var offset: u64 = 0;
+        for (rows, 0..) |*row, i| {
+            row.* = try pieces.copy(io, segments, @intCast(i), fixture.file, offset);
+            offset += row.length;
+        }
+        try window.append(try fixture.held.self.stagedEntries(alloc, rows));
+        defer window.trim(window.count, 0);
+        const layout: viewport.Layout = .{ .width = 96, .method = .unicode };
+        const copy = try window.extractSelection(alloc, .{ .body = .{ .text = .{ .from = 0, .to = window.document.length } } }, layout, .{}, .clipboard);
+        const expected = try std.mem.concat(alloc, u8, &.{ if (is_tool) "Run\n  Output\n" else "Sent\n", &left, separator, "\\u{200b}", &right });
+        try std.testing.expectEqual(expected.len, copy.text.bytes.len);
+        try std.testing.expectEqualStrings(expected, copy.text.bytes);
+    };
+}
+
 test "SessionFrontend a feed read started before a send is retried without advancing or losing a reveal" {
     for ([_]bool{ false, true }) |reveal| {
         const fixture = try FeedFixture.create();
