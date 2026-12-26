@@ -633,7 +633,7 @@ def upgrade_journey(root, binary, releases):
                 assert f"{previous['store']}: restarted on {releases.version}" in output, output
             assert f"{previous_foreign['store']}: left running: application-owned Host" in output, output
             assert str(busy.socket) in output and "failed at discovery" in output, output
-            assert "4 Hosts: 2 restarted, 0 already current, 1 left unchanged, 1 failed." in output, output
+            assert "3 Hosts: 2 restarted, 0 already current, 1 left unchanged, 0 failed." in output and "1 unresolved" in output, output
             assert releases.requests[start:].count(releases.archive_path) == 1, releases.requests[start:]
             assert a.link.resolve() != a.original, "restart failure rolled the installation back"
             proof_ready(a, previous_a, old_a)
@@ -1237,7 +1237,7 @@ def restart_all_cases(root, binary, releases):
         with busy_endpoint(first.ready["socket"], "restart-busy") as busy:
             output = first.run("host", "restart", "--all", expect=6)
             assert str(busy.socket) in output and "failed at discovery:" in output, output
-            assert "3 Hosts: 0 restarted, 2 already current, 0 left unchanged, 1 failed." in output, output
+            assert "2 Hosts: 0 restarted, 2 already current, 0 left unchanged, 0 failed." in output and "1 unresolved" in output, output
             busy.release()
             output = first.run("host", "restart", "--all")
             assert "2 Hosts: 0 restarted, 2 already current" in output, output
@@ -1247,7 +1247,7 @@ def restart_all_cases(root, binary, releases):
             assert "Store unknown (socket " in output and "failed at discovery:" in output, output
             assert re.search(r"Host state is unconfirmed \([A-Za-z]+\);", output), output
             assert "[host_restart_failed]" in output, output
-            assert "3 Hosts: 0 restarted, 2 already current, 0 left unchanged, 1 failed." in output, output
+            assert "2 Hosts: 0 restarted, 2 already current, 0 left unchanged, 0 failed." in output and "1 unresolved" in output, output
         output = first.run("host", "restart", "--all")
         assert "2 Hosts: 0 restarted, 2 already current" in output, output
         assert str(unreadable) not in output and "failed at discovery" not in output, output
@@ -1664,6 +1664,7 @@ def terminal_download_recovery(root, binary, releases, artifacts):
             assert c.link.resolve() == c.original
             gate.release.set()
             screen.contains(f" · upgraded to {releases.version}")
+            screen.contains("recovery instructions on exit")
             screen.save(artifacts, "download-recovered-settings")
             screen.close_settings()
             screen.sidebar()

@@ -1918,6 +1918,23 @@ test "opening Settings asks for an update check, and the Version row says what t
     }
 }
 
+test "Settings Version distinguishes the running client from a different installed version" {
+    const installed: upgrade_status.Version = .{ .schema = 191, .patch = 0 };
+    var fixture: Fixture = .{};
+    var page: Self = .{ .backend = fixture.backend(), .version = "0.190.10000" };
+    const cases = [_]struct { upgrade_status.Ended, upgrade_status.Outcome, []const u8 }{
+        .{ .{ .up_to_date = installed }, .compatible, " running · 0.191.0 installed · reopen" },
+        .{ .{ .upgraded = .{ .version = installed, .restarted = true } }, .compatible, " running · upgraded to 0.191.0 · reopen" },
+        .{ .{ .superseded = installed }, .compatible, " running · 0.191.0 installed · reopen" },
+        .{ .{ .incompatible = installed }, .incompatible, " · 0.191.0 installed · restart needed" },
+    };
+    for (cases) |case| {
+        fixture.status = .{ .ended = .{ .how = case[0], .outcome = case[1] } };
+        try std.testing.expectEqualStrings("0.190.10000", page.value(.version));
+        try std.testing.expectEqualStrings(case[2], page.tail(.version).?);
+    }
+}
+
 test "App settings page text and ground at 99x20 and 46x20" {
     var fixture: Fixture = .{};
     fixture.values.reasoning_effort = .low;

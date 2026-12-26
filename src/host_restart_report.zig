@@ -385,6 +385,34 @@ test "restart all totals distinguish no Hosts success skips and failures" {
     try std.testing.expectEqualStrings("4 Hosts: 1 restarted, 1 already current, 1 left unchanged, 1 failed.\n", writer.buffered());
 }
 
+test "unresolved discovery sources keep both diagnostics and never inflate the Host count" {
+    var entries = [_]Entry{
+        .{ .socket = "/run/peer.sock", .state = .{ .failed = .of(.discovery, error.ConnectionRefused) } },
+        .{ .pid = 42, .directory = "/moved", .state = .{ .failed = .of(.discovery, error.FileNotFound) } },
+        .{ .store = "/own", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 7, .settings_matched = true } } } },
+    };
+    for (2..entries.len + 1) |len| {
+        const batch: Batch = .{ .entries = entries[0..len] };
+        try std.testing.expectError(error.HostRestartFailed, batch.result());
+        const summary = batch.summary("/own");
+        try std.testing.expectEqual(activation.GuidanceScope.local_or_unknown, summary.guidance);
+        try std.testing.expectEqual(len == 3, activation.selectedClientSafe(summary.own));
+        var buffer: [2048]u8 = undefined;
+        for ([_]bool{ true, false }) |warning| {
+            var writer = std.Io.Writer.fixed(&buffer);
+            if (warning) try batch.writeWarning(&writer) else try batch.write(&writer);
+            const report = writer.buffered();
+            for ([_][]const u8{ "/run/peer.sock", "ConnectionRefused", "/moved", "FileNotFound", "2 unresolved" }) |detail| {
+                try std.testing.expect(std.mem.indexOf(u8, report, detail) != null);
+            }
+            try std.testing.expect(std.mem.indexOf(u8, report, "No running Hosts") == null);
+            const count: []const u8 = if (len == 2) "0 Hosts" else "1 Host";
+            try std.testing.expect(std.mem.indexOf(u8, report, count) != null);
+            if (!warning) try std.testing.expect(std.mem.indexOf(u8, report, "0 failed.") != null);
+        }
+    }
+}
+
 test "restart all emits an empty batch as its totals, and an unconfirmed batch as its error" {
     var fds: [2]c_int = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));

@@ -701,6 +701,35 @@ test "a failed release check never offers a relaunch" {
     try std.testing.expectEqualDeep(upgrade_status.Ended{ .failed = .download }, job.ending());
 }
 
+test "a failed release check keeps its diagnostic without blocking a later clean relaunch" {
+    const gpa = std.testing.allocator;
+    const session_upgrade = @import("session_upgrade.zig");
+    for ([_]Operation{ .check, .install }) |operation| for ([_]bool{ false, true }) |cleanup| {
+        var kept: @import("upgrade_kept.zig") = .{};
+        defer kept.deinit(gpa);
+        var checked = news_check;
+        checked.path.state = .selected;
+        var failed: Self = .{
+            .life = .{ .stage = .{ .finished = operation } },
+            .checked = if (operation == .install) checked else null,
+            .failure = error.ReleaseDownloadFailed,
+        };
+        if (cleanup) {
+            const reporter = failed.cleanup.reporter(.preparation);
+            reporter.report(reporter.context, .{ .primary = null, .secondary = error.AccessDenied, .retained_path = "/retained" });
+        }
+        try kept.keep(gpa, &failed, .unicode);
+        try std.testing.expect(std.mem.indexOf(u8, kept.receipt(), if (operation == .check) "Upgrade check failed" else "Upgrade installation failed") != null);
+
+        var retry: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = checked, .result = test_result };
+        retry.result.?.hosts = .{};
+        endForTest(&retry);
+        try kept.keep(gpa, &retry, .unicode);
+        try std.testing.expectEqualStrings("/synthetic/installed", kept.build.?);
+        try std.testing.expectEqual(operation == .check and !cleanup, session_upgrade.relaunch(retry.outcome, kept.guidance));
+    };
+}
+
 test "#1792 Esc while preparing ends cancelled without failure guidance" {
     const job: Self = .{ .life = .{ .stage = .{ .finished = .install }, .cancelling = true }, .failure = error.Cancelled };
     var buffer: [4096]u8 = undefined;
