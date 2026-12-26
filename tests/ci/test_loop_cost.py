@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import loop_cost
 
@@ -308,6 +309,38 @@ class MeasurementWorkersTest(unittest.TestCase):
         self.assertEqual(len(readings), 1)
         self.assertFalse(readings[0].is_alive())
 
+    def test_interrupted_launch_cancels_the_pending_window_before_return(self):
+        launch = threading.Thread.start
+        threads = []
+        readings = []
+
+        def interrupt(thread):
+            launch(thread)
+            threads.append(thread)
+            raise KeyboardInterrupt("interrupted launch")
+
+        pending = time.monotonic_ns() + 5 * loop_cost.NS
+        with patch.object(threading.Thread, "start", interrupt), self.assertRaisesRegex(KeyboardInterrupt, "interrupted launch"):
+            loop_cost.sample_window({"begin_ns": pending, "end_ns": pending}, lambda: readings.append(1), str)
+        self.assertFalse(threads[0].is_alive())
+        self.assertEqual(readings, [])
+
+    def test_failed_stop_closes_both_readers_while_the_writer_is_alive(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        child = self.enterContext(subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
+                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+        self.addCleanup(child.kill)
+        stdout, stderr = child.stdout, child.stderr
+        rescue = threading.Timer(5, child.kill)
+        self.addCleanup(rescue.cancel)
+        rescue.start()
+        with patch.object(child, "kill", side_effect=KeyboardInterrupt("kill interrupted")):
+            with self.assertRaisesRegex(KeyboardInterrupt, "kill interrupted"):
+                with loop_cost.serving_host(child, root):
+                    pass
+        self.assertIsNone(child.poll())
+        self.assertTrue(stdout.closed and stderr.closed)
+
     def output(self, size):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         child = subprocess.Popen([sys.executable, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {size}); "
@@ -430,10 +463,7 @@ class SetupFailureTest(unittest.TestCase):
         return refused[0]
 
     def test_generator_failure_keeps_both_output_errors_through_host_cleanup(self):
-        Path(self.stub).write_text(GENERATOR_STUB + """
-sys.stdin.readline()
-print(json.dumps({"type": "failed", "reason": "preparation failed"}), flush=True)
-""")
+        import host_memory
         host = Path(self.stub).parent / "host"
         host.write_text(f"#!{sys.executable}\n" + """
 import signal, sys
@@ -445,15 +475,23 @@ print('ready execution=enabled socket=fixture store=fixture', flush=True)
 signal.pause()
 """)
         host.chmod(0o755)
-        original = sys.argv
-        try:
-            with self.assertRaisesRegex(AssertionError, "preparation failed") as failed:
-                loop_cost.measure(host, "sqlite", 1, 1, (None, None), profile="mixed", binary=self.stub)
-        finally:
-            sys.argv = original
-        detail = str(getattr(failed.exception, "__notes__", ()))
-        self.assertIn("host.stdout", detail)
-        self.assertIn("host.stderr", detail)
+        for extra in ("", "x" * 350):
+            with self.subTest(length=len(extra)), patch.object(sys, "argv", sys.argv):
+                Path(self.stub).write_text(GENERATOR_STUB + f"""
+sys.stdin.readline()
+print(json.dumps(dict(type="failed", reason="preparation failed {extra}")), flush=True)
+""")
+                with self.assertRaisesRegex(AssertionError, "preparation failed") as failed:
+                    loop_cost.measure(host, "sqlite", 1, 1, (None, None), profile="mixed", binary=self.stub)
+                detail = str(getattr(failed.exception, "__notes__", ()))
+                self.assertIn("host.stdout", detail)
+                self.assertIn("host.stderr", detail)
+                reason = host_memory.reason(failed.exception)
+                self.assertLessEqual(len(reason), 300)
+                self.assertIn("preparation failed", reason)
+                self.assertIn("host.stdout", reason)
+                self.assertIn("host.stderr", reason)
+                self.assertGreaterEqual(reason.count(os.strerror(errno.EISDIR)), 2)
 
     def test_database_disposal_preserves_the_measurement_error(self):
         class FailedDrop(FailingMysql):
