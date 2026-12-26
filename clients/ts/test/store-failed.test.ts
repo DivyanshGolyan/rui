@@ -23,6 +23,36 @@ for (const { name, plans, error } of [
 	});
 }
 
+for (const [name, failure] of [
+	["upgrade refusal", { refuse: { status: 500, body: canonical } }],
+	["line frame", { type: "failed", code: "store_failed" }],
+] as const) {
+	test(`an app-tool ${name} alone latches the Store failure`, { timeout: 5_000 }, async (t) => {
+		const { rui, receipt, close } = await openScriptedLine([[failure]], [
+			{ kind: "hold", status: 200, body: '{"call":null}', receipt: "claim" },
+		]);
+		t.after(close);
+		const server = rui.tools.serve("k7m2qx", [tool]);
+		await Promise.race([
+			server.done,
+			receipt("claim", "held", t.signal).then(() => assert.fail("claimed work after the Store failure")),
+		]);
+		const error = await failureOf(info(rui));
+		assert.ok(error instanceof RuiStoreFailedError);
+		await rui.tools.serve("k7m2qx", [tool]).done;
+		assert.equal(await failureOf(info(rui)), error);
+	});
+}
+
+test("a retryable app-tool line refusal leaves serving enabled", { timeout: 5_000 }, async (t) => {
+	const { rui, receipt, close } = await openScriptedLine([[{ refuse: { status: 503, body: unrelatedBusy } }, { holdUpgrade: true }]], []);
+	t.after(close);
+	const server = rui.tools.serve("k7m2qx", [tool]);
+	await receipt("upgrade", "held", t.signal);
+	server.close();
+	await server.done;
+});
+
 test("app tools reopen after a retryable restart failure", { timeout: 10_000 }, async (t) => {
 	const { rui, receipt, close } = await openScriptedLine(
 		[[], [], [{ holdUpgrade: true }]], [{ kind: "exit" }], [{ kind: "exit_before_ready" }], [],
