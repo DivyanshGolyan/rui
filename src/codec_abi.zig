@@ -346,13 +346,10 @@ pub const Indexed = struct {
     id: ?Range,
     name: ?Range,
     arguments: ?Range,
-    ending: []const u8,
-    empty_ending: []const u8,
 };
 
 pub const Normalized = struct {
-    indexed: ?Indexed = null,
-    invalid: bool = false,
+    indexed: union(enum) { none, call: Indexed, length_limit, provider_error, invalid } = .none,
     len: u8 = 0,
     items: [max_fragments]Fragment = undefined,
     whole: bool = false,

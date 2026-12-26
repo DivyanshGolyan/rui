@@ -398,7 +398,10 @@ noinline fn retryIndexed(first: *SseEvents, capture: []const u8, kind: codec_abi
     var sse: SseEvents = .{ .scratch = first.scratch, .stream = stream, .grammar = grammar, .event_data = first.event_data, .events = first.events, .plan = &plan };
     codecs.begin(stream, grammar.codec, kind);
     var ignored: Rejection = .{};
-    consume(&sse, capture, &ignored) catch return error.InvalidProviderIndex;
+    consume(&sse, capture, &ignored) catch |err| switch (err) {
+        error.ReplayProviderFailure => {},
+        else => return error.InvalidProviderIndex,
+    };
     if (plan.count == 0) return error.InvalidProviderIndex;
     try grammar.metadata.discard();
     try sse.event_data.truncate(0);
@@ -505,6 +508,7 @@ const IndexedPlan = struct {
     candidates: [capacity]Candidate = undefined,
     active: usize = 0,
     next_index: u64 = 0,
+    cut_index: ?u64 = null,
     indices: [capacity]u64 = undefined,
     items: [capacity]Item = undefined,
     count: usize = 0,
@@ -553,7 +557,7 @@ const IndexedPlan = struct {
     }
 
     fn place(self: *IndexedPlan, sse: *SseEvents, source: []const u8, normalized: *const codec_abi.Normalized) !void {
-        const entry = normalized.indexed.?;
+        const entry = normalized.indexed.call;
         const at = std.mem.indexOfScalar(u64, self.indices[0..self.count], entry.index) orelse return error.InvalidProviderIndex;
         if (at < self.group or at > self.opened) return error.InvalidProviderIndex;
         const item = &self.items[at];
@@ -563,7 +567,7 @@ const IndexedPlan = struct {
             item.raw = sse.raw_start;
             try appendFragments(file, sse.events.len, source, normalized);
             item.cursor = file.length;
-            const ending = if (item.length == 0) entry.empty_ending else entry.ending;
+            const ending = codecs.indexedCallEnding(item.length, self.cut_index == entry.index);
             if (item.length + ending.len > sse.events.len - file.length) return error.EventDataScratchExhausted;
             try file.charge(item.length);
             file.length += item.length;
@@ -579,8 +583,13 @@ const IndexedPlan = struct {
         }
     }
 
-    fn boundary(self: *IndexedPlan, sse: *SseEvents) !void {
-        if (self.planning) return self.retire(self.active);
+    fn boundary(self: *IndexedPlan, sse: *SseEvents, normalized: *const codec_abi.Normalized) !void {
+        if (self.planning) {
+            if (normalized.indexed == .length_limit and self.active != 0) self.cut_index = self.candidates[self.active - 1].index;
+            try self.retire(self.active);
+            if (normalized.indexed == .provider_error) return error.ReplayProviderFailure;
+            return;
+        }
         for (self.items[self.group..self.opened]) |item| if (item.cursor != item.limit) return error.IncompleteProviderOutput;
         for (self.items[self.group..self.opened]) |item| {
             _ = try sse.grammar.event(sse.stream, sse.scratch, sse.events[@intCast(item.start)..@intCast(item.end)], item.start, item.raw);
@@ -628,11 +637,12 @@ const SseEvents = struct {
             var normalized: codec_abi.Normalized = .{};
             if (self.plan) |plan| {
                 codecs.normalizeIndexed(self.stream, self.scratch, source, &normalized, if (plan.planning) &.{} else plan.indices[0..plan.count]);
-                if (normalized.invalid) return error.InvalidProviderIndex;
-                if (normalized.indexed) |entry| {
-                    if (plan.planning) try plan.measure(source, entry) else try plan.place(self, source, &normalized);
-                } else if (normalized.whole or normalized.len != 0) try plan.boundary(self);
-                if (plan.planning or normalized.indexed != null) {
+                switch (normalized.indexed) {
+                    .invalid => return error.InvalidProviderIndex,
+                    .call => |entry| if (plan.planning) try plan.measure(source, entry) else try plan.place(self, source, &normalized),
+                    .none, .length_limit, .provider_error => if (normalized.whole or normalized.len != 0) try plan.boundary(self, &normalized),
+                }
+                if (plan.planning or normalized.indexed == .call) {
                     if (normalized.again) continue;
                     break;
                 }
