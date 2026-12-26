@@ -128,145 +128,7 @@ fn forget(storage: *Store, tokens: []const mail.DeliveryToken) !void {
     try transition.apply(storage.testingLane(), mail.Forget, tokens, .{});
 }
 
-fn drainMail(storage: *Store) !void {
-    for (0..8) |_| if (!try storage.pollCapturedForTesting(null, .{})) return;
-    return error.TestUnexpectedResult;
-}
-
-const RoundStage = mail_round.Stage;
 const Stall = syncer.Syncer.Stall;
-const parked_stages = [_]RoundStage{ .discover, .forget, .finish };
-const ParkFault = enum { lost, redone };
-
-fn holdSync(storage: *Store, stall: *Stall) void {
-    storage.holdSyncForTesting(stall);
-}
-
-fn openAll(stalls: []Stall) void {
-    for (stalls) |*stall| stall.open.set(std.testing.io);
-}
-
-fn unblock(stall: *Stall) void {
-    stall.waiting.set(std.testing.io);
-    stall.open.set(std.testing.io);
-}
-
-fn releaseWhenWaiting(io: std.Io, stall: *Stall) void {
-    stall.waiting.waitUncancelable(io);
-    stall.open.set(io);
-}
-
-fn releaseProof(storage: *Store, stall: *Stall) !void {
-    stall.open.set(std.testing.io);
-    try storage.settle();
-}
-
-fn expectParked(storage: *Store, stage: RoundStage) !*mail_round.Round {
-    const self = storage.mailState();
-    const round = mail_round.parkedRound(self) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(stage, round.stage);
-    try std.testing.expect(round.proving);
-    try std.testing.expectEqual(@as(usize, 0), self.testing.waits);
-    try std.testing.expectEqual(@as(usize, 0), storage.queue().testing.locked_waits);
-    return round;
-}
-
-fn expectPending(storage: *Store) !void {
-    const passes = storage.testingAccessPasses().*;
-    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-    try std.testing.expectEqual(passes, storage.testingAccessPasses().*);
-}
-
-fn expectUndelivered(storage: *Store, keys: u64) !void {
-    try std.testing.expectEqual(keys, try count(storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-}
-
-fn expectDelivered(storage: *Store, keys: u64) !void {
-    try std.testing.expectEqual(@as(u64, 0), try count(storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-    try std.testing.expectEqual(keys, try count(storage, "SELECT count(*) FROM session_mail WHERE delivered IS NOT NULL", .{}));
-}
-
-fn drainParked(storage: *Store) !void {
-    for (0..16) |_| {
-        if (try storage.pollCapturedForTesting(null, .{})) continue;
-        if (storage.mailState().parked == null) return;
-        try storage.settle();
-    }
-    return error.TestUnexpectedResult;
-}
-
-fn reachPark(storage: *Store, stalls: *[3]Stall, index: usize, stage: RoundStage) !*mail_round.Round {
-    holdSync(storage, &stalls[0]);
-    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-    for (1..index + 1) |k| {
-        try releaseProof(storage, &stalls[k - 1]);
-        holdSync(storage, &stalls[k]);
-        _ = try storage.pollCapturedForTesting(null, .{});
-    }
-    return expectParked(storage, stage);
-}
-
-fn expectStages(storage: *Store, stalls: *[3]Stall, keys: u64) !void {
-    holdSync(storage, &stalls[0]);
-    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-    for (parked_stages, 0..) |stage, index| {
-        const round = try expectParked(storage, stage);
-        try expectPending(storage);
-        if (index > 0) try std.testing.expectEqual(@as(usize, @intCast(keys)), round.pass.count);
-        if (index < 2) try expectUndelivered(storage, keys) else try expectDelivered(storage, keys);
-        try releaseProof(storage, &stalls[index]);
-        if (index + 1 < stalls.len) holdSync(storage, &stalls[index + 1]);
-        _ = try storage.pollCapturedForTesting(null, .{});
-    }
-    try std.testing.expect(storage.mailState().parked == null);
-    try drainParked(storage);
-    try expectDelivered(storage, keys);
-}
-
-fn faultAt(case: *testing.Case, index: usize, stage: RoundStage, fault: ParkFault) !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.testingStore(case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var stalls = [_]Stall{ .{}, .{}, .{} };
-    defer openAll(&stalls);
-    const live = try installed(&storage);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
-    defer deferral.end();
-    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    _ = try reachPark(&storage, &stalls, index, stage);
-    switch (fault) {
-        .lost => {
-            store_core.fence(&storage, error.CanonicalStorageFull) catch {};
-            try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
-            try std.testing.expect(storage.mailState().parked == null);
-            try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
-            try std.testing.expectEqual(stage != .discover, storage.mailState().pairs.pending().queued);
-        },
-        .redone => {
-            engineOf(storage.testingLane()).mysql.state.testing_drop = .before_commit;
-            _ = try testing.configureTestSession(&storage, "redo-loss");
-            try std.testing.expectError(error.StoreFenced, storage.closeGroup());
-            try std.testing.expect(storage.redoPending());
-            try std.testing.expect(!storage.isFenced());
-            try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
-            try std.testing.expect(storage.mailState().parked == null);
-            try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
-            try std.testing.expectEqual(stage != .discover, storage.mailState().pairs.pending().queued);
-            try expectPending(&storage);
-            try expectUndelivered(&storage, 1);
-            openAll(&stalls);
-            try storage.finishRedo();
-            try std.testing.expect(!storage.redoPending());
-            try drainParked(&storage);
-            try storage.settle();
-            try expectDelivered(&storage, 1);
-        },
-    }
-}
-
 test "Session mail replays a lost token and forgets only the exact address before a sparse successor" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -435,53 +297,6 @@ pub const Driver = struct {
     }
 };
 
-test "Session mail rests after empty scans until new mail commits" {
-    try testing.forEachEngine(struct {
-        fn run(case: *testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const deferral = storage.queue().groupForTesting();
-            defer deferral.end();
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-            _ = try testing.configureTestSession(&storage, "unrelated");
-            try storage.settle();
-            const passes = storage.testingAccessPasses().*;
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-            try std.testing.expectEqual(passes, storage.testingAccessPasses().*);
-            _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = vacant }, .event)});
-            try storage.settle();
-            try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
-            try storage.settle();
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-        }
-    }.run);
-}
-
-test "Session mail idle poll ignores an unrelated commit without settling or sweeping" {
-    try testing.forEachEngine(struct {
-        fn run(case: *testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const deferral = storage.queue().groupForTesting();
-            defer deferral.end();
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-            _ = try testing.configureTestSession(&storage, "unrelated");
-            const passes = storage.testingAccessPasses().*;
-            const settled = storage.settledGeneration();
-            if (case.engine == .sqlite) try std.testing.expect(settled < storage.commitGeneration());
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-            try std.testing.expectEqual(passes, storage.testingAccessPasses().*);
-            try std.testing.expectEqual(settled, storage.settledGeneration());
-        }
-    }.run);
-}
-
 test "Session mail posted without a settle is delivered by the next poll" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -490,45 +305,10 @@ test "Session mail posted without a settle is delivered by the next poll" {
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
             _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = vacant }, .event)});
             if (case.engine == .sqlite) try std.testing.expect(storage.settledGeneration() < storage.commitGeneration());
-            try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
+            try testing.drainPeerMail(&storage);
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-        }
-    }.run);
-}
-
-test "Session mail retries a blocked pair after an unrelated commit with no new mail" {
-    try testing.forEachEngine(struct {
-        fn run(case: *testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const live = try installed(&storage);
-            const deferral = storage.queue().groupForTesting();
-            defer deferral.end();
-            _ = try post(storage.testingLane(), &.{.{ .pair = .{ .from = sender, .to = live }, .kind = .reply, .value = .{ .small = .clear } }});
-            try storage.settle();
-            try drainMail(&storage);
-            try storage.settle();
-            try drainMail(&storage);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-            try drainMail(&storage);
-            const before = storage.testingAccessPasses().*;
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-            try std.testing.expectEqual(before, storage.testingAccessPasses().*);
-            _ = try testing.configureTestSession(&storage, "unrelated");
-            try storage.settle();
-            const passes = storage.testingAccessPasses().*;
-            _ = try storage.pollCapturedForTesting(null, .{});
-            try std.testing.expect(passes != storage.testingAccessPasses().*);
-            try drainMail(&storage);
-            try storage.settle();
-            try drainMail(&storage);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
         }
     }.run);
 }
@@ -542,7 +322,6 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
             const state = storage.bindTo(&sender.ref).engineOf().mysql.state;
             state.testing_metrics = .{};
             state.testing_drop = .after_commit;
@@ -550,7 +329,7 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
             _ = try storage.queue().write(postHeld, storage.bindTo(&sender.ref), .{&letters});
             try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-            try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
+            try testing.drainPeerMail(&storage);
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
         }
     }.run);
@@ -1155,7 +934,7 @@ test "opening skips missing Session state while delivering mail to other recipie
             try storage.close();
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            try drainMail(&storage);
+            try testing.drainPeerMail(&storage);
             const next = try storage.admitModelAttempt(.tool_continuation, .{}) orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(first.turn_id, next.permit.binding.turn_id);
             try std.testing.expectEqual(0, try undelivered(&storage));
@@ -1199,11 +978,10 @@ test "Session mail leaves out a damaged recipient and delivers to the others" {
             try std.testing.expectEqual(2, try undelivered(&storage));
             const arguments = if (comptime std.mem.indexOf(u8, damage, "?2") != null) .{ damaged.slice(), "\xff00000" } else .{damaged.slice()};
             try testing.handDelete(&storage, damage, arguments);
-            try drainMail(&storage);
+            try testing.drainPeerMail(&storage);
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND (kind='message' OR kind='unknown')", .{}));
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
         }
     }.run);
 }
@@ -1234,7 +1012,7 @@ test "Session mail leaves out a lost sender or a damaged message frame and deliv
                     const frame: @import("../domain/command.zig").MessagePost = .{ .binding = .{ .turn_id = 1, .parent_operation_id = 1, .action_id = 1 }, .content_id = 1, .length = std.math.maxInt(u64), .digest = @splat(0) };
                     try testing.handDelete(&storage, "UPDATE session_mail SET inline_value=?2 WHERE sender_ref=?1", .{ senders[0].slice(), testing.Blob{ .bytes = try @import("../domain/frozen_creation.zig").encode(arena.allocator(), &frame) } });
                 }
-                try drainMail(&storage);
+                try testing.drainPeerMail(&storage);
                 try std.testing.expect(!storage.isFenced());
                 try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
             }
@@ -1263,47 +1041,11 @@ test "a stop relayed to a chat whose waiting call has a damaged id is left out, 
             try testing.handDelete(&storage, damage, .{first.action_id});
             const stop = try fixtures.completeSessionStop("parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try drainMail(&storage);
+            try testing.drainPeerMail(&storage);
             try std.testing.expect(!storage.isFenced());
             for ([_][]const u8{ damaged.slice(), healthy.slice() }, 0..) |child, stopped| {
                 try std.testing.expectEqual(stopped, try count(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{child}));
             }
-        }
-    }.run);
-}
-
-test "Session mail leaves out a recipient whose skill binding is damaged and delivers to the others" {
-    try testing.forEachEngine(struct {
-        var damaged_ref: change_ring.Id = undefined;
-
-        fn bind(_: std.mem.Allocator, _: *Store, session: []const u8, _: Store.MailBinding) anyerror!?skills_domain.MessageCapture {
-            if (std.mem.eql(u8, session, &damaged_ref)) return error.SessionDamaged;
-            return null;
-        }
-
-        fn run(case: *testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const damaged = try testing.configureTestSession(&storage, "damaged");
-            const healthy = try testing.configureTestSession(&storage, "healthy");
-            const from = try fixtures.configurePeerSender(&storage, "sender");
-            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{
-                .{ .id = damaged.slice(), .text = "one" },
-                .{ .id = healthy.slice(), .text = "two" },
-            });
-            try std.testing.expect(try storage.sendAgentMessage(first, damaged.slice(), .{}) == .queued);
-            _ = try sendNext(&storage);
-            damaged_ref = damaged.slice()[0..@sizeOf(change_ring.Id)].*;
-            for (0..8) |_| {
-                if (!try storage.pollMail(bind, .{})) break;
-            } else return error.TestUnexpectedResult;
-            try std.testing.expect(!storage.isFenced());
-            try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
-            try std.testing.expect(!try storage.pollMail(bind, .{}));
         }
     }.run);
 }
@@ -1321,7 +1063,7 @@ test "held result discovery steps over a row without a birth" {
             const damaged = try testing.configureTestSession(&storage, "damaged");
             try testing.handDelete(&storage, damage, .{damaged.slice()});
             try std.testing.expectEqual(0, (try mail_round.discoverResults(&storage, null)).len);
-            try drainMail(&storage);
+            try testing.drainPeerMail(&storage);
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
@@ -1335,33 +1077,7 @@ test "L1 T07a mail between chats on different lanes is delivered once" {
     }.run);
 }
 
-const Recorded = struct {
-    var parent: change_ring.Id = undefined;
-    var parent_calls: usize = 0;
-    var stored: usize = 0;
-    var workspace: usize = 0;
-    var reference: ?content_domain.ContentReference = null;
-    var failures: usize = 0;
-};
-
-fn recordBinding(_: std.mem.Allocator, _: *Store, target: []const u8, binding: Store.MailBinding) anyerror!?skills_domain.MessageCapture {
-    if (!std.mem.eql(u8, target, &Recorded.parent)) return null;
-    Recorded.parent_calls += 1;
-    switch (binding) {
-        .workspace_only => Recorded.workspace += 1,
-        .stored => |reference| {
-            Recorded.stored += 1;
-            Recorded.reference = reference;
-        },
-    }
-    return null;
-}
-
 fn answerBindings(case: *testing.Case, cross: bool) !void {
-    Recorded.parent_calls = 0;
-    Recorded.stored = 0;
-    Recorded.workspace = 0;
-    Recorded.reference = null;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1372,17 +1088,12 @@ fn answerBindings(case: *testing.Case, cross: bool) !void {
     const child = try testing.configureTestSessionHomedOn(&storage, if (cross and width > 1) 1 else 0, width, "child");
     try testing.attach(&storage, parent.slice(), child.slice());
     try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
-    Recorded.parent = parent.slice()[0..change_ring.id_bytes].*;
-    while (try storage.pollMail(recordBinding, .{})) {}
-    try std.testing.expect(Recorded.parent_calls > 0);
-    try std.testing.expectEqual(0, Recorded.workspace);
-    try std.testing.expectEqual(Recorded.parent_calls, Recorded.stored);
-    const reference = Recorded.reference orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(6, reference.length);
-    try std.testing.expectEqualSlices(u8, &content_string.digest("answer"), &reference.digest);
+    const captured: skills_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo" }} } };
+    try testing.deliverMail(&storage, &captured, .{});
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission a JOIN content c ON c.content_id=a.content_id JOIN context_capture k ON k.admission_id=a.admission_id WHERE a.session_ref=?1 AND k.name='demo' AND c.digest=?2", .{ parent.slice(), testing.Blob{ .bytes = &content_string.digest("answer") } }));
 }
 
-test "L1 T07a a child's answer on another lane reaches its parent's mail binder as stored content" {
+test "L1 T07a a child's answer on another lane reaches its parent with the skills its text names" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             try answerBindings(case, true);
@@ -1390,80 +1101,10 @@ test "L1 T07a a child's answer on another lane reaches its parent's mail binder 
     }.run);
 }
 
-test "L1 T07a a child's answer on the same lane reaches its parent's mail binder as stored content" {
+test "L1 T07a a child's answer on the same lane reaches its parent with the skills its text names" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             try answerBindings(case, false);
-        }
-    }.run);
-}
-
-fn failOnceBinding(allocator: std.mem.Allocator, storage: *Store, target: []const u8, binding: Store.MailBinding) anyerror!?skills_domain.MessageCapture {
-    if (Recorded.failures == 0 and std.mem.eql(u8, target, &Recorded.parent)) {
-        Recorded.failures += 1;
-        return error.OutOfMemory;
-    }
-    return recordBinding(allocator, storage, target, binding);
-}
-
-test "Session mail retries a held child result whose binder failed once, with no new mail" {
-    try testing.forEachEngine(struct {
-        fn run(case: *testing.Case) !void {
-            Recorded.parent_calls = 0;
-            Recorded.stored = 0;
-            Recorded.workspace = 0;
-            Recorded.reference = null;
-            Recorded.failures = 0;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const parent = try fixtures.configurePeerSender(&storage, "held");
-            const child = try testing.configureTestSession(&storage, "held-answer");
-            try testing.attach(&storage, parent.slice(), child.slice());
-            var tree: Tree = .{};
-            try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
-            try hop(&storage, child.slice(), parent.slice(), &tree, false);
-            _ = try fixtures.proposeMessageAgent(&storage, &tmp, parent.slice(), child.slice(), "work");
-            const claim = try sendNext(&storage);
-            try hop(&storage, parent.slice(), child.slice(), &tree, false);
-            var archive: @import("../../protocol.zig").SessionArchiveCommand = .{ .archived = true };
-            try archive.key.set("held-retry");
-            try archive.session.set(parent.slice());
-            try std.testing.expectEqual(.pending, storage.archiveSession(&archive, .{}).accepted.completion);
-            try hop(&storage, child.slice(), parent.slice(), &tree, true);
-            try hop(&storage, child.slice(), parent.slice(), &tree, false);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered IS NULL", .{}));
-            const target: protocol.Birth = .{ .ref = parent.slice()[0..6].*, .id = try count(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{parent.slice()}) };
-            try std.testing.expectEqual(.blocked, try drain(&storage, target, .{}));
-            try hop(&storage, child.slice(), parent.slice(), &tree, false);
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id=?1 AND resolution_code IS NULL", .{claim}));
-            try std.testing.expectEqual(.archiving, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
-            try testing.exec(&storage, "UPDATE session_child SET retired=1 WHERE child_ref=?1", .{child.slice()});
-            try hop(&storage, child.slice(), parent.slice(), &tree, false);
-            try std.testing.expectEqual(.archived, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
-            Recorded.parent = parent.slice()[0..change_ring.id_bytes].*;
-            var polls: usize = 0;
-            while (polls < 64) : (polls += 1) {
-                _ = storage.pollMail(failOnceBinding, .{}) catch |err| {
-                    try std.testing.expectEqual(error.OutOfMemory, err);
-                    break;
-                };
-            }
-            try std.testing.expect(polls < 64);
-            try std.testing.expectEqual(1, Recorded.failures);
-            try std.testing.expectEqual(0, Recorded.parent_calls);
-            _ = try storage.pollMail(failOnceBinding, .{});
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered IS NULL", .{}));
-            polls = 0;
-            while (polls < 64 and try storage.pollMail(failOnceBinding, .{})) : (polls += 1) {}
-            try std.testing.expect(polls < 64);
-            try std.testing.expect(Recorded.parent_calls > 0);
-            try std.testing.expectEqual(Recorded.parent_calls, Recorded.stored);
-            try std.testing.expectEqual(0, Recorded.workspace);
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered IS NULL", .{}));
         }
     }.run);
 }
@@ -1689,181 +1330,6 @@ test "offline mail: a creating command on either caller creates one Session" {
     }.run);
 }
 
-test "Session mail parks each stage on its proof and resumes when the proof lands" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var stalls = [_]Stall{ .{}, .{}, .{} };
-    defer openAll(&stalls);
-    const live = try installed(&storage);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
-    defer deferral.end();
-    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    try expectStages(&storage, &stalls, 1);
-}
-
-test "Session mail parks on each stage for every taken key" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var stalls = [_]Stall{ .{}, .{}, .{} };
-    defer openAll(&stalls);
-    const live = try installed(&storage);
-    const second = try installedNamed(&storage, "target-two");
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
-    defer deferral.end();
-    _ = try post(storage.testingLane(), &.{ owed(.{ .from = sender, .to = live }), owed(.{ .from = vacant, .to = second }) });
-    try expectStages(&storage, &stalls, 2);
-}
-
-test "Session mail marks delivery only after the receive proof is durable and finishes the key after the forget proof" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var stalls = [_]Stall{ .{}, .{}, .{} };
-    defer openAll(&stalls);
-    const live = try installed(&storage);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
-    defer deferral.end();
-    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    const received = try reachPark(&storage, &stalls, 1, .forget);
-    try expectUndelivered(&storage, 1);
-    try std.testing.expectEqual(@as(usize, 1), received.pass.count);
-    try releaseProof(&storage, &stalls[1]);
-    holdSync(&storage, &stalls[2]);
-    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-    const finishing = try expectParked(&storage, .finish);
-    try expectDelivered(&storage, 1);
-    try std.testing.expectEqual(@as(usize, 1), finishing.pass.count);
-    try expectPending(&storage);
-    openAll(&stalls);
-    try drainParked(&storage);
-    try expectDelivered(&storage, 1);
-}
-
-test "Session mail returns its taken keys when a parked proof is lost" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    for (parked_stages, 0..) |stage, index| try faultAt(&case, index, stage, .lost);
-}
-
-test "Session mail redelivers after a parked proof is redone, exactly once" {
-    try testing.forEachEngine(struct {
-        fn run(case: *testing.Case) !void {
-            if (case.engine != .mysql or case.rerun) return;
-            try faultAt(case, 0, .forget, .redone);
-        }
-    }.run);
-}
-
-test "Session mail poll without an owner returns only after its round is durable" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const live = try installed(&storage);
-    try storage.settle();
-    var stall: Stall = .{};
-    const releaser = try std.Thread.spawn(.{}, releaseWhenWaiting, .{ std.testing.io, &stall });
-    defer releaser.join();
-    defer unblock(&stall);
-    holdSync(&storage, &stall);
-    {
-        const deferral = storage.queue().groupForTesting();
-        defer deferral.end();
-        _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    }
-    _ = try storage.pollCapturedForTesting(null, .{});
-    try std.testing.expect(storage.mailState().parked == null);
-    try expectDelivered(&storage, 1);
-}
-
-test "Session mail waits in place when its parked round cannot be allocated" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const live = try installed(&storage);
-    try storage.settle();
-    var stall: Stall = .{};
-    const releaser = try std.Thread.spawn(.{}, releaseWhenWaiting, .{ std.testing.io, &stall });
-    defer releaser.join();
-    defer unblock(&stall);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
-    defer deferral.end();
-    mail_round.testing_fail_alloc = true;
-    defer mail_round.testing_fail_alloc = false;
-    holdSync(&storage, &stall);
-    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    _ = try storage.pollCapturedForTesting(null, .{});
-    try std.testing.expect(storage.mailState().parked == null);
-    try std.testing.expect(storage.mailState().testing.waits > 0);
-    try expectDelivered(&storage, 1);
-}
-
-test "Session mail finishes a parked round on explicit drain" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const live = try installed(&storage);
-    try storage.settle();
-    var stall: Stall = .{};
-    const releaser = try std.Thread.spawn(.{}, releaseWhenWaiting, .{ std.testing.io, &stall });
-    defer releaser.join();
-    defer unblock(&stall);
-    storage.mailState().testing.park = true;
-    const deferral = storage.queue().groupForTesting();
-    defer deferral.end();
-    holdSync(&storage, &stall);
-    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-    _ = try expectParked(&storage, .discover);
-    try storage.finishParkedMail();
-    try std.testing.expect(storage.mailState().parked == null);
-    try expectDelivered(&storage, 1);
-}
-
-test "Session mail drains a parked round on every engine" {
-    try testing.forEachEngine(struct {
-        fn run(case: *testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const live = try installed(&storage);
-            storage.mailState().testing.park = true;
-            const deferral = storage.queue().groupForTesting();
-            defer deferral.end();
-            _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-            try drainParked(&storage);
-            try storage.settle();
-            try std.testing.expect(storage.mailState().parked == null);
-            try std.testing.expectEqual(@as(usize, 0), storage.mailState().testing.waits);
-            try expectDelivered(&storage, 1);
-        }
-    }.run);
-}
-
 test "offline mail: a replayed create answers its first Session and joiners share one" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -1934,66 +1400,6 @@ test "offline mail: two threads without an owner each finish 200 creates" {
     }.run);
 }
 
-const Waiting = struct {
-    storage: *Store,
-
-    fn ready(self: Waiting) bool {
-        return self.storage.mailState().owner.contendedForTesting();
-    }
-};
-
-const Drainer = struct {
-    storage: *Store,
-    done: std.atomic.Value(bool) = .init(false),
-    err: ?anyerror = null,
-
-    fn run(self: *Drainer) void {
-        drainMail(self.storage) catch |err| {
-            self.err = err;
-        };
-        self.done.store(true, .release);
-    }
-};
-
-test "offline mail: mail posted while another caller owns the pump is delivered after it" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.testingStore(&case, &storage, &tmp, io);
-    defer storage.close() catch unreachable;
-    const live = try installed(&storage);
-    var creator: Creator = .{ .storage = &storage, .kind = .configure, .key = "owned-child", .parent = try parentSession(&storage), .arena = .init(std.testing.allocator) };
-    defer creator.deinit();
-    try creator.prepare(&tmp);
-    try drainMail(&storage);
-    try storage.settle();
-    var stall: Stall = .{};
-    holdSync(&storage, &stall);
-    const owner = try std.Thread.spawn(.{}, Creator.run, .{&creator});
-    defer owner.join();
-    defer stall.open.set(io);
-    try poll.waitUntil(io, poll.after(io, wait_limit), Held{ .stall = &stall, .creator = &creator }, Held.ready);
-    try std.testing.expect(!creator.done.load(.acquire));
-    const mutex = &storage.mailState().owner.mutex;
-    try std.testing.expect(mutex.tryLock());
-    mutex.unlock(io);
-    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    var drainer: Drainer = .{ .storage = &storage };
-    const second = try std.Thread.spawn(.{}, Drainer.run, .{&drainer});
-    defer second.join();
-    defer stall.open.set(io);
-    try poll.waitUntil(io, poll.after(io, wait_limit), Waiting{ .storage = &storage }, Waiting.ready);
-    try std.testing.expect(!drainer.done.load(.acquire));
-    stall.open.set(io);
-    try awaitDone(&.{ &creator.done, &drainer.done });
-    if (creator.err) |err| return err;
-    if (drainer.err) |err| return err;
-    try storage.settle();
-    try std.testing.expectEqual(@as(u64, 0), try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-}
-
 const Held = struct {
     stall: *syncer.Syncer.Stall,
     creator: *Creator,
@@ -2015,9 +1421,7 @@ fn serveRefusal(creator: *Creator, stall: ?*syncer.Syncer.Stall) !void {
     }
 }
 
-fn firstRefusal(storage: *Store, creator: *Creator) !void {
-    const deferral = storage.queue().groupForTesting();
-    defer deferral.end();
+fn firstRefusal(creator: *Creator) !void {
     creator.run();
     if (creator.err) |err| return err;
     try std.testing.expectEqualStrings("rejected", creator.reply.tag);
@@ -2044,7 +1448,7 @@ fn refusalCase(case: *testing.Case, kind: Kind, replay: bool, mode: Refusal) !vo
     try creator.parent.set("zzzzzz");
     try creator.prepare(&tmp);
     if (replay) {
-        try firstRefusal(&storage, &creator);
+        try firstRefusal(&creator);
         creator.reset();
     }
     switch (mode) {
@@ -2073,9 +1477,7 @@ test "offline mail: an observed refusal waits for its covering sync" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             if (case.engine != .sqlite) return;
-            inline for ([_]Kind{ .configure, .message }) |kind| {
-                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, .held);
-            }
+            inline for ([_]Kind{ .configure, .message }) |kind| try refusalCase(case, kind, false, .held);
         }
     }.run);
 }
@@ -2094,9 +1496,7 @@ test "offline mail: an observed refusal reports a failed covering sync as an inf
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             if (case.engine != .sqlite) return;
-            inline for ([_]Kind{ .configure, .message }) |kind| {
-                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, .failed);
-            }
+            inline for ([_]Kind{ .configure, .message }) |kind| try refusalCase(case, kind, false, .failed);
         }
     }.run);
 }

@@ -513,12 +513,6 @@ pub const Lifecycle = struct {
         return error.Fence;
     }
 
-    pub fn finishParkedMailOnExit(self: *Lifecycle, store: *store_module.Store) void {
-        store.finishParkedMail() catch |err| {
-            self.mailRoundFailed(store, err) catch {};
-        };
-    }
-
     pub fn fenceDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
         const line = self.fence(.stopping, phase, err);
         if (line == .none) return;

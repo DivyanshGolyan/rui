@@ -144,10 +144,8 @@ fn Producer(comptime T: type) type {
             }
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
             var birth = makeBirth(db, T, pending, input, faults);
-            if (!try birth.submit(db)) {
-                if (dispatch == .host or !@import("builtin").is_test) return error.MultiLaneDispatchUnavailable;
-                try @import("testing_live.zig").birth(std.testing.allocator, db, &birth);
-            }
+            const served = @import("builtin").is_test and dispatch == .direct and try @import("testing_live.zig").birth(std.testing.allocator, db, &birth);
+            if (!served and !try birth.submit(db)) return error.MultiLaneDispatchUnavailable;
             if (T == commands.StartAgent) return birth.agent;
         }
     };

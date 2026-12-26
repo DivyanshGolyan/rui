@@ -422,9 +422,7 @@ test "a creation whose frame cannot be read is left out, and another chat's mail
             try std.testing.expect(try storage.sendAgentMessage(first, healthy.slice(), .{}) == .queued);
             const frame = try testing.queryU64(&storage, "SELECT content_id FROM session_mail WHERE kind='create'", .{});
             try testing.handDelete(&storage, "UPDATE content SET byte_length=1048576 WHERE content_id=?1", .{frame});
-            for (0..8) |_| {
-                if (!try storage.pollCapturedForTesting(null, .{})) break;
-            } else return error.MailNeverSettled;
+            try testing.drainPeerMail(&storage);
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
         }

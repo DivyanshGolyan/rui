@@ -724,20 +724,25 @@ pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const 
 }
 
 const MessageCapture = @import("domain/skills.zig").MessageCapture;
+const testing_live = @import("testing_live.zig");
 
 pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
     const sent = try storage.sendAgentMessage(binding, target, .{});
     if (sent != .queued) return false;
-    try pumpMail(storage, captured, .{});
+    try deliverMail(storage, captured, .{});
     return 1 == try queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
 }
 
-fn pumpMail(storage: *Store, captured: ?*const MessageCapture, faults: store_core.Faults) !void {
-    while (try storage.pollCapturedForTesting(captured, faults)) {}
+pub fn deliverMail(storage: *Store, captured: ?*const MessageCapture, faults: store_core.Faults) !void {
+    return testing_live.deliverCaptured(std.testing.allocator, storage, captured, faults);
+}
+
+pub fn deliverMailReading(storage: *Store, files: @import("domain/mail_capture.zig").Files, faults: store_core.Faults) !void {
+    return testing_live.deliverMail(std.testing.allocator, storage, files, faults);
 }
 
 pub fn drainPeerMail(storage: *Store) !void {
-    return pumpMail(storage, null, .{});
+    return deliverMail(storage, null, .{});
 }
 
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {

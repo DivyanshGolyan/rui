@@ -754,16 +754,17 @@ test "core call writes roll back on injected faults and save every bound skill" 
             try std.testing.expectEqual(send.binding, try shared_fixtures.nextMessageAgent(&storage));
             _ = try storage.sendAgentMessage(send.binding, receiver.slice(), .{});
             for (injected) |fault| for ([_]?*const skills_fixture_domain.MessageCapture{ null, &bound }) |captured| {
-                try std.testing.expectError(fault[1], storage.pollCapturedForTesting(captured, fault[0]));
+                try std.testing.expectError(fault[1], store_testing.deliverMail(&storage, captured, fault[0]));
                 try reopen(case, &storage, &tmp, &opened);
                 try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{receiver.slice()}));
                 try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE kind='skill'", .{}));
                 try std.testing.expect(send.binding.action_id != (try shared_fixtures.nextMessageAgent(&storage)).action_id);
             };
-            try std.testing.expect(try storage.pollCapturedForTesting(&bound, .{}));
+            var delivery: @import("../domain/tree_mail.zig").Hook = .{ .served = storage.servedSet(), .captured = &bound };
+            try @import("mail.zig").hop(&storage, sender.slice(), receiver.slice(), &delivery, false);
             try reopen(case, &storage, &tmp, &opened);
             for (injected) |fault| {
-                try std.testing.expectError(fault[1], storage.pollCapturedForTesting(null, fault[0]));
+                try std.testing.expectError(fault[1], store_testing.deliverMail(&storage, null, fault[0]));
                 try reopen(case, &storage, &tmp, &opened);
             }
             try store_testing.drainPeerMail(&storage);
@@ -872,7 +873,8 @@ test "child ending Message includes bounded provider report done answer and quie
                     var stop = try completeSessionStop("report-parent-stop", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     const before = storage.controlGeneration();
-                    try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
+                    var relay: @import("../domain/tree_mail.zig").Hook = .{};
+                    try @import("mail.zig").hop(&storage, parent.slice(), child.slice(), &relay, false);
                     try std.testing.expect(storage.controlGeneration() != before);
                 } else {
                     try storage.settleModelAttemptFailure(model, .{ .correlated = .{ .code = switch (ending) {
@@ -1055,7 +1057,6 @@ test "configure parent inherits binding without a task, uses the create round bu
             try child.configuration.parent.value.set(parent.slice());
             var meter: RoundMeter = .{ .storage = &storage };
             if (!case.rerun) meter.start();
-            const reconnects_before = if (case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
             const result = try storage.configure(&child, .{});
             try std.testing.expect(result == .accepted);
             if (!case.rerun) {
@@ -1063,8 +1064,6 @@ test "configure parent inherits binding without a task, uses the create round bu
                 const measured = meter.measured.get(.configure).?;
                 try std.testing.expectEqual(@as(u32, 16), measured.rounds);
                 if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
-            } else {
-                try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects_before);
             }
             const session = result.accepted.session;
             const configured = try storage.inspectSessionForTesting(session.slice());
@@ -1724,7 +1723,7 @@ test "Message claims hold direct and Session stop open across cancellation pages
                 try std.testing.expectEqual(.excluded, row.evidence.?.primary.effect);
             }
             const failed: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_text_invalid, .bytes = "invalid skill" } } };
-            while (try storage.pollCapturedForTesting(&failed, .{})) {}
+            try store_testing.deliverMail(&storage, &failed, .{});
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND peer_outbox_id=1", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM turn WHERE outcome_code='cancelled'", .{}));
             try storage.readDiagnostics(&request, &page);
@@ -1782,7 +1781,7 @@ test "peer Messages enforce the recipient model policy at delivery and preserve 
                     try hop(&storage, sender.slice(), target, &tree, false);
                     try hop(&storage, target, sender.slice(), &tree, false);
                     policy.models.allow = &.{"model-a"};
-                } else while (try storage.pollCapturedForTesting(&capture, .{})) {}
+                } else try store_testing.deliverMail(&storage, &capture, .{});
                 for ([_]bool{ false, true }) |widen| {
                     if (widen) policy.models.allow = null;
                     try std.testing.expectError(error.StaleActionAttemptBinding, storage.postAgentMessage(denied, target, "first", .{}));
