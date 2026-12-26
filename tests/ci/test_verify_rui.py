@@ -2342,7 +2342,7 @@ class SettingsTerminal:
         if key == "Esc":
             self.open = False
         elif key in ("Up", "Down"):
-            self.row += 1 if key == "Down" else -1
+            self.row = min(max(self.row + (1 if key == "Down" else -1), 0), len(self.rows) - 1)
         elif key == "Enter" and self.open:
             self.activate(self.rows[self.row])
 
@@ -2365,7 +2365,7 @@ class UpgradeFramesTest(unittest.TestCase):
             scenario.write_text(json.dumps({"sizes": ["140x40"], "states": [
                 {"name": "current", "upgrade": "current", "open": "overview", "steps": []}]}))
             args = types.SimpleNamespace(scenario=str(scenario), sizes=None, only="current", sha="a" * 40)
-            with patch("os.getuid", return_value=0), patch("os.geteuid", return_value=0), \
+            with patch.multiple(os, getuid=lambda: 0, geteuid=lambda: 0), \
                     patch.dict(frames.__globals__, {"load_build": lambda *_args: self.fail("loaded build before root refusal"),
                                                    "cmd_new": lambda *_args: self.fail("launched run as root")}), \
                     contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
@@ -2375,7 +2375,7 @@ class UpgradeFramesTest(unittest.TestCase):
     def test_upgrade_fixture_identity_requires_explicit_matching_dedicated_account(self):
         import pwd
         guard = self.helper["require_upgrade_fixture_user"]
-        with patch("os.getuid", return_value=1234), patch("os.geteuid", return_value=1234), \
+        with patch.multiple(os, getuid=lambda: 1234, geteuid=lambda: 1234), \
                 patch.object(pwd, "getpwuid", return_value=types.SimpleNamespace(pw_name="rui-s7-sidebar")):
             for expected in ("", "ordinary-user"):
                 with self.subTest(expected=expected), patch.dict(os.environ, {"VERIFY_RUI_UPGRADE_FIXTURE_USER": expected}), \
@@ -2548,8 +2548,9 @@ class UpgradeFramesTest(unittest.TestCase):
                         terminal.wait = wait
                         releases = types.SimpleNamespace(version="1", requests=["/releases/redirect"])
                         gate = object() if upgrade == "updating" else None
-                        drive(types.SimpleNamespace(home=Path(directory)), terminal,
-                              {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"))
+                        with patch("time.sleep"):
+                            drive(types.SimpleNamespace(home=Path(directory)), terminal,
+                                  {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"))
                         self.assertEqual(activated, ["Settings", "Version"] if updates else [])
                         self.assertFalse(terminal.open)
                         for marker in ([" · publishing"] + ["Updating…"] * (side == "after") if gate else []):
@@ -2608,7 +2609,8 @@ class UpgradeFramesTest(unittest.TestCase):
                 events.append(specimen["name"])
                 specimens.append(specimen)
                 return {"ok": True}
-            with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture}):
+            with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture}), \
+                    patch("time.sleep"):
                 journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
                         (releases, None, "0.70.10000"), root, (46, 30))
             self.assertFalse(terminal.open)
