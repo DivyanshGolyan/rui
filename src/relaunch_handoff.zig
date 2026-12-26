@@ -641,6 +641,35 @@ test "handoff ignores malformed missing mismatched and insecure files once" {
     }
 }
 
+test "handoff denied directory open fails only for a private directory" {
+    const Denied = struct {
+        fn openDir(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+            if (std.mem.eql(u8, path, directory_name)) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+    };
+    var fixture = try Fixture.create();
+    defer fixture.deinit();
+    const bytes = try encode(std.testing.allocator, empty_payload);
+    defer std.testing.allocator.free(bytes);
+    const path = try writeEncoded(fixture.init(), fixture.home, bytes);
+    defer std.testing.allocator.free(path);
+    var init = fixture.init();
+    var table = init.io.vtable.*;
+    table.dirOpenDir = Denied.openDir;
+    init.io.vtable = &table;
+    try fixture.environment.put("RUI_RELAUNCH", path);
+    try std.testing.expectError(error.AccessDenied, read(init, fixture.home, "/store"));
+    try std.testing.expect(!pending(&fixture.environment));
+
+    try fixture.environment.put("RUI_RELAUNCH", path);
+    try fixture.tmp.dir.setFilePermissions(std.testing.io, directory_name, .fromMode(0), .{});
+    const insecure = read(init, fixture.home, "/store");
+    try fixture.tmp.dir.setFilePermissions(std.testing.io, directory_name, .fromMode(0o700), .{});
+    try std.testing.expect(try insecure == null);
+    try std.testing.expect(!pending(&fixture.environment));
+}
+
 test "handoff refuses nonprivate directories and never follows symlinks" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
