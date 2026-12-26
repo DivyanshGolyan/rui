@@ -2523,6 +2523,15 @@ pub const State = struct {
         return self.cursor.selected;
     }
 
+    pub fn rosterUsage(self: *const State) @import("profile_memory.zig").Roster {
+        return .{
+            .count = self.multi.roster.count(),
+            .capacity = self.multi.roster.capacity(),
+            .rows = @intCast(self.rows.items.len),
+            .row_capacity = @intCast(self.rows.capacity),
+        };
+    }
+
     pub fn memoryShown(self: *const State) ?Memory {
         return self.memory;
     }

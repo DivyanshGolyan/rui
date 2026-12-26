@@ -452,6 +452,10 @@ pub const Home = struct {
         return h.calls.contains(action_id);
     }
 
+    pub fn heldTasks(h: *const Home) usize {
+        return h.calls.tasks.held.count();
+    }
+
     pub fn busy(h: *const Home) bool {
         return h.picked() or h.current != null or h.calls.any() or h.calls.tasks.any();
     }

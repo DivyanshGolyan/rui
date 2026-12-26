@@ -581,6 +581,7 @@ fn initScreen(self: *Self, screen: *SessionScreen) !void {
 fn prepareFrame(raw: *anyopaque, _: u16) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.attention.readCaps(&self.caps);
+    timing.publishRoster(self.state.rosterUsage());
     return self.state.initialPresentation(self.root.listVisible()) == .held;
 }
 

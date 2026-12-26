@@ -2431,6 +2431,11 @@ const NativeTurn = struct {
         sweep.note(advanceBash(run, native.workspace, native.now()));
         const scanned = native.now();
         sweep.note(native.advanceRetainedCleanup(scanned, cleanup));
+        if (lifecycle.memory_profile.wantsWork() and (run.shared.store.kind() != .sqlite or primary.available())) {
+            var held: usize = 0;
+            for (run.homes) |home| held += home.mcp.heldTasks();
+            lifecycle.memory_profile.publishWork(primary.sqliteCacheBytes(), held);
+        }
         native.corpus = if (run.shared.store.kind() == .sqlite and primary.available()) catchUpCorpus(run, &native.index_pace) else .current;
         return scanned;
     }

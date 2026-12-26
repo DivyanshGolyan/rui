@@ -15,8 +15,13 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__GLIBC__)
+#include <dlfcn.h>
+#include <malloc.h>
+#endif
 #if defined(__APPLE__)
 #include <libproc.h>
+#include <malloc/malloc.h>
 #include <sys/proc.h>
 #include <sys/resource.h>
 #include <sys/proc_info.h>
@@ -385,6 +390,24 @@ static int footprint(int pid, unsigned long long *bytes, unsigned long long *swa
 
 int rui_process_footprint(int pid, unsigned long long *bytes) {
     return footprint(pid, bytes, NULL);
+}
+
+void rui_profile_allocator(unsigned long long *in_use, unsigned long long *reserved) {
+    *in_use = *reserved = ULLONG_MAX;
+#if defined(__APPLE__)
+    malloc_statistics_t stats;
+    malloc_zone_statistics(NULL, &stats);
+    *in_use = stats.size_in_use;
+    *reserved = stats.size_allocated;
+#elif defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 33)
+    struct mallinfo2 (*read_info)(void) = dlsym(RTLD_DEFAULT, "mallinfo2");
+    if (!read_info) return;
+    struct mallinfo2 info = read_info();
+    *in_use = info.uordblks + info.hblkhd;
+    *reserved = info.arena + info.hblkhd;
+#endif
+#endif
 }
 
 void rui_profile_memory(unsigned long long *bytes, unsigned long long *swap, unsigned long long *dirty) {
