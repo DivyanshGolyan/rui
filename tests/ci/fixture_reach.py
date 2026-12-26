@@ -22,6 +22,7 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
+RECORDING_STATUS = "recording-ok"
 
 DECLARATION = re.compile(r"^( *)(?:pub )?(?:(?:inline|noinline|export|extern) )?fn (\w+)\(")
 CONTAINER = re.compile(r"^( *)(?:pub )?const (\w+) = (?:extern |packed )?(?:struct|union|enum|opaque)\b.*\{$")

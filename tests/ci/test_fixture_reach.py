@@ -2,6 +2,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import fixture_reach
 
@@ -150,6 +151,38 @@ class LoadTest(unittest.TestCase):
 
 
 class RecordingsTest(unittest.TestCase):
+    def test_a_failed_setup_invalidates_the_batch_even_with_covered_siblings(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(fixture_reach, "pc_table", return_value=[0x10]):
+            root = Path(directory)
+            source = root / "src/x.zig"
+            source.parent.mkdir()
+            source.write_text("fn ran() void {}\n")
+            (root / "rui-1.pcs").write_bytes(b"\0")
+            self.assertEqual(fixture_reach.collect(root, root, root), {})
+            (root / "rui-2.pcs").write_bytes(b"\1")
+            with patch.object(fixture_reach, "lines", return_value={str(source): {1}}):
+                self.assertEqual(fixture_reach.collect(root, root, root), {"src/x.zig": ["ran"]})
+                (root / fixture_reach.RECORDING_STATUS).touch()
+                with self.assertRaises(SystemExit):
+                    fixture_reach.collect(root, root, root)
+
+    def test_a_fixture_failure_is_distinct_from_a_recording_failure_before_any_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status = Path(directory) / "pcs" / fixture_reach.RECORDING_STATUS
+
+            def execute(command, **kwargs):
+                if command[-1] == "recorder-failed":
+                    with status.open("r+b") as prepared:
+                        prepared.truncate(0)
+                return subprocess.CompletedProcess(command, int(command[-1] == "fixture-failed"), stdout="revision")
+
+            with patch.object(subprocess, "run", side_effect=execute):
+                result = fixture_reach.run(["fixture-failed", "no-edges"], directory, directory)
+                self.assertEqual(result["failed"], ["fixture-failed"])
+                self.assertEqual(result["fixtures"], {"fixture-failed": {}, "no-edges": {}})
+                with self.assertRaises(SystemExit):
+                    fixture_reach.run(["no-edges", "recorder-failed"], directory, directory)
+
     def test_recordings_group_by_the_binary_that_wrote_them(self):
         with tempfile.TemporaryDirectory() as directory:
             for name in ("rui-reach-check-11.pcs", "rui-reach-check-12.pcs", "rui-reach-pause-check-13.pcs", "note.txt"):
