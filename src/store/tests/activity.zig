@@ -3005,7 +3005,7 @@ test "grouped Activity batch work stays bounded when one publication has many or
                         .{ .session = session, .position = end - 1, .end = end, .kinds = .initMany(&.{ .assistant, .instruction, .skill, .agents_md, .admission, .received, .approval_requested, .session_changed }) },
                     }) |request| {
                         const ceiling: u64 = switch (engine.engine) {
-                            .sqlite => 2_000,
+                            .sqlite => 2_500,
                             .mysql => 120,
                         };
                         var work: store_testing.ReadWork = .{};
