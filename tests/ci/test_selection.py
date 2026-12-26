@@ -3,7 +3,7 @@ import functools
 import json
 import re
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, chdir
 from pathlib import Path
 import signal
 import shutil
@@ -359,17 +359,26 @@ class BinarySourceSelectionTest(unittest.TestCase):
         name = "src/fixtures/all octets.bin"
         self.write(name, raw)
         head = self.commit()
-        previous = Path.cwd()
-        try:
-            os.chdir(self.root)
+        with chdir(self.root / "src"):
             text = revision_text(head, name)
             absent = revision_text(head, "src/absent.bin")
-        finally:
-            os.chdir(previous)
         self.assertIsInstance(text, str)
         self.assertEqual(text.encode("utf-8", "surrogateescape"),
                          raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
         self.assertIsNone(absent)
+
+    def test_revision_contents_rejects_unreadable_trees_and_blobs(self):
+        from select_tests import revision_contents
+        from test_trusted_main import tree_with_missing_blob
+
+        base = self.commit()
+        name = "src/store/tests/mail.zig"
+        self.write(name, b'test "mail" { try forEachEngine(testMail); }')
+        tree = tree_with_missing_blob(self.root, name)
+        with chdir(self.root):
+            for revision in ("unknown-revision", tree):
+                with self.subTest(revision=revision), self.assertRaises(subprocess.CalledProcessError):
+                    revision_contents([name], base, revision)
 
     def test_binary_add_edit_delete_preserve_graph_and_fallback_selection(self):
         name = "src/fixtures/all octets.bin"

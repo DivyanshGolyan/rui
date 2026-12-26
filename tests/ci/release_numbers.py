@@ -32,17 +32,15 @@ def released_tag(root):
 
 
 def main_base(root):
-    if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q", "origin/main"],
-                      capture_output=True).returncode:
-        return None
-    return trusted_main.merge_base(root)
+    main = trusted_main.origin_main(root)
+    return None if main is None else trusted_main.merge_base(root, main)
 
 
 def exact_stack_base(root, base, *, recover_history=False):
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise AssertionError("The stacked base must be an exact commit SHA")
     parents = git(root, "show", "-s", "--format=%P", "HEAD").split()
-    if len(parents) != 2 or parents[0] != git(root, "rev-parse", "--verify", "refs/remotes/origin/main").strip():
+    if len(parents) != 2 or parents[0] != trusted_main.origin_main(root):
         raise AssertionError("Expected a candidate with exactly the pinned main and PR parents")
     pr_head = parents[1]
 
