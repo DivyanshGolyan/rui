@@ -3503,19 +3503,27 @@ test "openai-chat-completions/1 interleaved calls preserve provider failures and
     const busy = "data: {\"error\":{\"message\":\"busy\",\"type\":\"server_error\",\"code\":null}}\n\n";
     const overflow = "data: {\"error\":{\"message\":\"Too long.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}\n\n";
     const quota = "data: {\"error\":{\"message\":\"Quota.\",\"type\":\"invalid_request_error\",\"code\":\"insufficient_quota\"}}\n\n";
+    const one_call = 5 * output_format.output_metadata_record_bytes;
+    const finish = comptime chatChunk("{}", "\"tool_calls\"");
+    inline for (.{ c.text, finish }) |boundary| {
+        try std.testing.expectError(error.MetadataScratchExhausted, validateTestingWire(&tmp, chat_codec, ordered ++ boundary ++ busy, one_call, .assistant_response));
+        try std.testing.expectError(error.MetadataScratchExhausted, validateTestingWire(&tmp, chat_codec, interleaved ++ boundary ++ busy, one_call, .assistant_response));
+    }
     inline for (.{ busy, overflow, quota }, .{ error.TemporaryProviderFailure, error.ContextOverflow, error.PermanentProviderFailure }) |failure, reason| {
-        try std.testing.expectError(reason, validateTestingWire(&tmp, chat_codec, ordered ++ failure, 65536, .assistant_response));
-        const expected = testing_interpretation.rejected;
-        const provider = testingProviderFailure().*;
-        try std.testing.expectError(reason, validateTestingWire(&tmp, chat_codec, interleaved ++ failure, 65536, .assistant_response));
-        const actual = testing_interpretation.rejected;
-        try std.testing.expectEqual(expected.kind, actual.kind);
-        try std.testing.expectEqualStrings(expected.code, actual.code);
-        try std.testing.expectEqual(expected.location, actual.location);
-        try std.testing.expectEqual(interleaved.len + "data: ".len, actual.location.byte_offset);
-        try std.testing.expectEqual(provider.refusal, testingProviderFailure().refusal);
-        var buffer: [outcome_code.max_report_bytes]u8 = undefined;
-        try expectReport(provider.report.joined(&buffer), &testingProviderFailure().report);
+        for ([_]u64{ 65536, one_call }) |limit| {
+            try std.testing.expectError(reason, validateTestingWire(&tmp, chat_codec, ordered ++ failure, limit, .assistant_response));
+            const expected = testing_interpretation.rejected;
+            const provider = testingProviderFailure().*;
+            try std.testing.expectError(reason, validateTestingWire(&tmp, chat_codec, interleaved ++ failure, limit, .assistant_response));
+            const actual = testing_interpretation.rejected;
+            try std.testing.expectEqual(expected.kind, actual.kind);
+            try std.testing.expectEqualStrings(expected.code, actual.code);
+            try std.testing.expectEqual(expected.location, actual.location);
+            try std.testing.expectEqual(interleaved.len + "data: ".len, actual.location.byte_offset);
+            try std.testing.expectEqual(provider.refusal, testingProviderFailure().refusal);
+            var buffer: [outcome_code.max_report_bytes]u8 = undefined;
+            try expectReport(provider.report.joined(&buffer), &testingProviderFailure().report);
+        }
     }
     try std.testing.expectError(error.InvalidProviderIndex, validateTestingWire(&tmp, chat_codec, interleaved, 65536, .assistant_response));
     try std.testing.expectError(error.InvalidProviderIndex, validateTestingWire(&tmp, chat_codec, c.b ++ c.a ++ busy, 65536, .assistant_response));
