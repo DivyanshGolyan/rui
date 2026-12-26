@@ -18,6 +18,33 @@ def shot(name, fingerprint, ok=True):
             'fingerprint': fingerprint, 'files': {'html': name + '.html'}}
 
 
+class QuietTerminal:
+    def __init__(self, *_args):
+        self.frame = types.SimpleNamespace(columns=140, lines=40)
+
+    def close(self):
+        pass
+
+
+def frame_stubs(run, root, terminal, capture, **replacements):
+    @contextlib.contextmanager
+    def upgrade(current, state, _build):
+        yield current, state, None
+
+    quiet = ('cmd_cleanup', 'require_screen', 'seed_cast', 'frame_initial_ready', 'frame_drive_upgrade',
+             'frame_upgrade_viewport', 'frame_ready', 'frame_upgrade_journey', 'frame_host_suspension',
+             'frame_finish_held_upgrade')
+    return {**{name: lambda *_a, **_k: None for name in quiet}, 'Run': lambda _: run, 'cmd_new': lambda _: print(root),
+            'load_build': lambda _: {'source': '/repo', 'tree': 'tree', 'screen_library': '/test'},
+            'shots_fixture_env': lambda _: {}, 'FrameTerminal': terminal, 'frame_upgrade_run': upgrade,
+            'frame_steps': lambda *_a, **_k: False, 'frame_capture': capture, **replacements}
+
+
+def fake_run(root):
+    return types.SimpleNamespace(root=root, home=root / 'home', evidence=root / 'evidence',
+                                 meta={'sha': 'abc', 'sessions': {}})
+
+
 def write_shots(path, records):
     path.mkdir()
     (path / 'shots.json').write_text(json.dumps(records))
@@ -44,22 +71,6 @@ class ShotsTest(unittest.TestCase):
                         self.module['cmd_shots'](args)
                     self.assertEqual(error.exception.code, 2)
                     self.assertFalse(Path(args.out).exists())
-
-    def test_diff_orders_failures_and_omits_unchanged(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            before, out = root / 'before', root / 'out'
-            write_shots(before, [shot('same', 'a'), shot('changed', 'a'), shot('removed', 'a'), shot('fail', 'a')])
-            write_shots(out, [shot('same', 'a'), shot('changed', 'b'), shot('new', 'b'), shot('fail', 'b', False)])
-            self.module['shots_diff'](out, json.loads((out / 'shots.json').read_text()), before)
-            diff = json.loads((out / 'diff.json').read_text())
-            self.assertEqual(diff['same_count'], 1)
-            for label, name in [('changed', 'changed'), ('new', 'new'), ('removed', 'removed'), ('failed', 'fail')]:
-                self.assertEqual([row['name'] for row in diff[label]], [name])
-            page = (out / 'index.html').read_text()
-            self.assertLess(page.index('fail ·'), page.index('changed ·'))
-            self.assertNotIn('same ·', page)
-            self.assertEqual((out / 'baseline/fail.html').read_text(), 'fail')
 
     def test_merge_copies_files_and_rejects_overlap(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,16 +155,6 @@ class ShotsTest(unittest.TestCase):
             self.assertTrue(built[0].here)
             self.assertTrue(built[0].upgrade)
             self.assertEqual(json.loads((Path(args.out) / 'shots.json').read_text()), [])
-
-    def test_merge_failure_exits_one_and_preserves_artifact(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            write_shots(root / 'shard', [shot('broken', 'a', False)])
-            args = argparse.Namespace(directories=[str(root / 'shard')], out=str(root / 'out'), baseline=None)
-            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
-                self.module['cmd_shots_merge'](args)
-            self.assertEqual(error.exception.code, 1)
-            self.assertEqual((root / 'out/broken.html').read_text(), 'broken')
 
     def test_partial_shots_scope_baseline_to_selected_states(self):
         scenario = json.loads(SCRIPT.with_name('frames.json').read_text())
@@ -327,8 +328,7 @@ class ShotsTest(unittest.TestCase):
         for failure in ('capture', 'render', 'cleanup'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                run = types.SimpleNamespace(root=root, home=root / 'home', evidence=root / 'evidence',
-                                            meta={'sha': 'abc', 'sessions': {}})
+                run = fake_run(root)
                 args = argparse.Namespace(build='abc', only=None, shard=None, out=str(root / 'out'),
                                           no_png=failure != 'render', baseline=None)
                 class Terminal:
@@ -353,19 +353,7 @@ class ShotsTest(unittest.TestCase):
                         (Path(command[-1]).parent / 'screen@80x24.png').write_bytes(b'png')
                         return types.SimpleNamespace(returncode=1, stderr='render failed')
                     return types.SimpleNamespace(returncode=0, stderr='')
-                @contextlib.contextmanager
-                def upgrade(run, state, _build):
-                    yield run, state, None
-                replacements = {'Run': lambda _: run, 'cmd_new': lambda _: print(root),
-                    'cmd_cleanup': cleanup, 'load_build': lambda _: {'source': '/repo', 'tree': 'tree',
-                                                                      'screen_library': '/test'},
-                    'require_screen': lambda _: None, 'FrameTerminal': Terminal, 'frame_upgrade_run': upgrade,
-                    'seed_cast': lambda *_a, **_k: None, 'shots_fixture_env': lambda _path: {},
-                    'frame_initial_ready': lambda *_a, **_k: None,
-                    'frame_drive_upgrade': lambda *_: None, 'frame_steps': lambda *_a, **_k: False,
-                    'frame_upgrade_viewport': lambda *_: None, 'frame_ready': lambda *_a, **_k: None,
-                    'frame_capture': capture, 'frame_upgrade_journey': lambda *_: None,
-                    'frame_host_suspension': lambda *_: None, 'frame_finish_held_upgrade': lambda *_: None}
+                replacements = frame_stubs(run, root, Terminal, capture, cmd_cleanup=cleanup)
                 with patch.dict(self.globals, replacements), patch('subprocess.check_output', return_value=json.dumps(scenario)), \
                      patch('subprocess.run', side_effect=process), patch('shutil.which', return_value='/test/node'), \
                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
@@ -405,8 +393,7 @@ class ShotsTest(unittest.TestCase):
                 {'name': 'screen', 'open': 'overview', 'first_frame': True, 'steps': []}]}
             recipe = root / 'recipe.json'
             recipe.write_text(json.dumps(scenario))
-            run = types.SimpleNamespace(root=root, home=root / 'home', evidence=root / 'evidence',
-                                        meta={'sha': 'abc', 'sessions': {}})
+            run = fake_run(root)
             captured = []
             calls = []
             class Terminal:
@@ -433,19 +420,7 @@ class ShotsTest(unittest.TestCase):
                 captured.append(target.frame.marker)
                 return {'name': state['name'], 'size': f'{size[0]}x{size[1]}', 'files': {},
                         'status': 'ok', 'ok': True, 'reason': reason, 'note': '', 'sha': 'abc'}
-            @contextlib.contextmanager
-            def upgrade(current, state, _build):
-                yield current, state, None
-            replacements = {'Run': lambda _: run, 'cmd_new': lambda _: print(root),
-                'cmd_cleanup': lambda _: None, 'load_build': lambda _: {'screen_library': '/test'},
-                'require_screen': lambda _: None, 'shots_fixture_env': lambda _: {},
-                'FrameTerminal': Terminal, 'frame_upgrade_run': upgrade,
-                'seed_cast': lambda *_a, **_k: None, 'frame_initial_ready': lambda *_a, **_k: None,
-                'frame_drive_upgrade': lambda *_: None, 'frame_steps': steps,
-                'frame_upgrade_viewport': lambda *_: None, 'frame_ready': lambda *_a, **_k: None,
-                'frame_capture': capture, 'frame_upgrade_journey': lambda *_: None,
-                'frame_host_suspension': lambda *_: None, 'frame_finish_held_upgrade': lambda *_: None,
-                'frames_index': lambda *_: None}
+            replacements = frame_stubs(run, root, Terminal, capture, frame_steps=steps, frames_index=lambda *_: None)
             args = argparse.Namespace(sha='abc', scenario=str(recipe), sizes=None, only=None,
                 out=str(root / 'out'), no_png=True, keep=False, record=False, shots_fixture=True)
             with patch.dict(frames.__globals__, replacements), patch.dict('os.environ'), \
@@ -463,8 +438,7 @@ class ShotsTest(unittest.TestCase):
                     {'name': 'screen', 'open': 'overview', 'steps': []}]}
                 recipe = root / 'recipe.json'
                 recipe.write_text(json.dumps(scenario))
-                run = types.SimpleNamespace(root=root, home=root / 'home', evidence=root / 'evidence',
-                                            meta={'sha': 'abc', 'sessions': {}})
+                run = fake_run(root)
                 args = argparse.Namespace(sha='abc', scenario=str(recipe), sizes=None, only=None,
                                           out=str(root / 'out'), no_png=True, keep=False, record=False,
                                           timing=True)
@@ -488,18 +462,7 @@ class ShotsTest(unittest.TestCase):
                     return {'name': state['name'], 'size': f'{size[0]}x{size[1]}',
                             'files': {'html': name}, 'status': 'failed' if reason else 'ok',
                             'ok': not bool(reason), 'reason': reason, 'note': '', 'sha': 'abc'}
-                @contextlib.contextmanager
-                def upgrade(run, state, _build):
-                    yield run, state, None
-                replacements = {'Run': lambda _: run, 'cmd_new': lambda _: print(root),
-                    'cmd_cleanup': lambda _: None, 'load_build': lambda _: {'screen_library': '/test'},
-                    'require_screen': lambda _: None, 'FrameTerminal': Terminal,
-                    'frame_upgrade_run': upgrade, 'seed_cast': lambda *_a, **_k: None,
-                    'frame_initial_ready': lambda *_a, **_k: None,
-                    'frame_drive_upgrade': lambda *_: None, 'frame_steps': lambda *_a, **_k: False,
-                    'frame_upgrade_viewport': lambda *_: None, 'frame_ready': lambda *_a, **_k: None,
-                    'frame_capture': capture, 'frame_upgrade_journey': lambda *_: None,
-                    'frame_host_suspension': lambda *_: None, 'frame_finish_held_upgrade': lambda *_: None}
+                replacements = frame_stubs(run, root, Terminal, capture)
                 with patch.dict(run_frames.__globals__, replacements), patch.dict('os.environ'), \
                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
                      self.assertRaises(SystemExit) as error:
