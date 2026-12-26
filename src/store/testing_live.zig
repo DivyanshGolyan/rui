@@ -224,7 +224,7 @@ const Homes = struct {
                 home.own.init(lane);
                 home.unit = &home.own;
                 home.attached = true;
-                lane.attachForTesting(home.unit, home.wake.sender());
+                std.debug.assert(try lane.attachForTesting(home.unit, home.wake.sender()));
                 _ = lane.takeMailNotice();
             }
             if (rescan) lane.noticeMail();
