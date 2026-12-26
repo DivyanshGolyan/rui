@@ -20,6 +20,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 import traceback
 
@@ -63,21 +64,27 @@ def output_link(path, directory):
 
 
 def metadata(directory):
-    def scan_failed(error):
-        raise ProofError(f"cannot inventory {directory}: {error}") from error
-
     found = {}
-    for parent, dirs, files in os.walk(directory, onerror=scan_failed, followlinks=False):
-        for name in sorted(dirs + files):
-            path = Path(parent) / name
+    pending = [directory]
+    while pending:
+        parent = pending.pop()
+        try:
+            with os.scandir(parent) as entries:
+                names = sorted(entry.name for entry in entries)
+        except OSError as error:
+            raise ProofError(f"cannot inventory {parent}: {error}") from error
+        for name in names:
+            path = parent / name
             info = path.lstat()
-            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-                raise ProofError(f"unsupported output entry: {path}")
             value = (info.st_dev, info.st_ino, info.st_mode)
-            if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
                 value += (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            if stat.S_ISLNK(info.st_mode):
-                value += (output_link(path, directory),)
+                if stat.S_ISLNK(info.st_mode):
+                    value += (output_link(path, directory),)
+            else:
+                raise ProofError(f"unsupported output entry: {path}")
             found[str(path.relative_to(directory))] = value
     return found
 
@@ -128,14 +135,16 @@ class Checkpoint:
             raise ProofError("RUNNER_TEMP quarantine must be on the local cache filesystem")
         self.quarantine = self.destination / "quarantine"
         self.initial = []
+        self.non_outputs = []
         self.mutable = []
         self.frozen = []
         self.moved = {}
         planned = []
         for index, root in enumerate(self.roots):
             saved = self.destination / str(index)
-            planned.extend((path, saved / "non-o" / path.name)
-                           for path in root.iterdir() if path.name != "o")
+            non_outputs = {path.name for path in root.iterdir() if path.name != "o"}
+            self.non_outputs.append(non_outputs)
+            planned.extend((root / name, saved / "non-o" / name) for name in non_outputs)
             names = {path.name for path in (root / "o").iterdir()}
             mutable, frozen = set(), {}
             for name in names:
@@ -207,74 +216,78 @@ class Checkpoint:
             self.moved[path.name] = destination
 
     def restore(self):
-        failures = []
+        _, failures = self.restore_roots()
+        if failures:
+            raise ProofError("; ".join(failures))
 
-        def attempt(label, action):
+    def restore_roots(self):
+        restored, failures = [], []
+
+        def attempt(action, path, *args, **kwargs):
             try:
-                action()
+                action(path, *args, **kwargs)
                 return True
             except Exception as error:
-                failures.append(f"{label}: {type(error).__name__}: {error}")
+                failures.append(f"checkpoint cleanup: {path}: {type(error).__name__}: {error}")
                 return False
 
-        def check(root, outputs=False):
-            if root.resolve() != root or not root.is_dir():
-                raise ProofError(f"cache namespace changed: {root}")
-            if outputs and ((root / "o").is_symlink() or not (root / "o").is_dir()):
-                raise ProofError(f"cache namespace changed: {root / 'o'}")
+        def check(path):
+            if path.resolve() != path or not path.is_dir():
+                raise ProofError(f"cache namespace changed: {path}")
 
-        def restore_copy(saved, target):
-            if target.is_symlink():
-                raise ProofError(f"refusing to copy through symlink: {target}")
-            copy(saved, target)
+        def validate(path, expected):
+            if path.is_symlink() or not path.is_dir() or metadata(path) != expected:
+                raise ProofError(f"existing output changed; fairness unproved (bytes were not backed up): {path}")
 
-        safe = [attempt(str(root), lambda root=root: check(root)) for root in self.roots]
-        outputs = [safe[index] and attempt(str(root / "o"), lambda root=root: check(root, True))
-                   for index, root in enumerate(self.roots)]
+        def remove_new(outputs, initial):
+            for path in outputs.iterdir():
+                if path.name not in initial:
+                    attempt(remove, path)
+
+        def replace(saved, target):
+            if target.exists() or target.is_symlink():
+                remove(target)
+            saved.rename(target)
+
+        def restore_entries(saved, parent, *, expected=None, prune=False):
+            sources = [saved] if expected is None else list(saved.iterdir())
+            if expected is not None and {path.name for path in sources} != expected:
+                raise ProofError(f"backup entries changed: {saved}")
+            live = list(parent.iterdir()) if prune else []
+            with tempfile.TemporaryDirectory(dir=parent) as staging:
+                replacements = {}
+                for source in sources:
+                    staged = Path(staging) / source.name
+                    copy(source, staged)
+                    replacements[parent / source.name] = staged
+                for path in live:
+                    if path.name != "o" and path not in replacements:
+                        attempt(remove, path)
+                for target, staged in replacements.items():
+                    attempt(replace, staged, target)
+
         for index, root in enumerate(self.roots):
-            if not outputs[index]:
+            if not attempt(check, root):
                 continue
-            for name, expected in self.frozen[index].items():
-                path = self.moved.get(name, root / "o" / name) if index == 0 else root / "o" / name
-                def validate(path=path, expected=expected):
-                    if path.is_symlink() or not path.is_dir() or metadata(path) != expected:
-                        raise ProofError(f"existing output changed; fairness unproved (bytes were not backed up): {path}")
-                attempt(str(path), validate)
-        if outputs[0]:
-            for name, saved in list(self.moved.items()):
-                target = self.roots[0] / "o" / name
-                if target.exists() or target.is_symlink():
-                    attempt(str(target), lambda target=target: remove(target))
-                if attempt(str(saved), lambda saved=saved, target=target: saved.rename(target)):
-                    del self.moved[name]
-        for index, root in enumerate(self.roots):
-            if outputs[index]:
-                entries = []
-                attempt(str(root / "o"), lambda: entries.extend((root / "o").iterdir()))
-                for path in entries:
-                    if path.name not in self.initial[index]:
-                        attempt(str(path), lambda path=path: remove(path))
+            before = len(failures)
+            outputs = root / "o"
+            saved = self.destination / str(index)
+            safe_outputs = attempt(check, outputs)
+            if safe_outputs:
+                for name, expected in self.frozen[index].items():
+                    path = self.moved.get(name, outputs / name) if index == 0 else outputs / name
+                    attempt(validate, path, expected)
+                if index == 0:
+                    for name, source in list(self.moved.items()):
+                        if attempt(replace, source, outputs / name):
+                            del self.moved[name]
+                attempt(remove_new, outputs, self.initial[index])
                 for name in sorted(self.mutable[index]):
-                    target = root / "o" / name
-                    if target.exists() or target.is_symlink():
-                        attempt(str(target), lambda target=target: remove(target))
-                    saved = self.destination / str(index) / "mutable" / name
-                    attempt(str(saved), lambda saved=saved, target=target: restore_copy(saved, target))
-            if safe[index]:
-                saved_entries = []
-                saved_root = self.destination / str(index) / "non-o"
-                if not attempt(str(saved_root), lambda: saved_entries.extend(saved_root.iterdir())):
-                    continue
-                saved_names = {path.name for path in saved_entries}
-                entries = []
-                attempt(str(root), lambda: entries.extend(root.iterdir()))
-                for path in entries:
-                    if path.name != "o" and (outputs[index] or path.name in saved_names):
-                        attempt(str(path), lambda path=path: remove(path))
-                for path in saved_entries:
-                    attempt(str(path), lambda path=path: restore_copy(path, root / path.name))
-        if failures:
-            raise ProofError("checkpoint cleanup: " + "; ".join(failures))
+                    attempt(restore_entries, saved / "mutable" / name, outputs)
+            attempt(restore_entries, saved / "non-o", root, expected=self.non_outputs[index], prune=safe_outputs)
+            if len(failures) == before:
+                restored.append(root)
+        return restored, failures
 
 
 class Source:
@@ -443,10 +456,14 @@ def run(args):
     restat = runner_temp / "zig-cache-restat"
     if not restat.is_file():
         raise ProofError(f"existing restat helper required: {restat}")
-    restat_command = [str(restat), str(local / "h"), str(global_cache / "h"), "--",
-                      str(workspace), str(args.zig_lib.resolve()), str(local), str(global_cache)]
     env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(local), ZIG_GLOBAL_CACHE_DIR=str(global_cache),
                NO_COLOR="1", TERM="dumb")
+
+    def restat_manifests(roots, destination):
+        command = [str(restat), *(str(root / "h") for root in roots), "--",
+                   str(workspace), str(args.zig_lib.resolve()), str(local), str(global_cache)]
+        stage(command, destination, workspace=workspace, env=env)
+
     result = dict(diagnostic_only=True, parity=False, pairs=[], targets=args.targets, part=args.part,
                   profiles=args.profiles, checkpoint_profile="main-llvm", roots=[str(local), str(global_cache)], errors=[])
     checkpoint = None
@@ -492,7 +509,7 @@ def run(args):
                         if arm == "candidate":
                             cache_snapshot.invalidate_manifest_owners(audit, local)
                             checkpoint.quarantine_candidates(audit)
-                        stage(restat_command, directory / "restat", workspace=workspace, env=env)
+                        restat_manifests(checkpoint.roots, directory / "restat")
                         if prefix.exists():
                             shutil.rmtree(prefix)
                         argv = command(args.targets, args.part, profile, prefix, args.jobs)
@@ -506,11 +523,12 @@ def run(args):
     except BaseException as error:
         result["errors"].append("".join(traceback.format_exception(error)))
     finally:
-        for cleanup in (lambda: checkpoint.restore() if checkpoint is not None else None,
-                        lambda: stage(restat_command, output / "final-restat", workspace=workspace, env=env)
-                        if checkpoint is not None else None):
+        if checkpoint is not None:
             try:
-                cleanup()
+                restored, failures = checkpoint.restore_roots()
+                result["errors"].extend(failures)
+                if restored:
+                    restat_manifests(restored, output / "final-restat")
             except BaseException as error:
                 result["errors"].append(f"cleanup {type(error).__name__}: {error}")
         result["parity"] &= not result["errors"]

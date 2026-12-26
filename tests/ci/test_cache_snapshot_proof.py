@@ -1,4 +1,4 @@
-from contextlib import chdir, contextmanager, redirect_stdout
+from contextlib import chdir, contextmanager, nullcontext, redirect_stdout
 import hashlib
 import io
 import json
@@ -272,7 +272,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertEqual(independent.read_bytes(), b"original builtin")
 
     def test_incomplete_backup_listing_preserves_live_entries_and_restores_other_root(self):
-        for fault in ("before", "partial", "h", "b"):
+        for fault in ("before", "partial", "h", "b", "extra", "missing"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as scratch:
                 fixture = Fixture(Path(scratch))
                 checkpoint = fixture.checkpoint
@@ -294,13 +294,24 @@ class CheckpointTests(unittest.TestCase):
 
                 if fault in ("h", "b"):
                     failure, message = scan_failure(saved / fault), "scan denied"
-                else:
+                elif fault in ("before", "partial"):
                     failure, message = patch.object(Path, "iterdir", entries), "backup listing failed"
+                else:
+                    if fault == "extra":
+                        (saved / "o").mkdir()
+                    else:
+                        (saved / "h").rename(Path(scratch) / "detached")
+                    failure, message = nullcontext(), "backup entries changed"
                 with failure, self.assertRaisesRegex(proof.ProofError, message):
                     checkpoint.restore()
+                self.assertTrue(fixture.candidate.exists())
                 self.assertEqual(independent.read_bytes(), b"original builtin")
                 self.assertEqual(builtin.read_bytes(), b"live builtin")
                 self.assertEqual(manifest.read_bytes(), b"live manifest")
+                if fault == "extra":
+                    (saved / "o").rmdir()
+                elif fault == "missing":
+                    (Path(scratch) / "detached").rename(saved / "h")
                 checkpoint.restore()
                 self.assertEqual(builtin.read_bytes(), b"original builtin")
                 self.assertEqual(manifest.read_bytes(), b"original manifest")
