@@ -392,8 +392,8 @@ pub const HistoryStats = enum {
     }
 };
 
-pub fn statisticsSayEmpty(storage: *Store, comptime table: []const u8) !void {
-    if (storage.kind() == .mysql) try mysql_testing.statisticsSayEmpty(storage, table);
+pub fn statisticsSay(storage: *Store, comptime table: []const u8, comptime said: mysql_testing.SaidStatistics) !void {
+    if (storage.kind() == .mysql) try mysql_testing.statisticsSay(storage, table, said);
 }
 
 pub fn restoreStatistics(storage: *Store, comptime table: []const u8) void {

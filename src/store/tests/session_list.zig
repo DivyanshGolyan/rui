@@ -1072,6 +1072,8 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
             ids[0] = fixed.slice()[0..change_ring.id_bytes].*;
             var count: usize = 1;
             const limit = session_list_read_domain.delta_limit;
+            try store_testing.statisticsSay(&storage, "action_operation", .crowded);
+            defer store_testing.restoreStatistics(&storage, "action_operation");
             for ([_]usize{ 1, 32, limit - 1, limit, 512 }) |others| {
                 while (count <= others) : (count += 1) {
                     var key: [32]u8 = undefined;
@@ -1080,8 +1082,8 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
                 }
                 var expected = ids;
                 if (count <= limit) std.mem.sort(change_ring.Id, expected[0..count], {}, testingIdLess);
-                inline for (.{ "tool_record", "session" }) |table| {
-                    try store_testing.statisticsSayEmpty(&storage, table);
+                inline for (.{ "tool_record", "session", "session_revision" }) |table| {
+                    try store_testing.statisticsSay(&storage, table, .empty);
                     defer store_testing.restoreStatistics(&storage, table);
                     var next: ?protocol.ListSessions = .{ .since = since };
                     var seen: usize = 0;
