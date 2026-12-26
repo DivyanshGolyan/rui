@@ -4385,9 +4385,11 @@ fn admitFixture(case: *store_testing.Case, count: usize, comptime state: LaneSta
     if (state == .stale) {
         const width = @import("../transition.zig").cohort_max;
         var picks: [width]ready_set.Pick = undefined;
-        if (storage.testingLane().ready.trusted()) for (storage.testingLane().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), .message, &picks)) |pick| {
+        _ = try storage.dispatchWork(false, .fromFree(width, true));
+        try std.testing.expect(storage.testingLane().ready.trusted());
+        for (storage.testingLane().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), .message, &picks)) |pick| {
             try std.testing.expect(!std.mem.eql(u8, &pick.session, &ids[0]));
-        };
+        }
     }
     if (faults.admission_timing) |timing| {
         try std.testing.expect(timing.requested_ns != 0);
