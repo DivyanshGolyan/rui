@@ -262,7 +262,7 @@ class ShotsTest(unittest.TestCase):
         self.assertEqual(code, 1 if failed else 0, stderr.getvalue())
         meta = json.loads((out / 'shots-meta.json').read_text())
         self.assertIs(meta['failed'], failed)
-        return meta
+        return meta, stderr.getvalue()
 
     def test_both_comparisons_keep_run_failures_separate_from_failed_pairs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -282,7 +282,7 @@ class ShotsTest(unittest.TestCase):
                 return {'sha': name, 'tree': 'tree-' + name}
             options = ['--scenario', recipe, '--no-png']
             with patch.dict(self.globals, load_build=build, run_frames=frames):
-                head = self.check_shots(root / 'candidate', 'shots', 'head', *options, failed=False)
+                head, _ = self.check_shots(root / 'candidate', 'shots', 'head', *options, failed=False)
                 self.assertEqual((head['build'], head['tree']), ('head', 'tree-head'))
                 self.assertEqual(len(head['recipe_sha256']), 64)
                 for case in ('healthy', 'capture', 'legacy', 'run', 'empty'):
@@ -294,7 +294,9 @@ class ShotsTest(unittest.TestCase):
                     for command in (['shots', 'head', *options], ['shots-merge', root / 'candidate']):
                         with self.subTest(case=case, command=command[0]):
                             out = root / (case + '-' + command[0])
-                            meta = self.check_shots(out, *command, '--baseline', baseline, failed=case != 'healthy')
+                            meta, stderr = self.check_shots(out, *command, '--baseline', baseline,
+                                                            failed=case != 'healthy')
+                            self.assertEqual('baseline run failed' in stderr, case in ('run', 'empty'), stderr)
                             for field in ('build', 'tree', 'recipe_sha256'):
                                 self.assertEqual(meta[field], head[field])
                             diff = json.loads((out / 'diff.json').read_text())
@@ -345,30 +347,50 @@ class ShotsTest(unittest.TestCase):
                     self.assertEqual(error.exception.code, 1)
 
     def test_real_frames_failures_propagate_through_shots_and_merge(self):
-        for failure in ('capture', 'render', 'cleanup', 'capture+cleanup'):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+        def state(name, **options):
+            return {'name': name, 'open': 'overview', 'steps': [], **options}
+
+        for run_failure, fail_capture in (
+                (None, True), ('render', False), ('cleanup', False), ('cleanup', True),
+                ('prerequisite', True), ('disposal', False)):
+            with self.subTest(run_failure=run_failure, fail_capture=fail_capture), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 run = types.SimpleNamespace(root=root, home=root / 'home', evidence=root / 'evidence',
                                             meta={'sha': 'abc', 'sessions': {}})
                 recipe = root / 'recipe.json'
-                recipe.write_text(json.dumps({'sizes': ['80x24'], 'states': [
-                    {'name': name, 'open': 'overview', 'steps': []} for name in ('screen', 'other')]}))
+                screen = state('screen')
+                states = [screen, state('other')]
+                expected = [('screen', not fail_capture), ('other', True)]
+                options = [] if run_failure == 'render' else ['--no-png']
+                if run_failure == 'prerequisite':
+                    states.insert(0, state('setup'))
+                    screen['needs'] = ['setup']
+                    options += ['--only', 'screen,other']
+                elif run_failure == 'disposal':
+                    states += [state('upgrade', upgrade='current'), state('unreached')]
+                    expected.append(('upgrade', False))
+                recipe.write_text(json.dumps({'sizes': ['80x24'], 'states': states}))
                 class Terminal:
-                    def __init__(self, *_args):
-                        self.frame = types.SimpleNamespace(columns=80, lines=24)
+                    def __init__(self, _run, _state, size):
+                        self.resize(size)
+                    def resize(self, size):
+                        self.frame = types.SimpleNamespace(columns=size[0], lines=size[1])
                     def settle_shot(self, **_kwargs):
                         return self.frame
                     def close(self):
                         pass
+                def ready(_terminal, state, **_kwargs):
+                    if state['name'] == 'setup':
+                        raise RuntimeError('prerequisite failed')
                 def capture(_run, _terminal, out, state, size, reason):
-                    if 'capture' in failure and state['name'] == 'screen':
+                    if fail_capture and state['name'] == 'screen':
                         raise RuntimeError('capture failed')
                     name = f"{state['name']}@80x24.html"
                     (out / name).write_text(state['name'])
                     return {'name': state['name'], 'size': '80x24', 'files': {'html': name},
                             'status': 'ok', 'ok': True, 'reason': reason, 'note': '', 'sha': 'abc'}
                 def cleanup(_):
-                    if 'cleanup' in failure:
+                    if run_failure == 'cleanup':
                         raise SystemExit(1)
                 def process(command, **_kwargs):
                     if command[-1] != '--check':
@@ -379,6 +401,8 @@ class ShotsTest(unittest.TestCase):
                 @contextlib.contextmanager
                 def upgrade(run, state, _build):
                     yield run, state, None
+                    if state.get('upgrade'):
+                        raise RuntimeError('upgrade disposal failed')
                 replacements = {'Run': lambda _: run, 'cmd_new': lambda _: print(root),
                     'cmd_cleanup': cleanup, 'load_build': lambda _: {'source': '/repo', 'tree': 'tree',
                                                                       'screen_library': '/test'},
@@ -386,15 +410,15 @@ class ShotsTest(unittest.TestCase):
                     'seed_cast': lambda *_a, **_k: None, 'shots_fixture_env': lambda _path: {},
                     'frame_initial_ready': lambda *_a, **_k: None,
                     'frame_drive_upgrade': lambda *_: None, 'frame_steps': lambda *_a, **_k: False,
-                    'frame_upgrade_viewport': lambda *_: None, 'frame_ready': lambda *_a, **_k: None,
-                    'frame_capture': capture, 'frame_upgrade_journey': lambda *_: None,
+                    'require_upgrade_fixture_user': lambda: None, 'upgrade_actor': lambda _: None,
+                    'frame_pause_owned_host': lambda _: None, 'frame_upgrade_viewport': lambda *_: None,
+                    'frame_ready': ready, 'frame_capture': capture, 'frame_upgrade_journey': lambda *_: None,
                     'frame_host_suspension': lambda *_: None, 'frame_finish_held_upgrade': lambda *_: None}
                 with patch.dict(self.globals, replacements), patch('subprocess.run', side_effect=process), \
                      patch('shutil.which', return_value='/test/node'):
-                    options = [] if failure == 'render' else ['--no-png']
                     self.check_shots(root / 'out', 'shots', 'abc', '--scenario', recipe, *options, failed=True)
                 records = json.loads((root / 'out/shots.json').read_text())
-                self.assertEqual([r['ok'] for r in records], ['capture' not in failure, True])
+                self.assertEqual([(r['name'], r['ok']) for r in records], expected)
                 self.check_shots(root / 'merged', 'shots-merge', root / 'out', failed=True)
 
                 replacements['cmd_cleanup'] = lambda _: None
@@ -402,8 +426,14 @@ class ShotsTest(unittest.TestCase):
                     for previous in ('out', 'merged'):
                         with self.subTest(previous=previous):
                             out = root / ('selected-' + previous)
-                            self.check_shots(out, 'shots', 'candidate', '--scenario', recipe, '--no-png',
-                                             '--only', 'other', '--baseline', root / previous, failed=failure != 'capture')
+                            baseline = root / previous
+                            _, stderr = self.check_shots(out, 'shots', 'candidate', '--scenario', recipe, '--no-png',
+                                                         '--only', 'other', '--baseline', baseline,
+                                                         failed=run_failure is not None)
+                            if run_failure is not None:
+                                self.assertIn(f'baseline run failed: {baseline.resolve()}', stderr)
+                            else:
+                                self.assertNotIn('baseline run failed', stderr)
                             diff = json.loads((out / 'diff.json').read_text())
                             self.assertEqual(diff['failed'], [])
                             self.assertEqual([r['name'] for r in diff['changed']], ['other'])
