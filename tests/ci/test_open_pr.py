@@ -39,18 +39,14 @@ class OpenPrTest(unittest.TestCase):
             verdicts = []
 
             def api(method, path, fields=()):
+                if method == edit_during:
+                    Path("unrelated").touch()
                 if method == "POST":
                     self.assertEqual(path, "repos/example/rui/issues/9/comments")
                     verdicts.append(dict(fields)["body"])
-                    if edit_during == "post":
-                        Path("unrelated").touch()
                     return
                 self.assertEqual(method, "GET")
-                if "head=example:fix-x" in path:
-                    if edit_during == "lookup":
-                        Path("unrelated").touch()
-                    return [draft]
-                return []
+                return [draft] if "head=example:fix-x" in path else []
 
             def fault(args, **kwargs):
                 if args[:2] == ["git", "status"] and failed == "warning":
@@ -93,9 +89,9 @@ class OpenPrTest(unittest.TestCase):
         for command in ("open", "ready"):
             for failed in ("branch", "rev-parse"):
                 check(command, "checkout unavailable", failed)
-        check("ready", "local changes", edit_during="lookup")
+        check("ready", "local changes", edit_during="GET")
         Path("unrelated").unlink()
-        check("review", "local changes", edit_during="post")
+        check("review", "local changes", edit_during="POST")
         for command in ("open", "ready", "review"):
             check(command, "local changes")
         Path("unrelated").unlink()
@@ -556,11 +552,10 @@ class OpenPrTest(unittest.TestCase):
     def test_ready_only_after_the_last_planned_push(self):
         head = "c" * 40
         draft = {"number": 9, "draft": True, "head": {"sha": head}}
-        self.assertIsNone(open_pr.ready_refusal(draft, head, dirty=False))
-        self.assertIn("no open PR", open_pr.ready_refusal(None, head, dirty=False))
-        self.assertIn("already ready", open_pr.ready_refusal(dict(draft, draft=False), head, dirty=False))
-        self.assertIn("local changes", open_pr.ready_refusal(draft, head, dirty=True))
-        self.assertIn("push the last planned commit", open_pr.ready_refusal(draft, "d" * 40, dirty=False))
+        self.assertIsNone(open_pr.ready_refusal(draft, head))
+        self.assertIn("no open PR", open_pr.ready_refusal(None, head))
+        self.assertIn("already ready", open_pr.ready_refusal(dict(draft, draft=False), head))
+        self.assertIn("push the last planned commit", open_pr.ready_refusal(draft, "d" * 40))
 
 
 if __name__ == "__main__":

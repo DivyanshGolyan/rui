@@ -17,7 +17,8 @@ current-head admission and the evidence in docs/agents/landing.md#review-evidenc
 lapses 30 minutes after that PR's last update, so a silent claimant cannot block the fix.
 
 Use Claude pr-reviewer only if Rui is unreachable. Post the reported head and base with `review`.
-A clean verdict, `--fixed` or `--answered` marks the PR ready. The reviewed-merge workflow rechecks it on main.
+A clean verdict, `--fixed` or `--answered` marks the PR ready. A dirty or unreadable checkout leaves
+the verdict posted and the PR in draft. The reviewed-merge workflow rechecks it on main.
 """
 import argparse
 import json
@@ -57,13 +58,11 @@ def open_refusal(local_head, pushed_head, dirty=False):
     return None
 
 
-def ready_refusal(pr, local_head, dirty):
+def ready_refusal(pr, local_head):
     if pr is None:
         return "This branch has no open PR; open one with `open_pr.py open`."
     if not pr["draft"]:
         return f"PR #{pr['number']} is already ready for review."
-    if dirty:
-        return "Commit or discard local changes first: ready requires a committed head."
     head = pr["head"]["sha"]
     if head != local_head:
         return (f"PR #{pr['number']}'s head on GitHub is {head[:10]}, not this checkout's "
@@ -114,6 +113,8 @@ def ready_draft(repo, pr, run=None):
             parents = ", ".join(f"#{parent}" for parent in missing)
             return (f"PR #{number} is missing the final head of {parents}. Merge each missing head into the branch, "
                     "push, get a fresh review, then run `open_pr.py ready`.")
+    if dirty_checkout():
+        return f"PR #{number} remains a draft. Commit or discard local changes, then run `open_pr.py ready`."
     mark_ready(repo, number, run)
     return None
 
@@ -370,7 +371,7 @@ def main():
             code, message = post_review(github, repo, pr, args)
             print(message, file=sys.stderr if code else sys.stdout)
             return code
-        if refusal := ready_refusal(pr, head, dirty_checkout()):
+        if refusal := ready_refusal(pr, head):
             print(refusal, file=sys.stderr)
             return 1
         if refusal := body_refusal(pr, repo) or ready_draft(repo, pr):

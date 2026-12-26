@@ -39,6 +39,17 @@ def clean_inputs():
     return git_command.is_clean(Path.cwd(), paths=INPUTS)
 
 
+def clean_source():
+    try:
+        source = git_command.git("rev-parse", "HEAD")
+        if clean_inputs():
+            return source
+        print("TypeScript policy inputs differ from HEAD. Run all cases.", flush=True)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        print(f"Cannot verify the TypeScript checkout ({error}). Run all cases.", flush=True)
+    return None
+
+
 def previous(environment, *, verify_pr=False):
     if environment.get("RUI_BINARY"):
         return False, None
@@ -49,13 +60,13 @@ def previous(environment, *, verify_pr=False):
           or environment.get("GITHUB_RUN_ATTEMPT") != "1"
           or environment.get("GITHUB_EVENT_NAME") not in ("schedule", "workflow_dispatch")):
         return False, None
+    source = clean_source()
+    if source is None:
+        return False, None
     claim = None
     try:
-        source = git_command.git("rev-parse", "HEAD")
         if not verify_pr and source != environment["GITHUB_SHA"]:
             raise ValueError("TypeScript evidence requires the checked-out main candidate")
-        if not clean_inputs():
-            raise ValueError("TypeScript policy inputs differ from the checked-out candidate")
         inputs = identity(environment)
         digest = hashlib.sha256(policy_evidence.encode(inputs).encode()).hexdigest()
         name = "rui-typescript-verified-v1-" + digest
@@ -83,13 +94,9 @@ def main():
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                 print(f"reused-source={git_command.git('rev-parse', 'HEAD')}", file=output)
         return 0
-    try:
-        if (os.environ.get("RUI_VERIFIED_TYPESCRIPT_SOURCE")
-                and verified_pr_checkout(os.environ, git_command.git("rev-parse", "HEAD")) and clean_inputs()):
-            print("Use the checked TypeScript policy result for this PR candidate.", flush=True)
-            return 0
-    except (OSError, git_command.GitError, UnicodeError) as error:
-        print(f"Cannot verify the TypeScript checkout ({error}). Run all cases.", flush=True)
+    if os.environ.get("RUI_VERIFIED_TYPESCRIPT_SOURCE") and verified_pr_checkout(os.environ, clean_source()):
+        print("Use the checked TypeScript policy result for this PR candidate.", flush=True)
+        return 0
     reused, claim = previous(os.environ)
     if reused:
         return 0

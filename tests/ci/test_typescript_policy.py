@@ -74,6 +74,8 @@ class TypescriptPolicyTest(unittest.TestCase):
                 added.unlink()
             with self.subTest(failure="unreadable untracked source"):
                 src = client / "src"
+                src.mkdir(exist_ok=True)
+                mode = src.stat().st_mode
                 hidden = src / "hidden.ts"
                 hidden.touch()
                 try:
@@ -83,7 +85,7 @@ class TypescriptPolicyTest(unittest.TestCase):
                     result = check(23)
                     self.assertIn("clients/ts/src", result.stdout + result.stderr)
                 finally:
-                    src.chmod(0o755)
+                    src.chmod(mode)
                     hidden.unlink()
             index = Path(".git/index")
             saved = index.read_bytes()
