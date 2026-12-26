@@ -510,8 +510,8 @@ class RealTablesTest(unittest.TestCase):
         ((BUILD_HUB,), "native_targets", {"check-full", "admission-debug-integration", "test-full",
                                           "current-facts-integration", "server-delivery-integration"}),
         ((".github/actions/setup/action.yml",), "targets", {"check-full"}),
-        (("src/client.zig", "src/ResponseTiming.zig"), "targets", {"test-full", "test-native"}),
-        (("src/client.zig", "src/ResponseTiming.zig"), "native_targets", {"test-full", "test-native"}),
+        (("src/client.zig", "src/ResponseTiming.zig"), "targets", {"test-full"}),
+        (("src/client.zig", "src/ResponseTiming.zig"), "native_targets", {"test-full"}),
         (("src/upgrade_new.zig", "src/UpgradeNew.zig"), "native_targets", {"upgrade-integration"}),
         (("tests/integration/host_process.py",), "fast_targets", {"host-process-test"}),
     )
@@ -520,7 +520,10 @@ class RealTablesTest(unittest.TestCase):
         for paths, family, expected in self.POLICY:
             for path in paths:
                 with self.subTest(path=path, family=family):
-                    self.assertEqual(expected - set(select([path], "review", AVAILABLE)[family]), set())
+                    selected = set(select([path], "review", AVAILABLE)[family])
+                    self.assertLessEqual(expected, selected)
+                    if "test-full" in expected:
+                        self.assertTrue(covers("test-native", selected), "test-full alone runs only the deadline witness")
         self.assertEqual(select(["tests/integration/previous_release_upgrade.py"], "review", AVAILABLE)["targets"], [])
         self.assertIn("check-full", NATIVE)
 
