@@ -545,12 +545,9 @@ pub fn build(b: *std.Build) void {
         run.addFileArg(release_safe);
         run.addFileArg(ci.path(units.native_binaries[1]));
         run.has_side_effects = true;
-        const large_compile_bytes = 8 << 30;
-        const taking_turns: []const *std.Build.Step.Compile = if (pr_ci)
-            &.{ pr_actor_core orelse release_safe_compile, debug, pause_rui }
-        else
-            &.{ release_safe_compile, units.native_binaries[1] };
-        for (taking_turns) |compile| compile.step.max_rss = large_compile_bytes;
+        if (pr_ci) {
+            for ([_]*std.Build.Step.Compile{ pr_actor_core orelse release_safe_compile, debug, pause_rui }) |compile| compile.step.max_rss = 8 << 30;
+        } else if (!ci_mode) units.native_binaries[1].step.dependOn(&release_safe_compile.step);
         break :check &run.step;
     } else null;
     if (unread_schema) |step| {
