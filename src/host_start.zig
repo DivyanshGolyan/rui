@@ -259,11 +259,11 @@ pub fn restoreApplied(init: std.process.Init, dir: []const u8) !Restore {
     return if (restoring.changed) .restored else .unchanged;
 }
 
-fn appliedDocument(io: std.Io, gpa: std.mem.Allocator, host: []const u8) error{OutOfMemory}!?[]const u8 {
+fn appliedDocument(io: std.Io, gpa: std.mem.Allocator, host: []const u8) !?[]const u8 {
     const path = try std.fs.path.join(gpa, &.{ host, checkpoint.filename });
     const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
-    const bytes = (private_file.read(io, path, buffer) catch return null) orelse return null;
-    const snapshot = checkpoint.inspect(bytes, host) catch return null;
+    const bytes = try private_file.read(io, path, buffer) orelse return null;
+    const snapshot = try checkpoint.inspect(bytes, host);
     return snapshot.document orelse "{}";
 }
 

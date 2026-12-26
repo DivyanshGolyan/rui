@@ -3028,7 +3028,10 @@ fn startHost(self: *Self) HostLaunch {
 }
 
 fn restoreSettings(self: *Self) anyerror!void {
-    _ = try @import("host_start.zig").restoreApplied(self.init, self.options.store);
+    switch (try @import("host_start.zig").restoreApplied(self.init, self.options.store)) {
+        .restored, .unchanged => {},
+        .no_checkpoint => return error.NoAppliedSettings,
+    }
 }
 
 fn hostFacts(self: *Self) HostRead {
