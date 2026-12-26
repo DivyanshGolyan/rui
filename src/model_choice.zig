@@ -861,6 +861,78 @@ const Picked = struct {
     }
 };
 
+fn expectRefreshedModel(ids: []const []const u8, action: ?vxfw.Event, expected: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const entries = try arena.allocator().alloc(picker.Entry, ids.len);
+    for (ids, entries) |id, *entry| entry.* = .{ .id = id, .offers = &test_offers };
+    var live: Swap = .{};
+    live.replace(entries[0..1]);
+    var picked: Picked = .{};
+    var choice: Self = .{ .props = .{ .userdata = &picked, .on_pick = Picked.save } };
+    choice.openStartup(.{ .context = &live, .read = Swap.read }, provider_route.nameOf(.codex));
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
+    _ = try drawField(&choice, draw_ctx, 46);
+    try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'm', .text = "model" } });
+    _ = try drawField(&choice, draw_ctx, 46);
+    live.replace(entries);
+    var rows = (try drawField(&choice, draw_ctx, 46)).rows;
+    if (action) |input| {
+        try choice.widget().handleEvent(&ctx, input);
+        rows = (try drawField(&choice, draw_ctx, 46)).rows;
+    }
+    var highlighted: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (0..rows.size.height) |y| {
+        if (!rows.readCell(5, @intCast(y)).style.reverse) continue;
+        for (5..rows.size.width) |x| try highlighted.writer.writeAll(rows.readCell(@intCast(x), @intCast(y)).char.grapheme);
+    }
+    try std.testing.expectEqualStrings(expected, std.mem.trim(u8, highlighted.written(), " "));
+    try press(&choice, &ctx, vaxis.Key.enter);
+    try std.testing.expectEqualStrings(expected, picked.id.slice());
+}
+
+test "startup model choice scrolls to the exact ID among refreshed ties" {
+    const ids = [_][]const u8{ "a-model", "b-model", "c-model", "d-model", "e-model", "f-model", "g-model", "h-model", "model" };
+    try expectRefreshedModel(&ids, null, "model");
+    try expectRefreshedModel(&ids, .{ .key_press = .{ .codepoint = vaxis.Key.down } }, "model");
+}
+
+test "startup model choice navigates from the exact ID in the refreshed order" {
+    const ids = [_][]const u8{ "a-model", "b-model", "model", "z-model" };
+    try expectRefreshedModel(&ids, null, "model");
+    try expectRefreshedModel(&ids, .{ .key_press = .{ .codepoint = vaxis.Key.down } }, "z-model");
+    try expectRefreshedModel(&ids, .{ .key_press = .{ .codepoint = vaxis.Key.up } }, "b-model");
+    try expectRefreshedModel(&ids, .{ .mouse = .{ .button = .wheel_down, .type = .press, .mods = .{}, .row = 0, .col = 5 } }, "z-model");
+}
+
+test "startup model choice shows exact IDs through the model length limit only on eligible connections" {
+    const provider = provider_route.nameOf(.codex);
+    const cases = [_]struct { offer: picker.Offer, visible: bool }{
+        .{ .offer = .{ .provider = provider }, .visible = true },
+        .{ .offer = .{ .provider = provider_route.nameOf(.openai) }, .visible = false },
+        .{ .offer = .{ .provider = provider, .chat = false }, .visible = false },
+    };
+    const id: [catalog.max_model_bytes]u8 = @splat('m');
+    for ([_]usize{ 64, 65, id.len }) |length| for (cases) |case| {
+        var live: Swap = .{};
+        live.replace(&.{.{ .id = id[0..length], .offers = &.{case.offer} }});
+        var picked: Picked = .{};
+        var choice: Self = .{ .props = .{ .userdata = &picked, .on_pick = Picked.save } };
+        choice.openStartup(.{ .context = &live, .read = Swap.read }, provider);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 100, .height = 8 }, .cell_size = .{} };
+        try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'm', .text = id[0..length] } });
+        const rows = (try drawField(&choice, draw_ctx, 46)).rows;
+        try std.testing.expectEqual(@as(u16, @intFromBool(case.visible)), rows.size.height);
+        if (case.visible) try std.testing.expect(rows.readCell(5, 0).style.reverse);
+        try press(&choice, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqualStrings(id[0..length], picked.id.slice());
+    };
+}
+
 test "startup Model choice submits only the offered ID it held or the exact typed ID across a source change" {
     const changes = [_]struct { entries: ?[]const picker.Entry, first: []const u8 = "", second: []const u8 = "" }{
         .{ .entries = &.{ swap_new_a, swap_old[0] }, .first = "old-a" },
