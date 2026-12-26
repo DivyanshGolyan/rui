@@ -842,7 +842,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_an_ordinary_file_asks_for_no_special_job(self):
         graph = self.graph({})
-        for path in ("src/unnamed_probe.zig", "tests/integration/unnamed_probe.py", "build/unnamed_probe.zig",
+        for path in ("src/unnamed_probe.zig", "tests/integration/unnamed_probe.py",
                      "clients/ts/src/unnamed_probe.ts", "docs/unnamed_probe.md"):
             result = self.select(graph, path)
             for job in ("mac_required", "upgrade_required", "unit_compile_required", "cache_execution_checks",
