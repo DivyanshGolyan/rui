@@ -30,6 +30,7 @@ from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BROAD, BUILD_HUB,
                           dependency_entries, documentation, execution_batches, fixture_rows,
                           live_mysql_suites, matches, mysql_provisioning, select, setup_requirements, tooling,
                           tree_fixture_literals, tree_graph, unchanged_self_checks, unit_source, uses_live_mysql)
+from strict_paths import STRICT
 from qualification import LONG_GATES, NATIVE, SHARDS_BESIDE_LONG_GATE, qualification, shards
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
@@ -806,7 +807,10 @@ class SelectionTest(unittest.TestCase):
 
     def test_strict_paths_never_retry(self):
         graph = self.graph({})
-        self.assertFalse(self.select(graph, "src/unnamed_probe.zig", "src/store/unnamed_probe.zig")["retry"])
+        for pattern in STRICT:
+            with self.subTest(pattern=pattern):
+                path = pattern.replace("*", "probe") + ("probe" if pattern.endswith("/") else "")
+                self.assertFalse(self.select(graph, "src/unnamed_probe.zig", path)["retry"])
         self.assertTrue(self.select(graph, "src/unnamed_probe.zig")["retry"])
 
     def test_a_mac_path_requires_the_mac_run_on_review_only(self):
