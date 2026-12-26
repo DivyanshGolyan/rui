@@ -633,7 +633,7 @@ fn planOracle(case: *store_testing.Case) !void {
     const domain = [_]PlanState{ .ready, .declined, .deleted_before, .deleted_between, .same };
     for (domain) |a| for (domain) |b| {
         try seed.compare(testing_plans, case, &.{ a, b });
-        if (comparesTriples(case)) for (domain) |c| try seed.compare(testing_plans, case, &.{ a, b, c });
+        if (case.engine == .sqlite) for (domain) |c| try seed.compare(testing_plans, case, &.{ a, b, c });
     };
     const ready: [plan_width]PlanState = @splat(.ready);
     for ([_]usize{ 1, 2, 16, 17 }) |width| try seed.compare(testing_plans, case, ready[0..width]);
@@ -641,12 +641,7 @@ fn planOracle(case: *store_testing.Case) !void {
 
 const BashCases = union(enum) { pairs, triples: PlanState, boundaries };
 
-fn comparesTriples(case: *const store_testing.Case) bool {
-    return case.engine == .sqlite;
-}
-
 fn bashPlanOracle(cases: BashCases, case: *store_testing.Case) !void {
-    if (cases == .triples and !comparesTriples(case)) return;
     var seed: PlanSnapshot = undefined;
     try seed.configure(case, plan_width, true);
     defer seed.close();
@@ -666,6 +661,11 @@ fn bashPlanOracle(cases: BashCases, case: *store_testing.Case) !void {
             try seed.compare(plans, case, ready[0..3]);
         },
     }
+}
+
+fn bashTriplesOnSqlite(first: PlanState) !void {
+    var case: store_testing.Case = .{ .engine = .sqlite };
+    try bashPlanOracle(.{ .triples = first }, &case);
 }
 
 fn expectLatestAdmissionSeek(plan: []const u8) !void {
@@ -713,35 +713,35 @@ test "Bash cohort oracle compares ordered pairs with serial admission" {
 }
 
 test "Bash cohort oracle compares triples starting with a ready call" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .ready }}, bashPlanOracle);
+    try bashTriplesOnSqlite(.ready);
 }
 
 test "Bash cohort oracle compares triples starting with a declined call" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .declined }}, bashPlanOracle);
+    try bashTriplesOnSqlite(.declined);
 }
 
 test "Bash cohort oracle compares triples starting with a deletion before the read" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .deleted_before }}, bashPlanOracle);
+    try bashTriplesOnSqlite(.deleted_before);
 }
 
 test "Bash cohort oracle compares triples starting with a deletion between read and write" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .deleted_between }}, bashPlanOracle);
+    try bashTriplesOnSqlite(.deleted_between);
 }
 
 test "Bash cohort oracle compares triples starting with a repeated key" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .same }}, bashPlanOracle);
+    try bashTriplesOnSqlite(.same);
 }
 
 test "Bash cohort oracle compares triples starting with Bash closed" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .bash_closed }}, bashPlanOracle);
+    try bashTriplesOnSqlite(.bash_closed);
 }
 
 test "Bash cohort oracle compares triples starting with missing arguments" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .arguments_gone }}, bashPlanOracle);
+    try bashTriplesOnSqlite(.arguments_gone);
 }
 
 test "Bash cohort oracle compares triples starting with a stop in transit" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .in_transit }}, bashPlanOracle);
+    try bashTriplesOnSqlite(.in_transit);
 }
 
 test "Bash cohort oracle compares boundary widths and two calls in one Session" {
