@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { RuiRequestError } from "../src/errors.ts";
-import { listActivity, type FeedEntry } from "../src/feed.ts";
+import { decodeCursor, listActivity, type FeedEntry } from "../src/feed.ts";
 import { Session, type Link } from "../src/sessions.ts";
 import { scriptedLink } from "./scripted-line.ts";
 import { ENDING_SIGN } from "../src/turn-endings.ts";
@@ -115,8 +115,9 @@ function narrowed(entry: FeedEntry): void {
 			const admission: string = entry.admission;
 			const turn: string = entry.turn;
 			const ordinal: string = entry.ordinal;
+			const skillOrdinal: string = entry.skillOrdinal;
 			const name: string = entry.name;
-			void [admission, turn, ordinal, name];
+			void [admission, turn, ordinal, skillOrdinal, name];
 			break;
 		}
 		case "agents_md": {
@@ -264,6 +265,47 @@ test("readContent names a hosted row's exact text by its field and sends no fiel
 	assert.deepEqual(bodies.map((body) => body.field), [undefined, "0", "1", "1"]);
 });
 
+test("skill reads and cursors use the Activity address and preserve the skill index", async () => {
+	const skills = [
+		{ position: "15", ordinal: "1", text: "inline" },
+		{ position: "16", ordinal: "2", text: "x".repeat(16 * 1024 + 1) },
+	];
+	const items: Schemas["ActivityItem"][] = skills.map(({ position, ordinal, text }) => ({
+		position, ordinal: "0", at: "1",
+		value: { skill: { admission: "1", turn: "1", ordinal, name: `skill-${ordinal}`,
+			content: { type: "text", bytes: String(Buffer.byteLength(text)), sha256: "hash" } } },
+	}));
+	const reads: string[] = [];
+	const session = new Session({ async exchange(path, build) {
+		if (path === "/v1/activity-page") return Buffer.from(JSON.stringify({
+			work: { actions: { stop: false, interrupt: null, decide: null } }, delta: "full", since: null, items, more: false, end: "16",
+		}));
+		assert.equal(path, "/v1/activity-content");
+		const { position, ordinal } = JSON.parse(build("store"));
+		reads.push(`${position}.${ordinal}`);
+		const skill = skills.find((item) => item.position === position);
+		assert.ok(skill);
+		return Buffer.from(skill.text);
+	} }, "s");
+	const entries: FeedEntry[] = [];
+	for await (const entry of session.listActivity()) entries.push(entry);
+	assert.deepEqual(reads, ["15.0"]);
+	assert.equal(entries.length, skills.length);
+	for (const [index, skill] of skills.entries()) {
+		const entry = entries[index];
+		assert.ok(entry?.kind === "skill");
+		assert.deepEqual(decodeCursor(entry.cursor), { position: skill.position, ordinal: "0" });
+		assert.equal(entry.text, index === 0 ? skill.text : undefined);
+		assert.equal(entry.truncated, index === 0 ? undefined : true);
+		const start = reads.length;
+		assert.equal(await session.readContent(entry), skill.text);
+		assert.deepEqual(await session.readContentBytes(entry), Buffer.from(skill.text));
+		assert.deepEqual(reads.slice(start), [`${skill.position}.0`, `${skill.position}.0`]);
+		assert.equal(entry.ordinal, "0");
+		assert.equal(entry.skillOrdinal, skill.ordinal);
+	}
+});
+
 test("call and approval mapping preserves saved facts and readContent opens original JSON", async () => {
     const facts = { description: "Fetch saved page", tool: "fetch_page", server: "docs" };
     const reference = { type: "text", bytes: "2", sha256: "hash" } as const;
@@ -358,6 +400,10 @@ test("a Message, a Turn answer, a tool result, instructions, a skill or AGENTS.m
 		assert.ok(entry?.kind === "user" || entry?.kind === "assistant" || entry?.kind === "turn_ended" || entry?.kind === "tool_result" ||
 			entry?.kind === "instruction" || entry?.kind === "skill" || entry?.kind === "agents_md");
 		assert.deepEqual(entry.content, unavailable);
+		if (entry.kind === "skill") {
+			assert.equal(entry.ordinal, "0");
+			assert.equal(entry.skillOrdinal, "1");
+		}
 		assert.equal("text" in entry, false);
 		assert.equal("parts" in entry, false);
 		assert.equal("contentBytes" in entry, false);

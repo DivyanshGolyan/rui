@@ -210,6 +210,7 @@ Counts and durations remain decimal strings (or null); both timings describe the
 The requested model comes from the immutable admitted revision; served model uses stored body evidence before header evidence, never the requested model as fallback.
 A late resolution can reveal this row inside a previously captured end (D219); following from a later cursor does not replay it, so reread that range to observe it.
 Only top-level field names become camelCase (for example `callOrdinal`); nested objects keep their wire spelling (for example `presentation.publication_position`).
+Each entry's `position` and `ordinal` identify its Activity row. On a `skill` entry, `skillOrdinal` gives the skill's index within the admission.
 Text-bearing kinds add `text`, or `truncated: true` when the text exceeds 16 KiB; `contentBytes` gives its byte length.
 Use `session.readContent(entry)` or `readContentBytes(entry)` for the whole text.
 A Message, a Turn answer on an `assistant` or `turn_ended` row, a `tool_result`, or an `instruction`, `skill` or `agents_md` row whose content a database team deleted keeps its row with `content: { type: "unavailable" }` and no `text`, `parts` or `contentBytes`.
