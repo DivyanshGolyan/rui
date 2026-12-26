@@ -19,7 +19,6 @@ plan = Path(sys.argv[sys.argv.index("--plan") + 1])
 digest = hashlib.sha256((plan / "plan.json").read_bytes() + (plan / "steps.ndjson").read_bytes()).hexdigest()
 print(json.dumps({{"type": "listening", "url": "https://127.0.0.1:9", "ca_file": "/dev/null",
                   "plan_digest": digest, "harness_digest": "stub"}}), flush=True)
-sys.stdin.read()
 """
 
 
@@ -296,7 +295,7 @@ class SetupFailureTest(unittest.TestCase):
     def setUp(self):
         stub_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         stub = stub_dir / "loadgen"
-        stub.write_text(GENERATOR_STUB)
+        stub.write_text(GENERATOR_STUB + "sys.stdin.read()\n")
         stub.chmod(0o755)
         self.stub = str(stub)
 
@@ -319,6 +318,32 @@ class SetupFailureTest(unittest.TestCase):
         self.assertEqual(list(scratch.iterdir()), [])
         self.assertEqual(len(refused), 1)
         return refused[0]
+
+    def test_generator_failure_keeps_both_output_errors_through_host_cleanup(self):
+        Path(self.stub).write_text(GENERATOR_STUB + """
+sys.stdin.readline()
+print(json.dumps({"type": "failed", "reason": "preparation failed"}), flush=True)
+""")
+        host = Path(self.stub).parent / "host"
+        host.write_text(f"#!{sys.executable}\n" + """
+import signal, sys
+from pathlib import Path
+root = Path(sys.argv[sys.argv.index('--store') + 1]).parent
+(root / 'host.stdout').mkdir()
+(root / 'host.stderr').mkdir()
+print('ready execution=enabled socket=fixture store=fixture', flush=True)
+signal.pause()
+""")
+        host.chmod(0o755)
+        original = sys.argv
+        try:
+            with self.assertRaisesRegex(AssertionError, "preparation failed") as failed:
+                loop_cost.measure(host, "sqlite", 1, 1, (None, None), profile="mixed", binary=self.stub)
+        finally:
+            sys.argv = original
+        detail = str(getattr(failed.exception, "__notes__", ()))
+        self.assertIn("host.stdout", detail)
+        self.assertIn("host.stderr", detail)
 
     def test_mysql_runs_reclaim_scratch_after_host_failure(self):
         root = Path(self.stub).parent
