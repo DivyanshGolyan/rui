@@ -586,7 +586,7 @@ class FramesTest(unittest.TestCase):
                 terminal.mouse({"at": "Settings", "do": "click"}, repaint=False)
                 self.assertEqual([event[0] for event in events], [("press", 2, 0, "left"), ("release", 2, 0, "left")])
                 self.assertEqual([event[1]["pressed"] for event in events], [False, True])
-                self.assertEqual(writes, [payload, payload] if payload else [])
+                self.assertEqual(b"".join(writes), payload * 2)
                 self.assertEqual([r["emitted"] for r in self.helper["read_jsonl"](terminal.log / "mouse.jsonl")], [bool(payload)] * 2)
                 with self.assertRaisesRegex(self.helper["FrameFailure"], "absent from committed frame"):
                     terminal.mouse({"at": "absent", "do": "move"})
@@ -2600,16 +2600,16 @@ class UpgradeFramesTest(unittest.TestCase):
                 def wait(predicate, description, *_args, **_kwargs):
                     self.assertFalse(predicate(types.SimpleNamespace(completed="", frame=None)))
                     self.assertFalse(predicate(terminal.capture), "accepted the screen from before the key")
-                    shown(*(listed, visible) if sent == [self.helper["KEYS"]["Esc"]] else (screen, False))
+                    shown(*(listed, visible) if sent == self.helper["KEYS"]["Esc"] else (screen, False))
                     self.assertTrue(predicate(terminal.capture), description)
-                    settled.append(sent[-1])
-                sent, settled = [], []
-                terminal = types.SimpleNamespace(status=None, write=sent.append, wait=wait)
+                    settled.append(bytes(sent))
+                sent, settled = bytearray(), []
+                terminal = types.SimpleNamespace(status=None, write=sent.extend, wait=wait)
                 shown(screen, visible)
                 with patch("time.sleep"):
                     reveal(None, terminal, {"upgrade": upgrade, "comparison_side": side})
-                self.assertEqual(sent, [self.helper["KEYS"][key]] if key else [])
-                self.assertEqual(settled, sent)
+                self.assertEqual(sent, self.helper["KEYS"][key] if key else b"")
+                self.assertEqual(settled, [sent] if key else [])
 
     def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
         journey = self.helper["frame_upgrade_journey"]
@@ -2623,7 +2623,7 @@ class UpgradeFramesTest(unittest.TestCase):
                 rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
             terminal = SettingsTerminal(self.helper["KEYS"], events, lambda: (
                 sidebar_card("12 MB", "overview") if "released" in events else
-                "Updating…" if "archive requested" in events else "Update failed")
+                "Updating…" if "Update failed" in events else "Update failed")
                 + ("\n Version  0.70.10000 · up to date" if "Version" in events else ""))
             settle = terminal.wait
             def wait(predicate, *args, **kwargs):
