@@ -5,6 +5,7 @@ import re
 import os
 from contextlib import ExitStack, chdir
 from pathlib import Path
+import shlex
 import signal
 import shutil
 import subprocess
@@ -2532,6 +2533,49 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         self.assertIn("human_cli_integration.py:callers release", outputs["callers"])
         self.assertIn("human_cli_integration.py:renderer release", outputs["callers"])
 
+    def run_slot_batch(self, coordinate):
+        result, lines = self.run_part("parallel-execution-batch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(lines), 9)
+        batch = tuple(line.split()[0] for line in lines)
+        return self.run_part("parallel-execution-batch", fail="control_integration.py", hold=batch,
+                             cpus=2, coordinate=coordinate, timeout=60)
+
+    def test_slot_failure_retires_the_group_before_removing_the_root(self):
+        for departure in (False, True):
+            with self.subTest(departure=departure):
+                def interrupt(workers):
+                    nonlocal root, group
+                    root = workers.root
+                    group = workers.process.pid
+                    held = workers.held(2)
+                    self.assertEqual(len(held), 2)
+                    for pid in held.values():
+                        self.assertEqual(os.getpgid(pid), group)
+                    if not departure:
+                        raise AssertionError("injected with both slots held")
+                    name, pid = next(iter(held.items()))
+                    os.kill(pid, signal.SIGKILL)
+                    def departed():
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            return True
+                        return False
+                    wait_for(departed, "slot reader to depart", timeout=30)
+                    workers.release(name)
+
+                root = group = None
+                with self.assertRaises(ProcessLookupError if departure else AssertionError) as rejected:
+                    self.run_slot_batch(interrupt)
+                if not departure:
+                    self.assertEqual(str(rejected.exception), "injected with both slots held")
+                self.assertFalse(root.exists())
+                self.assertFalse(any("retained driver root" in note for note in rejected.exception.__notes__))
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(group, os.WNOHANG)
+                self.wait_for_group_retirement(group, time.monotonic() + 30)
+
     def test_parallel_execution_runs_at_most_one_fixture_per_cpu(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2604,8 +2648,33 @@ case "$(basename "$1")" in control_integration.py) exit 42 ;; esac
                  "bash_lifecycle_integration.py",
                  "bash_recovery_integration.py", "codex_integration.py", "control_integration.py",
                  "descriptor_capacity_integration.py")
-        result, _ = self.run_part("parallel", overlap=True, hold=" ".join(peers))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for order, failing in ((peers, ""), (tuple(reversed(peers)), "control_integration.py")):
+            with self.subTest(first=order[0], failing=failing):
+                result, lines = self.run_part("parallel", fail=failing, overlap=True, hold=" ".join(order), timeout=30)
+                self.assertEqual(result.returncode, int(bool(failing)), result.stdout + result.stderr)
+                self.assertEqual(self.failed_records(result, lines), {"control"} if failing else set())
+                self.assertEqual([line.split()[0] for line in lines
+                                  if line.split()[0] in peers and not line.endswith(" debug")], list(order))
+
+    def test_driver_can_fill_both_output_streams_before_peers_start(self):
+        driver = Path("tests/integration/check.sh")
+        original = driver.resolve()
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            driver.parent.mkdir(parents=True)
+            driver.write_text(f"""#!/bin/sh
+python3 - <<'PY'
+import sys
+print('a' * 2097152)
+print('b' * 2097152, file=sys.stderr)
+PY
+exec /bin/sh {shlex.quote(str(original))} "$@"
+""")
+            result, lines = self.run_part("parallel", fail="preference_policy_integration.py", overlap=True,
+                                          hold="host_stop_integration.py", timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.failed_records(result, lines), {"preference-policy"})
+        self.assertEqual(result.stdout.count("a" * 2097152), 1)
+        self.assertEqual(result.stderr.count("b" * 2097152), 1)
 
     def test_parallel_execution_drains_failed_peers_before_stale_socket_fixtures(self):
         for part in ("parallel-execution", "parallel-execution-exclusive"):
