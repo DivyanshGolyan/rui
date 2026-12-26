@@ -2769,8 +2769,11 @@ while True:
                              ["baseline/journeys/retry/journey.json"])
             for record in records:
                 record["files"].pop("journey", None)
-            self.helper["copy_shot_files"](records, serial, root / "legacy")
+            legacy = self.helper["copy_shot_files"](records[::-1], serial, root / "legacy")
             self.assertEqual(journey(root / "legacy"), expected)
+            self.assertEqual([(r["size"], r["files"]["journey"]) for r in legacy if "journey" in r["files"]],
+                             [("46x30", "journeys/retry/journey.json")])
+            self.assertTrue(all("journey" not in r["files"] for r in records))
 
     def test_parallel_frames_require_the_assigned_build_and_consistent_outcome_on_every_frame(self):
         for field, value in (("sha", "b" * 40), ("status", "failed")):
