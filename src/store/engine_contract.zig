@@ -1273,7 +1273,6 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
 fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
-        .tryAdmitNextModelRetry => if (engine == .sqlite) round_budgets.get(point) else 0,
         else => round_budgets.get(point),
     };
 }
@@ -2713,9 +2712,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     _ = try replies.keep(store_testing.observeCommandForTesting(storage, "budget-plain-key"));
     try meter.stop(.observeCommand);
-    meter.start();
     const binding = (try replies.keep(storage.admitModelAttempt(.message, .{}))).?.permit.binding;
-    try meter.stop(.admitModels);
     meter.start();
     _ = try replies.keep(storage.modelOperationKind(binding));
     try meter.stop(.checkAttempt);
@@ -2780,6 +2777,11 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
 
     try submitTestMessage(storage, tmp, "budget-again-input", "budget-again-key", session.slice(), "again");
     const running = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
+    _ = try storage.dispatchWork(false, .fromFree(1, true));
+    meter.start();
+    const retried = (try replies.keep(storage.tryAdmitNextModelRetry(.empty(), .{}, null))).?.permit.binding;
+    try meter.stop(.admitRetries);
+    try std.testing.expectEqual(running.operation_id, retried.operation_id);
     var interrupt: protocol.ModelInterruptionCommand = .{ .turn_id = running.turn_id, .operation_id = running.operation_id };
     try interrupt.key.set("budget-interrupt");
     try interrupt.session.set(session.slice());
@@ -3342,9 +3344,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     try std.testing.expect(try replies.keep(storage.settleModelAttemptFailurePrepared(continuation, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{}, null)));
     try meter.stop(.settleModelAttemptFailurePrepared);
-    meter.start();
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
-    try meter.stop(.tryAdmitNextModelRetry);
     storage.testingLane().ready.distrust();
     const oracles = storage.testing_oracles;
     storage.testing_oracles = false;
