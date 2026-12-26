@@ -1603,7 +1603,6 @@ const NativePromotion = struct {
 test "a Bash call with deleted arguments does not hold back the calls on other lanes" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
