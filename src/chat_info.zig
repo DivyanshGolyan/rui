@@ -324,8 +324,11 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
         account_row => if (draft) |choice| self.openConnections(choice),
         rename_row => {
             self.rename_editor = .initLocked(&self.rename_bytes, .line_refusals_release);
-            _ = self.rename_editor.append(self.read.session.label.slice());
-            self.editing = .renaming;
+            if (self.rename_editor.append(self.read.session.label.slice()) == .refused) {
+                self.note(row, " · couldn't edit name");
+            } else {
+                self.editing = .renaming;
+            }
         },
         archive_row, copy_row => {
             if (row == archive_row) {
