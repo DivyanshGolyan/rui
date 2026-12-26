@@ -47,6 +47,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import sqlite3
@@ -283,66 +284,89 @@ def thread_cpu_s(pid) -> dict:
     return threads
 
 
-def start_worker(work, *args):
+@contextlib.contextmanager
+def worker(name, cancel, work, *args):
     import host_process
     outcome = Future()
 
     def run():
+        if not outcome.set_running_or_notify_cancel():
+            return
         try:
             outcome.set_result(work(*args))
         except BaseException as error:
             outcome.set_exception(error)
 
-    thread = threading.Thread(target=run)
-    thread.start()
+    thread = threading.Thread(name=name, target=run)
+    try:
+        thread.start()
+        yield outcome
+        thread.join()
+    except BaseException:
+        cancel()
+        if thread.ident is not None or not outcome.cancel():
+            host_process.dispose_all(thread.join, outcome.result, label=name)
+        raise
+    failure = outcome.exception()
+    if failure is not None:
+        failure.add_note(f"Failed worker: {name}")
+        raise failure
 
-    def join(cancel=None):
-        try:
-            thread.join()
-        except BaseException:
-            if cancel is not None:
-                cancel()
-            host_process.dispose_all(thread.join, outcome.result)
-            raise
-        return outcome.result()
 
-    return join
+def pipe_chunks(stream, stopped):
+    descriptor = stream.fileno()
+    poll = select.poll()
+    poll.register(descriptor, select.POLLIN)
+    while True:
+        finishing = stopped.is_set()
+        ready = poll.poll(0 if finishing else 100)
+        if finishing and not (ready and ready[0][1] & select.POLLHUP):
+            raise RuntimeError("capture stopped with the pipe writer still open")
+        if not ready:
+            continue
+        chunk = os.read(descriptor, 64 * 1024)
+        if not chunk:
+            return
+        yield chunk
 
 
-def drain(stream, path):
+def drain(stream, path, stopped):
     import host_process
+    chunks = pipe_chunks(stream, stopped)
 
     def discard():
-        while stream.read(64 * 1024):
+        for _ in chunks:
             pass
 
     try:
         sink = open(path, "wb")
         try:
-            shutil.copyfileobj(stream, sink)
+            for chunk in chunks:
+                sink.write(chunk)
         except BaseException:
-            host_process.dispose_all(sink.close)
+            host_process.dispose_all(sink.close, label="close")
             raise
-    except BaseException:
-        host_process.dispose_all(discard)
-        raise
-    else:
         sink.close()
-    finally:
-        host_process.dispose_all(stream.close)
+    except BaseException:
+        host_process.dispose_all(discard, label="discard")
+        raise
 
 
 @contextlib.contextmanager
 def serving_host(host, root):
     import host_process
-    readers = []
-    try:
-        for name in ("stdout", "stderr"):
-            readers.append(start_worker(drain, getattr(host, name), root / f"host.{name}"))
-            setattr(host, name, None)
-        yield
-    finally:
-        host_process.dispose_all(lambda: host_process.stop_process(host, timeout=120), *readers)
+    stopped = threading.Event()
+    with contextlib.ExitStack() as readers:
+        try:
+            for name in ("stdout", "stderr"):
+                path = root / f"host.{name}"
+                stream = getattr(host, name)
+                readers.callback(host_process.dispose_all, stream.close, label=f"close {path.name}")
+                setattr(host, name, None)
+                readers.enter_context(worker(path.name, stopped.set, drain, stream, path, stopped))
+            yield
+        finally:
+            host_process.dispose_all(lambda: host_process.stop_process(host, timeout=120), stopped.set)
 
 
 def quiet(pid):
@@ -442,7 +466,6 @@ def measure_memory(read, wait):
 
 
 def sample_window(begun, snapshot, receive):
-    import host_process
     cancelled = threading.Event()
 
     def collect():
@@ -453,14 +476,9 @@ def sample_window(begun, snapshot, receive):
             samples.append(snapshot())
         return samples
 
-    join = start_worker(collect)
-    try:
+    with worker("MySQL window", cancelled.set, collect) as samples:
         drained = receive("drained")
-    except BaseException:
-        cancelled.set()
-        host_process.dispose_all(join)
-        raise
-    return drained, join(cancelled.set)
+    return drained, samples.result()
 
 
 LOADGEN_BUILT = {}
@@ -616,8 +634,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 os.sched_setaffinity(0, workload_cpus)
         with serving_host(host, root):
             stopped = threading.Event()
-            memory = start_worker(measure_memory, lambda: smaps_rollup(host.pid, "Private_Dirty"), stopped.wait)
-            try:
+            with worker("Host memory", stopped.set, measure_memory,
+                        lambda: smaps_rollup(host.pid, "Private_Dirty"), stopped.wait) as memory:
                 configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
                 if timed:
                     (root / '.git').mkdir()
@@ -689,12 +707,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                        "request_kb_max": round(max(c["request_bytes"] for c in calls) / 1024, 1),
                        "generator": run_json["health"]["measured"],
                        "generator_health": generator_health}
-            except BaseException:
                 stopped.set()
-                host_process.dispose_all(memory)
-                raise
-            stopped.set()
-            run["host_private_dirty_kib"] = memory()
+            run["host_private_dirty_kib"] = memory.result()
             if timed:
                 run['turns'] = None
                 run['window'] = mixed_workload.reduce(run_json, calls)
