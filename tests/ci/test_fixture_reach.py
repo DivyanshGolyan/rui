@@ -162,7 +162,7 @@ class RecordingsTest(unittest.TestCase):
             (root / "rui-2.pcs").write_bytes(b"\1")
             with patch.object(fixture_reach, "lines", return_value={str(source): {1}}):
                 self.assertEqual(fixture_reach.collect(root, root, root), {"src/x.zig": ["ran"]})
-                (root / fixture_reach.RECORDING_STATUS).touch()
+                (root / fixture_reach.RECORDING_STATUS).mkdir()
                 with self.assertRaises(SystemExit):
                     fixture_reach.collect(root, root, root)
 
@@ -172,8 +172,7 @@ class RecordingsTest(unittest.TestCase):
 
             def execute(command, **kwargs):
                 if command[-1] == "recorder-failed":
-                    with status.open("r+b") as prepared:
-                        prepared.truncate(0)
+                    (status / "ok").unlink()
                 return subprocess.CompletedProcess(command, int(command[-1] == "fixture-failed"), stdout="revision")
 
             with patch.object(subprocess, "run", side_effect=execute):
