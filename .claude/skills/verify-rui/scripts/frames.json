@@ -5299,6 +5299,7 @@
       ],
       "steps": [{"wait": "Diagram complete."}],
       "expect": ["Diagram complete."],
+      "expect_image": true,
       "absent": ["flowchart TD", "-->"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
