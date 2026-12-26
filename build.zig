@@ -539,6 +539,22 @@ pub fn build(b: *std.Build) void {
     fast_integrations.step.dependOn(&units.signal_stack_probe.step);
     fast_integrations.step.dependOn(&units.run_os_tests.step);
     check_step.dependOn(&fast_integrations.step);
+    const unread_schema: ?*std.Build.Step = if (units.native_binaries.len == 2 and target.result.os.tag == .linux) check: {
+        const run = b.addSystemCommand(&.{ "python3", "-B" });
+        run.addFileArg(b.path("tests/ci/unread_schema.py"));
+        run.addFileArg(release_safe);
+        run.addFileArg(ci.path(units.native_binaries[1]));
+        run.has_side_effects = true;
+        const large_compile_bytes = 8 << 30;
+        if (!pr_ci) for ([_]*std.Build.Step.Compile{ release_safe_compile, units.native_binaries[1] }) |compile| {
+            compile.step.max_rss = large_compile_bytes;
+        };
+        break :check &run.step;
+    } else null;
+    if (unread_schema) |step| {
+        for ([_][]const u8{ "test-store", "test" }) |gate| b.top_level_steps.get(gate).?.step.dependOn(step);
+        check_step.dependOn(step);
+    }
     const host_memory_step = b.step(
         "host-memory",
         "Fail when an agent waiting on the model costs the Host more than its per-agent memory budget (Linux only; -Drui-under-test=<rui> measures that executable)",
@@ -593,6 +609,7 @@ pub fn build(b: *std.Build) void {
     if (full_execution != .units and execution_schedule != .exclusive and unit_module.includes("check-full", check_part, .native_pair)) {
         native_gate.dependOn(&units.run_renderer_allocation.step);
         native_gate.dependOn(&units.run_os_tests.step);
+        if (unread_schema) |step| native_gate.dependOn(step);
     }
     if (!pr_ci and rui_under_test == null) process_integrations.addFileInput(ci.path(release_small));
     if (full_execution != .units) full_check_step.dependOn(&process_integrations.step);

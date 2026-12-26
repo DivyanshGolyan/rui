@@ -4,7 +4,7 @@ const store_sources = @import("store_sources");
 test "the Store prepares only typed statements, its transaction control and test fixtures" {
     const source = store_sources.file("engine/Sqlite.zig").source;
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "sqlite3_" ++ "prepare"));
-    const callers = [_][]const u8{ "controlStatement", "cachedTyped", "fixtureStatement" };
+    const callers = [_][]const u8{ "controlStatement", "cachedTyped", "fixtureStatement", "shippedStatic" };
     var calls = std.mem.splitSequence(u8, source, "cachedStatic" ++ "(self, ");
     var before = calls.first();
     var found: usize = 0;
