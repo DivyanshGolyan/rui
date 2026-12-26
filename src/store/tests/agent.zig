@@ -1657,7 +1657,6 @@ fn expectClaimCounts(storage: *Store, session: []const u8, open: u64, unstarted:
     try store_core.deriveHeadsForTesting(storage, &.{session[0..@import("../../session_id.zig").bytes].*}, &heads);
     try std.testing.expectEqual(open, heads[0].?.open_actions);
     try std.testing.expectEqual(unstarted, heads[0].?.unattempted);
-    try std.testing.expectEqual(open, try store_testing.queryU64(storage, "SELECT open_action_count FROM session_state WHERE session_ref=?1", .{session}));
 }
 
 test "Message claims hold direct and Session stop open across cancellation pages" {

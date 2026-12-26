@@ -94,7 +94,7 @@ test "a Store at the migration baseline with its rows takes every migration at o
 fn writeObjects(path: []const u8, out: *std.Io.Writer) !void {
     const raw = try openRaw(path);
     defer _ = c.sqlite3_close(raw);
-    const statement = try sqlite.prepare(raw, "SELECT type,name,ifnull(sql,'') FROM sqlite_schema ORDER BY type,name");
+    const statement = try sqlite.prepare(raw, "SELECT type,name,replace(ifnull(sql,''),char(10),'') FROM sqlite_schema ORDER BY type,name");
     defer _ = c.sqlite3_finalize(statement);
     while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
         for (0..3) |column| try out.print("{s}\n", .{std.mem.span(c.sqlite3_column_text(statement, @intCast(column)))});

@@ -162,7 +162,7 @@ fn run(case: Case) !void {
     var other_url_buffer: [128]u8 = undefined;
     const other_url = try std.fmt.bufPrint(&other_url_buffer, "http://127.0.0.1:{d}/mcp", .{if (case == .concurrent) other_script.port else @as(u16, 1)});
     const timeout_ms: u64 = switch (case) {
-        .timeout, .down => 50,
+        .down => 50,
         .success => @import("server_mcp_settings.zig").default_timeout_ms,
         else => 5_000,
     };
@@ -294,6 +294,10 @@ fn run(case: Case) !void {
             try stop.key.set("mcp-stop");
             stop.session = session;
             try expectHere(@src(), storage.stopSession(&stop, .{}) == .accepted);
+        }
+        if (case == .timeout) {
+            try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), context, Context.sent);
+            active.entries.items[0].running.?.deadline_ms = 0;
         }
         try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), context, Context.done);
         if (case != .down and case != .stop_unsent) {
