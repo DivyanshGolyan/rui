@@ -469,17 +469,23 @@ esac
         self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
     def test_evidence_saves_a_distinct_full_report_for_each_registered_session(self):
-        sessions = {"other": "jm15ge", "Other": "c05f9p", "Agent name": "tz05sr", "../escape": "5amfa2",
-                    "a/b": "y85vcz", "a_b": "p8age3", "é" * 50: "my0qnp"}
+        sessions = {"Other": "c05f9p"}
         self.meta.update(no_sessions=True, sessions=sessions)
         (self.root / "run.json").write_text(json.dumps(self.meta))
         self.module["cmd_evidence"](self.args)
+        out = self.evidence / "export"
+        original, = out.glob("*-inspect.json")
 
-        reports = {path.stem: json.loads(path.read_text()) for path in (self.evidence / "export").glob("*-inspect.json")}
+        sessions.update({"other": "jm15ge", "Agent name": "tz05sr", "agent name": "j375n3", "../escape": "5amfa2",
+                         "a/b": "y85vcz", "a_b": "p8age3", "@612f62": "q4tnkc", "é" * 50: "my0qnp"})
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.module["cmd_evidence"](self.args)
+        reports = {path.stem: json.loads(path.read_text()) for path in out.glob("*-inspect.json")}
+        self.assertEqual(reports[original.stem]["session"]["reference"], sessions["Other"])
         self.assertCountEqual([(r["session"]["reference"], r["profile"]) for r in reports.values()],
                               [(sid, "full") for sid in sessions.values()])
         self.assertEqual(len({name.casefold() for name in reports}), len(sessions))
-        for label in ("other", "Agent name", "a_b"):
+        for label in ("other", "agent name", "a_b"):
             self.assertEqual(reports[f"{label}-inspect"]["session"]["reference"], sessions[label])
         summary = json.loads((self.evidence / "summary.json").read_text())
         self.assertEqual(summary["exports_rc"], {"request-list": 0, "sessions": 0, **dict.fromkeys(reports, 0)})
