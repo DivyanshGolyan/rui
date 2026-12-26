@@ -2708,7 +2708,7 @@ while True:
 
         def upgrade(run, state, _build):
             gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: True), release=types.SimpleNamespace(
-                set=lambda: run.terminal.paint("╰──── Settings ─── 2 MB╯")))
+                set=lambda: run.terminal.paint("╰──── Settings ─── Rui footprint 2 MB╯")))
             releases = types.SimpleNamespace(status={}, gate_archive=lambda: gate)
             return contextlib.nullcontext((run, state, (releases, None, "1.0.0")))
 
@@ -2747,7 +2747,7 @@ while True:
             self.assertEqual(data["selected"], str((root / ".local/bin/rui").resolve()))
             self.assertEqual([step["generation"] for step in data["steps"]], [2, 3, 4, 5])
             self.assertEqual([expected[r["files"]["txt"]].decode().strip() for r in data["records"]],
-                             ["Updating…", "╰──── Settings ─── 2 MB╯", "Version · up to date"])
+                             ["Updating…", "╰──── Settings ─── Rui footprint 2 MB╯", "Version · up to date"])
             self.assertEqual(len(expected), 10)
             self.assertEqual(len({r["cells_sha256"] for r in data["records"]}), 3)
             self.capture_retry_and_peers(root, parallel, lambda _: 0)
