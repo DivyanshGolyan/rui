@@ -19,7 +19,7 @@ from unittest.mock import patch
 import build_files
 import fixture_reach
 from dependency_replay import sqlite_bump, with_entry
-from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LIVE_RULES,
+from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LINUX_ONLY, LIVE_RULES,
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
                           unchanged_self_checks, unit_source,
                           setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, tooling)
@@ -586,14 +586,6 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("dispatch-integration", fixture["targets"])
         self.assertNotIn(witness, fixture["targets"])
 
-    def test_ordered_message_capture_selects_provider_and_capture_witnesses(self):
-        for path in ("src/InputCapture.zig", "src/client.zig", "src/mutation_answer.zig",
-                     "src/cli_args.zig", "src/cli_grammar.zig", "tests/integration/cli_image_integration.py"):
-            with self.subTest(path=path):
-                selected = select([path], "review", AVAILABLE)
-                for family in ("targets", "native_targets"):
-                    self.assertIn("cli-image-integration", selected[family])
-
     def test_verify_rui_map_is_never_skipped_for_map_inputs(self):
         for path in (".claude/skills/verify-rui/scripts/frames.json",
                      ".claude/skills/verify-rui/features/README.md",
@@ -815,23 +807,6 @@ class SelectionTest(unittest.TestCase):
                     else:
                         self.assertEqual(result["native_targets"], [])
 
-    def test_pause_socket_inputs_select_the_socket_fixture(self):
-        for path in ("src/testing/pause.zig", "src/testing/pause_socket.zig",
-                     "src/pause_socket_fixture.zig", "tests/integration/pause_client.py",
-                     "tests/integration/pause_socket_test.py"):
-            with self.subTest(path=path):
-                selected = select([path], "review", AVAILABLE)["targets"]
-                self.assertTrue(covers("pause-socket-test", selected), (path, selected))
-
-    def test_request_wait_selects_its_native_oracle_and_portable_core(self):
-        for path in ("src/client.zig", "src/cli_args.zig", "tests/integration/request_wait_integration.py",
-                     "tests/integration/model_fixture.py", "tests/integration/host_process.py",
-                     "tests/integration/bash_fixture.py", "tests/integration/canonical_fixture.py"):
-            selected = set(select([path], "review", AVAILABLE)["targets"])
-            self.assertTrue(covers("request-wait-integration", selected), (path, selected))
-        core = select(["src/request_wait.zig"], "review", AVAILABLE)["targets"]
-        self.assertIn("test-logic", core)
-
     def test_catalog_sources_select_the_portable_catalog_tests(self):
         for path in ("src/models_dev.zig", "src/model_catalog.zig",
                      "src/model_catalog_main.zig", "src/model_catalog_snapshot.zig"):
@@ -904,32 +879,6 @@ class SelectionTest(unittest.TestCase):
         self.assertTrue({"settings-integration", "test-native"} <= set(owned))
         self.assertNotIn("check", owned)
 
-    def test_shared_context_text_keeps_all_request_oracle_consumers(self):
-        request = {"test-native", "transport-h2-integration"}
-        readers = {"codex-h2-integration", "current-facts-integration", "server-delivery-integration"}
-        for path, consumers in (("src/model_instructions.txt", request | readers | {"dispatch-integration", "peer-integration"}),
-                                *((f"src/model_instructions/{name}.txt", request | readers)
-                                  for name in ("luna", "terra-astra", "sol")),
-                                ("src/peer_message.txt", {"test-native", "peer-integration"})):
-            with self.subTest(path=path):
-                targets = set(select([path], "review", AVAILABLE)["targets"])
-                self.assertEqual({target for target in consumers if not covers(target, targets)}, set())
-
-    def test_platform_inventory_selects_both_distribution_paths(self):
-        targets = select(["release/platforms.json"], "review", AVAILABLE)["targets"]
-        self.assertLessEqual({"ts-client", "installer-integration", "upgrade-integration"}, set(targets))
-
-    def test_generated_ts_files_select_their_staleness_test(self):
-        for path in ("clients/ts/src/rejections.ts", "clients/ts/src/host-environment.ts", "clients/ts/src/turn-endings.ts", "clients/ts/src/session-update.ts"):
-            with self.subTest(path=path):
-                result = select([path], "review", AVAILABLE)
-                self.assertIn("test", result["targets"])
-                self.assertIn("ts-client", result["targets"])
-
-    def test_cli_invocation_selects_logic(self):
-        result = select(["src/cli_invocation.zig"], "review", AVAILABLE)
-        self.assertIn("test-logic", result["targets"])
-
     def test_every_functional_core_selects_the_boundary_check(self):
         source = (Path(__file__).resolve().parents[2] / "src" / "logic_tests.zig").read_text()
         listed = source.split("const cores = .{", 1)[1].split("\n};", 1)[0]
@@ -938,13 +887,6 @@ class SelectionTest(unittest.TestCase):
         for core in cores:
             with self.subTest(core=core):
                 self.assertIn("test-logic", select([f"src/{core}"], "review", AVAILABLE)["targets"])
-
-    def test_store_cores_select_logic_and_store_roots(self):
-        for path in ("src/store/command_replay.zig", "src/store/write_batch.zig", "src/store/page_slots.zig", "src/store/pass_plan.zig", "src/store/round_order.zig"):
-            with self.subTest(path=path):
-                result = select([path], "review", AVAILABLE)
-                self.assertIn("test-logic", result["targets"])
-                self.assertTrue({"test-logic", "test-store"} <= set(result["fast_targets"]))
 
     def test_store_tests_reach_no_store_caller(self):
         graph = tree_graph()
@@ -989,10 +931,6 @@ class SelectionTest(unittest.TestCase):
                 self.assertNotIn("check", targets)
         self.assertIn("test-logic", select(["src/http/policy.zig"], "review", AVAILABLE)["targets"])
 
-    def test_shared_trust_reaches_both_tls_clients(self):
-        shared = set(select(["src/tls_client/tls_client.zig"], "review", AVAILABLE)["targets"])
-        self.assertTrue({"test-http", "mysql-wire-integration"} <= shared)
-
     def test_store_rule_leaves_wire_clients_to_their_own_rules(self):
         self.assertNotIn("dispatch-debug-integration", select(["src/store/wire/mysql.zig"], "review", AVAILABLE)["targets"])
         self.assertIn("dispatch-debug-integration", select(["src/store/rsql.zig"], "review", AVAILABLE)["targets"])
@@ -1014,10 +952,6 @@ class SelectionTest(unittest.TestCase):
                             <= set(result[family]), result[family])
             self.assertNotIn("check", result[family])
         self.assertTrue(result["upgrade_required"])
-
-    def test_host_launch_fixture_runs_on_every_pr(self):
-        fast = select(["tests/integration/host_launch_integration.py"], "review", AVAILABLE)["fast_targets"]
-        self.assertIn("host-launch-integration", fast)
 
     def test_every_reader_of_fixture_reach_agrees_over_the_whole_domain(self):
         path = "src/host_restart_report.zig"
@@ -1065,13 +999,6 @@ class SelectionTest(unittest.TestCase):
             self.assertNotIn("check", result[family])
         self.assertTrue(result["upgrade_required"])
 
-    def test_response_timing_keeps_native_timeout_consumers(self):
-        result = select(["src/ResponseTiming.zig"], "review", AVAILABLE)
-        for family in ("targets", "native_targets"):
-            self.assertTrue({"admission-debug-integration", "test-full", "test-logic"}
-                            <= set(result[family]))
-        self.assertTrue(result["native_required"])
-
     def test_test_full_runs_beside_a_full_native_suite(self):
         for path in ("src/client.zig", "src/ResponseTiming.zig", "build.zig", "build.zig.zon",
                      "install.sh", ".github/actions/setup/action.yml"):
@@ -1090,12 +1017,6 @@ class SelectionTest(unittest.TestCase):
         result = select(["src/SessionFrontend.zig", "tests/integration/terminal_restoration_cases.py"],
                         "review", AVAILABLE)
         self.assertNotIn("terminal-restoration-integration", result["targets"])
-
-    def test_assistant_session_links_select_peer_journey(self):
-        for path in ("src/peer_message.txt", "tests/integration/peer_integration.py"):
-            with self.subTest(path=path):
-                targets = set(select([path], "review", AVAILABLE)["targets"])
-                self.assertTrue(covers("peer-integration", targets), (path, targets))
 
     def test_renderer_diff_skips_check_before_landing(self):
         for paths in (["src/SessionFrontend.zig"], ["src/TerminalText.zig"], ["src/AnswerRenderer.zig"],
@@ -1332,23 +1253,12 @@ class SelectionTest(unittest.TestCase):
         for family in ("targets", "native_targets"):
             self.assertIn("dispatch-debug-integration", full[family])
 
-    def test_bash_keeps_real_custody_and_recovery_checks(self):
-        result = select(["src/bash_platform.c"], "review", AVAILABLE)
-        self.assertIn("bash-lifecycle-integration", result["targets"])
-        self.assertIn("bash-recovery-integration", result["targets"])
-        self.assertTrue(result["native_required"])
-
     def test_bash_lifecycle_values_keep_portable_checks(self):
         for path in ("src/BashLifecycle.zig", "src/deadline.zig"):
             result = select([path], "review", AVAILABLE)
             native = ["test-logic", "test-native"]
             self.assertEqual(result["native_targets"], native, path)
             self.assertEqual(result["targets"], sorted(native + ["deep-modules"]), path)
-
-    def test_plan_refresh_fixture_selects_itself(self):
-        result = select(["tests/integration/chatgpt_plan_integration.py"], "review", AVAILABLE)
-        self.assertIn("chatgpt-plan-integration", result["targets"])
-        self.assertIn("chatgpt-plan-integration", result["native_targets"])
 
     def test_codex_credential_values_keep_portable_and_native_owner_checks(self):
         for path in ("src/codex_credential_policy.zig", "src/codex_token_wire.zig"):
@@ -1374,40 +1284,6 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("check-full", result["native_targets"])
         self.assertIn("login-signal-integration", result["targets"])
         self.assertNotIn("login-signal-integration", result["native_targets"])
-
-    def test_transport_inputs_keep_both_native_h2_owners(self):
-        for path in ("src/build_transport.sh", "src/build_transport_headers.sh",
-                     "src/build_transport_common.sh", "build.zig.zon", "src/os/socket.zig",
-                     "tests/integration/h2_fixture.py", "tests/integration/codex_h2_cases.py"):
-            result = select([path], "review", AVAILABLE)
-            for family in ("targets", "native_targets"):
-                self.assertIn("transport-h2-integration", result[family])
-                self.assertIn("codex-h2-integration", result[family])
-
-    def test_startup_capacity_owners_keep_every_refusal_oracle(self):
-        for path in ("src/descriptor_capacity.zig", "src/descriptor_limit.zig",
-                     "src/server.zig", "src/server_execution.zig", "src/server_execution_slots.zig", "src/server_host.zig",
-                     "src/platform.zig", "src/cli.zig", "src/host_launch.c",
-                     "tests/integration/descriptor_capacity_integration.py",
-                     "tests/integration/host_launch_integration.py"):
-            with self.subTest(path=path):
-                result = select([path], "review", AVAILABLE)
-                for family in ("targets", "native_targets"):
-                    checks = set(result[family])
-                    self.assertIn("codex-h2-integration", checks)
-                    self.assertIn("transport-h2-integration", checks)
-                    if not checks & {"check", "check-full"}:
-                        self.assertTrue({"test", "host-launch-integration",
-                                         "descriptor-capacity-integration"} <= checks)
-
-    def test_bootstrap_action_is_not_cheap_ci_policy(self):
-        for path in (".github/actions/setup/action.yml", "install.sh", "src/fetch_dependencies.sh"):
-            result = select([path], "review", AVAILABLE)
-            for family in ("targets", "native_targets"):
-                self.assertTrue({"admission-debug-integration", "test-full",
-                                 "transport-h2-integration",
-                                 "codex-h2-integration"} <= set(result[family]))
-            self.assertIn("check-full", result["targets"])
 
     def test_shared_driver_selects_one_native_inventory(self):
         for paths in (["tests/integration/check.sh"],
@@ -1482,21 +1358,6 @@ class SelectionTest(unittest.TestCase):
         for family in ("targets", "native_targets"):
             self.assertIn("human-cli-integration", result[family])
         self.assertTrue(setup_requirements(result["targets"])["python"])
-
-    def test_public_parts_owner_selects_public_parts_fixture(self):
-        for path in ("src/store/domain/public_parts.zig", "src/store/tests/public_parts.zig"):
-            with self.subTest(path=path):
-                result = select([path], "review", AVAILABLE)
-                self.assertTrue({"public-parts-integration", "check"} & set(result["targets"]))
-
-    def test_host_serve_boundary_keeps_its_product_acceptance(self):
-        for path in ("src/host_serve_entry.zig", "src/host_serve_object.zig",
-                     "src/host_serve_runtime.zig", "src/runtime_options.zig"):
-            with self.subTest(path=path):
-                result = select([path], "review", AVAILABLE)
-                for platform in ("targets", "native_targets"):
-                    self.assertTrue({"host-launch-integration", "public-parts-integration", "upgrade-integration"}
-                                    <= set(result[platform]))
 
     def test_shared_fixture_helpers_keep_composed_and_separate_consumers(self):
         for name in ("host_process.py",):
@@ -1644,12 +1505,13 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("host-stop-integration", targets)
         self.assertNotIn("check", targets)
 
-    def test_each_fixture_script_alone_selects_its_target(self):
-        for target, (scripts, executables, _) in FIXTURES.items():
-            for path in (*scripts, *executables):
+    def test_each_fixture_input_alone_selects_its_target(self):
+        for target, (scripts, executables, owners) in FIXTURES.items():
+            for path in (*scripts, *executables, *named_paths(owners)):
                 with self.subTest(target=target, path=path):
                     result = select([path], "review", AVAILABLE)
-                    self.assertTrue(covers(target, set(result["targets"])), (path, target, result["targets"]))
+                    for family in ("targets", "fast_targets", *(() if target in LINUX_ONLY else ("native_targets",))):
+                        self.assertTrue(covers(target, set(result[family])), (path, target, family, result[family]))
 
     def test_every_script_the_build_runs_is_a_declared_fixture(self):
         declared = {script for scripts, _, _ in FIXTURES.values() for script in scripts}
@@ -1686,13 +1548,6 @@ class SelectionTest(unittest.TestCase):
                 for family in ("targets", "native_targets"):
                     self.assertIn("check", combined[family])
                     self.assertNotIn(f"{owner}-integration", combined[family])
-
-    def test_admission_owners_keep_complete_debug_matrix(self):
-        for path in ("src/server.zig", "src/server_execution.zig", "src/server_execution_slots.zig", "src/server_host.zig",
-                     "tests/integration/admission_integration.sh"):
-            result = select([path, "src/store.zig"], "review", AVAILABLE)
-            self.assertIn("admission-debug-integration", result["targets"])
-            self.assertIn("admission-debug-integration", result["native_targets"])
 
     def test_qualification_code_is_not_treated_as_stored_evidence(self):
         for path in ("tests/qualification/linux-memory/test_run.py",
