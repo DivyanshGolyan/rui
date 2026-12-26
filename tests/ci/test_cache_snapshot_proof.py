@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -189,9 +190,9 @@ class CheckpointTests(unittest.TestCase):
             base = Path(scratch)
             fixture = Fixture(base)
             before = proof.metadata(fixture.local / "o")
-            with patch.object(proof.shutil, "disk_usage", return_value=SimpleNamespace(free=123)), \
-                    self.assertRaisesRegex(proof.ProofError, r"copy \+ 456 reserve > 123 available"):
-                proof.Checkpoint([fixture.local, fixture.global_cache], base / "no-room", reserve_bytes=456)
+            reserve = shutil.disk_usage(base).total + 1
+            with self.assertRaisesRegex(proof.ProofError, rf"copy \+ {reserve} reserve > [0-9]+ available"):
+                proof.Checkpoint([fixture.local, fixture.global_cache], base / "no-room", reserve_bytes=reserve)
             self.assertEqual(proof.metadata(fixture.local / "o"), before)
             self.assertFalse((base / "no-room").exists())
 
@@ -304,7 +305,7 @@ class CheckpointTests(unittest.TestCase):
             for root in checkpoint.roots:
                 (root / "h" / "manifest").write_bytes(b"changed h")
                 (root / "o" / ("b" * 32) / "object.o").write_bytes(b"changed object")
-            original_remove, original_copy = proof.remove, proof.copy
+            original_remove = proof.remove
             failed_saved = checkpoint.destination / "0" / "mutable" / fixture.mutable.name
 
             def remove(path):
@@ -312,16 +313,13 @@ class CheckpointTests(unittest.TestCase):
                     raise OSError("injected new-dir removal failure")
                 return original_remove(path)
 
-            def copy(path, destination):
-                if path == failed_saved:
-                    raise OSError("injected generated-input copy failure")
-                return original_copy(path, destination)
-
-            with patch.object(proof, "remove", side_effect=remove), patch.object(proof, "copy", side_effect=copy):
+            detached = failed_saved.rename(failed_saved.with_name("detached"))
+            with patch.object(proof, "remove", side_effect=remove):
                 with self.assertRaises(proof.ProofError) as error:
                     checkpoint.restore()
             self.assertIn("new-dir removal failure", str(error.exception))
-            self.assertIn("generated-input copy failure", str(error.exception))
+            self.assertIn(f"special checkpoint file: {failed_saved}", str(error.exception))
+            detached.rename(failed_saved)
             self.assertTrue(fixture.candidate.exists())
             self.assertFalse(other_new.exists())
             for root in checkpoint.roots:
