@@ -45,33 +45,33 @@ test("archive refusals preserve server errors and start no work", async () => {
 
 test("session lists keep archive visibility across pages and expose independent metadata", async () => {
 	for (const archive of [undefined, "active", "archived", "all"] as const) {
-		const requests: { archive: string; workspace: null; after: string; ceiling: string }[] = [];
+		const requests: { archive: string; workspace: null; before: string }[] = [];
 		const sessions = new Sessions({ exchange: async (path, build) => {
 			assert.equal(path, "/v1/list-sessions");
 			requests.push(JSON.parse(build("/store")));
 			if (options) options.archive = archive === "active" ? "archived" : "active";
 			return Buffer.from(JSON.stringify({
 				sessions: [{ reference: requests.length === 1 ? "k7m2qx" : "09azvw", label: null, parent: null, creator: null, work: { state: { kind: "idle" }, actions: { stop: false, interrupt: null, decide: null } }, archive_state: "archived", state_change_at: "1", subtree_state_change_at: "1", descendant_count: "0", descendant_needs_you_count: "0" }],
-				next: requests.length === 1 ? { after: "8", ceiling: "23" } : null,
+				next: requests.length === 1 ? { before: "8" } : null,
 			}));
 		} });
 		const options: ListSessionsOptions | undefined = archive === undefined ? undefined : { archive };
-		assert.deepEqual(await sessions.list(options), ["09azvw", "k7m2qx"].map((id) => ({ id, label: null, parent: null, creator: null, state: "idle", canStop: false, decide: null, interruptTarget: null, retryOffer: null, archiveState: "archived", stateChangeAt: "1", subtreeStateChangeAt: "1", descendantCount: "0", descendantNeedsYouCount: "0" })));
-		assert.deepEqual(requests.map(({ archive, workspace, after, ceiling }) => ({ archive, workspace, after, ceiling })), [
-			{ archive: archive ?? "active", workspace: null, after: "0", ceiling: "0" },
-			{ archive: archive ?? "active", workspace: null, after: "8", ceiling: "23" },
+		assert.deepEqual(await sessions.list(options), ["k7m2qx", "09azvw"].map((id) => ({ id, label: null, parent: null, creator: null, state: "idle", canStop: false, decide: null, interruptTarget: null, retryOffer: null, archiveState: "archived", stateChangeAt: "1", subtreeStateChangeAt: "1", descendantCount: "0", descendantNeedsYouCount: "0" })));
+		assert.deepEqual(requests.map(({ archive, workspace, before }) => ({ archive, workspace, before })), [
+			{ archive: archive ?? "active", workspace: null, before: "0" },
+			{ archive: archive ?? "active", workspace: null, before: "8" },
 		]);
 	}
 });
 
 test("a session list keeps walking after an empty page that says there is more", async () => {
-	const after: string[] = [];
+	const before: string[] = [];
 	const sessions = new Sessions({ exchange: async (_path, build) => {
-		after.push(JSON.parse(build("/store")).after);
-		return Buffer.from(JSON.stringify({ sessions: [], next: after.length === 1 ? { after: "8", ceiling: "23" } : null }));
+		before.push(JSON.parse(build("/store")).before);
+		return Buffer.from(JSON.stringify({ sessions: [], next: before.length === 1 ? { before: "8" } : null }));
 	} });
 	assert.deepEqual(await sessions.list(), []);
-	assert.deepEqual(after, ["0", "8"]);
+	assert.deepEqual(before, ["0", "8"]);
 });
 
 test("archival reaches an idle watcher only through the Host's nudge, and submits no Message", { timeout: 5000 }, async (t) => {

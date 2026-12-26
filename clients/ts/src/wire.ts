@@ -438,7 +438,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; token reads start with zero `after` and `ceiling`. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `after` and `ceiling`. */
+        /** One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; a full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `before`. */
         post: operations["listSessions"];
         delete?: never;
         options?: never;
@@ -2061,8 +2061,7 @@ export interface components {
             delta: "not_modified" | "changed" | "full";
             since: string;
             next: {
-                after: components["schemas"]["Decimal"];
-                ceiling: components["schemas"]["Decimal"];
+                before: components["schemas"]["Decimal"];
             };
         } | {
             version: components["schemas"]["WireVersion"];
@@ -2110,8 +2109,7 @@ export interface components {
             workspace: string | null;
             /** @enum {string} */
             archive?: "active" | "archived" | "all";
-            after: components["schemas"]["Decimal"];
-            ceiling: components["schemas"]["Decimal"];
+            before: components["schemas"]["Decimal"];
             since?: string;
             through?: components["schemas"]["Decimal"];
             after_reference?: string;
@@ -2123,8 +2121,7 @@ export interface components {
             workspace: string | null;
             /** @constant */
             archive: "archived";
-            after: components["schemas"]["Decimal"];
-            ceiling: components["schemas"]["Decimal"];
+            before: components["schemas"]["Decimal"];
             window: string;
             limit: components["schemas"]["Decimal"];
         };

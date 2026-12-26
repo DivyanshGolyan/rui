@@ -22,8 +22,9 @@ func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 		d.serveAux(w, r, scanned, aux, receivedNs)
 		return
 	}
-	detail := describe(r, d.prof.Route, scanned, body)
-	if r.Method != http.MethodPost || r.URL.Path != d.prof.Route {
+	onModelPath := r.URL.Path == d.prof.Route.Path
+	detail := describe(r, onModelPath, scanned, body)
+	if r.Method != http.MethodPost || !onModelPath {
 		d.post(failEvent{f: failure{Phase: "request", Reason: "undeclared call " + detail()}})
 		http.NotFound(w, r)
 		return

@@ -28,14 +28,6 @@ fn assign(settings: *hs.Settings, gpa: std.mem.Allocator, path: []const u8, valu
     try hs.assign(settings, gpa, path, value, checks, failure);
 }
 
-fn text(settings: *hs.Settings, gpa: std.mem.Allocator, path: []const u8, value: []const u8, failure: *start_report.Failure) !void {
-    for (hs.leaves) |leaf| if (std.mem.eql(u8, leaf.pattern, path) and std.mem.eql(u8, leaf.kind, "path")) return assign(settings, gpa, path, value, failure);
-    var wiping: secret_value.WipingAllocator = .{ .backing = gpa };
-    const json = try std.json.Stringify.valueAlloc(wiping.allocator(), value, .{});
-    defer wiping.allocator().free(json);
-    try assign(settings, gpa, path, json, failure);
-}
-
 fn parse(gpa: std.mem.Allocator, bytes: []const u8, failure: *start_report.Failure) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, gpa, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
         if (err == error.OutOfMemory) return err;
@@ -85,23 +77,9 @@ fn remove(root: *std.json.Value, path: []const u8) void {
 fn input(init: std.process.Init, settings: *hs.Settings, path: []const u8, value: []const u8, failure: *start_report.Failure) !void {
     if (!std.mem.startsWith(u8, value, "@")) return assign(settings, init.gpa, path, value, failure);
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
-    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
-    defer memory.deinit();
-    const gpa = memory.allocator();
-    const bytes = std.Io.Dir.cwd().readFileAlloc(init.io, value[1..], gpa, .limited(hs.max_document_bytes)) catch return invalid(failure, "settings", "@FILE must be readable within the document byte bound");
-    defer {
-        std.crypto.secureZero(u8, bytes);
-        gpa.free(bytes);
-    }
-    const json = try parse(gpa, bytes, failure);
-    if (hs.pathLeaf(path)) |leaf| {
-        try assign(settings, init.gpa, path, leaf.sample_text, failure);
-        const dot = std.mem.lastIndexOfScalar(u8, path, '.').?;
-        var child: std.json.Value = .{ .object = .{} };
-        try child.object.put(gpa, path[dot + 1 ..], json);
-        return assign(settings, init.gpa, path[0..dot], try encoded(gpa, child), failure);
-    }
-    try assign(settings, init.gpa, path, bytes, failure);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(init.io, value[1..], wiping.allocator(), .limited(hs.max_document_bytes)) catch return invalid(failure, "settings", "@FILE must be readable within the document byte bound");
+    defer wiping.allocator().free(bytes);
+    try hs.assignJson(settings, init.gpa, path, bytes, checks, failure);
 }
 
 pub fn savedPath(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8) ![]const u8 {
@@ -1665,8 +1643,8 @@ pub noinline fn selectStore(init: std.process.Init, settings: *hs.Settings, sele
         else => return err,
     };
     if (settings.store == .mysql) {
-        if (settings.interface.dir.anchored) try text(settings, init.gpa, "interface.dir", value, failure);
-    } else try text(settings, init.gpa, "store.sqlite.dir", value, failure);
+        if (settings.interface.dir.anchored) try assign(settings, init.gpa, "interface.dir", value, failure);
+    } else try assign(settings, init.gpa, "store.sqlite.dir", value, failure);
 }
 
 pub fn shutdownPolicy(settings: *const hs.Settings) ShutdownPolicy {
@@ -2168,6 +2146,50 @@ test "MCP replacement keeps disabled state, drops old transport and leaves adjac
     try std.testing.expectEqual(17, settings.tools.bash.timeout_ms.value);
     try replaceMcp(init, dir, "sample", null, .present, &failure);
     try std.testing.expectError(error.SavedPresence, replaceMcp(init, dir, "sample", null, .present, &failure));
+}
+
+test "Host start @FILE assigns JSON values independently of CLI shorthand" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = root[0..try tmp.dir.realPath(init.io, &root)];
+    const file = try std.fmt.allocPrint(arena.allocator(), "@{s}/value.json", .{dir});
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    var failure: start_report.Failure = .init(.settings_invalid, "");
+    for (hs.leaves) |leaf| {
+        settings.* = .{};
+        defer settings.deinit();
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const path = try concreteLeaf(scratch.allocator(), leaf.pattern);
+        errdefer std.debug.print("@FILE {s}: {s}\n", .{ path, failure.message.slice() });
+        const padded = try std.fmt.allocPrint(scratch.allocator(), " \t{s}\r\n", .{leaf.sample_json});
+        try tmp.dir.writeFile(init.io, .{ .sub_path = "value.json", .data = padded });
+        try input(init, settings, path, file, &failure);
+        const shown = try complete(scratch.allocator(), settings, &failure);
+        try expectJsonEqual(try parse(scratch.allocator(), leaf.sample_json, &failure), lookup(shown, path).?);
+    }
+
+    settings.* = .{};
+    defer settings.deinit();
+    const command = "tools.mcp.child.stdio.command";
+    try input(init, settings, command, "123", &failure);
+    try std.testing.expectEqualStrings("123", settings.tools.mcp.get("child").?.stdio.?.command.slice());
+    try tmp.dir.writeFile(init.io, .{ .sub_path = "value.json", .data = "null\n" });
+    try input(init, settings, "models.catalogUrl", "https://example.test/catalog", &failure);
+    try input(init, settings, "models.catalogUrl", file, &failure);
+    try std.testing.expect(settings.models.catalog_url == null);
+    try input(init, settings, "tools.mcp.child", file, &failure);
+    try std.testing.expect(settings.tools.mcp.get("child") == null);
+    try tmp.dir.writeFile(init.io, .{ .sub_path = "value.json", .data = "123" });
+    try std.testing.expectError(error.SettingsInvalid, input(init, settings, command, file, &failure));
 }
 
 test "Host start saved input is sparse ordered private and JSON files carry OS paths" {

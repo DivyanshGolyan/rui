@@ -37,7 +37,7 @@ def prove_archive(root, home):
             reply = invoke("session", "configure", "--store", store,
                 "--workspace", root, "--connection", "codex", "--model", "gpt-6-sol",
                 "--label", f"Archive proof {index}")
-            references.append(reply["answer"]["session"])
+            references.insert(0, reply["answer"]["session"])
         before = listed()["since"]
         for index, reference in enumerate(references[:9]):
             reply = mutate(reference, True, f"archive-{index}")
@@ -172,13 +172,13 @@ def main():
                 elif mode == "version":
                     page["version"] = "zzzzzzzz"
                 elif mode == "cursor":
-                    page["next"]["after"] = "0" + page["next"]["after"]
+                    page["next"]["before"] = "0" + page["next"]["before"]
                 elif mode == "delta":
                     assert page["delta"] == "full", page
                     page["delta"] = "changed"
                 elif mode == "exhausted" and page["next"] is not None:
-                    assert len(page["sessions"]) == 8 and int(page["next"]["after"]) < int(page["next"]["ceiling"]), page
-                    page["next"]["after"] = page["next"]["ceiling"]
+                    assert len(page["sessions"]) == 8 and int(page["next"]["before"]) > 0, page
+                    page["next"]["before"] = "0"
                 elif mode == "failure":
                     page = {"version": host_process.WIRE_VERSION, "type": "busy", "code": "ordinary_capacity_exhausted",
                         "wire_only": "discard-me"}
@@ -203,7 +203,7 @@ def main():
                     listed = json.loads(result.stdout)
                     assert listed["type"] == "session_list" and listed["next"] is None, result
                     references = [row["reference"] for row in listed["sessions"]]
-                    assert references == allocated, result
+                    assert references == allocated[::-1], result
                 elif mode == "failure":
                     assert result.returncode == 5 and result.stdout == "", result
                     assert json.loads(result.stderr.splitlines()[0]) == {"status": 503, "type": "busy", "code": "ordinary_capacity_exhausted"}, result
@@ -249,8 +249,8 @@ def main():
                 assert result.returncode == 0, result
                 listed = json.loads(result.stdout)
                 assert listed["delta"] == "full" and listed["since"] == full_first["since"], listed
-                assert [row["reference"] for row in listed["sessions"]] == allocated, listed
-                assert [row["label"] for row in listed["sessions"]] == [f"Watched {index}" for index in range(len(allocated))], listed
+                assert [row["reference"] for row in listed["sessions"]] == allocated[::-1], listed
+                assert [row["label"] for row in listed["sessions"]] == [f"Watched {index}" for index in reversed(range(len(allocated)))], listed
             print("Session-list facts: actual producer, all pages, one JSON value, discarded extensions, exact scope/version/canonical cursor/duplicate rejection; synthetic busy diagnostics; "
                 "a failed later page prints nothing; a changed listing restarted as full prints each Session once")
         finally:

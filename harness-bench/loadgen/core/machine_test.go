@@ -8,7 +8,7 @@ import (
 )
 
 var testProfile = &Profile{
-	Name: "rui", Wire: "openai-responses", Route: "/responses", Users: "rui",
+	Name: "rui", Wire: "openai-responses", Users: "rui",
 	TLS: true, HTTP2: true, MaxStreams: 100,
 	Tools: map[string]Tool{
 		"shell": {Name: "bash", Arguments: `{"cmd":${command}}`, ResultContains: "Exit code: 0."},
@@ -590,7 +590,7 @@ func TestMachineStartNeedsHistory(t *testing.T) {
 }
 
 var lineProfile = &Profile{
-	Name: "null", Wire: "openai-responses", Route: "/responses", Users: "line",
+	Name: "null", Wire: "openai-responses", Users: "line",
 	TLS: true, HTTP2: true, MaxStreams: 100, Tools: testProfile.Tools,
 }
 

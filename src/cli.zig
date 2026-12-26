@@ -73,13 +73,13 @@ test "detached launcher reports exec failure before claiming Host readiness" {
 }
 
 pub fn main(init: std.process.Init) !void {
-    fixture_reach.start();
-    defer fixture_reach.finish();
-    run(init) catch |err| {
-        settleFailure(.of(err));
-        fixture_reach.finish();
-        std.process.exit(@backingInt(exit_status));
-    };
+    {
+        var recording: fixture_reach.Recording = .{};
+        try recording.start(init.io);
+        defer recording.finish(init.io);
+        if (run(init)) |_| return else |err| settleFailure(.of(err));
+    }
+    std.process.exit(@backingInt(exit_status));
 }
 
 fn settleFailure(failure: caller_exit.FinalFailure) void {
