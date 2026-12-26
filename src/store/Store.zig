@@ -1839,7 +1839,7 @@ pub const Store = struct {
     fn catchUpCorpusHeld(lane: *Lane) !bool {
         const entry = try enter(lane, .catchUpCorpus, .none);
         defer entry.release();
-        return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(entry.owing()));
+        return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(entry.owingAnswer()));
     }
 
     pub fn searchSessions(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
@@ -1854,7 +1854,7 @@ pub const Store = struct {
         }
         const entry = try enter(lane, .searchSessions, .none);
         defer entry.release();
-        return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(entry.owing(), request, out));
+        return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(entry.owingAnswer(), request, out));
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
@@ -6136,8 +6136,7 @@ pub const Entry = struct {
         return transition.run(self, Read, &read, .{});
     }
 
-    /// The entry, owing an answer again, for an engine read that opens no Access.
-    pub fn owing(self: *const Entry) *const Entry {
+    pub fn owingAnswer(self: *const Entry) *const Entry {
         self.lane.owesAnswer();
         return self;
     }
