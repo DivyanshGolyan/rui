@@ -4569,9 +4569,9 @@ test "a core call that is gone or cannot be read gives way at once, and another 
             if (rebuild) lane.ready.distrust();
             _ = try storage.dispatchWork(false, capacity);
             try std.testing.expect(try storage.nextCoreWork(capacity) == null);
-            try std.testing.expect(!lane.eligible(.core) and lane.eligible(.bash));
             try std.testing.expectEqual(damage.ptr == unreadable.ptr, lane.ready.leftOut().contains(id));
-            _ = try storage.dispatchWork(false, capacity);
+            const work = try storage.dispatchWork(false, capacity);
+            try std.testing.expect(!work.core and work.bash);
             const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?;
             try std.testing.expectEqualStrings(healthy.slice(), &next.permit.binding.session);
             try std.testing.expect(!storage.isFenced());

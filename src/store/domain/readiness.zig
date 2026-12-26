@@ -428,10 +428,6 @@ pub const Ready = struct {
         return ready.set.actionsReady(lane);
     }
 
-    pub fn coreWorkReady(ready: *const Ready) bool {
-        return ready.actionsReady(.core) != 0 or ready.actionsReady(.local) != 0 or ready.actionsReady(.mcp) != 0 or ready.set.pickDeclined() != null;
-    }
-
     pub fn trusted(ready: *const Ready) bool {
         return ready.through != null;
     }

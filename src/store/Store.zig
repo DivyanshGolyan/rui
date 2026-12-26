@@ -6538,22 +6538,6 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
     }
 }
 
-const TurnWant = struct {
-    message: bool,
-    bash: bool,
-    core: bool,
-    action: bool,
-    retry: bool,
-
-    fn expect(want: TurnWant, lane: *Lane) !void {
-        try std.testing.expectEqual(want.message, lane.eligible(.message));
-        try std.testing.expectEqual(want.bash, lane.eligible(.bash));
-        try std.testing.expectEqual(want.core, lane.eligible(.core));
-        try std.testing.expectEqual(want.action, lane.eligible(.action));
-        try std.testing.expectEqual(want.retry, lane.eligible(.retry));
-    }
-};
-
 fn turnRow(kind: ?ready_set.Lane) ready_set.Readiness {
     var actions: std.enums.EnumArray(ready_set.Lane, ?ready_set.Action) = .initFill(null);
     if (kind) |lane| actions.set(lane, .{ .key = 1, .gone = false });
@@ -6588,27 +6572,23 @@ test "L1 S7f a command lookup goes to the lane that homes its creation: the key 
     try std.testing.expect(routes_differ);
 }
 
-test "L1 W2a eligible answers each request from a trusted and current lane's ready set" {
+test "L1 W2a eligible answers from a trusted and current lane's ready set" {
     var storage: Store = undefined;
     try storage.initKindForTesting(std.testing.io, .sqlite);
     defer storage.deinitKindForTesting();
     storage.servedSet().* = provider_route.builtIns(.endpoint);
     const lane = storage.bind();
     const session: change_ring.Id = "w2aone".*;
-    const cases = [_]struct { row: ?ready_set.Readiness, want: TurnWant }{
-        .{ .row = null, .want = .{ .message = false, .bash = false, .core = false, .action = true, .retry = true } },
-        .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .message = true, .bash = false, .core = false, .action = true, .retry = true } },
-        .{ .row = turnRow(.bash), .want = .{ .message = false, .bash = true, .core = false, .action = true, .retry = true } },
-        .{ .row = turnRow(.core), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = turnRow(.local), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = turnRow(.mcp), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = .{ .provider = 0, .declined = 1 }, .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
+    const cases = [_]struct { row: ?ready_set.Readiness, message: bool }{
+        .{ .row = null, .message = false },
+        .{ .row = .{ .provider = 0, .message = 1 }, .message = true },
+        .{ .row = turnRow(.bash), .message = false },
     };
     for (cases) |case| {
         lane.ready.through = lane.recorded;
         defer lane.ready.deinit();
         if (case.row) |row| try lane.ready.set.apply(std.testing.allocator, session, row);
-        try case.want.expect(lane);
+        try std.testing.expectEqual(case.message, lane.eligible(.message));
     }
 }
 
@@ -6619,15 +6599,14 @@ test "L1 W2a an untrusted or stale lane is eligible for every request" {
     const lane = storage.bind();
     defer lane.ready.deinit();
     const session: change_ring.Id = "w2atwo".*;
-    const all: TurnWant = .{ .message = true, .bash = true, .core = true, .action = true, .retry = true };
     try lane.ready.set.apply(std.testing.allocator, session, turnRow(.bash));
-    try all.expect(lane);
+    for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |kind| try std.testing.expect(lane.eligible(kind));
     lane.ready.through = lane.recorded;
     lane.ready.held = true;
-    try all.expect(lane);
+    for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |kind| try std.testing.expect(lane.eligible(kind));
     lane.ready.held = false;
     lane.ready.through = lane.recorded + 1;
-    try all.expect(lane);
+    for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |kind| try std.testing.expect(lane.eligible(kind));
 }
 
 test "L1 W2a at one lane turnLane is always the bound lane whatever the ready sets hold" {
