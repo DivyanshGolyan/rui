@@ -7408,7 +7408,7 @@ test "one admission queues every ready chat without a request start, and a free 
     const workspace = fixture.work.value;
     const preparation = &workspace.lane0.model_preparation;
 
-    try admitLive(run, workspace, .message);
+    try admitLive(run, workspace, lane_zero, .message);
     var queued: usize = 0;
     var walk = run.slots.each(.model_preparing);
     while (walk.next()) |slot| if (slot.model_preparing.queued) {
@@ -8660,7 +8660,7 @@ test "MCP list freshness follows new turns and fences only on Store failure" {
             const run = &host.run;
             const workspace = host.work.value;
             const preparation = &workspace.lane0.model_preparation;
-            try admitLive(run, workspace, kind);
+            try admitLive(run, workspace, lane_zero, kind);
             const slot = oldestLaneModel(run, lane_zero) orelse return error.ExpectedModel;
             const binding = slot.model_preparing.binding;
             if (!slot.model_preparing.queued) preparation.cancel();
@@ -8768,12 +8768,48 @@ test "MCP list freshness follows new turns and fences only on Store failure" {
     Dispatch.ms += std.time.ms_per_min;
     const other = try testing.configureTestSession(storage, "ttl-other");
     try testing.submitTestMessage(storage, &host.tmp, "other", "other", other.slice(), "open");
-    try admitLive(run, host.work.value, .message);
+    try admitLive(run, host.work.value, lane_zero, .message);
     testing.failCommits(storage, true);
     defer testing.failCommits(storage, false);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), run, Dispatch.finished);
     try std.testing.expectEqual(5, server.script.requests.load(.acquire));
     try std.testing.expect(!run.shared.lifecycle.launchAllowed());
+}
+
+test "a turn opened on a second lane asks for a fresh MCP list" {
+    const io = std.testing.io;
+    const testing = store_module.testing;
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const host = mapped.value;
+    try host.initForBurst(true);
+    defer host.deinit();
+    const run = &host.run;
+    const storage = &host.storage;
+    var client: @import("mcp/Transport.zig") = undefined;
+    try client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+    var server: ReloadScript = undefined;
+    try server.start(&client, ReloadScript.Script.jsonReply(
+        \\{"jsonrpc":"2.0","id":1,"result":{"ttlMs":0,"tools":[{"name":"alpha","inputSchema":{"type":"object"}}]}}
+    ), &.{});
+    defer server.script.stop();
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &server.servers, 1);
+    defer owner.deinit();
+    var served: providers.Providers = .{};
+    try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .none });
+    run.settings.providers = &served;
+    host.execution.relist = &owner;
+    run.lane_count = @intCast(storage.lanes().len);
+    run.scratch_budget = host.budget();
+    run.history_memos = try .reserve(run.slots.capacity(), host.path());
+    defer run.history_memos.deinit(io);
+    try owner.startup(io, storage, null, null);
+    const session = try testing.configureTestSessionHomedOn(storage, 1, run.lane_count, "second-lane");
+    try testing.submitTestMessage(storage, &host.tmp, "input", "input", session.slice(), "work");
+    try std.testing.expectEqual(null, owner.wakeAt());
+    try admitLive(run, host.work.value, 1, .message);
+    try std.testing.expect(owner.wakeAt() != null);
 }
 
 test "a model reload settles in the pass that asks, and a find_tools search finds the tool once its list lands" {
@@ -9445,8 +9481,8 @@ fn runCoreCall(run: *Run) !void {
     }
 }
 
-fn admitLive(run: *Run, workspace: *Workspace, kind: execution_turn.Kind) !void {
-    var home: Home = .{ .link = .{ .unit = .{ .lane = run.shared.store.bind() } }, .scratch = &workspace.lane0 };
+fn admitLive(run: *Run, workspace: *Workspace, lane: u8, kind: execution_turn.Kind) !void {
+    var home: Home = .{ .link = .{ .unit = .{ .lane = &run.shared.store.lanes()[lane] } }, .scratch = &workspace.lane0 };
     const unit = &home.link.unit;
     unit.attach(run.shared.lifecycle.dispatchSender());
     defer {
@@ -9456,7 +9492,7 @@ fn admitLive(run: *Run, workspace: *Workspace, kind: execution_turn.Kind) !void 
     try LaunchHost.recoverAndSurvey(unit);
     var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
     const preparation = if (kind == .tool_continuation) &home.continuations else &home.messages;
-    while (oldestLaneModel(run, lane_zero) == null) {
+    while (oldestLaneModel(run, lane) == null) {
         if (!unit.lane.current()) try LaunchHost.survey(unit);
         try std.testing.expect(if (preparation.next() == .idle) try home.startAdmission(&native, kind, null) else try unit.submit(.{ .prepare = preparation }));
         try LaunchHost.finish(unit);
