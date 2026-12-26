@@ -2067,9 +2067,11 @@ def cmd_cleanup(args, *, verify=verify_child):
         report["actions"].append({"action": what, **facts})
         print(what, json.dumps(facts)[:300], file=sys.stderr if "error" in facts else sys.stdout)
 
+    export_status = "skipped"
     if not args.no_export:
         export = teardown_status(lambda: verify("evidence", str(run.root), text=True, timeout=120))
-        act("export failed" if "error" in export else "exported evidence", **export)
+        export_status = "failed" if "error" in export else "succeeded"
+        act("export failed" if export_status == "failed" else "exported evidence", **export)
     for meta_path in sorted((run.evidence / "terms").glob("*/meta.json")) if (run.evidence / "terms").exists() else []:
         meta = json.loads(meta_path.read_text())
         wrapper = process_start(meta["child_pid"])
@@ -2078,11 +2080,13 @@ def cmd_cleanup(args, *, verify=verify_child):
                 os.kill(int(child), signal.SIGTERM)
                 act("SIGTERM live client of owned terminal", term=meta_path.parent.name, pid=int(child))
             time.sleep(0.5)
+    tmux, pause = {}, {}
     if run.sock.exists():
-        act("tmux kill-server (private socket)", socket=str(run.sock),
-            **teardown_status(lambda: run.tmux("kill-server", check=False)))
+        tmux = teardown_status(lambda: run.tmux("kill-server", check=False))
+        act("tmux kill-server (private socket)", socket=str(run.sock), **tmux)
     if run.store.exists():
-        act("rui host pause", **teardown_status(lambda: run.rui_cmd("host", "pause", "--store", run.store)))
+        pause = teardown_status(lambda: run.rui_cmd("host", "pause", "--store", run.store))
+        act("rui host pause", **pause)
     deadline = time.monotonic() + 15
     for record in reversed(run.owned()):
         pid = record["pid"]
@@ -2106,18 +2110,17 @@ def cmd_cleanup(args, *, verify=verify_child):
             archive.add(run.store, arcname="store")
         act("archived Store into evidence", path=str(run.evidence / "store-after.tgz"))
     survivors = [r for r in run.owned() if (current := process_start(r["pid"])) and current[0] == r["lstart"]]
-    report["survivors"] = survivors
-    failed = bool(survivors) or any("error" in action for action in report["actions"])
+    teardown = "failed" if survivors or "error" in tmux or "error" in pause else "succeeded"
+    failed = export_status == "failed" or teardown == "failed"
     if failed:
         act("kept scratch after cleanup failure", path=str(run.scratch))
     elif run.scratch.exists() and str(run.scratch.resolve()).startswith(str(SCRATCH_PARENT.resolve() / "vr.")):
         shutil.rmtree(run.scratch)
         act("removed scratch (synthetic HOME, Store, project, sockets)", path=str(run.scratch))
-    report["failed"] = failed
-    report["evidence_files"] = sum(1 for _ in run.evidence.rglob("*") if _.is_file())
-    append_jsonl(run.root / "cleanup.jsonl", report)
-    print(json.dumps({"failed": failed, "survivors": survivors, "evidence": str(run.evidence),
-                      "evidence_files": report["evidence_files"]}))
+    summary = {"export": export_status, "teardown": teardown, "failed": failed, "survivors": survivors,
+               "evidence": str(run.evidence), "evidence_files": sum(1 for path in run.evidence.rglob("*") if path.is_file())}
+    append_jsonl(run.root / "cleanup.jsonl", {**report, **summary})
+    print(json.dumps(summary))
     sys.exit(1 if failed else 0)
 
 
