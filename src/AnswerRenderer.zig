@@ -226,7 +226,7 @@ inline_state: Inline = .{},
 diagrams: ?Diagrams = null,
 source_line: u64 = 0,
 opening_line: u64 = 0,
-preview: enum { full, folded, code } = .full,
+folded: bool = false,
 fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
@@ -406,11 +406,16 @@ fn releaseParagraph(self: *Renderer, length: u16, heading: bool) !void {
 }
 
 pub fn previewSource(self: *Renderer, bytes: []const u8, visible_bytes: usize) void {
-    if (self.destination == .viewport) self.preview = .folded;
+    if (self.destination == .viewport) self.folded = true;
     if (self.commands) |commands| {
         commands.preview = true;
         commands.scan(bytes, visible_bytes);
     }
+}
+
+pub fn endsInCode(self: *const Renderer) bool {
+    const fence = self.fence orelse return false;
+    return !self.fence_literal and (self.folded or self.fence_closer.matches(fence));
 }
 
 pub fn finish(self: *Renderer) !void {
@@ -420,14 +425,13 @@ pub fn finish(self: *Renderer) !void {
     if (self.table_progress == .fallback) try self.endTableFallback();
     if (self.table_len != 0) try self.flushTable();
     if (self.line_start and self.prefix_len != 0 and (self.fence == null or !try self.continueFence())) {
-        if (self.preview == .folded and Fence.open(self.prefix[0..self.prefix_len]) != null) {
+        if (self.folded and Fence.open(self.prefix[0..self.prefix_len]) != null) {
             try self.markdownByte('\n');
         } else try self.flushPrefix(.eof);
     }
     if (self.fence) |fence| {
-        const closed = self.fence_closer.matches(fence);
-        if (!self.fence_literal and (closed or self.preview == .folded)) {
-            try self.renderFenceBody(if (closed) self.fence_line_start else self.fence_len);
+        if (self.endsInCode()) {
+            try self.renderFenceBody(if (self.fence_closer.matches(fence)) self.fence_line_start else self.fence_len);
         } else try self.interruptFence();
     }
     try self.releaseParagraph(self.block.release(.boundary), false);
@@ -612,7 +616,7 @@ fn renderFenceBody(self: *Renderer, end: usize) !void {
     const language = fence.language(opening);
     const body = stripFenceQuotes(self.held[self.fence_body_start..end], fence.quote.depth);
     const viewport = self.destination == .viewport;
-    const capture = self.diagrams != null and viewport and self.preview == .full and body.len != 0 and std.ascii.eqlIgnoreCase(language, "mermaid");
+    const capture = self.diagrams != null and viewport and !self.folded and body.len != 0 and std.ascii.eqlIgnoreCase(language, "mermaid");
     if (capture) {
         try self.out.flush();
         const diagrams = self.diagrams.?;
@@ -622,8 +626,7 @@ fn renderFenceBody(self: *Renderer, end: usize) !void {
         try self.out.writeAll(TerminalText.full_width_on);
         if (!capture) {
             try self.quoteLeaders(opening, fence.quote);
-            if (self.preview == .folded) self.preview = .code;
-            try (TerminalText.CodeHeader{ .language = language, .line = if (self.preview == .full) self.opening_line else null }).write(self.out);
+            try (TerminalText.CodeHeader{ .language = language, .line = if (!self.folded) self.opening_line else null }).write(self.out);
         }
     }
     const zig = viewport and std.ascii.eqlIgnoreCase(language, "zig");

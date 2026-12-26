@@ -268,13 +268,18 @@ pub fn UserBody(comptime Sink: type) type {
             return self.finishTarget(target);
         }
 
+        fn endsInCode(self: *const Self) bool {
+            const answer = self.markdown orelse return false;
+            return answer.renderer.destination == .viewport and answer.renderer.endsInCode();
+        }
+
         fn finishTarget(self: *Self, target: ?Collapsed) anyerror!bool {
             if (self.received != self.length) return error.ContentLengthMismatch;
             var collapsed = false;
             if (self.whole) {
                 try self.finishText();
                 if (target) |value| {
-                    try Text.writeBody(self.output(), "\n");
+                    if (!self.endsInCode()) try Text.writeBody(self.output(), "\n");
                     try writeCollapsed(self.output(), value, Mark.summary ++ more_lines.mark ++ " show less" ++ Mark.reset);
                     try self.output().feed(Mark.reset);
                     collapsed = true;
@@ -286,7 +291,7 @@ pub fn UserBody(comptime Sink: type) type {
                 if (self.length <= collapse_bytes) try self.scan(self.small[0..self.length]);
                 try self.endLine();
                 try self.finishText();
-                const code = if (self.markdown) |answer| answer.renderer.preview == .code else false;
+                const code = self.endsInCode();
                 if (self.shown != 0 and !code) try Text.writeBody(self.output(), "\n");
                 var count: [96]u8 = undefined;
                 const hidden = self.nonblank - self.shown;
@@ -1609,7 +1614,7 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
             if (!buffered) try stream(reads, &opened, &body);
             if (try body.finishMessage(shown_as.mark(block))) {
                 try sink.feed("\n");
-            } else try Text.writeBody(sink, "\n");
+            } else if (!body.endsInCode()) try Text.writeBody(sink, "\n");
         },
         .unavailable => try sink.feed(unavailable_body),
     }

@@ -80,34 +80,25 @@ fn rowsUsed(result: vaxis.Window.PrintResult) u16 {
 }
 
 pub const Colours = TranscriptRun.Colours;
-pub const RetainedStyle = TranscriptRun.RetainedStyle;
-pub const CellStyle = TranscriptRun.CellStyle;
-pub const cellStyle = TranscriptRun.cellStyle;
-
-const foregroundIndex = TranscriptRun.foregroundIndex;
-const body_bit = TranscriptRun.body_bit;
-const user_start_bit: RetainedStyle = 1 << 11;
-const user_end_bit: RetainedStyle = 1 << 12;
-const full_width_bit: RetainedStyle = 1 << 13;
-const tiles_bit: RetainedStyle = 1 << 14;
-const code_index = TranscriptRun.code_index;
-const user_message_bit = TranscriptRun.user_message_bit;
-const leader_bit = TranscriptRun.leader_bit;
-const quoted_bit = TranscriptRun.quoted_bit;
-const foreground_mask = TranscriptRun.foreground_mask;
-const linked_index = TranscriptRun.linked_index;
-const address_index = TranscriptRun.address_index;
-const user_bit = TranscriptRun.user_bit;
-const summary_bit = TranscriptRun.summary_bit;
-
-pub fn seamStyle(value: RetainedStyle) RetainedStyle {
-    const structural = value & (body_bit | user_message_bit | user_start_bit | user_end_bit | full_width_bit | leader_bit | quoted_bit);
-    if (TranscriptRun.codeTone(value) != null) return TranscriptRun.withTone(structural, .plain);
-    if (foregroundIndex(value) == code_index and messageRole(value) != .inline_code) return structural | (value & foreground_mask);
-    return structural;
-}
-
-const messageRole = TranscriptRun.messageRole;
+const transcript_style = @import("transcript_style.zig");
+pub const RetainedStyle = transcript_style.RetainedStyle;
+pub const CellStyle = transcript_style.CellStyle;
+pub const cellStyle = transcript_style.cellStyle;
+pub const seamStyle = transcript_style.seamStyle;
+const foregroundIndex = transcript_style.foregroundIndex;
+const body_bit = transcript_style.body_bit;
+const user_start_bit = transcript_style.user_start_bit;
+const user_end_bit = transcript_style.user_end_bit;
+const full_width_bit = transcript_style.full_width_bit;
+const tiles_bit = transcript_style.tiles_bit;
+const code_index = transcript_style.code_index;
+const user_message_bit = transcript_style.user_message_bit;
+const leader_bit = transcript_style.leader_bit;
+const quoted_bit = transcript_style.quoted_bit;
+const foreground_mask = transcript_style.foreground_mask;
+const linked_index = transcript_style.linked_index;
+const address_index = transcript_style.address_index;
+const messageRole = transcript_style.messageRole;
 
 fn isSidenote(value: RetainedStyle) bool {
     return messageRole(value) == .sidenote;
@@ -138,76 +129,6 @@ const Link = enum {
     }
 };
 
-const CodeEffect = union(enum) { none, user_start, user_end, tiles, table: TerminalText.TableMark };
-
-fn applyCode(style: *RetainedStyle, code: []const u8) CodeEffect {
-    const eql = std.mem.eql;
-    if (eql(u8, code, TerminalText.user_message_on)) {
-        style.* |= user_message_bit;
-        return .user_start;
-    }
-    if (eql(u8, code, TerminalText.user_message_resume)) {
-        style.* |= user_message_bit;
-        return .none;
-    }
-    if (eql(u8, code, TerminalText.user_message_off)) {
-        style.* &= ~user_message_bit;
-        return .user_end;
-    }
-    inline for (std.enums.values(TerminalText.TableMark)) |mark| {
-        if (eql(u8, code, mark.code())) return .{ .table = mark };
-    }
-    inline for (std.enums.values(TerminalText.CodeTone)) |tone| {
-        if (eql(u8, code, tone.code())) {
-            style.* = TranscriptRun.withTone(style.*, tone);
-            return .none;
-        }
-    }
-    if (eql(u8, code, TerminalText.tiles_on)) return .tiles;
-    style.* = if (eql(u8, code, TerminalText.inline_code))
-        TranscriptRun.withInlineCode(style.*)
-    else if (eql(u8, code, TerminalText.leader_on))
-        style.* | leader_bit
-    else if (eql(u8, code, TerminalText.quoted_leader_on))
-        style.* | leader_bit | quoted_bit
-    else if (eql(u8, code, TerminalText.leader_off))
-        style.* & ~(leader_bit | quoted_bit)
-    else if (eql(u8, code, TerminalText.full_width_on))
-        style.* | full_width_bit
-    else if (eql(u8, code, TerminalText.full_width_off))
-        style.* & ~full_width_bit
-    else if (eql(u8, code, TerminalText.body_on))
-        style.* | body_bit
-    else if (eql(u8, code, TerminalText.body_off))
-        style.* & ~(body_bit | full_width_bit)
-    else if (eql(u8, code, "\x1b[0m"))
-        style.* & (body_bit | user_message_bit | full_width_bit)
-    else if (eql(u8, code, "\x1b[1m"))
-        style.* | 1
-    else if (eql(u8, code, "\x1b[3m"))
-        style.* | 2
-    else if (eql(u8, code, "\x1b[4m"))
-        style.* | 4
-    else if (eql(u8, code, "\x1b[2m"))
-        style.* | user_bit
-    else if (eql(u8, code, "\x1b[2;8m"))
-        style.* | user_bit | summary_bit
-    else if (eql(u8, code, "\x1b[8m"))
-        (style.* & ~user_bit) | summary_bit
-    else if (eql(u8, code, "\x1b[39m"))
-        style.* & ~foreground_mask
-    else
-        (style.* & ~foreground_mask) | (@as(RetainedStyle, colourIndex(code)) << 3);
-    return .none;
-}
-
-fn colourIndex(code: []const u8) u8 {
-    for (colour_codes, 1..) |known, index| if (std.mem.eql(u8, code, known)) return @intCast(index);
-    unreachable;
-}
-
-const colour_codes = [_][]const u8{ "\x1b[33m", "\x1b[90m", "\x1b[91m", "\x1b[94m", "\x1b[40m" };
-
 pub const Resume = struct {
     style: RetainedStyle = 0,
     control: [8]u8 = undefined,
@@ -215,7 +136,7 @@ pub const Resume = struct {
     link: Link = .none,
     address_empty: bool = true,
 
-    pub const escapes_capacity = 64;
+    pub const escapes_capacity = transcript_style.escapes_capacity;
 
     pub fn feed(self: *Resume, bytes: []const u8) void {
         for (bytes) |byte| {
@@ -231,7 +152,7 @@ pub const Resume = struct {
             self.control_length += 1;
             const code = self.control[0..self.control_length];
             if (byte == 'm') {
-                _ = applyCode(&self.style, code);
+                _ = transcript_style.applyCode(&self.style, code);
             } else if (std.mem.eql(u8, code, TerminalText.link_open)) {
                 self.link = self.link.next(.open);
                 self.address_empty = true;
@@ -247,32 +168,7 @@ pub const Resume = struct {
     }
 
     pub fn escapes(self: *const Resume, buffer: *[escapes_capacity]u8) []const u8 {
-        var out: std.Io.Writer = .fixed(buffer);
-        const tone = TranscriptRun.codeTone(self.style);
-        const style = if (tone != null) self.style & ~@as(RetainedStyle, 7) else self.style;
-        const flags = [_]struct { bit: RetainedStyle, code: []const u8 }{
-            .{ .bit = body_bit, .code = TerminalText.body_on },
-            .{ .bit = full_width_bit, .code = TerminalText.full_width_on },
-            .{ .bit = user_message_bit, .code = TerminalText.user_message_resume },
-            .{ .bit = 1, .code = "\x1b[1m" },
-            .{ .bit = 2, .code = "\x1b[3m" },
-            .{ .bit = 4, .code = "\x1b[4m" },
-        };
-        for (flags) |flag| if (style & flag.bit != 0) out.writeAll(flag.code) catch unreachable;
-        if (style & leader_bit != 0) out.writeAll(if (style & quoted_bit != 0) TerminalText.quoted_leader_on else TerminalText.leader_on) catch unreachable;
-        out.writeAll(switch (messageRole(style)) {
-            .plain, .inline_code, .code_block => "",
-            .quiet => "\x1b[2m",
-            .sidenote => "\x1b[8m",
-            .summary => "\x1b[2;8m",
-        }) catch unreachable;
-        const index = foregroundIndex(style);
-        if (tone) |token| {
-            out.writeAll(token.code()) catch unreachable;
-        } else if (messageRole(style) == .inline_code) {
-            out.writeAll(TerminalText.inline_code) catch unreachable;
-        } else if (index != 0) out.writeAll(colour_codes[index - 1]) catch unreachable;
-        return out.buffered();
+        return transcript_style.escapes(self.style, buffer);
     }
 };
 
@@ -355,7 +251,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                     self.control[self.control_length] = byte;
                     self.control_length += 1;
                     if (byte == 'm') {
-                        switch (applyCode(&self.style, self.control[0..self.control_length])) {
+                        switch (transcript_style.applyCode(&self.style, self.control[0..self.control_length])) {
                             .none => {},
                             .user_start => self.user_start_pending = true,
                             .user_end => {
@@ -426,7 +322,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const index: u8 = switch (self.link) {
                 .none => return self.style,
                 .address => address_index,
-                .text => if (TranscriptRun.isLinked(self.style)) return self.style else linked_index,
+                .text => if (transcript_style.isLinked(self.style)) return self.style else linked_index,
             };
             return (self.style & ~foreground_mask) | (@as(RetainedStyle, index) << 3);
         }
@@ -851,7 +747,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (start >= self.length) return content;
             const style = self.styles[start];
             if (foregroundIndex(style) == code_index and messageRole(style) != .inline_code) {
-                content.kind = if (TranscriptRun.codeTone(style) != null) .code else .band;
+                content.kind = if (messageRole(style) == .code_block) .code else .band;
             } else if (self.textRun().hidden(start)) {
                 var end = start;
                 while (end < self.length and self.textRun().hidden(end)) end += 1;
