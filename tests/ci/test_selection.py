@@ -1757,15 +1757,56 @@ fi
         self.assertEqual(sum("-Dcheck-part=execution" in batch or "-Dcheck-part=callers" in batch
                              for batch in batches), 0)
 
+    READ_ONLY_WORKFLOWS = ('qualify-macos.yml', 'previous-release-upgrade.yml', 'release.yml', 'release-build.yml',
+                           'release-platform.yml', 'race-sweep.yml', 'store-linux.yml', 'statement-table.yml',
+                           'fixture-reach.yml', 'screens.yml', 'model-catalog.yml')
+
     def test_requested_ref_cannot_publish_shared_caches(self):
-        read_only = ('qualify-macos.yml', 'previous-release-upgrade.yml', 'release.yml', 'release-build.yml', 'release-platform.yml',
-                     'race-sweep.yml', 'store-linux.yml', 'statement-table.yml', 'fixture-reach.yml', 'screens.yml', 'model-catalog.yml')
-        for name in read_only:
+        writers = {'check.yml', 'cache-maintenance.yml', 'promote.yml', 'renderer-contracts.yml'}
+        actions = {f'./{path.parent.as_posix()}': path.read_text()
+                   for path in Path('.github/actions').rglob('action.y*ml')}
+
+        def cached(text):
+            used = re.findall(r'\./\.github/actions/[\w-]+(?:/[\w-]+)*', text)
+            return ('actions/cache' in text or './.github/actions/setup' in text
+                    or any(cached(actions[name]) for name in used))
+
+        for path in Path('.github/workflows').glob('*.y*ml'):
+            workflow = path.read_text()
+            if path.name not in writers and (path.name in self.READ_ONLY_WORKFLOWS or cached(workflow)):
+                with self.subTest(workflow=path.name):
+                    self.assertEqual(re.findall(r'(?m)^[ \t]*cache-mode:.*$', workflow), ['cache-mode: read'],
+                                     'only one top-level line: a job override could restore cache-write authority')
+
+    def test_only_cache_maintenance_saves_directly_or_holds_the_r2_write_secret(self):
+        privileged = re.compile(r'actions/cache(?:/save)?@|publish-maker:|actions/setup/caches/maker|secrets\.R2_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b')
+        for path in Path('.github/workflows').glob('*.y*ml'):
+            if path.name != 'cache-maintenance.yml':
+                with self.subTest(workflow=path.name):
+                    self.assertNotRegex(path.read_text(), privileged)
+        savers = set()
+        for path in Path('.github/actions').rglob('action.y*ml'):
+            action = path.read_text()
+            self.assertNotIn('actions/cache@', action, path)
+            if 'actions/cache/save@' in action:
+                savers.add(path.parent.name)
+        self.assertEqual(savers, {'caches', 'maker', 'screen-cache'})
+        workflow = Path('.github/workflows/cache-maintenance.yml').read_text()
+        for job in re.split(r'(?m)^  (?=[^ #\n])', workflow.split('\njobs:\n', 1)[1]):
+            if not (privileged.search(job) or './.github/actions/setup' in job):
+                continue
+            with self.subTest(job=job.split(':', 1)[0]):
+                self.assertRegex(job, r"(?m)^    if: \$\{\{ [^|]* && github\.ref == 'refs/heads/main' \}\}$")
+                checkouts = [step for step in re.split(r'(?m)^      - ', job) if 'uses: actions/checkout@' in step]
+                workspace = [step for step in checkouts if not re.search(r'(?m)^          path: ', step)]
+                self.assertTrue(workspace)
+                for checkout in workspace:
+                    self.assertIn('\n          ref: ${{ github.sha }}\n', checkout)
+
+    def test_read_only_workflows_keep_git_credentials_out_of_checkouts(self):
+        for name in self.READ_ONLY_WORKFLOWS:
             with self.subTest(workflow=name):
                 workflow = Path('.github/workflows', name).read_text()
-                self.assertRegex(workflow, r'(?m)^cache-mode: read$')
-                self.assertEqual(len(re.findall(r'(?m)^\s*cache-mode:', workflow)), 1,
-                                 'a job override could restore cache-write authority')
                 checkouts = re.findall(r'(?ms)^      - uses: actions/checkout@.*?(?=^      - |\Z)', workflow)
                 if name == 'release.yml':
                     publisher = re.search(r'(?ms)^  publish:\n(.*?)(?=^  [\w-]+:|\Z)', workflow)[1]
@@ -1782,76 +1823,6 @@ fi
                 for checkout in checkouts:
                     self.assertIn('persist-credentials: false', checkout)
                     self.assertNotIn('persist-credentials: true', checkout)
-                if name == 'qualify-macos.yml':
-                    self.assertIn('workflow_call:', workflow)
-                setup_calls = workflow.count('uses: ./.github/actions/setup')
-                if name == 'release-platform.yml':
-                    transport = Path('.github/actions/setup/transport-cache/action.yml').read_text()
-                    self.assertIn('actions/cache/restore@', transport)
-                    self.assertNotIn('actions/cache/save@', transport)
-                    setup_calls -= workflow.count('uses: ./.github/actions/setup/transport-cache')
-                self.assertEqual(workflow.count("publish-caches: 'false'"), setup_calls)
-        for path in Path('.github/workflows').glob('*.yml'):
-            if path.name not in read_only:
-                workflow = path.read_text()
-                if path.name == 'check.yml':
-                    policy = re.search(r'(?ms)^  policy:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow).group(1)
-                    self.assertNotIn('uses: ./.github/actions/setup', policy)
-                    self.assertIn('uses: ./.github/actions/policy', policy)
-                    composite = Path('.github/actions/policy/action.yml').read_text()
-                    self.assertNotIn('uses: ./.github/actions/setup', composite)
-                    producer = re.search(r'(?ms)^  linux_build:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
-                    diagnostic_gate = ("publish-caches: ${{ github.ref == 'refs/heads/main' && "
-                                       "!(github.event_name == 'workflow_dispatch' && inputs.cache_profile) }}")
-                    self.assertIn(diagnostic_gate, producer)
-                    self.assertEqual(workflow.count(diagnostic_gate), 1)
-                    self.assertIn('tests/ci/cache_snapshot_proof.py', producer)
-                    workflow = workflow.replace(diagnostic_gate, '', 1)
-                    pr_job = re.search(r'(?ms)^  pr_linux:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
-                    self.assertIn("if: ${{ needs.plan.outputs.pr_job == 'true' }}", pr_job)
-                    self.assertEqual(pr_job.count("publish-caches: 'false'"), 1)
-                    self.assertEqual(pr_job.count('uses: ./.github/actions/setup'), 1)
-                    workflow = workflow.replace(pr_job, pr_job.replace("publish-caches: 'false'", ''), 1)
-                    for name in ('memory', 'linux_fallback', 'linux_early_units'):
-                        reader = re.search(r'(?ms)^  ' + name + r':\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
-                        self.assertEqual(reader.count("publish-caches: 'false'"), 1, name)
-                        self.assertEqual(reader.count('uses: ./.github/actions/setup'), 1, name)
-                        workflow = workflow.replace(reader, reader.replace("publish-caches: 'false'", ''), 1)
-                if path.name == 'promote.yml':
-                    bisect = re.search(r'(?ms)^  bisect:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
-                    self.assertEqual(bisect.count("publish-caches: 'false'"), 1)
-                    self.assertEqual(bisect.count('uses: ./.github/actions/setup'), 1)
-                    workflow = workflow.replace(bisect, bisect.replace("publish-caches: 'false'", ''), 1)
-                if path.name == 'cache-maintenance.yml':
-                    stock = re.search(r'(?ms)^  stock_maker_arm:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
-                    self.assertEqual(stock.count("publish-caches: 'false'"), 1)
-                    self.assertIn("publish-maker: 'true'", stock)
-                    self.assertIn("github.ref == 'refs/heads/main'", stock)
-                    self.assertEqual(stock.count("publish-compiler: 'true'"), 1)
-                    self.assertEqual(stock.count("save-only: 'true'"), 1)
-                    workflow = workflow.replace(stock, stock.replace("publish-caches: 'false'", ''), 1)
-                self.assertNotIn('publish-caches', workflow, f'{path.name} native checks must keep publishing')
-        self.assertNotIn('actions/cache', Path('.github/actions/setup/action.yml').read_text())
-        setup = Path('.github/actions/setup/caches/action.yml').read_text()
-        self.assertNotIn('uses: actions/cache@', setup)
-        restores = re.findall(r'(?m)^    - uses: actions/cache/restore@.*\n((?:      .*\n)+)', setup)
-        saves = re.findall(r'(?m)^    - uses: actions/cache/save@.*\n((?:      .*\n)+)', setup)
-        self.assertEqual(len(restores), 4)
-        self.assertEqual(len(saves), 4)
-        for restore, save in zip(restores, saves):
-            name = re.search(r'id: ([a-z]+)-cache', restore).group(1).upper()
-            self.assertIn("inputs.save-only != 'true'", restore)
-            self.assertIn(("success()" if name == "PACKAGES" else "always()") + " && inputs.save-only == 'true'", save)
-            self.assertIn(f"steps.save-keys.outputs.{name.lower()}-key != ''", save)
-            self.assertIn(f'key: ${{{{ steps.save-keys.outputs.{name.lower()}-key }}}}', save)
-            path = lambda body: re.search(r'(?ms)^        path: (.*?)(?=^        key:)', body).group(1)
-            self.assertEqual(path(restore), path(save))
-        self.assertIn("node .github/actions/setup/caches/save-keys.cjs", setup)
-        self.assertNotIn('cache_snapshot.py --prune', setup)
-        self.assertLess(setup.index('id: save-keys'), setup.index('key: ${{ steps.save-keys.outputs.build-key }}'))
-        publication = Path('.github/actions/setup/caches/save-keys.cjs').read_text()
-        self.assertIn("'tests/ci/cache_snapshot.py', '--publication-key', key", publication)
-        self.assertIn('Object.entries(publicationKeys(env))', publication)
 
     def test_ci_test_methods_cannot_silently_replace_another_check(self):
         for path in Path('tests/ci').glob('test_*.py'):
