@@ -17,6 +17,7 @@ const ready_set = @import("../../ready_set.zig");
 const readiness_rule = @import("../../readiness_rule.zig");
 const session_id = @import("../../session_id.zig");
 const app_call = @import("app_call.zig");
+const AppExpiry = @import("app_call_steps.zig").Expiry;
 const tool_defs = @import("../../tool_record.zig");
 const store_core = @import("../Store.zig");
 const action_read = @import("action_read.zig");
@@ -1319,7 +1320,7 @@ pub const SettleAttempt = struct {
     pub fn fromClient(t: *const SettleAttempt) bool {
         return t.input.claimant != null;
     }
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .expired = .{.branch}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const SettleAttempt) transition.Owner {
@@ -1329,7 +1330,7 @@ pub const SettleAttempt = struct {
     pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, evidence: ?Evidence = null, result: []const u8, saving: *content_parts.Saving, stopped: *content_parts.Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
     pub const Result = ActionSettlement;
     pub const Ordinary = store_core.Ordinary.action_attempt;
-    pub const Guards = store_core.Ordinary.action_attempt;
+    pub const Guards = Ordinary || error{ActionSelectionChanged};
     pub const Declined = error{};
 
     input: Input,
@@ -1341,6 +1342,7 @@ pub const SettleAttempt = struct {
     code: ActionResolutionCode = undefined,
     completion: turn_domain.stopped_turn.Result = null,
     kept: bool = true,
+    expiry: AppExpiry = .{},
 
     pub fn step(t: *SettleAttempt, r: *transition.Round(SettleAttempt), ran: ?rounds.At) !transition.Next(SettleAttempt) {
         const binding = t.input.binding;
@@ -1363,8 +1365,10 @@ pub const SettleAttempt = struct {
                     .direct_stop = found.direct_stop,
                 };
                 const claimant: ?[]const u8 = if (t.input.claimant) |handle| handle else null;
+                const settlement = try attempt_settlement.settle(facts, binding.turn_id, claimant, t.input.result);
+                if (try t.expiry.beginIfDue(r, binding.action_id, found, &t.completion)) return .{ .round = .expired };
                 var replaced = false;
-                switch (try attempt_settlement.settle(facts, binding.turn_id, claimant, t.input.result)) {
+                switch (settlement) {
                     .as_reported => t.code = t.input.code,
                     .stopped => |text| {
                         t.code = .cancelled;
@@ -1377,6 +1381,11 @@ pub const SettleAttempt = struct {
                 if (found.stopped) r.read(turn_domain.stopped_turn, .{ .turn_id = binding.turn_id, .resolving_action_id = binding.action_id }, &t.completion);
                 if (replaced or found.stopped) return .{ .round = .content };
                 if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
+            },
+            .expired => {
+                try t.expiry.finishHeld(r, &t.final_input, binding.action_id, found, t.completion);
+                t.kept = false;
+                return .commit;
             },
             .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
             .capture => {
@@ -1440,13 +1449,13 @@ const line_claims = rsql.Read(.{
 
 pub const held_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,held_turn.turn_id AS held_turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle,action.app_restarts_left AS restarts_left FROM action_operation action " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,held_turn.turn_id AS held_turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle,action.app_restarts_left AS restarts_left,action.app_wait_until AS wait_until,action.app_wait_ms AS wait_ms FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=action.session_ref " ++
         "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "LEFT JOIN turn held_turn ON held_turn.turn_id=operation.turn_id AND held_turn.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND (?2 IS NULL OR action.session_ref=?2) AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64, session: ?[]const u8 = null },
-    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, held_turn_id: ?rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(app_call.handle_bytes), restarts_left: ?u64 },
+    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, held_turn_id: ?rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(app_call.handle_bytes), restarts_left: ?u64, wait_until: ?u64, wait_ms: ?u64 },
     .cardinality = .optional,
 });
 
@@ -1549,7 +1558,7 @@ pub const RecoverUncertain = struct {
     pub fn fromClient(t: *const RecoverUncertain) bool {
         return t.input.scope == .closed;
     }
-    pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
+    pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch}, .expired = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const scans_sessions: transition.Scan = .routed;
@@ -1566,6 +1575,7 @@ pub const RecoverUncertain = struct {
     final_input: sourced_input.Final = .{},
     choice: UncertainChoice = undefined,
     facts: held_facts.Result = undefined,
+    expiry: AppExpiry = .{},
     cut: app_call.CutOff = .indeterminate,
     content: content_domain.Import = undefined,
     completion: turn_domain.stopped_turn.Result = undefined,
@@ -1600,10 +1610,11 @@ pub const RecoverUncertain = struct {
                 };
                 if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
                 if (found.held_turn_id == null) return error.SessionDamaged;
+                if (try t.expiry.beginIfDue(r, action_id, &found, &t.completion)) return .{ .round = .expired };
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.decide(found.restarts_left);
                 if (t.cut == .offer_again) {
                     queueAction(r, found.session, action_id, facts_writer.interrupted);
-                    app_call.restartWait(r, action_id, found.session);
+                    try app_call.restartWait(r, action_id, found.session);
                     r.write(offer_again, .{ .action_id = action_id, .session = found.session });
                     (try r.positions(found.session)).event(.action_offered_again);
                     return .commit;
@@ -1621,6 +1632,10 @@ pub const RecoverUncertain = struct {
                 content_domain.lookup(r, &t.content);
                 r.read(turn_domain.stopped_turn, .{ .turn_id = found.turn_id.get(), .resolving_action_id = action_id }, &t.completion);
                 return .{ .round = .completion };
+            },
+            .expired => {
+                try t.expiry.finishHeld(r, &t.final_input, action_id, &t.facts.?, t.completion);
+                return .commit;
             },
             .completion => {
                 const found = &t.facts.?;

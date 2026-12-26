@@ -217,6 +217,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.created(head, state);
         }
 
+        pub fn milliseconds(r: *Self) !u64 {
+            transacts("reads the transaction time");
+            return store_core.transactionMilliseconds(r.get().writer.lane);
+        }
+
         pub fn second(r: *Self) !u64 {
             transacts("reads the transaction second");
             return r.get().writer.second();

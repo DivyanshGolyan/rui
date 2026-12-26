@@ -97,6 +97,43 @@ test "the expiry text names the stage and the wait in its largest whole unit" {
     for (cases) |case| try std.testing.expectEqualStrings(case[2], expiredText(case[0], case[1], &buffer));
 }
 
+pub const Expiry = struct {
+    value: content.Import = undefined,
+    text_bytes: [max_expired_text_bytes]u8 = undefined,
+    text: []const u8 = &.{},
+
+    pub fn beginIfDue(e: *Expiry, r: anytype, id: u64, held: *const action.held_facts.Row, completion: *turn_domain.stopped_turn.Result) !bool {
+        if (held.runner != .app) return false;
+        const until = held.wait_until orelse return error.CorruptStore;
+        if (try r.milliseconds() < until) return false;
+        e.beginHeld(r, id, held.turn_id.get(), held.wait_ms orelse return error.CorruptStore, held.direct_stop, completion);
+        return true;
+    }
+
+    fn beginHeld(e: *Expiry, r: anytype, id: u64, turn_id: u64, wait_ms: u64, direct_stop: bool, completion: *turn_domain.stopped_turn.Result) void {
+        e.lookup(r, if (direct_stop) action.stopped_text else expiredText(.claimed, wait_ms, &e.text_bytes));
+        r.read(turn_domain.stopped_turn, .{ .turn_id = turn_id, .resolving_action_id = id }, completion);
+    }
+
+    fn lookup(e: *Expiry, r: anytype, text: []const u8) void {
+        e.text = text;
+        e.value = .ofBytes(text, false);
+        content.lookup(r, &e.value);
+    }
+
+    fn save(e: *Expiry, r: anytype) !u64 {
+        if (r.faults().content_import) return error.InjectedContentImportFailure;
+        return content.singleChunk(r, &e.value, e.text);
+    }
+
+    pub fn finishHeld(e: *Expiry, r: anytype, final: *sourced_input.Final, id: u64, held: *const action.held_facts.Row, completion: turn_domain.stopped_turn.Result) !void {
+        const content_id = try e.save(r);
+        try action.endHeld(r, final, id, held, completion, content_id, e.value.sized(), .indeterminate);
+        app_call.endWait(r, id, held.session);
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+    }
+};
+
 pub const ExpireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
@@ -114,9 +151,7 @@ pub const ExpireOne = struct {
     waiting: oldest_waiting.Result = null,
     held: action.held_facts.Result = null,
     completion: turn_domain.stopped_turn.Result = null,
-    content: content.Import = undefined,
-    text_bytes: [max_expired_text_bytes]u8 = undefined,
-    text: []const u8 = &.{},
+    expiry: Expiry = .{},
     final_input: sourced_input.Final = .{},
     ended: bool = false,
 
@@ -136,31 +171,29 @@ pub const ExpireOne = struct {
         const action_id = waiting.action_id.get();
         if (r.discovered(&waiting.session.ref)) |away| return .{ .done = .{ .routed = away } };
         if (at == .facts) {
-            t.text = if (waiting.claimed and waiting.direct_stop) action.stopped_text else expiredText(if (waiting.claimed) .claimed else .unclaimed, waiting.wait_ms, &t.text_bytes);
-            t.content = .ofBytes(t.text, false);
-            content.lookup(r, &t.content);
             if (waiting.claimed) {
+                t.expiry.beginHeld(r, action_id, waiting.turn_id.get(), waiting.wait_ms, waiting.direct_stop, &t.completion);
                 r.read(action.held_facts, .{ .action_id = action_id, .session = &t.waiting.?.session.ref }, &t.held);
-                r.read(turn_domain.stopped_turn, .{ .turn_id = waiting.turn_id.get(), .resolving_action_id = action_id }, &t.completion);
+            } else {
+                t.expiry.lookup(r, expiredText(.unclaimed, waiting.wait_ms, &t.expiry.text_bytes));
             }
             return .{ .round = .content };
         }
-        if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const content_id = try content.singleChunk(r, &t.content, t.text);
         if (waiting.claimed) {
             const held = &(t.held orelse return error.ActionSelectionChanged);
-            try action.endHeld(r, &t.final_input, action_id, held, t.completion, content_id, t.content.sized(), .indeterminate);
+            try t.expiry.finishHeld(r, &t.final_input, action_id, held, t.completion);
         } else {
+            const content_id = try t.expiry.save(r);
             try action.queueLocalResolution(r, .{
                 .session = waiting.session.ref,
                 .action_id = action_id,
                 .parent_operation_id = waiting.parent_operation_id.get(),
                 .turn_id = waiting.turn_id.get(),
-            }, waiting.session, .refused(content_id, t.content.sized()), waiting.background, null);
-            try t.final_input.admit(r, &waiting.session, action_id, content_id, t.content.sized(), .{ .background = waiting.background, .stopped = false });
+            }, waiting.session, .refused(content_id, t.expiry.value.sized()), waiting.background, null);
+            try t.final_input.admit(r, &waiting.session, action_id, content_id, t.expiry.value.sized(), .{ .background = waiting.background, .stopped = false });
+            app_call.endWait(r, action_id, waiting.session);
+            if (r.faults().before_commit) return error.InjectedCommitFailure;
         }
-        app_call.endWait(r, action_id, waiting.session);
-        if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.ended = true;
         return .commit;
     }

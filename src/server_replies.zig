@@ -747,14 +747,14 @@ pub const Replies = struct {
     }
 
     noinline fn replyAppCallResult(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "app_call_result"), request: ?*store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
-        if (result == .app_settle) return self.answerAppResult(fd, true);
+        if (result == .app_settle) return self.answerAppResult(fd, result.app_settle);
         const handle = command.handle.slice()[0..store_module.app_call_handle_bytes];
         const held = if (request) |client| switch (result) {
             .start => return client.submit(.{ .held = handle }),
             .held_call => result.held_call,
             else => unreachable,
         } else self.store.heldAppCall(handle) catch |err| return Replies.refuseRead(self, fd, "app call result", err);
-        const call = held orelse return self.answerAppResult(fd, false);
+        const call = held orelse return self.answerAppResult(fd, null);
         const alloc = if (request) |client| client.arena() else self.allocator;
         const bytes = try alloc.alloc(u8, @intCast(command.text.length));
         defer if (request == null) alloc.free(bytes);
@@ -770,15 +770,16 @@ pub const Replies = struct {
             .evidence = .{ .primary = .{ .effect = .answered } },
         }, .faults = self.probes.storeFaults(.command) };
         if (request) |client| return client.submit(.{ .settle = item });
-        _ = self.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults) catch |err| switch (err) {
-            error.StaleActionAttemptBinding => return self.answerAppResult(fd, false),
+        const settlement = self.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults) catch |err| switch (err) {
+            error.StaleActionAttemptBinding => return self.answerAppResult(fd, null),
             else => return Replies.refuseRead(self, fd, "app call result", err),
         };
-        return self.answerAppResult(fd, true);
+        return self.answerAppResult(fd, settlement);
     }
 
-    fn answerAppResult(self: *Replies, fd: *Reply, settled: bool) !void {
-        if (settled) self.lifecycle.wakeDispatch();
+    fn answerAppResult(self: *Replies, fd: *Reply, settlement: ?store_module.ActionSettlement) !void {
+        if (settlement != null) self.lifecycle.wakeDispatch();
+        const settled = if (settlement) |answer| answer.kept else false;
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_result_reply), renderAppCallResult, .{settled});
     }
 
@@ -1164,7 +1165,7 @@ pub const Replies = struct {
             .read_action_arguments => self.actionContentError(reply, false, err),
             .read_action_call_id => self.actionContentError(reply, true, err),
             .action_publish => return self.publicationFailed(reply, err),
-            .app_call_result => if (err == error.StaleActionAttemptBinding) return self.answerAppResult(reply, false) else self.refuseRead(reply, "app call result", err),
+            .app_call_result => if (err == error.StaleActionAttemptBinding) return self.answerAppResult(reply, null) else self.refuseRead(reply, "app call result", err),
             .app_call_claim => self.refuseRead(reply, "app call claim", err),
             .inspect_session => |*inspect| if (inspect.failed_response != null) self.failedResponseRefused(reply, err) else self.reportFailure(reply, err),
             else => return err,

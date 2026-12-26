@@ -2086,7 +2086,7 @@ const Settlement = struct {
             .sender_handle = if (offer) |bash| bash.out.sender_handle.slice() else null,
         });
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.admission != null);
-        if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
+        if (action.app) try app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
         if (!action.authorized) {
             const approval: Approval = .{
                 .origin = .{ .ref = s.session.ref, .id = s.birth_id },
