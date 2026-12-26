@@ -843,6 +843,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn receivePass(a: *Self, tail: ?Tail) void {
             if (mode == .survey) if (a.tail and !a.sent) return;
+            if (a.sent or a.queued != 0 or a.failure != null) a.lane.owesAnswer();
             if (a.sent and a.failure == null) a.lane.engine.receivePass() catch |err| {
                 a.failure = err;
             };
@@ -1149,6 +1150,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn receiveRaw(a: *Self, content_id: u64, offset: u64, destination: []u8) Error!void {
             const raw = a.raw;
             a.raw.on(.take);
+            if (raw != .idle or a.failure != null) a.lane.owesAnswer();
             switch (raw) {
                 .idle => if (a.failure) |err| return err,
                 .failed => |err| return err,
