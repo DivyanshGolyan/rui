@@ -427,8 +427,10 @@ class Run:
                 outcome = 'invalid'
                 if str(error) != reason:
                     reasons.append(str(error))
+        kills = self.oom_kills()
         self.add({'level': self.current['level'], 'agents': self.current['agents'],
-                  **broken(outcome, reasons, self.oom_kills()), **used})
+                  **broken(outcome, reasons, kills), **used})
+        return kills
 
     def finish(self):
         self.stage = 'drain'
@@ -458,8 +460,7 @@ class Run:
     def close(self):
         if self.adapter and self.adapter_code is None:
             self.adapter_code = self.adapter.wait(SETTLE_EXIT_S if self.stage != 'start' else 0)
-        if self.sampler:
-            self.sampler.stop()
+        sampling_error = self.sampler.stop() if self.sampler else None
         if self.adapter:
             self.adapter.stop()
         if self.group:
@@ -471,6 +472,7 @@ class Run:
         if self.socket_dir:
             shutil.rmtree(self.socket_dir, ignore_errors=True)
         os.sched_setaffinity(0, self.allowed)
+        return sampling_error
 
 
 def slurm_oom(log):
@@ -486,26 +488,33 @@ def broken(outcome, reasons, oom_kills):
     return {'outcome': outcome, 'failed': ['correct'] if outcome == 'fail' else [], 'reasons': reasons}
 
 
-def drain(session):
+def fault_of(action, *args):
     try:
-        session.finish()
+        action(*args)
     except HarnessFailed as error:
         return 'fail', str(error)
-    except (Invalid, sample.Failed) as error:
+    except (Invalid, box.Refused, sample.Failed) as error:
         return 'invalid', str(error)
     except OSError as error:
         return 'invalid', f'{type(error).__name__}: {error}'
     return None
 
 
-def after_close(levels, fault, oom_kills):
+def after_close(levels, fault, oom_kills, sampling_error=None):
     last = levels[-1]
-    if last['outcome'] == 'pass':
-        if fault or oom_kills:
-            outcome, reasons = (fault[0], [fault[1]]) if fault else ('fail', [])
-            last.update(broken(outcome, reasons, oom_kills))
-    elif oom_kills and (last['outcome'] == 'invalid' or last['failed'] == ['correct']):
-        last.update(broken(last['outcome'], last['reasons'], oom_kills))
+    passed = last['outcome'] == 'pass'
+    if not (oom_kills or sampling_error or (passed and fault)):
+        return
+    if passed:
+        outcome, reasons = (fault[0], [fault[1]]) if fault else ('fail', [])
+    else:
+        outcome, reasons = last['outcome'], last['reasons']
+    if sampling_error and sampling_error not in reasons:
+        reasons = [sampling_error, *reasons]
+    if oom_kills and last['failed'] and last['failed'] != ['correct']:
+        last['reasons'] = reasons
+    else:
+        last.update(broken('invalid' if sampling_error else outcome, reasons, oom_kills))
 
 
 def read_ndjson(path):
@@ -635,7 +644,11 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         raise UsageError(f'unknown box {box_kind!r}')
     if box_kind == 'systemd' and os.geteuid() != 0:
         raise UsageError('the systemd box needs root')
-    check_rollup(sample.read_text('/proc/self/smaps_rollup'))
+    rollup = Path('/proc/self/smaps_rollup')
+    try:
+        check_rollup(sample.optional_text(rollup))
+    except OSError as error:
+        raise UsageError(f'{rollup} cannot be read: {error}') from error
     try:
         measured = {'window': workload.HOLD_S, 'max_window': workload.HOLD_S} if hold else {}
         header, rows = workload.plan(levels, seed, **{**measured, **(timing or {})})
@@ -679,21 +692,13 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     before = own_descendants()
     session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values), size,
                   manifest['embedded'])
-    drain_fault = None
     try:
-        try:
-            session.drive(fill(manifest['adapter'], values))
-        except HarnessFailed as error:
-            session.break_level('fail', str(error))
-        except (Invalid, box.Refused, sample.Failed) as error:
-            session.break_level('invalid', str(error))
-        except OSError as error:
-            session.break_level('invalid', f'{type(error).__name__}: {error}')
-        if session.playing and not session.dead:
-            drain_fault = drain(session)
+        fault = fault_of(session.drive, fill(manifest['adapter'], values))
+        confirmed_kills = session.break_level(*fault) if fault else 0
+        drain_fault = fault_of(session.finish) if session.playing and not session.dead else None
     finally:
         try:
-            session.close()
+            sampling_error = session.close()
         finally:
             kill_leftovers(before)
 
@@ -702,7 +707,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     calls_path = ledger / 'calls.ndjson'
     calls = read_ndjson(calls_path) if calls_path.exists() else []
     reached = session.levels
-    after_close(reached, drain_fault, session.oom_kills())
+    after_close(reached, drain_fault, max(confirmed_kills, session.oom_kills()), sampling_error)
     for one in reached:
         if one['outcome'] == 'fail' and session.adapter_code and not one['reasons'][0].startswith('adapter'):
             one['reasons'].append(f'adapter exited with code {session.adapter_code}')
