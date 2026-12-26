@@ -94,6 +94,9 @@ class CaptureTest(unittest.TestCase):
                 if "join" in failures:
                     raise RuntimeError("join failed")
 
+            def is_alive(self):
+                return "timeout" in failures or super().is_alive()
+
         def waves(*args, observe):
             threads.Thread = SamplerThread
             observe(123, 0)
@@ -121,6 +124,7 @@ class CaptureTest(unittest.TestCase):
         result = json.loads((out / "result.json").read_text())
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"], "start failed")
+        self.assertEqual(result["sampling_errors"], [])
         self.assertEqual([row["wave"] for row in result["drains"]], [0])
         self.assertEqual(result["sample_count"], 0)
 
@@ -147,7 +151,7 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(result["sampling_errors"], ["write failed", "flush failed"])
 
     def test_workload_failure_retains_both_causes_and_completed_waves(self):
-        for failure, reason in (("close", "flush failed"), ("join", "join failed")):
+        for failure, reason in (("close", "flush failed"), ("join", "join failed"), ("timeout", "sampler did not stop")):
             with self.subTest(failure=failure):
                 out = self.output()
                 with self.assertRaisesRegex(ValueError, "wave failed"):
