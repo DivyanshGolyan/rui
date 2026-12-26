@@ -741,6 +741,15 @@ class SelectionTest(unittest.TestCase):
         for family in ("targets", "native_targets", "fast_targets"):
             self.assertEqual(result[family], ["one", "outside"])
 
+    def test_no_broad_gate_stands_in_for_the_logic_root(self):
+        for gate in ("check", "check-full"):
+            graph = self.graph({"src/logic.zig": ""}, rules=((("made/gate",), (gate,), (gate,), "A made-up gate"),),
+                               unit_roots={"test-logic": ("src/logic.zig",)})
+            result = self.select(graph, "made/gate", "src/logic.zig")
+            for family in ("targets", "native_targets"):
+                with self.subTest(gate=gate, family=family):
+                    self.assertLessEqual({gate, "test-logic"}, set(result[family]))
+
     def test_the_native_and_store_roots_together_are_one_gate_that_starts_the_store_server(self):
         rule = (("src/store/live.zig",), ("test-store",), (), "A made-up server", frozenset({"test", "test-store"}))
         graph = self.graph({"src/owned.zig": "", "src/store/live.zig": ""}, live_rules=(rule,),
