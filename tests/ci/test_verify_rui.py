@@ -1408,7 +1408,7 @@ while True:
                   {"label": "Child", "workspace": "code/rui", "mode": "ask", "creator": "Root", "attached": False,
                    "messages": ["child"]}],
             steps=[{"host": "suspend"}, {"host": "resume"}, {"host": "pause"}, {"wait": "x", "empty_composer": True},
-                   {"wait": "x", "min_columns": 140}, {"gone": "x", "min_columns": 140}, 
+                   {"wait": "x", "min_columns": 140}, {"gone": "x", "min_columns": 140},
                    {"birth": {"label": "New", "creator": "Root", "mode": "ask", "messages": ["x"]}},
                    {"select_row": "Root"},
                    {"mouse": {"at": "Root", "do": "click", "button": "middle"}},
