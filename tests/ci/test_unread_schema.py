@@ -78,6 +78,14 @@ class UnreadSchemaTest(unittest.TestCase):
                 self.assertEqual(errors(unread, shipped, dict.fromkeys(shipped, 'x')), [])
                 self.assertEqual(errors(unread, shipped, dict.fromkeys(set(shipped) - {'table log'}, 'x')), [] if reads else [shipped['table log']])
 
+    def test_a_column_of_a_table_that_only_raw_sql_reads_can_be_allowed(self):
+        ddl = 'CREATE TABLE log(line,extra);'
+        shipped = findings(ddl, ())
+        unread = findings(ddl, (), untested=('SELECT line FROM log',))
+        self.assertEqual((set(shipped), set(unread)), ({'table log'}, {'log.extra'}))
+        self.assertEqual(errors(unread, shipped, {}), [unread['log.extra']])
+        self.assertEqual(errors(unread, shipped, {'log.extra': 'x'}), [])
+
     def test_mysql_objects(self):
         found = objects(DDL + 'CREATE INDEX turn_updated_at ON turn(updated_at);')
         self.assertEqual({name for name in found if name.startswith(('index', 'log'))}, {'index turn_spare', 'log.line'})

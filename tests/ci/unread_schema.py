@@ -116,7 +116,7 @@ def objects(ddl):
 def errors(unread, unread_by_shipped, allowed):
     return ([message for name, message in unread.items() if name not in allowed] +
             [f'Remove {name} from ALLOWED in tests/ci/unread_schema.py: it is read now, or gone.'
-             for name in allowed if name not in unread_by_shipped])
+             for name in allowed if not {name, f"table {name.partition('.')[0]}"} & unread_by_shipped.keys()])
 
 
 def main(rui, tests):
