@@ -157,18 +157,19 @@ def optional_text(path):
 
 
 def cgroup_sample(group):
-    memory = parse_keyed((group / 'memory.stat').read_text())
-    cpu = parse_keyed((group / 'cpu.stat').read_text())
-    row = {'memory_current': int((group / 'memory.current').read_text()), 'anon': memory['anon'], 'file': memory['file']}
-    row.update({key: cpu[key] for key in ('usage_usec', 'user_usec', 'system_usec')})
-    if (text := optional_text(group / 'memory.peak')) is not None:
-        row['memory_peak'] = int(text)
-    for kind in ('cpu', 'memory', 'io'):
-        if (text := optional_text(group / f'{kind}.pressure')) is not None:
-            row[f'{kind}_pressure'] = parse_pressure(text)
-    if (text := optional_text(group / 'io.stat')) is not None:
-        row['io_write_bytes'] = parse_write_bytes(text)
-    return row
+    with box.while_present(group):
+        memory = parse_keyed((group / 'memory.stat').read_text())
+        cpu = parse_keyed((group / 'cpu.stat').read_text())
+        row = {'memory_current': int((group / 'memory.current').read_text()), 'anon': memory['anon'], 'file': memory['file']}
+        row.update({key: cpu[key] for key in ('usage_usec', 'user_usec', 'system_usec')})
+        if (text := optional_text(group / 'memory.peak')) is not None:
+            row['memory_peak'] = int(text)
+        for kind in ('cpu', 'memory', 'io'):
+            if (text := optional_text(group / f'{kind}.pressure')) is not None:
+                row[f'{kind}_pressure'] = parse_pressure(text)
+        if (text := optional_text(group / 'io.stat')) is not None:
+            row['io_write_bytes'] = parse_write_bytes(text)
+        return row
 
 
 class Sampler:
@@ -223,13 +224,19 @@ class Sampler:
         if mark:
             row['mark'] = mark
         if self.group:
-            row.update(self.read_events())
+            events = self.read_events()
+            if events is None:
+                return None
+            row.update(events)
         groups = classify(self.processes(), self.adapter, self.harness_pids, self.harness_exes,
                           self.harness_programs)
         if not any(groups.values()):
             return None
         if self.group:
-            row.update(cgroup_sample(self.group))
+            counters = cgroup_sample(self.group)
+            if counters is None:
+                return None
+            row.update(counters)
         memory = {name: [rollup(process.pid) for process in groups[name]] for name in GROUPS}
         usage = row['usage_usec'] / 1e6 if self.group else None
         row['cpu_s'] = self.cpu.spent(groups, usage)
@@ -244,17 +251,10 @@ class Sampler:
         return row
 
     def read_events(self):
-        try:
-            text = (self.group / 'memory.events').read_text()
-        except FileNotFoundError:
-            try:
-                self.group.stat()
-            except FileNotFoundError:
-                return {}
-            raise
-        events = parse_keyed(text)
-        self.oom_kills = max(self.oom_kills, events['oom_kill'])
-        return {'oom': events['oom'], 'oom_kill': events['oom_kill']}
+        with box.while_present(self.group):
+            events = parse_keyed((self.group / 'memory.events').read_text())
+            self.oom_kills = max(self.oom_kills, events['oom_kill'])
+            return {'oom': events['oom'], 'oom_kill': events['oom_kill']}
 
     def loop(self):
         due = time.monotonic_ns()

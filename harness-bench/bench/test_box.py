@@ -115,7 +115,7 @@ class BoxTest(unittest.TestCase):
     def test_membership_requires_every_live_group_and_skips_departed_children(self):
         group = Path(self.enterContext(tempfile.TemporaryDirectory()))
         child = group / 'sub'
-        tree(group, {'cgroup.procs': '1', 'sub/cgroup.procs': '2', 'sub/leaf/cgroup.procs': '3'})
+        tree(group, {'cgroup.procs': '1', 'sub/cgroup.procs': '2\n2', 'sub/leaf/cgroup.procs': '3'})
         self.assertCountEqual(box.members(group), [1, 2, 3])
         scan = os.scandir
 

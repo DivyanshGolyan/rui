@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from bench import box, sample, verdict, workload
 from bench.ledger import NS
@@ -221,6 +222,12 @@ def kill_leftovers(before):
                 pass
 
 
+class Measurement(NamedTuple):
+    kills: int
+    sampling_error: str | None = None
+    lookup_error: str | None = None
+
+
 class Run:
     def __init__(self, box_kind, root, out, header, values, env, say, programs=(), size=box.DEFAULT_SIZE, embedded=False):
         self.size, self.embedded = size, embedded
@@ -338,7 +345,10 @@ class Run:
             leaf = box.cgroup_of(Path(f'/proc/{adapter}/cgroup').read_text())
             group, self.limits = box.read_limits(leaf, size=self.size)
             box.check_limits(self.limits, self.size)
-            if {os.getpid(), self.loadgen.proc.pid} & set(box.members(group)):
+            members = box.members(group)
+            if adapter not in members:
+                raise box.Refused(f'{group} does not hold the adapter')
+            if {os.getpid(), self.loadgen.proc.pid} & members:
                 raise box.Refused(f'{group} holds the runner or the load generator as well as the adapter')
             self.group = group
             self.generator_cpus = self.allowed - set(self.limits.cpus)
@@ -427,10 +437,12 @@ class Run:
                 outcome = 'invalid'
                 if str(error) != reason:
                     reasons.append(str(error))
-        kills = self.oom_kills()
+        observed = self.measurement()
+        if observed.lookup_error:
+            reasons.append(observed.lookup_error)
         self.add({'level': self.current['level'], 'agents': self.current['agents'],
-                  **broken(outcome, reasons, kills), **used})
-        return kills
+                  **broken(outcome, reasons, observed.kills), **used})
+        return observed.kills
 
     def finish(self):
         self.stage = 'drain'
@@ -450,29 +462,58 @@ class Run:
         kills = self.sampler.oom_kills if self.sampler else 0
         if kills:
             return kills
-        if self.unit and box.systemd_oom(self.unit):
-            return 1
-        log = self.out / 'adapter.log'
-        if self.kind == 'slurm' and log.exists():
-            return int(slurm_oom(log.read_text(errors='replace')))
-        return 0
-
-    def close(self):
-        if self.adapter and self.adapter_code is None:
-            self.adapter_code = self.adapter.wait(SETTLE_EXIT_S if self.stage != 'start' else 0)
-        sampling_error = self.sampler.stop() if self.sampler else None
-        if self.adapter:
-            self.adapter.stop()
-        if self.group:
-            box.kill(box.members(self.group))
-        if self.loadgen:
-            self.loadgen.stop()
         if self.unit:
-            box.systemd_remove(self.unit)
+            return int(box.systemd_oom(self.unit))
+        if self.kind != 'slurm':
+            return 0
+        try:
+            log = (self.out / 'adapter.log').read_text(errors='replace')
+        except FileNotFoundError:
+            return 0
+        return int(slurm_oom(log))
+
+    def measurement(self, confirmed_kills=0, sampling_error=None):
+        try:
+            kills = self.oom_kills()
+        except (box.Refused, OSError, subprocess.SubprocessError, ValueError) as error:
+            reason = f'checking for memory kills: {type(error).__name__}: {error}'
+            return Measurement(confirmed_kills, sampling_error, reason)
+        return Measurement(max(confirmed_kills, kills), sampling_error)
+
+    def close(self, confirmed_kills, before):
+        errors = []
+
+        def cleanup(what, action, *args):
+            try:
+                return action(*args)
+            except Exception as error:
+                errors.append(f'{what}: {type(error).__name__}: {error}')
+
+        if self.adapter and self.adapter_code is None:
+            timeout = SETTLE_EXIT_S if self.stage != 'start' else 0
+            self.adapter_code = cleanup('waiting for adapter', self.adapter.wait, timeout)
+        try:
+            sampling_error = self.sampler.stop() if self.sampler else None
+        except Exception as error:
+            sampling_error = sample.failure(error)
+        if self.unit:
+            measured = self.measurement(confirmed_kills, sampling_error)
+        if self.adapter:
+            cleanup('stopping adapter', self.adapter.stop)
+        if self.group:
+            cleanup(f'clearing {self.group}', lambda: box.kill(box.members(self.group)))
+        if self.loadgen:
+            cleanup('stopping load generator', self.loadgen.stop)
+        if self.unit:
+            for verb in ('stop', 'reset-failed'):
+                cleanup(f'systemctl {verb}', box.systemctl, verb, self.unit)
+        else:
+            measured = self.measurement(confirmed_kills, sampling_error)
         if self.socket_dir:
-            shutil.rmtree(self.socket_dir, ignore_errors=True)
-        os.sched_setaffinity(0, self.allowed)
-        return sampling_error
+            cleanup('removing socket directory', shutil.rmtree, self.socket_dir)
+        cleanup('restoring CPU affinity', os.sched_setaffinity, 0, self.allowed)
+        cleanup('stopping descendants', kill_leftovers, before)
+        return measured, errors
 
 
 def slurm_oom(log):
@@ -500,21 +541,23 @@ def fault_of(action, *args):
     return None
 
 
-def after_close(levels, fault, oom_kills, sampling_error=None):
+def after_close(levels, fault, measured):
     last = levels[-1]
-    passed = last['outcome'] == 'pass'
-    if not (oom_kills or sampling_error or (passed and fault)):
-        return
-    if passed:
-        outcome, reasons = (fault[0], [fault[1]]) if fault else ('fail', [])
-    else:
-        outcome, reasons = last['outcome'], last['reasons']
-    if sampling_error and sampling_error not in reasons:
-        reasons = [sampling_error, *reasons]
-    if oom_kills and last['failed'] and last['failed'] != ['correct']:
-        last['reasons'] = reasons
-    else:
-        last.update(broken('invalid' if sampling_error else outcome, reasons, oom_kills))
+    if last['outcome'] == 'pass' and fault:
+        last.update(broken(fault[0], [fault[1]], 0))
+    reasons = [] if last['outcome'] == 'pass' else list(last['reasons'])
+    if measured.sampling_error and measured.sampling_error not in reasons:
+        reasons.insert(0, measured.sampling_error)
+    if measured.lookup_error and measured.lookup_error not in reasons:
+        reasons.append(measured.lookup_error)
+    last['reasons'] = reasons
+    if measured.kills:
+        if 'memory' in last:
+            last['memory']['oom_kills'] = measured.kills
+        if not last['failed'] or last['failed'] == ['correct']:
+            last.update(broken('fail', reasons, measured.kills))
+    elif measured.sampling_error or (measured.lookup_error and last['outcome'] == 'pass'):
+        last.update(broken('invalid', reasons, 0))
 
 
 def read_ndjson(path):
@@ -692,22 +735,21 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     before = own_descendants()
     session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values), size,
                   manifest['embedded'])
+    confirmed_kills = 0
     try:
         fault = fault_of(session.drive, fill(manifest['adapter'], values))
-        confirmed_kills = session.break_level(*fault) if fault else 0
+        if fault:
+            confirmed_kills = session.break_level(*fault)
         drain_fault = fault_of(session.finish) if session.playing and not session.dead else None
     finally:
-        try:
-            sampling_error = session.close()
-        finally:
-            kill_leftovers(before)
+        measurement, cleanup_errors = session.close(confirmed_kills, before)
 
     ledger = out / 'ledger'
     record = json.loads((ledger / 'run.json').read_text()) if (ledger / 'run.json').exists() else {}
     calls_path = ledger / 'calls.ndjson'
     calls = read_ndjson(calls_path) if calls_path.exists() else []
     reached = session.levels
-    after_close(reached, drain_fault, max(confirmed_kills, session.oom_kills()), sampling_error)
+    after_close(reached, drain_fault, measurement)
     for one in reached:
         if one['outcome'] == 'fail' and session.adapter_code and not one['reasons'][0].startswith('adapter'):
             one['reasons'].append(f'adapter exited with code {session.adapter_code}')
@@ -736,6 +778,8 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         'persistence': manifest['persistence'], 'settings': manifest['settings'],
         'host': host, 'commit': git_commit(), 'plan_digest': digest, 'levels': reached,
     }
+    if cleanup_errors:
+        result['cleanup_errors'] = cleanup_errors
     (out / 'result.json').write_text(json.dumps(result, indent=1) + '\n')
     if not keep:
         if result['broke_rule'] != 'correct' and result['outcome'] != 'invalid':

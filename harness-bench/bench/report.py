@@ -121,6 +121,8 @@ def run_line(result, size):
         words.append(f"broke_at={result['broke_at']} rule={result['broke_rule']}")
     if result['reasons']:
         words.append(f"reason: {result['reasons'][0]}")
+    if errors := result.get('cleanup_errors'):
+        words.append('cleanup failed: ' + '; '.join(errors))
     if not result['files_checked']:
         words.append('files not checked')
     if not result['official']:

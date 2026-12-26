@@ -231,7 +231,7 @@ class DrainTest(unittest.TestCase):
                         session.events.put(event)
                     levels = [{'agents': agents, 'outcome': 'pass', 'failed': [], 'reasons': []}
                               for agents in (2, 3)]
-                    run.after_close(levels, run.fault_of(session.finish), kills)
+                    run.after_close(levels, run.fault_of(session.finish), run.Measurement(kills))
                     result = run.concluded(levels, [], [2, 3])
                     self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
 
@@ -369,11 +369,13 @@ class ScopeTest(unittest.TestCase):
         answer = self.played(systemctl, sampler)
         self.assertEqual((answer['outcome'], answer['broke_rule']), ('fail', 'memory'))
         self.assertEqual(answer['drain_error'], 'sampling failed')
+        self.assertEqual(answer['levels'][-1]['memory']['oom_kills'], 1)
         self.assertEqual(answer['reasons'], ['sampling failed', 'the kernel killed 1 process(es) for memory'])
 
     def test_a_removed_scope_is_harmless_but_a_failed_result_lookup_cannot_verify_a_pass(self):
         for status, output, expected in ((0, 'LoadState=not-found\n', 'pass'), (1, '', 'invalid'),
-                                         (0, 'LoadState=loaded\n', 'invalid')):
+                                         (0, 'LoadState=loaded\n', 'invalid'),
+                                         (0, 'LoadState=error\nResult=success\n', 'invalid')):
             with self.subTest(output=output):
                 shutil.rmtree(self.root / 'out', ignore_errors=True)
 
@@ -457,9 +459,25 @@ class LateKillTest(unittest.TestCase):
         for name, outcome, failed, kills, expected in cases:
             with self.subTest(name):
                 level = {'agents': 2, 'outcome': outcome, 'failed': failed, 'reasons': ['why']}
-                run.after_close([level], None, kills)
+                run.after_close([level], None, run.Measurement(kills))
                 self.assertEqual((level['outcome'], level['failed']), expected)
                 self.assertEqual('why' in level['reasons'], outcome != 'pass')
+
+    def test_a_lookup_error_preserves_the_rule_that_already_failed(self):
+        for rule in ('correct', 'delay', 'memory'):
+            with self.subTest(rule):
+                level = {'outcome': 'fail', 'failed': [rule], 'reasons': ['why']}
+                run.after_close([level], None, run.Measurement(0, lookup_error='lookup denied'))
+                self.assertEqual((level['outcome'], level['failed']), ('fail', [rule]))
+                self.assertEqual(level['reasons'], ['why', 'lookup denied'])
+
+    def test_a_missing_slurm_log_is_optional_but_an_unreadable_one_is_a_failed_lookup(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        session = run.Run('slurm', root, root, {'agents': 1}, {}, {}, None)
+        self.assertEqual(session.oom_kills(), 0)
+        with mock.patch.object(Path, 'stat', side_effect=PermissionError), \
+                mock.patch.object(Path, 'read_text', side_effect=PermissionError), self.assertRaises(PermissionError):
+            session.oom_kills()
 
     def test_only_slurm_lines_report_a_kill(self):
         cases = (
