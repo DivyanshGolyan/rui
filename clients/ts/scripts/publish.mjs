@@ -40,11 +40,17 @@ function manifestOf(file) {
 }
 
 function published(name, version) {
+	const spec = `${name}@${version}`;
+	let found;
 	try {
-		return execFileSync("npm", ["view", `${name}@${version}`, "version"], { encoding: "utf8" }).trim() === version;
-	} catch {
-		return false;
+		found = execFileSync("npm", ["view", spec, "version", "--color=false"], { encoding: "utf8" }).trim();
+	} catch (error) {
+		const codes = error.stderr?.match(/^npm error code .*$/gm);
+		if (error.status === 1 && !error.stdout?.trim() && codes?.length === 1 && codes[0] === "npm error code E404") return false;
+		throw error;
 	}
+	if (found !== version) throw new Error(`npm view did not confirm the requested version of ${spec}`);
+	return true;
 }
 
 async function verifiedPackages(directory, release, digests) {
