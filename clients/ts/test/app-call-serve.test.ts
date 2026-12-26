@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { appTool, recordDigest, serveAppTools, type AppTool, type ServeLink } from "../src/app-tools.ts";
+import { RuiRequestError, RuiStoreFailedError, RuiUnavailableError } from "../src/errors.ts";
 import type { Line, LineHandler } from "../src/line.ts";
 import type { AppToolSpec } from "../src/sessions.ts";
 
@@ -401,5 +402,208 @@ test("a change before the claim reply rechecks the Action before starting the to
 		await server.done;
 		assert.equal(runs, ended ? 0 : 1);
 		assert.equal(host.requests.filter((request) => request.kind === "app_call_result").length, runs);
+	}
+});
+
+for (const stage of ["claim", "arguments", "running tool"]) {
+	for (const outcome of ["resolved", "attempted", "refused", "disconnected"]) {
+		test(`a lost Action read during ${stage} waits for a definite outcome (${outcome})`, async (t) => {
+			const refusal = new RuiRequestError("action_unavailable", "action_not_found");
+			let reads = 0;
+			let retry: AbortSignal | undefined;
+			let reply: (() => void) | undefined;
+			let releaseArguments: (() => void) | undefined;
+			let finish: (() => void) | undefined;
+			const runs: AbortSignal[] = [];
+			const host = scripted({
+				calls: [firstCall],
+				intercept(path, signal) {
+					if (stage === "arguments" && path === "/v1/read-action-arguments") {
+						return new Promise((resolve) => { releaseArguments = () => resolve(Buffer.from("{}")); });
+					}
+					if (path !== "/v1/read-action") return;
+					if (++reads === 1) return Promise.reject(new RuiUnavailableError("lost read"));
+					retry = signal;
+					return new Promise((resolve, reject) => {
+						reply = () => {
+							if (outcome === "refused") return reject(refusal);
+							const state = outcome === "resolved" ? "resolved" : "attempted";
+							resolve(Buffer.from(JSON.stringify({ type: "action_read", state })));
+						};
+					});
+				},
+			});
+			const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run(_input, context) {
+				runs.push(context.signal);
+				return new Promise<string>((resolve) => { finish = () => resolve("ok"); });
+			} }]);
+			t.after(() => server.close());
+			const done = server.done.catch((error: unknown) => error);
+			await settle();
+			host.hello();
+			if (stage !== "claim") await settle();
+			host.changed(firstCall.session);
+			releaseArguments?.();
+			await settle();
+			const started = stage === "running tool";
+			assert.equal(runs.length, started ? 1 : 0, "a failed read cannot authorize execution");
+			await until(() => reply !== undefined || host.isClosed());
+			assert.ok(reply && retry);
+			if (outcome === "disconnected") host.closeLine();
+			assert.equal(retry.aborted, outcome === "disconnected");
+			reply();
+			await settle();
+			const active = outcome === "attempted";
+			assert.equal(runs.length, started || active ? 1 : 0);
+			if (started || active) assert.equal(runs[0]?.aborted, !active);
+			finish?.();
+			await settle();
+			assert.equal(host.requests.filter((request) => request.kind === "app_call_result").length, active ? 1 : 0);
+			assert.equal(host.isClosed(), outcome === "refused" || outcome === "disconnected");
+			server.close();
+			assert.equal(await done, outcome === "refused" ? refusal : undefined);
+		});
+	}
+}
+
+for (const stage of ["arguments", "tool result"]) {
+	for (const state of ["resolved", "attempted"]) {
+		test(`a change queued with the ${stage} delays the next effect until the Action is ${state}`, async (t) => {
+			let release: (() => void) | undefined;
+			let reply: (() => void) | undefined;
+			const runs: AbortSignal[] = [];
+			const host = scripted({ calls: [firstCall] });
+			const results = () => host.requests.filter((request) => request.kind === "app_call_result");
+			const link: ServeLink = {
+				...host.link,
+				exchange(path, ...args) {
+					if (stage === "arguments" && path === "/v1/read-action-arguments") {
+						return new Promise((resolve) => { release = () => resolve(Buffer.from("{}")); });
+					}
+					if (path === "/v1/read-action") {
+						return new Promise((resolve) => {
+							reply = () => resolve(Buffer.from(JSON.stringify({ type: "action_read", state })));
+						});
+					}
+					return host.link.exchange(path, ...args);
+				},
+			};
+			const server = serveAppTools(link, firstCall.session, [{ ...alpha, run(_input, context) {
+				runs.push(context.signal);
+				if (stage === "arguments") return "ok";
+				return new Promise<string>((resolve) => { release = () => resolve("ok"); });
+			} }]);
+			t.after(() => server.close());
+			await settle();
+			host.hello();
+			await settle();
+			assert.ok(release);
+			release();
+			queueMicrotask(() => host.changed(firstCall.session));
+			await settle();
+			assert.equal(runs.length, stage === "arguments" ? 0 : 1, "started before the status reply");
+			assert.equal(results().length, 0, "submitted before the status reply");
+			assert.ok(reply);
+			reply();
+			await settle();
+			const active = state === "attempted";
+			assert.equal(runs.length, active || stage === "tool result" ? 1 : 0);
+			if (runs.length) assert.equal(runs[0]?.aborted, !active);
+			assert.deepEqual(results().map((request) => request.value), active ? ["ok"] : []);
+			server.close();
+			await server.done;
+		});
+	}
+}
+
+const busy = new RuiRequestError("busy", "ordinary_capacity_exhausted");
+const scratch = new RuiRequestError("observation_error", "ReportScratchExhausted");
+const unavailable = new RuiUnavailableError("lost read");
+for (const { name, errors, fatal } of [
+	{ name: "busy", errors: [busy, busy], fatal: false },
+	{ name: "scratch exhausted", errors: [scratch, scratch], fatal: false },
+	{ name: "Host unavailable", errors: [unavailable, unavailable], fatal: false },
+	{ name: "Store failed", errors: [new RuiStoreFailedError()], fatal: true },
+	{ name: "one unknown failure", errors: [new Error("lost")], fatal: false },
+	{ name: "two unknown failures", errors: [new Error("lost"), new Error("lost again")], fatal: true },
+]) {
+	test(`a claimed call ${fatal ? "stops serving" : "recovers"} after a status error (${name})`, async (t) => {
+		let reads = 0;
+		let runs = 0;
+		const host = scripted({
+			calls: [firstCall],
+			intercept(path) {
+				if (path !== "/v1/read-action") return;
+				const error = errors[reads++];
+				if (error) return Promise.reject(error);
+			},
+		});
+		const results = () => host.requests.filter((request) => request.kind === "app_call_result");
+		const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run() { runs++; return "ok"; } }]);
+		t.after(() => server.close());
+		const done = server.done.catch((error: unknown) => error);
+		await settle();
+		host.hello();
+		host.changed(firstCall.session);
+		await until(() => host.isClosed() || results().length > 0);
+		assert.equal(reads, errors.length + (fatal ? 0 : 1));
+		assert.equal(runs, fatal ? 0 : 1);
+		assert.deepEqual(results().map((request) => request.value), fatal ? [] : ["ok"]);
+		assert.equal(host.isClosed(), fatal);
+		server.close();
+		assert.equal(await done, fatal ? errors.at(-1) : undefined);
+	});
+}
+
+test("a change during a status read keeps an answer pending until the new status is known", async () => {
+	let reply: (() => void) | undefined;
+	let finish: (() => void) | undefined;
+	let running: AbortSignal | undefined;
+	const host = scripted({
+		calls: [firstCall],
+		resolved: new Set([firstCall.action]),
+		intercept(path) {
+			if (path !== "/v1/read-action" || reply) return;
+			return new Promise((resolve) => {
+				reply = () => resolve(Buffer.from('{"type":"action_read","state":"attempted"}'));
+			});
+		},
+	});
+	const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run(_input, context) {
+		running = context.signal;
+		return new Promise<string>((resolve) => { finish = () => resolve("late"); });
+	} }]);
+	await settle();
+	host.hello();
+	await settle();
+	host.changed(firstCall.session);
+	assert.ok(reply && running && finish);
+	finish();
+	await settle();
+	assert.ok(!host.requests.some((request) => request.kind === "app_call_result"));
+	host.changed(firstCall.session);
+	reply();
+	await settle();
+	assert.ok(running.aborted);
+	assert.ok(!host.requests.some((request) => request.kind === "app_call_result"));
+	server.close();
+	await server.done;
+});
+
+test("an invalid status cannot start a claimed tool and rejects done", async () => {
+	for (const invalid of ["{", "{}", '{"type":"action_read","state":"queued"}']) {
+		const host = scripted({
+			calls: [firstCall],
+			intercept: (path) => path === "/v1/read-action" ? Promise.resolve(Buffer.from(invalid)) : undefined,
+		});
+		let runs = 0;
+		const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run() { runs++; return "ok"; } }]);
+		const done = assert.rejects(server.done, Error);
+		await settle();
+		host.hello();
+		host.changed(firstCall.session);
+		await done;
+		assert.equal(runs, 0);
+		assert.ok(host.isClosed());
 	}
 });
