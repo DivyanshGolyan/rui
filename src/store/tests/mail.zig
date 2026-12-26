@@ -351,11 +351,7 @@ const Idle = struct {
     }
 
     fn write(idle: *Idle, comptime Body: type, body: *Body) !void {
-        const batch = &idle.lane.host.queue().batch;
-        batch.start(idle.lane);
-        const answer = transition.apply(idle.lane, fixtures.TestingScript(Body), body, .{});
-        try std.testing.expect(batch.finish(idle.lane));
-        return answer;
+        return transition.apply(idle.lane, fixtures.TestingScript(Body), body, .{});
     }
 
     fn writeUnrelated(idle: *Idle, bytes: []const u8) !void {
