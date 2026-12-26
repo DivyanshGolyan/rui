@@ -66,7 +66,6 @@ test "model_call derives frozen model and usage from the resolved Operation" {
                 .answer_length = validated.answer_length,
                 .answer_digest = validated.answer_digest,
                 .ending = validated.ending,
-                .response_id = validated.evidence.response_id,
                 .model_evidence = accepted.model_evidence,
                 .request_id = .{},
             }, .{});

@@ -339,9 +339,9 @@ test "an Activity page costs the same steps after 32 or 10,000 earlier rows" {
                 "SELECT value,'{1s}',printf('history-%d',value),value,content,position,1,1 FROM history; " ++
                 "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT value,value,'{1s}',1,value,position,0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session_revision WHERE session_ref='{1s}' ORDER BY revision DESC LIMIT 1),0 FROM history; " ++
-                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,extras_content_id," ++
                 "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
-                "SELECT value,0,'{1s}',position+1,3,1,zeroblob(32),0,content,0,0,content,content,content,zeroblob(120),'unknown_tool',content,position+2 FROM history; " ++
+                "SELECT value,0,'{1s}',position+1,3,1,zeroblob(32),content,0,content,content,content,zeroblob(120),'unknown_tool',content,position+2 FROM history; " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 "SELECT value,'{1s}',value,value,value,'completed',position+3,1 FROM history; " ++
                 "UPDATE session_state SET next_position=next_position+4*{0}; DROP TABLE history",
@@ -432,9 +432,9 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
                 "SELECT 1000+value AS value,next_position+3*(value-1) AS position,instructions_content_id AS content FROM sequence,session JOIN session_state USING(session_ref) WHERE session_ref='{1s}'; " ++
                 "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT value,value,'{1s}',1,value,position,0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session_revision WHERE session_ref='{1s}' ORDER BY revision DESC LIMIT 1),0 FROM history; " ++
-                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,extras_content_id," ++
                 "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
-                "SELECT value,0,'{1s}',position,3,1,zeroblob(32),0,content,0,0,content,content,content,zeroblob(120),'unknown_tool',content,position+1 FROM history; " ++
+                "SELECT value,0,'{1s}',position,3,1,zeroblob(32),content,0,content,content,content,zeroblob(120),'unknown_tool',content,position+1 FROM history; " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 "SELECT value,'{1s}',value,value,value,'cancelled',position+2,1 FROM history; " ++
                 "UPDATE session_state SET next_position=next_position+3*{0} WHERE session_ref='{1s}'; DROP TABLE history",
@@ -649,8 +649,8 @@ test "a page of approval requests costs the same however many calls ran without 
         fn addBypassed(store: *Store, ref: []const u8, comptime first: u64) !void {
             const sequence = std.fmt.comptimePrint("WITH RECURSIVE sequence(value) AS (VALUES({d}) UNION ALL SELECT value+1 FROM sequence WHERE value<{d}) ", .{ first, first + 999 });
             try store_testing.sqlite_only.withoutForeignKeys(store, sequence ++
-                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,message_content_id,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,phase,extras_content_id,part_count,hosted_action,call_failed) " ++
-                "SELECT operation_id+value*1000,item_ordinal,session_ref,session_position+value*10+1000000,item_kind,message_content_id,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,phase,extras_content_id,part_count,hosted_action,call_failed " ++
+                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,message_content_id,attempt_ordinal,item_id_digest,phase,extras_content_id,hosted_action,call_failed) " ++
+                "SELECT operation_id+value*1000,item_ordinal,session_ref,session_position+value*10+1000000,item_kind,message_content_id,attempt_ordinal,item_id_digest,phase,extras_content_id,hosted_action,call_failed " ++
                 "FROM model_output_item CROSS JOIN sequence WHERE session_ref=?1 AND item_kind=3 AND operation_id<1000", .{ref});
             try store_testing.sqlite_only.withoutForeignKeys(store, sequence ++
                 "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,decided_at) " ++

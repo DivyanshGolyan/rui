@@ -282,7 +282,6 @@ fn settleStreamForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: At
         .answer_length = validated.answer_length,
         .answer_digest = validated.answer_digest,
         .ending = validated.ending,
-        .response_id = validated.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = .{},
     }, .{});
@@ -476,7 +475,6 @@ const OversizedItem = struct {
             .answer_length = answer.written().len,
             .answer_digest = protocol.contentDigest(answer.written()),
             .ending = .whole,
-            .response_id = .{},
             .model_evidence = testing_absent_model_evidence,
             .request_id = .{},
         }, .{});
@@ -537,10 +535,10 @@ const OversizedItem = struct {
             if (item == .reasoning and count == parts) try std.testing.expectEqual(parts - 2, summaries.count());
             switch (item) {
                 .reasoning => try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content b ON b.content_id=i.extras_content_id " ++
-                    "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.part_count=?3 AND i.message_content_id IS NULL AND i.hosted_action IS NULL AND b.private=1", .{ operation, ordinal, part_count })),
+                    "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.message_content_id IS NULL AND i.hosted_action IS NULL AND b.private=1", .{ operation, ordinal })),
                 .find_in_page, .failed_search => {
                     try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content b ON b.content_id=i.extras_content_id " ++
-                        "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.part_count=0 AND i.message_content_id IS NULL AND i.hosted_action=?3 AND i.call_failed=?4 AND b.private=1", .{
+                        "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.message_content_id IS NULL AND i.hosted_action=?3 AND i.call_failed=?4 AND b.private=1", .{
                         operation,
                         ordinal,
                         @as(u64, if (item == .find_in_page) 3 else 1),
@@ -557,7 +555,7 @@ const OversizedItem = struct {
                     try wholeText(item, &whole.writer);
                     const digest = protocol.contentDigest(whole.written());
                     try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id JOIN content b ON b.content_id=i.extras_content_id " ++
-                        "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.part_count=?3 AND c.digest=?4 AND c.byte_length=?5 AND c.private=0 AND b.private=1", .{ operation, ordinal, part_count, store_testing.Blob{ .bytes = &digest }, whole.written().len }));
+                        "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND c.digest=?3 AND c.byte_length=?4 AND c.private=0 AND b.private=1", .{ operation, ordinal, store_testing.Blob{ .bytes = &digest }, whole.written().len }));
                     var reader: ContentReader = undefined;
                     reader.open(try storage.openContent(storage.bind(), .{ .digest = digest, .length = whole.written().len }));
                     defer reader.close();
@@ -580,7 +578,7 @@ const OversizedItem = struct {
             "WHERE e.source_operation_id=?1 AND e.content_id=i.message_content_id AND e.session_position=i.session_position", .{operation}));
         try std.testing.expectEqual(messages, try store_testing.queryU64(storage, "SELECT count(*) FROM conversation_entry WHERE source_operation_id=?1 AND entry_kind=3", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id " ++
-            "AND i.item_ordinal=e.source_item_ordinal AND i.session_position=e.session_position WHERE e.source_operation_id=?1 AND e.item_kind=i.item_kind AND e.item_part_count=i.part_count " ++
+            "AND i.item_ordinal=e.source_item_ordinal AND i.session_position=e.session_position WHERE e.source_operation_id=?1 AND e.item_kind=i.item_kind " ++
             "AND e.item_extras_content_id=i.extras_content_id", .{operation}));
         var answer: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer answer.deinit();
