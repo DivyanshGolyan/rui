@@ -2307,7 +2307,8 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
                     self.helper["publication_frames"](root / "out")
                 return
             files = self.helper["publication_frames"](root / "out", include_same=True)[3]
-            self.assertEqual(any(name.startswith("before/") for name in files), label != "new screen")
+            sides = ("after",) if label == "new screen" else ("before", "after")
+            self.assertEqual(set(files), {f"{side}/overview@140x40.{kind}" for side in sides for kind in ("png", "gif")})
 
         return ran, json.loads((root / "out/pairs.json").read_text()), publishable
 
