@@ -6560,7 +6560,7 @@ test "skills native conversation is append-only across invoke reload replay and 
     try std.testing.expectEqual(@TypeOf(action.tool).skill, action.tool);
     const current = try skill_owner.capture(arena, std.testing.allocator, std.testing.io, &setup.storage, session.slice(), &.{ .operation = .invoke, .name = demo }, null);
     try std.testing.expect(std.mem.endsWith(u8, current.invocation, current_raw));
-    try std.testing.expect(try setup.storage.settleSkillTool(action.binding, arena, &current, .{}));
+    try setup.storage.settleSkillTool(action.binding, arena, &current, .{});
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     binding = try admitted.permit.consume();
     _ = try expectSkillsMemoRebuildEqualForTesting(&setup, binding, &memos);
@@ -6591,7 +6591,7 @@ test "skills native conversation is append-only across invoke reload replay and 
     });
     const reload_action = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     const no_change = try skill_owner.capture(arena, std.testing.allocator, std.testing.io, &setup.storage, session.slice(), &.{ .operation = .reload }, null);
-    try std.testing.expect(try setup.storage.settleSkillTool(reload_action.binding, arena, &no_change, .{}));
+    try setup.storage.settleSkillTool(reload_action.binding, arena, &no_change, .{});
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     binding = try admitted.permit.consume();
     _ = try expectSkillsMemoRebuildEqualForTesting(&setup, binding, &memos);

@@ -55,7 +55,6 @@ pub const EntryPoint = enum {
     backgroundAction,
     publishActionValue,
     stopAction,
-    admitModels,
     admitModelLane,
     advancePartsPressure,
     admitBash,

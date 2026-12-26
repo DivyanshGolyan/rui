@@ -908,6 +908,7 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     try seed.open(case, 2);
     defer seed.close();
     const storage = &seed.storage;
+    storage.testing_oracles = false;
     var root: [protocol.max_store_bytes]u8 = undefined;
     const workspace = root[0..try seed.tmp.dir.realPath(std.testing.io, &root)];
     const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
@@ -923,10 +924,8 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     try std.testing.expectEqual(2, (try storage.queue().write(PlanFailure.apply, storage.testingLane(), .{ &plain, &inputs, &answers })).len);
     try std.testing.expect(engineOf(storage.testingLane()).inTransaction());
     const sent = queries.* - before;
-    const kept = try storage.dispatchWork(false, capacity);
+    _ = try storage.dispatchWork(false, capacity);
     try std.testing.expectEqual(before + sent, queries.*);
-    storage.testingLane().survey.kept = .none;
-    try std.testing.expectEqual(try storage.dispatchWork(false, capacity), kept);
     try storage.closeGroup();
     try std.testing.expect(!storage.isFenced());
 }
@@ -1274,7 +1273,6 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
 fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
-        .admitRetries => if (engine == .sqlite) round_budgets.get(point) else 0,
         else => round_budgets.get(point),
     };
 }
@@ -2714,9 +2712,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     _ = try replies.keep(store_testing.observeCommandForTesting(storage, "budget-plain-key"));
     try meter.stop(.observeCommand);
-    meter.start();
     const binding = (try replies.keep(storage.admitModelAttempt(.message, .{}))).?.permit.binding;
-    try meter.stop(.admitModels);
     meter.start();
     _ = try replies.keep(storage.modelOperationKind(binding));
     try meter.stop(.checkAttempt);
@@ -2781,6 +2777,11 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
 
     try submitTestMessage(storage, tmp, "budget-again-input", "budget-again-key", session.slice(), "again");
     const running = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
+    _ = try storage.dispatchWork(false, .fromFree(1, true));
+    meter.start();
+    const retried = (try replies.keep(storage.tryAdmitNextModelRetry(.empty(), .{}, null))).?.permit.binding;
+    try meter.stop(.admitRetries);
+    try std.testing.expectEqual(running.operation_id, retried.operation_id);
     var interrupt: protocol.ModelInterruptionCommand = .{ .turn_id = running.turn_id, .operation_id = running.operation_id };
     try interrupt.key.set("budget-interrupt");
     try interrupt.session.set(session.slice());
@@ -2905,6 +2906,7 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
         .{ .item_id = "mcp-item", .name = "fetch_page", .encoded_call_id = "mcp-call", .decoded_call_id = "mcp-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
         .{ .item_id = "mcp-item-two", .name = "fetch_page", .encoded_call_id = "mcp-call-two", .decoded_call_id = "mcp-call-two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     });
+    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     meter.start();
     const action = (try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))).?;
     try meter.stop(.nextAction);
@@ -3084,7 +3086,7 @@ fn skillTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_test
     try std.testing.expectEqual(action_domain.CoreTool.skill, input.tool);
     const captured: skills_fixture_domain.Capture = .{ .invocation = "Skill file: \"/budget/demo/SKILL.md\"\n\nbudget bytes" };
     meter.start();
-    try std.testing.expect(try replies.keep(storage.settleSkillTool(input.binding, arena.allocator(), &captured, .{})));
+    try replies.keep(storage.settleSkillTool(input.binding, arena.allocator(), &captured, .{}));
     try meter.stop(.settleSkillTool);
     try std.testing.expect(!storage.isFenced());
 }
@@ -3104,7 +3106,7 @@ fn findTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     meter.start();
-    try std.testing.expect(try replies.keep(storage.findTools(input.binding, arena.allocator(), &words, null, .{})));
+    try replies.keep(storage.findTools(input.binding, arena.allocator(), &words, null, .{}));
     try meter.stop(.findTools);
 }
 
@@ -3127,6 +3129,7 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         .{ .item_id = "refused-item", .name = "start_agent", .encoded_call_id = "refused-call", .decoded_call_id = "refused-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     try settleCallsForTesting(storage, tmp, model, "budget-core-calls", &calls);
+    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     meter.start();
     const core = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.action;
     try meter.stop(.nextCoreWork);
@@ -3159,6 +3162,7 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try meter.stop(.activityTool);
     try std.testing.expect(tool.presentation.code == .failed);
     try expectContent(storage, .{ .length = tool.name.?.length, .digest = tool.name.?.digest }, "start_agent");
+    storage.testingLane().ready.distrust();
     while (try replies.keep(storage.admitNextModelAttempt(.{}))) |_| {}
     var stop = try completeSessionStop("budget-core-stop", session.slice());
     try std.testing.expect(replies.keep(storage.stopSession(&stop, .{})) == .accepted);
@@ -3340,17 +3344,14 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     try std.testing.expect(try replies.keep(storage.settleModelAttemptFailurePrepared(continuation, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{}, null)));
     try meter.stop(.settleModelAttemptFailurePrepared);
-    meter.start();
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
-    try meter.stop(.admitRetries);
     storage.testingLane().ready.distrust();
-    storage.testingLane().survey.kept = .none;
+    const oracles = storage.testing_oracles;
+    storage.testing_oracles = false;
     meter.start();
     _ = try replies.keep(storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
     try meter.stop(.dispatchWork);
-    storage.testingLane().ready.distrust();
-    storage.testingLane().survey.kept = .none;
-    try (try unitWithinBudget(meter, .dispatchWork, .{ .survey = .{ .paused = false, .capacity = .{ .free_credit = .one, .mcp_open = true } } })).survey;
+    storage.testing_oracles = oracles;
     meter.start();
     try std.testing.expect(!try replies.keep(storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty())));
     try meter.stop(.recoverOneExhaustedModelAttempt);
@@ -4536,6 +4537,7 @@ fn sh204_a_held_write_carries_the_survey() !void {
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch {};
+    storage.testing_oracles = false;
     var root: [protocol.max_store_bytes]u8 = undefined;
     const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
     const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
@@ -4666,23 +4668,21 @@ fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void
     var settings: HistoricalSettings = undefined;
 
     const state = engineOf(storage.testingLane()).mysql.state;
-    state.testing_metrics = .{};
     state.testing_drop = .after_commit;
-    const unread = (try storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
-    try expectGroupCommit(state, .observed_write);
-    try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
-    try std.testing.expect(!unread.request_started);
-    try std.testing.expect(!view.isActive());
-    try settleItemsForTesting(&storage, &tmp, unread.permit.binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
+    const admitted = (try @import("testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
+    try std.testing.expectEqual(.none, state.testing_drop);
+    try std.testing.expectEqual(admitted.request_started, view.isActive());
+    if (view.isActive()) view.close();
+    try settleItemsForTesting(&storage, &tmp, admitted.permit.binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
 
     try submitTestMessage(&storage, &tmp, "closed-view-two", "closed-view-two", session.slice(), "two");
     try mt.rawExec(&storage, "CREATE TRIGGER refuse_operation BEFORE INSERT ON model_call FOR EACH ROW SIGNAL SQLSTATE '45000'");
     defer mt.rawExec(&storage, "DROP TRIGGER refuse_operation") catch @panic("cannot restore Operation inserts");
-    if (storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })) |_| return error.TestUnexpectedResult else |_| {}
+    if (@import("testing_live.zig").admitModelAttemptInto(std.testing.allocator, &storage, .message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expect(!view.isActive());
 }
 
-test "SH-117 an admission closes the request's view it opened when its COMMIT answer is lost or its Operation insert is refused" {
+test "SH-117 an admission leaves the request's view open only when it says so, though its COMMIT answer is lost or its Operation insert is refused" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh117_an_admission_closes_the_request_s_view(case);

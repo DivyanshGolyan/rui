@@ -289,7 +289,7 @@ test "a lane publishing a retry crossing proves it for line subscribers with no 
                 defer storage.commitSubscriber().store(null, .release);
                 const Due = struct {
                     fn publish(lane_unit: *Unit, times: *Unit.Crossings, now: u64) !void {
-                        if (!lane_unit.lane.current()) {
+                        if (!lane_unit.lane.currentForTesting()) {
                             try std.testing.expect(try lane_unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } }));
                             while (!lane_unit.advance()) lane_unit.awaitForTesting();
                             try lane_unit.completion().survey;

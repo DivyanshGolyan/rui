@@ -297,10 +297,9 @@ pub const Store = struct {
         }
         if (next.pacing == owned.pauses.pacing) return;
         const serial = self.lanes().len == 1;
-        if (serial) self.queue().hold();
+        if (serial and !self.queue().holdOffline(self.bind())) self.queue().hold();
         defer if (serial) self.queue().release();
         owned.pauses = next;
-        if (serial) self.bind().survey.kept = .none;
     }
 
     pub fn modelTimingSource(self: *Store) *@import("../model_timing.zig").Source {
@@ -1011,7 +1010,7 @@ pub const Store = struct {
     };
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        self.queue().hold();
+        if (!self.queue().holdOffline(self.bind())) return error.StoreFenced;
         const asked = requestAllHeld(self.bind(), .settle);
         self.queue().release();
         return waitAsked(self, &asked);
@@ -1256,7 +1255,6 @@ pub const Store = struct {
     }
 
     fn invalidateReadiness(lane: *Lane) void {
-        lane.survey.kept = .none;
         lane.forgetEmptyMail();
         lane.ready.distrust();
     }
@@ -1832,7 +1830,7 @@ pub const Store = struct {
     pub fn catchUpCorpus(self: *Store) !bool {
         if (self.kind() != .sqlite) return false;
         const lane = self.bind();
-        if (lane.unit != null) return catchUpCorpusHeld(lane);
+        if (lane.served()) return catchUpCorpusHeld(lane);
         return self.queue().run(catchUpCorpusHeld, lane, .{});
     }
 
@@ -2046,42 +2044,19 @@ pub const Store = struct {
     }
 
     pub fn admitNextModelAttempt(self: *Store, faults: Faults) !?AttemptAdmission {
-        if (!@import("builtin").is_test) @compileError("Production admission must select an explicit work kind");
-        return try self.admitModelAttempt(.message, faults) orelse
-            self.admitModelAttempt(.tool_continuation, faults);
+        return @import("testing_live.zig").admitNextModelAttempt(std.testing.allocator, self, faults);
     }
 
-    pub fn admitModelAttempt(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults) !?AttemptAdmission {
-        return self.admitModelAttemptInto(admission_kind, faults, null);
+    pub fn admitModelAttempt(self: *Store, admission_kind: model_admission_domain.ModelAdmissionKind, faults: Faults) !?AttemptAdmission {
+        return @import("testing_live.zig").admitModelAttempt(std.testing.allocator, self, admission_kind, faults);
     }
 
-    pub fn admitModelAttemptInto(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart) !?AttemptAdmission {
-        const mapped = try @import("../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
-        defer mapped.unmap();
-        mapped.value.init();
-        defer mapped.value.deinit();
-        while (true) switch (try self.admitModelAttemptStep(admission_kind, faults, start, mapped.value)) {
-            .progress => {},
-            .done => |selected_attempt| return selected_attempt,
-        };
+    pub fn admitModels(self: *Store, admission_kind: model_admission_domain.ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
+        return @import("testing_live.zig").admitModels(std.testing.allocator, self, admission_kind, faults, start, preparation, out);
     }
 
-    pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
-        var out: [1]AttemptAdmission = undefined;
-        if (try self.admitModels(admission_kind, faults, start, preparation, &out) != 0) return .{ .done = out[0] };
-        return if (preparation.pending()) .progress else .{ .done = null };
-    }
-
-    pub fn advanceModelAdmissionReads(self: *Store, preparation: *model_admission_domain.AdmissionPreparation) !bool {
-        if (!preparation.pending() or preparation.pendingReady()) return false;
-        errdefer preparation.deinit();
-        const session = preparation.owner();
-        self.readModelAdmission(preparation) catch |err| {
-            if (err != error.SessionDamaged) return err;
-            try self.leaveOut(session);
-            preparation.deinit();
-        };
-        return true;
+    pub fn tryAdmitNextModelRetry(self: *Store, active: action_domain.ActiveOperationFilter, faults: Faults, scheduled: ?*?u64) !?AttemptAdmission {
+        return @import("testing_live.zig").tryAdmitNextModelRetry(std.testing.allocator, self, active, faults, scheduled);
     }
 
     pub fn leaveOut(self: *Store, session: change_ring.Id) !void {
@@ -2096,42 +2071,10 @@ pub const Store = struct {
         lane.leaveOut(session);
     }
 
-    fn readModelAdmission(self: *Store, preparation: *model_admission_domain.AdmissionPreparation) !void {
-        if (preparation.phase == .weighing) {
-            if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-        } else {
-            _ = try self.advanceHistoryFloorFor(&preparation.floor_session, preparation.floor.?.value);
-        }
-    }
-
     pub const ModelAdmissions = model_admission_domain.Admissions;
 
     fn closeStartedRequest(items: []const AttemptAdmission, start: ?historical_domain.RequestStart) void {
         for (items) |answer| if (answer.request_started) start.?.view.close();
-    }
-
-    fn discardAdmissions(batch: *ModelAdmissions, start: ?historical_domain.RequestStart) void {
-        closeStartedRequest(batch.items(), start);
-        batch.len = 0;
-    }
-
-    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
-        var batch: ModelAdmissions = .{ .out = out };
-        errdefer discardAdmissions(&batch, start);
-        return self.admitModelBatch(admission_kind, faults, start, preparation, &batch);
-    }
-
-    pub fn admitModelBatch(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions) !usize {
-        comptime std.debug.assert(@import("builtin").is_test);
-        batch.len = 0;
-        var completion: Queue.Completion = .rejected;
-        errdefer if (completion == .rejected) discardAdmissions(batch, start);
-        if (batch.out.len == 0) return 0;
-        const selected = switch (try self.admissionSelect(admission_kind, preparation, batch.out.len)) {
-            .done => return 0,
-            .work => |work| work,
-        };
-        return self.admitModelsFrom(admission_kind, faults, start, preparation, batch, selected, &completion);
     }
 
     pub const AdmissionUnit = struct {
@@ -2169,7 +2112,7 @@ pub const Store = struct {
                 return false;
             }
             slot.starting = lane.requestStarting(start);
-            const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, null, preparation, if (slot.starting) |*value| value else null, slot.picks[0..width], &slot.inputs, &slot.contexts);
+            const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, preparation, if (slot.starting) |*value| value else null, slot.picks[0..width], &slot.inputs, &slot.contexts);
             if (members.len == 0) {
                 slot.entry.answering();
                 slot.entry.release();
@@ -2194,7 +2137,7 @@ pub const Store = struct {
             if (!began) return;
             slot.run.deinit();
             var admissions: ModelAdmissions = .{ .out = slot.admitted[0..] };
-            var stale: T.Stale = .{};
+            var stale: ?change_ring.Id = null;
             var result: anyerror!usize = 0;
             var deferred = false;
             if (slot.run.outcome) |selected| {
@@ -2204,14 +2147,8 @@ pub const Store = struct {
                 result = err;
             }
             if (result) |_| {
-                if (stale.len != 0 and slot.entry.lane.unit != null) {
-                    slot.entry.lane.readAgainOrLeaveOut(.of(slot.inputs[0].kind), stale.sessions[0], "AdmitModel");
-                    slot.fallback = deferred;
-                } else if (refreshStaleModels(&slot.entry, &stale)) |_| {
-                    slot.fallback = deferred or admissions.len == 0;
-                } else |err| {
-                    result = err;
-                }
+                if (stale) |session| slot.entry.lane.readAgainOrLeaveOut(.of(slot.inputs[0].kind), session, "AdmitModel");
+                slot.fallback = deferred or (stale == null and admissions.len == 0);
             } else |_| {}
             slot.result = slot.entry.finish(error{}, result);
             slot.n = admissions.len;
@@ -2230,9 +2167,8 @@ pub const Store = struct {
 
         pub fn resolve(slot: *AdmissionUnit, lane: *Lane, lost: bool) void {
             if (!lost and slot.fallback and slot.width != 0 and slot.answers[0].verdict == .deferred) {
-                _ = slot.prep.deferPick(&slot.inputs[0], &slot.answers[0], null) catch |err| blk: {
+                slot.prep.deferPick(&slot.inputs[0], &slot.answers[0]) catch |err| {
                     slot.result = err;
-                    break :blk null;
                 };
             } else slot.prep.deinit();
             if (lost) {
@@ -2253,95 +2189,32 @@ pub const Store = struct {
         }
     };
 
-    fn admissionSelect(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize) !union(enum) { done, work: model_admission_domain.AdmitModel.Work } {
-        var work: model_admission_domain.AdmitModel.Work = .{ .select = .{} };
-        if (preparation.pending()) {
-            const owner = preparation.owner();
-            if (preparation.kind != admission_kind) {
-                work.select.skip = owner;
-            } else if (!try self.advanceModelAdmissionReads(preparation)) {
-                work.select.target = owner;
-            } else {
-                if (width == 1) return .done;
-                work.select.skip = owner;
-            }
-        }
-        return .{ .work = work };
-    }
-
-    fn admitModelsFrom(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, first_work: model_admission_domain.AdmitModel.Work, completion: *Queue.Completion) !usize {
-        errdefer preparation.deinit();
-        if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        var work = first_work;
-        while (true) {
-            const lane = try self.modelLane(work);
-            switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
-                .done => |n| {
-                    if (n != 0) try self.markTurnServed(lane);
-                    if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
-                    work = .{ .select = .{ .skip = preparation.owner() } };
-                },
-                .next => |next| {
-                    if (work == .freeze and self.queue().groupedForTesting()) try self.settle();
-                    work = next;
-                },
-            }
-        }
-    }
-
-    fn modelLane(self: *Store, work: model_admission_domain.AdmitModel.Work) error{StoreFenced}!*Lane {
-        if (work == .freeze) return self.bindTo(&work.freeze.session);
-        if (work.select.target) |target| return self.bindTo(&target);
-        return try self.pickTurn(.model);
-    }
-
-    pub const TurnRequest = enum { model, bash, core, action, retry };
     pub const TurnOrder = struct { lanes: [store_slice.max_count]u8 = undefined, len: u8 = 0 };
 
-    fn turnLane(self: *Store, request: TurnRequest) *Lane {
+    pub fn turnLane(self: *Store, request: model_admission_domain.ModelAdmissionKind) *Lane {
         const owned_lanes = self.lanes();
         if (owned_lanes.len == 1) return self.bind();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         var has_work: [store_slice.max_count]bool = undefined;
-        for (owned_lanes, has_work[0..owned_lanes.len]) |*lane, *work| work.* = lane.eligible(request);
+        for (owned_lanes, has_work[0..owned_lanes.len]) |*lane, *work| work.* = !lane.currentForTesting() or lane.eligible(request);
         const index = owned.turns.next(has_work[0..owned_lanes.len]) orelse return self.bind();
         return &owned_lanes[index];
     }
 
-    fn turnOrderHeld(lane: *Lane, request: TurnRequest) error{}!TurnOrder {
-        const owned_lanes = lane.host.lanes();
-        const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
-        var has_work: [store_slice.max_count]bool = undefined;
-        for (owned_lanes, has_work[0..owned_lanes.len]) |*other, *work| work.* = other.eligible(request);
+    pub fn turnOrder(self: *Store) TurnOrder {
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        const every: [store_slice.max_count]bool = @splat(true);
         var order: TurnOrder = .{};
-        const indices = owned.turns.order(has_work[0..owned_lanes.len], &order.lanes);
+        const indices = owned.turns.order(every[0..self.lanes().len], &order.lanes);
         order.len = @intCast(indices.len);
         return order;
     }
 
-    fn turnServed(self: *Store, lane: *Lane) void {
+    pub fn turnServed(self: *Store, lane: *Lane) void {
         const count = self.lanes().len;
         if (count == 1) return;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         owned.turns.served(lane.index, @intCast(count));
-    }
-
-    fn pickTurn(self: *Store, request: TurnRequest) error{StoreFenced}!*Lane {
-        if (self.lanes().len == 1) return self.bind();
-        return self.queue().run(pickTurnHeld, self.bind(), .{request});
-    }
-
-    fn pickTurnHeld(lane: *Lane, request: TurnRequest) error{}!*Lane {
-        return lane.host.turnLane(request);
-    }
-
-    fn markTurnServed(self: *Store, lane: *Lane) error{StoreFenced}!void {
-        if (self.lanes().len == 1) return;
-        return self.queue().runSettled(markTurnServedHeld, lane, .{});
-    }
-
-    fn markTurnServedHeld(lane: *Lane) error{}!void {
-        lane.host.turnServed(lane);
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -2354,22 +2227,6 @@ pub const Store = struct {
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finishSessionRead(Ordinary.none, "Session size read", read.step(&access));
-    }
-
-    noinline fn admitModelsWatched(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const self = lane.host;
-        if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
-        defer if (faults.admission_timing) |timing| {
-            timing.released_ns = Faults.AdmissionTiming.now(self.io);
-        };
-        discardAdmissions(batch, start);
-        defer for (batch.items()) |*answer| {
-            answer.* = watchedFrom(lane, answer.*).?;
-        };
-        const pass = try admitModelsHeld(lane, admission_kind, faults, start, preparation, batch, work);
-        if (pass == .next) return pass;
-        if (work.select.skip == null and preparation.pendingReady()) preparation.deinit();
-        return pass;
     }
 
     pub fn stampWatch(lane: *Lane, session: *const change_ring.Id) struct { generation: u64, staged: u64 } {
@@ -2386,116 +2243,6 @@ pub const Store = struct {
         return admission;
     }
 
-    pub fn admitModelPassForTesting(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        comptime std.debug.assert(@import("builtin").is_test);
-        var batch: ModelAdmissions = .{ .out = out };
-        return self.queue().write(admitModelsWatched, try self.modelLane(work), .{ admission_kind, Faults{}, null, preparation, &batch, work });
-    }
-
-    fn admitModelsHeld(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const entry = try enter(lane, .admitModels, .none);
-        defer entry.release();
-        var starting = lane.requestStarting(start);
-        const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, batch, work);
-        return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
-            if (err != error.FloorPreparationRequired) return err;
-            try preparation.prepareFloor(preparation.floor_operation);
-            preparation.kind = admission_kind;
-            return .{ .done = 0 };
-        };
-    }
-
-    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?*model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const T = model_admission_domain.AdmitModel;
-        if (work == .freeze) {
-            const offer = try T.FreezeOffer.run(entry, work.freeze.offered, faults);
-            return .{ .next = .{ .select = .{ .target = work.freeze.session, .offer = offer } } };
-        }
-        const ready = &entry.lane.ready;
-        if (work.select.skip != null and batch.out.len > 1 and !entry.lane.current()) try refreshSelection(entry);
-        var select = work.select;
-        var inputs: [transition.cohort_max]T.Input = undefined;
-        var contexts: [inputs.len]T.Context = undefined;
-        var picks: [inputs.len]ready_set.Pick = undefined;
-        var refreshed = false;
-        while (true) {
-            const cold = try mustSurvey(entry);
-            const width = if (select.target != null or cold) width: {
-                const session = select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
-                if (select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
-                if (select.target == null and !entry.lane.homes(&session)) return .{ .next = .{ .select = .{ .target = session, .skip = select.skip } } };
-                inputs[0] = T.input(entry.lane, admission_kind, session, 0, if (select.skip == null) preparation else null, &contexts[0]);
-                inputs[0].offer = select.offer;
-                inputs[0].starting = starting;
-                break :width 1;
-            } else model_admission_domain.AdmitModel.Input.cohort(entry.lane, admission_kind, select.skip, preparation, starting, picks[0..@min(batch.out.len, picks.len)], &inputs, &contexts).len;
-            if (width == 0) return .{ .done = 0 };
-            var stale: T.Stale = .{};
-            const pass = try T.admit(entry, inputs[0..width], preparation, faults, batch, &stale);
-            try refreshStaleModels(entry, &stale);
-            if (stale.damaged_len != 0) {
-                if (cold) {
-                    try refreshSelection(entry);
-                    for (stale.damaged[0..stale.damaged_len]) |session| entry.lane.leaveOut(session);
-                }
-                if (preparation.pending()) for (stale.damaged[0..stale.damaged_len]) |session| {
-                    if (std.mem.eql(u8, &session, &preparation.owner())) {
-                        preparation.deinit();
-                        break;
-                    }
-                };
-            }
-            if (pass == .next or pass.done != 0 or preparation.pending()) return pass;
-            if (stale.damaged_len != 0 and entry.lane.current()) {
-                select.target = null;
-                select.offer = .{};
-                continue;
-            }
-            if (select.target != null or cold) return pass;
-            if (refreshed) ready.distrust();
-            refreshed = true;
-        }
-    }
-
-    fn mustSurvey(entry: *const Entry) !bool {
-        if (!entry.lane.current() and entry.lane.ready.leavesAnyOut()) try refreshSelection(entry);
-        return !entry.lane.current();
-    }
-
-    fn refreshSelection(entry: *const Entry) !void {
-        var reader = ReadAccess.open(entry);
-        defer reader.deinit();
-        errdefer entry.lane.ready.distrust();
-        var queued = catchUpReady(entry.lane, &reader, false, null);
-        defer queued.discard();
-        try reader.run();
-        entry.lane.destination().settle(&queued, entry.lane.host.servedSet());
-    }
-
-    fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
-        const ready = &entry.lane.ready;
-        if (!ready.trusted() or stale.len == 0) return;
-        entry.lane.survey.kept = .none;
-        var reader = ReadAccess.open(entry);
-        defer reader.deinit();
-        errdefer ready.distrust();
-        for (stale.sessions[0..stale.len], 0..) |session, i| try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());
-    }
-
-    fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {
-        const store = entry.lane.host;
-        const ready = &entry.lane.ready;
-        var access: ReadAccess = .open(entry);
-        defer access.deinit();
-        var queued = entry.lane.destination().queueStale(&entry.lane.reading, &access, session);
-        defer queued.discard();
-        store_access.runNamed(&access, .{}, error.TurnReadFailed) catch |err| {
-            ready.distrust();
-            return err;
-        };
-        entry.lane.destination().settle(&queued, store.servedSet());
-    }
-
     pub fn admitNextActionAttempt(
         self: *Store,
         capacity: action_domain.Capacity,
@@ -2507,81 +2254,10 @@ pub const Store = struct {
     }
 
     pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
-        const outs = [_]*ActionExecutionInput{out};
-        var admissions: BashAdmissions = .{ .outs = &outs };
-        try self.admitBash(capacity, timeout_ms, faults, &admissions);
-        return admissions.answers[0];
+        return @import("testing_live.zig").admitNextBash(std.testing.allocator, self, capacity, timeout_ms, faults, out);
     }
 
-    pub const BashAdmissions = struct {
-        pub const Answer = anyerror!?ActionAttemptAdmission;
-
-        outs: []const *ActionExecutionInput,
-        testing: if (@import("builtin").is_test) ?struct {
-            context: *anyopaque,
-            beforePick: ?*const fn (*anyopaque) anyerror!void = null,
-            afterRead: ?*const fn (*anyopaque, []const action_domain.AdmitNextBash.Input) anyerror!void = null,
-        } else void = if (@import("builtin").is_test) null else {},
-        answers: [transition.cohort_max]Answer = undefined,
-        chosen: ?ready_set.ActionPick = null,
-        routed: ?ready_set.ActionPick = null,
-
-        pub fn answered(admissions: *const BashAdmissions) []const Answer {
-            return admissions.answers[0..admissions.outs.len];
-        }
-    };
-
-    pub fn bashDemand(self: *Store, capacity: action_domain.Capacity, most: usize) usize {
-        return self.queue().run(bashDemandHeld, self.bind(), .{ capacity, most }) catch @min(most, 1);
-    }
-
-    fn bashDemandHeld(first: *Lane, capacity: action_domain.Capacity, most: usize) error{}!usize {
-        var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-        var demand: usize = 0;
-        for (first.host.lanes()) |*lane| {
-            if (demand == most) break;
-            const remaining: usize = most - demand;
-            const count: usize = if (!lane.current()) @min(remaining, 1) else lane.ready.oldestBash(capacity, picks[0..@min(remaining, picks.len)]).len;
-            demand += count;
-        }
-        return demand;
-    }
-
-    pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        comptime std.debug.assert(@import("builtin").is_test);
-        std.debug.assert(admissions.outs.len != 0 and admissions.outs.len <= transition.cohort_max);
-        defer admissions.chosen = null;
-        while (true) {
-            admissions.routed = null;
-            const lane = if (admissions.chosen) |pick| self.bindTo(&pick.session) else try self.pickTurn(.bash);
-            try self.queue().write(admitBashWatched, lane, .{ capacity, timeout_ms, faults, admissions });
-            const next = admissions.routed orelse {
-                for (admissions.answered()) |answer| if ((answer catch null) != null) {
-                    try self.markTurnServed(lane);
-                    break;
-                };
-                return;
-            };
-            admissions.chosen = next;
-        }
-    }
-
-    pub fn admitBashPassForTesting(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        comptime std.debug.assert(@import("builtin").is_test);
-        return self.queue().write(admitBashWatched, self.bind(), .{ capacity, timeout_ms, faults, admissions });
-    }
-
-    fn admitBashWatched(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
-        try action_domain.validateTimeout(timeout_ms);
-        if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
-        const held = admitBashHeld(lane, capacity, timeout_ms, faults, admissions);
-        for (admissions.answers[0..admissions.outs.len]) |*answer| {
-            const result = answer.* catch continue;
-            answer.* = actionWatchedFrom(lane, result);
-        }
-        return held;
-    }
+    pub const BashAnswer = anyerror!?ActionAttemptAdmission;
 
     pub fn actionWatchedFrom(lane: *Lane, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
         var admission = result orelse return null;
@@ -2590,113 +2266,6 @@ pub const Store = struct {
         watch.generation = stamp.generation;
         watch.staged = stamp.staged;
         return admission;
-    }
-
-    fn admitBashHeld(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        const entry = try enter(lane, .admitBash, .none);
-        defer entry.release();
-        return entry.finish(Ordinary.none, admitBashPicked(&entry, capacity, timeout_ms, faults, admissions));
-    }
-
-    fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        const store = entry.lane.host;
-        const ready = &entry.lane.ready;
-        const T = action_domain.AdmitNextBash;
-        const Group = transition.Plan(T);
-        var free: [transition.cohort_max]u8 = undefined;
-        var free_len: usize = admissions.outs.len;
-        for (free[0..free_len], 0..) |*at, i| at.* = @intCast(i);
-        var reread: [transition.cohort_max]change_ring.Id = undefined;
-        var reread_len: usize = 0;
-        while (free_len != 0) {
-            var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-            const cold = try mustSurvey(entry);
-            const surveyed = cold or admissions.chosen != null;
-            const run = if (admissions.chosen) |pick| chosen_run: {
-                picks[0] = pick;
-                break :chosen_run picks[0..1];
-            } else if (cold) cold_run: {
-                const found = try oldestBash(entry, capacity, &picks);
-                if (found.len == 1 and !entry.lane.homes(&found[0].session)) {
-                    admissions.routed = found[0];
-                    return;
-                }
-                break :cold_run found;
-            } else ready.oldestBash(capacity, picks[0..free_len]);
-            if (run.len == 0) return;
-            var inputs: [transition.cohort_max]T.Input = undefined;
-            var answers: [transition.cohort_max]Group.Answer = undefined;
-            for (run, free[0..run.len], 0..) |pick, at, i| {
-                const offer: action_domain.BashOffer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms };
-                inputs[i] = .{ .id = pick.key, .session = pick.session, .capacity = capacity, .timeout_ms = timeout_ms, .handle = try action_domain.BashOffer.sender(store.io), .workspace = offer.workspace() };
-            }
-            var options: Group.Options = .{
-                .faults = faults,
-                .credit = free_len,
-                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
-            };
-            if (@import("builtin").is_test) if (admissions.testing) |hook| {
-                if (hook.afterRead) |after| options.testing = .{ .context = hook.context, .afterRead = after };
-            };
-            const selected = try Group.run(entry, inputs[0..run.len], &answers, options);
-            var missed: usize = 0;
-            var left: usize = 0;
-            var failure: ?anyerror = null;
-            for (selected.slice()) |i| {
-                const at = free[i];
-                const selection = entry.lane.resolveBash(inputs[i], answers[i], admissions.outs[at], &admissions.answers[at]) catch |err| {
-                    failure = failure orelse err;
-                    continue;
-                };
-                if (selection == .current) continue;
-                if (selection == .left) left += 1;
-                free[missed] = at;
-                missed += 1;
-            }
-            if (failure) |err| return err;
-            if (left != 0 and left == selected.len and !cold and ready.trusted()) {
-                admissions.chosen = null;
-                continue;
-            }
-            if (missed == left or surveyed or !ready.trusted()) return;
-            for (free[selected.len..free_len]) |at| {
-                free[missed] = at;
-                missed += 1;
-            }
-            free_len = missed;
-            if (reread_len != 0) {
-                var dropped = false;
-                for (selected.slice()) |i| {
-                    if (answers[i].verdict != .gone or !contains(reread[0..reread_len], &inputs[i].session)) continue;
-                    entry.lane.dropDamaged(inputs[i].session, error.CorruptStore, "AdmitBash");
-                    dropped = true;
-                }
-                if (!dropped) ready.distrust();
-                continue;
-            }
-            for (selected.slice()) |i| {
-                if (answers[i].verdict != .gone) continue;
-                try refreshStale(entry, inputs[i].session);
-                if (!ready.trusted()) return;
-                reread[reread_len] = inputs[i].session;
-                reread_len += 1;
-            }
-        }
-    }
-
-    fn contains(sessions: []const change_ring.Id, wanted: *const change_ring.Id) bool {
-        for (sessions) |*session| if (std.mem.eql(u8, session, wanted)) return true;
-        return false;
-    }
-
-    fn oldestBash(entry: *const Entry, capacity: action_domain.Capacity, into: []ready_set.ActionPick) ![]ready_set.ActionPick {
-        var access: ReadAccess = .open(entry);
-        defer access.deinit();
-        var oldest: action_domain.OldestBash = undefined;
-        action_domain.queueOldestBash(&access, capacity, &oldest);
-        try access.run();
-        into[0] = action_domain.oldestBashPick(&oldest) orelse return into[0..0];
-        return into[0..1];
     }
 
     pub fn admitActionAttempt(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
@@ -2755,7 +2324,7 @@ pub const Store = struct {
     }
 
     pub fn independentHome(self: *Store, session: *const change_ring.Id) bool {
-        return self.bindTo(session).unit != null;
+        return self.bindTo(session).served();
     }
 
     pub fn withActionDispatchHandoff(
@@ -2775,7 +2344,7 @@ pub const Store = struct {
 
     pub fn withActionStart(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, channel: bool, context: anytype, comptime handoff: anytype) !void {
         const lane = self.bindTo(&binding.session);
-        if (lane.unit != null) {
+        if (lane.served()) {
             const watch = admission orelse return error.MissingLaunchAuthority;
             const event: Launch.Event = if (channel) .open else .submit;
             const launch = try lane.lockLaunch(binding, ticket orelse return error.MissingLaunchAuthority, event);
@@ -3104,63 +2673,7 @@ pub const Store = struct {
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        return self.queue().runSettled(surveyLanesHeld, self.bind(), .{ paused, capacity });
-    }
-
-    fn surveyLanesHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        var work = DispatchWork{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
-        for (lane.host.lanes()) |*each| work = work.merge(try dispatchWorkHeld(each, paused, capacity));
-        return work;
-    }
-
-    pub fn dispatchWorkHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        const self = lane.host;
-        defer lane.ready.arrive();
-        const survey = lane.survey;
-        const asked: @FieldType(Survey, "asked") = if (paused) .paused else .running;
-        lane.survey.kept = .none;
-        lane.survey.asked = asked;
-        lane.survey.capacity = capacity;
-        if (survey.answers(asked, capacity, self.isFenced())) |work| return work;
-        const entry = try enter(lane, .dispatchWork, .none);
-        defer entry.release();
-        var access: store_access.Access(.survey, error{}) = .open(&entry);
-        defer access.deinit();
-        const ready = &lane.ready;
-        var queued = catchUpReady(lane, &access, false, null);
-        defer queued.discard();
-        var oracle: readiness_domain.Oracle = .{};
-        defer if (@import("builtin").is_test) oracle.deinit();
-        if (@import("builtin").is_test) if (self.testing_oracles) {
-            oracle.queue(&access, self.servedSet(), paused, capacity, lane.home());
-            oracle.queueChecks(&access, &queued);
-        };
-        const work = entry.finish(Ordinary.none, concludeSurvey(lane, &access, &queued, &oracle, paused, capacity)) catch |err| {
-            ready.distrust();
-            return err;
-        };
-        if (@import("builtin").is_test) if (self.testing_oracles and ready.matchesSurvey())
-            oracle.expectWork(ready, work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| {
-                oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity);
-                std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
-            };
-        return work;
-    }
-
-    fn concludeSurvey(lane: *Lane, access: anytype, queued: *readiness_domain.Ready.Queued, oracle: *const readiness_domain.Oracle, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        const self = lane.host;
-        try store_access.runAs(access, error.TurnReadFailed);
-        if (@import("builtin").is_test) if (self.testing_oracles)
-            oracle.expectConsistent(queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        lane.destination().settle(queued, self.servedSet());
-        return model_admission_domain.dispatchWork(readyKept(lane, paused, capacity));
-    }
-
-    fn readyKept(lane: *Lane, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
-        const self = lane.host;
-        const ready = &lane.ready;
-        if (!ready.trusted()) return .unknown;
-        return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
+        return @import("testing_live.zig").dispatchWork(std.testing.allocator, self, paused, capacity);
     }
 
     fn catchUpReady(lane: *Lane, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) readiness_domain.Ready.Queued {
@@ -3172,22 +2685,7 @@ pub const Store = struct {
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
-        comptime std.debug.assert(@import("builtin").is_test);
-        const order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.core});
-        for (order.lanes[0..order.len]) |index| {
-            const lane = &self.lanes()[index];
-            if (try self.queue().run(nextCoreWorkHeld, lane, .{capacity})) |work| {
-                try self.markTurnServed(lane);
-                return work;
-            }
-        }
-        return null;
-    }
-
-    fn nextCoreWorkHeld(lane: *Lane, capacity: action_domain.Capacity) !?CoreWork {
-        const entry = try enter(lane, .nextCoreWork, .none);
-        defer entry.release();
-        return entry.finish(Ordinary.none, readPicked(&entry, capacity, .core));
+        return @import("testing_live.zig").nextCoreWork(std.testing.allocator, self, capacity);
     }
 
     fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime runner: tool_record.Runner) !PickWork(runner).Result {
@@ -3260,25 +2758,16 @@ pub const Store = struct {
         }, faults)).?;
     }
 
-    pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
-        return self.queue().write(findToolsHeld, self.bindTo(&binding.session), .{ binding, arena, words, refusal, faults });
+    pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !void {
+        try @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&binding.session), faults, .{ .find_tools = .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal } });
     }
 
-    fn findToolsHeld(lane: *Lane, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
-        return transition.apply(lane, @import("domain/find_tools.zig").FindTools, .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal }, faults);
-    }
-
-    pub fn settleSkillTool(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
-        return self.queue().write(settleSkillToolHeld, self.bindTo(&binding.session), .{ binding, allocator, captured, faults });
-    }
-
-    fn settleSkillToolHeld(lane: *Lane, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
-        return transition.apply(lane, skills_domain.SettleTool, .{ .binding = binding, .allocator = allocator, .captured = captured }, faults);
+    pub fn settleSkillTool(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !void {
+        try @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&binding.session), faults, .{ .settle_skill = .{ .binding = binding, .allocator = allocator, .captured = captured } });
     }
 
     pub fn stopAction(self: *Store, source: ActionAttemptBinding, target: u64, faults: Faults) !@import("domain/action_stop.zig").Outcome {
-        const result = try self.queue().write(stopActionHeld, self.bindTo(&source.session), .{ @as(@import("domain/action_stop.zig").Source, .{ .model = .{ .binding = source, .target = target } }), faults });
-        return result.model;
+        return @import("testing_live.zig").stopAction(std.testing.allocator, self.bindTo(&source.session), source, target, faults);
     }
 
     pub fn requestActionStop(self: *Store, request: *const @import("../command_input.zig").ActionStopCommand, faults: Faults) @import("domain/action_stop.zig").Reply {
@@ -3312,18 +2801,10 @@ pub const Store = struct {
 
     pub fn nextAction(self: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         if (runner != .bash and runner != .mcp and runner != .read_image and runner != .github_pr_watch and runner != .timer) @compileError("only Action runners can select Actions");
-        const request: TurnRequest = if (runner == .bash) .bash else .action;
-        const order = try self.queue().run(turnOrderHeld, self.bind(), .{request});
-        for (order.lanes[0..order.len]) |index| {
-            const lane = &self.lanes()[index];
-            if (try self.queue().run(nextActionHeld, lane, .{ runner, capacity })) |selected| {
-                try self.markTurnServed(lane);
-                return selected;
-            }
-        }
-        return null;
+        return @import("testing_live.zig").nextAction(std.testing.allocator, self, runner, capacity);
     }
-    fn nextActionHeld(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
+
+    pub fn nextActionHeld(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         const entry = try enter(lane, .nextAction, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, switch (runner) {
@@ -3332,11 +2813,8 @@ pub const Store = struct {
         });
     }
     pub fn resolveAction(self: *Store, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
-        return self.queue().write(resolveActionHeld, self.bindTo(&selected.session), .{ selected, code, text, faults });
-    }
-    fn resolveActionHeld(lane: *Lane, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
         if (text.len == 0) return error.InvalidActionResult;
-        return transition.apply(lane, action_domain.ResolveSelected, .{ .selected = selected, .code = code, .text = text }, faults);
+        return @import("testing_live.zig").coreWrite(std.testing.allocator, self.bindTo(&selected.session), faults, .{ .unavailable = .{ .selected = selected, .code = code, .text = text } });
     }
 
     pub fn recoverOneUncertainAction(self: *Store, active: ActiveOperationFilter) !bool {
@@ -3396,156 +2874,6 @@ pub const Store = struct {
 
     fn claimAppCallHeld(lane: *Lane, app_lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !transition.Routed(?app_call_steps.Claimed) {
         return transition.apply(lane, app_call_steps.ClaimNext, .{ .lane = app_lane, .served = served, .handle = handle, .clock = .{ .at = now_ms } }, faults);
-    }
-
-    pub fn tryAdmitNextModelRetry(
-        self: *Store,
-        active: ActiveOperationFilter,
-        faults: Faults,
-        scheduled: ?*?u64,
-    ) !?AttemptAdmission {
-        var out: [1]AttemptAdmission = undefined;
-        return if (try self.admitRetries(active, faults, scheduled, &out) == 0) null else out[0];
-    }
-
-    pub fn admitRetries(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
-        var batch: ModelAdmissions = .{ .out = out };
-        return self.admitRetryBatch(active, faults, scheduled, &batch);
-    }
-
-    const RetryRoute = struct {
-        base: usize = 0,
-        chosen: [transition.cohort_max]ready_set.DueRetry = undefined,
-        chosen_len: usize = 0,
-        routed: [transition.cohort_max]ready_set.DueRetry = undefined,
-        routed_len: usize = 0,
-    };
-
-    pub fn admitRetryBatch(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions) !usize {
-        comptime std.debug.assert(@import("builtin").is_test);
-        batch.len = 0;
-        var route: RetryRoute = .{};
-        var completion: Queue.Completion = .rejected;
-        errdefer if (completion == .rejected) {
-            batch.len = route.base;
-        };
-        if (batch.out.len == 0) return 0;
-        var pending: [transition.cohort_max]ready_set.DueRetry = undefined;
-        var pending_len: usize = 0;
-        var lane = self.bind();
-        var next_scheduled = scheduled;
-        while (true) {
-            route.base = batch.len;
-            completion = .rejected;
-            _ = try self.queue().writeWithCompletion(admitRetriesHeld, lane, .{ active, faults, next_scheduled, batch, &route }, &completion);
-            next_scheduled = null;
-            for (route.routed[0..route.routed_len]) |due| {
-                pending[pending_len] = due;
-                pending_len += 1;
-            }
-            if (pending_len == 0 or batch.len == batch.out.len) return batch.len;
-            const home = self.bindTo(&pending[0].session);
-            route.chosen_len = 0;
-            var kept: usize = 0;
-            for (pending[0..pending_len]) |due| {
-                if (route.chosen_len < batch.out.len - batch.len and self.bindTo(&due.session) == home) {
-                    route.chosen[route.chosen_len] = due;
-                    route.chosen_len += 1;
-                } else {
-                    pending[kept] = due;
-                    kept += 1;
-                }
-            }
-            pending_len = kept;
-            lane = home;
-        }
-    }
-
-    pub fn admitRetryPassForTesting(self: *Store, active: ActiveOperationFilter, out: []AttemptAdmission, routed: []ready_set.DueRetry) !struct { admitted: usize, routed: usize } {
-        comptime std.debug.assert(@import("builtin").is_test);
-        var batch: ModelAdmissions = .{ .out = out };
-        var route: RetryRoute = .{};
-        const admitted = try self.queue().write(admitRetriesHeld, self.bind(), .{ active, Faults{}, null, &batch, &route });
-        @memcpy(routed[0..route.routed_len], route.routed[0..route.routed_len]);
-        return .{ .admitted = admitted, .routed = route.routed_len };
-    }
-
-    fn admitRetriesHeld(lane: *Lane, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions, route: *RetryRoute) !usize {
-        batch.len = route.base;
-        route.routed_len = 0;
-        const entry = try enter(lane, .admitRetries, .none);
-        defer entry.release();
-        return entry.finish(Ordinary.none, admitRetriesPicked(&entry, active, faults, scheduled, batch, route));
-    }
-
-    fn admitRetriesPicked(entry: *const Entry, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions, route: *RetryRoute) !usize {
-        const store = entry.lane.host;
-        const T = model_admission_domain.AdmitRetry;
-        const Group = transition.Plan(T);
-        const now_ms = std.math.cast(u64, try readUnixMilliseconds(store.io)) orelse return error.IntegerOutOfRange;
-        var picked: [transition.cohort_max]ready_set.DueRetry = undefined;
-        const width = @min(batch.out.len - batch.len, picked.len);
-        if (width == 0) return batch.len;
-        const ready = &entry.lane.ready;
-        var chosen_len = route.chosen_len;
-        var next_scheduled = scheduled;
-        while (true) {
-            const cold = try mustSurvey(entry);
-            const sessions = if (chosen_len != 0) route.chosen[0..chosen_len] else if (!cold) ready: {
-                const admitted = readiness_domain.admitted(entry.lane.admissionGate());
-                if (next_scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-                break :ready ready.set.pickDueRetries(now_ms, admitted, .scheduled_and_running, active, picked[0..width]);
-            } else surveyed: {
-                var access: ReadAccess = .open(entry);
-                defer access.deinit();
-                const found = try model_admission_domain.surveyDueRetries(&access, active, now_ms, next_scheduled, picked[0..width]);
-                var kept: usize = 0;
-                for (found) |due| {
-                    if (entry.lane.homes(&due.session)) {
-                        picked[kept] = due;
-                        kept += 1;
-                    } else {
-                        route.routed[route.routed_len] = due;
-                        route.routed_len += 1;
-                    }
-                }
-                break :surveyed picked[0..kept];
-            };
-            chosen_len = 0;
-            next_scheduled = null;
-            if (sessions.len == 0) return batch.len;
-            var inputs: [transition.cohort_max]T.Input = undefined;
-            for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
-            var answers: [transition.cohort_max]Group.Answer = undefined;
-            const selected = try Group.run(entry, inputs[0..sessions.len], &answers, .{
-                .faults = faults,
-                .credit = width,
-                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
-            });
-            var failure: ?anyerror = null;
-            var left: [transition.cohort_max]change_ring.Id = undefined;
-            var left_len: usize = 0;
-            for (selected.slice()) |index| {
-                const session = inputs[index].session;
-                if (entry.lane.retryAnswer(session, answers[index].verdict)) |answer| switch (answer) {
-                    .admitted => |admission| batch.add(watchedFrom(entry.lane, admission).?),
-                    .none => {},
-                    .left => {
-                        left[left_len] = session;
-                        left_len += 1;
-                    },
-                } else |err| if (failure == null) {
-                    failure = err;
-                }
-            }
-            if (failure) |err| return err;
-            if (left_len == 0) return batch.len;
-            if (cold) {
-                try refreshSelection(entry);
-                for (left[0..left_len]) |session| entry.lane.leaveOut(session);
-            }
-            if (batch.len != route.base or !entry.lane.current()) return batch.len;
-        }
     }
 
     pub fn readRequestPage(self: *Store, page: *RequestPage) !void {
@@ -3670,7 +2998,7 @@ pub const Store = struct {
         comptime handoff: anytype,
     ) !void {
         const lane = self.bindTo(&binding.session);
-        if (lane.unit != null) {
+        if (lane.served()) {
             const launch = try lane.lockLaunch(binding, ticket, .submit);
             defer lane.inbox.mutex.unlock(self.io);
             const original = watch orelse return error.MissingLaunchAuthority;
@@ -3721,7 +3049,7 @@ pub const Store = struct {
 
     pub fn durableTicketFor(self: *Store, session: *const change_ring.Id, timed: bool) error{StoreFenced}!Ticket {
         const lane = self.bindTo(session);
-        if (lane.unit != null) {
+        if (lane.served()) {
             if (!Lane.allowed(lane) or self.isFenced()) return error.StoreFenced;
             return requestTicket(lane, true) orelse error.StoreFenced;
         }
@@ -3891,7 +3219,7 @@ pub const Store = struct {
         faults: Faults,
         bash: ?action_domain.BashReservation = null,
 
-        pub fn resolve(item: *const SettleItem, lane: *Lane, answer: BashAdmissions.Answer, ticket: ?Ticket) BashAdmissions.Answer {
+        pub fn resolve(item: *const SettleItem, lane: *Lane, answer: BashAnswer, ticket: ?Ticket) BashAnswer {
             const admitted = answer catch |err| {
                 if (err == error.SupersededByControl) lane.finishAttempt(.of(item.binding), null);
                 return err;
@@ -3912,7 +3240,7 @@ pub const Store = struct {
             slot.run.finishUnit();
         }
 
-        pub fn answer(slot: *const OutputUnit, lane: *Lane) BashAdmissions.Answer {
+        pub fn answer(slot: *const OutputUnit, lane: *Lane) BashAnswer {
             const saved = try slot.run.answer;
             return if (lane.engine.batches()) saved else actionWatchedFrom(lane, saved);
         }
@@ -4831,6 +4159,7 @@ pub const Lane = struct {
         const inbox = &lane.inbox;
         inbox.mutex.lockUncancelable(lane.host.io);
         defer inbox.mutex.unlock(lane.host.io);
+        if (@import("builtin").is_test and lane.testing_driven and inbox.owner != std.Thread.getCurrentId()) return false;
         return inbox.wake != null and !inbox.stopping and !lane.host.isFenced();
     }
 
@@ -5194,9 +4523,18 @@ pub const Lane = struct {
     }
 
     pub fn offer(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
-        if (@import("builtin").is_test and dispatch == .direct and !lane.host.queue().groupedForTesting() and try lane.serveForTesting(client, session)) return true;
+        if (@import("builtin").is_test and dispatch == .direct) {
+            if (!lane.host.queue().groupedForTesting() and try lane.serveForTesting(client, session)) return true;
+            return lane.queueForTesting(client, session);
+        }
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         try client.wait(lane.host.io);
+        return true;
+    }
+
+    fn queueForTesting(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
+        if (!try @import("testing_live.zig").enqueue(std.testing.io, lane, client, session)) return false;
+        try client.wait(std.testing.io);
         return true;
     }
 
@@ -5204,6 +4542,11 @@ pub const Lane = struct {
         if (!try @import("testing_live.zig").serve(std.testing.allocator, lane, client, session)) return false;
         try client.wait(lane.host.io);
         return true;
+    }
+
+    fn served(lane: *Lane) bool {
+        if (@import("builtin").is_test and yieldedForTesting(lane)) return false;
+        return lane.unit != null;
     }
 
     pub fn detachedForTesting(lane: *Lane) bool {
@@ -5248,13 +4591,21 @@ pub const Lane = struct {
     }
 
     pub fn attach(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender) void {
+        while (!lane.attachFree(phase, wake, false)) {
+            if (@import("builtin").is_test and yieldedForTesting(lane)) continue;
+            unreachable;
+        }
+    }
+
+    fn attachFree(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender, testing_driven: bool) bool {
         const inbox = &lane.inbox;
         const queue = lane.host.queue();
         queue.hold();
         defer queue.release();
         inbox.mutex.lockUncancelable(lane.host.io);
         defer inbox.mutex.unlock(lane.host.io);
-        std.debug.assert(lane.unit == null and phase.* == .idle);
+        if (lane.unit != null) return false;
+        std.debug.assert(phase.* == .idle);
         if (lane.engine == .mysql) lane.engine.mysql.state.independent = lane.host.launchGate();
         lane.unit = phase;
         lane.ready.orderAdmissions(&inbox.recovery);
@@ -5262,18 +4613,29 @@ pub const Lane = struct {
         inbox.owner = std.Thread.getCurrentId();
         inbox.wake = wake;
         inbox.stopping = false;
+        if (@import("builtin").is_test) lane.testing_driven = testing_driven;
+        return true;
     }
 
-    pub fn attachForTesting(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) void {
+    pub fn attachForTesting(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) bool {
         const noticed = lane.mail_notice.load(.acquire);
-        unit.attach(wake);
+        if (!lane.attachFree(&unit.phase, wake, true)) return false;
         lane.mail_notice.store(noticed, .release);
-        lane.testing_driven = true;
+        return true;
+    }
+
+    pub fn awaitUngroupedForTesting(lane: *Lane) void {
+        if (!lane.host.queue().groupedForTesting()) lane.awaitAnswers();
+    }
+
+    pub fn currentForTesting(lane: *Lane) bool {
+        lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);
+        return lane.current();
     }
 
     pub fn detach(lane: *Lane) void {
         const inbox = &lane.inbox;
-        lane.awaitAnswers();
+        if (@import("builtin").is_test) lane.awaitUngroupedForTesting() else lane.awaitAnswers();
         const queue = lane.host.queue();
         queue.hold();
         defer queue.release();
@@ -5358,6 +4720,28 @@ pub const Lane = struct {
         if (!lane.ready.trusted()) return error.OutOfMemory;
     }
 
+    pub fn surveyedWork(lane: *Lane, paused: bool, capacity: action_domain.Capacity) DispatchWork {
+        if (!lane.ready.trusted()) return model_admission_domain.dispatchWork(.unknown);
+        return model_admission_domain.dispatchWork(lane.ready.answers(lane.admissionGate(), paused, capacity).kept());
+    }
+
+    pub fn checkSurveyForTesting(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        if (!lane.host.testing_oracles or !lane.ready.matchesSurvey()) return;
+        const entry = try enterFixture(lane, .none);
+        defer entry.release();
+        var access: store_access.Access(.survey, error{}) = .open(&entry);
+        defer access.deinit();
+        var oracle: readiness_domain.Oracle = .{};
+        defer oracle.deinit();
+        oracle.queue(&access, lane.host.servedSet(), paused, capacity, lane.home());
+        try entry.finish(error{}, access.run());
+        oracle.expectWork(&lane.ready, lane.surveyedWork(paused, capacity), lane.admissionGate(), capacity) catch |err| {
+            oracle.report(&lane.ready, lane.admissionGate(), capacity);
+            std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+        };
+    }
+
     pub fn parkTranscript(lane: *Lane, entry: *ready_set.Parked, caller: *const action_domain.CoreActionInput) void {
         std.debug.assert(lane.available() and lane.homes(&caller.binding.session));
         lane.ready.park(entry, caller.binding.session);
@@ -5374,7 +4758,7 @@ pub const Lane = struct {
         return lane.ready.current(lane.recorded);
     }
 
-    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone, left } {
+    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAnswer) !void {
         switch (answer.verdict) {
             .deferred => unreachable,
             .committed => |launch| result.* = launch.admit(input, out) catch |err| {
@@ -5382,15 +4766,9 @@ pub const Lane = struct {
                 return err;
             },
             .declined => {},
-            .gone => {
-                if (lane.unit != null) lane.readAgainOrLeaveOut(.bash, input.session, "AdmitBash");
-                return .gone;
-            },
-            .failed => |err| {
-                return if (lane.leaveOutFailed(input.session, err, "AdmitBash")) .left else err;
-            },
+            .gone => lane.readAgainOrLeaveOut(.bash, input.session, "AdmitBash"),
+            .failed => |err| if (!lane.leaveOutFailed(input.session, err, "AdmitBash")) return err,
         }
-        return .current;
     }
 
     pub fn canStartBash(lane: *const Lane, capacity: action_domain.Capacity) bool {
@@ -5412,7 +4790,6 @@ pub const Lane = struct {
     pub fn reclaim(lane: *Lane) !?Mysql.Proof {
         const proof = try lane.engine.mysql.stepRecovery(lane, lane.stopping()) orelse return null;
         if (proof == .saved) {
-            lane.survey.kept = .none;
             if (@import("builtin").is_test) lane.hand_edits.left(lane.engine.totalChanges());
         }
         return proof;
@@ -5443,14 +4820,10 @@ pub const Lane = struct {
         return lane.host.lossOf().redo.stateFor(RecoveryGate.bit(lane.index)) == .recovering;
     }
 
-    pub fn eligible(lane: *const Lane, request: Store.TurnRequest) bool {
+    pub fn eligible(lane: *Lane, request: model_admission_domain.ModelAdmissionKind) bool {
         if (!lane.ready.trusted() or !lane.current()) return true;
-        return switch (request) {
-            .model => lane.ready.modelsReady() != 0,
-            .bash => lane.ready.actionsReady(.bash) != 0,
-            .core, .action => lane.ready.coreWorkReady(),
-            .retry => true,
-        };
+        var one: [1]ready_set.Pick = undefined;
+        return lane.ready.oldestModels(lane.admissionGate(), request, &one).len != 0;
     }
 
     pub fn requestStarting(lane: *Lane, start: ?historical_domain.RequestStart) ?model_admission_domain.AdmitModel.Starting {
@@ -5515,7 +4888,6 @@ pub const Lane = struct {
     }
 
     pub fn leaveOut(lane: *Lane, session: change_ring.Id) void {
-        lane.survey.kept = .none;
         lane.ready.leaveOut(session);
     }
 
@@ -5537,15 +4909,8 @@ pub const Lane = struct {
         }
     }
 
-    pub fn oldestAdmissionPicks(lane: *Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, picks: []ready_set.Pick) []ready_set.Pick {
-        const run = lane.ready.oldestModels(lane.admissionGate(), kind, picks);
-        var count: usize = 0;
-        for (run) |pick| {
-            if (skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
-            picks[count] = pick;
-            count += 1;
-        }
-        return picks[0..count];
+    pub fn oldestAdmissionPicks(lane: *Lane, kind: ModelAdmissionKind, picks: []ready_set.Pick) []ready_set.Pick {
+        return lane.ready.oldestModels(lane.admissionGate(), kind, picks);
     }
 
     pub fn homes(lane: *const Lane, ref: *const change_ring.Id) bool {
@@ -6220,7 +5585,6 @@ pub const Entry = struct {
             self.lane.staged += 1;
             self.lane.outbox.stage(&self.lane.shard.touched, self.lane.staged);
             if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
-            self.lane.survey.kept = if (self.lane.survey.kept == .fresh) .ready else .none;
             if (!self.lane.ready.acceptLocal(&self.lane.shard.touched)) self.lane.ready.hold();
             if (write_batch.confirmed(self.lane.shard.batch) and (self.lane.unit == null or self.lane.shard.batch != .saved)) self.lane.publish();
         }
@@ -6638,7 +6002,6 @@ pub const GroupCommit = struct {
         closing.survey.complete(closing.executor.failure != null, @as(?*store_access.Unfollowed, null));
         if (closing.executor.failure) |err| return err;
         if (@import("builtin").is_test and lane.unit != null) lane.hand_edits.left(lane.engine.totalChanges());
-        if (lane.survey.kept == .fresh) lane.survey.kept = .ready;
     }
 };
 
@@ -6686,7 +6049,6 @@ pub const SurveyPass = struct {
         };
         if (!surveyed and follow == null) return;
         pass.carried = .carried;
-        kept.kept = .none;
         lane.engine.markTail();
         if (follow) |after| after.queue(&pass.reads);
         const ready = &lane.ready;
@@ -6723,24 +6085,13 @@ pub const SurveyPass = struct {
         if (@import("builtin").is_test) if (pass.oracle_fits_tail)
             pass.oracle.expectConsistent(&pass.queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
         if (ready.trusted()) pass.lane.destination().settle(&pass.queued, self.servedSet());
-        const answered = Store.readyKept(pass.lane, kept.asked == .paused, kept.capacity);
-        if (pass.oracle_fits_tail and ready.trusted()) {
-            if (@import("builtin").is_test)
-                pass.oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| {
-                    pass.oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity);
-                    std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
-                };
-        }
-        if (!ready.trusted()) return;
-        const found = model_admission_domain.dispatchWork(answered);
-        kept.core = found.core;
-        kept.mcp = found.mcp;
-        kept.bash = found.bash;
-        kept.message = found.message;
-        kept.tool_continuation = found.tool_continuation;
-        kept.retry = found.retry;
-        kept.retry_waiting = found.retry_waiting;
-        kept.kept = .fresh;
+        if (@import("builtin").is_test) if (pass.oracle_fits_tail and ready.trusted()) {
+            const gate = pass.lane.admissionGate();
+            pass.oracle.expectWork(ready, pass.lane.surveyedWork(kept.asked == .paused, kept.capacity), gate, kept.capacity) catch |err| {
+                pass.oracle.report(ready, gate, kept.capacity);
+                std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+            };
+        };
     }
 
     pub fn deinit(pass: *SurveyPass) void {
@@ -6910,24 +6261,9 @@ const HostValues = struct {
     app_call_waits: std.atomic.Value(u64) = .init(1),
 };
 
-const Survey = packed struct(u16) {
-    asked: enum(u2) { never, running, paused } = .never,
-    kept: enum(u2) { none, fresh, ready } = .none,
-    core: bool = false,
-    mcp: bool = false,
-    bash: bool = false,
-    message: bool = false,
-    tool_continuation: bool = false,
-    retry: bool = false,
-    retry_waiting: bool = false,
+const Survey = struct {
+    asked: enum { never, running, paused } = .never,
     capacity: action_domain.Capacity = .{ .free_credit = .none, .mcp_open = false },
-    _: u1 = 0,
-
-    fn answers(survey: Survey, asked: @FieldType(Survey, "asked"), capacity: action_domain.Capacity, fenced: bool) ?DispatchWork {
-        if (survey.kept != .ready or survey.asked != asked or fenced) return null;
-        if (!std.meta.eql(survey.capacity.workInput(), capacity.workInput())) return null;
-        return .{ .core = survey.core, .mcp = survey.mcp, .bash = survey.bash, .message = survey.message, .tool_continuation = survey.tool_continuation, .retry = survey.retry, .retry_waiting = survey.retry_waiting };
-    }
 };
 
 test "damaged content distinguishes missing stored bytes from engine failures" {
@@ -7276,22 +6612,6 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
     }
 }
 
-const TurnWant = struct {
-    model: bool,
-    bash: bool,
-    core: bool,
-    action: bool,
-    retry: bool,
-
-    fn expect(want: TurnWant, lane: *const Lane) !void {
-        try std.testing.expectEqual(want.model, lane.eligible(.model));
-        try std.testing.expectEqual(want.bash, lane.eligible(.bash));
-        try std.testing.expectEqual(want.core, lane.eligible(.core));
-        try std.testing.expectEqual(want.action, lane.eligible(.action));
-        try std.testing.expectEqual(want.retry, lane.eligible(.retry));
-    }
-};
-
 fn turnRow(kind: ?ready_set.Lane) ready_set.Readiness {
     var actions: std.enums.EnumArray(ready_set.Lane, ?ready_set.Action) = .initFill(null);
     if (kind) |lane| actions.set(lane, .{ .key = 1, .gone = false });
@@ -7326,26 +6646,23 @@ test "L1 S7f a command lookup goes to the lane that homes its creation: the key 
     try std.testing.expect(routes_differ);
 }
 
-test "L1 W2a eligible answers each request from a trusted and current lane's ready set" {
+test "L1 W2a eligible answers from a trusted and current lane's ready set" {
     var storage: Store = undefined;
     try storage.initKindForTesting(std.testing.io, .sqlite);
     defer storage.deinitKindForTesting();
+    storage.servedSet().* = provider_route.builtIns(.endpoint);
     const lane = storage.bind();
     const session: change_ring.Id = "w2aone".*;
-    const cases = [_]struct { row: ?ready_set.Readiness, want: TurnWant }{
-        .{ .row = null, .want = .{ .model = false, .bash = false, .core = false, .action = false, .retry = true } },
-        .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .model = true, .bash = false, .core = false, .action = false, .retry = true } },
-        .{ .row = turnRow(.bash), .want = .{ .model = false, .bash = true, .core = false, .action = false, .retry = true } },
-        .{ .row = turnRow(.core), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = turnRow(.local), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = turnRow(.mcp), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = .{ .provider = 0, .declined = 1 }, .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
+    const cases = [_]struct { row: ?ready_set.Readiness, message: bool }{
+        .{ .row = null, .message = false },
+        .{ .row = .{ .provider = 0, .message = 1 }, .message = true },
+        .{ .row = turnRow(.bash), .message = false },
     };
     for (cases) |case| {
         lane.ready.through = lane.recorded;
         defer lane.ready.deinit();
         if (case.row) |row| try lane.ready.set.apply(std.testing.allocator, session, row);
-        try case.want.expect(lane);
+        try std.testing.expectEqual(case.message, lane.eligible(.message));
     }
 }
 
@@ -7356,15 +6673,14 @@ test "L1 W2a an untrusted or stale lane is eligible for every request" {
     const lane = storage.bind();
     defer lane.ready.deinit();
     const session: change_ring.Id = "w2atwo".*;
-    const all: TurnWant = .{ .model = true, .bash = true, .core = true, .action = true, .retry = true };
     try lane.ready.set.apply(std.testing.allocator, session, turnRow(.bash));
-    try all.expect(lane);
+    for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |kind| try std.testing.expect(lane.eligible(kind));
     lane.ready.through = lane.recorded;
     lane.ready.held = true;
-    try all.expect(lane);
+    for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |kind| try std.testing.expect(lane.eligible(kind));
     lane.ready.held = false;
     lane.ready.through = lane.recorded + 1;
-    try all.expect(lane);
+    for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |kind| try std.testing.expect(lane.eligible(kind));
 }
 
 test "L1 W2a at one lane turnLane is always the bound lane whatever the ready sets hold" {
@@ -7378,7 +6694,7 @@ test "L1 W2a at one lane turnLane is always the bound lane whatever the ready se
         lane.ready.through = lane.recorded;
         defer lane.ready.deinit();
         if (row) |ready| try lane.ready.set.apply(std.testing.allocator, session, ready);
-        for (std.enums.values(Store.TurnRequest)) |request| {
+        for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |request| {
             try std.testing.expectEqual(lane, storage.turnLane(request));
             storage.turnServed(lane);
         }
@@ -7458,33 +6774,6 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     try std.testing.expectEqualStrings("second", &second.shard.touched.listed()[0].session);
     b.announce();
     try std.testing.expectEqual(1, notice.calls);
-}
-
-test "a kept survey answers dispatch again only when it is ready, was asked the same way with the same work capacity, and the Store is not fenced" {
-    const one: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
-    const kept: Survey = .{ .asked = .running, .kept = .ready, .core = true, .retry_waiting = true, .capacity = one };
-    const work: DispatchWork = .{ .core = true, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = true };
-    var fresh = kept;
-    fresh.kept = .fresh;
-    var unkept = kept;
-    unkept.kept = .none;
-    var never = kept;
-    never.asked = .never;
-    var broke = kept;
-    broke.capacity = .{ .free_credit = .none, .mcp_open = true };
-    const Row = struct { survey: Survey, asked: @FieldType(Survey, "asked") = .running, capacity: action_domain.Capacity = one, fenced: bool = false, want: ?DispatchWork };
-    for ([_]Row{
-        .{ .survey = kept, .want = work },
-        .{ .survey = broke, .capacity = .{ .free_credit = .none, .mcp_open = false, .bash_open = false }, .want = work },
-        .{ .survey = kept, .capacity = .{ .free_credit = .multiple, .mcp_open = true }, .want = null },
-        .{ .survey = kept, .capacity = .{ .free_credit = .one, .mcp_open = false }, .want = null },
-        .{ .survey = kept, .capacity = .{ .free_credit = .one, .mcp_open = true, .bash_open = false }, .want = null },
-        .{ .survey = kept, .asked = .paused, .want = null },
-        .{ .survey = kept, .fenced = true, .want = null },
-        .{ .survey = fresh, .want = null },
-        .{ .survey = unkept, .want = null },
-        .{ .survey = never, .want = null },
-    }) |row| try std.testing.expectEqual(row.want, row.survey.answers(row.asked, row.capacity, row.fenced));
 }
 
 const Admitted = struct {

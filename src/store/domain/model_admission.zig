@@ -288,15 +288,6 @@ pub const Probe = if (@import("builtin").is_test) struct {
 
 const open_retry_sql = "o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o"));
 
-pub const retry_admission_page_rows: usize = 101;
-const retry_admission_select_text = std.fmt.comptimePrint(
-    "SELECT o.operation_id,o.retry_due_at_ms,@bytes(o.session_ref) AS session " ++
-        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE " ++ open_retry_sql ++ " " ++
-        "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
-        " ORDER BY o.operation_id LIMIT {d}",
-    .{retry_admission_page_rows},
-);
 pub const DispatchPermit = attempt.DispatchPermit;
 
 pub const Admissions = struct {
@@ -1310,36 +1301,21 @@ pub const AdmissionPreparation = struct {
         self.chosen = null;
     }
 
-    pub fn deferPick(self: *AdmissionPreparation, member: *AdmitModel.Input, answer: *const AdmitModel.Group.Answer, entry: ?*const store_core.Entry) !?AdmitModel.Pass {
+    pub fn deferPick(self: *AdmissionPreparation, member: *AdmitModel.Input, answer: *const AdmitModel.Group.Answer) !void {
         if (self.target) |target| if (!std.mem.eql(u8, &target, &member.session)) self.deinit();
         switch (answer.verdict.deferred) {
             .pressure => |candidate| self.capture(member.kind, candidate),
             .floor => |key| {
-                const operation = key.operation;
-                self.floor_operation = operation;
+                self.floor_operation = key.operation;
                 self.floor_revision = key.revision;
                 self.floor_session = member.session;
-                if (entry) |e| {
-                    member.floor = try AdmitModel.chooseFloor(e, operation, self);
-                    return null;
-                }
-                try self.prepareFloor(operation);
+                try self.prepareFloor(key.operation);
             },
-            .measure => |key| if (entry) |e| {
-                self.measurement = try key.read(e);
-                member.measurement = &self.measurement.?;
-                return null;
-            } else {
-                self.measuring = key;
-            },
-            .offer => |offered| {
-                if (entry != null) return .{ .next = .{ .freeze = .{ .session = member.session, .offered = offered } } };
-                self.freezing = offered;
-            },
+            .measure => |key| self.measuring = key,
+            .offer => |offered| self.freezing = offered,
         }
         self.target = member.session;
         self.kind = member.kind;
-        return .{ .done = 0 };
     }
 
     pub const Query = struct {
@@ -2061,22 +2037,6 @@ fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_acces
     return .{ .binding = .{ .session = session, .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
 
-const SurveyKey = struct { session: Bounded(change_ring.id_bytes) };
-
-fn SurveyRead(comptime sql: []const u8) type {
-    return rsql.Read(.{
-        .loop_debt = true,
-        .sql = sql,
-        .Args = struct {},
-        .Row = SurveyKey,
-        .cardinality = .optional,
-    });
-}
-
-const message_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCandidateSql(runnable_eligibility_sql, ""));
-const open_turn_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCandidateSql(open_turn_takes_input_sql, ""));
-pub const continuation_key = SurveyRead("SELECT active.session_ref AS session" ++ continuation_candidates);
-
 pub const AdmitModel = struct {
     const Self = @This();
     pub const Group = transition.Plan(Self);
@@ -2142,9 +2102,9 @@ pub const AdmitModel = struct {
         offer: tool_offer.Stored = .{},
         starting: ?*Starting = null,
 
-        pub fn cohort(lane: *store_core.Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, preparation: ?*const AdmissionPreparation, starting: ?*Starting, picks: []ready_set.Pick, inputs: []Input, contexts: []Context) []Input {
-            const run = lane.oldestAdmissionPicks(kind, skip, picks);
-            for (run, 0..) |pick, i| inputs[i] = input(lane, kind, pick.session, i, if (i == 0 and skip == null) preparation else null, &contexts[i]);
+        pub fn cohort(lane: *store_core.Lane, kind: ModelAdmissionKind, preparation: ?*const AdmissionPreparation, starting: ?*Starting, picks: []ready_set.Pick, inputs: []Input, contexts: []Context) []Input {
+            const run = lane.oldestAdmissionPicks(kind, picks);
+            for (run, 0..) |pick, i| inputs[i] = input(lane, kind, pick.session, i, if (i == 0) preparation else null, &contexts[i]);
             if (run.len != 0) {
                 inputs[0].starting = starting;
                 if (inputs[0].preparation) |prep| if (prep.target) |target| {
@@ -2170,23 +2130,14 @@ pub const AdmitModel = struct {
             };
         }
 
-        pub fn gather(lane: *store_core.Lane, inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
+        pub fn gather(lane: *store_core.Lane, inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *?change_ring.Id) !usize {
             var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
                 .failed => |err| {
-                    if (lane.leaveOutFailed(inputs[i].session, err, "AdmitModel")) {
-                        stale.damaged[stale.damaged_len] = inputs[i].session;
-                        stale.damaged_len += 1;
-                    } else if (failure == null) {
-                        failure = err;
-                    }
+                    if (!lane.leaveOutFailed(inputs[i].session, err, "AdmitModel") and failure == null) failure = err;
                 },
-                .gone, .declined => {
-                    stale.sessions[stale.len] = inputs[i].session;
-                    if (answers[i].verdict == .declined) stale.stopped.set(stale.len);
-                    stale.len += 1;
-                },
+                .gone, .declined => stale.* = stale.* orelse inputs[i].session,
                 .deferred => {},
             };
             if (failure) |err| return err;
@@ -2433,49 +2384,6 @@ pub const AdmitModel = struct {
         if (answer) |saved| saved.verdict.committed.request_started = started;
     }
 
-    pub fn survey(entry: *const store_core.Entry, kind: ModelAdmissionKind) !?change_ring.Id {
-        var reader = store_access.Access(.read, error{}).open(entry);
-        defer reader.deinit();
-        var key: ?SurveyKey = null;
-        switch (kind) {
-            .message => reader.read(message_key, .{}, &key),
-            .open_turn_message => reader.read(open_turn_key, .{}, &key),
-            .tool_continuation => reader.read(continuation_key, .{}, &key),
-        }
-        try store_access.runAs(&reader, error.RunnableSelectionFailed);
-        const found = key orelse return null;
-        if (found.session.len != change_ring.id_bytes) return error.CorruptStore;
-        return found.session.bytes;
-    }
-
-    fn chooseFloor(entry: *const store_core.Entry, operation: u64, slot: *AdmissionPreparation) !ChosenFloor {
-        const search = entry.lane.reportScratch(history_floor_domain.FloorSearch);
-        search.* = .{ .operation = operation, .prepared = if (slot.floor) |mapped| if (mapped.value.ready) &mapped.value.prepared.? else null else null };
-        var reader = store_access.Access(.read, error{}).open(entry);
-        defer reader.deinit();
-        search.start(&reader);
-        try store_access.runAs(&reader, error.CorruptStore);
-        while (try search.next(&reader)) try store_access.runAs(&reader, error.CorruptStore);
-        const room = search.room() orelse return error.CorruptStore;
-        var dropped: history_floor_domain.DroppedEntries = .{};
-        dropped.queue(&reader, operation, room);
-        try store_access.runAs(&reader, error.CorruptStore);
-        return .{ .operation = operation, .choice = room.choice, .dropped = dropped.dropped() };
-    }
-
-    pub const Work = union(enum) {
-        select: struct { target: ?change_ring.Id = null, skip: ?change_ring.Id = null, offer: tool_offer.Stored = .{} },
-        freeze: struct { session: change_ring.Id, offered: tool_offer.Offered },
-    };
-    pub const Pass = union(enum) { done: usize, next: Work };
-
-    pub const FreezeOffer = struct {
-        pub fn run(entry: *const store_core.Entry, offered: tool_offer.Offered, faults: Faults) !tool_offer.Stored {
-            var task: InsertOffer = .{ .input = InsertOffer.inputFor(entry.lane, offered) };
-            return transition.run(entry, InsertOffer, &task, faults);
-        }
-    };
-
     pub const InsertOffer = struct {
         pub const pass: transition.Pass = .wide;
         pub const rounds = transition.rounds(.{ .project = .{.always}, .lookup = .{.always}, .claim = .{.branch} });
@@ -2524,37 +2432,6 @@ pub const AdmitModel = struct {
             return .{ .key = plan.input.offered.key(), .set = plan.set };
         }
     };
-
-    pub const Stale = struct {
-        sessions: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
-        stopped: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty,
-        len: usize = 0,
-        damaged: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
-        damaged_len: usize = 0,
-    };
-
-    pub fn admit(entry: *const store_core.Entry, inputs: []Input, slot: *AdmissionPreparation, faults: Faults, batch: *Admissions, stale: *Stale) !Pass {
-        var answers: [rsql.HeadsRead.capacity]Group.Answer = undefined;
-        var options = Input.options(inputs, faults);
-        const oldest = &inputs[0];
-        while (true) {
-            const selected = try Group.run(entry, inputs, &answers, options);
-            options.cap = 1;
-            if (options.stop_on_first_deferred and answers[0].verdict == .deferred) {
-                const deferred = slot.deferPick(oldest, &answers[0], entry) catch |err| {
-                    if (!store_core.sessionDamaged(store_core.Ordinary.none, err)) return err;
-                    entry.lane.dropDamaged(oldest.session, err, "AdmitModel");
-                    stale.damaged[0] = oldest.session;
-                    stale.damaged_len = 1;
-                    slot.deinit();
-                    return .{ .done = 0 };
-                };
-                if (deferred) |pass| return pass;
-                continue;
-            }
-            return .{ .done = try Input.gather(entry.lane, inputs, &answers, selected, batch, stale) };
-        }
-    }
 };
 
 pub const DispatchWork = struct {
@@ -2620,76 +2497,6 @@ pub fn dispatchWork(kept: Kept) DispatchWork {
         .retry = kept.retry,
         .retry_waiting = kept.retry and kept.retry_waiting,
     };
-}
-
-const due_retries = rsql.Read(.{
-    .loop_debt = true,
-    .sql = retry_admission_select_text,
-    .Args = struct { now_ms: u64, after: u64 },
-    .Row = struct { operation_id: rsql.Positive, retry_due_at_ms: u64, session: change_ring.Id },
-    .cardinality = .each,
-});
-
-const next_scheduled_retry = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
-        "JOIN session_state state ON state.session_ref=s.session_ref WHERE " ++ open_retry_sql ++ " " ++
-        "AND o.retry_due_at_ms>?1 AND " ++ admitsSql("o.session_ref", "s.provider") ++
-        " ORDER BY o.retry_due_at_ms LIMIT 1",
-    .Args = struct { now_ms: u64 },
-    .Row = struct { retry_due_at_ms: u64 },
-    .cardinality = .optional,
-});
-
-pub const retry_admission_select_sql = due_retries.sql;
-
-const RetrySurvey = struct {
-    active: ActiveOperationFilter,
-    now_ms: u64,
-    found: []ready_set.DueRetry,
-    count: usize = 0,
-    scanned: u64 = 0,
-    page_rows: u64 = 0,
-    after: u64 = 0,
-    corrupt: bool = false,
-
-    pub fn visit(survey: *RetrySurvey, row: *const due_retries.Row) bool {
-        if (row.retry_due_at_ms > survey.now_ms) {
-            survey.corrupt = true;
-            return false;
-        }
-        survey.scanned += 1;
-        survey.page_rows += 1;
-        survey.after = row.operation_id.get();
-        if (survey.active.contains(row.operation_id.get())) return true;
-        survey.found[survey.count] = .{ .session = row.session, .operation = row.operation_id.get() };
-        survey.count += 1;
-        return survey.count < survey.found.len;
-    }
-
-    const Next = enum { page, done };
-
-    fn next(survey: *const RetrySurvey, limit: u64) error{CorruptStore}!Next {
-        if (survey.corrupt) return error.CorruptStore;
-        if (survey.count == survey.found.len) return .done;
-        if (survey.scanned < limit and survey.page_rows >= retry_admission_page_rows) return .page;
-        return .done;
-    }
-};
-
-pub fn surveyDueRetries(a: anytype, active: ActiveOperationFilter, now_ms: u64, scheduled: ?*?u64, into: []ready_set.DueRetry) ![]ready_set.DueRetry {
-    const limit = try std.math.add(u64, active.maximum_exclusions, into.len);
-    var survey: RetrySurvey = .{ .active = active, .now_ms = now_ms, .found = into };
-    var next_scheduled: next_scheduled_retry.Result = null;
-    if (scheduled != null) a.read(next_scheduled_retry, .{ .now_ms = now_ms }, &next_scheduled);
-    while (true) {
-        survey.page_rows = 0;
-        a.readEach(due_retries, .{ .now_ms = now_ms, .after = survey.after }, limit - survey.scanned, &survey);
-        try store_access.runAs(a, error.RetrySelectionFailed);
-        if (try survey.next(limit) == .done) break;
-    }
-    if (scheduled) |out| out.* = if (next_scheduled) |row| row.retry_due_at_ms else null;
-    return into[0..survey.count];
 }
 
 pub const AdmitRetry = struct {
@@ -2937,28 +2744,6 @@ test "CompactionRead advance at the bytes stage finishes with the uncovered byte
     try read.advance(null);
     try std.testing.expectEqual(@as(@TypeOf(read.stage), .done), read.stage);
     try std.testing.expectEqual(@as(u64, 42), read.facts.uncovered_bytes);
-}
-
-test "a retry survey refuses a corrupt row, stops once it found enough, and pages on only while a full page left budget to scan" {
-    const full = retry_admission_page_rows;
-    const Case = struct { corrupt: bool = false, found: usize = 0, scanned: u64, page_rows: u64, limit: u64, want: ?RetrySurvey.Next };
-    var into: [2]ready_set.DueRetry = undefined;
-    for ([_]Case{
-        .{ .corrupt = true, .scanned = 0, .page_rows = full, .limit = 300, .want = null },
-        .{ .corrupt = true, .found = 2, .scanned = 2, .page_rows = 2, .limit = 300, .want = null },
-        .{ .found = 2, .scanned = full, .page_rows = full, .limit = 300, .want = .done },
-        .{ .found = 1, .scanned = full, .page_rows = full, .limit = 300, .want = .page },
-        .{ .found = 1, .scanned = 1, .page_rows = 1, .limit = 300, .want = .done },
-        .{ .scanned = full, .page_rows = full, .limit = 300, .want = .page },
-        .{ .scanned = 2 * full, .page_rows = full, .limit = 2 * full + 1, .want = .page },
-        .{ .scanned = 2 * full, .page_rows = full, .limit = 2 * full, .want = .done },
-        .{ .scanned = full - 1, .page_rows = full - 1, .limit = 300, .want = .done },
-        .{ .scanned = 0, .page_rows = 0, .limit = 300, .want = .done },
-    }) |case| {
-        const survey: RetrySurvey = .{ .active = undefined, .now_ms = 0, .found = &into, .count = case.found, .scanned = case.scanned, .page_rows = case.page_rows, .corrupt = case.corrupt };
-        const next = survey.next(case.limit);
-        if (case.want) |want| try std.testing.expectEqual(want, try next) else try std.testing.expectError(error.CorruptStore, next);
-    }
 }
 
 test "a pressure row weighs only eligible content that is present in parts form, and an eligible row without content is corrupt" {

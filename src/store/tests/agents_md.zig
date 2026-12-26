@@ -276,7 +276,7 @@ test "agents md a reload appends a replacement for each changed file, nothing fo
             try shared_fixtures.settleCallsForTesting(&storage, &tmp, model, "agents-reload-calls", &.{.{ .item_id = "agents-reload-item", .name = "skill", .encoded_call_id = "agents-reload-call", .decoded_call_id = "agents-reload-call", .encoded_arguments = "{\\\"operation\\\":\\\"reload\\\"}", .decoded_arguments = "{\"operation\":\"reload\"}" }});
             const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             const removed: skills_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = &.{.{ .directory = "/repo", .text = root_removed }} } };
-            try std.testing.expect(try storage.settleSkillTool(input.binding, arena.allocator(), &removed, .{}));
+            try storage.settleSkillTool(input.binding, arena.allocator(), &removed, .{});
             try std.testing.expectEqual(@as(u64, 4), try captures(&storage, session.slice()));
 
             const latest = try storage.readAgentsMdLatest(arena.allocator(), session.slice());

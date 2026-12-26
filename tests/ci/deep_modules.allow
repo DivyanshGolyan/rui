@@ -45,7 +45,6 @@ scattered-transition model_adapter.Preparation.MemoSpan.source
 scattered-transition model_adapter.Preparation.State.emission
 scattered-transition model_adapter.Preparation.State.stage
 scattered-transition server_read_image.Active.preparation_failure
-scattered-transition store/Store.Survey.kept
 scattered-transition store/access.AccessOn.phase
 scattered-transition store/domain/command.SubmitMessage.pending
 scattered-transition store/domain/content_parts.Cursor.pending

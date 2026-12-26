@@ -6,8 +6,13 @@ const Unit = @import("lane_unit.zig").Unit;
 const LaneLoan = @import("Store.zig").LaneLoan;
 const DispatchWake = @import("../DispatchWake.zig");
 const action_value = @import("domain/action_value.zig");
+const action_domain = @import("domain/action.zig");
+const tool_record = @import("../tool_record.zig");
+const admission = @import("domain/model_admission.zig");
+const historical = @import("domain/historical.zig");
+const DispatchWork = admission.DispatchWork;
 
-const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
+const Driven = struct { lane: *Lane, unit: Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
 
 var serial: std.Io.Mutex = .init;
 var freed: std.Io.Condition = .init;
@@ -20,15 +25,15 @@ fn linkTo(lane: *const Lane) *?*Driven {
     return link;
 }
 
-fn attach(allocator: std.mem.Allocator, lane: *Lane) !*Driven {
+fn attach(allocator: std.mem.Allocator, lane: *Lane) !?*Driven {
     const held = try allocator.create(Driven);
     errdefer allocator.destroy(held);
-    var wake = try DispatchWake.init();
-    errdefer wake.deinit();
-    held.* = .{ .lane = lane, .wake = wake, .owner = std.Thread.getCurrentId(), .unit = try allocator.create(Unit) };
+    held.* = .{ .lane = lane, .wake = try DispatchWake.init(), .owner = std.Thread.getCurrentId(), .unit = undefined };
     held.unit.init(lane);
-    lane.attachForTesting(held.unit, held.wake.sender());
-    return held;
+    if (lane.attachForTesting(&held.unit, held.wake.sender())) return held;
+    held.wake.deinit();
+    allocator.destroy(held);
+    return null;
 }
 
 pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
@@ -40,16 +45,15 @@ pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, sessi
         if (held.owner == std.Thread.getCurrentId()) @panic("Store call on a lane whose snapshot marker this thread holds");
         freed.waitUncancelable(io, &serial);
     }
-    if (lane.unit != null) return false;
+    const held = try attach(allocator, lane) orelse return false;
     driving = true;
     defer driving = false;
-    const held = try attach(allocator, lane);
     defer if (lane.snapshotHeld()) {
         held.next = driven;
         driven = held;
     } else close(allocator, held);
     std.debug.assert(try lane.enqueue(client, session, .fixture));
-    drive(held.unit);
+    drive(&held.unit);
     std.debug.assert(client.returned());
     return true;
 }
@@ -58,11 +62,23 @@ pub fn yielded(io: std.Io, lane: *Lane) bool {
     if (driving) return false;
     serial.lockUncancelable(io);
     defer serial.unlock(io);
+    return othersReleased(io, lane) and lane.detachedForTesting();
+}
+
+pub fn enqueue(io: std.Io, lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
+    if (driving) return lane.enqueue(client, session, .{ .client = .direct });
+    serial.lockUncancelable(io);
+    defer serial.unlock(io);
+    _ = othersReleased(io, lane);
+    return lane.enqueue(client, session, .{ .client = .direct });
+}
+
+fn othersReleased(io: std.Io, lane: *Lane) bool {
     while (linkTo(lane).*) |held| {
         if (held.owner == std.Thread.getCurrentId()) return false;
         freed.waitUncancelable(io, &serial);
     }
-    return lane.detachedForTesting();
+    return true;
 }
 
 pub fn whileDriven(allocator: std.mem.Allocator, lane: *Lane, comptime call: fn (*Store) anyerror!void, storage: *Store) !void {
@@ -80,7 +96,7 @@ pub fn whileDriven(allocator: std.mem.Allocator, lane: *Lane, comptime call: fn 
         const io = lane.host.io;
         serial.lockUncancelable(io);
         defer serial.unlock(io);
-        const held = try attach(allocator, lane);
+        const held = (try attach(allocator, lane)).?;
         defer close(allocator, held);
         const thread = try std.Thread.spawn(.{}, Caller.run, .{ &caller, storage });
         while (serial.state.load(.acquire) != .contended and !caller.returned.load(.acquire)) std.Thread.yield() catch {};
@@ -98,7 +114,6 @@ fn close(allocator: std.mem.Allocator, held: *Driven) void {
     held.unit.stop();
     held.unit.detach();
     held.wake.deinit();
-    allocator.destroy(held.unit);
     allocator.destroy(held);
 }
 
@@ -109,38 +124,35 @@ pub fn released(allocator: std.mem.Allocator, lane: *Lane) void {
     const held = link.* orelse return;
     driving = true;
     defer driving = false;
-    drive(held.unit);
+    drive(&held.unit);
     link.* = held.next;
     close(allocator, held);
     freed.broadcast(lane.host.io);
 }
 
-fn answer(lane: *Lane, request: Unit.Request) !Unit.Result {
-    var unit: Unit = .{ .lane = lane };
-    try std.testing.expect(try unit.submit(request));
-    unit.settleForTesting();
-    return unit.completion();
-}
-
 const Waiting = struct { lane: *Lane, due: Unit.AppDeadline };
 
-fn firstAppWait(storage: *Store) !?Waiting {
+fn firstAppWait(driver: Driver) !?Waiting {
     var first: ?Waiting = null;
-    for (storage.lanes()) |*lane| {
-        const due = try (try answer(lane, .app_wait)).app_wait orelse continue;
+    for (driver.storage.lanes()) |*lane| {
+        const due = try (try driver.run(lane, .app_wait)).?.app_wait orelse continue;
         if (first == null or due.wait_until < first.?.due.wait_until) first = .{ .lane = lane, .due = due };
     }
     return first;
 }
 
 pub fn nextAppCallDue(storage: *Store) !?u64 {
-    const first = try firstAppWait(storage) orelse return null;
+    const driver = try Driver.open(std.testing.allocator, storage);
+    defer driver.close();
+    const first = try firstAppWait(driver) orelse return null;
     return first.due.wait_until;
 }
 
 pub fn expireAppCall(storage: *Store, now_ms: u64, faults: Faults) !bool {
-    const first = try firstAppWait(storage) orelse return false;
-    return (try answer(first.lane, .{ .expire = .{ .action_id = first.due.action_id, .now_ms = now_ms, .faults = faults } })).expire;
+    const driver = try Driver.open(std.testing.allocator, storage);
+    defer driver.close();
+    const first = try firstAppWait(driver) orelse return false;
+    return (try driver.run(first.lane, .{ .expire = .{ .action_id = first.due.action_id, .now_ms = now_ms, .faults = faults } })).?.expire;
 }
 
 pub fn publishActionValue(storage: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
@@ -149,4 +161,241 @@ pub fn publishActionValue(storage: *Store, handle: []const u8, key: []const u8, 
 
 pub fn publishActionValueFaulted(storage: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
     return storage.publishActionValueFrom(null, handle, key, payload, faults);
+}
+
+const Driver = struct {
+    const Seat = struct { unit: Unit, wake: DispatchWake, attached: bool };
+
+    allocator: std.mem.Allocator,
+    storage: *Store,
+    seats: []Seat,
+
+    fn open(allocator: std.mem.Allocator, storage: *Store) !Driver {
+        serial.lockUncancelable(storage.io);
+        errdefer serial.unlock(storage.io);
+        while (heldElsewhere(storage)) freed.waitUncancelable(storage.io, &serial);
+        if (storage.isFenced()) return error.StoreFenced;
+        const seats = try allocator.alloc(Seat, storage.lanes().len);
+        errdefer allocator.free(seats);
+        var taken: usize = 0;
+        errdefer leaveFirstLaneLast(seats[0..taken]);
+        for (seats, storage.lanes()) |*seat, *lane| {
+            seat.unit.init(lane);
+            seat.wake = try DispatchWake.init();
+            errdefer seat.wake.deinit();
+            seat.attached = lane.attachForTesting(&seat.unit, seat.wake.sender());
+            if (!seat.attached and !(lane.ownsCurrentThread() and lane.acceptsClients() and lane.available())) return error.StoreFenced;
+            taken += 1;
+        }
+        driving = true;
+        return .{ .allocator = allocator, .storage = storage, .seats = seats };
+    }
+
+    fn heldElsewhere(storage: *Store) bool {
+        for (storage.lanes()) |*lane| if (linkTo(lane).*) |held| if (held.owner != std.Thread.getCurrentId()) return true;
+        return false;
+    }
+
+    fn leave(seat: *Seat) void {
+        if (seat.attached) {
+            seat.unit.stop();
+            seat.unit.detach();
+        }
+        seat.wake.deinit();
+    }
+
+    fn leaveFirstLaneLast(seats: []Seat) void {
+        var left = seats.len;
+        while (left != 0) : (left -= 1) leave(&seats[left - 1]);
+    }
+
+    fn close(d: Driver) void {
+        leaveFirstLaneLast(d.seats);
+        d.allocator.free(d.seats);
+        driving = false;
+        serial.unlock(d.storage.io);
+    }
+
+    fn run(d: Driver, lane: *Lane, request: Unit.Request) !?Unit.Result {
+        const unit = &d.seats[lane.index].unit;
+        if (!try unit.submit(request)) return null;
+        unit.settleUngroupedForTesting();
+        return unit.completion();
+    }
+
+    fn survey(d: Driver, paused: bool, capacity: action_domain.Capacity) !void {
+        for (d.storage.lanes()) |*lane| {
+            if (lane.currentForTesting()) continue;
+            try (try d.run(lane, .{ .survey = .{ .paused = paused, .capacity = capacity } })).?.survey;
+        }
+    }
+};
+
+pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+    const driver = try Driver.open(allocator, storage);
+    defer driver.close();
+    try driver.survey(paused, capacity);
+    var work: DispatchWork = .{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
+    for (storage.lanes()) |*lane| {
+        try lane.checkSurveyForTesting(paused, capacity);
+        work = work.merge(lane.surveyedWork(paused, capacity));
+    }
+    return work;
+}
+
+pub fn nextCoreWork(allocator: std.mem.Allocator, storage: *Store, capacity: action_domain.Capacity) !?action_domain.CoreWork {
+    return nextPicked(allocator, storage, .core, capacity);
+}
+
+pub fn nextAction(allocator: std.mem.Allocator, storage: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?action_domain.ReadyAction {
+    return nextPicked(allocator, storage, runner, capacity);
+}
+
+fn nextPicked(allocator: std.mem.Allocator, storage: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?(if (runner == .core) action_domain.CoreWork else action_domain.ReadyAction) {
+    const driver = try Driver.open(allocator, storage);
+    defer driver.close();
+    const order = storage.turnOrder();
+    for (order.lanes[0..order.len]) |index| {
+        const lane = &storage.lanes()[index];
+        while (true) {
+            try driver.survey(false, capacity);
+            const left = lane.ready.leftOut().count();
+            const picked = if (runner == .core) try (try driver.run(lane, .{ .pick_core = capacity })).?.core_pick else try Store.nextActionHeld(lane, runner, capacity);
+            if (picked) |work| {
+                storage.turnServed(lane);
+                return work;
+            }
+            if (lane.ready.leftOut().count() == left) break;
+        }
+    }
+    return null;
+}
+
+pub fn coreWrite(allocator: std.mem.Allocator, lane: *Lane, faults: Faults, input: @FieldType(Unit.CoreWrite, "input")) !void {
+    const driver = try Driver.open(allocator, lane.host);
+    defer driver.close();
+    return (try driver.run(lane, .{ .core_write = .{ .faults = faults, .input = input } })).?.core_done;
+}
+
+pub fn stopAction(allocator: std.mem.Allocator, lane: *Lane, source: action_domain.ActionAttemptBinding, target: u64, faults: Faults) !@import("domain/action_stop.zig").Outcome {
+    const driver = try Driver.open(allocator, lane.host);
+    defer driver.close();
+    return (try driver.run(lane, .{ .stop = .{ .binding = source, .target = target, .faults = faults } })).?.stopped;
+}
+
+pub fn prepareModels(allocator: std.mem.Allocator, storage: *Store, preparation: *admission.AdmissionPreparation) !void {
+    const driver = try Driver.open(allocator, storage);
+    defer driver.close();
+    return prepare(driver, preparation);
+}
+
+fn prepare(driver: Driver, preparation: *admission.AdmissionPreparation) !void {
+    try (try driver.run(driver.storage.bindTo(&preparation.owner()), .{ .prepare = preparation })).?.preparation;
+}
+
+pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart, preparation: *admission.AdmissionPreparation, out: []admission.AttemptAdmission) !usize {
+    if (out.len == 0) return 0;
+    errdefer preparation.deinit();
+    const driver = try Driver.open(allocator, storage);
+    defer driver.close();
+    var opened = false;
+    errdefer if (opened) start.?.view.close();
+    var step: usize = 0;
+    while (true) : (step += 1) switch (preparation.next()) {
+        .pressure, .floor => return if (step == 0) blk: {
+            try prepare(driver, preparation);
+            break :blk 0;
+        } else 0,
+        .dropped, .measure, .freeze => try prepare(driver, preparation),
+        .idle => {
+            const width = @min(out.len, Store.AdmissionUnit.limit);
+            try driver.survey(false, .fromFree(width, true));
+            const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else storage.turnLane(kind);
+            var fallback = false;
+            const count = admitted: {
+                const done = (try driver.run(lane, .{ .admit = .{ .kind = kind, .preparation = preparation, .width = width, .first = start, .faults = faults } })).?.admission;
+                for (done.saved) |saved| {
+                    opened = opened or saved.request_started;
+                    lane.finishAttempt(.of(saved.permit.binding), null);
+                }
+                const saved = try done.result;
+                @memcpy(out[0..saved], done.saved);
+                fallback = done.fallback;
+                break :admitted saved;
+            };
+            if (count != 0) storage.turnServed(lane);
+            if (count != 0 or (!fallback and preparation.next() == .idle)) return count;
+        },
+    };
+}
+
+pub fn admitModelAttemptStep(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart, preparation: *admission.AdmissionPreparation) !admission.AdmissionProgress {
+    var out: [1]admission.AttemptAdmission = undefined;
+    if (try admitModels(allocator, storage, kind, faults, start, preparation, &out) != 0) return .{ .done = out[0] };
+    return if (preparation.pending()) .progress else .{ .done = null };
+}
+
+pub fn admitModelAttemptInto(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults, start: ?historical.RequestStart) !?admission.AttemptAdmission {
+    const preparation = try allocator.create(admission.AdmissionPreparation);
+    defer allocator.destroy(preparation);
+    preparation.init();
+    defer preparation.deinit();
+    while (true) switch (try admitModelAttemptStep(allocator, storage, kind, faults, start, preparation)) {
+        .progress => {},
+        .done => |selected| return selected,
+    };
+}
+
+pub fn admitModelAttempt(allocator: std.mem.Allocator, storage: *Store, kind: admission.ModelAdmissionKind, faults: Faults) !?admission.AttemptAdmission {
+    return admitModelAttemptInto(allocator, storage, kind, faults, null);
+}
+
+pub fn admitNextModelAttempt(allocator: std.mem.Allocator, storage: *Store, faults: Faults) !?admission.AttemptAdmission {
+    return try admitModelAttempt(allocator, storage, .message, faults) orelse
+        admitModelAttempt(allocator, storage, .tool_continuation, faults);
+}
+
+pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, active: action_domain.ActiveOperationFilter, faults: Faults, scheduled: ?*?u64) !?admission.AttemptAdmission {
+    const driver = try Driver.open(allocator, storage);
+    defer driver.close();
+    const now_ms: u64 = @intCast(std.Io.Timestamp.now(storage.io, .real).toMilliseconds());
+    while (true) {
+        try driver.survey(false, .fromFree(1, true));
+        if (scheduled) |next| {
+            next.* = null;
+            for (storage.lanes()) |*lane| if (lane.nextAdmittedRetry(now_ms)) |due| {
+                next.* = @min(due, next.* orelse due);
+            };
+        }
+        var declined = false;
+        for (storage.lanes()) |*lane| {
+            const done = (try driver.run(lane, .{ .retry = .{ .now_ms = now_ms, .reach = .scheduled_and_running, .active = active, .faults = faults } }) orelse continue).admission;
+            if (try done.result == 0) {
+                declined = true;
+                continue;
+            }
+            const saved = done.saved[0];
+            lane.finishAttempt(.of(saved.permit.binding), null);
+            return saved;
+        }
+        if (!declined) return null;
+    }
+}
+
+pub fn admitNextBash(allocator: std.mem.Allocator, storage: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *action_domain.ActionExecutionInput) !?action_domain.ActionAttemptAdmission {
+    const driver = try Driver.open(allocator, storage);
+    defer driver.close();
+    const order = storage.turnOrder();
+    for (order.lanes[0..order.len]) |index| {
+        const lane = &storage.lanes()[index];
+        while (true) {
+            try driver.survey(false, capacity);
+            const done = try driver.run(lane, .{ .bash = .{ .reservation = .{ .out = out, .capacity = capacity, .timeout_ms = timeout_ms }, .faults = faults } }) orelse break;
+            const saved = try done.bash orelse continue;
+            lane.finishAttempt(.of(saved.permit.binding), null);
+            storage.turnServed(lane);
+            return saved;
+        }
+    }
+    return null;
 }

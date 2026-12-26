@@ -2854,7 +2854,7 @@ fn completeTransferNow(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, c
     }
 }
 
-fn settleSuccess(store: *store_module.Store, item: store_module.Store.SettleItem) store_module.BashAdmissions.Answer {
+fn settleSuccess(store: *store_module.Store, item: store_module.Store.SettleItem) store_module.BashAnswer {
     if (item.bash) |offer| return store.settleModelSuccessForBash(item.binding, item.output, item.faults, offer.capacity, offer.timeout_ms, offer.out, offer.head);
     try store.settleModelSuccess(item.binding, item.output, item.faults);
     return null;
@@ -4940,7 +4940,7 @@ fn bashReservationOf(run: *Run, workspace: *Workspace, entry: *SettleEntry) @Fie
     };
 }
 
-fn finishSettled(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAdmissions.Answer) void {
+fn finishSettled(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAnswer) void {
     const outcome = settledOutcome(run, workspace, entry, result);
     entry.close();
     recordModelOutcome(run.shared, entry.routed, entry.owner.model, outcome);
@@ -4948,7 +4948,7 @@ fn finishSettled(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: 
     run.release(run.slots.at(entry.slot));
 }
 
-fn settledOutcome(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAdmissions.Answer) ModelOutcome {
+fn settledOutcome(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAnswer) ModelOutcome {
     const attempt = bashSettled(run, entry, result) catch |err| return settlementFailed(run, entry, err);
     run.shared.probes.traceOperation("model_settlement_committed", entry.owner.binding);
     if (attempt) |queued| {
@@ -4958,7 +4958,7 @@ fn settledOutcome(run: *Run, workspace: *Workspace, entry: *SettleEntry, result:
     return .served;
 }
 
-fn bashSettled(run: *Run, entry: *SettleEntry, result: store_module.BashAdmissions.Answer) !?action_attempt.Attempt {
+fn bashSettled(run: *Run, entry: *SettleEntry, result: store_module.BashAnswer) !?action_attempt.Attempt {
     const token = entry.bash orelse {
         _ = try result;
         return null;
@@ -8372,8 +8372,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
                 "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='session_damaged' AND retry_due_at_ms IS NULL",
                 .{configured.accepted.session.slice()},
             ));
-            var retried: [1]store_module.AttemptAdmission = undefined;
-            try std.testing.expectEqual(0, try storage.admitRetries(store_module.ActiveOperationFilter.empty(), .{}, null, &retried));
+            if (case == .damaged_content) try std.testing.expect(try storage.tryAdmitNextModelRetry(.empty(), .{}, null) == null);
             const healthy = try store_module.testing.configureTestSession(&storage, "healthy-config");
             try store_module.testingSubmitMessage(&storage, &tmp, "healthy-message", "healthy-key", healthy.slice(), "world");
             var next = (try storage.admitNextModelAttempt(.{})).?;
@@ -9468,7 +9467,7 @@ fn runCoreCall(run: *Run) !void {
         unit.detach();
     }
     try LaunchHost.survey(unit);
-    if (!unit.lane.ready.coreWorkReady()) return error.MissingCoreCall;
+    if (unit.lane.ready.actionsReady(.core) == 0) return error.MissingCoreCall;
     try std.testing.expect(try unit.submit(.{ .pick_core = .fromFree(1, true) }));
     while (!unit.idle() or unit.lane.ready.parked != null) {
         if (!unit.idle()) {

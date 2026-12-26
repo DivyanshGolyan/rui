@@ -289,7 +289,9 @@ fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptim
         run("SET SESSION foreign_key_checks=1") catch @panic("foreign keys stayed off");
     };
     try send(sql, args);
-    try drain(&root, &engineOf(storage.testingLane()).mysql.state.changes);
+    var changes: i64 = 0;
+    try drain(&root, &changes);
+    for (storage.lanes()) |*lane| engineOf(lane).mysql.state.changes +|= changes;
 }
 
 pub fn queryU64(storage: *Store, comptime sql: []const u8, args: anytype) !u64 {
@@ -2664,58 +2666,6 @@ test "store.mysql live a lone write saved with every answer lost still counts as
     try std.testing.expectEqual(generation + 2, storage.commitGeneration());
 }
 
-test "store.mysql live a lone write's COMMIT message carries the dispatch survey the Host asks for next" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try openLive(&storage, &tmp);
-    defer storage.close() catch unreachable;
-    const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
-    var before = queries.*;
-    try storage.queue().write(insertHeld, storage.testingLane(), .{9000800});
-    try std.testing.expectEqual(before + 1, queries.*);
-    const asked = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    try std.testing.expectEqual(before + 2, queries.*);
-    before = queries.*;
-    try storage.queue().write(insertHeld, storage.testingLane(), .{9000801});
-    try std.testing.expectEqual(before + 1, queries.*);
-    const carried = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    try std.testing.expectEqual(before + 1, queries.*);
-    try std.testing.expectEqual(asked, carried);
-    try std.testing.expectEqual(carried, try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-    try std.testing.expectEqual(before + 2, queries.*);
-    before = queries.*;
-    try storage.queue().write(insertHeld, storage.testingLane(), .{9000890});
-    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = false });
-    try std.testing.expectEqual(before + 2, queries.*);
-    before = queries.*;
-    try storage.queue().write(insertHeld, storage.testingLane(), .{9000891});
-    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    try std.testing.expectEqual(before + 2, queries.*);
-    before = queries.*;
-    try storage.queue().write(insertHeld, storage.testingLane(), .{9000892});
-    _ = try storage.dispatchWork(false, .{ .free_credit = .none, .mcp_open = true });
-    try std.testing.expectEqual(before + 2, queries.*);
-    before = queries.*;
-    try storage.queue().write(insertHeld, storage.testingLane(), .{9000893});
-    _ = try storage.dispatchWork(false, .{ .free_credit = .none, .mcp_open = false });
-    try std.testing.expectEqual(before + 1, queries.*);
-    before = queries.*;
-    try storage.queue().write(insertHeld, storage.testingLane(), .{9000894});
-    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    try std.testing.expectEqual(before + 2, queries.*);
-    before = queries.*;
-    try storage.queue().write(insertHeld, storage.testingLane(), .{9000802});
-    _ = try storage.dispatchWork(true, .{ .free_credit = .one, .mcp_open = true });
-    try std.testing.expectEqual(before + 2, queries.*);
-    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    try storage.queue().write(insertHeld, storage.testingLane(), .{9000804});
-    for (0..2) |i| try storage.queue().write(insertHeld, storage.testingLane(), .{9000805 + i});
-    before = queries.*;
-    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    try std.testing.expectEqual(before, queries.*);
-}
-
 fn insertTouchingWithRoom(lane: *store_core.Lane, id: u64, other: u64, room: usize) !void {
     const entry = try store_core.enterFixture(lane, .none);
     defer entry.release();
@@ -2736,6 +2686,7 @@ test "store.mysql live a lost COMMIT replays a survey with first-time prepares i
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch {};
+    storage.testing_oracles = false;
     const state = engineOf(storage.testingLane()).mysql.state;
     const asked = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     const Held = struct {
@@ -2756,9 +2707,8 @@ test "store.mysql live a lost COMMIT replays a survey with first-time prepares i
     try std.testing.expect(state.testing_shape.replayed_prepares > 0);
     try std.testing.expectEqual(1, state.testing_shape.reconnects);
     try std.testing.expect(!storage.isFenced());
-    const before = state.connection.queries;
+    try std.testing.expect(storage.testingLane().current());
     try std.testing.expectEqual(asked, try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
-    try std.testing.expectEqual(before, state.connection.queries);
     try std.testing.expectEqual(1, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000899", .{}));
 }
 
@@ -2768,6 +2718,7 @@ test "store.mysql live a lone write saves in one message and carries the survey 
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
+    storage.testing_oracles = false;
     const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     var id: u64 = 9000900;
@@ -2795,6 +2746,7 @@ test "store.mysql live a held write keeps its message whole whether or not the b
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
+    storage.testing_oracles = false;
     const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     const deferral = storage.queue().groupForTesting();
@@ -3741,7 +3693,7 @@ fn proveIndependent(comptime fast: u8) !void {
         var wrong = action;
         wrong.action_id += 1;
         try std.testing.expect(!unit.lane.authorized(wrong));
-        if (!unit.lane.current()) try surveyIndependent(&unit);
+        if (!unit.lane.currentForTesting()) try surveyIndependent(&unit);
         try std.testing.expect(unit.lane.current());
         try std.testing.expect(try unit.admit(.message, &prep, 4, null, .{}));
         storage.changePauses(.{ .pause = .{ .name = "codex", .until_ms = 200 } });
@@ -3805,7 +3757,7 @@ fn proveIndependent(comptime fast: u8) !void {
         try finishIndependent(&unit);
         try std.testing.expectEqual(.background, (try unit.completion().promote).accepted.selection.kind);
         try std.testing.expect(unit.lane.authorized(action));
-        if (!unit.lane.current()) try surveyIndependent(&unit);
+        if (!unit.lane.currentForTesting()) try surveyIndependent(&unit);
         try std.testing.expect(try unit.admit(.tool_continuation, &prep, 1, null, .{}));
         try finishIndependent(&unit);
         const continuation = unit.completion().admission;
@@ -5813,7 +5765,7 @@ fn restartWithProvider(served: bool) !void {
             try std.testing.expectEqualDeep(binding.session, visits.next().?.session);
             try std.testing.expect(visits.next() == null);
         }
-        if (!home.lane.current()) try surveyIndependent(&home);
+        if (!home.lane.currentForTesting()) try surveyIndependent(&home);
         try std.testing.expect(!try home.publishDue(&clock, due));
         const request: LaneUnit.Request = .{ .retry = .{ .now_ms = due, .reach = .scheduled_and_running, .active = inactive, .faults = .{} } };
         if (!served) return std.testing.expect(!try home.submit(request));
@@ -5834,7 +5786,7 @@ fn restartWithProvider(served: bool) !void {
         const claimed = result.saved[0].permit.binding;
         try std.testing.expectEqualDeep(replacement, claimed);
         try std.testing.expect(home.lane.authorized(claimed));
-        if (!home.lane.current()) try surveyIndependent(&home);
+        if (!home.lane.currentForTesting()) try surveyIndependent(&home);
         try std.testing.expect(!try home.submit(request));
     }
     {
@@ -5951,7 +5903,7 @@ test "store.mysql independent lane restart keeps its FIFO place through a claime
             continue;
         }
         for (&queue) |*read| {
-            if (!home.lane.current()) try surveyIndependent(home);
+            if (!home.lane.currentForTesting()) try surveyIndependent(home);
             try std.testing.expect(!try home.submit(scan));
             try driveClient(home, &read.loan);
             try std.testing.expect(out.found);
@@ -6068,7 +6020,7 @@ test "store.mysql independent lane reselects after compound pressure and a stale
     var reweighed = false;
     var froze = false;
     for (0..64) |_| {
-        if (!home.lane.current()) try surveyIndependent(&home);
+        if (!home.lane.currentForTesting()) try surveyIndependent(&home);
         const work = prep.next();
         if (try home.submit(.{ .prepare = &prep })) {
             if (previous) |revision| if (work == .pressure) {
@@ -6188,7 +6140,7 @@ test "store.mysql independent lanes freeze the same unseen offer while the first
     try std.testing.expectEqual(winner, preparations[1].offer.set);
     try std.testing.expectEqual(before + 1, try queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
     for (&units, &preparations) |*unit, *prep| {
-        if (!unit.lane.current()) try surveyIndependent(unit);
+        if (!unit.lane.currentForTesting()) try surveyIndependent(unit);
         try std.testing.expect(try unit.admit(.message, prep, 1, null, .{}));
         try finishIndependent(unit);
         const answer = unit.completion().admission;

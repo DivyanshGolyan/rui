@@ -96,10 +96,10 @@ test "find_tools loads saved name and description matches once in one revision a
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, testing.head_settings ++ "SELECT count(DISTINCT loaded_tool_set_id) FROM head_settings session WHERE session_ref=?1 OR session_ref=?2", .{ session.slice(), donor.slice() }));
             const names = try result(&storage, session, alloc);
             try std.testing.expect(std.mem.indexOf(u8, names, "bash") != null and std.mem.indexOf(u8, names, "read_transcript") != null);
+            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleSearch(&storage, alloc, &input, .{});
             try std.testing.expectEqual(revisions + 1, try count(&storage, session.slice(), "session_revision"));
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{try std.fmt.allocPrint(alloc, "rui.core/find_tools/{d}", .{input.binding.action_id})}));
-            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             var view: store.testing.TestingPage = undefined;
             view.open(&storage, next);
             var settings: store.HistoricalSettings = undefined;

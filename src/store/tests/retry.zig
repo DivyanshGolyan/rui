@@ -45,7 +45,7 @@ test "retry settlement adds actual entropy after the provider deadline" {
             const rounds = storage.testing_content_work.rounds;
             try std.testing.expect((try storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, &scheduled)) == null);
             try std.testing.expectEqual(@as(?u64, 40_500), scheduled);
-            try std.testing.expectEqual(rounds + 1, storage.testing_content_work.rounds);
+            try std.testing.expectEqual(rounds + @intFromBool(case.engine == .sqlite or case.rerun), storage.testing_content_work.rounds);
         }
     }.run);
 }
@@ -308,7 +308,7 @@ test "a due retry whose call contradicts itself is left out, and another chat's 
             }
             var admitted: usize = 0;
             for (0..16) |_| {
-                if (!lane.current()) {
+                if (!lane.currentForTesting()) {
                     _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } });
                     while (!unit.advance()) unit.awaitForTesting();
                     try unit.completion().survey;
@@ -326,6 +326,38 @@ test "a due retry whose call contradicts itself is left out, and another chat's 
             } else return error.DispatchNeverSettled;
             try std.testing.expectEqual(retry_policy.maximum_attempts - 1, admitted);
             try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "a due retry starts behind any number of damaged ones, and damaged ones alone start nothing" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]u8{ 17, 2 }, [_]bool{ true, false }) |damaged, healthy| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .lanes = 1 });
+                defer storage.close() catch {};
+                const damage: [:0]const u8 = "UPDATE model_call SET resolved_at=1 WHERE operation_id<=?1";
+                if (store_testing.refusesDamage(&storage, damage)) return;
+                var last_damaged: u64 = 0;
+                for (1..@as(u64, damaged) + 1 + @intFromBool(healthy)) |due| {
+                    var name: [32]u8 = undefined;
+                    const key = try std.fmt.bufPrint(&name, "retry-{d}", .{due});
+                    const session = try configureTestSession(&storage, key["re".len..]);
+                    try submitTestMessage(&storage, &tmp, key, key, session.slice(), "retry");
+                    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = retry_policy.default_waits_ms } }, .{});
+                    try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?1 WHERE operation_id=?2", .{ due, binding.operation_id });
+                    if (due <= damaged) last_damaged = binding.operation_id;
+                }
+                storage.testing_oracles = false;
+                try store_testing.handDelete(&storage, damage, .{last_damaged});
+                const answer = try storage.tryAdmitNextModelRetry(.empty(), .{}, null);
+                if (healthy) try std.testing.expect(answer.?.permit.binding.operation_id > last_damaged) else try std.testing.expect(answer == null);
+                try std.testing.expect(!storage.isFenced());
+            }
         }
     }.run);
 }
