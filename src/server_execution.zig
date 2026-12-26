@@ -7117,20 +7117,17 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     slot.model_preparing.watch = admitted.watch;
     const work = try pages.Mapped(Workspace).map();
     defer work.unmap();
-    var measurement: lifecycle_measurement.Measurement = .{};
-    var hosted: HostedActions = .{};
-    const native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .hosted = &hosted, .attempts = owner.attempts(&storage, host.probes, null) };
     const stop = try store_module.testingCompleteSessionStop("stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     _ = try storage.sendAgentMessage(action, target.slice(), .{});
-    try reconcileControlsLive(native.run, native.workspace);
+    try reconcileControlsLive(&dispatch, work.value);
     try std.testing.expect(slot.* == .model_preparing);
 
     const before = storage.controlGeneration();
     try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, broken, .{}));
     const generation = storage.controlGeneration();
     try std.testing.expect(generation != before);
-    try reconcileControlsLive(native.run, native.workspace);
+    try reconcileControlsLive(&dispatch, work.value);
     try std.testing.expect(slot.* == .free);
     try std.testing.expectEqual(generation, storage.controlGeneration());
     try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
