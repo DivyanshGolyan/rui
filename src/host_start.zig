@@ -28,14 +28,6 @@ fn assign(settings: *hs.Settings, gpa: std.mem.Allocator, path: []const u8, valu
     try hs.assign(settings, gpa, path, value, checks, failure);
 }
 
-fn text(settings: *hs.Settings, gpa: std.mem.Allocator, path: []const u8, value: []const u8, failure: *start_report.Failure) !void {
-    for (hs.leaves) |leaf| if (std.mem.eql(u8, leaf.pattern, path) and std.mem.eql(u8, leaf.kind, "path")) return assign(settings, gpa, path, value, failure);
-    var wiping: secret_value.WipingAllocator = .{ .backing = gpa };
-    const json = try std.json.Stringify.valueAlloc(wiping.allocator(), value, .{});
-    defer wiping.allocator().free(json);
-    try assign(settings, gpa, path, json, failure);
-}
-
 fn parse(gpa: std.mem.Allocator, bytes: []const u8, failure: *start_report.Failure) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, gpa, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
         if (err == error.OutOfMemory) return err;
@@ -85,23 +77,9 @@ fn remove(root: *std.json.Value, path: []const u8) void {
 fn input(init: std.process.Init, settings: *hs.Settings, path: []const u8, value: []const u8, failure: *start_report.Failure) !void {
     if (!std.mem.startsWith(u8, value, "@")) return assign(settings, init.gpa, path, value, failure);
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
-    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
-    defer memory.deinit();
-    const gpa = memory.allocator();
-    const bytes = std.Io.Dir.cwd().readFileAlloc(init.io, value[1..], gpa, .limited(hs.max_document_bytes)) catch return invalid(failure, "settings", "@FILE must be readable within the document byte bound");
-    defer {
-        std.crypto.secureZero(u8, bytes);
-        gpa.free(bytes);
-    }
-    const json = try parse(gpa, bytes, failure);
-    if (hs.pathLeaf(path)) |leaf| {
-        try assign(settings, init.gpa, path, leaf.sample_text, failure);
-        const dot = std.mem.lastIndexOfScalar(u8, path, '.').?;
-        var child: std.json.Value = .{ .object = .{} };
-        try child.object.put(gpa, path[dot + 1 ..], json);
-        return assign(settings, init.gpa, path[0..dot], try encoded(gpa, child), failure);
-    }
-    try assign(settings, init.gpa, path, bytes, failure);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(init.io, value[1..], wiping.allocator(), .limited(hs.max_document_bytes)) catch return invalid(failure, "settings", "@FILE must be readable within the document byte bound");
+    defer wiping.allocator().free(bytes);
+    try hs.assignJson(settings, init.gpa, path, bytes, checks, failure);
 }
 
 pub fn savedPath(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8) ![]const u8 {
@@ -1665,8 +1643,8 @@ pub noinline fn selectStore(init: std.process.Init, settings: *hs.Settings, sele
         else => return err,
     };
     if (settings.store == .mysql) {
-        if (settings.interface.dir.anchored) try text(settings, init.gpa, "interface.dir", value, failure);
-    } else try text(settings, init.gpa, "store.sqlite.dir", value, failure);
+        if (settings.interface.dir.anchored) try assign(settings, init.gpa, "interface.dir", value, failure);
+    } else try assign(settings, init.gpa, "store.sqlite.dir", value, failure);
 }
 
 pub fn shutdownPolicy(settings: *const hs.Settings) ShutdownPolicy {
