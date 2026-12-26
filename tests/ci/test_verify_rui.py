@@ -437,9 +437,9 @@ case "$1 $2" in
         if [ "$FAIL" = request ] && [ "$6" = one ]; then exit 9; fi
         cat "$HOME/capture" ;;
     'session inspect')
-        [ "$5" = --session ] || exit 2
+        [ "$5" = --session ] && [ "$7" = --profile ] || exit 2
         [ "$FAIL" != session ] || exit 9
-        echo '{}' ;;
+        printf '{"session":{"reference":"%s"},"profile":"%s"}' "$6" "$8" ;;
     'session list') echo '[]' ;;
     'host status')
         if [ -f "$HOME/stopped" ]; then echo '{"status":"unavailable"}'
@@ -467,6 +467,30 @@ esac
         self.env = dict(os.environ, VERIFY_RUI_CACHE=str(self.cache))
         self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def test_evidence_saves_a_distinct_full_report_for_each_registered_session(self):
+        sessions = {"other": "jm15ge", "Other": "c05f9p", "Agent name": "tz05sr", "../escape": "5amfa2",
+                    "a/b": "y85vcz", "a_b": "p8age3", "é" * 50: "my0qnp"}
+        self.meta.update(no_sessions=True, sessions=sessions)
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.module["cmd_evidence"](self.args)
+
+        reports = {path.stem: json.loads(path.read_text()) for path in (self.evidence / "export").glob("*-inspect.json")}
+        self.assertCountEqual([(r["session"]["reference"], r["profile"]) for r in reports.values()],
+                              [(sid, "full") for sid in sessions.values()])
+        self.assertEqual(len({name.casefold() for name in reports}), len(sessions))
+        for label in ("other", "Agent name", "a_b"):
+            self.assertEqual(reports[f"{label}-inspect"]["session"]["reference"], sessions[label])
+        summary = json.loads((self.evidence / "summary.json").read_text())
+        self.assertEqual(summary["exports_rc"], {"request-list": 0, "sessions": 0, **dict.fromkeys(reports, 0)})
+
+    def test_evidence_includes_sessions_added_to_the_default_cast(self):
+        self.meta["sessions"]["other"] = "jm15ge"
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.module["cmd_evidence"](self.args)
+        commands = self.module["read_jsonl"](self.evidence / "commands.jsonl")
+        self.assertCountEqual([c["argv"][5:] for c in commands if c["argv"][1:3] == ["session", "inspect"]],
+                              [["--session", sid, "--profile", "full"] for sid in self.meta["sessions"].values()])
 
     def test_evidence_reports_incomplete_exports_and_keeps_inspection_results(self):
         for failure in ("request", "session", "parse", "none", "empty"):
