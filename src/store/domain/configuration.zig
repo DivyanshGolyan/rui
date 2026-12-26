@@ -652,16 +652,12 @@ pub const workspace_key = rsql.Read(.{
 });
 
 const insert_session = rsql.Write(.{
-    .sql = "INSERT INTO session(session_ref,workspace,model,instructions_content_id,tool_set_id,permission_mode,revision," ++
+    .sql = "INSERT INTO session(session_ref,workspace,revision," ++
         "provider,label,workspace_digest,birth_id,workspace_key,parent_ref,creator_ref,app_lane,discover_mcp,parent_seq,follow_defaults,created_seq) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,1,?7,?8,?9,?10,?11,?12,?13,COALESCE(?14,@session(?1)),?15,?16,?17,?18)",
+        "VALUES(@session(?1),?2,1,?3,?4,?5,?6,?7,?8,?9,COALESCE(?10,@session(?1)),?11,?12,?13,?14)",
     .Args = struct {
         session: rsql.SessionHead,
         workspace: []const u8,
-        model: []const u8,
-        instructions_id: ?u64,
-        tool_set_id: u64,
-        permission_mode: u8,
         provider: connection.Name,
         label: ?[]const u8,
         digest: [32]u8,
@@ -685,10 +681,6 @@ fn insertSession(a: anytype, head: rsql.SessionHead, creation: *const Creation, 
     a.write(insert_session, .{
         .session = head,
         .workspace = next.workspace.slice(),
-        .model = next.model.slice(),
-        .instructions_id = next.instructions_id,
-        .tool_set_id = next.tool_set_id,
-        .permission_mode = next.permission_mode,
         .provider = next.provider,
         .label = if (next.label) |*label| label.slice() else null,
         .digest = creation.workspace_digest,
@@ -1898,8 +1890,11 @@ test "Session settings cover every hand-written Store SQL and schema projection"
                 try missing.print("{s}: CurrentConfiguration.{s}\n", .{ entry.field, settingsField(entry) });
             continue;
         }
+        const session_holds = comptime for (.{ "workspace", "provider", "label", "parent_ref" }) |column| {
+            if (std.mem.eql(u8, column, entry.column)) break true;
+        } else false;
         inline for (.{ "session", "session_revision" }) |table_name| {
-            var found = false;
+            var found = !session_holds and std.mem.eql(u8, table_name, "session");
             for (schema.tables) |table| {
                 if (!std.mem.eql(u8, table.name, table_name)) continue;
                 for (table.columns) |column| {

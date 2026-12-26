@@ -1666,14 +1666,14 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "admission", .step = 118 },
     .{ .name = "context_capture", .step = 118 },
     .{ .name = "action_value", .step = 118 },
-    .{ .name = "turn", .step = 141 },
-    .{ .name = "session", .step = 186 },
+    .{ .name = "turn", .step = 190 },
+    .{ .name = "session", .step = 190 },
     .{ .name = "session_revision", .step = 154 },
     .{ .name = "conversation_entry", .step = 182 },
     .{ .name = "model_call", .step = 154 },
     .{ .name = "model_output_item", .step = 182 },
-    .{ .name = "action_operation", .step = 189 },
-    .{ .name = "command", .step = 189 },
+    .{ .name = "action_operation", .step = 190 },
+    .{ .name = "command", .step = 190 },
     .{ .name = "session_inbox", .step = 176 },
     .{ .name = "session_child", .step = 176 },
     .{ .name = "store", .step = 168 },
@@ -1789,14 +1789,14 @@ test "schema 75 preserves Commands and references while adding empty pin organiz
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM command EXCEPT SELECT * FROM original_commands)"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_stops EXCEPT SELECT command_key,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at,parent_caused FROM command WHERE session_ref IS NOT NULL)"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE pin_command_key IS NOT NULL"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE pinned IS NOT NULL"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE json_extract(reply,'$.pinned') IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
-    try sqlite.exec(database, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,pinned) VALUES('pin-migration',7,'d8mv7p',zeroblob(32),1,'',0,0,100,1)");
+    try sqlite.exec(database, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,reply) VALUES('pin-migration',7,'d8mv7p',zeroblob(32),1,'',0,0,100,json_object('v',1))");
     try sqlite.exec(database, "UPDATE session SET pin_command_key='pin-migration' WHERE session_ref='d8mv7p'");
     try sqlite.exec(database, "UPDATE session SET pin_command_key=NULL WHERE session_ref='d8mv7p'");
     try openExisting(std.testing.io, database, root, null, null);
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='d8mv7p' AND pin_command_key IS NULL"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT pinned FROM command WHERE command_key='pin-migration'"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE command_key='pin-migration' AND json_extract(reply,'$.v')=1"));
 }
 
 test "schema 74 migration only deletes the saved wire label on SQLite and MySQL" {
@@ -3065,14 +3065,12 @@ test "SH-142 schema 94 MySQL step adds each lane column where the bootstrap has 
         unreachable;
     };
     const archive_position = std.mem.indexOf(u8, canonical_session_mysql, "archive_seq BIGINT").?;
-    const tool_set_position = std.mem.indexOf(u8, canonical_session_mysql, "app_tool_set_id BIGINT").?;
     const lane_position = std.mem.indexOf(u8, canonical_session_mysql, "app_lane VARBINARY(6)").?;
-    try std.testing.expect(archive_position < tool_set_position and tool_set_position < lane_position);
+    try std.testing.expect(archive_position < lane_position);
     try std.testing.expect(std.mem.indexOf(u8, step.mysql[0], "ADD COLUMN app_tool_set_id BIGINT AFTER archive_seq") != null);
     try std.testing.expect(std.mem.indexOf(u8, step.mysql[1], "ADD COLUMN app_lane VARCHAR(6) AFTER app_tool_set_id") != null);
     const tool_set_check = "CHECK(app_tool_set_id IS NULL OR app_tool_set_id>0)";
     const lane_check = "CHECK(app_lane IS NULL OR OCTET_LENGTH(app_lane)=6)";
-    try std.testing.expect(std.mem.indexOf(u8, canonical_session_mysql, tool_set_check) != null);
     try std.testing.expect(std.mem.indexOf(u8, canonical_session_mysql, lane_check) != null);
     try std.testing.expect(std.mem.indexOf(u8, step.mysql[0], tool_set_check) != null);
     try std.testing.expect(std.mem.indexOf(u8, step.mysql[1], lane_check) != null);
