@@ -1418,9 +1418,9 @@ test "App root closes settings with Escape even while an Upgrade could be cancel
             return .idle;
         }
         fn upgrade(_: *anyopaque) !void {}
-        fn running(raw: *anyopaque) ?upgrade_status.Run {
+        fn upgradeFacts(raw: *anyopaque) @import("session_upgrade.zig").Upgrade {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            return self.run;
+            return .{ .run = self.run };
         }
         fn caps(_: *anyopaque) Caps {
             return .{};
@@ -1450,7 +1450,7 @@ test "App root closes settings with Escape even while an Upgrade could be cancel
             .save = Fixture.save,
             .save_state = Fixture.saveState,
             .upgrade = Fixture.upgrade,
-            .run = Fixture.running,
+            .upgrade_facts = Fixture.upgradeFacts,
             .caps = Fixture.caps,
         } } };
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .phase = .capturing };
