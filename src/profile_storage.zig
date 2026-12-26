@@ -20,6 +20,16 @@ pub const Status = struct {
 pub const Snapshot = Timing.Contents;
 pub const Action = union(enum) { enable: ?u64, timings, memory, disable, clear };
 
+pub const Changes = struct {
+    const Outcome = enum { unchanged, committed, uncertain, cleanup_uncertain };
+    timings: Outcome = .unchanged,
+    memory: Outcome = .unchanged,
+
+    pub fn unchanged(self: Changes) bool {
+        return self.timings == .unchanged and self.memory == .unchanged;
+    }
+};
+
 const private_file = @import("private_file.zig");
 const c = @import("posix");
 fn open(io: Io, path: []const u8, mode: enum { inspect, write, create }) !Io.File {
@@ -65,7 +75,7 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
             signature: [8]u8 = magic,
             generation: u64 = 0,
             enabled: u64 = 0,
-            limit: u64 = default_bytes,
+            limit: u64 = if (Item == MemoryRecord) min_bytes else default_bytes,
             first: u64 = 0,
             count: u64 = 0,
             evicted: u64 = 0,
@@ -102,6 +112,43 @@ fn Ring(comptime Item: type, comptime magic: [8]u8) type {
             fn commit(h: *Header, io: Io, file: Io.File) !void {
                 h.checksum = h.digest();
                 try file.writePositionalAll(io, std.mem.asBytes(h), 0);
+            }
+
+            fn observed(h: Header, io: Io, file: Io.File, old: Header) error{InvalidProfile}!Changes.Outcome {
+                const actual = load(io, file) catch |err| switch (err) {
+                    error.InvalidProfile => return error.InvalidProfile,
+                    else => return .uncertain,
+                };
+                if (std.meta.eql(actual, old)) return .unchanged;
+                return if (std.meta.eql(actual, h)) .committed else .uncertain;
+            }
+
+            fn restore(h: Header, io: Io, file: Io.File, old: Header, outcome: *Changes.Outcome) !void {
+                var saved = old;
+                saved.commit(io, file) catch |err| {
+                    outcome.* = h.observed(io, file, saved) catch .uncertain;
+                    return err;
+                };
+                outcome.* = .unchanged;
+            }
+
+            fn publish(h: *Header, io: Io, file: Io.File, old: Header, outcome: *Changes.Outcome) !void {
+                h.commit(io, file) catch |err| {
+                    outcome.* = h.observed(io, file, old) catch {
+                        try h.restore(io, file, old, outcome);
+                        return err;
+                    };
+                    return err;
+                };
+                outcome.* = .committed;
+            }
+
+            fn trim(h: Header, io: Io, file: Io.File, outcome: *Changes.Outcome) !void {
+                if (h.count != 0) return;
+                file.setLength(io, @sizeOf(Header)) catch |err| {
+                    outcome.* = .cleanup_uncertain;
+                    return err;
+                };
             }
 
             fn describe(h: Header, io: Io, file: Io.File) !Status {
@@ -206,15 +253,31 @@ fn sidePath(path: []const u8, buf: []u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}/memory.bin", .{std.fs.path.dirname(path) orelse return error.InvalidProfilePath});
 }
 
-fn memoryConfig(io: Io, path: []const u8, old: Timing.Header, next: Timing.Header, action: Action) !void {
+const MemoryChange = struct {
+    file: Io.File,
+    old: Memory.Header,
+    next: Memory.Header,
+
+    fn restore(self: MemoryChange, io: Io, changes: *Changes) !void {
+        if (changes.timings != .unchanged or changes.memory == .unchanged) return;
+        try self.next.restore(io, self.file, self.old, &changes.memory);
+    }
+};
+
+fn memoryConfig(io: Io, path: []const u8, old: Timing.Header, next: Timing.Header, action: Action) !?MemoryChange {
+    if (action == .enable and old.enabled == 1) return null;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const file = open(io, try sidePath(path, &buf), if (action == .memory) .create else .write) catch |err| switch (err) {
-        error.FileNotFound => if (action != .memory) return else return err,
+        error.FileNotFound => if (action != .memory) return null else return err,
         else => return err,
     };
-    defer file.close(io);
-    var h = Memory.Header.load(io, file) catch |err| if (err == error.InvalidProfile and action == .clear) Memory.Header{} else return err;
-    if (h.generation != old.generation) h = .{};
+    errdefer file.close(io);
+    const previous = Memory.Header.load(io, file) catch |err| if (err == error.InvalidProfile and action == .clear) Memory.Header{} else return err;
+    return .{ .file = file, .old = previous, .next = configuredMemory(previous, old, next, action) };
+}
+
+fn configuredMemory(previous: Memory.Header, old: Timing.Header, next: Timing.Header, action: Action) Memory.Header {
+    var h = if (previous.generation == old.generation) previous else Memory.Header{};
     const recording = switch (action) {
         .memory => true,
         .timings, .disable => false,
@@ -224,9 +287,7 @@ fn memoryConfig(io: Io, path: []const u8, old: Timing.Header, next: Timing.Heade
     if (recording and h.enabled == 0) h.host = 0;
     h.generation = next.generation;
     h.enabled = @intFromBool(recording);
-    h.limit = min_bytes;
-    try h.commit(io, file);
-    if (h.count == 0) try file.setLength(io, @sizeOf(Memory.Header));
+    return h;
 }
 
 pub fn memory(io: Io, path: []const u8, gpa: std.mem.Allocator, count: usize) !Memory.Contents {
@@ -238,11 +299,12 @@ pub fn memory(io: Io, path: []const u8, gpa: std.mem.Allocator, count: usize) !M
     defer file.close(io);
     const h = try Timing.Header.load(io, file);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const snapshot = try Memory.snapshot(io, try sidePath(path, &buf), gpa, count);
+    var snapshot = try Memory.snapshot(io, try sidePath(path, &buf), gpa, count);
     if (snapshot.status.generation != h.generation or snapshot.status.limit_bytes != min_bytes) {
         gpa.free(snapshot.records);
         return empty;
     }
+    if (h.enabled == 0) snapshot.status.enabled = false;
     return snapshot;
 }
 
@@ -282,35 +344,76 @@ fn configured(old: Timing.Header, action: Action) !Timing.Header {
     return h;
 }
 
-pub fn configure(io: Io, path: []const u8, action: Action) !Status {
+fn createsHistory(action: Action) !bool {
     if (action == .enable) if (action.enable) |limit| {
         if (!Timing.validLimit(limit)) return error.InvalidProfileLimit;
     };
-    const create = action == .enable or action == .timings or action == .memory;
-    const file = open(io, path, if (create) .create else .write) catch |err| switch (err) {
-        error.FileNotFound => if (create) return err else return .{},
+    return action == .enable or action == .timings or action == .memory;
+}
+
+fn requireMissingTimings(io: Io, path: []const u8) !void {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
         else => return err,
     };
-    defer file.close(io);
-    const old = Timing.Header.load(io, file) catch |err| switch (err) {
+    return error.ProfileBusy;
+}
+
+pub fn configure(io: Io, path: []const u8, action: Action, changes: *Changes) !Status {
+    changes.* = .{};
+    const create = try createsHistory(action);
+    const file = open(io, path, if (create) .create else .write) catch |err| switch (err) {
+        error.FileNotFound => if (create) return err else null,
+        else => return err,
+    };
+    defer if (file) |f| f.close(io);
+    if (file == null and action == .disable) return .{};
+    const old = if (file) |f| Timing.Header.load(io, f) catch |err| switch (err) {
         error.InvalidProfile => if (action == .clear) Timing.Header{} else return err,
         else => return err,
-    };
+    } else Timing.Header{};
     var h = try configured(old, action);
-    const rotate = action == .clear or old.enabled != h.enabled;
-    if (rotate) io.random(std.mem.asBytes(&h.generation));
-    if (action == .memory or action == .timings or rotate) {
-        memoryConfig(io, path, old, h, action) catch |err| {
-            if (action == .disable) try h.commit(io, file);
-            return err;
+    if (action == .clear or old.enabled != h.enabled) io.random(std.mem.asBytes(&h.generation));
+    var failure: ?anyerror = null;
+    var side = memoryConfig(io, path, old, h, action) catch |err| blk: {
+        failure = err;
+        break :blk null;
+    };
+    defer if (side) |m| m.file.close(io);
+    if (side) |*m| {
+        if (file == null) try requireMissingTimings(io, path);
+        m.next.publish(io, m.file, m.old, &changes.memory) catch |err| {
+            failure = err;
         };
     }
-    try h.commit(io, file);
-    if (h.count == 0) try file.setLength(io, @sizeOf(Timing.Header));
-    return h.describe(io, file);
+    if (file) |f| {
+        if (failure == null or action == .disable) {
+            if (failure != null and changes.memory != .committed) h.generation = old.generation;
+            h.publish(io, f, old, &changes.timings) catch |err| {
+                failure = err;
+            };
+        }
+        if (changes.timings != .committed) {
+            if (side) |m| try m.restore(io, changes);
+            return failure.?;
+        }
+        h.trim(io, f, &changes.timings) catch |err| {
+            failure = err;
+        };
+    }
+    if (side) |m| {
+        if (changes.memory == .committed) try m.next.trim(io, m.file, &changes.memory);
+    }
+    if (failure) |err| return err;
+    return if (file) |f| h.describe(io, f) else .{};
 }
 
 const testing = std.testing;
+pub fn testConfigure(io: Io, path: []const u8, action: Action) !Status {
+    var changes: Changes = .{};
+    return configure(io, path, action, &changes);
+}
+
 fn testPath(dir: Io.Dir, buf: []u8) ![]const u8 {
     const len = try dir.realPath(testing.io, buf);
     const suffix = "/.rui-profile/profile.bin";
@@ -327,8 +430,8 @@ test "profile storage pools clients and keeps the newest complete records across
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const path = try testPath(tmp.dir, &buf);
     try testing.expectEqual(Status{}, try status(io, path));
-    try testing.expectError(error.InvalidProfileLimit, configure(io, path, .{ .enable = 1 }));
-    const on = try configure(io, path, .{ .enable = min_bytes });
+    try testing.expectError(error.InvalidProfileLimit, testConfigure(io, path, .{ .enable = 1 }));
+    const on = try testConfigure(io, path, .{ .enable = min_bytes });
     const n = (Timing.Header{ .limit = min_bytes }).capacity();
     const batch = try testing.allocator.alloc(Record, n + 1);
     defer testing.allocator.free(batch);
@@ -346,28 +449,28 @@ test "profile storage pools clients and keeps the newest complete records across
     defer testing.allocator.free(snap.records);
     try testing.expectEqualSlices(Record, &.{ batch[n - 2], other, other }, snap.records);
     try testing.expectEqual(Host.mixed, snap.status.host);
-    try testing.expectEqual(on.generation, (try configure(io, path, .{ .enable = null })).generation);
+    try testing.expectEqual(on.generation, (try testConfigure(io, path, .{ .enable = null })).generation);
     try testing.expectEqual(1, snap.status.evicted);
     try testing.expectEqual(3, snap.status.dropped);
     try testing.expectEqual(1, snap.status.oldest_ms.?);
     try testing.expect(snap.status.used_bytes <= min_bytes and snap.status.used_bytes > 0);
-    try testing.expectError(error.ProfileClearRequired, configure(io, path, .{ .enable = default_bytes }));
+    try testing.expectError(error.ProfileClearRequired, testConfigure(io, path, .{ .enable = default_bytes }));
     try append(io, path, on.generation, batch, 0);
     const all = try read(io, path, testing.allocator, batch.len);
     defer testing.allocator.free(all.records);
     try testing.expectEqualSlices(Record, batch[1..], all.records);
     try testing.expectEqual(n + 2, all.status.evicted);
-    const cleared = try configure(io, path, .clear);
+    const cleared = try testConfigure(io, path, .clear);
     try testing.expect(cleared.enabled and cleared.records == 0 and cleared.used_bytes < min_bytes);
     try testing.expectError(error.ProfileChanged, append(io, path, on.generation, &.{sample}, 0));
     try append(io, path, cleared.generation, &.{other}, 0);
     try testing.expectEqual(Host.partial, (try status(io, path)).host);
     try append(io, path, cleared.generation, &.{sample}, 0);
     try testing.expectEqual(Host.mixed, (try status(io, path)).host);
-    const off = try configure(io, path, .disable);
+    const off = try testConfigure(io, path, .disable);
     try testing.expect(!off.enabled and off.records == 2);
     try testing.expectError(error.ProfileChanged, append(io, path, cleared.generation, &.{sample}, 0));
-    try testing.expectEqual(min_bytes, (try configure(io, path, .{ .enable = null })).limit_bytes);
+    try testing.expectEqual(min_bytes, (try testConfigure(io, path, .{ .enable = null })).limit_bytes);
 }
 
 fn publish(path: []const u8, generation: u64) !void {
@@ -387,7 +490,7 @@ test "profile storage live readers see whole batches and invalid phase tags fail
     defer tmp.cleanup();
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const path = try testPath(tmp.dir, &buf);
-    const on = try configure(io, path, .{ .enable = null });
+    const on = try testConfigure(io, path, .{ .enable = null });
     {
         const thread = try std.Thread.spawn(.{}, publish, .{ path, on.generation });
         defer thread.join();
@@ -405,7 +508,7 @@ test "profile storage live readers see whole batches and invalid phase tags fail
     try testing.expectError(error.InvalidProfile, read(io, path, testing.allocator, 40));
     try file.setLength(io, 3);
     try testing.expectError(error.InvalidProfile, status(io, path));
-    try testing.expect(!(try configure(io, path, .clear)).enabled);
+    try testing.expect(!(try testConfigure(io, path, .clear)).enabled);
 }
 
 test "profile storage refuses hard links and permissive directories" {
@@ -419,12 +522,12 @@ test "profile storage refuses hard links and permissive directories" {
     var dir = try tmp.dir.openDir(io, ".rui-profile", .{ .iterate = true });
     defer dir.close(io);
     try dir.setPermissions(io, .fromMode(0o750));
-    try testing.expectError(error.InsecureCredentialDirectory, configure(io, path, .{ .enable = null }));
+    try testing.expectError(error.InsecureCredentialDirectory, testConfigure(io, path, .{ .enable = null }));
     try dir.setPermissions(io, .fromMode(0o700));
     const other = try tmp.dir.createFile(io, "other", .{ .permissions = .fromMode(0o600) });
     defer other.close(io);
     try tmp.dir.hardLink("other", dir, "profile.bin", io, .{});
-    try testing.expectError(error.InsecureProfile, configure(io, path, .{ .enable = null }));
+    try testing.expectError(error.InsecureProfile, testConfigure(io, path, .{ .enable = null }));
     try testing.expectEqual(0, (try other.stat(io)).size);
 }
 
@@ -435,9 +538,9 @@ test "memory profile stays bounded independently and old timing writers invalida
     defer tmp.cleanup();
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const path = try testPath(tmp.dir, &buf);
-    _ = try configure(io, path, .{ .enable = min_bytes });
+    _ = try testConfigure(io, path, .{ .enable = min_bytes });
     try testing.expect(!(try memory(io, path, testing.allocator, 1)).status.enabled);
-    const on = try configure(io, path, .memory);
+    const on = try testConfigure(io, path, .memory);
     const n = (Memory.Header{ .limit = min_bytes }).capacity();
     const batch = try testing.allocator.alloc(MemoryRecord, n + 1);
     defer testing.allocator.free(batch);
@@ -452,14 +555,14 @@ test "memory profile stays bounded independently and old timing writers invalida
     try testing.expectEqual(1, stored.status.evicted);
     try testing.expectEqual(2, stored.status.dropped);
     try testing.expectEqual(1, (try status(io, path)).records);
-    const off = try configure(io, path, .disable);
+    const off = try testConfigure(io, path, .disable);
     try testing.expectError(error.ProfileChanged, appendMemory(io, path, on.generation, batch, 0));
     const retained = try memory(io, path, testing.allocator, 0);
     try testing.expect(!retained.status.enabled);
     try testing.expectEqual(n, retained.status.records);
-    _ = try configure(io, path, .{ .enable = null });
+    _ = try testConfigure(io, path, .{ .enable = null });
     try testing.expect(!(try memory(io, path, testing.allocator, 0)).status.enabled);
-    const again = try configure(io, path, .memory);
+    const again = try testConfigure(io, path, .memory);
     try testing.expect(off.generation != again.generation);
     {
         const file = try open(io, path, .write);
@@ -469,14 +572,215 @@ test "memory profile stays bounded independently and old timing writers invalida
         old.enabled = 0;
         try old.commit(io, file);
     }
-    _ = try configure(io, path, .{ .enable = null });
+    _ = try testConfigure(io, path, .{ .enable = null });
     const stale = try memory(io, path, testing.allocator, 0);
     try testing.expect(!stale.status.enabled);
     try testing.expectEqual(0, stale.status.records);
-    _ = try configure(io, path, .memory);
-    const cleared = try configure(io, path, .clear);
+    _ = try testConfigure(io, path, .memory);
+    const cleared = try testConfigure(io, path, .clear);
     const empty = try memory(io, path, testing.allocator, 0);
     try testing.expect(empty.status.enabled);
     try testing.expectEqual(0, empty.status.records);
     try testing.expectEqual(cleared.generation, empty.status.generation);
+}
+
+fn seedHistory(path: []const u8) !void {
+    const on = try testConfigure(testing.io, path, .memory);
+    try append(testing.io, path, on.generation, &.{sample}, 0);
+    try appendMemory(testing.io, path, on.generation, &.{.{ .unix_ms = 2, .participant = 5, .phase = .paint, .trigger_ns = 3, .events = 1, .terminal = .{}, .attempt = 0, .host = .{} }}, 0);
+}
+
+test "profile configuration clears only existing private history even when timings are missing" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    _ = try testConfigure(io, path, .clear);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".rui-profile", .{}));
+    try seedHistory(path);
+    try tmp.dir.deleteFile(io, ".rui-profile/profile.bin");
+    const side = try tmp.dir.openFile(io, ".rui-profile/memory.bin", .{ .mode = .read_write });
+    defer side.close(io);
+    try side.setPermissions(io, .fromMode(0o640));
+    try testing.expectError(error.InsecureCredentialFile, testConfigure(io, path, .clear));
+    try side.setPermissions(io, .fromMode(0o600));
+    try testing.expectEqual(1, (try Memory.Header.load(io, side)).count);
+    _ = try testConfigure(io, path, .clear);
+    try testing.expectEqual(0, (try Memory.Header.load(io, side)).count);
+    try testing.expectEqual(@sizeOf(Memory.Header), (try side.stat(io)).size);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".rui-profile/profile.bin", .{}));
+}
+
+test "profile configuration refuses an orphan clear overtaken by memory enable" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    _ = try testConfigure(io, path, .memory);
+    try tmp.dir.deleteFile(io, ".rui-profile/profile.bin");
+    const Enable = struct {
+        threadlocal var pending: ?[]const u8 = null;
+
+        fn beforeLock(userdata: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!bool {
+            if (pending) |target| {
+                pending = null;
+                seedHistory(target) catch unreachable;
+            }
+            return testing.io.vtable.fileTryLock(userdata, file, lock);
+        }
+    };
+    Enable.pending = path;
+    defer Enable.pending = null;
+    var vtable = io.vtable.*;
+    vtable.fileTryLock = Enable.beforeLock;
+    var racing = io;
+    racing.vtable = &vtable;
+    var changes: Changes = .{};
+    const result = configure(racing, path, .clear, &changes);
+    const timing = try status(io, path);
+    const side = (try memory(io, path, testing.allocator, 0)).status;
+    try testing.expect(timing.enabled and side.enabled);
+    try testing.expectEqual(1, timing.records);
+    try testing.expectEqual(1, side.records);
+    try testing.expectError(error.ProfileBusy, result);
+    try testing.expect(changes.unchanged());
+    try testing.expect((try testConfigure(io, path, .clear)).enabled);
+    try testing.expect((try memory(io, path, testing.allocator, 0)).status.enabled);
+}
+
+const ConfigFault = struct {
+    const Cut = enum { before_commit, partial_commit, after_commit, before_trim, after_trim };
+    threadlocal var target: Io.File.INode = undefined;
+    threadlocal var cut: ?Cut = null;
+
+    fn interrupt(file: Io.File, where: Cut) !void {
+        if (cut != where or (file.stat(testing.io) catch unreachable).inode != target) return;
+        cut = null;
+        return error.InputOutput;
+    }
+
+    fn write(userdata: ?*anyopaque, file: Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) Io.File.WritePositionalError!usize {
+        if (cut == .partial_commit and (file.stat(testing.io) catch unreachable).inode == target) {
+            cut = .before_commit;
+            return testing.io.vtable.fileWritePositional(userdata, file, header, &.{data[0][0..@offsetOf(Timing.Header, "checksum")]}, splat, offset);
+        }
+        try interrupt(file, .before_commit);
+        const n = try testing.io.vtable.fileWritePositional(userdata, file, header, data, splat, offset);
+        try interrupt(file, .after_commit);
+        return n;
+    }
+
+    fn failReadback(userdata: ?*anyopaque, file: Io.File, data: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
+        if (cut == null and (file.stat(testing.io) catch unreachable).inode == target) return error.InputOutput;
+        return testing.io.vtable.fileReadPositional(userdata, file, data, offset);
+    }
+
+    fn trim(userdata: ?*anyopaque, file: Io.File, size: u64) Io.File.SetLengthError!void {
+        try interrupt(file, .before_trim);
+        try testing.io.vtable.fileSetLength(userdata, file, size);
+        try interrupt(file, .after_trim);
+    }
+};
+
+fn retryConfiguration(action: Action, ring: enum { timings, memory }, cut: ConfigFault.Cut) !void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    const trimming = cut == .before_trim or cut == .after_trim;
+    const seeded = !trimming or action == .clear;
+    if (seeded) try seedHistory(path) else _ = try testConfigure(io, path, .memory);
+    if (action == .memory or action == .enable or action == .timings) _ = try testConfigure(io, path, .disable);
+    var vtable = io.vtable.*;
+    vtable.fileWritePositional = ConfigFault.write;
+    vtable.fileSetLength = ConfigFault.trim;
+    const target = if (ring == .memory) ".rui-profile/memory.bin" else ".rui-profile/profile.bin";
+    ConfigFault.target = (try tmp.dir.statFile(io, target, .{})).inode;
+    ConfigFault.cut = cut;
+    var broken = io;
+    broken.vtable = &vtable;
+    var changes: Changes = .{};
+    try testing.expectError(error.InputOutput, configure(broken, path, action, &changes));
+    const before = (try memory(io, path, testing.allocator, 0)).status;
+    const current = try status(io, path);
+    const both = trimming or (cut == .after_commit and (ring == .timings or action == .disable));
+    const off = action == .disable and ring == .memory;
+    try testing.expectEqual(Changes{
+        .timings = if (trimming and ring == .timings) .cleanup_uncertain else if (both or off) .committed else .unchanged,
+        .memory = if (trimming and ring == .memory) .cleanup_uncertain else if (both) .committed else .unchanged,
+    }, changes);
+    try testing.expectEqual(@as(u64, @intFromBool(seeded and !(action == .clear and both))), before.records);
+    try testing.expectEqual(before.records, current.records);
+    if (before.records != 0) {
+        const timings = try read(io, path, testing.allocator, 1);
+        defer testing.allocator.free(timings.records);
+        const samples = try memory(io, path, testing.allocator, 1);
+        defer testing.allocator.free(samples.records);
+        try testing.expectEqual(1, timings.records[0].unix_ms);
+        try testing.expectEqual(2, samples.records[0].unix_ms);
+    }
+    if (off) try testing.expect(!current.enabled and !before.enabled);
+    if (action == .clear) try testing.expect(current.enabled and before.enabled);
+    const timing = try testConfigure(io, path, action);
+    const retained = try memory(io, path, testing.allocator, 1);
+    defer testing.allocator.free(retained.records);
+    try testing.expectEqual(action != .disable, timing.enabled);
+    try testing.expectEqual(action == .memory or action == .clear, retained.status.enabled);
+    try testing.expectEqual(@as(u64, @intFromBool(seeded and action != .clear)), timing.records);
+    try testing.expectEqual(timing.records, retained.records.len);
+    if (timing.records != 0) try testing.expectEqual(2, retained.records[0].unix_ms);
+    if (action == .clear) try testing.expectEqual(@sizeOf(Timing.Header), (try tmp.dir.statFile(io, target, .{})).size);
+}
+
+test "profile configuration retries preserve both histories and disabled consent across mode changes" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    for ([_]Action{ .memory, .{ .enable = null }, .timings }) |action| {
+        for (std.meta.tags(ConfigFault.Cut)) |cut| {
+            try retryConfiguration(action, .timings, cut);
+            try retryConfiguration(action, .memory, cut);
+        }
+    }
+}
+
+test "profile configuration preserves both histories when disable fails on either ring" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    for (std.meta.tags(ConfigFault.Cut)) |cut| {
+        try retryConfiguration(.disable, .memory, cut);
+        try retryConfiguration(.disable, .timings, cut);
+    }
+}
+
+test "profile configuration retries preserve enabled modes across a failed clear" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    for (std.meta.tags(ConfigFault.Cut)) |cut| {
+        try retryConfiguration(.clear, .timings, cut);
+        try retryConfiguration(.clear, .memory, cut);
+    }
+}
+
+test "profile configuration reports a committed peer when a failed timing write cannot be verified" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    try seedHistory(path);
+    var vtable = io.vtable.*;
+    vtable.fileWritePositional = ConfigFault.write;
+    vtable.fileReadPositional = ConfigFault.failReadback;
+    ConfigFault.target = (try tmp.dir.statFile(io, ".rui-profile/profile.bin", .{})).inode;
+    ConfigFault.cut = .after_commit;
+    var broken = io;
+    broken.vtable = &vtable;
+    var changes: Changes = .{};
+    try testing.expectError(error.InputOutput, configure(broken, path, .disable, &changes));
+    try testing.expectEqual(Changes{ .timings = .uncertain, .memory = .committed }, changes);
+    try testing.expect(!(try status(io, path)).enabled);
+    try testing.expectEqual(1, (try memory(io, path, testing.allocator, 0)).status.records);
 }

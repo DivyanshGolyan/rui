@@ -241,6 +241,13 @@ pub fn status(io: Io, home: []const u8, allocator: std.mem.Allocator) !Status {
     };
 }
 
+pub fn writeStatus(io: Io, home: []const u8, allocator: std.mem.Allocator, writer: *Io.Writer) !void {
+    const info = try status(io, home, allocator);
+    defer allocator.free(info.path);
+    try std.json.Stringify.value(info, .{ .escape_unicode = true }, writer);
+    try writer.writeByte('\n');
+}
+
 pub fn writeRecent(io: Io, home: []const u8, allocator: std.mem.Allocator, max_records: usize, writer: *Io.Writer) !void {
     if (max_records == 0 or max_records > 100_000) return error.InvalidProfileCount;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -264,6 +271,7 @@ pub fn writeMemory(io: Io, home: []const u8, allocator: std.mem.Allocator, max_r
 
 pub fn advice(err: anyerror) []const u8 {
     return switch (err) {
+        error.WriteFailed => "Could not write profile output. Check the destination and run rui profile status.",
         error.ProfileClearRequired => "Changing the limit requires empty history. To discard it, run rui profile disable and rui profile clear first.",
         error.InvalidProfile => "The recording is damaged. Run rui profile clear to discard its history.",
         error.ProfileBusy => "Another client is using the recording. Try again shortly.",
@@ -272,43 +280,64 @@ pub fn advice(err: anyerror) []const u8 {
     };
 }
 
-pub fn setMode(io: Io, home: []const u8, mode: Mode) !void {
+pub const Action = storage.Action;
+pub const Changes = storage.Changes;
+
+pub fn outcome(comptime view: enum { cli, settings }, publication: ?Changes) []const u8 {
+    const changes = publication orelse return "";
+    return switch (changes.timings) {
+        inline else => |timings| switch (changes.memory) {
+            inline else => |mem| comptime switch (view) {
+                .cli => " Timings " ++ outcomeText(timings) ++ ", memory " ++ outcomeText(mem) ++ ".",
+                .settings => " Time " ++ compactOutcome(timings) ++ " Mem " ++ compactOutcome(mem),
+            },
+        },
+    };
+}
+
+fn outcomeText(comptime value: anytype) []const u8 {
+    return if (value == .cleanup_uncertain) "committed (cleanup uncertain)" else @tagName(value);
+}
+
+fn compactOutcome(comptime value: anytype) []const u8 {
+    return switch (value) {
+        .unchanged => "same",
+        .committed => "saved",
+        .uncertain => "?",
+        .cleanup_uncertain => "trim?",
+    };
+}
+
+pub fn setMode(io: Io, home: []const u8, mode: Mode, changes: *Changes) !void {
     try configure(io, home, switch (mode) {
         .off => .disable,
         .timings => .timings,
         .timings_memory => .memory,
-    });
+    }, changes);
 }
 
-pub fn enable(io: Io, home: []const u8, limit: ?u64) !void {
-    try configure(io, home, .{ .enable = limit });
-}
-
-pub fn enableMemory(io: Io, home: []const u8) !void {
-    try configure(io, home, .memory);
-}
-
-pub fn disable(io: Io, home: []const u8) !void {
-    try configure(io, home, .disable);
-}
-
-pub fn clear(io: Io, home: []const u8) !void {
-    try configure(io, home, .clear);
-}
-
-fn configure(io: Io, home: []const u8, action: storage.Action) !void {
+pub fn configure(io: Io, home: []const u8, action: Action, changes: *Changes) !void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try filePath(home, &buf);
-    const next = try storage.configure(io, path, action);
+    const result = storage.configure(io, path, action, changes);
     if (terminal_path) |current| {
-        if (!std.mem.eql(u8, current, path)) return;
-        if (enabled() and next.enabled and writing_generation.load(.acquire) == next.generation) {
-            if (action == .memory or action == .timings) try refreshSampling(io, current, next.generation);
-            return;
+        if (std.mem.eql(u8, current, path)) {
+            const next = result catch |err| blk: {
+                if (changes.unchanged()) return err;
+                break :blk storage.status(io, path) catch |read_err| {
+                    if (!stopWriter()) reportFailure();
+                    return read_err;
+                };
+            };
+            if (enabled() and next.enabled and writing_generation.load(.acquire) == next.generation) {
+                if (action == .memory or action == .timings) try refreshSampling(io, current, next.generation);
+            } else {
+                if (!stopWriter()) reportFailure();
+                if (next.enabled) try startWriter(io, current, next.generation, .follow);
+            }
         }
-        if (!stopWriter()) reportFailure();
-        if (next.enabled) try startWriter(io, current, next.generation, .follow);
     }
+    _ = try result;
 }
 
 var terminal_path: ?[]const u8 = null;
@@ -488,12 +517,13 @@ fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch, recording: Re
 
 test "profile counts incoming gaps and failed records exactly once through recovery" {
     const t = std.testing;
+    var changes: Changes = .{};
     if (!@import("os").supported) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
-    try enable(t.io, home, null);
+    try configure(t.io, home, .{ .enable = null }, &changes);
     var name: [std.fs.max_path_bytes]u8 = undefined;
     const path = try filePath(home, &name);
     const generation = (try storage.status(t.io, path)).generation;
@@ -520,12 +550,13 @@ test "profile counts incoming gaps and failed records exactly once through recov
 
 test "profile persistent append failure survives a successful poll and reports final flush loss" {
     const t = std.testing;
+    var changes: Changes = .{};
     if (!@import("os").supported) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
-    try enable(t.io, home, null);
+    try configure(t.io, home, .{ .enable = null }, &changes);
     var name: [std.fs.max_path_bytes]u8 = undefined;
     const path = try filePath(home, &name);
     const lock = try Io.Dir.openFileAbsolute(t.io, path, .{ .mode = .read_write });
@@ -566,6 +597,7 @@ test "profile persistent append failure survives a successful poll and reports f
 
 test "profile live enable, flush on shutdown, private snapshot and restart" {
     const t = std.testing;
+    var changes: Changes = .{};
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -574,10 +606,10 @@ test "profile live enable, flush on shutdown, private snapshot and restart" {
         try start(t.io, home);
         defer stop();
         try t.expect(!enabled());
-        try enable(t.io, home, null);
+        try configure(t.io, home, .{ .enable = null }, &changes);
         try t.expect(enabled());
         const prior = begin();
-        try clear(t.io, home);
+        try configure(t.io, home, .clear, &changes);
         end(prior, .task_wait, 0);
         span(prior, .host_handler, 10, 500);
         try t.expectEqual(0, testCount(.task_wait));
@@ -594,9 +626,9 @@ test "profile live enable, flush on shutdown, private snapshot and restart" {
     try t.expect(std.mem.indexOf(u8, output.written(), "host_handler") != null);
     try t.expect(std.mem.indexOf(u8, output.written(), home) == null);
     try t.expectEqual(2, (try storage.status(t.io, terminal_path.?)).records);
-    try disable(t.io, home);
+    try configure(t.io, home, .disable, &changes);
     try t.expect(!enabled());
-    try clear(t.io, home);
+    try configure(t.io, home, .clear, &changes);
     const info = try status(t.io, home, t.allocator);
     defer t.allocator.free(info.path);
     try t.expectEqual(0, info.records);
@@ -604,27 +636,28 @@ test "profile live enable, flush on shutdown, private snapshot and restart" {
 
 test "profile modes reconcile an open client with CLI changes and retain both histories" {
     const t = std.testing;
+    var changes: Changes = .{};
     if (!@import("os").supported) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
-    try enable(t.io, home, storage.min_bytes);
+    try configure(t.io, home, .{ .enable = storage.min_bytes }, &changes);
     try start(t.io, home);
     defer stop();
     const path = terminal_path.?;
     try t.expect(!requestMemory(begin()));
-    _ = try storage.configure(t.io, path, .memory);
-    try setMode(t.io, home, .timings_memory);
+    _ = try storage.testConfigure(t.io, path, .memory);
+    try setMode(t.io, home, .timings_memory, &changes);
     try t.expect(requestMemory(begin()));
     end(begin(), .paint, 0);
     try t.expect(stopChecked());
     try start(t.io, home);
-    try enable(t.io, home, null);
+    try configure(t.io, home, .{ .enable = null }, &changes);
     const on = try status(t.io, home, t.allocator);
     defer t.allocator.free(on.path);
     try t.expectEqual(Mode.timings_memory, on.mode());
-    try setMode(t.io, home, .timings);
+    try setMode(t.io, home, .timings, &changes);
     try t.expect(enabled());
     try t.expect(!requestMemory(begin() + memory.interval_ns));
     const timings = try status(t.io, home, t.allocator);
@@ -633,21 +666,22 @@ test "profile modes reconcile an open client with CLI changes and retain both hi
     try t.expectEqual(storage.min_bytes, timings.limit_bytes);
     try t.expectEqual(1, timings.records);
     try t.expectEqual(1, timings.memory_profile.records);
-    try setMode(t.io, home, .timings_memory);
+    try setMode(t.io, home, .timings_memory, &changes);
     try t.expect(requestMemory(begin()));
-    try setMode(t.io, home, .off);
+    try setMode(t.io, home, .off, &changes);
     try t.expect(!enabled());
     const off = try status(t.io, home, t.allocator);
     defer t.allocator.free(off.path);
     try t.expectEqual(Mode.off, off.mode());
     try t.expectEqual(1, off.records);
     try t.expectEqual(1, off.memory_profile.records);
-    try setMode(t.io, home, .timings);
+    try setMode(t.io, home, .timings, &changes);
     try t.expect(!requestMemory(begin()));
 }
 
 test "profile memory transitions keep queued and in-flight timings until Off" {
     const t = std.testing;
+    var changes: Changes = .{};
     if (!@import("os").supported) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -655,7 +689,7 @@ test "profile memory transitions keep queued and in-flight timings until Off" {
     const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try filePath(home, &path_buf);
-    try setMode(t.io, home, .timings);
+    try setMode(t.io, home, .timings, &changes);
     try start(t.io, home);
     defer stop();
     const Attempt = @import("client.zig").Attempt;
@@ -666,7 +700,7 @@ test "profile memory transitions keep queued and in-flight timings until Off" {
         attempt.memory = requestMemory(attempt.start);
         try t.expectEqual(mode == .timings, attempt.memory);
         end(attempt.start, .paint, attempt.id);
-        try setMode(t.io, home, mode);
+        try setMode(t.io, home, mode, &changes);
         if (mode == .timings) cutoff = (try storage.memory(t.io, path, t.allocator, 0)).status.records;
         attempt.finish();
     }
@@ -675,9 +709,9 @@ test "profile memory transitions keep queued and in-flight timings until Off" {
     try t.expectEqual(cutoff, (try storage.memory(t.io, path, t.allocator, 0)).status.records);
     try start(t.io, home);
     const prior = Attempt.begin(t.io);
-    try setMode(t.io, home, .off);
+    try setMode(t.io, home, .off, &changes);
     try t.expectEqual(0, begin());
-    try setMode(t.io, home, .timings);
+    try setMode(t.io, home, .timings, &changes);
     prior.finish();
     try t.expect(stopChecked());
     const history = try storage.read(t.io, path, t.allocator, 10);
@@ -702,14 +736,14 @@ test "profile modes follow external memory changes while timings stay enabled" {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     var name: [std.fs.max_path_bytes]u8 = undefined;
     const path = try filePath(buf[0..try tmp.dir.realPath(t.io, &buf)], &name);
-    var generation = (try storage.configure(t.io, path, .timings)).generation;
+    var generation = (try storage.testConfigure(t.io, path, .timings)).generation;
     var batch: Batch = .{};
     stopping.store(false, .release);
     defer stop();
-    _ = try storage.configure(t.io, path, .memory);
+    _ = try storage.testConfigure(t.io, path, .memory);
     poll(t.io, path, &generation, &batch, .follow);
     try t.expect(requestMemory(begin()));
-    _ = try storage.configure(t.io, path, .timings);
+    _ = try storage.testConfigure(t.io, path, .timings);
     poll(t.io, path, &generation, &batch, .follow);
     try t.expect(enabled());
     try t.expect(!requestMemory(begin() + memory.interval_ns));
@@ -717,12 +751,13 @@ test "profile modes follow external memory changes while timings stay enabled" {
 
 test "memory profile coalesces Host requests and separates terminal bytes from timing history" {
     const t = std.testing;
+    var changes: Changes = .{};
     if (!@import("os").supported) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
-    try enableMemory(t.io, home);
+    try configure(t.io, home, .memory, &changes);
     var host: memory.Host = .{};
     host.publish(.{ .occupied = 3, .releases = 4 });
     const sample = host.sample(t.io).?;
