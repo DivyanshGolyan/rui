@@ -3827,14 +3827,13 @@
           "wait": "The project has a README"
         }
       ],
-      "absent_regex": ["[·] [0-9]+ failed", "\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
+      "absent_regex": ["(?m)^(?![^\\n]*\\bzig +⧉)[^\\n]*⧉", "[·] [0-9]+ failed", "\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
       "expect": [
         "\u2713 3 steps",
         "The project has a README",
         "retry policy notes"
       ],
       "absent": [
-        "\u29c9",
         "asks before Bash/MCP",
         "Type a message",
         "enter sends",
@@ -3888,6 +3887,7 @@
         "\u29c9",
         "The project has a README"
       ],
+      "expect_regex": ["(?m)^(?![^\\n]*\\bzig +⧉)[^\\n]*⧉"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
@@ -3929,6 +3929,7 @@
         "The project has a README",
         "\u29c9"
       ],
+      "expect_regex": ["(?m)^(?![^\\n]*\\bzig +⧉)[^\\n]*⧉"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
@@ -5219,7 +5220,7 @@
           "wait": "retry policy notes"
         },
         {
-          "wait": "return null;\n     // expired"
+          "wait": "return null;\n ↳    // expired"
         }
       ],
       "expect_viewport": {
@@ -5293,12 +5294,12 @@
           "label": "Retry deadline",
           "workspace": "code/rui",
           "mode": "bypass",
-          "messages": ["> > A compact rich answer for `next()`?\n```zig\nif (now > deadline) return null;\n```"]
+          "messages": ["> > Is `next()` late at the deadline?\n```zig top-level fence specimen\nif (now > deadline) return null;\n```"]
         }
       ],
-      "steps": [{"wait": "retry policy notes"}],
-      "expect": ["│ │ A compact", "next()?", "if (now > deadline)", "retry.zig", "pub fn next"],
-      "expect_regex": ["zig +⧉[\\s\\S]+zig +⧉"],
+      "steps": [{"wait": "Fence complete."}],
+      "expect": ["│ │ Is next()", "if (now > deadline)", "echo fence-body"],
+      "expect_regex": ["zig +⧉[\\s\\S]+sh +⧉"],
       "absent": ["```", "`next()`", "rui-code:"]
     },
     {
@@ -5307,12 +5308,12 @@
       "open": "Retry deadline",
       "needs": ["markdown-code"],
       "steps": [
-        {"wait": "retry policy notes"},
+        {"wait": "Fence complete."},
         {"mouse": {"at": "⧉", "do": "click"}},
         {"wait": "✓"}
       ],
-      "expect": ["if (now > deadline)", "pub fn next"],
-      "expect_regex": ["zig +✓[\\s\\S]+zig +⧉"]
+      "expect": ["if (now > deadline)", "echo fence-body"],
+      "expect_regex": ["zig +✓[\\s\\S]+sh +⧉"]
     },
     {
       "name": "markdown-fence",

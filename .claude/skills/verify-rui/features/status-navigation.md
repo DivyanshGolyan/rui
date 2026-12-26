@@ -34,7 +34,7 @@ Run `$V frames FULLSHA --only markdown-blocks --sizes 140x40,46x30`. Check that 
 
 Frame states: `markdown-code`, `markdown-code-copied`
 
-Run `$V frames FULLSHA --only markdown-code,markdown-code-copied --sizes 140x40,46x30`. Check the sent snippet inside its bubble, the two quote rails and the two Zig headers. After the click, the sent header shows `✓` and the reply still shows `⧉`.
+Run `$V frames FULLSHA --only markdown-code,markdown-code-copied --sizes 140x40,46x30`. Check the sent snippet inside its bubble, the two quote rails and the `zig` and `sh` headers. After the click, the sent header shows `✓` and the reply still shows `⧉`.
 
 Frame states: `markdown-fence`
 
