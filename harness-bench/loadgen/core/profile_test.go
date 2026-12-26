@@ -141,7 +141,6 @@ func TestParseProfileRejects(t *testing.T) {
 		{"route empty", `"route":"/responses"`, `"route":""`, "route is empty"},
 		{"aux missing", `"aux":[],`, ``, `missing key "aux"`},
 		{"aux without a name", `"aux":[]`, `"aux":[{}]`, `aux 0: missing key "name"`},
-		{"aux on the whole route", `"aux":[]`, `"aux":[{"name":"t","match":{"path":"/responses"},"max_per_agent":1}]`, "a match on the route needs"},
 		{"aux unlimited", `"aux":[]`, `"aux":[{"name":"t","match":{"path":"/x"},"max_per_agent":0}]`, "max_per_agent must be at least 1"},
 		{"users", `"users":"rui"`, `"users":"web"`, `users "web" is not rui or line`},
 		{"tools null", `"tools":{` + shellTool + `}`, `"tools":null`, "tools is not an object"},
@@ -169,6 +168,26 @@ func TestParseProfileRejects(t *testing.T) {
 				t.Fatalf("parseProfile error = %v, want %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestAuxOnModelPathNeedsBodyCondition(t *testing.T) {
+	profile := edit(minimalProfile, `"aux":[]`, `"aux":[{"name":"t","match":{"path":"/responses"},"max_per_agent":1}]`)
+	for _, route := range []string{"/responses", "/responses?beta=true", "/res%70onses?beta=true"} {
+		data := edit(profile, `"route":"/responses"`, `"route":"`+route+`"`)
+		_, err := parseProfile([]byte(data))
+		if err == nil || !strings.Contains(err.Error(), "a match on the route needs") {
+			t.Errorf("route %q: expected a body condition error, got %v", route, err)
+		}
+	}
+}
+
+func TestInvalidRouteOmitsQuery(t *testing.T) {
+	for _, route := range []string{"/bad%?key=SECRET", "https://example.invalid/responses?key=SECRET"} {
+		_, err := parseProfile([]byte(edit(minimalProfile, "/responses", route)))
+		if err == nil || !strings.Contains(err.Error(), "route") || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("route %q: expected a redacted route error, got %v", route, err)
+		}
 	}
 }
 
