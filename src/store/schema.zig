@@ -153,6 +153,14 @@ pub fn formatWrite(buffer: []u8, format: u32) ![:0]const u8 {
     return std.fmt.bufPrintSentinel(buffer, store_meta_format_write, .{format}, 0);
 }
 
+fn mysqlPreflight(comptime from: u32) []const u8 {
+    if (from != 175) return "";
+    return "CREATE TEMPORARY TABLE upgrade_mail_identity(failure VARCHAR(64) PRIMARY KEY) AS " ++
+        "SELECT 'MissingStoreForPendingMail' AS failure UNION ALL SELECT 'MissingStoreForPendingMail' " ++
+        "WHERE NOT EXISTS(SELECT 1 FROM store WHERE slot=1) AND EXISTS(SELECT 1 FROM session_outbox WHERE answer IS NULL);\n" ++
+        "DROP TEMPORARY TABLE upgrade_mail_identity;\n";
+}
+
 fn mysqlFormatSave(comptime format: u32) []const u8 {
     return std.fmt.comptimePrint(if (format >= store_row_format) store_row_format_write else store_meta_format_write, .{format}) ++ ";\n";
 }
@@ -169,8 +177,9 @@ pub fn mysqlMigration(comptime from: u32) [:0]const u8 {
         const index = from - migration_baseline;
         if (rsql.generatedSchema()) |generated| {
             const starts = generated.mysql_migration_starts;
+            const start = starts[index] + mysqlPreflight(from).len;
             const end = starts[index + 1] - mysqlFormatSave(from + 1).len;
-            const terminated = generated.mysql_migration[starts[index]..end] ++ "\x00";
+            const terminated = generated.mysql_migration[start..end] ++ "\x00";
             break :blk terminated[0 .. terminated.len - 1 :0];
         }
         var text: []const u8 = "";
@@ -218,7 +227,7 @@ fn mysqlMigrations() MysqlMigrations {
         var script: []const u8 = "";
         for (migrations, starts[0..migrations.len]) |step, *start| {
             start.* = script.len;
-            script = script ++ mysqlMigration(step.from) ++ mysqlFormatSave(step.from + 1);
+            script = script ++ mysqlPreflight(step.from) ++ mysqlMigration(step.from) ++ mysqlFormatSave(step.from + 1);
         }
         starts[migrations.len] = script.len;
         const terminated = script ++ "\x00";
@@ -248,6 +257,7 @@ test "SH-8 MySQL schema export emits bootstrap and requested migrations" {
         defer expected.deinit();
         inline for (migrations) |step| {
             if (step.from >= from) {
+                try expected.writer.writeAll(mysqlPreflight(step.from));
                 for (step.mysql) |statement| {
                     try expected.writer.writeAll(statement);
                     try expected.writer.writeAll(";\n");
