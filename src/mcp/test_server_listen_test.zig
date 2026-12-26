@@ -224,7 +224,10 @@ test "a scripted server stops while a client holds a connection without sending"
     var script: Script = .{ .reply = jsonReply("{}") };
     try script.start();
     const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(script.port) };
-    const silent = try address.connect(io, .{ .mode = .stream });
+    const silent = address.connect(io, .{ .mode = .stream }) catch |err| {
+        script.stop();
+        return err;
+    };
     defer silent.close(io);
     script.stop();
     try std.testing.expect(!script.request_received.load(.acquire));

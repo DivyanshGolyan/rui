@@ -105,8 +105,10 @@ pub fn start(self: *Script) !void {
     // and std's backlog is ample.
     const server = try (try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0")).listen(std.testing.io, .{});
     self.listener = server.socket.handle;
+    errdefer _ = std.c.close(self.listener);
     self.port = server.socket.address.getPort();
     self.stopped = try .init();
+    errdefer self.stopped.?.deinit();
     self.thread = try std.Thread.spawn(.{}, serveAll, .{self});
 }
 
@@ -118,12 +120,12 @@ fn serveAll(self: *Script) void {
 }
 
 fn awaitInput(self: *const Script, fd: std.posix.fd_t) !void {
-    const never = std.math.maxInt(u64);
-    var wait = self.stopped.?.waitUntil(never);
-    wait.add(fd, std.c.POLL.IN, never);
-    _ = try wait.poll();
-    var stopped = self.stopped.?.waitUntil(0);
-    if (try stopped.poll()) return error.Stopped;
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = self.stopped.?.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    _ = try std.posix.poll(&fds, -1);
+    if (fds[0].revents != 0) return error.Stopped;
 }
 
 fn serve(self: *Script, answered: usize) !bool {
