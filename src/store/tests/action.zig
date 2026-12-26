@@ -4536,7 +4536,6 @@ test "a core call that is gone or cannot be read gives way at once, and another 
 test "a test admission leaves a lane that its owner has stopped alone until it is detached" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
