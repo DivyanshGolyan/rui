@@ -227,7 +227,9 @@ test('build restores keep each part apart and seed parts without snapshots from 
   const prPart = (prSetup.match(/^ +cache-part: (.*)$/m) || prSetup.match(/^ +check-part: (.*)$/m) || [, 'all'])[1];
   const producer = setupOf(job('linux_build'));
   assert.match(producer, /^ +check-part: compiled$/m);
-  assert.match(producer, /^ +publish-caches: \$\{\{ github\.ref == 'refs\/heads\/main' && /m);
+  assert.match(producer, /^ +publish-caches: \$\{\{ github\.ref == 'refs\/heads\/main' && !\(github\.event_name == 'workflow_dispatch' && inputs\.cache_profile\) \}\}$/m,
+    'cache-profile diagnostics never publish');
+  assert.match(job('linux_build'), /tests\/ci\/cache_snapshot_proof\.py/);
   assert.equal(prPart, prCacheChoice);
   assert.match(prSetup, /^ +reuse-screen-observer: 'true'$/m);
   const policyOnly = "${{ needs.plan.outputs.linux_compile_targets == '[]' }}";
@@ -820,6 +822,14 @@ test('capture only missing exact keys, preserving fallback and cold misses even 
   }
   const saves = action.split(/(?=^    - uses: actions\/cache\/save@)/m).slice(1);
   assert.equal(saves.length, caches.length);
+  const restores = action.split(/(?=^    - )/m).filter(step => step.startsWith('    - uses: actions/cache/restore@'));
+  assert.equal(restores.length, caches.length);
+  const path = step => step.match(/^        path: ([\s\S]*?)^        key:/m)[1];
+  for (const [index, restore] of restores.entries()) {
+    assert.ok(restore.includes(`id: ${caches[index].toLowerCase()}-cache\n`), caches[index]);
+    assert.match(restore, /inputs\.save-only != 'true'/);
+    assert.equal(path(restore), path(saves[index]), `${caches[index]} restores the path it saves`);
+  }
   for (const [index, step] of saves.entries()) {
     const cache = caches[index];
     assert.ok(step.includes(`steps.save-keys.outputs.${cache.toLowerCase()}-key != ''`));
@@ -835,15 +845,76 @@ test('capture only missing exact keys, preserving fallback and cold misses even 
   assert.match(setup, /test "\$\("\$RUNNER_TEMP\/rui-zig\/zig" version\)" = 0\.17\.1\n        echo "RUI_CACHE_COMPILER_READY=true"/);
 });
 
+const HEAD = 'f'.repeat(40);
+
 function publisherEnv(work = 'success') {
   return {
     PATH: process.env.PATH, RUI_CACHE_BUILD_KEY: `rui-build-v4-Linux-X64-0.17.1-${'a'.repeat(64)}-compiled.${'b'.repeat(64)}-${'c'.repeat(64)}`,
-    GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'push', RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64',
+    GITHUB_REF: 'refs/heads/main', GITHUB_SHA: HEAD, GITHUB_EVENT_NAME: 'push', RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64',
     SETUP_OUTCOME: 'success', WORK_OUTCOME: work, JOB_SUCCESS: String(work === 'success'),
     GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '2', RUI_CACHE_COMPILER_READY: 'true',
     RUI_CACHE_COMPILER_KEY: 'compiler', RUI_CACHE_PACKAGES_KEY: 'packages', RUI_CACHE_RUNNER_KEY: 'runner',
   };
 }
+
+test('only a main run whose checkout is its own commit publishes any cache', () => {
+  const env = {...publisherEnv(), RUI_CACHE_SCREEN_KEY: 'screen', RUI_CACHE_SCREEN_PUBLISH: 'true'};
+  const saved = {compiler: 'compiler', build: env.RUI_CACHE_BUILD_KEY, packages: 'packages', runner: 'runner', screen: 'screen'};
+  const refused = {compiler: '', build: '', packages: '', runner: '', screen: ''};
+  const originalLog = console.log;
+  const messages = [];
+  console.log = message => messages.push(message);
+  try {
+    for (const [label, change, head, expected] of [
+      ['main head', {}, HEAD, saved],
+      ['another ref', {GITHUB_REF: 'refs/heads/feature'}, HEAD, refused],
+      ['another commit', {}, 'e'.repeat(40), refused],
+      ['missing SHA', {GITHUB_SHA: undefined}, HEAD, refused],
+      ['missing SHA and unreadable HEAD', {GITHUB_SHA: ''}, '', refused],
+      ['unreadable HEAD', {}, '', refused],
+    ]) {
+      messages.length = 0;
+      const prepared = [];
+      const keys = publicationKeys({...env, ...change}, head, key => { prepared.push(key); return {key}; });
+      assert.deepEqual(keys, expected, label);
+      assert.equal(prepared.length, expected === saved ? 1 : 0, label);
+      assert.equal(messages.length, expected === saved ? 0 : 1, label);
+      if (expected === refused) assert.match(messages[0], /^Cache save refused: /, label);
+    }
+  } finally { console.log = originalLog; }
+});
+
+test('the publication script reads the checked-out commit itself', () => {
+  const script = `${__dirname}/../../.github/actions/setup/caches/save-keys.cjs`;
+  const directory = mkdtempSync(join(tmpdir(), 'rui-publication-head-'));
+  try {
+    const output = join(directory, 'output');
+    const repository = join(directory, 'repository');
+    mkdirSync(repository);
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Rui', '-c', 'user.email=rui@example.invalid',
+      '-c', 'commit.gpgsign=false', ...args], {cwd: repository, encoding: 'utf8'}).trim();
+    const commit = message => {
+      git('commit', '--quiet', '--allow-empty', '--no-verify', '-m', message);
+      return git('rev-parse', 'HEAD');
+    };
+    const publish = (cwd, sha) => {
+      writeFileSync(output, '');
+      const log = execFileSync(process.execPath, [script], {cwd, encoding: 'utf8', env: {
+        PATH: process.env.PATH, GIT_CEILING_DIRECTORIES: directory, GITHUB_OUTPUT: output,
+        GITHUB_REF: 'refs/heads/main', GITHUB_SHA: sha, RUI_CACHE_COMPILER_READY: 'true', RUI_CACHE_COMPILER_KEY: 'compiler',
+      }});
+      return [readFileSync(output, 'utf8').split('\n')[0], log];
+    };
+    git('init', '--quiet');
+    const first = commit('first');
+    assert.deepEqual(publish(repository, first), ['compiler-key=compiler', '']);
+    commit('second');
+    assert.equal(publish(repository, first)[0], 'compiler-key=');
+    const [refused, log] = publish(directory, first);
+    assert.equal(refused, 'compiler-key=');
+    assert.equal(log, 'Cache save refused: the checked-out commit cannot be read\n');
+  } finally { rmSync(directory, {recursive: true, force: true}); }
+});
 
 test('every complete or partial build candidate passes the same final publication owner', () => {
   for (const work of ['success', 'failure', 'cancelled']) {
@@ -852,7 +923,7 @@ test('every complete or partial build candidate passes the same final publicatio
         const env = {...publisherEnv(work), SETUP_OUTCOME: setup};
         if (exact) env.RUI_CACHE_BUILD_KEY = '';
         const calls = [];
-        const result = publicationKeys(env, (key, actualEnv) => {
+        const result = publicationKeys(env, HEAD, (key, actualEnv) => {
           calls.push(key);
           assert.equal(actualEnv, env);
           assert.equal(actualEnv.RUI_CACHE_BUILD_KEY, env.RUI_CACHE_BUILD_KEY);
@@ -869,8 +940,8 @@ test('every complete or partial build candidate passes the same final publicatio
     }
   }
   const env = publisherEnv();
-  assert.equal(publicationKeys(env, key => ({key, invalidated_manifests: 0})).build, env.RUI_CACHE_BUILD_KEY);
-  assert.equal(publicationKeys({...env, JOB_SUCCESS: 'false'}, key => ({key, invalidated_manifests: 0})).build,
+  assert.equal(publicationKeys(env, HEAD, key => ({key, invalidated_manifests: 0})).build, env.RUI_CACHE_BUILD_KEY);
+  assert.equal(publicationKeys({...env, JOB_SUCCESS: 'false'}, HEAD, key => ({key, invalidated_manifests: 0})).build,
     env.RUI_CACHE_BUILD_KEY, 'later job failure preserves completed, compacted work');
 });
 
@@ -882,10 +953,10 @@ test('a bad compaction bridge response suppresses only the build publication', (
   console.log = message => messages.push(message);
   try {
     for (const report of reports) {
-      assert.deepEqual(publicationKeys(env, () => report),
+      assert.deepEqual(publicationKeys(env, HEAD, () => report),
         {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
     }
-    assert.deepEqual(publicationKeys(env, () => { throw new Error('child failed'); }),
+    assert.deepEqual(publicationKeys(env, HEAD, () => { throw new Error('child failed'); }),
       {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
   } finally { console.log = originalLog; }
   assert.equal(messages.length, reports.length + 1);
@@ -903,7 +974,7 @@ test('the shared cache policy publishes an observer only from eligible complete 
               RUI_CACHE_SCREEN_KEY: key, RUI_CACHE_SCREEN_HIT: hit, RUI_CACHE_SCREEN_PUBLISH: publish};
             const allowed = source === 'refs/heads/main' && publish === 'true' && hit !== 'true' &&
               setup === 'success' && work === 'success';
-            assert.equal(publicationKeys(env, () => ({key: ''})).screen, allowed ? key : '');
+            assert.equal(publicationKeys(env, HEAD, () => ({key: ''})).screen, allowed ? key : '');
           }
         }
       }
@@ -919,12 +990,14 @@ test('the shared cache policy publishes an observer only from eligible complete 
 test('real publication bridge declines untrimmed Linux partials and complete candidates without qualified work', () => {
   for (const work of ['success', 'failure', 'cancelled']) {
     const env = publisherEnv(work);
-    const result = publicationKeys(env);
+    const result = publicationKeys(env, HEAD);
     assert.equal(result.build, '', work);
     assert.equal(result.compiler, 'compiler', work);
     assert.equal(result.runner, work === 'success' ? 'runner' : 'runner-partial-42-2', work);
   }
   const action = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  const publisher = readFileSync(`${__dirname}/../../.github/actions/setup/caches/save-keys.cjs`, 'utf8');
+  assert.match(publisher, /'tests\/ci\/cache_snapshot\.py', '--publication-key', key/);
   assert.doesNotMatch(action, /cache_snapshot\.py --prune/,
     'the action cannot bypass the publication owner with an independent success-only GC step');
 });
@@ -1009,6 +1082,7 @@ test('every saved cache x work outcome x restore state chooses exact, partial, o
     {name: 'compile skipped', setupOutcome: 'success', workOutcome: 'skipped', compilerReady: true, successful: true,
       expected: ['exact', 'none', 'exact', 'none', 'none']},
   ];
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim();
   for (const outcome of outcomes) {
     for (const restore of ['exact hit', 'prefix hit', 'miss']) {
       const exactHit = restore === 'exact hit';
@@ -1017,12 +1091,12 @@ test('every saved cache x work outcome x restore state chooses exact, partial, o
         const output = join(directory, 'output');
         const keys = Object.fromEntries(kinds.map(kind => [kind, `key-${kind}`]));
         const env = {
-          PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2',
+          PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_REF: 'refs/heads/main', GITHUB_SHA: head, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2',
           SETUP_OUTCOME: outcome.setupOutcome, WORK_OUTCOME: outcome.workOutcome,
           JOB_SUCCESS: String(outcome.successful), RUI_CACHE_COMPILER_READY: String(outcome.compilerReady),
         };
         for (const kind of Object.keys(saves)) env[`RUI_CACHE_${kind.toUpperCase()}_KEY`] = exactHit ? '' : keys[kind];
-        execFileSync(process.execPath, [`${root}/.github/actions/setup/caches/save-keys.cjs`], {env});
+        execFileSync(process.execPath, [`${root}/.github/actions/setup/caches/save-keys.cjs`], {cwd: root, env});
         const selected = Object.fromEntries(readFileSync(output, 'utf8').trimEnd().split('\n').map(line => line.split('=')));
         for (const [index, kind] of kinds.entries()) {
           const label = `${kind}/${outcome.name}/${restore}`;
