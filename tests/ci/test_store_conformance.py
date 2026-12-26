@@ -73,10 +73,24 @@ class StoreConformanceTest(unittest.TestCase):
         for line in ("x(storage.database);", "try sqlite.exec(db, s);", "_ = c.sqlite3_step(s);",
                      "if (r == c.SQLITE_ROW) {}", "try expect(2, a.passes);", "storage.statements.count();",
                      "_ = storage.testing_content_work.read.load(.monotonic);",
-                     "try storage.open(std.testing.io, database, root);", "storage.openWithOptions(io, d, r, .{});"):
+                     "storage.openWithOptions(io, d, r, .{});"):
             with self.subTest(line=line):
                 self.assertIsNotNone(check([(TESTS, f"test \"t\" {{\n    {line}\n}}\n")]))
         self.assertIsNotNone(check([(TESTS, 'const sqlite = @import("sqlite.zig");\n')]))
+
+    def test_check_reports_the_line_where_a_sqlite_open_starts(self):
+        for first in ("std.testing.io", "\n        std.testing.io", " // input\n        io", "io // input\n    "):
+            with self.subTest(first=first):
+                source = ('test "open" {\n'
+                          '    // storage.open(io, database, root);\n'
+                          f'    try storage.open({first}, database, root);\n}}\n')
+                self.assertIn(f"{TESTS}:3 names '.open(", check([(TESTS, source)]) or "")
+
+    def test_check_ignores_open_examples_and_unrelated_calls(self):
+        for source in ('const s = "Store.open(std.testing.io, path)";', '// Store.open(io, path)',
+                       'const s =\n' + r'    \\Store.open(io, path)' + '\n;', 'try Store.open(\n    other, path);'):
+            with self.subTest(source=source):
+                self.assertIsNone(check([(TESTS, source)]))
 
     def test_check_ignores_strings_and_comments(self):
         self.assertIsNone(check([(TESTS, '// sqlite.exec(storage.database)\nconst s = @embedFile("sqlite.zig");\n'

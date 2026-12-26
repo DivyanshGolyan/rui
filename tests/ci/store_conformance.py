@@ -78,10 +78,10 @@ def check(sources):
             return f"{name}: {error}"
         if any(SQLITE_MODULE.fullmatch(path) for path in imports):
             return f"{name} imports a SQLite module; SQLite-only tests belong in {destination}"
-        for number, line in enumerate(code_only(source).split("\n"), 1):
-            match = SQLITE_CODE.search(line)
-            if match:
-                return f"{name}:{number} names {match.group()!r}, a SQLite mechanism; move the test to {destination}"
+        code = code_only(source)
+        if match := SQLITE_CODE.search(code):
+            number = code.count("\n", 0, match.start()) + 1
+            return f"{name}:{number} names {match.group()!r}, a SQLite mechanism; move the test to {destination}"
     return None
 
 
