@@ -884,6 +884,53 @@ pub fn historyExpectUpgraded(selector: []const u8, compare_rows: bool) !void {
     if (compare_rows) try expectSameResults(comptime rowQueries(history_sql), comptime rowQueries(history_fresh_sql));
 }
 
+fn expectMysqlExport(from: u32, rows: []const u8, comptime check: []const u8) !void {
+    if (try rootConfig() == null) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var built = try @import("old_store.zig").build(io, .mysql, &tmp, &.{ .format = from });
+    defer built.deinit();
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    defer restoreNamed("USE " ++ database_sql);
+    try load(history_sql, rows, false);
+    try setup("SET @original_limit=@@SESSION.group_concat_max_len, SESSION group_concat_max_len=1024");
+    defer restore("SET SESSION group_concat_max_len=@original_limit");
+    try load(history_sql, schema.mysqlMigrationFrom(from).?, false);
+    try expectSameResults(&.{ "SELECT format,@@SESSION.group_concat_max_len FROM store", check }, &.{
+        std.fmt.comptimePrint("SELECT {d},1024", .{schema.schema_version}), "SELECT 1",
+    });
+}
+
+test "MySQL export preserves ordered tool names beyond the session group limit" {
+    try expectMysqlExport(
+        148,
+        "INSERT INTO tool_set(tool_set_id,digest,member_count) VALUES(100,REPEAT('x',32),16);" ++
+            "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) " ++
+            "WITH RECURSIVE tools(id) AS (SELECT 100 UNION ALL SELECT id+1 FROM tools WHERE id<115) " ++
+            "SELECT id,LPAD(id,64,'a'),'tool','mcp','server','',0,0,1,1 FROM tools;" ++
+            "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) SELECT 100,115-tool_record_id,tool_record_id FROM tool_record WHERE tool_record_id BETWEEN 100 AND 115",
+        "SELECT count(*)=16 FROM tool_set t JOIN tool_set_member m USING(tool_set_id) JOIN tool_record r USING(tool_record_id) " ++
+            "WHERE t.tool_set_id=100 AND JSON_LENGTH(t.detail,'$.mcp')=16 AND JSON_UNQUOTE(JSON_EXTRACT(t.detail,CONCAT('$.mcp[',m.ordinal,']')))=r.name",
+    );
+}
+
+test "MySQL export preserves Message text from escaped arguments beyond the session group limit" {
+    try expectMysqlExport(
+        175,
+        "SET @args=CONCAT('{\"id\":\"rhvzwc\",\"text\":\"',REPEAT(CONCAT(CHAR(92),'u0061'),45000),'end\"}');" ++
+            "INSERT INTO content(content_id,digest,byte_length,private,head) VALUES" ++
+            "(100,UNHEX(SHA2(CONCAT(X'000000000000000e','rui/content/v1','message_agent'),256)),13,0,'message_agent')," ++
+            "(101,UNHEX(SHA2(CONCAT(X'000000000000000e','rui/content/v1',@args),256)),LENGTH(@args),0,LEFT(@args,131072));" ++
+            "INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(101,2,SUBSTRING(@args,262145)),(101,1,SUBSTRING(@args,131073,131072));" ++
+            "SET @args=NULL;UPDATE model_output_item SET name_content_id=100,arguments_content_id=101 WHERE operation_id=2 AND call_ordinal=0;" ++
+            "UPDATE action_operation SET peer_outbox_id=50 WHERE action_id=1;" ++
+            "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) VALUES('brhkcj',2,'rhvzwc',3,50,'brhkcj',2,1,'message')",
+        "SELECT head=CONCAT(REPEAT('a',45000),'end') FROM content WHERE byte_length=45003",
+    );
+}
+
 test "format 184 exported drops restore a short group limit and retain descending and invisible keys" {
     const io = std.testing.io;
     mutex.lockUncancelable(io);
