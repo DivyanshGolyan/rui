@@ -2339,7 +2339,12 @@ class SettingsTerminal:
             self.activate(event["at"])
 
     def write(self, data):
-        key = self.names.get(data)
+        while data:
+            pressed = max((name for name in self.names if data.startswith(name)), key=len, default=data)
+            data = data[len(pressed):]
+            self.press(self.names.get(pressed))
+
+    def press(self, key):
         if key == "Esc":
             self.asked = False
         elif not self.open:
@@ -2610,11 +2615,12 @@ class UpgradeFramesTest(unittest.TestCase):
             run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
                 rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
             terminal = SettingsTerminal(self.helper["KEYS"], events, lambda: (
-                sidebar_card("12 MB", "overview") if "released" in events else "Update failed")
+                sidebar_card("12 MB", "overview") if "released" in events else
+                "Updating…" if "archive requested" in events else "Update failed")
                 + ("\n Version  0.70.10000 · up to date" if "Version" in events else ""))
             settle = terminal.wait
             def wait(predicate, *args, **kwargs):
-                if "retry-updating" not in events:
+                if "archive requested" not in events:
                     self.assertNotIn("/releases/latest", releases.status, "retried while GitHub still refused")
                     self.assertFalse(predicate(terminal.capture), "went on before the server saw the archive request")
                     events.append("archive requested")
@@ -2625,7 +2631,7 @@ class UpgradeFramesTest(unittest.TestCase):
                 events.append(specimen["name"])
                 specimens.append(specimen)
                 return {"ok": True}
-            with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture}), \
+            with patch.dict(journey.__globals__, {"frame_capture": capture}), \
                     patch("time.sleep"):
                 journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
                         (releases, None, "0.70.10000"), root, (46, 30))
@@ -2639,7 +2645,10 @@ class UpgradeFramesTest(unittest.TestCase):
                 self.helper["frame_ready"](types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.append(
                     predicate(types.SimpleNamespace(completed=screen, frame=committed(screen))))), specimen)
                 return seen[0]
-            _updating, completed, version = specimens
+            updating, completed, version = specimens
+            self.assertTrue(accepts(updating, "Updating…"))
+            for early in ("Settings", "Update failed", "Updating…\nUpdate failed", "Updating…\nNotifications"):
+                self.assertFalse(accepts(updating, early), early)
             screens = [(sidebar_card(tail, "overview"), tail == "12 MB")
                        for tail in ("12 MB", "Update to 0.70.10000", "0.70.10000", "Updating…")]
             screens += [(sidebar_card("12 MB", layout), True) for layout in ("ascii-overview", "chat", "ascii-chat")]
