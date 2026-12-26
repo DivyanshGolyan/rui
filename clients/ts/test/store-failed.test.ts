@@ -44,17 +44,18 @@ test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and not
 		});
 	}
 
-	for (const when of ["before_ready", "after_ready"] as const) {
+	for (const when of ["before_ready", "during_probe", "after_ready"] as const) {
 		await t.test(`a replacement Host fence ${when} rejects retried, queued and later calls with one error`, async () => {
-			const { rui, close } = await openScripted([{ kind: "exit" }], [{ kind: "fence", when }]);
+			const replacement: Step = when === "during_probe" ? { kind: "dispatch_fenced", storeFailed: true } : { kind: "fence", when };
+			const { rui, close } = await openScripted([{ kind: "exit" }], [replacement]);
 			try {
 				const exited = once(rui, "exit");
 				const first = failureOf(info(rui));
 				await exited;
 				const replacementExit = once(rui, "exit");
 				const [a, b] = await Promise.all([first, failureOf(info(rui))]);
+				assert.ok(a instanceof RuiStoreFailedError, String(a));
 				assert.deepEqual((await replacementExit)[0], { code: 1, signal: null, restarting: false });
-				assert.ok(a instanceof RuiStoreFailedError);
 				assert.ok(a.cause instanceof RuiStartError);
 				assert.equal(a.cause.code, "store_fenced");
 				assert.equal(b, a);
@@ -64,6 +65,19 @@ test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and not
 			}
 		});
 	}
+
+	await t.test("a replacement's dispatch_fenced probe alone preserves the request failure", async () => {
+		const { rui, close } = await openScripted([{ kind: "exit" }], [{ kind: "dispatch_fenced", storeFailed: false }]);
+		try {
+			for (const failure of [await failureOf(info(rui)), await failureOf(info(rui))]) {
+				assert.ok(failure instanceof RuiUnavailableError);
+				assert.ok(failure.cause instanceof RuiRequestError);
+				assert.equal(failure.cause.code, "dispatch_fenced");
+			}
+		} finally {
+			await close();
+		}
+	});
 
 	await t.test("a Store fence closes pending exchanges and preserves completed replies", async (caseTest) => {
 		const { rui, close, receipt } = await openScripted([

@@ -12,6 +12,7 @@ export type Step =
 	| { kind: "reply_then_fence"; status: number; body: string }
 	| { kind: "hold"; status: number; body: string; receipt?: string; partial?: boolean }
 	| { kind: "fence"; when: "before_ready" | "after_ready" | "with_ready" | "across_ready" }
+	| { kind: "dispatch_fenced"; storeFailed: boolean }
 	| { kind: "echo" }
 	| { kind: "exit" }
 	| { kind: "late_fence" };
@@ -150,6 +151,9 @@ process.stdin.on("data", chunk => {
       const length = Number(/content-length: (\d+)/i.exec(input.slice(0, end))[1]);
       if (Buffer.byteLength(input.slice(end + 4)) < length) return;
       if (input.startsWith("POST /v1/host-info ")) {
+        if (steps[0]?.kind === "dispatch_fenced") {
+          return respond(socket, 503, ${JSON.stringify(dispatched)}, steps[0].storeFailed ? fenceAndExit : () => exit(1));
+        }
         return respond(socket, 200, JSON.stringify({ version: ${JSON.stringify(WIRE_VERSION)}, instance, store, active_capacity: "2", intake_capacity: "100", descriptor_limit: "1024", started_at: "1", custody_occupied: "0", paused: false, innodb_doublewrite: "OFF", capabilities: { bash: true, providers: { openai: "key_file" } } }));
       }
       const step = steps.shift() ?? { kind: "reply", status: 200, body: "{}" };

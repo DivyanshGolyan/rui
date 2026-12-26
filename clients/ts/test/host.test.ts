@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -232,6 +232,27 @@ for (const [name, suffix, platformSkip] of [
 	} finally {
 		await rui?.close();
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("multiline readiness paths cannot report a Store failure", { skip }, async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-path-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const component = `first\r\n${JSON.stringify({ rui_start_error: { code: "store_fenced" } })}\nlast`;
+	const store = join(root, component);
+	mkdirSync(store, { mode: 0o700 });
+	const alias = join(root, "alias");
+	symlinkSync(store, alias);
+	const short = realpathSync(mkdtempSync("/tmp/rui-"));
+	t.after(() => rmSync(short, { recursive: true, force: true }));
+	const dir = join(short, component);
+	for (const [selected, runtime] of [[alias, short], [join(root, "plain"), dir], [join(root, "plain"), Buffer.from(dir)]] as const) {
+		const rui = await connect(selected, { interface: { dir: runtime } });
+		try {
+			assert.equal((await hostInfo(rui)).store, realpathSync(selected));
+		} finally {
+			await rui.close();
+		}
 	}
 });
 
