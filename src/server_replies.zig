@@ -2896,7 +2896,7 @@ test "a serving Host answers a Session list since the current token as not modif
 }
 
 test "a serving Host on MySQL answers a Session list since the current token as not modified" {
-    try onMysql(UnchangedList.run, false);
+    try onMysql(UnchangedList.run);
 }
 
 const UnchangedList = struct {
@@ -2937,7 +2937,7 @@ test "a serving Host answers a command observation after a sibling's commit with
 }
 
 test "a serving Host on MySQL answers a command observation after a sibling's commit without reading it" {
-    try onMysql(SiblingCommit.run, false);
+    try onMysql(SiblingCommit.run);
 }
 
 const SiblingCommit = struct {
@@ -2997,7 +2997,7 @@ test "a serving Host saves the refusal of a command whose Session reference name
 }
 
 test "a serving Host on MySQL saves the refusal of a command whose Session reference names nothing" {
-    try onMysql(MissingSession.run, false);
+    try onMysql(MissingSession.run);
 }
 
 const MissingSession = struct {
@@ -3195,8 +3195,8 @@ test "history import inbox resumes user, instructions, recorded calls and head b
     try Check.send(&replies, units, &request, "{\"sealed\":true,\"landed\":\"5\"}");
 }
 
-fn onMysql(comptime run: anytype, rerun: bool) !void {
-    run(&.{ .engine = .mysql, .rerun = rerun }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
+fn onMysql(comptime run: anytype) !void {
+    run(&.{ .engine = .mysql }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
 }
 
 test "an inspection reads what it asks for once and answers from it, and refuses an unusable name first" {

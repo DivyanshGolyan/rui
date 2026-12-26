@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -18,7 +19,10 @@ const maxLineBytes = 1 << 20
 
 const closeWait = 5 * time.Second
 
-var errClosed = errors.New("client closed before the harness answered")
+var (
+	errClosed     = errors.New("client closed before the harness answered")
+	errPeerClosed = errors.New("harness closed the socket")
+)
 
 func DialLine(socket string, settled func(Settlement)) (Client, error) {
 	conn, err := net.Dial("unix", socket)
@@ -143,6 +147,10 @@ func (c *line) Submit(agent, turn int, text string, done func(Outcome)) {
 }
 
 func (c *line) Close() error {
+	return c.closeWithTimeout(time.After(closeWait))
+}
+
+func (c *line) closeWithTimeout(timeout <-chan time.Time) error {
 	c.mu.Lock()
 	if c.err == nil {
 		for _, a := range c.opened {
@@ -153,19 +161,18 @@ func (c *line) Close() error {
 	c.cond.Broadcast()
 	c.mu.Unlock()
 
-	timer := time.NewTimer(closeWait)
-	defer timer.Stop()
 	select {
 	case <-c.wdone:
-	case <-timer.C:
+		c.fail(errClosed)
+	case <-timeout:
+		c.fail(fmt.Errorf("write close messages: %w", os.ErrDeadlineExceeded))
+		<-c.wdone
 	}
-
-	c.mu.Lock()
-	prior := c.err
-	c.mu.Unlock()
-	c.fail(errClosed)
 	<-c.rdone
-	return prior
+	if c.err == errClosed {
+		return nil
+	}
+	return c.err
 }
 
 func (c *line) enqueueLocked(it item) {
@@ -223,7 +230,7 @@ func (c *line) read() {
 	}
 	err := sc.Err()
 	if err == nil {
-		err = errors.New("harness closed the socket")
+		err = errPeerClosed
 	}
 	c.fail(err)
 }
@@ -301,7 +308,7 @@ func (c *line) fail(err error) {
 func (c *line) close(err error) (lost []Settlement) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.err != nil {
+	if c.err != nil || (c.stopping && err == errPeerClosed) {
 		return nil
 	}
 	if !c.stopping {

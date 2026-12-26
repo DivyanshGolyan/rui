@@ -12,7 +12,22 @@ pub const max_code_bytes = 96;
 pub const max_session_bytes = 128;
 
 pub const PermissionDecision = enum { allow_once, deny };
-pub const SkillsReloadStatus = enum { reloaded, unchanged };
+pub const SkillsReloadStatus = enum {
+    reloaded,
+    unchanged,
+
+    pub fn code(status: SkillsReloadStatus) []const u8 {
+        return switch (status) {
+            .reloaded => "skills_reloaded",
+            .unchanged => "skills_unchanged",
+        };
+    }
+
+    pub fn fromCode(bytes: []const u8) ?SkillsReloadStatus {
+        for (std.enums.values(SkillsReloadStatus)) |status| if (std.mem.eql(u8, status.code(), bytes)) return status;
+        return null;
+    }
+};
 pub const SessionStopCompletion = enum { pending, completed };
 pub const SessionPinObservation = struct { pinned: bool };
 pub const SessionPinRejection = enum { invalid_session_reference, unknown_session, session_archiving, session_archived };

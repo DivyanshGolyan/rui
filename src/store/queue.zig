@@ -52,9 +52,8 @@ pub const Queue = struct {
         offline: ?*const fn (*anyopaque) bool = null,
         yielded: if (builtin.is_test) ?*const fn (*anyopaque) bool else void = if (builtin.is_test) null else {},
         start: *const fn (*anyopaque) void,
-        finish: *const fn (*anyopaque, may_hold: bool) bool,
-        arm: *const fn (*anyopaque, bool) void,
-        recover: *const fn (*anyopaque) bool,
+        finish: *const fn (*anyopaque) bool,
+        allow_inline_commit: *const fn (*anyopaque, bool) void,
         request: *const fn (*anyopaque) Proof,
         wait: *const fn (*anyopaque, u64) Settlement,
     };
@@ -198,15 +197,10 @@ pub const Queue = struct {
         }
         self.observed = observed;
         self.batch.start(context);
-        self.batch.arm(context, true);
-        var answer = @call(.auto, body, .{context} ++ args);
-        var ok = self.batch.finish(context, true);
-        self.batch.arm(context, false);
-        if (self.batch.recover(context)) {
-            self.batch.start(context);
-            answer = @call(.auto, body, .{context} ++ args);
-            ok = self.batch.finish(context, false);
-        }
+        self.batch.allow_inline_commit(context, true);
+        const answer = @call(.auto, body, .{context} ++ args);
+        const ok = self.batch.finish(context);
+        self.batch.allow_inline_commit(context, false);
         self.observed = false;
         const proof = if (ok and observed) self.batch.request(context) else null;
         self.release();
@@ -360,10 +354,7 @@ test "a free Store runs the body on its caller, and a refusal lets it go" {
 const Batches = struct {
     started: u32 = 0,
     finished: u32 = 0,
-    may_hold: u32 = 0,
     fail: bool = false,
-    armed: u32 = 0,
-    rerun: u32 = 0,
     requests: u32 = 0,
     waits: u32 = 0,
     requested_owned: u32 = 0,
@@ -378,7 +369,7 @@ const Batches = struct {
         open: *std.Io.Event,
     };
 
-    const hooks: Queue.Batch = .{ .start = start, .finish = finish, .arm = arm, .recover = recover, .request = request, .wait = wait };
+    const hooks: Queue.Batch = .{ .start = start, .finish = finish, .allow_inline_commit = allowInlineCommit, .request = request, .wait = wait };
 
     fn of(context: *anyopaque) *Batches {
         const probe: *Probe = @ptrCast(@alignCast(context));
@@ -408,41 +399,19 @@ const Batches = struct {
         return self.settlement;
     }
 
-    fn arm(context: *anyopaque, on: bool) void {
-        const self = of(context);
-        if (on) self.armed += 1;
-    }
-
-    fn recover(context: *anyopaque) bool {
-        const self = of(context);
-        if (self.rerun == 0) return false;
-        self.rerun -= 1;
-        return true;
-    }
+    fn allowInlineCommit(_: *anyopaque, _: bool) void {}
 
     fn start(context: *anyopaque) void {
         const self = of(context);
         self.started += 1;
     }
 
-    fn finish(context: *anyopaque, may_hold: bool) bool {
+    fn finish(context: *anyopaque) bool {
         const self = of(context);
         self.finished += 1;
-        if (may_hold) self.may_hold += 1;
         return !self.fail;
     }
 };
-
-test "a batch that ran again is never offered the hold that would answer its jobs undurably" {
-    const io = std.testing.io;
-    var queue: Queue = .init(io, Batches.hooks);
-    var probe: Probe = .{ .batches = .{ .rerun = 1 } };
-    const batches = &probe.batches;
-    try queue.write(Probe.note, &probe, .{'a'});
-    try std.testing.expectEqualStrings("aa", probe.logged());
-    try std.testing.expectEqual(@as(u32, 2), batches.finished);
-    try std.testing.expectEqual(@as(u32, 1), batches.may_hold);
-}
 
 test "a committed write keeps its answer when a post-commit read fenced the Store" {
     var queue: Queue = .init(std.testing.io, Batches.hooks);
@@ -470,7 +439,6 @@ test "a write requests its sync while it owns the queue and waits for it after r
     const Row = struct {
         deferring: bool = false,
         reject: bool = false,
-        rerun: u32 = 0,
         settled_at_request: ?Queue.Settlement = null,
         settlement: Queue.Settlement = .durable,
         requests: u32 = 1,
@@ -482,7 +450,6 @@ test "a write requests its sync while it owns the queue and waits for it after r
         .{ .outcome = .{ .accepted = .durable } },
         .{ .deferring = true, .requests = 0, .waits = 0, .outcome = .{ .accepted = null } },
         .{ .reject = true, .requests = 0, .waits = 0, .outcome = .rejected, .fenced = true },
-        .{ .rerun = 1, .outcome = .{ .accepted = .durable } },
         .{ .settled_at_request = .failed, .waits = 0, .outcome = .{ .accepted = .failed }, .fenced = true },
         .{ .settled_at_request = .committed_but_fenced, .waits = 0, .outcome = .{ .accepted = .committed_but_fenced } },
         .{ .settlement = .failed, .outcome = .{ .accepted = .failed }, .fenced = true },
@@ -491,7 +458,6 @@ test "a write requests its sync while it owns the queue and waits for it after r
         var queue: Queue = .init(std.testing.io, Batches.hooks);
         var probe: Probe = .{ .batches = .{
             .queue = &queue,
-            .rerun = row.rerun,
             .fail = row.reject,
             .settled_at_request = row.settled_at_request,
             .settlement = row.settlement,

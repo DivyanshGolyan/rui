@@ -193,10 +193,10 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn commitArmed(e: *const Engine) bool {
+    pub inline fn commitsInline(e: *const Engine) bool {
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.commitArmed(),
+            .mysql => |*s| s.commitsInline(),
         };
     }
 
@@ -275,13 +275,6 @@ pub const Engine = union(Kind) {
             .sqlite => unreachable,
             .mysql => |*s| s.dropTail(),
         }
-    }
-
-    pub inline fn excusesFailure(e: *const Engine, failure: anyerror) bool {
-        return switch (e.*) {
-            .sqlite => false,
-            .mysql => |*s| s.excusesFailure(failure),
-        };
     }
 
     pub inline fn stepCommit(e: *Engine) Failure!void {

@@ -40,7 +40,6 @@ const Weighted = struct { index: usize, name: []const u8, seconds: f64 };
 pub fn exclusive(name: []const u8) bool {
     const isolated = [_][]const u8{
         "store.mysql_testing.test.store.mysql obligation reconciliation reads stay flat in completed Turn history",
-        "store.engine_contract.test.SH-2 a COMMIT whose answer was lost is saved once or not at all, and the caller is told which",
         "store.tests.session_list.test.SL-1: Session list rolls up eligible descendants beyond the page",
         "store.tests.activity.test.a compaction-only Activity page skips ordinary assistant messages",
         "store.tests.activity.test.a forward one-row page of a person's Messages costs the same steps past 10 or 10,000 tool groups, in rounds",
@@ -66,6 +65,7 @@ pub fn exclusive(name: []const u8) bool {
         "store.mysql live admission refuses weak binlog sync",
         "store.mysql live admission refuses statement binlogging",
         "store.mysql live content chunks keep each batch within a small max_allowed_packet",
+        "store.mysql independent reclaim checks the lane lock and epoch before trusting the sequence",
     };
     inline for (tests) |test_name| if (std.mem.eql(u8, name, prefix ++ test_name)) return true;
     return false;

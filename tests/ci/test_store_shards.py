@@ -73,7 +73,7 @@ class ExclusiveOwnerTest(unittest.TestCase):
         expected = {prefix + name for prefix, body, name in test_blocks if "SET GLOBAL" in body or
                     any(re.search(r"\b" + re.escape(callee) + r"\s*\(", body) for callee in global_functions)}
         owner = (ROOT / "src/unit_test_partition.zig").read_text().split("pub fn exclusive(", 1)[1].split("fn fixedOwner", 1)[0]
-        registered = set(re.findall(r'^\s*"(store\.mysql live[^"\n]+)",', owner, re.MULTILINE))
+        registered = set(re.findall(r'^\s*"(store\.mysql [^"\n]+)",', owner, re.MULTILINE))
         registered = {"store.mysql_testing.test." + name for name in registered}
         registered |= set(re.findall(r'^\s*"(store\.engine_contract\.test\.[^"\n]+)",', owner, re.MULTILINE))
         self.assertTrue(expected)

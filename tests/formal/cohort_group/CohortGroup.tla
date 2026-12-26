@@ -7,9 +7,7 @@
 (*   src/store/transition.zig  Members: begin (one read for the cohort),   *)
 (*                             settle (each member's writes), release      *)
 (*   src/store/Store.zig       Entry.finishCohort, Entry.holdCommit (one   *)
-(*                             group COMMIT for the cohort),               *)
-(*                             admitBashWatched (answers reset before      *)
-(*                             every attempt), loss().redo_alone           *)
+(*                             group COMMIT for the cohort)                *)
 (*   src/store/engine/Mysql.zig  fence_guard and the per-write count       *)
 (*                             guards, rolledBackGroup                     *)
 (*                                                                         *)
@@ -24,7 +22,7 @@
 (* told its own failure. A clean COMMIT restores the full width.           *)
 (*                                                                         *)
 (* Connection loss around the COMMIT is MysqlOwnership's: a cohort is one *)
-(* group transaction there, and its rewind and redo are the same.          *)
+(* group transaction there, and its redo is the same.                      *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 

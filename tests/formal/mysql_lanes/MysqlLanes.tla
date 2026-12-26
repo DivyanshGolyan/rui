@@ -25,8 +25,8 @@
 (* alone (LaneRewinds) and writes its unit again with a fresh id. The Host *)
 (* does not quiesce its other lanes.                                       *)
 (*                                                                         *)
-(* MysqlOwnership.tla covers one lane in detail (groups, row guards,       *)
-(* rerun). This model leaves those out and adds the lane dimension.        *)
+(* MysqlOwnership.tla covers one lane in detail (groups, row guards).      *)
+(* This model leaves those out and adds the lane dimension.                *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 

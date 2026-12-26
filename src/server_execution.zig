@@ -9916,7 +9916,7 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     try std.testing.expect(advanceBash(run, fixture.work.value, later_deadline));
     try std.testing.expect(commands[0].lifecycle.view().phase != .running);
     try std.testing.expectEqual(@as(usize, 0), run.slots.table.count(.bash_quiet));
-    try std.testing.expectEqual(std.math.maxInt(u64), run.slots.quiet_deadline_ns);
+    try std.testing.expect(run.slots.dueBash(later_deadline) == null);
 }
 
 test "a settlement that a Stop superseded on the lane leaves the Host serving" {
@@ -11390,19 +11390,19 @@ test "Home core continuation keeps captured inputs through settlement" {
 }
 
 test "Home core continuation on MySQL keeps one result across retries and remote transcript waits" {
-    for ([_]bool{ false, true }) |rerun| try mysqlCoreContinuation(.normal, rerun);
+    try mysqlCoreContinuation(.normal);
 }
 
 test "recovery merge returns parked transcript loans after loss and drains a lost borrower before shutdown" {
     if (store_module.compiled_lanes < 2) return error.SkipZigTest;
-    try mysqlCoreContinuation(.retry, false);
-    try mysqlCoreContinuation(.shutdown, false);
+    try mysqlCoreContinuation(.retry);
+    try mysqlCoreContinuation(.shutdown);
 }
 
 const TranscriptLoss = enum { normal, retry, shutdown };
 
-fn mysqlCoreContinuation(loss: TranscriptLoss, rerun: bool) !void {
-    coreContinuation(loss, &.{ .engine = .mysql, .rerun = rerun }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
+fn mysqlCoreContinuation(loss: TranscriptLoss) !void {
+    coreContinuation(loss, &.{ .engine = .mysql }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
 }
 
 fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Case) !void {
@@ -11600,7 +11600,7 @@ test "Home agent tools create and reach sessions through lane loans and mail" {
 }
 
 test "Home agent tools on MySQL create and reach sessions through lane loans and mail" {
-    for ([_]bool{ false, true }) |rerun| try onMysql(AgentTools.run, rerun);
+    try onMysql(AgentTools.run);
 }
 
 const AgentTools = struct {
@@ -11729,6 +11729,6 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     try std.testing.expectEqual(sessions_before + created, try testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
 }
 
-fn onMysql(comptime run: anytype, rerun: bool) !void {
-    run(&.{ .engine = .mysql, .rerun = rerun }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
+fn onMysql(comptime run: anytype) !void {
+    run(&.{ .engine = .mysql }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
 }

@@ -1887,7 +1887,7 @@ pub const CommandObservation = struct {
     };
 
     pub fn failureCode(self: *const CommandObservation) ?[]const u8 {
-        if (self.code) |*code| return code.slice();
+        if (self.status == .rejected) if (self.code) |*code| return code.slice();
         if (self.result) |*result| if (result.code) |*code| return code.slice();
         return null;
     }
@@ -2091,9 +2091,11 @@ pub const CommandObservation = struct {
         const kind = self.kind orelse return error.InvalidObservation;
         if (self.target == null or (self.target.?.len == 0 and
             (self.status != .rejected or (kind != .configure and kind != .message)))) return error.InvalidObservation;
-        if ((self.status == .rejected) != (self.code != null)) return error.InvalidObservation;
-        if (self.code) |code| if (code.len == 0) return error.InvalidObservation;
         const accepted = self.status == .accepted;
+        if (self.code) |code| {
+            if (code.len == 0) return error.InvalidObservation;
+            if (accepted and mutation_answer.SkillsReloadStatus.fromCode(code.slice()) == null) return error.InvalidObservation;
+        }
         if (accepted and !protocol.validSessionId(self.target.?.slice())) return error.InvalidObservation;
         if (self.interruption_target) |target| if (!target.session.eql(self.target.?.slice())) return error.RequestBindingMismatch;
         if (kind != .message) return;
@@ -5092,6 +5094,35 @@ test "approval and ending activity require a valid explicit child session" {
             defer std.testing.allocator.free(malformed);
             try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(malformed, .{}));
         }
+    }
+}
+
+test "Configure observations preserve successful skill reload codes only on existing sessions" {
+    var observation = @import("command_reply.zig").CommandObservation{
+        .status = .accepted,
+        .kind = .{ .configure = .{ .revision = 3, .created = false } },
+    };
+    try observation.target.set("k7m2qx");
+    for (std.enums.values(mutation_answer.SkillsReloadStatus)) |status| {
+        try observation.code.set(status.code());
+        var response: protocol.CommandObservationBuffer = .{};
+        try response.render(@import("host_reply.zig").renderFullCommandObservation, .{ "k", &observation, null });
+        const observed = try CommandObservation.parse(.{ .status = 200, .body = response.slice() }, "k");
+        try std.testing.expectEqual(.accepted, observed.status);
+        try std.testing.expectEqual(.configure, observed.kind.?);
+        try std.testing.expectEqual(3, observed.revision.?);
+        try std.testing.expect(!observed.created.?);
+        try std.testing.expectEqual(null, observed.choice);
+        try std.testing.expectEqualStrings(status.code(), observed.code.?.slice());
+        try std.testing.expectEqual(null, observed.failureCode());
+    }
+    const accepted = testing_observation_prefix ++ "{\"status\":\"accepted\",\"kind\":\"configure\",\"target\":\"k7m2qx\",\"code\":";
+    inline for (.{
+        "\"skills_reloaded\",\"revision\":\"3\",\"created\":true",
+        "\"skills_unchanged\"",
+        "\"unknown_session\",\"revision\":\"3\",\"created\":false",
+    }) |fields| {
+        try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = accepted ++ fields ++ "}}" }, "k"));
     }
 }
 

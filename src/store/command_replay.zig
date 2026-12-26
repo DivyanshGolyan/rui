@@ -51,17 +51,8 @@ pub fn classify(
     return .{ .rejected = rejectionOf(Rejection, existing.code) orelse return error.CorruptStore };
 }
 
-pub fn skillsCode(status: SkillsReloadStatus) []const u8 {
-    return switch (status) {
-        .reloaded => "skills_reloaded",
-        .unchanged => "skills_unchanged",
-    };
-}
-
-pub fn skillsOf(code: []const u8) ?SkillsReloadStatus {
-    for (std.enums.values(SkillsReloadStatus)) |status| if (std.mem.eql(u8, skillsCode(status), code)) return status;
-    return null;
-}
+pub const skillsCode = SkillsReloadStatus.code;
+pub const skillsOf = SkillsReloadStatus.fromCode;
 
 pub fn owesChoice(created: bool, reloads_skills: bool) bool {
     return !created and !reloads_skills;

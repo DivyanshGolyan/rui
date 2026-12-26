@@ -1825,7 +1825,6 @@ test "offline creation receipt survives a later successful or failed write" {
                 defer second_message.removeTemporaryContent(std.testing.io) catch unreachable;
                 var first_job: Job = .{ .storage = &storage, .configure = &first, .message = &first_message, .as_message = as_message, .faults = .{} };
                 var second_job: Job = .{ .storage = &storage, .configure = &second, .message = &second_message, .as_message = as_message, .faults = if (lost) .{ .before_commit = true, .rollback_failure = true } else .{} };
-                const reconnects = if (storage.kind() == .mysql) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
                 first_job.run();
                 second_job.run();
                 try first_job.expectSuccess("model-a");
@@ -1834,8 +1833,6 @@ test "offline creation receipt survives a later successful or failed write" {
                     try std.testing.expect(storage.isFenced());
                 } else {
                     try second_job.expectSuccess("model-b");
-                    if (storage.kind() == .mysql and case.rerun)
-                        try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
                 }
             };
         }

@@ -1056,15 +1056,13 @@ test "configure parent inherits binding without a task, uses the create round bu
             child.configuration.parent.state = .value;
             try child.configuration.parent.value.set(parent.slice());
             var meter: RoundMeter = .{ .storage = &storage };
-            if (!case.rerun) meter.start();
+            meter.start();
             const result = try storage.configure(&child, .{});
             try std.testing.expect(result == .accepted);
-            if (!case.rerun) {
-                try meter.stop(.configure);
-                const measured = meter.measured.get(.configure).?;
-                try std.testing.expectEqual(@as(u32, 16), measured.rounds);
-                if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
-            }
+            try meter.stop(.configure);
+            const measured = meter.measured.get(.configure).?;
+            try std.testing.expectEqual(@as(u32, 16), measured.rounds);
+            if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
             const session = result.accepted.session;
             const configured = try storage.inspectSessionForTesting(session.slice());
             try expectToolSetNames(&storage, configured.tool_set_id, &.{"bash"});

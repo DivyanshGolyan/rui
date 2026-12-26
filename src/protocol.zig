@@ -3171,7 +3171,8 @@ pub const command_observation_reply = struct {
     pub const code = .{ ",\"code\":", Hole{ .string = max_code_bytes } };
     const revision_head = .{ ",\"revision\":\"", Hole.decimal };
     pub const revision = revision_head ++ .{ "\",\"created\":", Hole.boolean };
-    pub const revision_with_choice = revision_head ++ .{"\",\"created\":false"} ++ ChatChoiceJson.member;
+    pub const existing_revision = revision_head ++ .{"\",\"created\":false"};
+    pub const revision_with_choice = existing_revision ++ ChatChoiceJson.member;
     pub const input = .{ ",\"input\":", Hole{ .json = AvailableMessageInputJson } };
     pub const state = .{ ",\"state\":\"", Hole{ .tag = MessageRequestState }, "\"" };
     pub const queue = .{ ",\"queue\":{\"admission\":\"", Hole.decimal, "\",\"admitted_at\":\"", Hole.decimal, "\"}" };

@@ -353,7 +353,18 @@ const Opening = union(enum) {
     }
 };
 
-const Ending = enum { quote, empty_arguments };
+const Ending = enum {
+    quote,
+    empty_arguments,
+
+    fn call(arguments: u64, cut: bool) Ending {
+        return if (arguments == 0 and !cut) .empty_arguments else .quote;
+    }
+};
+
+pub fn indexedCallEnding(arguments: u64, cut: bool) []const u8 {
+    return endingText(.call(arguments, cut));
+}
 
 const Emit = union(enum) {
     nothing,
@@ -447,29 +458,29 @@ const Progress = struct {
             .text => |range| self.item(.{ .text = range }),
             .refusal => |range| self.item(.{ .refusal = range }),
             .call => |entry| self.call(entry),
-            .indexed => |entry| if (self.open != .none) .{ .close = self.ending() } else .{ .indexed = entry },
-            .finish => |reason| if (self.open == .none) .nothing else .{ .close = if (reason == .length) .quote else self.ending() },
+            .indexed => |entry| if (self.open != .none) .{ .close = self.ending(.none) } else .{ .indexed = entry },
+            .finish => |reason| if (self.open == .none) .nothing else .{ .close = self.ending(reason) },
         };
     }
 
     fn item(self: Progress, opening: Opening) Emit {
         if (self.open == opening.building()) return .{ .append = opening.body() };
-        if (self.open != .none) return .{ .close = self.ending() };
+        if (self.open != .none) return .{ .close = self.ending(.none) };
         return .{ .open = opening };
     }
 
     fn call(self: Progress, entry: Call) Emit {
         if (self.open == .call and entry.index == self.call_index) return .{ .append = entry.arguments };
         if (entry.index < self.next_call) return .{ .invalid = .invalid_provider_index };
-        if (self.open != .none) return .{ .close = self.ending() };
+        if (self.open != .none) return .{ .close = self.ending(.none) };
         return switch (entry.identity) {
             .refused => |reason| .{ .invalid = reason },
             .named => |named| self.item(.{ .call = .{ .id = named.id, .name = named.name, .arguments = entry.arguments } }),
         };
     }
 
-    fn ending(self: Progress) Ending {
-        return if (self.open == .call and self.arguments == 0) .empty_arguments else .quote;
+    fn ending(self: Progress, finish_reason: Finish) Ending {
+        return if (self.open == .call) .call(self.arguments, finish_reason == .length) else .quote;
     }
 };
 
@@ -670,8 +681,6 @@ fn callAt(scan: *const Scan, ordinal: u64, indices: ?[]const u64) anyerror!Chunk
             .id = try scan.call(ordinal, .id).optionalString(),
             .name = try scan.call(ordinal, .name).optionalString(),
             .arguments = arguments,
-            .ending = endingText(.quote),
-            .empty_ending = endingText(.empty_arguments),
         } };
     }
     const named = namedAt(scan, ordinal) catch |err| return .{ .call = .{ .index = index, .identity = .{ .refused = reasonOf(err) }, .arguments = arguments } };
@@ -737,9 +746,11 @@ fn metaOf(scan: *const Scan) anyerror!Meta {
 }
 
 fn render(move: Move, stream: *const Stream, tail: *[max_completed_bytes]u8, data: []const u8, out: *codec_abi.Normalized) void {
-    out.* = .{ .invalid = move.emit == .invalid, .whole = move.emit.whole(), .discard = move.discard, .again = move.again };
+    out.* = .{ .whole = move.emit.whole(), .discard = move.discard, .again = move.again };
     switch (move.emit) {
-        .nothing => {},
+        .nothing => {
+            if (stream.progress.phase == .finished) out.indexed = .{ .finish = if (stream.progress.finish_reason == .length) .length_limit else .whole };
+        },
         .open => |opening| switch (opening) {
             .text => |range| {
                 out.literal("{\"type\":\"text\",\"text\":\"");
@@ -756,7 +767,7 @@ fn render(move: Move, stream: *const Stream, tail: *[max_completed_bytes]u8, dat
         },
         .append => |range| if (range) |bytes| out.copy(bytes),
         .indexed => |entry| {
-            out.indexed = entry;
+            out.indexed = .{ .call = entry };
             if (entry.id != null and entry.name != null) callHeader(out, entry.id.?, entry.name.?);
         },
         .close => |ending| out.literal(endingText(ending)),
@@ -765,8 +776,14 @@ fn render(move: Move, stream: *const Stream, tail: *[max_completed_bytes]u8, dat
             writeCompleted(stream, &writer) catch unreachable;
             out.literal(writer.buffered());
         },
-        .pass_error => out.copy(.{ .start = 0, .length = data.len }),
-        .invalid => |reason| out.literal(invalidText(reason)),
+        .pass_error => {
+            out.indexed = .provider_error;
+            out.copy(.{ .start = 0, .length = data.len });
+        },
+        .invalid => |reason| {
+            out.indexed = .invalid;
+            out.literal(invalidText(reason));
+        },
     }
 }
 

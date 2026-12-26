@@ -600,7 +600,7 @@ pub const Execution = struct {
     };
 
     pub const TimeoutAction = struct {
-        deadline_ns: u64,
+        deadline_ns: i96,
         signal_failed: bool,
     };
 
@@ -617,7 +617,7 @@ pub const Execution = struct {
     pub fn applyDueDeadline(self: *Execution, now: std.Io.Clock.Timestamp) ?TimeoutAction {
         const expiry = self.lifecycle.apply(.{ .deadline = now }).expiry orelse return null;
         self.sendSignal(expiry.signal);
-        return .{ .deadline_ns = @intCast(expiry.deadline.raw.nanoseconds), .signal_failed = self.lifecycle.view().signal_failed };
+        return .{ .deadline_ns = expiry.deadline.raw.nanoseconds, .signal_failed = self.lifecycle.view().signal_failed };
     }
 
     const CleanupObservation = struct {
@@ -735,8 +735,8 @@ pub const Execution = struct {
         };
     }
 
-    pub fn deadlineNs(self: *const Execution) u64 {
-        return @intCast(self.lifecycle.view().deadline.?.raw.nanoseconds);
+    pub fn deadlineNs(self: *const Execution) i96 {
+        return self.lifecycle.view().deadline.?.raw.nanoseconds;
     }
 
     pub fn retired(self: *const Execution) bool {
@@ -1556,7 +1556,7 @@ test "service acts on its service-time observation rather than an earlier one" {
     var window: [copy_window_bytes]u8 = undefined;
     const result = execution.serviceAt(scratch, &window, after, .none);
     const timeout = result.timeout_action orelse return error.TestExpectedResult;
-    try std.testing.expectEqual(@as(u64, @intCast(timeout_at.raw.nanoseconds)), timeout.deadline_ns);
+    try std.testing.expectEqual(timeout_at.raw.nanoseconds, timeout.deadline_ns);
     try std.testing.expect(timeout.signal_failed);
     try std.testing.expect(result.fault == null);
     try std.testing.expect(result.made_progress);

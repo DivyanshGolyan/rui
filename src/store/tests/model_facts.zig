@@ -20,7 +20,6 @@ fn openai(id: []const u8) runtime_catalog.Key {
 test "other providers cost no catalog result space and wide live keys page within one generation" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -61,7 +60,6 @@ test "other providers cost no catalog result space and wide live keys page withi
 test "model fact refresh reads existence once before batched writes" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

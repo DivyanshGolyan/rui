@@ -15,8 +15,6 @@ pub fn eligible(comptime S: type) bool {
 
 pub const Node = struct {
     generations: [store_slice.max_count]u64 = @splat(0),
-    next: ?*Node = null,
-    statement: ?*const Statement = null,
 };
 
 pub const Buffered = struct {
@@ -53,12 +51,6 @@ pub const Buffered = struct {
     }
 };
 
-pub const Statement = struct {
-    name: []const u8,
-    prepare: []const u8,
-};
-
-threadlocal var registry: ?*Node = null;
 var generations: std.atomic.Value(u64) = .init(0);
 
 pub fn newGeneration() u64 {
@@ -71,7 +63,6 @@ pub fn For(comptime S: type) type {
         const text = preparedText(S.mysql, S.Args);
         pub const name = nameOf(text);
         pub const prepare = "PREPARE " ++ name ++ " FROM '" ++ quoted(text) ++ "';";
-        const statement: Statement = .{ .name = name, .prepare = prepare };
         threadlocal var node: Node = .{};
 
         pub fn preparing(lane: usize, generation: u64, building: *const Buffered) bool {
@@ -79,11 +70,6 @@ pub fn For(comptime S: type) type {
         }
 
         fn buffer(building: *Buffered, entry: u8) void {
-            if (node.statement == null) {
-                node.statement = &statement;
-                node.next = registry;
-                registry = &node;
-            }
             building.entries[building.len] = entry;
             building.nodes[building.len] = &node;
             building.len += 1;
@@ -126,30 +112,6 @@ pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connec
     try w.writeAll("EXECUTE " ++ P.name);
     for (numbers, 0..) |number, index| try w.print("{s}@r{d}", .{ if (index == 0) " USING " else ",", number });
     try w.writeByte(';');
-}
-
-pub fn prepareTail(connection: *Connection, tail: []const u8, lane: usize, generation: u64) void {
-    var at = registry;
-    while (at) |node| : (at = node.next) {
-        var executes: [64]u8 = undefined;
-        const listed = node.statement.?;
-        const needle = std.fmt.bufPrint(&executes, "EXECUTE {s}", .{listed.name}) catch unreachable;
-        if (std.mem.indexOf(u8, tail, needle) == null) continue;
-        @memcpy(connection.quietStatement(listed.prepare.len), listed.prepare);
-        node.generations[lane] = generation;
-    }
-}
-
-pub fn tailPrepareLength(tail: []const u8) usize {
-    var total: usize = 0;
-    var at = registry;
-    while (at) |node| : (at = node.next) {
-        var executes: [64]u8 = undefined;
-        const listed = node.statement.?;
-        const needle = std.fmt.bufPrint(&executes, "EXECUTE {s}", .{listed.name}) catch unreachable;
-        if (std.mem.indexOf(u8, tail, needle) != null) total += listed.prepare.len;
-    }
-    return total;
 }
 
 fn variableLength(number: u16) usize {
@@ -252,9 +214,6 @@ test "a prepared read keeps each literal's meaning in its placeholder, quotes it
     building.sent(&reading, 0, 1);
     try std.testing.expect(!P.preparing(0, 1, &building) and P.preparing(0, 2, &building));
     try std.testing.expect(reading.leads(2) and !reading.leads(3) and building.len == 0);
-    const tail_execute = "EXECUTE " ++ P.name ++ " USING @r3;";
-    try std.testing.expectEqual(P.prepare.len, tailPrepareLength("DO 1;" ++ tail_execute));
-    try std.testing.expectEqual(0, tailPrepareLength("DO 1;"));
 }
 
 test "B7 a prepared statement keeps a generation per lane, so alternating lanes re-prepare only the lane whose generation changed" {

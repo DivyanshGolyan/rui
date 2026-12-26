@@ -670,7 +670,7 @@ test "tool membership settlement covers builtin provider MCP withdrawn unknown a
                 const before = storage.testing_content_work.rounds;
                 try settleCallsForTesting(&storage, &tmp, binding, "membership-output", &calls);
                 const rounds = storage.testing_content_work.rounds - before;
-                if (!engine.rerun and test_case.outcome == .removed and std.mem.eql(u8, test_case.name, "bash"))
+                if (test_case.outcome == .removed and std.mem.eql(u8, test_case.name, "bash"))
                     try std.testing.expect(rounds <= 4);
                 const accepted = test_case.outcome == .accepted;
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND call_ordinal=0 AND name_content_id IN (SELECT content_id FROM content WHERE digest=?2)", .{ binding.operation_id, store_testing.Blob{ .bytes = &protocol.contentDigest(test_case.name) } }));
@@ -2334,7 +2334,6 @@ test "the lane timer passes an app call whose chat lost a row and expires the ne
 test "L1 T02b app call waits on every home expire once each through their home lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             try appHomes(case, false);
         }
     }.run);
@@ -2343,7 +2342,7 @@ test "L1 T02b app call waits on every home expire once each through their home l
 test "lane timer expires only the earliest local wait and rechecks the deadline" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (!case.rerun) try appHomes(case, true);
+            try appHomes(case, true);
         }
     }.run);
 }
@@ -2394,7 +2393,6 @@ fn appHomes(case: *store_testing.Case, units: bool) !void {
 test "L1 T02b an app call claim for a chat on the last home is taken once" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -2590,10 +2588,6 @@ test "SH-160 configure and start_agent resolve a lane's names alike: a Host tool
     }.run);
 }
 
-fn configureWriteRounds(case: *const store_testing.Case, per_attempt: u16) u16 {
-    return if (case.rerun) 2 * per_attempt else per_attempt;
-}
-
 test "SH-173 an app tool never shares a name with a Host tool: a clashing declaration is refused by name, and a later Host tool takes the name in the offer" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -2613,7 +2607,7 @@ test "SH-173 an app tool never shares a name with a Host tool: a clashing declar
             declareAppTools(&refused_create.configuration, ask_app_tool);
             const before_clash = storage.testing_content_work.rounds;
             const refused = try storage.configure(&refused_create, .{});
-            try std.testing.expectEqual(configureWriteRounds(case, 3), storage.testing_content_work.rounds - before_clash);
+            try std.testing.expectEqual(@as(u16, 3), storage.testing_content_work.rounds - before_clash);
             try std.testing.expectEqual(protocol.ConfigurationRejection.app_tool_host_clash, refused.rejected.code);
 
             try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
@@ -2728,12 +2722,12 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             covered.configuration.tools = try .of(&.{ "ask", "bash" });
             const before_covered = storage.testing_content_work.rounds;
             try std.testing.expect((try storage.configure(&covered, .{})) == .accepted);
-            try std.testing.expectEqual(configureWriteRounds(case, 7), storage.testing_content_work.rounds - before_covered);
+            try std.testing.expectEqual(@as(u16, 7), storage.testing_content_work.rounds - before_covered);
             try covered.key.set("covered-miss");
             covered.configuration.tools = try .of(&.{ "ask", "no_such_tool" });
             const before_miss = storage.testing_content_work.rounds;
             try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, (try storage.configure(&covered, .{})).rejected.code);
-            try std.testing.expectEqual(configureWriteRounds(case, 3), storage.testing_content_work.rounds - before_miss);
+            try std.testing.expectEqual(@as(u16, 3), storage.testing_content_work.rounds - before_miss);
 
             var writer = std.Io.Writer.fixed(&document);
             try writer.writeByte('[');
@@ -2750,7 +2744,7 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             root_create.configuration.tools = configured;
             const before_create = storage.testing_content_work.rounds;
             const root_reply = try storage.configure(&root_create, .{});
-            try std.testing.expectEqual(configureWriteRounds(case, 8), storage.testing_content_work.rounds - before_create);
+            try std.testing.expectEqual(@as(u16, 8), storage.testing_content_work.rounds - before_create);
             try expectAccepted("root", root_reply);
             var root_buffer: [128]u8 = undefined;
             const root = keepRef(&root_buffer, root_reply.accepted.session.slice());
