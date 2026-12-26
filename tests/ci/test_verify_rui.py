@@ -41,12 +41,13 @@ def host_cli(state):
     def rui_cmd(*args, **_kwargs):
         if args[:2] == ("host", "status"):
             if not state["serving"]:
-                return types.SimpleNamespace(returncode=1, stdout="", stderr="rui: host unavailable")
+                return types.SimpleNamespace(returncode=0, stdout='{"status":"unavailable"}', stderr="")
             connections = [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device"}]
-            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"instance": "i", "capabilities": {"connections": connections}}), stderr="")
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"status": "ready", "instance": "i", "capabilities": {"connections": connections}}), stderr="")
         if args[:2] == ("host", "pause"):
             state["serving"] = False
-            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            receipt = {"status": "acknowledged", "instance": "i", "retirement": "confirmed"}
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(receipt), stderr="")
         raise AssertionError(args)
     return rui_cmd
 
@@ -440,7 +441,21 @@ case "$1 $2" in
         [ "$FAIL" != session ] || exit 9
         echo '{}' ;;
     'session list') echo '[]' ;;
-    'host pause') [ "$FAIL" != pause ] || exit 6 ;;
+    'host status')
+        if [ -f "$HOME/stopped" ]; then echo '{"status":"unavailable"}'
+        elif [ "$FAIL" = ownership ]; then echo '{"status":"owned_unavailable"}'
+        elif [ "$FAIL" = invalid ]; then echo '[]'
+        else echo '{"status":"ready","instance":"current"}'; fi ;;
+    'host pause')
+        [ ! -f "$HOME/stopped" ] || exit 6
+        if [ "$FAIL" = pause ]; then echo 'pause refused' >&2; exit 6; fi
+        if [ "$FAIL" = held ]; then
+            echo 'still holds this Store' >&2
+            echo '{"status":"acknowledged","instance":"current","retirement":"unconfirmed"}'
+        else
+            touch "$HOME/stopped"
+            echo '{"status":"acknowledged","instance":"current","retirement":"confirmed"}'
+        fi ;;
     *) exit 64 ;;
 esac
 """)
@@ -506,6 +521,42 @@ esac
                 if fixture.poll() is None:
                     fixture.terminate()
 
+    def test_cleanup_of_a_stopped_frame_removes_scratch(self):
+        self.module["frame_steps"](self.module["Run"](self.root), types.SimpleNamespace(status=None), [{"host": "pause"}])
+        self.assertFalse(self.module["frame_cleanup_failed"](self.root))
+        self.assertFalse(self.scratch.exists())
+
+    def test_cleanup_can_skip_export_after_saving_a_failed_capture(self):
+        self.meta["frame_env"] = {"FAIL": "request"}
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        with self.assertRaises(SystemExit) as status:
+            self.module["cmd_cleanup"](self.args)
+        self.assertEqual(status.exception.code, 1)
+        self.assertEqual(self.capture.read_text(), "saved request")
+        self.args.no_export = True
+        with self.assertRaises(SystemExit) as retry:
+            self.module["cmd_cleanup"](self.args)
+        self.assertEqual(retry.exception.code, 0)
+        self.assertFalse(self.scratch.exists())
+        first, second = self.module["read_jsonl"](self.root / "cleanup.jsonl")
+        self.assertEqual((first["export"], first["retirement"]), ("failed", "confirmed"))
+        self.assertEqual((second["export"], second["retirement"]), ("skipped", "already-unavailable"))
+
+    def test_cleanup_keeps_captures_until_store_retirement_is_confirmed(self):
+        for failure, detail in (("held", "still holds this Store"), ("ownership", "owned_unavailable"), ("invalid", "status")):
+            with self.subTest(failure=failure):
+                self.meta["frame_env"] = {"FAIL": failure}
+                (self.root / "run.json").write_text(json.dumps(self.meta))
+                with self.assertRaises(SystemExit) as status:
+                    self.module["cmd_cleanup"](self.args)
+                self.assertEqual(status.exception.code, 1)
+                self.assertEqual(self.capture.read_text(), "saved request")
+                summary = json.loads(self.output.getvalue().splitlines()[-1])
+                self.assertEqual(summary["export"], "succeeded")
+                self.assertEqual(summary["retirement"], "unconfirmed")
+                self.assertEqual(summary["teardown"], "failed")
+                self.assertIn(detail, self.errors.getvalue())
+
     def test_cleanup_reports_failed_host_pause_even_without_survivors(self):
         self.args.no_export = True
         self.meta["frame_env"] = {"FAIL": "pause"}
@@ -514,6 +565,7 @@ esac
             self.module["cmd_cleanup"](self.args)
         self.assertNotEqual(status.exception.code, 0)
         summary = json.loads(self.output.getvalue().splitlines()[-1])
+        self.assertIn("pause refused", self.errors.getvalue())
         self.assertEqual(summary["export"], "skipped")
         self.assertEqual(summary["teardown"], "failed")
         listing = subprocess.check_output([sys.executable, SCRIPT, "list"], text=True, env=self.env)

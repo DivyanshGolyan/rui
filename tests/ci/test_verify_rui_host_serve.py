@@ -75,6 +75,7 @@ class FakeHostProcesses:
         self.fail_spawn = fail_spawn
         self.pauses = 0
         self.pause_keeps_serving = False
+        self.retirement = 'confirmed'
         self.spawned = []
         self.next_pid = 100
         self.now = 0.0
@@ -82,19 +83,21 @@ class FakeHostProcesses:
     def body(self, host):
         providers = {name: 'unserved' for name in ('codex', 'openai', 'chatgpt')}
         providers.update(host['providers'])
-        return {'instance': f"instance-{host['pid']}", 'capabilities': {'connections': [
+        return {'status': 'ready', 'instance': f"instance-{host['pid']}", 'capabilities': {'connections': [
             {'name': name, 'route': route} for name, route in providers.items() if route != 'unserved']}}
 
     def rui_cmd(self, *args, **_kwargs):
         if args[:2] == ('host', 'status'):
             if self.serving is None:
-                return types.SimpleNamespace(returncode=1, stdout='', stderr='rui: host unavailable')
+                return types.SimpleNamespace(returncode=0, stdout='{"status":"unavailable"}', stderr='')
             return types.SimpleNamespace(returncode=0, stdout=json.dumps(self.body(self.serving)), stderr='')
         if args[:2] == ('host', 'pause'):
             self.pauses += 1
+            instance = self.body(self.serving)['instance']
+            receipt = {'status': 'acknowledged', 'instance': instance, 'retirement': self.retirement}
             if not self.pause_keeps_serving:
                 self.serving = None
-            return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(receipt), stderr='')
         raise AssertionError(args)
 
     def spawn(self, argv, **kwargs):
@@ -179,6 +182,14 @@ class LaunchVerificationTest(unittest.TestCase):
         self.assertEqual(self.stop(run, processes=fake), [])
         self.assertEqual(fake.pauses, 1)
         self.assertIsNone(fake.serving)
+
+    def test_launch_requires_confirmed_retirement_even_if_the_listener_closed(self):
+        fake, run = self.make()
+        fake.serving = {'pid': 900, 'providers': {'codex': 'chatgpt_device'}}
+        fake.retirement = 'unconfirmed'
+        with self.assertRaises(SystemExit):
+            self.launch(run, processes=fake)
+        self.assertEqual(fake.spawned, [])
 
     def test_stop_fails_when_a_host_keeps_serving(self):
         fake, run = self.make()
