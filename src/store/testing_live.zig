@@ -227,14 +227,15 @@ const Homes = struct {
             home.lane = lane;
             home.noticed = lane.takeMailNotice() or rescan;
             if (linkTo(lane).*) |held| {
-                home.unit = held.unit;
+                home.unit = &held.unit;
                 home.attached = false;
             } else {
                 home.wake = try DispatchWake.init();
+                errdefer home.wake.deinit();
                 home.own.init(lane);
                 home.unit = &home.own;
                 home.attached = true;
-                std.debug.assert(try lane.attachForTesting(home.unit, home.wake.sender()));
+                if (!lane.attachForTesting(home.unit, home.wake.sender())) return error.StoreFenced;
                 _ = lane.takeMailNotice();
             }
             if (rescan) lane.noticeMail();
