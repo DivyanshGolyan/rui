@@ -11707,7 +11707,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                 unit.stop();
                 unit.detach();
             };
-            errdefer if (multiple_lanes and target != null) {
+            errdefer if (multiple_lanes and target != null and !drained) {
                 drained = true;
                 drainHomes(&native, homes);
             };
