@@ -2147,7 +2147,12 @@ test "App settings Profiling shows the committed disable and stops the local wri
     try side.setPermissions(io, .fromMode(0o640));
     page.setProfile(.off);
     try std.testing.expect(!profile.enabled());
-    try std.testing.expectEqualStrings(" · change failed. Timings committed, memory unchanged.", page.tail(.profiling).?);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u16{ 46, 80 }) |width| {
+        const rendered = try pageText(&page, arena.allocator(), width, 20);
+        try std.testing.expect(std.mem.indexOf(u8, rendered, "Profiling error Off Time saved Mem same") != null);
+    }
     try side.setPermissions(io, .fromMode(0o600));
     page.readProfile();
     try std.testing.expectEqual(profile.Mode.off, page.profile_mode.?);

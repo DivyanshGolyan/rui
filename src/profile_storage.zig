@@ -593,8 +593,47 @@ test "profile configuration clears only existing private history even when timin
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".rui-profile/profile.bin", .{}));
 }
 
+test "profile configuration refuses an orphan clear overtaken by memory enable" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    _ = try testConfigure(io, path, .memory);
+    try tmp.dir.deleteFile(io, ".rui-profile/profile.bin");
+    const Enable = struct {
+        threadlocal var pending: ?[]const u8 = null;
+
+        fn beforeLock(userdata: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!bool {
+            if (pending) |target| {
+                pending = null;
+                seedHistory(target) catch unreachable;
+            }
+            return testing.io.vtable.fileTryLock(userdata, file, lock);
+        }
+    };
+    Enable.pending = path;
+    defer Enable.pending = null;
+    var vtable = io.vtable.*;
+    vtable.fileTryLock = Enable.beforeLock;
+    var racing = io;
+    racing.vtable = &vtable;
+    var changes: Changes = .{};
+    const result = configure(racing, path, .clear, &changes);
+    const timing = try status(io, path);
+    const side = (try memory(io, path, testing.allocator, 0)).status;
+    try testing.expect(timing.enabled and side.enabled);
+    try testing.expectEqual(1, timing.records);
+    try testing.expectEqual(1, side.records);
+    try testing.expectError(error.ProfileBusy, result);
+    try testing.expect(changes.unchanged());
+    try testing.expect((try testConfigure(io, path, .clear)).enabled);
+    try testing.expect((try memory(io, path, testing.allocator, 0)).status.enabled);
+}
+
 const ConfigFault = struct {
-    const Cut = enum { before_commit, after_commit, before_trim, after_trim };
+    const Cut = enum { before_commit, partial_commit, after_commit, before_trim, after_trim };
     threadlocal var target: Io.File.INode = undefined;
     threadlocal var cut: ?Cut = null;
 
@@ -605,6 +644,10 @@ const ConfigFault = struct {
     }
 
     fn write(userdata: ?*anyopaque, file: Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) Io.File.WritePositionalError!usize {
+        if (cut == .partial_commit and (file.stat(testing.io) catch unreachable).inode == target) {
+            cut = .before_commit;
+            return testing.io.vtable.fileWritePositional(userdata, file, header, &.{data[0][0..@offsetOf(Timing.Header, "checksum")]}, splat, offset);
+        }
         try interrupt(file, .before_commit);
         const n = try testing.io.vtable.fileWritePositional(userdata, file, header, data, splat, offset);
         try interrupt(file, .after_commit);
@@ -643,16 +686,24 @@ fn retryConfiguration(action: Action, ring: enum { timings, memory }, cut: Confi
     broken.vtable = &vtable;
     var changes: Changes = .{};
     try testing.expectError(error.InputOutput, configure(broken, path, action, &changes));
+    const before = (try memory(io, path, testing.allocator, 0)).status;
+    const current = try status(io, path);
     const both = trimming or (cut == .after_commit and (ring == .timings or action == .disable));
     const off = action == .disable and ring == .memory;
     try testing.expectEqual(Changes{
         .timings = if (trimming and ring == .timings) .cleanup_uncertain else if (both or off) .committed else .unchanged,
         .memory = if (trimming and ring == .memory) .cleanup_uncertain else if (both) .committed else .unchanged,
     }, changes);
-    const before = (try memory(io, path, testing.allocator, 0)).status;
-    const current = try status(io, path);
     try testing.expectEqual(@as(u64, @intFromBool(seeded and !(action == .clear and both))), before.records);
     try testing.expectEqual(before.records, current.records);
+    if (before.records != 0) {
+        const timings = try read(io, path, testing.allocator, 1);
+        defer testing.allocator.free(timings.records);
+        const samples = try memory(io, path, testing.allocator, 1);
+        defer testing.allocator.free(samples.records);
+        try testing.expectEqual(1, timings.records[0].unix_ms);
+        try testing.expectEqual(2, samples.records[0].unix_ms);
+    }
     if (off) try testing.expect(!current.enabled and !before.enabled);
     if (action == .clear) try testing.expect(current.enabled and before.enabled);
     const timing = try testConfigure(io, path, action);
@@ -668,11 +719,19 @@ fn retryConfiguration(action: Action, ring: enum { timings, memory }, cut: Confi
 
 test "profile configuration retries preserve both histories and disabled consent across mode changes" {
     if (!@import("os").supported) return error.SkipZigTest;
-    for ([_]Action{ .memory, .{ .enable = null }, .timings, .disable }) |action| {
+    for ([_]Action{ .memory, .{ .enable = null }, .timings }) |action| {
         for (std.meta.tags(ConfigFault.Cut)) |cut| {
             try retryConfiguration(action, .timings, cut);
             try retryConfiguration(action, .memory, cut);
         }
+    }
+}
+
+test "profile configuration preserves both histories when disable fails on either ring" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    for (std.meta.tags(ConfigFault.Cut)) |cut| {
+        try retryConfiguration(.disable, .memory, cut);
+        try retryConfiguration(.disable, .timings, cut);
     }
 }
 

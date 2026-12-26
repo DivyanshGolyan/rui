@@ -985,6 +985,29 @@ test "profile record validates the entire timing tuple before recording any phas
         try std.testing.expectEqual(1, profile.testCount(phase));
 }
 
+test "rui profile output keeps both committed results when only the final flush fails" {
+    const profile = @import("profile.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var changes: ?profile.Changes = null;
+    var buffer: [4096]u8 = undefined;
+    var output: std.Io.Writer = .{
+        .buffer = &buffer,
+        .vtable = &.{ .drain = std.Io.Writer.fixedDrain, .flush = struct {
+            fn fail(_: *std.Io.Writer) std.Io.Writer.Error!void {
+                return error.WriteFailed;
+            }
+        }.fail },
+    };
+    try std.testing.expectError(error.WriteFailed, profileCommand(std.testing.io, home, std.testing.allocator, .enable_memory, &output, &changes));
+    try std.testing.expectEqual(profile.Changes{ .timings = .committed, .memory = .committed }, changes.?);
+    const report = try std.json.parseFromSlice(profile.Status, std.testing.allocator, output.buffered(), .{});
+    defer report.deinit();
+    try std.testing.expectEqual(profile.Mode.timings_memory, report.value.mode());
+}
+
 test "rui profile commands report persisted state and location in a temporary home" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
