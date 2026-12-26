@@ -165,19 +165,23 @@ const Driver = struct {
     fn open(allocator: std.mem.Allocator, storage: *Store) !Driver {
         serial.lockUncancelable(storage.io);
         errdefer serial.unlock(storage.io);
+        while (heldElsewhere(storage)) freed.waitUncancelable(storage.io, &serial);
         const seats = try allocator.alloc(Seat, storage.lanes().len);
         errdefer allocator.free(seats);
         var taken: usize = 0;
         errdefer for (seats[0..taken]) |*seat| leave(seat);
         for (seats, storage.lanes()) |*seat, *lane| {
             seat.unit.init(lane);
-            seat.wake = if (lane.unit == null) try DispatchWake.init() else null;
-            const noticed = lane.mail_notice.load(.acquire);
-            if (seat.wake) |*wake| seat.unit.attach(wake.sender());
-            lane.mail_notice.store(noticed, .release);
+            seat.wake = if (lane.unit == null and !storage.queue().groupedForTesting()) try DispatchWake.init() else null;
+            if (seat.wake) |*wake| lane.attachForTesting(&seat.unit, wake.sender());
             taken += 1;
         }
         return .{ .allocator = allocator, .storage = storage, .seats = seats };
+    }
+
+    fn heldElsewhere(storage: *Store) bool {
+        for (storage.lanes()) |*lane| if (linkTo(lane).*) |held| if (held.owner != std.Thread.getCurrentId()) return true;
+        return false;
     }
 
     fn leave(seat: *Seat) void {
@@ -185,7 +189,6 @@ const Driver = struct {
             seat.unit.stop();
             seat.unit.detach();
             wake.deinit();
-            seat.unit.lane.returnedForTesting();
         }
     }
 

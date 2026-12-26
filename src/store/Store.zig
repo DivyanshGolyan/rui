@@ -4609,14 +4609,6 @@ pub const Lane = struct {
         return lane.current();
     }
 
-    pub fn returnedForTesting(lane: *Lane) void {
-        if (lane.unit != null) return;
-        lane.hand_edits.left(lane.engine.totalChanges());
-        if (lane.inbox.protected.count() != 0) return;
-        lane.inbox.protected.deinit(std.heap.page_allocator);
-        lane.inbox.protected = .empty;
-    }
-
     pub fn detach(lane: *Lane) void {
         const inbox = &lane.inbox;
         lane.awaitAnswers();
