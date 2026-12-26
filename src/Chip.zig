@@ -11,12 +11,18 @@ hover: vaxis.Style = Hover.underlined(.{}),
 method: vaxis.gwidth.Method = .unicode,
 userdata: *anyopaque,
 on_click: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
-pressed: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
+pressed: bool = false,
 hovered: bool = false,
 focused: bool = false,
 
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
+}
+
+pub fn offer(self: *Self, label: []const u8, on_click: @FieldType(Self, "on_click")) void {
+    if (self.on_click != on_click) self.pressed = false;
+    self.label = label;
+    self.on_click = on_click;
 }
 
 pub fn width(self: *const Self) u16 {
@@ -34,14 +40,14 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     switch (input) {
         .mouse => |mouse| {
             if (mouse.button == .left and mouse.type == .press) {
-                self.pressed = self.on_click;
+                self.pressed = true;
                 return ctx.consumeAndRedraw();
             }
-            if (mouse.releases(.left)) if (self.pressed) |pressed| {
-                self.pressed = null;
+            if (mouse.releases(.left) and self.pressed) {
+                self.pressed = false;
                 ctx.consumeAndRedraw();
-                if (pressed == self.on_click) try pressed(self.userdata, ctx);
-            };
+                return self.on_click(self.userdata, ctx);
+            }
         },
         .mouse_enter => {
             self.hovered = true;
@@ -50,7 +56,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         },
         .mouse_leave => {
             self.hovered = false;
-            self.pressed = null;
+            self.pressed = false;
             try ctx.setMouseShape(.default);
             ctx.redraw = true;
         },
@@ -148,13 +154,14 @@ test "a Chip released after its action changed under the press runs neither acti
     var release = press;
     release.type = .release;
     try chip.widget().handleEvent(&ctx, .{ .mouse = press });
-    chip.on_click = Count.two;
-    ctx.consume_event = false;
-    try chip.widget().handleEvent(&ctx, .{ .mouse = release });
-    try std.testing.expect(ctx.consume_event);
+    chip.offer("/discard", Count.two);
     try chip.widget().handleEvent(&ctx, .{ .mouse = release });
     try std.testing.expectEqual(@as(usize, 0), count.first);
     try std.testing.expectEqual(@as(usize, 0), count.second);
+    try chip.widget().handleEvent(&ctx, .{ .mouse = press });
+    chip.offer("/discard", Count.two);
+    try chip.widget().handleEvent(&ctx, .{ .mouse = release });
+    try std.testing.expectEqual(@as(usize, 1), count.second);
 }
 
 test "SUI-247 a focused Chip is underlined and never reversed, and hover still tints it" {

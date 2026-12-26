@@ -58,7 +58,8 @@ pub const View = struct {
     browsing: bool = false,
     new_entries: u64 = 0,
     needs: ?chrome.Say = null,
-    needs_key: ?session_notice.Key = null,
+    needs_key: []const u8 = "",
+    recovery: ?session_notice.Key = null,
     progress: ?chrome.Say = null,
     stoppable: bool = false,
     keyboard: bool = false,
@@ -160,11 +161,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
         .width = view.width,
         .method = self.status.method,
     });
-    self.status.key.label = "";
-    if (view.needs_key) |key| {
-        self.status.key.on_click = self.recovery.get(key);
-        if (view.needs != null) self.status.key.label = session_notice.keyWords(key);
-    }
+    self.status.key.offer(if (view.needs != null) view.needs_key else "", self.recovery.get(view.recovery orelse .status));
     self.facts.identity = view.facts;
     self.list_visible = view.list_visible;
     self.stoppable = view.stoppable;
@@ -479,8 +476,9 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     const view: View = .{
         .caps = .{ .width = .unicode },
         .activity = .{ .work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 12 } }, .live = .{ .total = 5 } },
-        .needs = .attention("Not confirmed · ctrl+r retries original"),
-        .needs_key = .retry,
+        .needs = .attention("Not confirmed · ctrl+r retries"),
+        .needs_key = "ctrl+r retries",
+        .recovery = .retry,
         .stoppable = true,
         .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(62) } },
         .width = 80,
@@ -545,8 +543,9 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
             .caps = caps,
             .browsing = browsing,
             .new_entries = 3,
-            .needs = .attention("Not confirmed · ctrl+r retries original"),
-            .needs_key = .retry,
+            .needs = .attention("Not confirmed · ctrl+r retries"),
+            .needs_key = "ctrl+r retries",
+            .recovery = .retry,
             .stoppable = true,
             .details = true,
             .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(62) } },
@@ -622,10 +621,10 @@ test "SessionChrome puts notices in Footer without a state row and preserves nee
 
     self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80 });
     try std.testing.expect(input.panel == null);
-    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .needs = .attention("Not confirmed · ctrl+r retries original"), .needs_key = .retry });
-    try std.testing.expectEqualStrings("Not confirmed · ctrl+r retries original", self.status.bar.left.words);
+    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .needs = .attention("Not confirmed · ctrl+r retries"), .needs_key = "ctrl+r retries", .recovery = .retry });
+    try std.testing.expectEqualStrings("Not confirmed · ctrl+r retries", self.status.bar.left.words);
     try std.testing.expectEqualStrings("! ", self.status.bar.left.sign());
-    try std.testing.expectEqualStrings("ctrl+r retries original", self.status.key.label);
+    try std.testing.expectEqualStrings("ctrl+r retries", self.status.key.label);
 }
 
 test "SessionChrome queued recovery keeps the retry notice and a clickable details action when it fits" {
@@ -674,14 +673,14 @@ test "SUI-162 recovery notice priority follows the current view" {
         const footer = try input.facts.draw(ctx);
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
-        try std.testing.expectEqual(recovery, std.mem.indexOf(u8, text.written(), "ctrl+r retries") != null);
+        try std.testing.expectEqual(recovery, std.mem.indexOf(u8, text.written(), "ctrl+r retries original") != null);
     }
     view.repair_details = false;
     self.place(&screen, &input, view);
     const footer = try input.facts.draw(ctx);
     var text: std.Io.Writer.Allocating = .init(arena.allocator());
     for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
-    try std.testing.expect(std.mem.indexOf(u8, text.written(), "ctrl+r retries") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text.written(), "ctrl+r retries original") != null);
     const labels: Footer = .{ .left = "Chat", .right = "esc ", .left_inset = 2, .style = widget_style.of(view.caps, .{ .colour = .quiet }) };
     view.info_footer = labels.widget();
     for ([_]bool{ false, true }) |keyboard| for ([_]@TypeOf(view.notice_priority){ .recovery, .normal }) |priority| {

@@ -15,7 +15,7 @@ pub const Failure = struct { say: Say, key: Key };
 
 pub const Key = enum { retry, discard, status };
 
-pub fn keyWords(action: Key) []const u8 {
+fn keyWords(action: Key) []const u8 {
     return switch (action) {
         .retry => retry_words,
         .discard => "/discard",
@@ -27,6 +27,7 @@ pub const Presentation = struct {
     note: ?Say = null,
     status: ?Say = null,
     action: ?Key = null,
+    action_words: []const u8 = "",
     recovery_notice: []const u8 = "",
     details: bool = false,
     details_available: bool = false,
@@ -99,6 +100,7 @@ pub fn presentation(opening: bool, waiting: bool, held: ?Held) Presentation {
         };
         if (original.kind == .message) result.note = shown.line else result.status = shown.line;
         result.action = shown.action;
+        result.action_words = if (shown.action) |action| keyWords(action) else "";
         result.recovery_notice = if (shown.action) |action| switch (action) {
             .retry => keymap.retry_hint,
             .discard => keyWords(.discard),
@@ -348,10 +350,11 @@ test "SUI-14 message and decision notices retain their placement during opening 
                 try checkText(if (opening) "Opening…" else if (waiting) "" else case.status, shown.status);
                 try std.testing.expectEqual(case.action, shown.action);
                 if (!opening and !waiting) if (case.action) |action| {
+                    try std.testing.expectEqualStrings(keyWords(action), shown.action_words);
                     const line = (if (shown.note) |note| note else shown.status.?).words;
                     try std.testing.expect(std.mem.endsWith(u8, line, keyWords(action)));
                     try std.testing.expect(std.mem.endsWith(u8, line[0 .. line.len - keyWords(action).len], " · "));
-                };
+                } else try std.testing.expectEqualStrings("", shown.action_words);
                 try std.testing.expectEqual(case.details, shown.details);
                 try std.testing.expect(shown.details_available);
                 try std.testing.expect(!shown.repair_details);
