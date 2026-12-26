@@ -826,7 +826,10 @@ class SelectionTest(unittest.TestCase):
                 path = sample_path(pattern)
                 self.assertFalse(self.select(graph, path)["retry"])
                 self.assertFalse(self.select(graph, "src/unnamed_probe.zig", path)["retry"])
-        self.assertTrue(self.select(graph, "src/unnamed_probe.zig")["retry"])
+        for path in ("src/unnamed_probe.zig", "src/unnamed_probe.c", "tests/integration/unnamed_probe.py",
+                     "clients/ts/src/unnamed_probe.ts", "docs/unnamed_probe.md"):
+            with self.subTest(path=path):
+                self.assertTrue(self.select(graph, path)["retry"])
 
     def test_a_mac_path_requires_the_mac_run_on_review_only(self):
         graph = self.graph({})
@@ -834,7 +837,10 @@ class SelectionTest(unittest.TestCase):
             for phase in ("review", "development"):
                 with self.subTest(phase=phase, path=path):
                     self.assertEqual(self.select(graph, path, phase=phase)["mac_required"], phase == "review")
-        self.assertFalse(self.select(graph, "src/unnamed_probe.zig")["mac_required"])
+        for path in ("src/unnamed_probe.zig", "tests/integration/unnamed_probe.py", "build/unnamed_probe.zig",
+                     "clients/ts/src/unnamed_probe.ts", "docs/unnamed_probe.md"):
+            with self.subTest(path=path):
+                self.assertFalse(self.select(graph, path)["mac_required"])
 
     def test_a_fixture_table_edit_selects_the_rows_it_changed_or_everything_the_table_builds(self):
         linux = min(LINUX_ONLY & FIXTURES.keys())
