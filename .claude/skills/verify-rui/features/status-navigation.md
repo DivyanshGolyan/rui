@@ -36,6 +36,10 @@ Frame states: `markdown-code`, `markdown-code-copied`
 
 Run `$V frames FULLSHA --only markdown-code,markdown-code-copied --sizes 140x40,46x30`. Check the sent snippet inside its bubble, the two quote rails and the `zig` and `sh` headers. After the click, the sent header shows `✓` and the reply still shows `⧉`.
 
+Frame states: `mermaid-labels`
+
+Run `$V frames FULLSHA --only mermaid-labels --sizes 140x40,46x30`. Check that the chart shows a middle dot after `Build`, a larger bullet after `Test` and a hollow box for the missing cloud symbol after `Deploy`.
+
 Frame states: `markdown-fence`
 
 Run `$V frames FULLSHA --only markdown-fence --sizes 140x40,46x30`. The code band must hold `echo fence-body`, and the four-tilde opener and five-tilde closer must not appear.
