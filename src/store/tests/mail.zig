@@ -281,7 +281,10 @@ pub const Driver = struct {
         };
         var scratch: mail.Scratch = undefined;
         var tentative = hook.*;
-        const results = try self.storage.queue().write(Job.commit, self.storage.testingLane(), .{ Receive.Input{ .keys = keys, .hook = &tentative, .scratch = &scratch }, hook.*, faults });
+        const results = self.storage.queue().write(Job.commit, self.storage.testingLane(), .{ Receive.Input{ .keys = keys, .hook = &tentative, .scratch = &scratch }, hook.*, faults }) catch |err| {
+            for (keys) |key| try self.notice(key);
+            return err;
+        };
         hook.* = tentative;
         for (keys, results[0..keys.len]) |key, result| {
             if (!lose) {

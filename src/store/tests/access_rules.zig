@@ -4,7 +4,7 @@ const store_sources = @import("store_sources");
 test "the Store prepares only typed statements, its transaction control and test fixtures" {
     const source = store_sources.file("engine/Sqlite.zig").source;
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "sqlite3_" ++ "prepare"));
-    const callers = [_][]const u8{ "controlStatement", "cachedTyped", "fixtureStatement" };
+    const callers = [_][]const u8{ "controlStatement", "cachedTyped", "fixtureStatement", "shippedStatic" };
     var calls = std.mem.splitSequence(u8, source, "cachedStatic" ++ "(self, ");
     var before = calls.first();
     var found: usize = 0;
@@ -89,7 +89,7 @@ test "Store entry points queue and fence only through canonical access" {
             try std.testing.expect(std.mem.indexOf(u8, body, "entry.finish") != null or std.mem.indexOf(u8, body, ".leave" ++ "(") != null);
         }
     }
-    try std.testing.expectEqual(@as(usize, 3), locks);
+    try std.testing.expectEqual(@as(usize, 1), locks);
     try std.testing.expectEqual(@as(usize, 24), inbox_locks);
     try std.testing.expectEqual(@as(usize, 1), fence_stores);
     try std.testing.expectEqual(@as(usize, 1), fence_loads);

@@ -71,10 +71,9 @@ def decode_model_evidence(value):
 def evidence(store):
     with sqlite3.connect(f"file:{store / 'rui.sqlite3'}?mode=ro", uri=True) as db:
         rows = db.execute(
-            "SELECT response_id,model_evidence,request_id "
-            "FROM model_call WHERE response_id IS NOT NULL ORDER BY operation_id"
+            "SELECT model_evidence,request_id FROM model_call ORDER BY operation_id"
         ).fetchall()
-    return [(response, *decode_model_evidence(certificate), request) for response, certificate, request in rows]
+    return [(*decode_model_evidence(certificate), request) for certificate, request in rows]
 
 
 def private_reasoning_count(store, operation):
@@ -197,7 +196,7 @@ def run(model, external_credential=None):
         assert reasoning_counts[0] > 0, "no accepted private reasoning to replay; live qualification incomplete"
         assert first_observations[0]["operation"] == reasoning["binding"]["operation"]
         before = evidence(store)
-        assert len(before) == 3 and all(row[0] for row in before), "missing response identities"
+        assert len(before) == 3, before
         host, later_observations, reader, restarted_dependencies = start()
         assert restarted_dependencies == dependencies
         recovered = caller.retry_message(state, store, "first")
@@ -216,7 +215,7 @@ def run(model, external_credential=None):
         assert len(later_observations) == 1 and int(later_observations[0]["new_connections"]) == 1
         stop()
         after = evidence(store)
-        assert len(after) == 4 and after[:3] == before and after[3][0]
+        assert len(after) == 4 and after[:3] == before
         print(json.dumps({
             "revision": bash.source_revision(), "system": os_semantics.SYSTEM,
             "architecture": platform.machine(), "requested_model": model,
@@ -224,8 +223,8 @@ def run(model, external_credential=None):
             "native_dependencies": dependencies,
             "public_result_identity": {"reasoning": reasoning["binding"], "first": first["binding"], "later": later["binding"]},
             "served_model_evidence": [
-                {"body": row[1] or None, "openai_model": row[2] or None, "x_openai_model": row[3] or None,
-                 "correlation_present": bool(row[4])} for row in after
+                {"body": row[0] or None, "openai_model": row[1] or None, "x_openai_model": row[2] or None,
+                 "correlation_present": bool(row[3])} for row in after
             ],
             "transport": first_observations + later_observations,
             "host_resources_before_restart": resources,

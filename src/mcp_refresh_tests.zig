@@ -142,7 +142,7 @@ test "MCP offer projection covers identity changes removals additions and name n
                     .description, .schema, .server, .owner, .name, .removed, .mixed => true,
                     .unchanged, .added, .builtins, .narrowed, .unloaded, .key_namespace => false,
                 };
-                try std.testing.expectEqual(@as(u64, @intFromBool(!changed)), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1 AND o.tool_set_id=coalesce(s.loaded_tool_set_id,s.tool_set_id)", .{next.operation_id}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(!changed)), try testing.queryU64(&storage, testing.head_settings ++ "SELECT count(*) FROM model_call o JOIN head_settings s ON s.session_ref=o.session_ref WHERE o.operation_id=?1 AND o.tool_set_id=coalesce(s.loaded_tool_set_id,s.tool_set_id)", .{next.operation_id}));
                 try std.testing.expectEqual(scenario != .builtins and scenario != .removed and scenario != .name and scenario != .unloaded, try member(&storage, session.slice(), "fetch_a"));
                 try std.testing.expect(!try member(&storage, session.slice(), "fetch_new"));
                 if (scenario != .builtins and scenario != .removed and scenario != .name and scenario != .unloaded) {
@@ -174,9 +174,9 @@ test "MCP offer projection covers identity changes removals additions and name n
 
 fn intended(storage: *store.Store, session: []const u8, name: []const u8, comptime loaded: bool) !bool {
     const sql = if (loaded)
-        "SELECT count(*) FROM session s JOIN tool_set_member m ON m.tool_set_id=coalesce(s.loaded_tool_set_id,s.tool_set_id) JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name=?2"
+        testing.head_settings ++ "SELECT count(*) FROM head_settings s JOIN tool_set_member m ON m.tool_set_id=coalesce(s.loaded_tool_set_id,s.tool_set_id) JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name=?2"
     else
-        "SELECT count(*) FROM session s JOIN tool_set_member m ON m.tool_set_id=s.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name=?2";
+        testing.head_settings ++ "SELECT count(*) FROM head_settings s JOIN tool_set_member m ON m.tool_set_id=s.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name=?2";
     return 1 == try testing.queryU64(storage, sql, .{ session, name });
 }
 
@@ -260,8 +260,8 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                 loaded: u64,
                 fn read(storage: *store.Store, session: []const u8) !@This() {
                     return .{
-                        .tools = try testing.queryU64(storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{session}),
-                        .loaded = try testing.queryU64(storage, "SELECT coalesce(loaded_tool_set_id,0) FROM session WHERE session_ref=?1", .{session}),
+                        .tools = try testing.queryU64(storage, testing.head_settings ++ "SELECT tool_set_id FROM head_settings session WHERE session_ref=?1", .{session}),
+                        .loaded = try testing.queryU64(storage, testing.head_settings ++ "SELECT coalesce(loaded_tool_set_id,0) FROM head_settings session WHERE session_ref=?1", .{session}),
                     };
                 }
             };

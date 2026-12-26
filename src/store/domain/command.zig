@@ -1384,8 +1384,13 @@ const ResultAdmission = struct {
     skills: skills_domain.SavingBound = .{},
 
     fn prepare(self: *ResultAdmission, r: anytype, payload: *const Ending) void {
-        self.message = if (payload.answer) |answer| .{ .length = answer.length, .digest = answer.digest, .private = false } else .ofBytes(payload.text.slice(), false);
-        content_domain.lookup(r, &self.message);
+        if (payload.answer) |answer| {
+            self.message = .{ .length = answer.length, .digest = answer.digest, .private = false };
+            content_domain.lookupRetained(r, &self.message, payload.content_id.?);
+        } else {
+            self.message = .ofBytes(payload.text.slice(), false);
+            content_domain.lookup(r, &self.message);
+        }
     }
 
     fn admit(t: *ResultAdmission, r: anytype, payload: *const Ending, parent: *const target_session.Row, sender: []const u8, key: []const u8, captured: ?*const skills_domain.MessageCapture) !void {
@@ -1594,7 +1599,7 @@ pub const FrozenInstall = struct {
             .instructions_id = if (request.supplied_instructions) request.settings.instructions_id.? else null,
             .output_schema_id = request.settings.output_schema_id,
             .instructions_updated = true,
-            .beside = &request.settings,
+            .settings = .{ .whole = &request.settings },
         };
         return .{ .applied = applied };
     }
@@ -2959,7 +2964,7 @@ const MessageSelection = struct {
 };
 
 const selected_model = rsql.Read(.{
-    .sql = "SELECT provider,model FROM session WHERE session_ref=?1",
+    .sql = "SELECT session.provider,head.model FROM session" ++ rsql.headRevisionSql("session", "head") ++ "WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { provider: connection.Name, model: Bounded(@import("../../model_capability.zig").max_model_bytes) },
     .cardinality = .optional,

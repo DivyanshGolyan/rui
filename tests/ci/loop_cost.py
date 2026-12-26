@@ -356,7 +356,7 @@ def cpu_halves():
 
 
 def outcomes_sql(prefix=""):
-    return (f"SELECT m.response_id,m.resolution_code,COALESCE(a.resolution_code,'-') FROM {prefix}model_call m "
+    return (f"SELECT m.request_id,m.resolution_code,COALESCE(a.resolution_code,'-') FROM {prefix}model_call m "
             f"LEFT JOIN {prefix}action_operation a ON a.parent_operation_id=m.operation_id")
 
 
@@ -672,7 +672,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             if timed:
                 check_store(mysql.sql(outcomes_sql(f"{mysql.database}.")), calls)
             if trace:
-                rows = mysql.sql(f"SELECT response_id,operation_id FROM {mysql.database}.model_call")
+                rows = mysql.sql(f"SELECT request_id,operation_id FROM {mysql.database}.model_call")
                 operations = {rid: int(op) for rid, op in (row.split('\t') for row in rows.splitlines())}
                 serving.close()
                 run['bash_timing'] = bash_timing.checked(host.rui_observations.records,

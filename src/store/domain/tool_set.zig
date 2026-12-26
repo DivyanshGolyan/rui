@@ -74,12 +74,12 @@ pub fn namesSql(comptime set_column: []const u8) []const u8 {
     return matchingNamesSql(set_column, "");
 }
 
-pub fn currentNamesSql(comptime session: []const u8, comptime loaded: bool) []const u8 {
+pub fn currentNamesSql(comptime session: []const u8, comptime head: []const u8, comptime loaded: bool) []const u8 {
     const host = "(SELECT host_tool_set_id FROM store WHERE slot=1)";
     const mode = modeSql(session);
     const defaults_set = "(CASE WHEN " ++ mode ++ "=1 THEN " ++ host ++ " END)";
-    const saved = session ++ ".tool_set_id";
-    const filter = if (loaded) " AND " ++ loadedSql(session ++ ".loaded_tool_set_id", "tool") else "";
+    const saved = head ++ ".tool_set_id";
+    const filter = if (loaded) " AND " ++ loadedSql(head ++ ".loaded_tool_set_id", "tool") else "";
     return "(SELECT @ordered @list(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id IN (" ++ saved ++ "," ++ defaults_set ++ ") AND " ++ effectiveSql("tool", saved, host, mode) ++ filter ++
         " AND NOT " ++ tool_record.sql.privateRead("tool.owner", "tool.name") ++
@@ -895,7 +895,7 @@ fn appMembers(comptime frozen: bool) type {
         .loop_debt = true,
         .sql = "SELECT member.tool_set_id AS set_id,EXISTS(SELECT 1 FROM tool_set_member sm JOIN tool_record st ON st.tool_record_id=sm.tool_record_id WHERE sm.tool_set_id=?2 AND st.name=tool.name) AS shadowed,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms," ++
             "description.digest AS description,input_schema.digest AS input_schema " ++
-            (if (frozen) "FROM tool_set_member member " else "FROM session lane JOIN tool_set_member member ON member.tool_set_id=lane.app_tool_set_id ") ++
+            (if (frozen) "FROM tool_set_member member " else "FROM session lane" ++ rsql.headRevisionSql("lane", "head") ++ "JOIN tool_set_member member ON member.tool_set_id=head.app_tool_set_id ") ++
             "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
             content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
             (if (frozen) "WHERE member.tool_set_id=?1 " else "WHERE lane.session_ref=?1 ") ++ "AND tool.owner='app' ORDER BY tool.name",

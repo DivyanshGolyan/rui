@@ -1129,9 +1129,9 @@ const HostedRead = struct {
 };
 
 const page_session = rsql.Read(.{
-    .sql = "SELECT model,permission_mode,revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,compaction_trigger,output_reservation,reasoning_effort,created_at,provider,workspace,creator_ref," ++
+    .sql = "SELECT head.model,head.permission_mode,session.revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,head.compaction_trigger,head.output_reservation,head.reasoning_effort,session.created_at,session.provider,session.workspace,session.creator_ref," ++
         "EXISTS(SELECT 1 FROM model_output_item item @index(model_output_kind_history) WHERE item.session_ref=session.session_ref AND item.item_kind=1) AS has_reasoning " ++
-        "FROM session WHERE session_ref=?1",
+        "FROM session" ++ rsql.headRevisionSql("session", "head") ++ "WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
         model: Bounded(model_capability.max_model_bytes),

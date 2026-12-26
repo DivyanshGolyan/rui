@@ -42,7 +42,7 @@ test "schema 65 migration freezes each Operation offer and conservatively adopts
         defer storage.close() catch unreachable;
         try std.testing.expectEqual(@as(u64, 4), try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=1", .{}));
         try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=99", .{}));
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref='d8mv7p' AND revision=2 AND tool_set_id=4 AND loaded_tool_set_id=2", .{}));
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings session WHERE session_ref='d8mv7p' AND revision=2 AND tool_set_id=4 AND loaded_tool_set_id=2", .{}));
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref='d8mv7p' AND revision=1 AND tool_set_id=4 AND loaded_tool_set_id IS NULL", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
     }

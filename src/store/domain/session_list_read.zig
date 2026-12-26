@@ -830,13 +830,13 @@ fn nextPositionSql(comptime session: []const u8) []const u8 {
         "(SELECT max(entry.session_position) FROM conversation_entry entry WHERE entry.session_ref=" ++ session ++ ")+1,1)";
 }
 
-const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref,session.workspace,session.provider,session.model," ++ tool_set.currentNamesSql("session", false) ++ " AS tools,session.permission_mode,session.label,session.created_at,session.revision," ++ nextPositionSql("session.session_ref") ++ " AS next_position," ++
+const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref,session.workspace,session.provider,head.model," ++ tool_set.currentNamesSql("session", "head", false) ++ " AS tools,head.permission_mode,session.label,session.created_at,session.revision," ++ nextPositionSql("session.session_ref") ++ " AS next_position," ++
     archive_membership.stateSql("session") ++ " AS archive_state," ++
     "(SELECT pin_command.command_seq FROM command pin_command WHERE pin_command.command_key=session.pin_command_key) AS pin_order," ++
     "(" ++ report_domain.personMessageSql("session.session_ref") ++ ") AS from_person_at," ++
     clockColumnsSql("session.session_ref") ++ ",";
 
-pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.first_pick_columns ++ " FROM session @mysql_primary(session_ref)" ++ report_domain.first_admission_join ++
+pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.first_pick_columns ++ " FROM session @mysql_primary(session_ref)" ++ rsql.headRevisionSql("session", "head") ++ report_domain.first_admission_join ++
     report_domain.first_pick_content_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND session.created_seq>0";
 
 pub const list_rows = rsql.Read(.{
