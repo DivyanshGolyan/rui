@@ -32,6 +32,10 @@ Frame states: `markdown-blocks`
 
 Run `$V frames FULLSHA --only markdown-blocks --sizes 140x40,46x30`. Check that the heading includes the pipe line, the thematic break draws a rule, and the list keeps its literal `---` continuation. The confirmed table shows its cells without the separator markup.
 
+Frame states: `markdown-code`, `markdown-code-copied`
+
+Run `$V frames FULLSHA --only markdown-code,markdown-code-copied --sizes 140x40,46x30`. Check the sent snippet inside its bubble, the two quote rails and the two Zig headers. After the click, the sent header shows `✓` and the reply still shows `⧉`.
+
 Frame states: `markdown-fence`
 
 Run `$V frames FULLSHA --only markdown-fence --sizes 140x40,46x30`. The code band must hold `echo fence-body`, and the four-tilde opener and five-tilde closer must not appear.

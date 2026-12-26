@@ -5285,6 +5285,36 @@
       ]
     },
     {
+      "name": "markdown-code",
+      "note": "A nested quote and Zig snippet in a sent message with a second copy target in the answer",
+      "open": "Retry deadline",
+      "cast": [
+        {
+          "label": "Retry deadline",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["> > A compact rich answer for `next()`?\n```zig\nif (now > deadline) return null;\n```"]
+        }
+      ],
+      "steps": [{"wait": "retry policy notes"}],
+      "expect": ["│ │ A compact", "next()?", "if (now > deadline)", "retry.zig", "pub fn next"],
+      "expect_regex": ["zig +⧉[\\s\\S]+zig +⧉"],
+      "absent": ["```", "`next()`", "rui-code:"]
+    },
+    {
+      "name": "markdown-code-copied",
+      "note": "Copying the sent block changes only its own header",
+      "open": "Retry deadline",
+      "needs": ["markdown-code"],
+      "steps": [
+        {"wait": "retry policy notes"},
+        {"mouse": {"at": "⧉", "do": "click"}},
+        {"wait": "✓"}
+      ],
+      "expect": ["if (now > deadline)", "pub fn next"],
+      "expect_regex": ["zig +✓[\\s\\S]+zig +⧉"]
+    },
+    {
       "name": "markdown-fence",
       "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
       "open": "Fence specimen",
