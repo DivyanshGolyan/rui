@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
 
-import { RuiRequestError, RuiStoreFailedError, RuiUnavailableError } from "../src/index.ts";
+import { RuiRequestError, RuiStartError, RuiStoreFailedError, RuiUnavailableError } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 import { canonical, dispatched, emptyPage, failureOf, info, openScripted, openScriptedLine, unrelatedBusy, unrelatedInvocation, type Step } from "./scripted-host.ts";
 
@@ -23,21 +23,47 @@ test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and not
 		}
 	});
 
-	await t.test("a call queued during restart backoff is rejected by the latch its restarted Host raises", async () => {
-		const { rui, close } = await openScripted([{ kind: "exit" }], [{ kind: "fence" }]);
-		try {
-			const exited = once(rui, "exit");
-			const first = failureOf(info(rui));
-			await exited;
-			const queued = failureOf(info(rui));
-			const [a, b] = await Promise.all([first, queued]);
-			assert.ok(a instanceof RuiStoreFailedError);
-			assert.equal(b, a);
-			assert.equal(await failureOf(info(rui)), a);
-		} finally {
-			await close();
-		}
-	});
+	for (const when of ["with_ready", "across_ready"] as const) {
+		await t.test(`a fence starting with the readiness receipt survives adoption (${when})`, async () => {
+			const { rui, close } = await openScripted([
+				{ kind: "fence", when },
+				{ kind: "hold", status: 200, body: "pending" },
+			]);
+			try {
+				const exited = once(rui, "exit");
+				assert.ok(rui.pid);
+				const pending = failureOf(info(rui));
+				process.kill(rui.pid, "SIGTERM");
+				assert.deepEqual((await exited)[0], { code: 1, signal: null, restarting: false });
+				const failure = await pending;
+				assert.ok(failure instanceof RuiStoreFailedError);
+				assert.equal(await failureOf(info(rui)), failure);
+			} finally {
+				await close();
+			}
+		});
+	}
+
+	for (const when of ["before_ready", "after_ready"] as const) {
+		await t.test(`a replacement Host fence ${when} rejects retried, queued and later calls with one error`, async () => {
+			const { rui, close } = await openScripted([{ kind: "exit" }], [{ kind: "fence", when }]);
+			try {
+				const exited = once(rui, "exit");
+				const first = failureOf(info(rui));
+				await exited;
+				const replacementExit = once(rui, "exit");
+				const [a, b] = await Promise.all([first, failureOf(info(rui))]);
+				assert.deepEqual((await replacementExit)[0], { code: 1, signal: null, restarting: false });
+				assert.ok(a instanceof RuiStoreFailedError);
+				assert.ok(a.cause instanceof RuiStartError);
+				assert.equal(a.cause.code, "store_fenced");
+				assert.equal(b, a);
+				assert.equal(await failureOf(info(rui)), a);
+			} finally {
+				await close();
+			}
+		});
+	}
 
 	await t.test("a Store fence closes pending exchanges and preserves completed replies", async (caseTest) => {
 		const { rui, close, receipt } = await openScripted([

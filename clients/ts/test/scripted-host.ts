@@ -11,7 +11,7 @@ export type Step =
 	| { kind: "reply_then_exit"; status: number; body: string }
 	| { kind: "reply_then_fence"; status: number; body: string }
 	| { kind: "hold"; status: number; body: string; receipt?: string; partial?: boolean }
-	| { kind: "fence" }
+	| { kind: "fence"; when: "before_ready" | "after_ready" | "with_ready" | "across_ready" }
 	| { kind: "echo" }
 	| { kind: "exit" }
 	| { kind: "late_fence" };
@@ -80,6 +80,8 @@ process.stdin.on("data", chunk => {
   if (server || bytes.length < 4 || bytes.length < 4 + bytes.readUInt32BE()) return;
   const frame = JSON.parse(bytes.subarray(4, 4 + bytes.readUInt32BE()).toString());
   bytes.fill(0);
+  const fence = steps[0]?.kind === "fence" ? steps[0].when : undefined;
+  if (fence === "before_ready") return fenceAndExit();
   const socketPath = path.join(frame.interface.dir, "rui.sock");
   fs.rmSync(socketPath, { force: true });
   server = net.createServer(socket => {
@@ -170,7 +172,12 @@ process.stdin.on("data", chunk => {
       return respond(socket, step.status, step.body);
     });
   }).listen(socketPath, () => {
-    process.stdout.write("ready instance=" + instance + " store=" + store + "\n");
+    const ready = "ready instance=" + instance + " store=" + store + "\n";
+    if (!fence || fence === "after_ready") return process.stdout.write(ready);
+    steps.shift();
+    const split = fence === "with_ready" ? fenceLine.length : fenceLine.indexOf("store_fenced");
+    process.once("SIGTERM", () => process.stdout.write(fenceLine.slice(split), () => exit(1)));
+    process.stdout.write(ready + fenceLine.slice(0, split));
   });
 });
 process.stdin.on("end", () => { if (!server) return exit(0); for (const socket of sockets) socket.destroy(); server.close(() => exit(0)); });
