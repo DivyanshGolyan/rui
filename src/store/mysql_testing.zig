@@ -228,7 +228,7 @@ fn empty(name: []const u8) !void {
     var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer text.deinit();
     try text.writer.print("USE {s};SET foreign_key_checks=0;", .{name});
-    try truncateMultiPage(&text.writer, name);
+    try truncateGrown(&text.writer, name);
     try text.writer.writeAll("START TRANSACTION;");
     for (comptime schema.objects(.mysql)) |object| {
         if (object.kind == .table) try text.writer.print("DELETE FROM {s};", .{object.name});
@@ -239,11 +239,13 @@ fn empty(name: []const u8) !void {
 }
 
 // MySQL: while it purges the last pages of an index after a DELETE, a read from that end, such as max(id), can miss committed rows.
-fn truncateMultiPage(text: *std.Io.Writer, name: []const u8) !void {
+// MySQL: a new table's file holds six pages and one for each index. It grows with the table and shrinks only on TRUNCATE.
+fn truncateGrown(text: *std.Io.Writer, name: []const u8) !void {
     var buffer: [512]u8 = undefined;
-    try root.query(try std.fmt.bufPrint(&buffer, "SELECT DISTINCT substring_index(t.NAME,'/',-1) FROM information_schema.innodb_tables t " ++
-        "JOIN information_schema.innodb_indexes i ON i.TABLE_ID=t.TABLE_ID JOIN information_schema.innodb_cached_indexes c ON c.INDEX_ID=i.INDEX_ID " ++
-        "WHERE t.NAME LIKE '{s}/%' AND c.N_CACHED_PAGES>1", .{name}));
+    try root.query(try std.fmt.bufPrint(&buffer, "SELECT substring_index(t.NAME,'/',-1) FROM information_schema.innodb_tables t " ++
+        "JOIN information_schema.innodb_indexes i ON i.TABLE_ID=t.TABLE_ID JOIN information_schema.innodb_tablespaces s ON s.SPACE=t.SPACE " ++
+        "WHERE t.NAME LIKE '{s}/%' GROUP BY t.NAME,s.FILE_SIZE HAVING s.FILE_SIZE>(6+count(*))*@@innodb_page_size", .{name}));
+    errdefer drainAfterFailure();
     const Row = struct { table: Bounded(64) };
     var columns: rows.Columns(Row) = undefined;
     while (!root.isReady()) switch (try root.next()) {
@@ -725,10 +727,12 @@ test "a reused database leaves no emptied pages for MySQL to purge under the nex
     };
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
+    var full: std.Io.Writer = .fixed(&.{});
+    try std.testing.expectError(error.WriteFailed, truncateGrown(&full, name));
     for ([_]bool{ true, false }) |found| {
         var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer text.deinit();
-        try truncateMultiPage(&text.writer, name);
+        try truncateGrown(&text.writer, name);
         try std.testing.expectEqual(found, std.mem.indexOf(u8, text.written(), "TRUNCATE admission;") != null);
         if (found) try empty(name) else try std.testing.expectEqualStrings("", text.written());
     }
