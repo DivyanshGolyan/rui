@@ -409,20 +409,23 @@ class WorkflowEntrypointsTest(unittest.TestCase):
 class RuleMatchTest(unittest.TestCase):
     def test_a_lone_change_to_any_path_a_rule_names_selects_that_rule(self):
         failures = []
-        rules = [(rule, None) for rule in RULES[:len(RULES) - len(LIVE_RULES)]] + [(rule[:4], rule[4]) for rule in LIVE_RULES]
-        for (patterns, checks, native, reason), served_by in rules:
+        for patterns, checks, native, reason in RULES:
+            for path in named_paths(patterns):
+                if checks and not select([path], "development", AVAILABLE)["targets"]:
+                    failures.append((path, reason, "selected nothing in development"))
+                review = select([path], "review", AVAILABLE)
+                for family, wanted in (("targets", checks), ("native_targets", native)):
+                    missing = {target for target in wanted if not covers(target, set(review[family]))}
+                    if missing:
+                        failures.append((path, reason, family, sorted(missing)))
+        self.assertEqual(failures, [])
+
+    def test_every_path_a_live_rule_names_selects_a_target_that_starts_its_server(self):
+        for patterns, *_, served_by in LIVE_RULES:
             for path in named_paths(patterns):
                 for phase in ("development", "review"):
-                    targets = set(select([path], phase, AVAILABLE)["targets"])
-                    wanted = set(checks) if phase == "review" else set()
-                    if checks and not targets:
-                        failures.append((phase, path, reason, "selected nothing"))
-                    missing = {target for target in wanted if not covers(target, targets)}
-                    if missing:
-                        failures.append((phase, path, reason, sorted(missing)))
-                    if served_by and not targets & served_by:
-                        failures.append((phase, path, reason, "starts no server"))
-        self.assertEqual(failures, [])
+                    with self.subTest(path=path, phase=phase):
+                        self.assertTrue(served_by & set(select([path], phase, AVAILABLE)["targets"]))
 
 
 class BuildModuleTest(unittest.TestCase):
@@ -972,8 +975,11 @@ class SelectionTest(unittest.TestCase):
         for patterns, *_ in LIVE_RULES:
             path = next(path for path in named_paths(patterns) if path.startswith("src/"))
             with self.subTest(path=path):
-                builds = [command for name, command in prepush.checks([path], AVAILABLE, "HEAD") if name == "development selection"]
-                self.assertEqual(builds, [])
+                selected = select([path], "development", AVAILABLE)
+                self.assertTrue(selected["server_targets"])
+                builds = dict(prepush.checks([path], AVAILABLE, "HEAD", mode="full", which=lambda _: "/bin/zig"))["development selection"]
+                self.assertEqual(set(selected["targets"]) & set(builds),
+                                 set(selected["targets"]) - set(selected["server_targets"]) - {"upgrade-integration"})
 
     def test_workflow_consumes_mysql_provisioning(self):
         workflow = Path(".github/workflows/check.yml").read_text()
