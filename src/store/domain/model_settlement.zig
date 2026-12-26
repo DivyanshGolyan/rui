@@ -185,7 +185,7 @@ pub fn checkAttempt(self: *Store, binding: AttemptBinding) !ModelOperationKind {
 }
 
 fn checkAttemptHeld(lane: *store_core.Lane, binding: AttemptBinding) !ModelOperationKind {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .checkAttempt, .none);
     defer entry.release();
     return entry.finish(Ordinary.attempt_binding, readAttemptKind(&entry, binding));
 }

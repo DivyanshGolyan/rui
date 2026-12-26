@@ -2059,7 +2059,7 @@ test "store.mysql live an Access pass sent, then received once answered, reads w
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var access: @import("access.zig").Access(.read, error{}) = .open(&entry);
     defer access.deinit();
@@ -2251,7 +2251,7 @@ test "store.mysql live abandoning an Access drains an already-sent large content
             }
         };
         {
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterFixture(storage.testingLane(), .none);
             defer entry.release();
             var chunks: Chunks = .{
                 .mysql = &engineOf(storage.testingLane()).mysql,
@@ -2311,7 +2311,7 @@ test "store.mysql live content chunks ride the round of their row, and a stop mi
         }
     };
     for ([_]bool{ false, true }) |stopped| {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         const before = engineOf(storage.testingLane()).mysql.state.connection.queries;
         var streamed: Streamed = .{ .lane = entry.lane, .bytes = bytes, .stopped = stopped };
@@ -2377,7 +2377,7 @@ test "store.mysql live content chunks keep each batch within a small max_allowed
             return .commit;
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var values: Values = .{ .bytes = bytes, .split = false };
     const passes = storage.testingAccessPasses().*;
@@ -2447,7 +2447,7 @@ pub fn commitLosing(storage: *Store, drop: Drop) !struct { id: u64, result: anye
             return .commit;
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var losing: Losing = .{ .lane = entry.lane, .drop = drop };
     const result = TestingScript(Losing).run(&entry, &losing);
@@ -2484,7 +2484,7 @@ pub fn countAfterCommit(storage: *Store) !u64 {
 }
 
 pub fn insertHeld(lane: *store_core.Lane, id: u64) !void {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enterFixture(lane, .none);
     defer entry.release();
     var insert: LiveInsert = .{ .lane = lane, .id = id };
     return insert.run(&entry, store_core.Ordinary.none);
@@ -2522,7 +2522,7 @@ const LiveInsert = struct {
 };
 
 fn insertTouching(lane: *store_core.Lane, id: u64, other: u64) !void {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enterFixture(lane, .none);
     defer entry.release();
     var insert: LiveInsert = .{ .lane = lane, .id = id, .touch = other };
     return insert.run(&entry, error{LiveGuard});
@@ -2543,7 +2543,7 @@ test "store.mysql live a lone write sends its transaction, its writes with their
 }
 
 fn insertRefused(lane: *store_core.Lane, id: u64, other: u64) !void {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enterFixture(lane, .none);
     defer entry.release();
     var insert: LiveInsert = .{ .lane = lane, .id = id, .refuse = other };
     return insert.run(&entry, error{LiveGuard});
@@ -2717,14 +2717,14 @@ test "store.mysql live a lone write's COMMIT message carries the dispatch survey
 }
 
 fn insertTouchingWithRoom(lane: *store_core.Lane, id: u64, other: u64, room: usize) !void {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enterFixture(lane, .none);
     defer entry.release();
     var insert: LiveInsert = .{ .lane = lane, .id = id, .touch = other, .room = room };
     return insert.run(&entry, error{StatementFailed});
 }
 
 fn insertWithSurvey(lane: *store_core.Lane, id: u64, room: ?usize) !void {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enterFixture(lane, .none);
     defer entry.release();
     var insert: LiveInsert = .{ .lane = lane, .id = id, .room = room, .survey = .none };
     return insert.run(&entry, store_core.Ordinary.none);
@@ -2740,7 +2740,7 @@ test "store.mysql live a lost COMMIT replays a survey with first-time prepares i
     const asked = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     const Held = struct {
         fn write(lane: *store_core.Lane) !void {
-            const entry = try store_core.enter(lane, .none);
+            const entry = try store_core.enterFixture(lane, .none);
             defer entry.release();
             var insert: LiveInsert = .{ .lane = lane, .id = 9000899, .room = 32, .survey = .unknown };
             return insert.run(&entry, store_core.Ordinary.none);
@@ -3048,7 +3048,7 @@ test "store.mysql live deadlock victim keeps no sent transaction evidence for th
         }
     };
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var touches: Touches = .{ .storage = &storage, .peer = peer, .rows = &.{ b, a } };
         try std.testing.expectError(error.StatementFailed, TestingScript(Touches).run(&entry, &touches));
@@ -3060,7 +3060,7 @@ test "store.mysql live deadlock victim keeps no sent transaction evidence for th
 
     const before = engineOf(storage.testingLane()).mysql.state.connection.queries;
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var touch: Touches = .{ .storage = &storage, .peer = peer, .rows = &.{a} };
         try TestingScript(Touches).run(&entry, &touch);
@@ -3275,7 +3275,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
     };
     for ([_]usize{ 0, 1, chunk - 1, chunk, chunk + 1, 3 * chunk + 17, bytes.len }) |length| {
         for ([_]bool{ false, true }) |buffered| {
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterFixture(storage.testingLane(), .none);
             defer entry.release();
             @memset(bytes, if (buffered) 'b' else 's');
             var key: [64]u8 = undefined;
@@ -3294,7 +3294,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
     defer connection_state.batch_limit = limit;
     connection_state.batch_limit = 2 * chunk + 2048;
     for ([_]bool{ false, true }) |buffered| {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var value: Value = .{ .storage = &storage, .value = bytes[0 .. 2 * chunk], .digest = protocol.contentDigest(if (buffered) "packet-buffered" else "packet-streamed"), .buffered = buffered, .noop = false, .page = chunk };
         try TestingScript(Value).run(&entry, &value);
@@ -3363,7 +3363,7 @@ test "store.mysql live single commit writes one fenced domain write" {
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     const seq = try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{});
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var single: LiveSingle = .{ .input = .{ .lane = entry.lane, .write = .{ .insert = .{ .id = 9000400, .text = "single-success" } } } };
     const before = engineOf(storage.testingLane()).mysql.state.connection.queries;
@@ -3384,7 +3384,7 @@ test "store.mysql live single commit's done closes every opening state" {
     defer storage.close() catch unreachable;
     const seq = try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{});
     for ([_]enum { lazy, pending, read, queued, stepped }{ .lazy, .pending, .read, .queued, .stepped }) |state| {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var single: LiveSingle = .{ .input = .{
             .lane = entry.lane,
@@ -3419,7 +3419,7 @@ test "store.mysql live single commit guard failure rolls back and rollback failu
         defer storage.close() catch unreachable;
         const seq = try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{});
         {
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterFixture(storage.testingLane(), .none);
             defer entry.release();
             const faults: store_core.Faults = .{ .rollback_failure = rollback_fails };
             var single: LiveSingle = .{ .input = .{ .lane = entry.lane, .write = .guard } };
@@ -3448,7 +3448,7 @@ test "store.mysql live single commit ownership loss refuses its write and fences
             std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
         };
         try exec(&storage, bumpOwner(column), .{});
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var single: LiveSingle = .{ .input = .{ .lane = entry.lane, .write = .{ .insert = .{ .id = 9000402, .text = "single-lost-owner" } } } };
         const result = entry.finishTransaction(error{LiveGuard}, .{}, transition.run(&entry, LiveSingle, &single, .{}));
@@ -3497,7 +3497,7 @@ test "store.mysql live lone single writes send their COMMIT in their write messa
         }
 
         fn write(lane: *store_core.Lane, value: []const u8, buffered: bool) !void {
-            const entry = try store_core.enter(lane, .none);
+            const entry = try store_core.enterFixture(lane, .none);
             defer entry.release();
             var payload: @This() = .{ .value = value, .buffered = buffered };
             return entry.finishTransaction(error{LiveGuard}, .{}, TestingScript(@This()).run(&entry, &payload));
@@ -3632,7 +3632,7 @@ test "store.mysql creation publication excludes a competing writer through commi
     try peer.query("START TRANSACTION");
     try drain(peer, null);
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var hold: Hold = .{ .other = peer };
         try TestingScript(Hold).run(&entry, &hold);

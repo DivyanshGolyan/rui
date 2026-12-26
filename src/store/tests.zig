@@ -171,7 +171,7 @@ pub fn testingBytesContent(tmp: *std.testing.TmpDir, name: []const u8, bytes: []
 }
 
 pub fn testingContentReference(storage: *Store, content_id: u64) !ContentReference {
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();
@@ -825,7 +825,7 @@ pub fn expectActiveWalk(case: *store_testing.Case, storage: *Store, total: usize
         }
     };
     const ceiling = try store_testing.queryU64(storage, "SELECT max(created_seq) FROM session", .{});
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var access: reads_domain.ReadAccess = .open(&entry);
     defer access.deinit();
@@ -1123,7 +1123,7 @@ pub fn refreshFrontiersForTesting(storage: *Store, sessions: []const []const u8)
             return .commit;
         }
     };
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var refresh: Refresh = .{ .refs = sessions };
     return entry.finishTransaction(store_core.Ordinary.none, .{}, TestingScript(Refresh).run(&entry, &refresh));
@@ -1373,7 +1373,7 @@ pub fn testingFullHistory(storage: *Store, tmp: *std.testing.TmpDir, session: []
     try capture.create(root[0..length], 1, false);
     defer capture.deinit();
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         var a: reads_domain.EdgeReadAccess = .open(&entry);
         defer a.deinit();
@@ -1411,129 +1411,7 @@ pub const TestingAttempt = struct {
     pub fn handoff(_: void) !void {}
 };
 
-pub const EntryPoint = enum {
-    saveHostToolSet,
-    saveModelFacts,
-    readModelCatalogSource,
-    readModelCatalog,
-    modelConnectionChoice,
-    modelFact,
-    readHostToolSetSet,
-    readToolSetHead,
-    readHostToolSetRecords,
-    readToolPrefixes,
-    readHostToolSetText,
-    commandExists,
-    messagePreflight,
-    readSkills,
-    readAgentsMd,
-    readAgentsMdLatest,
-    settleSkillTool,
-    discoverMail,
-    discoverResults,
-    drainResult,
-    heldBinding,
-    mailPreflight,
-    forgetMail,
-    selectBirth,
-    receiveMail,
-    configure,
-    submitMessageWithModel,
-    stopSession,
-    archiveSession,
-    pinSession,
-    retrySession,
-    interruptModel,
-    permissionTarget,
-    decidePermission,
-    declineForMessage,
-    observeCommand,
-    commandResult,
-    inspectSession,
-    activityPage,
-    readDiagnostics,
-    catchUpCorpus,
-    searchSessions,
-    searchActivity,
-    openActivityBody,
-    activityTool,
-    failedResponseBinding,
-    readSessionReport,
-    readSessionList,
-    readArchivedWindow,
-    readChangedSessionList,
-    publishRetryCrossings,
-    actionContent,
-    readAction,
-    backgroundAction,
-    publishActionValue,
-    stopAction,
-    admitModels,
-    admitModelLane,
-    advancePartsPressure,
-    admitBash,
-    readLocalExecutionInput,
-    admitActionAttempt,
-    readMcpExecutionInput,
-    revokeActionSender,
-    nextCoreWork,
-    nextAction,
-    resolveAction,
-    targetBirth,
-    sendAgentMessage,
-    handActionToServer,
-    readServerTasks,
-    beginHistoryImport,
-    appendImportedMessage,
-    saveImportedToolSet,
-    deriveHeads,
-    readPage,
-    deriveSelected,
-    retireOne,
-    openImportedOperation,
-    openImportedHead,
-    resolveImportedCall,
-    sealHistoryImport,
-    claimAppCall,
-    cutOffAppCall,
-    expireAppCall,
-    heldAppCall,
-    nextAppCallDue,
-    startAgent,
-    findTools,
-    resolveCoreCall,
-    actionSupersededByStop,
-    withActionDispatchHandoff,
-    messageAfterActionLaunch,
-    settleActionAttempt,
-    recoverOneUncertainAction,
-    admitRetries,
-    dispatchWork,
-    operationSupersededByControl,
-    supersededSince,
-    withDispatchHandoff,
-    claimModelAuthRefresh,
-    settleModelAttemptFailurePrepared,
-    advanceHistoryFloor,
-    recoverOneExhaustedModelAttempt,
-    settleModelSuccess,
-    settleModelSuccessForBash,
-    openContentIdentity,
-    readOwnedContent,
-    readHistoricalSettings,
-    readHistoricalEntry,
-    validateHistoricalOutputsStep,
-    readAttemptField,
-    recordPrefixSeal,
-    readHistoricalParts,
-    readHistoricalMessagePart,
-    readPublicParts,
-    openPublicPart,
-    readHistoricalToolResult,
-    readTools,
-    readProviderTool,
-    checkAttempt,
-};
+pub const EntryPoint = @import("entry_point.zig").EntryPoint;
 
 pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .commandExists = 1,
@@ -1721,13 +1599,16 @@ pub const RoundMeter = struct {
     };
 
     pub fn start(meter: *RoundMeter) void {
+        _ = store_core.takeEnteredForTesting(meter.storage);
         meter.rounds_before = meter.storage.testing_content_work.rounds;
         meter.content_before = meter.storage.testing_content_work.content_rounds;
         meter.shape_before = QueryShape.snapshot(meter.storage);
     }
 
-    pub fn stop(meter: *RoundMeter, point: EntryPoint) error{ WindowRepeated, CounterWentBack }!void {
+    pub fn stop(meter: *RoundMeter, point: EntryPoint) error{ WindowRepeated, CounterWentBack, PointNotEntered }!void {
         if (meter.measured.get(point) != null) return error.WindowRepeated;
+        const entered = store_core.takeEnteredForTesting(meter.storage);
+        if (!entered.transition and entered.points.count() != 0 and !entered.points.contains(if (point == .deriveHeads) .readPage else point)) return error.PointNotEntered;
         const shape = QueryShape.snapshot(meter.storage);
         if (meter.checked) {
             if (meter.storage.testing_content_work.rounds < meter.rounds_before) return error.CounterWentBack;
@@ -1879,7 +1760,7 @@ fn readOneWork(a: *reads_domain.ReadAccess, out: *report_domain.WorkRead) !void 
 }
 
 pub fn compareWorkForTesting(storage: *Store, session: []const u8) !CompareWork {
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var result: CompareWork = .{ .staged = .{ .session = session }, .one = .{ .session = session }, .status = {} };
     {

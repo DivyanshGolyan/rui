@@ -25,7 +25,7 @@ fn read(case: *testing.Case, db: *Store, work: *Work, comptime S: type, args: S.
     var counter: testing.ReadWork = .{};
     try counter.begin(case, db);
     defer counter.cancel();
-    const entry = try core.enter(db.testingLane(), .none);
+    const entry = try core.enterFixture(db.testingLane(), .none);
     defer entry.release();
     var reader: ReadAccess = .open(&entry);
     defer reader.deinit();

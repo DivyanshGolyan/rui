@@ -237,7 +237,7 @@ test "a person's Message next to a position is a one-row page of admission rows,
     for ([_][]const u8{ "one", "two", "three" }) |text| try submitTestMessage(&storage, &tmp, text, text, session.slice(), text);
     try submitTestMessage(&storage, &tmp, "from-peer", "from-peer", session.slice(), "peer");
     {
-        const entry = try store_core.enter(storage.testingLane(), .none);
+        const entry = try store_core.enterFixture(storage.testingLane(), .none);
         defer entry.release();
         try store_testing.sqlite_only.exec(&storage, "UPDATE admission SET sender_session_ref=?1,source_kind=2 WHERE command_key='from-peer'", .{peer.slice()});
         try touchForTesting(&storage, session.slice());
@@ -401,7 +401,7 @@ test "a list page of mixed work takes its deepest row's rounds, and one pass per
     var capture: report_domain.SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 1024 * 1024 } };
     try capture.create(root[0..length], 1, false);
     defer capture.deinit();
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();
@@ -443,7 +443,7 @@ test "a creator subtree adds no list read passes" {
             var capture: report_domain.SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 1024 * 1024 } };
             try capture.create(path[0..length], 1, false);
             defer capture.deinit();
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterFixture(storage.testingLane(), .none);
             defer entry.release();
             var a: reads_domain.ReadAccess = .open(&entry);
             defer a.deinit();
@@ -470,7 +470,7 @@ test "a stopping Turn with queued work adds no list read rounds or passes" {
             var capture: report_domain.SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 1024 * 1024 } };
             try capture.create(root[0..length], 1, false);
             defer capture.deinit();
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterFixture(storage.testingLane(), .none);
             defer entry.release();
             var a: reads_domain.ReadAccess = .open(&entry);
             defer a.deinit();

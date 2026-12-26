@@ -5,6 +5,7 @@ const replay_recipe = @import("../../replay_recipe.zig");
 const replay_binding = @import("../../replay_binding.zig");
 const replay_wire = @import("replay_wire.zig");
 const std = @import("std");
+const EntryPoint = @import("../entry_point.zig").EntryPoint;
 const activity_read = @import("../../activity_read.zig");
 const workspace_path = @import("../../workspace_path.zig");
 const store_path = @import("../../store_path.zig");
@@ -297,6 +298,20 @@ pub const RequestPage = struct {
         record_seal: PrefixSeal,
         content: struct { reader: *HistoricalReader, start: u64, destination: []u8 },
         corrupt,
+
+        pub fn point(question: Question) EntryPoint {
+            return switch (question) {
+                .turn_start, .prefix_seal => .readAttemptField,
+                .outputs_step => .validateHistoricalOutputsStep,
+                .parts, .corrupt => .readHistoricalParts,
+                .message_part => .readHistoricalMessagePart,
+                .tool_result => .readHistoricalToolResult,
+                .tools => .readTools,
+                .provider_tool => .readProviderTool,
+                .content => .readOwnedContent,
+                .settings, .entry, .record_seal => unreachable,
+            };
+        }
     };
 
     pub const Answer = union(std.meta.Tag(Question)) {
@@ -758,7 +773,7 @@ fn readHistoricalSettings(self: *Store, view: *RequestPage, out: *HistoricalSett
 
 fn readHistoricalSettingsHeld(lane: *store_core.Lane, view: *RequestPage, out: *HistoricalSettings) !void {
     const self = lane.host;
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .readHistoricalSettings, .none);
     defer entry.release();
     var scratch: SettingsQuery.Scratch = undefined;
     var query: SettingsQuery = .{ .view = view, .out = out, .selector = self.storedSelector(), .scratch = &scratch };
@@ -1319,7 +1334,7 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
 }
 
 fn readHistoricalQuestionHeld(lane: *store_core.Lane, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, question.point(), .none);
     defer entry.release();
     var scratch: PageQuery.Scratch = undefined;
     var query: PageQuery = .{ .view = page, .question = question, .data = &scratch };
@@ -1333,7 +1348,7 @@ fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !R
 }
 
 fn readHistoricalEntryHeld(lane: *store_core.Lane, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .readHistoricalEntry, .none);
     defer entry.release();
     var batch: BatchRead = undefined;
     var query: EntryQuery = .{ .view = view, .after = after_position, .batch = &batch };
