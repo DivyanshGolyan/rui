@@ -3110,6 +3110,7 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try meter.stop(.activityTool);
     try std.testing.expect(tool.presentation.code == .failed);
     try expectContent(storage, .{ .length = tool.name.?.length, .digest = tool.name.?.digest }, "start_agent");
+    storage.testingLane().ready.distrust();
     while (try replies.keep(storage.admitNextModelAttempt(.{}))) |_| {}
     var stop = try completeSessionStop("budget-core-stop", session.slice());
     try std.testing.expect(replies.keep(storage.stopSession(&stop, .{})) == .accepted);
