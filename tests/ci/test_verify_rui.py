@@ -1,6 +1,5 @@
 import contextlib
 import copy
-import html
 import io
 import json
 import os
@@ -1384,11 +1383,9 @@ while True:
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
             record = self.helper["frame_capture"](run, types.SimpleNamespace(frame=frame), out, state, size, None)
-            ansi, page = ((out / record["files"][kind]).read_text() for kind in ("ansi", "html"))
-            for kind, saved in (("txt", (out / record["files"]["txt"]).read_text()),
-                                ("ansi", re.sub(r"\x1b\[[?0-9;:]*[A-Za-z]", "", ansi)),
-                                ("html", html.unescape(re.sub(r"<style>.*?</style>|<[^>]+>", "", page, flags=re.S)))):
-                self.assertEqual("".join(saved.split()), "".join(frame.text.split()), kind)
+            self.assertEqual([(out / record["files"][kind]).read_bytes().decode() for kind in ("txt", "ansi", "html")],
+                             list(self.helper["cells_render"](frame)))
+            self.assertEqual((out / record["files"]["txt"]).read_text().rstrip("\n"), frame.text.rstrip("\n"))
             self.assertEqual(record["ok"], record["reason"] is None)
             self.assertEqual(record["status"], "ok" if record["ok"] else "failed")
         return record["reason"]
@@ -1716,7 +1713,9 @@ while True:
             pixels += body[4:] if body[:4] == b"IDAT" else b""
             at += 12 + size
         self.assertEqual((kinds[0], kinds[-1]), (b"IHDR", b"IEND"))
-        width, height = struct.unpack(">II", pasted[0][16:24])
+        width, height, depth, colour, *_ = struct.unpack(">IIBBBBB", pasted[0][16:29])
+        rgb = 2
+        self.assertEqual((depth, colour), (8, rgb))
         self.assertEqual(len(zlib.decompress(pixels)), height * (1 + 3 * width))
 
     def test_a_recording_needs_its_gif_but_not_its_mp4(self):
