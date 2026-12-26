@@ -88,6 +88,9 @@ def sidebar_card(label, layout):
     return body + "\n" + bottom
 
 
+WITHOUT_SLEEPING = patch("time.sleep")
+
+
 class VerifyRuiTest(unittest.TestCase):
     def test_resize_ignores_inflight_spinner_until_reset_frame_commits(self):
         import io
@@ -264,6 +267,11 @@ class VerifyRuiTest(unittest.TestCase):
                     with patch.dict(tap.__globals__, {"Run": lambda _path: run, "CACHE": default, "require_screen": require_screen}), \
                             self.assertRaisesRegex(RuntimeError, "build resolved"):
                         tap(types.SimpleNamespace(run="run"))
+
+    def test_scratch_root_follows_host_platform(self):
+        for platform, expected in (("darwin", "/private/tmp"), ("linux", "/tmp")):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform):
+                self.assertEqual(runpy.run_path(str(SCRIPT))["SCRATCH_PARENT"], Path(expected))
 
     def test_cleanup_removes_only_run_scratch_under_its_root(self):
         module = runpy.run_path(str(SCRIPT))
@@ -1839,7 +1847,7 @@ while True:
             self.assertEqual(modifier, "C", key)
             return bytes([ord(name) - ord("a") + 1])
         for key in self.helper["KEYS"]:
-            with self.subTest(key=key):
+            with self.subTest(key=key), WITHOUT_SLEEPING:
                 written = bytearray()
                 self.helper["frame_steps"](None, types.SimpleNamespace(status=None, write=written.extend), [{"keys": [key]}])
                 self.assertEqual(bytes(written), sent(key))
@@ -2591,7 +2599,7 @@ class UpgradeFramesTest(unittest.TestCase):
                         terminal = SettingsTerminal(self.helper["KEYS"], activated, screen)
                         releases = types.SimpleNamespace(version="1", requests=["/releases/redirect"])
                         gate = object() if upgrade == "updating" else None
-                        with patch("time.sleep"):
+                        with WITHOUT_SLEEPING:
                             drive(types.SimpleNamespace(home=Path(directory)), terminal,
                                   {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"))
                         self.assertEqual(activated, ["Settings", "Version"] if inside else [])
@@ -2627,7 +2635,7 @@ class UpgradeFramesTest(unittest.TestCase):
                 sent, settled = bytearray(), []
                 terminal = types.SimpleNamespace(status=None, write=sent.extend, wait=wait)
                 shown(screen, visible)
-                with patch("time.sleep"):
+                with WITHOUT_SLEEPING:
                     reveal(None, terminal, {"upgrade": upgrade, "comparison_side": side})
                 self.assertEqual(sent, self.helper["KEYS"][key] if key else b"")
                 self.assertEqual(settled, [sent] if key else [])
@@ -2660,7 +2668,7 @@ class UpgradeFramesTest(unittest.TestCase):
                 specimens.append(specimen)
                 return {"ok": True}
             with patch.dict(journey.__globals__, {"frame_capture": capture}), \
-                    patch("time.sleep"):
+                    WITHOUT_SLEEPING:
                 journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
                         (releases, None, "0.70.10000"), root, (46, 30))
             self.assertFalse(terminal.open)
