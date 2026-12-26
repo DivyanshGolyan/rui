@@ -62,78 +62,6 @@ pub const HomeWait = struct {
     }
 };
 
-const max_expired_text_bytes = 96;
-
-const Stage = enum { unclaimed, claimed };
-
-fn expiredText(stage: Stage, wait_ms: u64, buffer: *[max_expired_text_bytes]u8) []const u8 {
-    const lead = switch (stage) {
-        .unclaimed => "No app claimed this call within",
-        .claimed => "The app claimed this call but did not answer within",
-    };
-    const Unit = struct { ms: u64, name: []const u8 };
-    const units = [_]Unit{ .{ .ms = 3_600_000, .name = "hour" }, .{ .ms = 60_000, .name = "minute" }, .{ .ms = 1_000, .name = "second" } };
-    for (units) |unit| if (wait_ms % unit.ms == 0) {
-        const count = wait_ms / unit.ms;
-        return std.fmt.bufPrint(buffer, "{s} {d} {s}{s}.", .{ lead, count, unit.name, if (count == 1) "" else "s" }) catch unreachable;
-    };
-    return std.fmt.bufPrint(buffer, "{s} {d} ms.", .{ lead, wait_ms }) catch unreachable;
-}
-
-test "the expiry text names the stage and the wait in its largest whole unit" {
-    var buffer: [max_expired_text_bytes]u8 = undefined;
-    const cases = [_]struct { Stage, u64, []const u8 }{
-        .{ .unclaimed, 900_000, "No app claimed this call within 15 minutes." },
-        .{ .unclaimed, 60_000, "No app claimed this call within 1 minute." },
-        .{ .unclaimed, 3_600_000, "No app claimed this call within 1 hour." },
-        .{ .unclaimed, 7_200_000, "No app claimed this call within 2 hours." },
-        .{ .unclaimed, 90_000, "No app claimed this call within 90 seconds." },
-        .{ .unclaimed, 1_000, "No app claimed this call within 1 second." },
-        .{ .unclaimed, 1_500, "No app claimed this call within 1500 ms." },
-        .{ .unclaimed, std.math.maxInt(u64), "No app claimed this call within 18446744073709551615 ms." },
-        .{ .claimed, 600_000, "The app claimed this call but did not answer within 10 minutes." },
-        .{ .claimed, std.math.maxInt(u64), "The app claimed this call but did not answer within 18446744073709551615 ms." },
-    };
-    for (cases) |case| try std.testing.expectEqualStrings(case[2], expiredText(case[0], case[1], &buffer));
-}
-
-pub const Expiry = struct {
-    value: content.Import = undefined,
-    text_bytes: [max_expired_text_bytes]u8 = undefined,
-    text: []const u8 = &.{},
-
-    pub fn beginIfDue(e: *Expiry, r: anytype, id: u64, held: *const action.held_facts.Row, completion: *turn_domain.stopped_turn.Result) !bool {
-        if (held.runner != .app) return false;
-        const until = held.wait_until orelse return error.CorruptStore;
-        if (try r.milliseconds() < until) return false;
-        e.beginHeld(r, id, held.turn_id.get(), held.wait_ms orelse return error.CorruptStore, held.direct_stop, completion);
-        return true;
-    }
-
-    fn beginHeld(e: *Expiry, r: anytype, id: u64, turn_id: u64, wait_ms: u64, direct_stop: bool, completion: *turn_domain.stopped_turn.Result) void {
-        e.lookup(r, if (direct_stop) action.stopped_text else expiredText(.claimed, wait_ms, &e.text_bytes));
-        r.read(turn_domain.stopped_turn, .{ .turn_id = turn_id, .resolving_action_id = id }, completion);
-    }
-
-    fn lookup(e: *Expiry, r: anytype, text: []const u8) void {
-        e.text = text;
-        e.value = .ofBytes(text, false);
-        content.lookup(r, &e.value);
-    }
-
-    fn save(e: *Expiry, r: anytype) !u64 {
-        if (r.faults().content_import) return error.InjectedContentImportFailure;
-        return content.singleChunk(r, &e.value, e.text);
-    }
-
-    pub fn finishHeld(e: *Expiry, r: anytype, final: *sourced_input.Final, id: u64, held: *const action.held_facts.Row, completion: turn_domain.stopped_turn.Result) !void {
-        const content_id = try e.save(r);
-        try action.endHeld(r, final, id, held, completion, content_id, e.value.sized(), .indeterminate);
-        app_call.endWait(r, id, held.session);
-        if (r.faults().before_commit) return error.InjectedCommitFailure;
-    }
-};
-
 pub const ExpireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
@@ -151,7 +79,7 @@ pub const ExpireOne = struct {
     waiting: oldest_waiting.Result = null,
     held: action.held_facts.Result = null,
     completion: turn_domain.stopped_turn.Result = null,
-    expiry: Expiry = .{},
+    expiry: action.AppExpiry = .{},
     final_input: sourced_input.Final = .{},
     ended: bool = false,
 
@@ -175,7 +103,7 @@ pub const ExpireOne = struct {
                 t.expiry.beginHeld(r, action_id, waiting.turn_id.get(), waiting.wait_ms, waiting.direct_stop, &t.completion);
                 r.read(action.held_facts, .{ .action_id = action_id, .session = &t.waiting.?.session.ref }, &t.held);
             } else {
-                t.expiry.lookup(r, expiredText(.unclaimed, waiting.wait_ms, &t.expiry.text_bytes));
+                t.expiry.beginUnclaimed(r, waiting.wait_ms);
             }
             return .{ .round = .content };
         }

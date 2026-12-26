@@ -4845,6 +4845,15 @@ pub const Lane = struct {
         return .local(&lane.ready, lane.home());
     }
 
+    pub fn transactionMilliseconds(lane: *Lane) error{ClockReadFailed}!u64 {
+        const transaction = &lane.shard.transaction;
+        if (transaction.milliseconds != 0) return transaction.milliseconds;
+        const ms: u64 = @intCast(try readUnixMilliseconds(lane.host.io));
+        if (ms < 1000 or ms / 1000 > std.math.maxInt(u32)) return error.ClockReadFailed;
+        if (lane.engine.inTransaction()) transaction.milliseconds = ms;
+        return ms;
+    }
+
     pub fn noteAppCallWaits(lane: *Lane) void {
         lane.outbox.noteAppWaits();
     }
@@ -6031,17 +6040,8 @@ pub fn announce(lane: *Lane, announcement: Announcement) void {
     values.admitted_len += 1;
 }
 
-pub fn transactionMilliseconds(lane: *Lane) error{ClockReadFailed}!u64 {
-    const transaction = &lane.shard.transaction;
-    if (transaction.milliseconds != 0) return transaction.milliseconds;
-    const ms: u64 = @intCast(try readUnixMilliseconds(lane.host.io));
-    if (ms < 1000 or ms / 1000 > std.math.maxInt(u32)) return error.ClockReadFailed;
-    if (lane.engine.inTransaction()) transaction.milliseconds = ms;
-    return ms;
-}
-
 pub fn transactionSecond(lane: *Lane) error{ClockReadFailed}!i64 {
-    return @intCast(try transactionMilliseconds(lane) / 1000);
+    return @intCast(try lane.transactionMilliseconds() / 1000);
 }
 
 pub fn workspaceDigest(workspace: []const u8) [32]u8 {
@@ -6667,7 +6667,7 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     try std.testing.expect(first.shard.touched.everything);
     try std.testing.expectEqual(0, notice.calls);
     try std.testing.expect(second.shard.batch.open.savepoint);
-    try std.testing.expectEqual(42_999, try transactionMilliseconds(second));
+    try std.testing.expectEqual(42_999, try second.transactionMilliseconds());
     try std.testing.expectEqual(42, try transactionSecond(second));
     try std.testing.expect(second.shard.transaction.taken.eql(.initOne(.action_id)));
     try std.testing.expectEqualStrings("second", &second.shard.touched.listed()[0].session);

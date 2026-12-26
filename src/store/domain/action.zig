@@ -17,7 +17,6 @@ const ready_set = @import("../../ready_set.zig");
 const readiness_rule = @import("../../readiness_rule.zig");
 const session_id = @import("../../session_id.zig");
 const app_call = @import("app_call.zig");
-const AppExpiry = @import("app_call_steps.zig").Expiry;
 const tool_defs = @import("../../tool_record.zig");
 const store_core = @import("../Store.zig");
 const action_read = @import("action_read.zig");
@@ -1507,9 +1506,9 @@ fn attemptRunnerSql() []const u8 {
     return "(" ++ offeredCallSelectSql("action", "operation", tool_defs.sql.runnerOf("tool.owner", "tool.name")) ++ ")";
 }
 
-pub const stopped_text = "Action was stopped.";
+const stopped_text = attempt_settlement.direct_stop_text;
 
-pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, sized: history_totals.Sized, otherwise: ActionResolutionCode) !void {
+fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, sized: history_totals.Sized, otherwise: ActionResolutionCode) !void {
     const turn_id = found.turn_id.get();
     const positions = try r.positions(found.session);
     const position = try positions.take(1);
@@ -1522,6 +1521,82 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
     try turn_domain.queueStopCompletion(r, completion, turn_id);
     try turn_domain.queueContinuation(r, turn_id, found.session);
 }
+
+pub const AppExpiry = struct {
+    value: content_domain.Import = undefined,
+    text_bytes: ExpiryBuffer = undefined,
+    text: []const u8 = &.{},
+
+    fn beginIfDue(e: *AppExpiry, r: anytype, id: u64, held: *const held_facts.Row, completion: *turn_domain.stopped_turn.Result) !bool {
+        if (held.runner != .app) return false;
+        const until = held.wait_until orelse return error.CorruptStore;
+        if (try r.milliseconds() < until) return false;
+        e.beginHeld(r, id, held.turn_id.get(), held.wait_ms orelse return error.CorruptStore, held.direct_stop, completion);
+        return true;
+    }
+
+    pub fn beginUnclaimed(e: *AppExpiry, r: anytype, wait_ms: u64) void {
+        e.lookup(r, e.expiredText(.unclaimed, wait_ms));
+    }
+
+    pub fn beginHeld(e: *AppExpiry, r: anytype, id: u64, turn_id: u64, wait_ms: u64, direct_stop: bool, completion: *turn_domain.stopped_turn.Result) void {
+        e.lookup(r, if (direct_stop) stopped_text else e.expiredText(.claimed, wait_ms));
+        r.read(turn_domain.stopped_turn, .{ .turn_id = turn_id, .resolving_action_id = id }, completion);
+    }
+
+    fn lookup(e: *AppExpiry, r: anytype, text: []const u8) void {
+        e.text = text;
+        e.value = .ofBytes(text, false);
+        content_domain.lookup(r, &e.value);
+    }
+
+    pub fn save(e: *AppExpiry, r: anytype) !u64 {
+        if (r.faults().content_import) return error.InjectedContentImportFailure;
+        return content_domain.singleChunk(r, &e.value, e.text);
+    }
+
+    pub fn finishHeld(e: *AppExpiry, r: anytype, final: *sourced_input.Final, id: u64, held: *const held_facts.Row, completion: turn_domain.stopped_turn.Result) !void {
+        const content_id = try e.save(r);
+        try endHeld(r, final, id, held, completion, content_id, e.value.sized(), .indeterminate);
+        app_call.endWait(r, id, held.session);
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+    }
+
+    const ExpiryBuffer = [96]u8;
+
+    const Stage = enum { unclaimed, claimed };
+
+    fn expiredText(e: *AppExpiry, stage: Stage, wait_ms: u64) []const u8 {
+        const lead = switch (stage) {
+            .unclaimed => "No app claimed this call within",
+            .claimed => "The app claimed this call but did not answer within",
+        };
+        const Unit = struct { ms: u64, name: []const u8 };
+        const units = [_]Unit{ .{ .ms = 3_600_000, .name = "hour" }, .{ .ms = 60_000, .name = "minute" }, .{ .ms = 1_000, .name = "second" } };
+        for (units) |unit| if (wait_ms % unit.ms == 0) {
+            const count = wait_ms / unit.ms;
+            return std.fmt.bufPrint(&e.text_bytes, "{s} {d} {s}{s}.", .{ lead, count, unit.name, if (count == 1) "" else "s" }) catch unreachable;
+        };
+        return std.fmt.bufPrint(&e.text_bytes, "{s} {d} ms.", .{ lead, wait_ms }) catch unreachable;
+    }
+
+    test "the expiry text names the stage and the wait in its largest whole unit" {
+        var expiry: AppExpiry = .{};
+        const cases = [_]struct { Stage, u64, []const u8 }{
+            .{ .unclaimed, 900_000, "No app claimed this call within 15 minutes." },
+            .{ .unclaimed, 60_000, "No app claimed this call within 1 minute." },
+            .{ .unclaimed, 3_600_000, "No app claimed this call within 1 hour." },
+            .{ .unclaimed, 7_200_000, "No app claimed this call within 2 hours." },
+            .{ .unclaimed, 90_000, "No app claimed this call within 90 seconds." },
+            .{ .unclaimed, 1_000, "No app claimed this call within 1 second." },
+            .{ .unclaimed, 1_500, "No app claimed this call within 1500 ms." },
+            .{ .unclaimed, std.math.maxInt(u64), "No app claimed this call within 18446744073709551615 ms." },
+            .{ .claimed, 600_000, "The app claimed this call but did not answer within 10 minutes." },
+            .{ .claimed, std.math.maxInt(u64), "The app claimed this call but did not answer within 18446744073709551615 ms." },
+        };
+        for (cases) |case| try std.testing.expectEqualStrings(case[2], expiry.expiredText(case[0], case[1]));
+    }
+};
 
 const UncertainChoice = struct {
     page: *RecoveryPage,
