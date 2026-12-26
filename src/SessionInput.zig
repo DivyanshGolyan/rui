@@ -89,7 +89,7 @@ const Paste = struct {
         }
     };
 };
-const Stash = struct { bytes: [capacity]u8, length: usize, cursor: usize, images: Images };
+const Stash = struct { snapshot: Snapshot, images: Images = .{} };
 
 banks: [2][capacity]u8 = undefined,
 editors: [2]Editor = undefined,
@@ -97,6 +97,7 @@ attachments: [2]Images = @splat(.{}),
 drafts: draft_loan.State = .{},
 recall: draft_recall.Recall = .{},
 revision: u64 = 0,
+stash_bytes: [capacity]u8 = undefined,
 stash: ?Stash = null,
 undo_bytes: [capacity]u8 = undefined,
 undo_position: ?Position = null,
@@ -193,8 +194,8 @@ pub fn snapshot(self: *const Self) Snapshot {
 pub const Kept = struct { snapshot: Snapshot, images: []const Image };
 
 pub fn kept(self: *const Self) Kept {
-    if (self.recalled()) if (self.stash) |*held| return .{
-        .snapshot = .{ .bytes = held.bytes[0..held.length], .cursor = held.cursor },
+    if (self.hiddenDraft()) |held| return .{
+        .snapshot = held.snapshot,
         .images = held.images.slice(),
     };
     return .{ .snapshot = self.snapshot(), .images = self.images() };
@@ -348,21 +349,10 @@ pub fn submitText(self: *Self, text: []const u8) Ticket {
 }
 
 fn seal(self: *Self, length: usize, cursor: usize) Ticket {
-    var held = self.stash;
-    self.stash = null;
-    if (!self.recalled()) if (held) |*draft| {
-        draft.images.deinit();
-        held = null;
-    };
     const typing = self.drafts.bank();
     const serial = self.drafts.lend(length, cursor);
     self.editors[typing] = self.empty(typing);
-    self.clear();
-    if (held) |draft| {
-        self.attachments[self.drafts.bank()] = draft.images;
-        self.editors[self.drafts.bank()].restore(draft.bytes[0..draft.length], draft.cursor, null);
-        self.changed();
-    }
+    self.restoreStashOrClear();
     return .{ .owner = self, .serial = serial };
 }
 
@@ -506,21 +496,21 @@ pub fn stashed(self: *const Self) bool {
 }
 
 fn holdDraft(self: *Self) void {
-    const draft = self.composition();
-    var held: Stash = .{ .bytes = undefined, .length = draft.bytes.len, .cursor = draft.cursor, .images = .{} };
-    @memcpy(held.bytes[0..draft.bytes.len], draft.bytes);
-    self.stash = held;
+    var draft = self.snapshot();
+    const bytes = self.stash_bytes[0..draft.bytes.len];
+    @memcpy(bytes, draft.bytes);
+    draft.bytes = bytes;
+    self.stash = .{ .snapshot = draft };
 }
 
-fn restoreStash(self: *Self) void {
-    var held = self.stash orelse return;
+fn hiddenDraft(self: *const Self) ?Stash {
+    return if (self.recalled()) self.stash else null;
+}
+
+fn restoreStashOrClear(self: *Self) void {
+    const held = self.hiddenDraft() orelse return self.clear();
     self.stash = null;
-    if (self.recalled()) {
-        self.attachments[self.drafts.bank()].deinit();
-        self.attachments[self.drafts.bank()] = held.images;
-    } else held.images.deinit();
-    self.editors[self.drafts.bank()].restore(held.bytes[0..held.length], held.cursor, null);
-    self.changed();
+    self.restoreWithImages(held.snapshot, held.images);
 }
 
 fn dropStash(self: *Self) void {
@@ -555,7 +545,7 @@ pub fn land(self: *Self, step: Step, found: ?Found) Landing {
         .stale => .stale,
         .oldest => .oldest,
         .emptied => {
-            if (self.stashed()) self.restoreStash() else self.clear();
+            self.restoreStashOrClear();
             return .emptied;
         },
         else => unreachable,
