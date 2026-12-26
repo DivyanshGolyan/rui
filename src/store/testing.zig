@@ -416,19 +416,15 @@ pub const WorkBound = struct {
 pub const ReadWork = struct {
     storage: *Store = undefined,
     engine: Engine = undefined,
+    write_runs: u64 = 1,
     before: u64 = 0,
-    reconnects: u64 = 0,
     steps: u64 = 0,
 
     pub fn begin(self: *ReadWork, case: *const Case, storage: *Store) !void {
-        self.* = .{ .storage = storage, .engine = case.engine };
+        self.* = .{ .storage = storage, .engine = case.engine, .write_runs = if (case.rerun) 2 else 1 };
         switch (self.engine) {
             .sqlite => sqlite.c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, self),
-            .mysql => {
-                self.reconnects = engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects;
-                try mysql_testing.ActivityTables.warmMetadata(storage);
-                self.before = try mysql_testing.handlerReads(storage);
-            },
+            .mysql => self.before = try mysql_testing.ActivityTables.reads(storage),
         }
     }
 
@@ -438,12 +434,13 @@ pub const ReadWork = struct {
                 self.cancel();
                 break :blk self.steps;
             },
-            .mysql => blk: {
-                const reads = try mysql_testing.handlerReads(self.storage);
-                if (self.reconnects != engineOf(self.storage.testingLane()).mysql.state.testing_shape.reconnects) break :blk reads;
-                break :blk reads - self.before;
-            },
+            .mysql => try mysql_testing.ActivityTables.reads(self.storage) - self.before,
         };
+    }
+
+    pub fn finishWrite(self: *ReadWork) !u64 {
+        const reads = try self.finish();
+        return (reads + self.write_runs - 1) / self.write_runs;
     }
 
     pub fn cancel(self: *ReadWork) void {

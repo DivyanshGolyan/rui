@@ -3000,7 +3000,6 @@ test "grouped Activity batch work stays bounded when one publication has many or
                         .sqlite => 2_000,
                         .mysql => 120,
                     };
-                    const before = if (engine.engine == .mysql) try Tables.reads(&storage) else 0;
                     var work: store_testing.ReadWork = .{};
                     try work.begin(engine, &storage);
                     defer work.cancel();
@@ -3008,11 +3007,6 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     const units = try work.finish();
                     errdefer std.debug.print("page of {d} calls, {t} at {d}, {d} work units\n", .{ calls, request.view, request.position, units });
                     try std.testing.expect(units > 0 and units <= ceiling);
-                    if (engine.engine == .mysql) {
-                        const reads = try Tables.reads(&storage) - before;
-                        errdefer std.debug.print("page of {d} calls, {t} at {d}, {d} table reads\n", .{ calls, request.view, request.position, reads });
-                        try std.testing.expect(reads > 0 and reads <= ceiling);
-                    }
                     if (request.view == .raw or request.position == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
                         try std.testing.expectEqual(1, ActivityRow.count(&page));
                         try std.testing.expectEqual(calls, ActivityRow.at(&page, 0).steps.count);

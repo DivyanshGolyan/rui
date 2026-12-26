@@ -2080,10 +2080,6 @@ test "store.mysql live an Access pass sent, then received once answered, reads w
     }
 }
 
-pub fn handlerReads(storage: *Store) !u64 {
-    return connectionReads(&engineOf(storage.testingLane()).mysql.state.connection);
-}
-
 pub fn connectionReads(source: *wire.Connection) !u64 {
     try source.query("SHOW SESSION STATUS LIKE 'Handler_read%'");
     return @import("engine/Mysql.zig").readHandlerStatus(source);
