@@ -2326,10 +2326,34 @@ pub const State = struct {
     pub fn init(self: *State, storage: *Storage, options: Options) void {
         self.* = .{ .multi = &storage.multi, .home = options.home, .login_at = options.login_at, .default = options.default };
         inline for (@typeInfo(Storage).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "multi")) continue;
+            if (comptime std.mem.eql(u8, name, "multi") or std.mem.eql(u8, name, "expanded")) continue;
             const list = if (comptime std.mem.eql(u8, name, "pending")) &self.walk.pending else &@field(self, name);
             list.* = .over(&@field(storage, name));
         }
+    }
+
+    fn rowStorage(self: *const State) *Storage {
+        return @alignCast(@fieldParentPtr("multi", self.multi));
+    }
+
+    fn reserveRows(self: *State, gpa: Allocator, incoming: usize) error{OutOfMemory}!void {
+        if (self.rows.capacity == row_capacity or self.rows.items.len + self.walk.pending.items.len + incoming <= small_rows) return;
+        const bytes = gpa.rawAlloc(@sizeOf(ExpandedRows), .of(ExpandedRows), @returnAddress()) orelse return error.OutOfMemory;
+        const expanded: *ExpandedRows = @ptrCast(@alignCast(bytes));
+        self.rowStorage().expanded = expanded;
+        self.rows.moveTo(&expanded.rows);
+        self.walk.pending.moveTo(&expanded.pending);
+    }
+
+    fn releaseRows(self: *State, gpa: Allocator) void {
+        const owner = self.rowStorage();
+        const expanded = owner.expanded orelse return;
+        if (self.rows.items.len > small_rows / 2 or self.multi.roster.count() > small_rows / 2) return;
+        std.debug.assert(self.walk.pending.items.len == 0);
+        self.rows.moveTo(&owner.rows);
+        self.walk.pending = .over(&owner.pending);
+        owner.expanded = null;
+        gpa.destroy(expanded);
     }
 
     pub fn nextBinding(self: *const State) Binding {
@@ -2614,11 +2638,12 @@ pub const State = struct {
         held.text.set(text[0..end]) catch unreachable;
     }
 
-    fn observe(self: *State, read: Observed) error{OutOfMemory}!void {
+    fn observe(self: *State, gpa: Allocator, read: Observed) error{OutOfMemory}!void {
         if (!self.accepts(read.read_version)) return;
         if (self.conversing) |open| if (std.mem.eql(u8, &open, &read.reference)) {
             var at = lookup(self.by_reference.items, read.reference);
             if (at == null) {
+                try self.reserveRows(gpa, 1);
                 at = @intCast(self.rows.items.len);
                 try self.rows.append(.{
                     .reference = read.reference,
@@ -2916,10 +2941,17 @@ const SortKey = struct { pin_order: ?u64, key: u128, index: u32 };
 const archived_capacity = max_view_rows + 6 * max_screen_rows + 2 * @as(usize, archived_page_rows);
 const row_capacity = 2 * max_rows + archived_capacity + 4;
 
-pub const Storage = struct {
-    multi: Multi,
+const small_rows = 2 * @as(usize, archived_page_rows);
+const ExpandedRows = struct {
     rows: [row_capacity]Row,
     pending: [row_capacity]Row,
+};
+
+pub const Storage = struct {
+    multi: Multi,
+    rows: [small_rows]Row,
+    pending: [small_rows]Row,
+    expanded: ?*ExpandedRows,
     by_reference: [row_capacity]Keyed,
     order: [row_capacity]u32,
     sort_keys: [row_capacity]SortKey,
@@ -2935,10 +2967,12 @@ pub const Storage = struct {
         const bytes = gpa.rawAlloc(@sizeOf(Storage), .of(Storage), @returnAddress()) orelse return error.OutOfMemory;
         const storage: *Storage = @ptrCast(@alignCast(bytes));
         storage.multi = .{};
+        storage.expanded = null;
         return storage;
     }
 
     pub fn destroy(self: *Storage, gpa: Allocator) void {
+        if (self.expanded) |expanded| gpa.destroy(expanded);
         self.multi.deinit(gpa);
         gpa.rawFree(@as([*]u8, @ptrCast(self))[0..@sizeOf(Storage)], .of(Storage), @returnAddress());
     }
@@ -2952,6 +2986,11 @@ fn Vec(comptime T: type) type {
 
         fn over(buffer: []T) Self {
             return .{ .items = buffer[0..0], .capacity = buffer.len };
+        }
+
+        fn moveTo(self: *Self, buffer: []T) void {
+            @memcpy(buffer[0..self.items.len], self.items);
+            self.* = .{ .items = buffer[0..self.items.len], .capacity = buffer.len };
         }
 
         fn ensure(self: *Self, total: usize) error{OutOfMemory}!void {
@@ -3096,7 +3135,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.started(.{ .listed = .{ .listed = state.walk.listed, .stale = state.walk.stale } });
         },
         .first_line => |result| try firstLine(state, result),
-        .archived => |answer| try archivedAnswer(state, answer, &effects),
+        .archived => |answer| try archivedAnswer(gpa, state, answer, &effects),
         .pointer => |pointer| try carryPointer(gpa, state, pointer, &effects),
         .clicked => |input| {
             cancelRestore(state);
@@ -3321,7 +3360,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         },
         .observed => |read| {
             const trouble = band(state);
-            try state.observe(read);
+            try state.observe(gpa, read);
             if (!std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
         },
         .conversation, .composer_admitted => {
@@ -3525,6 +3564,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         state.walk.clear();
         state.multi.staged.clearRetainingCapacity();
     }
+    try state.reserveRows(gpa, page.rows.len);
     try state.walk.pending.ensure(state.walk.pending.items.len + page.rows.len);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
@@ -3551,6 +3591,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
     try commitRoster(gpa, state, answer.delta);
     try readListing(state);
     _ = state.walked(.{ .answered = answer.since }, effects);
+    if (answer.delta != .not_modified) state.releaseRows(gpa);
     const held = state.holdsHost();
     state.upgrade.reobserved();
     if (held != state.holdsHost()) state.presentation_revision +%= 1;
@@ -3807,7 +3848,7 @@ fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{Ou
     if (selected_omitted) selectCursor(state, .{ .window_trimmed = selected_ref.? });
 }
 
-fn archivedAnswer(state: *State, answer: ArchivedAnswer, effects: *Effects) error{OutOfMemory}!void {
+fn archivedAnswer(gpa: Allocator, state: *State, answer: ArchivedAnswer, effects: *Effects) error{OutOfMemory}!void {
     if (!state.archived.settle(answer.read)) return;
     const retry_at = state.now_ms + list_interval_ms;
     const page = answer.page orelse {
@@ -3823,6 +3864,7 @@ fn archivedAnswer(state: *State, answer: ArchivedAnswer, effects: *Effects) erro
         state.restoring_top = null;
         return;
     }
+    try state.reserveRows(gpa, page.rows.len);
     try placeArchived(state, answer.read, page);
     if (state.restoring_selection != null or state.restoring_top != null) {
         reconcileView(state, false);
@@ -6073,8 +6115,7 @@ fn testInit(state: *State, options: State.Options) error{OutOfMemory}!void {
 }
 
 fn testRelease(state: *State) void {
-    const rows: *[row_capacity]Row = @ptrCast(state.rows.items.ptr);
-    @as(*Storage, @alignCast(@fieldParentPtr("rows", rows))).destroy(std.testing.allocator);
+    state.rowStorage().destroy(std.testing.allocator);
 }
 
 fn testState() error{OutOfMemory}!State {
@@ -8528,6 +8569,37 @@ test "SUI-130 Active roster walks commit one complete listing at a time" {
     try activeRosterDuplicates();
     try activeRosterRetry();
     try activeRosterFullFallback();
+}
+
+test "a shrinking and regrowing roster keeps the selected chat and updates it without allocating" {
+    var rows: [20 * max_page_rows]Listed = undefined;
+    for (&rows, 0..) |*row, i| {
+        var ref: Reference = undefined;
+        _ = try std.fmt.bufPrint(&ref, "r{d:0>5}", .{i});
+        row.* = session(&ref, .{ .idle = ago(i + 1) }, .{});
+    }
+    var state = try opened(&rows);
+    defer testRelease(&state);
+    const picked = rows[1].reference;
+    _ = try step(&state, .{ .open = picked });
+    var empty: [0]u8 = .{};
+    var fixed: std.heap.FixedBufferAllocator = .init(&empty);
+    for ([_]usize{ 2, rows.len, 2 }, 0..) |count, i| {
+        _ = try refresh(&state, .full, testToken(2 * i + 2), rows[0..count]);
+        try std.testing.expectEqual(count, state.order.items.len);
+        try expectSelected(&state, &picked);
+        try std.testing.expectEqual(count == rows.len, state.find(rows[rows.len - 1].reference) != null);
+
+        _ = try testWalk(&state);
+        const token = testToken(2 * i + 3);
+        const update = session(&picked, .{ .working = ago(0) }, .{ .read_version = token });
+        _ = try stepWithAllocator(fixed.allocator(), &state, .{ .list = .{ .page = .{
+            .rows = &.{update},
+            .answer = .{ .delta = .changed, .since = token },
+        } } });
+        try std.testing.expect(state.find(picked).?.state == .working);
+        try expectSelected(&state, &picked);
+    }
 }
 
 test "the roster walk owner decides every phase and freshness against every event" {
