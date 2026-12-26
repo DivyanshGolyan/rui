@@ -20,7 +20,6 @@ const testingBytesContent = shared_fixtures.testingBytesContent;
 test "Store allocates six character IDs atomically retries collisions and replays creation" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             const Entropy = struct {
                 var draws: usize = 0;
                 fn random(_: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
@@ -402,7 +401,6 @@ fn repairHomes(case: *store_testing.Case) !void {
 test "L1 T07b opening repairs damaged heads on every home lane once and a second open is stable" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             try repairHomes(case);
         }
     }.run);
@@ -411,7 +409,6 @@ test "L1 T07b opening repairs damaged heads on every home lane once and a second
 test "a Lane fences rather than write a Session homed on another lane, and saves nothing for it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -443,7 +440,6 @@ test "a Lane fences rather than write a Session homed on another lane, and saves
 test "L1 a Host-wide write on a lane other than lane 0 fences the Host and saves nothing" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

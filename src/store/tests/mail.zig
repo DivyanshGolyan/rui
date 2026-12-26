@@ -57,10 +57,6 @@ const Send = struct {
     }
 };
 
-fn postHeld(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![protocol.page]protocol.Address {
-    return post(lane, letters);
-}
-
 fn post(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![protocol.page]protocol.Address {
     var send: Send = .{ .letters = letters };
     try transition.apply(lane, fixtures.TestingScript(Send), &send, .{});
@@ -323,29 +319,6 @@ test "Session mail posted without a settle is delivered by the next poll" {
     }.run);
 }
 
-test "Session mail survives a lost inline commit reply after empty discovery" {
-    try testing.forEachEngine(struct {
-        fn run(case: *testing.Case) !void {
-            if (case.engine != .mysql or case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            try testing.drainNoticedMail(&storage);
-            const state = storage.bindTo(&sender.ref).engineOf().mysql.state;
-            state.testing_metrics = .{};
-            state.testing_drop = .after_commit;
-            const letters = [_]mail.Letter{letter(.{ .from = sender, .to = vacant }, .event)};
-            _ = try storage.queue().write(postHeld, storage.bindTo(&sender.ref), .{&letters});
-            try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-            try testing.drainNoticedMail(&storage);
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-        }
-    }.run);
-}
-
 const Idle = struct {
     lane: *store_core.Lane,
     unit: Independent.Unit = undefined,
@@ -378,11 +351,7 @@ const Idle = struct {
     }
 
     fn write(idle: *Idle, comptime Body: type, body: *Body) !void {
-        const batch = &idle.lane.host.queue().batch;
-        batch.start(idle.lane);
-        const answer = transition.apply(idle.lane, fixtures.TestingScript(Body), body, .{});
-        try std.testing.expect(batch.finish(idle.lane, false));
-        return answer;
+        return transition.apply(idle.lane, fixtures.TestingScript(Body), body, .{});
     }
 
     fn writeUnrelated(idle: *Idle, bytes: []const u8) !void {
@@ -396,7 +365,6 @@ const Idle = struct {
 test "Session mail loop stays idle after an access undoes its own writes, and wakes for the next post" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -424,7 +392,6 @@ test "Session mail loop stays idle after an access undoes its own writes, and wa
 test "Session mail loop sleeps through an unrelated commit, and tries a blocked pair again after one" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

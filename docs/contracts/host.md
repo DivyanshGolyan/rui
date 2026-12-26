@@ -39,7 +39,7 @@ While the execution loop holds more than one Session's work, its Accesses can sh
 A group has 16 places. Saving a model response or a credential refresh claim uses one place. A pass that saves neither uses one place so other work cannot delay a commit indefinitely.
 Each independent MySQL lane retains its own ordered inputs and answers until it proves the save. Action results and client writes can join without spending a response place. An observer waits for preceding writes to commit.
 A lost transaction therefore loses at most 16 model responses. A launch's durability ticket waits for that transaction's COMMIT. No model request, tool launch or client reply happens before the facts it depends on commit.
-A connection lost with writes unsaved, outside a rerun the queue can still make, reconnects instead of fencing when the owner row is unchanged: the unsaved transaction is given up, the loop drops every launch and preparation it built on that lane's transaction, keeping other lanes' work, and dispatch redoes that work from the Store, at least once, so a model call may be sent again; an owner row that moved still fences.
+While the execution loop runs, a lane that loses its connection reconnects and, when the owner row is unchanged, reads from its commit count whether its last COMMIT was saved. Saved work is answered; unsaved work is written again by that lane alone, and other lanes keep running. An owner row that moved fences. Outside the loop, such as while a Host opens, any lost connection fences and the next Host recovers from the Store.
 MySQL DDL, backup and forward migration stay operator-owned.
 The Store id survives a restore to a differently named database; restoring under another name means updating the saved selector.
 

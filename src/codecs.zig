@@ -241,6 +241,8 @@ pub noinline fn normalize(stream: *Stream, scratch: *InterpretScratch, data: []c
     }
 }
 
+pub const indexedCallEnding = chat_completions.indexedCallEnding;
+
 pub fn supportsIndexed(codec: Codec) bool {
     return codec == .@"openai-chat-completions/1";
 }

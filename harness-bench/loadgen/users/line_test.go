@@ -3,8 +3,10 @@ package users
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -146,6 +148,76 @@ func waitEnded(t *testing.T, log *hostLog) {
 	case <-log.ended:
 	case <-time.After(5 * time.Second):
 		t.Fatal("fake host did not see the connection end")
+	}
+}
+
+type closeConn struct {
+	net.Conn
+	write func([]byte) (int, error)
+}
+
+func (c closeConn) Write(p []byte) (int, error) { return c.write(p) }
+
+func closingLine(t *testing.T, agents ...int) (*line, net.Conn) {
+	t.Helper()
+	conn, peer := net.Pipe()
+	t.Cleanup(func() { peer.Close() })
+	c := &line{conn: conn, opened: agents, wdone: make(chan struct{}), rdone: make(chan struct{})}
+	c.cond = sync.NewCond(&c.mu)
+	return c, peer
+}
+
+func TestCloseRequiresAllLinesWritten(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		agents []int
+	}{
+		{"peer exits after last close", []int{0}},
+		{"peer exits before last close", []int{0, 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, peer := closingLine(t, tt.agents...)
+			conn := c.conn
+			c.conn = closeConn{conn, func(p []byte) (int, error) {
+				n, err := conn.Write(p)
+				<-c.rdone
+				return n, err
+			}}
+			go c.read()
+			go c.write()
+			done := make(chan error, 1)
+			go func() { done <- c.Close() }()
+			var msg wire
+			if err := json.NewDecoder(peer).Decode(&msg); err != nil || msg.Type != "close" || msg.Agent != 0 {
+				t.Fatalf("first close = %+v, err = %v", msg, err)
+			}
+			peer.Close()
+			if err := <-done; (err == nil) != (len(tt.agents) == 1) {
+				t.Fatalf("Close after writing one of %d lines = %v", len(tt.agents), err)
+			}
+		})
+	}
+}
+
+func TestCloseRequiresWriterToDrain(t *testing.T) {
+	c, _ := closingLine(t, 0, 1)
+	timeout := make(chan time.Time)
+	conn := c.conn
+	c.conn = closeConn{conn, func(p []byte) (int, error) {
+		close(timeout)
+		return conn.Write(p)
+	}}
+	go c.read()
+	go c.write()
+	if err := c.closeWithTimeout(timeout); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Close with a blocked writer = %v, want deadline exceeded", err)
+	}
+	for worker, done := range map[string]<-chan struct{}{"reader": c.rdone, "writer": c.wdone} {
+		select {
+		case <-done:
+		default:
+			t.Errorf("%s still running after Close", worker)
+		}
 	}
 }
 

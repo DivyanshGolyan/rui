@@ -130,7 +130,7 @@ test "model resolution owner captures timings for success failure interruption s
                         .{ .correlated = .{ .code = "provider_temporary_http_503", .request_id = .{}, .report = .empty } }
                     else
                         .{ .uncorrelated = "provider_transport_failure" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
-                    if (!case.rerun) try std.testing.expectEqual(@as(u32, 2), storage.testing_content_work.rounds - retry_before);
+                    try std.testing.expectEqual(@as(u32, 2), storage.testing_content_work.rounds - retry_before);
                     if (phase != .backoff_attached) {
                         reactor.client.cancel(&transfer.stream);
                         transfer.stream.deinit();
@@ -196,7 +196,7 @@ test "model resolution owner captures timings for success failure interruption s
                         try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
                     },
                 }
-                if (!case.rerun) try std.testing.expectEqual(@as(u32, 2), storage.testing_content_work.rounds - before);
+                try std.testing.expectEqual(@as(u32, 2), storage.testing_content_work.rounds - before);
                 const request: protocol.ActivityPage = .{ .session = session, .kinds = .initOne(.model_call) };
                 const page = try std.testing.allocator.create(protocol.ActivityFacts);
                 defer std.testing.allocator.destroy(page);
@@ -209,9 +209,8 @@ test "model resolution owner captures timings for success failure interruption s
                 try std.testing.expectEqual(@as(u64, if (phase == .replacement_prelaunch) 2 else 1), call.attempts);
                 if (call.first_event_ms) |first| try std.testing.expect(first <= (call.latency_ms orelse return error.MissingSend));
                 try std.testing.expectEqual(@as(usize, if (raced) 1 else 0), Clock.callbacks);
-                const settlement: usize = if (case.rerun) 2 else 1;
-                const retrying: usize = if (phase == .backoff_attached or phase == .backoff_retired) settlement else 0;
-                const ending: usize = if (phase == .backoff_retired) 0 else if (outcome == .success or outcome == .failure) settlement else 1;
+                const retrying: usize = @intFromBool(phase == .backoff_attached or phase == .backoff_retired);
+                const ending: usize = if (phase == .backoff_retired) 0 else 1;
                 try std.testing.expectEqual(retrying + ending, capture.reads);
                 if (raced) try std.testing.expectEqual(@as(?u64, 28), transfer.timing.?.firstEventMs());
                 const expected_status = switch (outcome) {

@@ -48,7 +48,6 @@ test "SH-205 plan formation spends credit in order and never overtakes a conflic
 test "a Run entered by hand commits what apply commits and releases its lane entry" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

@@ -52,11 +52,11 @@ class SkillNamesTest(unittest.TestCase):
         self.assertEqual(errors, [], "Skills name code that no longer exists:\n" + "\n".join(errors))
 
     def errors(self, line):
-        names = {"Store", "closeGroup", "lost", "src/store/access.zig", "access.zig"}
+        names = {"Store", "closeHeld", "lost", "src/store/access.zig", "access.zig"}
         return skill_errors({"skill.md": f"# Skill\n{line}\n"}, names)
 
     def test_live_names_pass(self):
-        for span in ("closeGroup", "Store", "Store.closeGroup", "closeGroup()", "Store.lost(.now)",
+        for span in ("closeHeld", "Store", "Store.closeHeld", "closeHeld()", "Store.lost(.now)",
                      "access.zig", "src/store/access.zig", "./src/store/access.zig"):
             with self.subTest(span=span):
                 self.assertEqual(self.errors(f"Uses `{span}`."), [])
@@ -64,7 +64,7 @@ class SkillNamesTest(unittest.TestCase):
     def test_removed_names_are_named_with_their_line(self):
         cases = {
             "openGroup": ["openGroup"],
-            "Gone.closeGroup": ["Gone"],
+            "Gone.closeHeld": ["Gone"],
             "Store.openGroup()": ["openGroup"],
             "Gone.openGroup": ["Gone", "openGroup"],
             "OAuth": ["OAuth"],
