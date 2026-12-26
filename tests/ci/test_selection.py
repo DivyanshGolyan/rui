@@ -510,8 +510,8 @@ class RealTablesTest(unittest.TestCase):
         ((BUILD_HUB,), "native_targets", {"check-full", "admission-debug-integration", "test-full",
                                           "current-facts-integration", "server-delivery-integration"}),
         ((".github/actions/setup/action.yml",), "targets", {"check-full"}),
-        (("src/client.zig", "src/ResponseTiming.zig"), "targets", {"test-full"}),
-        (("src/client.zig", "src/ResponseTiming.zig"), "native_targets", {"test-full"}),
+        (("src/client.zig", "src/ResponseTiming.zig"), "targets", {"test-full", "test-native"}),
+        (("src/client.zig", "src/ResponseTiming.zig"), "native_targets", {"test-full", "test-native"}),
         (("src/upgrade_new.zig", "src/UpgradeNew.zig"), "native_targets", {"upgrade-integration"}),
         (("tests/integration/host_process.py",), "fast_targets", {"host-process-test"}),
     )
