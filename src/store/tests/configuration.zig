@@ -1253,6 +1253,46 @@ test "historical model immutability rejections replay while fresh model switches
     }.run);
 }
 
+test "optional setting replay binds each clear across Store reopen" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var clear: wire_request.ConfigureCommand = .{};
+            try clear.key.set("clear");
+            clear.configuration.metadata.state = .explicit_null;
+            {
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var buf: [protocol.max_workspace_bytes]u8 = undefined;
+                var create = try completeConfiguration("create", "", try canonicalCwd(std.testing.io, &buf), "model-a");
+                defer create.removeTemporaryContent(std.testing.io) catch unreachable;
+                create.configuration.metadata = try testingBytesContent(&tmp, "metadata", "{\"id\":\"one\"}");
+                create.configuration.compaction_instructions = try testingBytesContent(&tmp, "compact", "keep details");
+                clear.session = (try storage.configure(&create, .{})).accepted.session;
+                try std.testing.expectEqual(@as(u64, 2), (try storage.configure(&clear, .{})).accepted.revision);
+            }
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            try std.testing.expect((try storage.configure(&clear, .{})).accepted.replayed);
+            var other = clear;
+            other.configuration = .{};
+            try std.testing.expect(try storage.configure(&other, .{}) == .conflict);
+            other.configuration.app_tools.state = .explicit_null;
+            try std.testing.expect(try storage.configure(&other, .{}) == .conflict);
+            other.configuration = .{ .compaction_instructions = .{ .state = .explicit_null } };
+            try std.testing.expect(try storage.configure(&other, .{}) == .conflict);
+            const current = (try store_core.readSessionForTesting(&storage, clear.session.slice())).?;
+            try std.testing.expect(current.metadata_id == null and current.compaction_instructions_id != null);
+            try other.key.set("clear-compact");
+            try std.testing.expectEqual(@as(u64, 3), (try storage.configure(&other, .{})).accepted.revision);
+            const after = (try store_core.readSessionForTesting(&storage, clear.session.slice())).?;
+            try std.testing.expect(after.compaction_instructions_id == null);
+        }
+    }.run);
+}
+
 test "configuration answers replay without reverting newer settings" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
