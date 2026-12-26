@@ -1876,6 +1876,16 @@ os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *args])
         return subprocess.run([sys.executable, str(SCRIPT), "publish", str(out), "--pr", "1549", "--repo", "DivyanshGolyan/rui", *args],
                               env=env, text=True, capture_output=True)
 
+    def dispatches(self, log):
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        found = [dict(value.split("=", 1) for flag, value in zip(call, call[1:]) if flag == "-f")
+                 for call in calls if "--method" in call]
+        for fields in found:
+            self.assertEqual({name: fields[name] for name in ("ref", "inputs[pr]", "inputs[head]")},
+                             {"ref": "main", "inputs[pr]": "1549", "inputs[head]": self.head})
+            self.assertRegex(fields["inputs[gen]"], r"^[0-9]{1,20}$")
+        return [fields["inputs[gen]"] for fields in found]
+
     def test_publish_with_a_media_store_uploads_images_and_commits_only_manifests(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1893,7 +1903,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             result = self.publish_run(out, env)
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = [json.loads(line) for line in log.read_text().splitlines()]
-            gen = calls[-1][-1].removeprefix("inputs[gen]=")
+            gen, = self.dispatches(log)
             prefix = f"pr-1549/{self.head}/{gen}"
             uploads = [call for call in calls if call[0] == "curl"]
             self.assertTrue(uploads)
@@ -1921,15 +1931,14 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             remote, log, env = self.publish_fixture(root)
             result = self.publish_run(out, env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            first_gen = json.loads(log.read_text().splitlines()[-1])[-1].removeprefix("inputs[gen]=")
+            first_gen, = self.dispatches(log)
             first_tree = subprocess.check_output(["git", "--git-dir", str(remote), "rev-parse",
                                                   f"pr-screens:pr-1549/{self.head}/{first_gen}"])
             result = self.publish_run(out, env, "--all")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(first_tree, subprocess.check_output(["git", "--git-dir", str(remote), "rev-parse",
                                                   f"pr-screens:pr-1549/{self.head}/{first_gen}"]))
-            dispatches = [json.loads(line) for line in log.read_text().splitlines() if "--method" in line]
-            gens = [call[-1].removeprefix("inputs[gen]=") for call in dispatches]
+            gens = self.dispatches(log)
             self.assertEqual(len(set(gens)), 2)
             self.assertLess(int(gens[0]), int(gens[1]))
             for gen, count in zip(gens, (0, 1)):
@@ -1937,6 +1946,11 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
                 data = subprocess.check_output(["git", "--git-dir", str(remote), "show", prefix + "/diff.json"], text=True)
                 self.assertEqual(json.loads(data)["same_count"], count)
                 subprocess.check_output(["git", "--git-dir", str(remote), "show", prefix + "/after/changed@140x40.png"])
+            same, = json.loads(data)["same"]
+            self.assertEqual(same["name"], "same")
+            for side in ("before", "after"):
+                self.assertEqual(same[side]["files"]["png"], f"{side}/same@140x40.png")
+                self.assertIn(f"pr-1549/{self.head}/{gens[1]}/{side}/same@140x40.png", self.remote_files(remote))
 
     def test_publish_preserves_concurrent_publication_scr_8(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1948,7 +1962,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             self.assertEqual(result.returncode, 0, result.stderr)
             files = subprocess.check_output(["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "pr-screens"], text=True)
             self.assertIn("other", files)
-            gen = json.loads(log.read_text().splitlines()[-1])[-1].removeprefix("inputs[gen]=")
+            gen, = self.dispatches(log)
             self.assertIn(f"pr-1549/{self.head}/{gen}/diff.json", files)
             self.assertTrue((root / "raced").exists())
 
@@ -1977,11 +1991,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             pairs_file.write_text(json.dumps(pairs))
             result = self.publish_run(out, env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            dispatch = json.loads(log.read_text().splitlines()[-1])
-            gen = dispatch[-1].removeprefix("inputs[gen]=")
-            self.assertRegex(gen, r"^[0-9]{1,20}$")
-            self.assertIn("inputs[pr]=1549", dispatch)
-            self.assertIn(f"inputs[head]={self.head}", dispatch)
+            gen, = self.dispatches(log)
             files = self.remote_files(remote)
             self.assertIn(f"pr-1549/{self.head}/{gen}/before/changed@140x40.png", files)
             self.assertFalse([name for name in files if "same@" in name])
