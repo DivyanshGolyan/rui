@@ -1642,39 +1642,52 @@ test "App settings choices submit typed edits and show saved values after the ba
     try std.testing.expectEqualStrings(upgrade_status.fieldTail(.checking, &page.upgrade_buffer), page.tail(.version).?);
 }
 
-test "App settings Enter and click toggle only the displayed Notifications value across refresh" {
+test "App settings Enter and click toggle Notifications from a complete displayed value or a fresh read" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
     const Change = enum { none, saved, refreshed };
-    for ([_]bool{ true, false }) |shown| for (std.enums.values(Change)) |change| for ([_]bool{ false, true }) |click| {
+    const Frame = struct { width: u16, visible: bool, failure: bool = false };
+    for ([_]bool{ true, false }) |initial| for ([_]Frame{
+        .{ .width = 80, .visible = true },
+        .{ .width = 21, .visible = false },
+        .{ .width = 22, .visible = false },
+        .{ .width = 23, .visible = initial },
+        .{ .width = 24, .visible = true },
+        .{ .width = 30, .visible = false, .failure = true },
+        .{ .width = 40, .visible = true, .failure = true },
+    }) |frame| for (std.enums.values(Change)) |change| for ([_]bool{ false, true }) |click| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        var fixture: Fixture = .{ .home = home, .values = .{ .notifications = shown } };
+        var fixture: Fixture = .{ .home = home, .values = .{ .notifications = initial } };
         var page: Self = .{ .backend = fixture.backend() };
         try page.show();
         if (!click) page.select(.notifications);
-        const before = try pageText(&page, ctx.alloc, 80, 20);
-        try std.testing.expect(std.mem.indexOf(u8, before, if (shown) "Notifications   on" else "Notifications   off") != null);
+        if (frame.failure) page.failures.set(.notifications, " · couldn't save");
+        const before = try pageText(&page, ctx.alloc, frame.width, 20);
+        try std.testing.expect(std.mem.indexOf(u8, before, "Notifications") != null);
+        const complete = if (initial) "Notifications   on" else "Notifications   off";
+        try std.testing.expectEqual(frame.visible, std.mem.indexOf(u8, before, complete) != null);
 
         fixture.values = try preferences.update(home, .{
-            .notifications = if (change == .none) shown else !shown,
+            .notifications = if (change == .none) initial else !initial,
             .permission_mode = .{ .set = .ask },
         }, &.initFill(.configured));
+        const expected = if (frame.visible) !initial else !fixture.values.notifications;
         if (change == .refreshed) try page.refresh();
         if (click) {
             const row = page.panel.fieldRow(@backingInt(Row.notifications)).?;
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(row), .col = 1, .button = .left, .type = .press, .mods = .{} } });
         } else try press(&page, &ctx, vaxis.Key.enter);
 
-        try std.testing.expectEqualDeep(preferences.Edit{ .notifications = !shown }, fixture.last_edit.?);
+        try std.testing.expectEqualDeep(preferences.Edit{ .notifications = expected }, fixture.last_edit.?);
         const saved = try preferences.load(home);
-        try std.testing.expectEqual(!shown, saved.notifications);
+        try std.testing.expectEqual(expected, saved.notifications);
         try std.testing.expectEqual(protocol.PermissionMode.ask, saved.permission_mode.?);
         const after = try pageText(&page, ctx.alloc, 80, 20);
-        try std.testing.expect(std.mem.indexOf(u8, after, if (shown) "Notifications   off" else "Notifications   on") != null);
+        try std.testing.expect(std.mem.indexOf(u8, after, if (expected) "Notifications   on" else "Notifications   off") != null);
     };
 }
 
