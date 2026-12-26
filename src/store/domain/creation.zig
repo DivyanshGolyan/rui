@@ -61,7 +61,7 @@ pub const Request = struct {
     workspace_digest: [32]u8,
     settings: Settings,
     creator: ?Id = null,
-    offer: tool_offer.Stored = .{},
+    offer: ?tool_offer.Stored = null,
     compaction_choice: ?bool = null,
     supplied_instructions: bool = false,
     catalog: ?Instruction = null,

@@ -894,7 +894,7 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
             if (stored != value) break false;
         } else true;
         if (same) continue;
-        try rawExec(storage, "UPDATE session_state SET open_turn_id=NULLIF(?1,0),open_operation_id=NULLIF(?2,0),turn_continues=?3,queue_first=NULLIF(?4,0) WHERE session_ref=?5", .{ want[0] orelse 0, want[1] orelse 0, want[2].?, want[3] orelse 0, ref });
+        try rawExec(storage, "UPDATE session_state SET open_turn_id=?1,open_operation_id=?2,turn_continues=?3,queue_first=?4 WHERE session_ref=?5", .{ want[0], want[1], want[2].?, want[3], ref });
     }
 }
 
@@ -1752,6 +1752,7 @@ fn bindFixtureArgs(statement: *sqlite.c.sqlite3_stmt, args: anytype) !void {
             try sqlite.bindBlob(statement, index, value.bytes);
         } else switch (@typeInfo(@TypeOf(value))) {
             .int, .comptime_int => try sqlite.bindI64(statement, index, value),
+            .optional => if (value) |found| try sqlite.bindI64(statement, index, found) else if (sqlite.c.sqlite3_bind_null(statement, index) != sqlite.c.SQLITE_OK) return error.BindFailed,
             else => try sqlite.bindText(statement, index, value),
         }
     }

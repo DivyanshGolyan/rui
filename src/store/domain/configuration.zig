@@ -1346,7 +1346,7 @@ pub const Creation = struct {
     parent: ?Birth,
     creator: ?[session_id.bytes]u8,
     lane: ?Bounded(session_id.bytes),
-    offer: tool_offer.Stored,
+    offer: ?tool_offer.Stored,
     compaction_choice: ?bool,
     catalog: ?skills_domain.Entry,
     supplied_instructions: bool,

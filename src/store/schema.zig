@@ -1677,7 +1677,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "session_inbox", .step = 176 },
     .{ .name = "session_child", .step = 176 },
     .{ .name = "store", .step = 168 },
-    .{ .name = "session_state", .step = 193 },
+    .{ .name = "session_state", .step = 192 },
 };
 
 fn rebuiltAfter(statement: []const u8, step: u32) bool {
@@ -2557,6 +2557,8 @@ fn modifiedAfter(allocator: std.mem.Allocator, later: []const Migration, engine:
     if (line.len == 0 or line[0] != ' ') return null;
     const column = std.mem.sliceTo(std.mem.trimStart(u8, line, " "), ' ');
     if (column.len == 0) return null;
+    const named = try withRenames(allocator, later, engine, table, try allocator.dupe(u8, column));
+    defer allocator.free(named);
     var definition: ?[]const u8 = null;
     for (later) |step| for (switch (engine) {
         .sqlite => step.sqlite,
@@ -2572,7 +2574,7 @@ fn modifiedAfter(allocator: std.mem.Allocator, later: []const Migration, engine:
             const trimmed = std.mem.trim(u8, clause, " ");
             if (!std.mem.startsWith(u8, trimmed, "MODIFY ")) continue;
             const modified = trimmed["MODIFY ".len..];
-            if (std.mem.eql(u8, std.mem.sliceTo(modified, ' '), column)) definition = modified;
+            if (std.mem.eql(u8, std.mem.sliceTo(modified, ' '), named)) definition = modified;
         }
     };
     return if (definition) |modified| try allocator.dupe(u8, modified) else null;
