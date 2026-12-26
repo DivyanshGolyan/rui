@@ -249,7 +249,9 @@ class FailingSampler(Stub):
         pass
 
     def stop(self):
-        pass
+        if self.mark == 'joined':
+            self.oom_kills = self.kills
+            return 'sampling failed'
 
 
 class SamplingTest(unittest.TestCase):
@@ -262,6 +264,7 @@ class SamplingTest(unittest.TestCase):
             ('while a level plays and again at its closing sample', OK, 'begin', ['sampling failed']),
             ('at the closing sample after a harness failure', [{'die': 'failed'}], 'broke', [lost, 'sampling failed']),
             ('in drain after a passed level', OK, 'drained', ['sampling failed']),
+            ('after the last foreground sample', OK, 'joined', ['sampling failed']),
         )
         for name, level, mark, reasons in cases:
             for kills in (0, 1):

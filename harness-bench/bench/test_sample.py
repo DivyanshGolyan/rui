@@ -83,19 +83,73 @@ class SampleTest(unittest.TestCase):
         spent = account.spent(groups(commands=[process(4, '/bin/sh', own=2)]), 2.0)
         self.assertEqual(spent, {'adapter': 0, 'harness': 0, 'commands': 2.0})
 
-    def test_a_cgroup_is_read_into_one_row(self):
-        files = {'memory.current': '100\n', 'memory.peak': '200\n', 'memory.stat': 'anon 60\nfile 30\n',
-                 'memory.events': 'low 0\noom 1\noom_kill 2\n',
-                 'cpu.stat': 'usage_usec 9\nuser_usec 5\nsystem_usec 4\n',
-                 'cpu.pressure': 'some avg10=1.50 avg60=0.00 avg300=0.00 total=7\n',
-                 'io.stat': '8:0 rbytes=1 wbytes=10 rios=1\n8:1 rbytes=1 wbytes=5\n'}
+    def foreground_sampler(self):
+        group = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (group / 'cgroup.procs').write_text(str(os.getpid()))
+        (group / 'memory.events').write_text('oom 0\noom_kill 0\n')
+        (group / 'memory.current').write_text('100')
+        (group / 'memory.stat').write_text('anon 60\nfile 30\n')
+        (group / 'cpu.stat').write_text('usage_usec 9\nuser_usec 5\nsystem_usec 4\n')
+        with mock.patch.object(sample.Sampler, 'loop', return_value=None):
+            sampler = sample.Sampler(group / 'samples', 0, group=group)
+        self.addCleanup(sampler.stop)
+        return group, sampler
+
+    def test_a_failed_counter_read_rejects_the_sample_even_after_a_valid_reading(self):
+        read = Path.read_text
+        cases = (('memory.events', PermissionError), ('memory.events', FileNotFoundError),
+                 ('cpu.stat', OSError), ('cpu.stat', FileNotFoundError), ('io.stat', PermissionError))
+        for name, error in cases:
+            with self.subTest(name, error=error):
+                group, sampler = self.foreground_sampler()
+                before = sampler.sample('begin')
+                self.assertNotIn('io_write_bytes', before)
+                self.assertEqual(before['usage_usec'], 9)
+                (group / 'memory.events').write_text('oom 1\noom_kill 1\n')
+
+                def unreadable(path):
+                    if path.name == name:
+                        raise error(name)
+                    return read(path)
+
+                with mock.patch.object(Path, 'read_text', unreadable), self.assertRaisesRegex(sample.Failed, name):
+                    sampler.sample('end')
+                self.assertEqual(sampler.oom_kills, 0 if name == 'memory.events' else 1)
+
+    def test_only_measured_processes_need_an_executable_identity(self):
+        _, sampler = self.foreground_sampler()
+        with mock.patch.object(os, 'readlink', side_effect=PermissionError):
+            self.assertIn(os.getpid(), sample.all_processes())
+            with self.assertRaisesRegex(sample.Failed, 'PermissionError'):
+                sampler.timing_started()
+        with self.assertRaisesRegex(sample.Failed, 'PermissionError'):
+            sampler.sample()
+
+    def test_shutdown_reports_a_poll_error_even_after_the_last_process_exits(self):
         with tempfile.TemporaryDirectory() as directory:
-            for name, text in files.items():
-                Path(directory, name).write_text(text)
-            self.assertEqual(sample.cgroup_sample(Path(directory)), {
-                'memory_current': 100, 'memory_peak': 200, 'anon': 60, 'file': 30, 'oom': 1, 'oom_kill': 2,
-                'usage_usec': 9, 'user_usec': 5, 'system_usec': 4,
-                'cpu_pressure': {'some_avg10': 1.5, 'some_total_us': 7}, 'io_write_bytes': 15})
+            group = Path(directory)
+            (group / 'memory.events').write_text('malformed\n')
+            sampler = sample.Sampler(group / 'samples', 0, group=group)
+            sampler.thread.join(10)
+            self.assertRegex(str(sampler.stop()), 'ValueError')
+
+    def test_shutdown_reports_a_failed_flush(self):
+        _, sampler = self.foreground_sampler()
+        with mock.patch.object(sampler.file, 'close', side_effect=OSError('disk full')):
+            self.assertRegex(sampler.stop(), 'disk full')
+
+    def test_a_cgroup_is_read_into_one_row(self):
+        group, sampler = self.foreground_sampler()
+        (group / 'memory.peak').write_text('200\n')
+        (group / 'memory.events').write_text('low 0\noom 1\noom_kill 2\n')
+        (group / 'cpu.pressure').write_text('some avg10=1.50 avg60=0.00 avg300=0.00 total=7\n')
+        (group / 'io.stat').write_text('8:0 rbytes=1 wbytes=10 rios=1\n8:1 rbytes=1 wbytes=5\n')
+        self.assertEqual(sampler.sample(), {
+            't_ns': mock.ANY, 'cpu_s': mock.ANY, 'own_bytes_by_group': mock.ANY,
+            'processes': {'adapter': 0, 'harness': 1, 'commands': 0},
+            'memory_current': 100, 'memory_peak': 200, 'anon': 60, 'file': 30, 'oom': 1, 'oom_kill': 2,
+            'usage_usec': 9, 'user_usec': 5, 'system_usec': 4,
+            'cpu_pressure': {'some_avg10': 1.5, 'some_total_us': 7}, 'io_write_bytes': 15})
 
     def test_descendants_and_own_memory_of_real_processes(self):
         script = 'import subprocess, sys\np = subprocess.Popen(["cat"])\nprint(p.pid, flush=True)\np.wait()\n'
