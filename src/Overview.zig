@@ -2460,6 +2460,7 @@ fn readList(self: *Self, requests: client.Requests, list: *@FieldType(Answer, "l
         var rows: [view.max_page_rows]view.Listed = undefined;
         try list.batch.add(list.walk.page(&list.fetched, &rows));
         if (list.batch.done(std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds - started, list.walk.budget_ns)) return;
+        if (self.commands.waitingAcrossThreads()) return;
     }
 }
 
@@ -4046,6 +4047,42 @@ test "a walk reads several pages in each job until its budget is spent" {
         try std.testing.expectEqual(pages, Seen.now.lists);
         try std.testing.expectEqual(pages, view.Lines.count(&overview.state));
     }
+}
+
+test "a command queued during a walk runs before its next page" {
+    const pages = 4;
+    const Listing = struct {
+        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            _ = try fake_operations.list(self, requests, cursor, archive, page);
+            const at = Seen.now.lists - 1;
+            var reference: [6]u8 = undefined;
+            _ = try std.fmt.bufPrint(&reference, "w{d:0>5}", .{at});
+            try page.rows[0].reference.set(&reference);
+            if (at + 1 < pages) page.next = .{};
+            if (at == 1) self.queueHost(null);
+            return null;
+        }
+    };
+    var ops = fake_operations;
+    ops.list = Listing.list;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    Seen.now.listed = 1;
+    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
+    var ran_after: ?usize = null;
+    while (true) {
+        overview.walk.budget_ns = std.math.maxInt(i96);
+        try overview.dispatch(.all);
+        if (overview.worker.thread == null) break;
+        if (overview.job == .host and Seen.now.lists != 0) ran_after = Seen.now.lists;
+        try rig.answered();
+        try std.testing.expect(try overview.complete() == null);
+    }
+    try std.testing.expectEqual(2, ran_after);
+    try std.testing.expectEqual(pages, Seen.now.lists);
+    try std.testing.expectEqual(pages, view.Lines.count(&overview.state));
 }
 
 test "a canonical Store failure in a listing ends the overview" {
