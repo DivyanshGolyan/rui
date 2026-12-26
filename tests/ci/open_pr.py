@@ -28,6 +28,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+import git_command
+import trusted_main
 from conflict_alert import gh, github, pages
 from land_reviewed import missing_parents
 from merge_review import NEXT_STEP, READ_ERRORS, full_id, pull_context, record, reviewer_refusal, unresolved
@@ -272,9 +274,8 @@ def red_claim(api, repo, branch, title, body, now):
     return red_claim_refusal(targets, pages(api, f"repos/{repo}/pulls?state=open"), red, repo, branch, now)
 
 
-def git(*args):
-    result = subprocess.run(["git", *args], capture_output=True, text=True)
-    return result.stdout.strip() if result.returncode == 0 else None
+def dirty_checkout():
+    return not git_command.is_clean(Path.cwd(), paths=())
 
 
 def body_refusal(pr, repo, changes=None):
@@ -311,11 +312,16 @@ def main():
     review.add_argument("--without", metavar="FILE",
                         help="file saying what a person would lose if the failing part were deleted, and why it stays if it does")
     args = parser.parse_args()
-    branch, head = git("branch", "--show-current"), git("rev-parse", "HEAD")
+    number = args.pr if args.command == "review" else None
     try:
         repo = origin_repo()
+        if not number:
+            branch = git_command.git("branch", "--show-current")
+        if args.command != "review":
+            head = git_command.git("rev-parse", "HEAD")
         if args.command == "open":
-            if refusal := open_refusal(head, git("rev-parse", "--verify", "-q", f"origin/{branch}"), bool(git("status", "--porcelain"))):
+            pushed_head = trusted_main.origin_branch(Path.cwd(), branch)
+            if refusal := open_refusal(head, pushed_head, dirty_checkout()):
                 print(refusal, file=sys.stderr)
                 return 1
             try:
@@ -347,10 +353,10 @@ def main():
             print("Merge requires current-candidate admission and review evidence; "
                   "after a push, follow docs/agents/landing.md#review-evidence.")
             return 0
-        owner = repo.split("/")[0]
-        if args.command == "review" and args.pr:
-            pr = github("GET", f"repos/{repo}/pulls/{args.pr}")
+        if number:
+            pr = github("GET", f"repos/{repo}/pulls/{number}")
         else:
+            owner = repo.split("/")[0]
             found = github("GET", f"repos/{repo}/pulls?state=open&head={quote(f'{owner}:{branch}', safe=':/')}")
             pr = found[0] if found else None
         if args.command == "resolve":
@@ -364,7 +370,7 @@ def main():
             code, message = post_review(github, repo, pr, args)
             print(message, file=sys.stderr if code else sys.stdout)
             return code
-        if refusal := ready_refusal(pr, head, bool(git("status", "--porcelain"))):
+        if refusal := ready_refusal(pr, head, dirty_checkout()):
             print(refusal, file=sys.stderr)
             return 1
         if refusal := body_refusal(pr, repo) or ready_draft(repo, pr):
@@ -372,8 +378,11 @@ def main():
             return 1
         print(f"PR #{pr['number']} is ready; its full selected suite now runs on {head[:10]}.")
         return 0
+    except git_command.GitError as error:
+        print(f"Cannot read local checkout: {error}", file=sys.stderr)
+        return 1
     except READ_ERRORS as error:
-        print(f"Cannot reach GitHub: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
+        print(f"open_pr.py {args.command}: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
         return 1
 
 

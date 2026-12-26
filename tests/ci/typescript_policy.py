@@ -36,7 +36,7 @@ def identity(environment):
 
 
 def clean_inputs():
-    return subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *INPUTS], check=False).returncode == 0
+    return git_command.is_clean(Path.cwd(), paths=INPUTS)
 
 
 def previous(environment, *, verify_pr=False):
@@ -83,10 +83,13 @@ def main():
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                 print(f"reused-source={git_command.git('rev-parse', 'HEAD')}", file=output)
         return 0
-    if (os.environ.get("RUI_VERIFIED_TYPESCRIPT_SOURCE") and verified_pr_checkout(os.environ, git_command.git("rev-parse", "HEAD"))
-            and clean_inputs()):
-        print("Use the checked TypeScript policy result for this PR candidate.", flush=True)
-        return 0
+    try:
+        if (os.environ.get("RUI_VERIFIED_TYPESCRIPT_SOURCE")
+                and verified_pr_checkout(os.environ, git_command.git("rev-parse", "HEAD")) and clean_inputs()):
+            print("Use the checked TypeScript policy result for this PR candidate.", flush=True)
+            return 0
+    except (OSError, git_command.GitError, UnicodeError) as error:
+        print(f"Cannot verify the TypeScript checkout ({error}). Run all cases.", flush=True)
     reused, claim = previous(os.environ)
     if reused:
         return 0

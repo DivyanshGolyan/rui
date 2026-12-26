@@ -46,6 +46,7 @@ import build_files
 import comment_rule
 from caller_errors import inventory_path
 import fixture_user
+import git_command
 from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
 from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, deep_modules_input, dependency_entries, matches, select, tree_graph
@@ -640,7 +641,7 @@ def receipt_path():
 
 
 def clean_tree():
-    return None if git("status", "--porcelain", "--untracked-files=all") else git("rev-parse", "HEAD^{tree}")
+    return git("rev-parse", "HEAD^{tree}") if git_command.is_clean(ROOT, paths=()) else None
 
 
 def read_receipt():

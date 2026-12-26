@@ -12,3 +12,7 @@ def git(*args, cwd=None, strip=True, stderr=subprocess.PIPE, env=None):
     if result.returncode:
         raise GitError(result.returncode, result.args, result.stdout, result.stderr)
     return result.stdout.strip() if strip else result.stdout
+
+
+def is_clean(root, paths):
+    return git("status", "--porcelain", "--untracked-files=all", "--", *paths, cwd=root, strip=False) == ""

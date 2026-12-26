@@ -770,12 +770,18 @@ class PrepushTest(unittest.TestCase):
 
     def test_execution_runs_each_command_once_and_reports_failures(self):
         self.file("build.zig")
-        checks = [("first", ["first"]), ("second", ["second"])]
-        with patch("sys.argv", ["prepush.py"]), patch.object(prepush, "changed_paths", return_value=(["file"], "BASE")), patch.object(prepush.subprocess, "check_output", return_value="BASE\n"), patch.object(prepush, "checks", return_value=iter(checks)), patch.object(prepush.subprocess, "run", side_effect=[type("Result", (), {"returncode": 1})(), type("Result", (), {"returncode": 0})()]) as run, patch.object(prepush, "receipt_path", return_value=self.root / "receipt"), redirect_stdout(io.StringIO()) as output:
-            with self.assertRaises(SystemExit) as result:
-                prepush.main()
+        checks = [("first", ["sh", "-c", "echo first >> calls; exit 1"]),
+                  ("second", ["sh", "-c", "echo second >> calls"])]
+        with patch("sys.argv", ["prepush.py"]), \
+             patch.object(prepush, "changed_paths", return_value=(["file"], "BASE")), \
+             patch.object(prepush, "git", return_value="BASE"), \
+             patch.object(prepush, "checks", return_value=iter(checks)), \
+             patch.object(prepush, "clean_tree", return_value=None), \
+             patch.object(prepush, "receipt_path", return_value=self.root / "receipt"), \
+             redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as result:
+            prepush.main()
         self.assertEqual(result.exception.code, 1)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual((self.root / "calls").read_text().splitlines(), ["first", "second"])
         self.assertEqual(json.loads(output.getvalue().splitlines()[-1]), {"failed": ["first"], "skipped": []})
         self.assertEqual([result["exit"] for result in json.loads((self.root / "receipt").read_text())["results"]], [1, 0])
 

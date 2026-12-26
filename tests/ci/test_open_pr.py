@@ -38,7 +38,11 @@ class OpenPrTest(unittest.TestCase):
             self.assertEqual(method, "GET")
             return [draft] if "head=example:fix-x" in path else []
 
-        def check(command, refusal=None, failed=None):
+        def edit_during_lookup(method, path):
+            Path("unrelated").touch()
+            return read(method, path)
+
+        def check(command, refusal=None, failed=None, lookup=read):
             def fault(args, **kwargs):
                 if args[:2] == ["git", failed]:
                     return subprocess.CompletedProcess(args, 128, "", "checkout unavailable")
@@ -48,10 +52,10 @@ class OpenPrTest(unittest.TestCase):
             if command == "open":
                 argv.extend(["--title", "Test", "--body-file", str(body), "--base", "parent"])
             stderr = io.StringIO()
-            with self.subTest(command=command, refusal=refusal, failed=failed), \
+            with self.subTest(command=command, refusal=refusal, failed=failed, lookup=lookup.__name__), \
                  patch("sys.argv", argv), patch.object(subprocess, "run", fault), \
                  patch.object(open_pr, "origin_repo", return_value="example/rui"), \
-                 patch.object(open_pr, "github", read), \
+                 patch.object(open_pr, "github", lookup), \
                  patch.object(open_pr, "gh", return_value='{"number": 9, "html_url": "url"}') as gh, \
                  redirect_stdout(io.StringIO()), redirect_stderr(stderr):
                 code = open_pr.main()
@@ -68,7 +72,7 @@ class OpenPrTest(unittest.TestCase):
             check(command)
             for failed in ("branch", "rev-parse", "status"):
                 check(command, "checkout unavailable", failed)
-        Path("unrelated").touch()
+        check("ready", "local changes", lookup=edit_during_lookup)
         for command in ("open", "ready"):
             check(command, "local changes")
         Path("unrelated").unlink()
