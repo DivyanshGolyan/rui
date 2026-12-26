@@ -50,6 +50,7 @@ class UnreadSchemaTest(unittest.TestCase):
     def test_using_is_refused_because_sqlite_does_not_report_its_reads(self):
         with self.assertRaisesRegex(SystemExit, 'Join with ON'):
             findings(DDL, ('SELECT 1 FROM turn JOIN log USING(updated_at)',))
+        self.assertEqual(findings(DDL, SHIPPED, untested=('SELECT 1 FROM turn JOIN log USING(updated_at)',)), findings(DDL, SHIPPED))
 
     def test_message_names_the_column_and_fix_and_a_stale_entry_fails(self):
         unread, stale = errors(findings(DDL, (*SHIPPED, 'SELECT line FROM log')), {'index turn_spare': 'x', 'turn.code': 'x'})
