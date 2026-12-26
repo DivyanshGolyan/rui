@@ -19,7 +19,7 @@ from unittest.mock import patch
 import build_files
 import fixture_reach
 from dependency_replay import sqlite_bump, with_entry
-from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LIVE_RULES,
+from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LINUX_ONLY, LIVE_RULES,
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
                           unchanged_self_checks, unit_source,
                           setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, tooling)
@@ -1510,7 +1510,8 @@ class SelectionTest(unittest.TestCase):
             for path in (*scripts, *executables, *named_paths(owners)):
                 with self.subTest(target=target, path=path):
                     result = select([path], "review", AVAILABLE)
-                    self.assertTrue(covers(target, set(result["targets"])), (path, target, result["targets"]))
+                    for family in ("targets", "fast_targets", *(() if target in LINUX_ONLY else ("native_targets",))):
+                        self.assertTrue(covers(target, set(result[family])), (path, target, family, result[family]))
 
     def test_every_script_the_build_runs_is_a_declared_fixture(self):
         declared = {script for scripts, _, _ in FIXTURES.values() for script in scripts}
