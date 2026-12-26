@@ -76,6 +76,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from urllib.parse import unquote_to_bytes
 
 import h2.config
 import h2.connection
@@ -1467,6 +1468,18 @@ def isolated_host_arguments(args):
     return args
 
 
+def readiness_fields(line):
+    parts = line.split()
+    if not parts or parts[0] != "ready":
+        raise ValueError
+    fields = dict(part.split("=", 1) for part in parts[1:])
+    for key in ("store", "socket"):
+        value = fields.get(key, "")
+        if value.startswith("file:/"):
+            fields[key] = os.fsdecode(unquote_to_bytes(value.removeprefix("file:")))
+    return fields
+
+
 def start_ready_process(args, *, timeout=30, required_fields=None, env=None, stderr_pipe=None, observations=None, isolate_settings=True, pause=None, waits=host_waits):
     args = list(map(str, args))
     if isolate_settings:
@@ -1572,10 +1585,7 @@ def start_ready_process(args, *, timeout=30, required_fields=None, env=None, std
                 raw_line = bytes(stdout).split(b"\n", 1)[0]
                 try:
                     line = raw_line.decode("utf-8")
-                    parts = line.split()
-                    if not parts or parts[0] != "ready":
-                        raise ValueError
-                    fields = dict(part.split("=", 1) for part in parts[1:])
+                    fields = readiness_fields(line)
                 except (UnicodeDecodeError, ValueError):
                     raise _start_error(
                         f"malformed Host readiness: {raw_line!r}",

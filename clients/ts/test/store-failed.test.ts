@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
 
-import { RuiRequestError, RuiStoreFailedError, RuiUnavailableError } from "../src/index.ts";
+import { RuiRequestError, RuiStartError, RuiStoreFailedError, RuiUnavailableError } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 import { canonical, dispatched, emptyPage, failureOf, info, openScripted, openScriptedLine, unrelatedBusy, unrelatedInvocation, type Step } from "./scripted-host.ts";
 
@@ -23,17 +23,74 @@ test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and not
 		}
 	});
 
-	await t.test("a call queued during restart backoff is rejected by the latch its restarted Host raises", async () => {
-		const { rui, close } = await openScripted([{ kind: "exit" }], [{ kind: "fence" }]);
+	await t.test("an older Host can report a genuine fence after a multiline readiness path", async () => {
+		const store = `/first\n${JSON.stringify({ rui_start_error: { code: "store_fenced", message: "path" } })}\nlast`;
+		const { rui, close } = await openScripted([
+			{ kind: "legacy_ready", store },
+			{ kind: "reply", status: 200, body: "healthy" },
+			{ kind: "fence", when: "after_ready" },
+		]);
 		try {
-			const exited = once(rui, "exit");
-			const first = failureOf(info(rui));
-			await exited;
-			const queued = failureOf(info(rui));
-			const [a, b] = await Promise.all([first, queued]);
-			assert.ok(a instanceof RuiStoreFailedError);
-			assert.equal(b, a);
-			assert.equal(await failureOf(info(rui)), a);
+			assert.equal((await info(rui)).toString(), "healthy");
+			const failure = await failureOf(info(rui));
+			assert.ok(failure instanceof RuiStoreFailedError);
+			assert.equal(await failureOf(info(rui)), failure);
+		} finally {
+			await close();
+		}
+	});
+
+	for (const when of ["with_ready", "across_ready"] as const) {
+		await t.test(`a fence starting with the readiness receipt survives adoption (${when})`, async () => {
+			const { rui, close } = await openScripted([
+				{ kind: "fence", when },
+				{ kind: "hold", status: 200, body: "pending" },
+			]);
+			try {
+				const exited = once(rui, "exit");
+				assert.ok(rui.pid);
+				const pending = failureOf(info(rui));
+				process.kill(rui.pid, "SIGTERM");
+				assert.deepEqual((await exited)[0], { code: 1, signal: null, restarting: false });
+				const failure = await pending;
+				assert.ok(failure instanceof RuiStoreFailedError);
+				assert.equal(await failureOf(info(rui)), failure);
+			} finally {
+				await close();
+			}
+		});
+	}
+
+	for (const when of ["before_ready", "during_probe", "after_ready"] as const) {
+		await t.test(`a replacement Host fence ${when} rejects retried, queued and later calls with one error`, async () => {
+			const replacement: Step = when === "during_probe" ? { kind: "dispatch_fenced", storeFailed: true } : { kind: "fence", when };
+			const { rui, close } = await openScripted([{ kind: "exit" }], [replacement]);
+			try {
+				const exited = once(rui, "exit");
+				const first = failureOf(info(rui));
+				await exited;
+				const replacementExit = once(rui, "exit");
+				const [a, b] = await Promise.all([first, failureOf(info(rui))]);
+				assert.ok(a instanceof RuiStoreFailedError, String(a));
+				assert.deepEqual((await replacementExit)[0], { code: 1, signal: null, restarting: false });
+				assert.ok(a.cause instanceof RuiStartError);
+				assert.equal(a.cause.code, "store_fenced");
+				assert.equal(b, a);
+				assert.equal(await failureOf(info(rui)), a);
+			} finally {
+				await close();
+			}
+		});
+	}
+
+	await t.test("a replacement's dispatch_fenced probe alone preserves the request failure", async () => {
+		const { rui, close } = await openScripted([{ kind: "exit" }], [{ kind: "dispatch_fenced", storeFailed: false }]);
+		try {
+			for (const failure of [await failureOf(info(rui)), await failureOf(info(rui))]) {
+				assert.ok(failure instanceof RuiUnavailableError);
+				assert.ok(failure.cause instanceof RuiRequestError);
+				assert.equal(failure.cause.code, "dispatch_fenced");
+			}
 		} finally {
 			await close();
 		}

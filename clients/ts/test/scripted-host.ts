@@ -11,7 +11,9 @@ export type Step =
 	| { kind: "reply_then_exit"; status: number; body: string }
 	| { kind: "reply_then_fence"; status: number; body: string }
 	| { kind: "hold"; status: number; body: string; receipt?: string; partial?: boolean }
-	| { kind: "fence" }
+	| { kind: "fence"; when: "before_ready" | "after_ready" | "with_ready" | "across_ready" }
+	| { kind: "dispatch_fenced"; storeFailed: boolean }
+	| { kind: "legacy_ready"; store: string }
 	| { kind: "echo" }
 	| { kind: "exit" }
 	| { kind: "late_fence" };
@@ -58,7 +60,7 @@ process.on("SIGUSR1", () => {
 });
 const frameOf = (value) => { const json = Buffer.from(JSON.stringify(value)); const out = Buffer.alloc(4 + json.length); out.writeUInt32BE(json.length, 0); json.copy(out, 4); return out; };
 const instance = attempt === 0 ? ${JSON.stringify(INSTANCE)} : attempt.toString(16).padStart(32, "0");
-const store = ${JSON.stringify(STORE)};
+const store = steps[0]?.kind === "legacy_ready" ? steps.shift().store : ${JSON.stringify(STORE)};
 const fenceLine = ${JSON.stringify(fenceLine)};
 let bytes = Buffer.alloc(0), server;
 const sockets = new Set();
@@ -80,6 +82,8 @@ process.stdin.on("data", chunk => {
   if (server || bytes.length < 4 || bytes.length < 4 + bytes.readUInt32BE()) return;
   const frame = JSON.parse(bytes.subarray(4, 4 + bytes.readUInt32BE()).toString());
   bytes.fill(0);
+  const fence = steps[0]?.kind === "fence" ? steps[0].when : undefined;
+  if (fence === "before_ready") return fenceAndExit();
   const socketPath = path.join(frame.interface.dir, "rui.sock");
   fs.rmSync(socketPath, { force: true });
   server = net.createServer(socket => {
@@ -148,6 +152,9 @@ process.stdin.on("data", chunk => {
       const length = Number(/content-length: (\d+)/i.exec(input.slice(0, end))[1]);
       if (Buffer.byteLength(input.slice(end + 4)) < length) return;
       if (input.startsWith("POST /v1/host-info ")) {
+        if (steps[0]?.kind === "dispatch_fenced") {
+          return respond(socket, 503, ${JSON.stringify(dispatched)}, steps[0].storeFailed ? fenceAndExit : () => exit(1));
+        }
         return respond(socket, 200, JSON.stringify({ version: ${JSON.stringify(WIRE_VERSION)}, instance, store, active_capacity: "2", intake_capacity: "100", descriptor_limit: "1024", started_at: "1", custody_occupied: "0", paused: false, innodb_doublewrite: "OFF", capabilities: { bash: true, providers: { openai: "key_file" } } }));
       }
       const step = steps.shift() ?? { kind: "reply", status: 200, body: "{}" };
@@ -170,7 +177,12 @@ process.stdin.on("data", chunk => {
       return respond(socket, step.status, step.body);
     });
   }).listen(socketPath, () => {
-    process.stdout.write("ready instance=" + instance + " store=" + store + "\n");
+    const ready = "ready instance=" + instance + " store=" + store + " socket=" + socketPath + " active_capacity=2\n";
+    if (!fence || fence === "after_ready") return process.stdout.write(ready);
+    steps.shift();
+    const split = fence === "with_ready" ? fenceLine.length : fenceLine.indexOf("store_fenced");
+    process.once("SIGTERM", () => process.stdout.write(fenceLine.slice(split), () => exit(1)));
+    process.stdout.write(ready + fenceLine.slice(0, split));
   });
 });
 process.stdin.on("end", () => { if (!server) return exit(0); for (const socket of sockets) socket.destroy(); server.close(() => exit(0)); });
