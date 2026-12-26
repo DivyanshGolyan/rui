@@ -920,14 +920,18 @@ SERVABLE_PROVIDERS = ("codex", "openai", "chatgpt")
 LAUNCH_ATTEMPTS = 5
 
 
-def host_status(run):
-    result = run.rui_cmd("host", "status", "--store", run.store, log=False)
-    ready = result.returncode == 0 and "unavailable" not in result.stdout + result.stderr
+def host_reply(result):
     try:
-        body = json.loads(result.stdout) if ready else None
+        body = json.loads(result.stdout)
     except ValueError:
-        body = None
-    return result, ready, body
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def host_status(run, *, timeout=30, log=False):
+    result = run.rui_cmd("host", "status", "--store", run.store, timeout=timeout, log=log)
+    body = host_reply(result)
+    return result, body.get("status") if result.returncode == 0 else None, body
 
 
 def served_providers(body):
@@ -984,7 +988,8 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
             if host.poll() is not None:
                 verdict = f"child exited rc={host.poll()}"
             else:
-                result, ready, body = host_status(run)
+                result, status, body = host_status(run)
+                ready = status == "ready"
                 if ready and not processes.holds_store(run, host.pid):
                     verdict = "another Host serves this Store"
                 elif ready and served_providers(body) != expected:
@@ -1009,21 +1014,55 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
         f"see {run.evidence / 'host-launch.jsonl'}")
 
 
-def stop_host(run, processes=PROCESSES):
-    stopped = [r for r in run.owned() if r["kind"] == "host" and process_start(r["pid"])
-               and process_start(r["pid"])[0] == r["lstart"]]
-    for _ in range(LAUNCH_ATTEMPTS):
-        _, ready, _ = host_status(run)
-        if not ready:
-            return stopped
-        pause = run.rui_cmd("host", "pause", "--store", run.store)
-        if pause.returncode != 0:
-            die(f"host pause failed: {pause.stderr}")
-        deadline = processes.clock() + 15
-        while host_status(run)[1]:
-            if processes.clock() > deadline:
-                die("a Host still serves this Store after host pause")
+def active_hosts(records):
+    return [entry for entry in records if entry["kind"] == "host"
+            and (start := process_start(entry["pid"])) and start[0] == entry["lstart"]]
+
+
+def retire_host(run, *, processes=PROCESSES, timeout=0, wait_for_exit=()):
+    instance = None
+
+    def failure(reason, result):
+        detail = (result.stderr or result.stdout).strip()
+        return {"retirement": "unconfirmed", "instance": instance, "rc": result.returncode,
+                "error": f"{reason}: {detail}"}
+
+    try:
+        observed, status, before = host_status(run, timeout=5, log=True)
+        if status == "ready":
+            instance = before.get("instance")
+            if not isinstance(instance, str) or not instance:
+                return failure("host status did not identify the current Host", observed)
+            pause = run.rui_cmd("host", "pause", "--store", run.store, "--instance", instance)
+            if pause.returncode:
+                return failure("host pause failed", pause)
+            receipt = host_reply(pause)
+            if (receipt.get("instance") != instance or receipt.get("status") != "acknowledged"
+                    or receipt.get("retirement") != "confirmed"):
+                return failure("current Host instance retirement was not confirmed", pause)
+        elif status != "unavailable":
+            return failure("host status left current Host ownership unresolved", observed)
+
+        deadline = processes.clock() + timeout
+        while True:
+            observed, status, _ = host_status(run, timeout=2, log=True)
+            if status == "unavailable" and not active_hosts(wait_for_exit):
+                return {"retirement": "confirmed" if instance else "already-unavailable", "instance": instance, "rc": 0}
+            if processes.clock() >= deadline:
+                return failure("host status did not confirm retirement", observed)
             processes.sleep(0.1)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        return {"retirement": "unconfirmed", "instance": instance, "error": repr(error)}
+
+
+def stop_host(run, processes=PROCESSES):
+    stopped = active_hosts(run.owned())
+    for _ in range(LAUNCH_ATTEMPTS):
+        result = retire_host(run, processes=processes, timeout=15)
+        if "error" in result:
+            die(result["error"])
+        if result["retirement"] == "already-unavailable":
+            return stopped
     die("a Host kept serving this Store after repeated pauses")
 
 
@@ -1507,10 +1546,12 @@ def cmd_evidence(args):
     out = run.evidence / "export"
     out.mkdir(exist_ok=True)
     exports = {}
-    for name, argv in (("request-list", ["request", "list"]),
-                       ("sessions", ["session", "list", "--store", run.store, "--all"]),
-                       ("demo-inspect", ["session", "inspect", "--store", run.store, run.sid("demo"), "--profile", "full"]),
-                       ("approve-inspect", ["session", "inspect", "--store", run.store, run.sid("approve"), "--profile", "full"])):
+    commands = {"request-list": ["request", "list"], "sessions": ["session", "list", "--store", run.store, "--all"]}
+    if not run.meta.get("no_sessions"):
+        for name in ("demo", "approve"):
+            commands[f"{name}-inspect"] = ["session", "inspect", "--store", run.store,
+                                           "--session", run.sid(name), "--profile", "full"]
+    for name, argv in commands.items():
         result = run.rui_cmd(*argv)
         (out / f"{name}.json").write_text(result.stdout)
         if result.stderr:
@@ -1518,11 +1559,14 @@ def cmd_evidence(args):
         exports[name] = result.returncode
     captures = []
     try:
-        listed = json.loads((out / "request-list.json").read_text() or "[]")
-        entries = listed if isinstance(listed, list) else listed.get("requests", listed.get("captures", []))
+        listed = json.loads((out / "request-list.json").read_text())
+        entries = listed if isinstance(listed, list) else listed.get("requests", listed.get("captures"))
+        if not isinstance(entries, list):
+            raise ValueError("missing request list")
         for entry in entries:
             key = entry.get("key") if isinstance(entry, dict) else entry
             if not key:
+                captures.append({"error": "missing request key", "entry": entry})
                 continue
             inspect = run.rui_cmd("request", "inspect", "--store", run.store, "--key", key)
             (out / f"request-{key}.json").write_text(inspect.stdout + inspect.stderr)
@@ -1555,6 +1599,8 @@ def cmd_evidence(args):
     (run.evidence / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
     print(json.dumps(summary, indent=1, ensure_ascii=False)[:6000])
     print(f"timeline: {run.evidence / 'timeline.txt'}")
+    if any(exports.values()) or any(c.get("inspect_rc") != 0 for c in captures):
+        die(f"incomplete evidence export, see {run.evidence / 'summary.json'}", 1)
 
 
 def cmd_journey(args):
@@ -1901,13 +1947,28 @@ def rehearse_inject(run, term, step, via):
             time.sleep(0.06 if len(pieces) > 1 else 0.6)
 
 
-def cmd_physical(args):
-    created = subprocess.run([sys.executable, str(HERE), "new", args.sha, "--seed", "4",
-                              "--label", "physical-rehearsal" if args.rehearse else "physical"], capture_output=True, text=True)
+def teardown_status(command):
+    try:
+        result = command()
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        return {"error": repr(error)}
+    if result.returncode:
+        return {"rc": result.returncode, "error": result.stderr.strip()}
+    return {"rc": 0}
+
+
+def verify_child(*args, **kwargs):
+    return subprocess.run([sys.executable, str(HERE), *args], capture_output=True, **kwargs)
+
+
+def cmd_physical(args, *, verify=verify_child, physical_steps=None):
+    if physical_steps is None:
+        physical_steps = PHYSICAL_STEPS
+    created = verify("new", args.sha, "--seed", "4", "--label", "physical-rehearsal" if args.rehearse else "physical", text=True)
     if created.returncode != 0:
         die(f"new run failed: {created.stderr}")
     run = Run(created.stdout.strip().splitlines()[-1])
-    doctor = subprocess.run([sys.executable, str(HERE), "doctor", str(run.root), "--expect-sha", args.sha], capture_output=True, text=True)
+    doctor = verify("doctor", str(run.root), "--expect-sha", args.sha, text=True)
     if doctor.returncode != 0:
         print(doctor.stdout)
         die("doctor failed; not driving this run")
@@ -1964,8 +2025,7 @@ def cmd_physical(args):
                       "input_layer": "L1-FIFO synthetic" if args.rehearse and via == "fifo" else ("L3 synthetic client bytes" if args.rehearse else "L4 physical")}
             results["steps"].append(record)
             append_jsonl(physical / "steps.jsonl", record)
-            subprocess.run([sys.executable, str(HERE), "screen", str(run.root), term, "--label", f"phys-{index:02d}-{step_id}"],
-                           capture_output=True)
+            verify("screen", str(run.root), term, "--label", f"phys-{index:02d}-{step_id}")
             print(f"   -> {record['result']} {json.dumps(facts, ensure_ascii=False)[:300]}", flush=True)
             if not done and step_id in ("ctrl-c", "tmux-exit"):
                 pass
@@ -1975,8 +2035,7 @@ def cmd_physical(args):
 
     try:
         if args.rehearse:
-            subprocess.run([sys.executable, str(HERE), "term", str(run.root), "phys", "--surface", "pty", "--session", "approve",
-                            "--size", "100x30"], check=True, capture_output=True)
+            verify("term", str(run.root), "phys", "--surface", "pty", "--session", "approve", "--size", "100x30", check=True)
         else:
             open_gui_tap("phys", [str(run.rui), "session", "resume", "--store", str(run.store), "--", "approve"])
             coach_script = run.scratch / "coach.command"
@@ -1990,11 +2049,10 @@ def cmd_physical(args):
                 time.sleep(0.1)
             if (physical / "coach-view.pid").exists():
                 run.own("coach-view", int((physical / "coach-view.pid").read_text()))
-        subprocess.run([sys.executable, str(HERE), "wait", str(run.root), "phys", "--composer", "--timeout", "30"],
-                       check=True, capture_output=True)
+        verify("wait", str(run.root), "phys", "--composer", "--timeout", "30", check=True)
         if args.smoke:
-            subprocess.run([sys.executable, str(HERE), "screen", str(run.root), "phys", "--label", "smoke-composer"], capture_output=True)
-            subprocess.run([sys.executable, str(HERE), "signal", str(run.root), "phys", "TERM"], check=True, capture_output=True)
+            verify("screen", str(run.root), "phys", "--label", "smoke-composer")
+            verify("signal", str(run.root), "phys", "TERM", check=True)
             deadline = time.monotonic() + 10
             while not (run.term_dir("phys") / "exit.json").exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
@@ -2005,50 +2063,57 @@ def cmd_physical(args):
                                      "facts": {"exit": exited and {k: exited[k] for k in ("target_rc", "termios_restored", "alternate_screen_active_at_exit")},
                                                "terminal_replies_received": [c["text"] for c in received]}})
             print(json.dumps(results["steps"][-1], ensure_ascii=False))
-            return
-        run_steps("phys", PHYSICAL_STEPS, "fifo")
-        if not args.no_tmux:
-            subprocess.run([sys.executable, str(HERE), "term", str(run.root), "phys-tmux", "--surface",
-                            "tmux-attached" if args.rehearse else "tmux-detached", "--session", "demo", "--size", "100x30"],
-                           check=True, capture_output=True)
+        else:
+            run_steps("phys", physical_steps, "fifo")
+        if not args.smoke and not args.no_tmux:
+            verify("term", str(run.root), "phys-tmux", "--surface", "tmux-attached" if args.rehearse else "tmux-detached",
+                   "--session", "demo", "--size", "100x30", check=True)
             if not args.rehearse:
-                subprocess.run([sys.executable, str(HERE), "gui", str(run.root), "phys-tmux", "--open", "--app", args.app],
-                               check=True, capture_output=True)
-            subprocess.run([sys.executable, str(HERE), "wait", str(run.root), "phys-tmux", "--composer", "--timeout", "30"],
-                           check=True, capture_output=True)
+                verify("gui", str(run.root), "phys-tmux", "--open", "--app", args.app, check=True)
+            verify("wait", str(run.root), "phys-tmux", "--composer", "--timeout", "30", check=True)
             run_steps("phys-tmux", TMUX_STEPS, "client")
     finally:
         missing = [s["step"] for s in results["steps"] if s["result"] != "PASS"]
-        expected = 1 if args.smoke else len(PHYSICAL_STEPS) + (0 if args.no_tmux else len(TMUX_STEPS))
+        expected = 1 if args.smoke else len(physical_steps) + (0 if args.no_tmux else len(TMUX_STEPS))
         results["ended"] = wall()
         results["missing"] = missing
         results["incomplete"] = len(results["steps"]) < expected
-        results["verdict"] = ("REHEARSAL-" if args.rehearse else "SMOKE-" if args.smoke else "") + ("PASS" if not missing and not results["incomplete"] else "ISSUES")
+        passed = not missing and not results["incomplete"]
+        if not args.keep:
+            if not args.rehearse:
+                coach_write(run, ["DONE with input. Check the terminal running verify-rui for the final verdict."])
+            cleanup = teardown_status(lambda: verify("cleanup", str(run.root), text=True))
+            results["cleanup"] = cleanup
+            if "error" in cleanup:
+                passed = False
+                print(f"cleanup failed for {run.root}: {json.dumps(cleanup)}", file=sys.stderr)
+            else:
+                print(f"cleaned up; evidence preserved under {run.evidence}")
+        results["verdict"] = ("REHEARSAL-" if args.rehearse else "SMOKE-" if args.smoke else "") + ("PASS" if passed else "ISSUES")
         (physical / "result.json").write_text(json.dumps(results, indent=1, ensure_ascii=False))
         coach_write(run, [f"DONE  verdict: {results['verdict']}", f"missing: {missing or 'none'}", "You can close both verify-rui windows."])
         print(f"\nVERDICT {results['verdict']}  missing={missing}  result: {physical / 'result.json'}")
         if missing or results["incomplete"]:
             print("FAIL: physical events missing — these rows are NOT verified.", file=sys.stderr)
-        if not args.keep:
-            subprocess.run([sys.executable, str(HERE), "cleanup", str(run.root)], capture_output=True)
-            print(f"cleaned up; evidence preserved under {run.evidence}")
-    sys.exit(0 if results["verdict"].endswith("PASS") else 1)
+    sys.exit(0 if passed else 1)
 
 
-def cmd_cleanup(args):
+def cmd_cleanup(args, *, verify=verify_child):
     run = Run(args.run)
     report = {"t_ns": now_ns(), "wall": wall(), "actions": []}
 
     def act(what, **facts):
         report["actions"].append({"action": what, **facts})
-        print(what, json.dumps(facts)[:300])
+        if "error" in facts:
+            print(what, json.dumps(facts), file=sys.stderr)
+        else:
+            print(what, json.dumps(facts)[:300])
 
+    export_status = "skipped"
     if not args.no_export:
-        try:
-            subprocess.run([sys.executable, str(HERE), "evidence", str(run.root)], capture_output=True, timeout=120)
-            act("exported evidence")
-        except Exception as error:
-            act("export failed", error=repr(error))
+        export = teardown_status(lambda: verify("evidence", str(run.root), text=True, timeout=120))
+        export_status = "failed" if "error" in export else "succeeded"
+        act("export failed" if export_status == "failed" else "exported evidence", **export)
     for meta_path in sorted((run.evidence / "terms").glob("*/meta.json")) if (run.evidence / "terms").exists() else []:
         meta = json.loads(meta_path.read_text())
         wrapper = process_start(meta["child_pid"])
@@ -2057,11 +2122,13 @@ def cmd_cleanup(args):
                 os.kill(int(child), signal.SIGTERM)
                 act("SIGTERM live client of owned terminal", term=meta_path.parent.name, pid=int(child))
             time.sleep(0.5)
+    tmux, host = {}, {"retirement": "skipped"}
     if run.sock.exists():
-        result = run.tmux("kill-server", check=False)
-        act("tmux kill-server (private socket)", socket=str(run.sock), rc=result.returncode)
-    stop = run.rui_cmd("host", "pause", "--store", run.store) if run.store.exists() else None
-    act("rui host pause", rc=stop and stop.returncode)
+        tmux = teardown_status(lambda: run.tmux("kill-server", check=False))
+        act("tmux kill-server (private socket)", socket=str(run.sock), **tmux)
+    if run.store.exists():
+        host = retire_host(run)
+        act("Host retirement", **host)
     deadline = time.monotonic() + 15
     for record in reversed(run.owned()):
         pid = record["pid"]
@@ -2074,7 +2141,8 @@ def cmd_cleanup(args):
                 os.kill(pid, signal.SIGTERM if record["kind"] != "host" else signal.SIGKILL)
                 act(f"signalled owned {record['kind']} {pid}", lstart=record["lstart"])
                 time.sleep(0.3)
-                if process_start(pid) is not None and process_start(pid)[0] == record["lstart"]:
+                current = process_start(pid)
+                if current and current[0] == record["lstart"]:
                     os.kill(pid, signal.SIGKILL)
                     act(f"SIGKILL owned {record['kind']} {pid}")
                 continue
@@ -2083,22 +2151,28 @@ def cmd_cleanup(args):
         with tarfile.open(run.evidence / "store-after.tgz", "w:gz") as archive:
             archive.add(run.store, arcname="store")
         act("archived Store into evidence", path=str(run.evidence / "store-after.tgz"))
-    if run.scratch.exists() and str(run.scratch.resolve()).startswith(str(SCRATCH_PARENT.resolve() / "vr.")):
+    survivors = [r for r in run.owned() if (current := process_start(r["pid"])) and current[0] == r["lstart"]]
+    teardown = "failed" if survivors or "error" in tmux or "error" in host else "succeeded"
+    failed = export_status == "failed" or teardown == "failed"
+    if failed:
+        act("kept scratch after cleanup failure", path=str(run.scratch))
+    elif run.scratch.exists() and str(run.scratch.resolve()).startswith(str(SCRATCH_PARENT.resolve() / "vr.")):
         shutil.rmtree(run.scratch)
         act("removed scratch (synthetic HOME, Store, project, sockets)", path=str(run.scratch))
-    survivors = [r for r in run.owned() if process_start(r["pid"]) and process_start(r["pid"])[0] == r["lstart"]]
-    report["survivors"] = survivors
-    report["evidence_files"] = sum(1 for _ in run.evidence.rglob("*") if _.is_file())
-    append_jsonl(run.root / "cleanup.jsonl", report)
-    print(json.dumps({"survivors": survivors, "evidence": str(run.evidence), "evidence_files": report["evidence_files"]}))
-    sys.exit(1 if survivors else 0)
+    summary = {"export": export_status, "teardown": teardown, "retirement": host["retirement"],
+               "failed": failed, "survivors": survivors,
+               "evidence": str(run.evidence), "evidence_files": sum(1 for path in run.evidence.rglob("*") if path.is_file())}
+    append_jsonl(run.root / "cleanup.jsonl", {**report, **summary})
+    print(json.dumps(summary))
+    sys.exit(1 if failed else 0)
 
 
 def cmd_list(_args):
     for root in sorted((CACHE / "runs").glob("*")):
         meta = json.loads((root / "run.json").read_text())
-        cleaned = (root / "cleanup.jsonl").exists()
-        print(f"{root}  sha={meta['sha'][:12]} label={meta.get('label')} {'cleaned' if cleaned else 'LIVE'}")
+        reports = read_jsonl(root / "cleanup.jsonl")
+        status = "LIVE" if not reports else "cleanup failed" if reports[-1].get("failed") else "cleaned"
+        print(f"{root}  sha={meta['sha'][:12]} label={meta.get('label')} {status}")
 
 
 THEMES = {"night": ("#121933", "#d4cebf"), "day": ("#f3eee2", "#2f2b25"), "mist": ("#e6e9ef", "#2f2b25")}
@@ -3231,13 +3305,16 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
             else:
                 frame_host_suspension(run, True)
         elif step["host"] == "pause":
-            frame_command(run.rui_cmd("host", "pause", "--store", run.store), "pause Host")
+            retirement = retire_host(run, processes=processes)
+            if retirement["retirement"] != "confirmed":
+                raise FrameFailure(retirement.get("error", "cannot pause an already unavailable Host"))
         elif step["host"] == "invalid_settings":
             settings = run.store / "host.json"
             settings.write_text("{")
             settings.chmod(0o600)
         elif step["host"] == "serves":
-            _, ready, body = host_status(run)
+            _, status, body = host_status(run)
+            ready = status == "ready"
             served = served_providers(body)
             if not ready or served != set(step["serve"]):
                 raise FrameFailure(f"Host serves {sorted(served) if ready else 'nothing'}, expected {sorted(step['serve'])}")
@@ -3478,27 +3555,12 @@ def frames_index(out, frames, png):
 
 
 def frame_pause_owned_host(run):
-    sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
-    from host_process import wait_for
-    active = [entry for entry in run.owned() if entry["kind"] == "host"
-              and (start := process_start(entry["pid"])) and start[0] == entry["lstart"]]
-    before = json.loads(frame_command(run.rui_cmd("host", "status", "--store", run.store, timeout=5), "observe current Host instance").stdout)
-    instance = before.get("instance")
-    if before["status"] == "ready":
-        paused = json.loads(frame_command(run.rui_cmd("host", "pause", "--store", run.store, "--instance", instance),
-                                          "pause current Host before UID-global Upgrade").stdout)
-        if paused.get("instance") != instance or paused.get("status") != "acknowledged" or paused.get("retirement") != "confirmed":
-            raise FrameFailure("current Host instance retirement was not confirmed; another UID-global Upgrade is unsafe")
-    elif before["status"] != "unavailable":
-        raise FrameFailure("current Host ownership is unresolved; another UID-global Upgrade is unsafe")
-    def retired():
-        status = run.rui_cmd("host", "status", "--store", run.store, timeout=2)
-        return (status.returncode == 0 and json.loads(status.stdout)["status"] == "unavailable"
-                and all(not (start := process_start(entry["pid"])) or start[0] != entry["lstart"] for entry in active))
-    wait_for(retired, "current Host retirement before UID-global Upgrade", timeout=30)
+    active = active_hosts(run.owned())
+    result = retire_host(run, timeout=30, wait_for_exit=active)
+    if "error" in result:
+        raise FrameFailure(f"{result['error']}; another UID-global Upgrade is unsafe")
     append_jsonl(run.evidence / "upgrade-host-lifecycle.jsonl", {"event": "paused", "store": str(run.store),
-                                                              "instance": instance, "retirement": "confirmed" if instance else "already-unavailable",
-                                                              "pids": [entry["pid"] for entry in active]})
+                                                              **result, "pids": [entry["pid"] for entry in active]})
 
 
 @contextlib.contextmanager
@@ -3953,6 +4015,20 @@ def frame_state(args, run, build, out, state, records, *, capture, shot_clock=No
     return failed
 
 
+def frame_cleanup_failed(root):
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            cmd_cleanup(argparse.Namespace(run=str(root), no_export=True))
+        except SystemExit as error:
+            if error.code:
+                print(f"cleanup failed for {root} with exit {error.code}", file=sys.stderr)
+                return True
+        except Exception as error:
+            print(f"cleanup failed for {root}: {error!r}", file=sys.stderr)
+            return True
+    return False
+
+
 @contextlib.contextmanager
 def frame_run(args, scenario, chain):
     clock_dir = shot_clock = None
@@ -3977,11 +4053,7 @@ def frame_run(args, scenario, chain):
         except BaseException:
             candidates = sorted((CACHE / "runs").glob(f"*-{build_run_tag(args.sha)}-{os.getpid()}"))
             if candidates and not args.keep:
-                with contextlib.redirect_stdout(sys.stderr):
-                    try:
-                        cmd_cleanup(argparse.Namespace(run=str(candidates[-1]), no_export=True))
-                    except SystemExit:
-                        pass
+                frame_cleanup_failed(candidates[-1])
             raise
         run = Run(output.getvalue().strip())
         run._shot_clock = shot_clock
@@ -3996,11 +4068,7 @@ def frame_run(args, scenario, chain):
             yield run, shot_clock
         finally:
             if not args.keep:
-                with contextlib.redirect_stdout(sys.stderr):
-                    try:
-                        cmd_cleanup(argparse.Namespace(run=str(run.root), no_export=True))
-                    except SystemExit as error:
-                        run.cleanup_failed = bool(error.code)
+                run.cleanup_failed = frame_cleanup_failed(run.root)
     finally:
         if clock_dir is not None and not args.keep:
             shutil.rmtree(clock_dir)
