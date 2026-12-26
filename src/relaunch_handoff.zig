@@ -410,13 +410,23 @@ fn openDirectory(io: std.Io, home: []const u8, create: bool) !std.Io.Dir {
         error.PathAlreadyExists => {},
         else => return err,
     };
-    const directory = try parent.openDir(io, directory_name, .{ .follow_symlinks = false });
+    const directory = parent.openDir(io, directory_name, .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.AccessDenied or err == error.PermissionDenied) {
+            var stat: c.struct_stat = undefined;
+            if (c.fstatat(parent.handle, directory_name, &stat, c.AT_SYMLINK_NOFOLLOW) == 0)
+                try validatePrivateDirectory(stat);
+        }
+        return err;
+    };
     errdefer directory.close(io);
-    const stat = try directory.stat(io);
-    if (stat.kind != .directory or stat.permissions.toMode() & 0o777 != 0o700)
-        return error.InsecureHandoffDirectory;
-    if ((try descriptorStat(directory.handle)).st_uid != c.geteuid()) return error.HandoffNotOwned;
+    try validatePrivateDirectory(try descriptorStat(directory.handle));
     return directory;
+}
+
+fn validatePrivateDirectory(stat: c.struct_stat) error{ InsecureHandoffDirectory, HandoffNotOwned }!void {
+    if (stat.st_mode & c.S_IFMT != c.S_IFDIR or stat.st_mode & 0o777 != 0o700)
+        return error.InsecureHandoffDirectory;
+    if (stat.st_uid != c.geteuid()) return error.HandoffNotOwned;
 }
 
 fn descriptorStat(handle: std.posix.fd_t) !c.struct_stat {
