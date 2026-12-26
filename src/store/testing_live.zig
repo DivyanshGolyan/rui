@@ -178,7 +178,7 @@ const Driver = struct {
         const seats = try allocator.alloc(Seat, storage.lanes().len);
         errdefer allocator.free(seats);
         var taken: usize = 0;
-        errdefer for (seats[0..taken]) |*seat| leave(seat);
+        errdefer leaveAll(seats[0..taken]);
         for (seats, storage.lanes()) |*seat, *lane| {
             seat.unit.init(lane);
             seat.wake = try DispatchWake.init();
@@ -204,10 +204,14 @@ const Driver = struct {
         seat.wake.deinit();
     }
 
-    fn close(d: Driver) void {
+    fn leaveAll(seats: []Seat) void {
         // The first lane goes last: an offline call that covers every lane waits for it.
-        var left = d.seats.len;
-        while (left != 0) : (left -= 1) leave(&d.seats[left - 1]);
+        var left = seats.len;
+        while (left != 0) : (left -= 1) leave(&seats[left - 1]);
+    }
+
+    fn close(d: Driver) void {
+        leaveAll(d.seats);
         d.allocator.free(d.seats);
         driving = false;
         serial.unlock(d.storage.io);
