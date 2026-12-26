@@ -67,9 +67,10 @@ class SentenceLinesTest(unittest.TestCase):
             trusted_main.git(root, "init", "-q")
             (root / "new.md").write_text("New document.")
             (root / "old.md").write_bytes(b"First. Second.\r\n")
+            tree = tree_with_missing_blob(root, "old.md")
+            trusted_main.git(root, "tag", "refs/remotes/origin/main", tree)
             with self.subTest(case="missing main"), self.assertRaises(unittest.SkipTest):
                 list(main_documents(root))
-            tree = tree_with_missing_blob(root, "old.md")
             trusted_main.git(root, "update-ref", "refs/remotes/origin/main", tree)
             with self.subTest(case="unreadable document"), self.assertRaises(subprocess.CalledProcessError):
                 list(main_documents(root))
