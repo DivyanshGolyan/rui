@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-draft-kept",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-draft-kept",
+        "size": "140x40",
+        "files": {
+          "png": "chat-draft-kept@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "39df614638804fb8e2883e42c872443f607220a3",
+        "note": "chat draft and caret kept after Esc and reopening",
+        "cells_sha256": "b3d627a089f027668fa080c1d448e947e2cce4f4505ca8787ea6153b021a81fa"
+      }
+    },
+    {
+      "name": "chat-draft-kept",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-kept",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-kept@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "39df614638804fb8e2883e42c872443f607220a3",
+        "note": "chat draft and caret kept after Esc and reopening",
+        "cells_sha256": "75896b2d3960fac8e7097ef0bd3511d9e7ec72176fe2cc0f83d6b503ae64925e"
+      }
+    },
+    {
+      "name": "chat-draft-recall",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-draft-recall",
+        "size": "140x40",
+        "files": {
+          "png": "chat-draft-recall@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "39df614638804fb8e2883e42c872443f607220a3",
+        "note": "Up in an empty chat box recalls a slash-prefixed Message verbatim",
+        "cells_sha256": "fefd92de518199822f0b633a88b0a058417825a71593d52a8f290b50a7ca4895"
+      }
+    },
+    {
+      "name": "chat-draft-recall",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-recall",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-recall@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "39df614638804fb8e2883e42c872443f607220a3",
+        "note": "Up in an empty chat box recalls a slash-prefixed Message verbatim",
+        "cells_sha256": "476d91a90ad3fad8968c241cb9389eb9ad59beea00b6938f9652144a60b58d5e"
+      }
+    },
+    {
+      "name": "chat-draft-images",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-draft-images",
+        "size": "140x40",
+        "files": {
+          "png": "chat-draft-images@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "39df614638804fb8e2883e42c872443f607220a3",
+        "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and \u2715 each where they fit, +N for the rest",
+        "cells_sha256": "47067727bc635f456c6eab67524b3944da232edd80b9cb89ef45112c389f017a"
+      }
+    },
+    {
+      "name": "chat-draft-images",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-images",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-images@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "39df614638804fb8e2883e42c872443f607220a3",
+        "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and \u2715 each where they fit, +N for the rest",
+        "cells_sha256": "688205759753e3ae4b63634aad041aae8e323efd8c5ef43fec392757872db7ac"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
