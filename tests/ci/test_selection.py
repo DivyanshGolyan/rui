@@ -789,6 +789,24 @@ class SelectionTest(unittest.TestCase):
                 self.assertTrue(select([path], "review", AVAILABLE)["upgrade_required"])
                 self.assertFalse(select([path], "development", AVAILABLE)["upgrade_required"])
 
+    def test_installer_owners_select_standalone_fixture_in_both_phases(self):
+        paths = ("tests/integration/installer_integration.py", "tests/ci/fake_rui.py",
+                 "tests/ci/test_install.py", "tests/ci/test_installer_boundary.py", "tests/ci/test_release.py", "tests/ci/release.py", "tests/ci/git_command.py",
+                 "tests/ci/release_numbers.py", "tests/ci/qualification.py", "src/Installation.zig", "src/installation_path.zig",
+                 "src/release_candidate.zig", "src/installation_admission.zig", "src/release_archive.zig",
+                 "src/cli.zig", "src/cli_args.zig", "src/store/schema.zig",
+                 "src/fetch_dependencies.sh", "release/publish.sh", "release/install.sh",
+                 "install.sh", "build.zig", "build.zig.zon")
+        for path in paths:
+            for phase in ("development", "review"):
+                with self.subTest(path=path, phase=phase):
+                    result = select([path], phase, AVAILABLE)
+                    self.assertIn("installer-integration", result["targets"])
+                    if phase == "review":
+                        self.assertIn("installer-integration", result["native_targets"])
+                    else:
+                        self.assertEqual(result["native_targets"], [])
+
     def test_catalog_sources_select_the_portable_catalog_tests(self):
         for path in ("src/models_dev.zig", "src/model_catalog.zig",
                      "src/model_catalog_main.zig", "src/model_catalog_snapshot.zig"):
@@ -1488,7 +1506,7 @@ class SelectionTest(unittest.TestCase):
         self.assertNotIn("check", targets)
 
     def test_each_fixture_input_alone_selects_its_target(self):
-        compiled = tree_graph().every
+        compiled = tree_graph().compiled
         for target, (scripts, executables, owners) in FIXTURES.items():
             for path in (*scripts, *executables, *(path for path in named_paths(owners) if path in compiled)):
                 with self.subTest(target=target, path=path):
