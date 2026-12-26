@@ -604,7 +604,9 @@ class FramesTest(unittest.TestCase):
     def test_only_a_wide_glyph_gets_its_own_two_cells(self):
         page = self.helper["cells_render"](committed("x")._replace(
             cells=(tuple(Cell(char, None, False) for char in ("a", "界", "", "b")),)))[2]
-        self.assertEqual(re.findall(r'<span class="g">(.*?)</span>', page), ["界"])
+        (glyph_class, glyph), = re.findall(r'<span class="(\w+)">([^<]+)</span>', page)
+        self.assertEqual(glyph, "界")
+        self.assertRegex(page, rf"\.{glyph_class}{{[^}}]*width:2ch")
 
     def test_mouse_withheld_repaint_fails_even_after_an_identical_commit(self):
         for target in ("Settings", [0, 0]):
@@ -1691,10 +1693,13 @@ while True:
             for name in ("first", "second"):
                 env = self.helper["fake_clipboard_image"](run, name)
                 def paste(*args, env=env):
-                    return subprocess.run(["wl-paste", *args], env=env, capture_output=True)
-                self.assertEqual(paste("--list-types").stdout, b"image/png\n")
-                self.assertNotEqual(paste("--type", "text/plain").returncode, 0)
-                pasted.append(paste("--type", "image/png").stdout)
+                    result = subprocess.run(["wl-paste", *args], env=env, capture_output=True)
+                    return result.returncode, result.stdout
+                self.assertEqual(paste("--list-types"), (0, b"image/png\n"))
+                self.assertNotEqual(paste("--no-newline", "--type", "text/plain")[0], 0)
+                code, picture = paste("--no-newline", "--type", "image/png")
+                self.assertEqual(code, 0)
+                pasted.append(picture)
         self.assertEqual(*pasted)
         self.assertEqual(pasted[0][:8], b"\x89PNG\r\n\x1a\n")
         at, kinds, pixels = 8, [], b""
