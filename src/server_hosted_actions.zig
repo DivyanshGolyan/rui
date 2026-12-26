@@ -1,8 +1,6 @@
 const std = @import("std");
 const action_attempt = @import("action_attempt.zig");
-const Admission = @import("execution_turn.zig").Admission;
 const Lifecycle = @import("server_host.zig").Lifecycle;
-const McpManager = @import("mcp_management.zig").Manager;
 const server_github_pr_watch = @import("server_github_pr_watch.zig");
 const server_mcp = @import("server_mcp.zig");
 const McpToolCalls = @import("server_mcp_tools.zig").Calls;
@@ -38,17 +36,6 @@ pub const HostedActions = struct {
             if (@field(self, name).contains(action_id)) return true;
         }
         return false;
-    }
-
-    pub fn admit(self: *HostedActions, comptime kind: std.meta.Tag(store.CoreWork), call: anytype, parts: action_attempt.Parts, results: tool_result.Results, servers: server_mcp.Servers, management: ?*McpManager) Admission {
-        return switch (kind) {
-            .mcp => self.mcp.admit(parts, results, servers, call),
-            .read_image => self.images.admit(parts, results, call),
-            .github_pr_watch => self.watches.admit(parts, results, call),
-            .timer => self.timers.admit(parts, results.allocator, results.io, call),
-            .action => self.mcp_tools.admit(parts, results.allocator, results.io, management, call),
-            else => comptime unreachable,
-        };
     }
 
     pub fn shutdown(self: *HostedActions, results: tool_result.Results) void {
