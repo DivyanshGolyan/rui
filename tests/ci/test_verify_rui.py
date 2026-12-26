@@ -2326,7 +2326,7 @@ class SettingsTerminal:
     def __init__(self, keys, activated, screen):
         self.names = {data: key for key, data in keys.items()}
         self.activated, self.screen = activated, screen
-        self.open, self.row = False, 0
+        self.asked, self.open, self.row, self.waits = False, False, 0, []
 
     @property
     def capture(self):
@@ -2340,17 +2340,25 @@ class SettingsTerminal:
     def write(self, data):
         key = self.names.get(data)
         if key == "Esc":
-            self.open = False
+            self.asked = False
+        elif not self.open:
+            return
         elif key in ("Up", "Down"):
             self.row = min(max(self.row + (1 if key == "Down" else -1), 0), len(self.rows) - 1)
-        elif key == "Enter" and self.open:
+        elif key == "Enter":
             self.activate(self.rows[self.row])
 
     def activate(self, name):
         if name == "Settings":
-            self.open, self.row = True, 0
+            self.asked, self.row = True, 0
         if name != "Version" or self.open:
             self.activated.append(name)
+
+    def wait(self, predicate, description, *_args, **_kwargs):
+        self.waits.append(predicate)
+        self.open = self.asked
+        if not predicate(self.capture):
+            raise AssertionError(description)
 
 
 class UpgradeFramesTest(unittest.TestCase):
@@ -2538,14 +2546,10 @@ class UpgradeFramesTest(unittest.TestCase):
                             tempfile.TemporaryDirectory() as directory:
                         chat = ("! Couldn't reach GitHub; nothing changed\ncouldn't reach GitHub\nUpdate failed\n"
                                 " · publishing\nUpdating…\n" + "\n".join(drawn_composer([placeholder])))
-                        waits, activated = [], []
+                        activated = []
                         updates = upgrade in ("updating", "failure")
                         terminal = SettingsTerminal(self.helper["KEYS"], activated, lambda: chat if (
                             "Version" in activated or not updates) else "\n".join(drawn_composer([placeholder])))
-                        def wait(predicate, description, *_args, **_kwargs):
-                            waits.append(predicate)
-                            self.assertTrue(predicate(terminal.capture), description)
-                        terminal.wait = wait
                         releases = types.SimpleNamespace(version="1", requests=["/releases/redirect"])
                         gate = object() if upgrade == "updating" else None
                         with patch("time.sleep"):
@@ -2555,34 +2559,37 @@ class UpgradeFramesTest(unittest.TestCase):
                         self.assertFalse(terminal.open)
                         for marker in ([" · publishing"] + ["Updating…"] * (side == "after") if gate else []):
                             unmarked = types.SimpleNamespace(completed=chat.replace(marker, ""))
-                            self.assertFalse(all(accepts(unmarked) for accepts in waits), marker)
+                            self.assertFalse(all(accepts(unmarked) for accepts in terminal.waits), marker)
                         drafted = chat.replace(placeholder, "a draft".ljust(len(placeholder)))
-                        self.assertFalse(waits[0](types.SimpleNamespace(completed=drafted)))
+                        self.assertFalse(terminal.waits[0](types.SimpleNamespace(completed=drafted)))
                         if upgrade == "failure":
-                            self.assertFalse(waits[-1](types.SimpleNamespace(completed=chat + "\nHost paused")))
+                            self.assertFalse(terminal.waits[-1](types.SimpleNamespace(completed=chat + "\nHost paused")))
 
     def test_upgrade_viewport_reveals_the_list_only_when_a_chat_hides_it(self):
         reveal = self.helper["frame_upgrade_viewport"]
-        cases = [(46, False, "What shall we work on?", "updating", None, [["Esc"]]),
-                 (46, False, "What shall we work on?", "chat", None, []),
-                 (46, False, "Settings", "failure", None, []),
-                 (140, False, "What shall we work on?", "available", None, []),
-                 (140, True, "", "updating", "before", [["Left"]]),
-                 (140, False, "", "updating", None, []),
-                 (140, True, "", "chat", "before", [])]
-        for columns, visible, screen, upgrade, side, expected in cases:
+        chat, listed = "What shall we work on?", "Settings"
+        cases = [(46, False, chat, "updating", None, "Esc"), (46, False, chat, "chat", None, None),
+                 (46, False, listed, "failure", None, None), (140, False, chat, "available", None, None),
+                 (140, True, "", "updating", "before", "Left"), (140, False, "", "updating", None, None),
+                 (140, True, "", "chat", "before", None)]
+        for columns, visible, screen, upgrade, side, key in cases:
             with self.subTest(columns=columns, upgrade=upgrade, side=side):
-                sent, waits = [], []
-                terminal = types.SimpleNamespace(frame=types.SimpleNamespace(columns=columns, visible=visible),
-                                                 capture=types.SimpleNamespace(completed=screen),
-                                                 wait=lambda predicate, _description: waits.append(predicate))
-                with patch.dict(reveal.__globals__, {"frame_steps": lambda _r, _t, steps:
-                        sent.extend(step["keys"] for step in steps if "keys" in step)}):
+                def shown(completed, visible):
+                    frame = types.SimpleNamespace(columns=columns, visible=visible)
+                    terminal.frame, terminal.capture = frame, types.SimpleNamespace(completed=completed, frame=frame)
+                def wait(predicate, description, *_args, **_kwargs):
+                    self.assertFalse(predicate(types.SimpleNamespace(completed="", frame=None)))
+                    self.assertFalse(predicate(terminal.capture), "accepted the screen from before the key")
+                    shown(*(listed, visible) if sent == [self.helper["KEYS"]["Esc"]] else (screen, False))
+                    self.assertTrue(predicate(terminal.capture), description)
+                    settled.append(sent[-1])
+                sent, settled = [], []
+                terminal = types.SimpleNamespace(status=None, write=sent.append, wait=wait)
+                shown(screen, visible)
+                with patch("time.sleep"):
                     reveal(None, terminal, {"upgrade": upgrade, "comparison_side": side})
-                self.assertEqual(sent, expected)
-                screens = (None, types.SimpleNamespace(visible=True), types.SimpleNamespace(visible=False))
-                self.assertEqual([[bool(accepts(types.SimpleNamespace(frame=frame))) for frame in screens] for accepts in waits],
-                                 [[False, False, True]] if expected == [["Left"]] else [])
+                self.assertEqual(sent, [self.helper["KEYS"][key]] if key else [])
+                self.assertEqual(settled, sent)
 
     def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
         journey = self.helper["frame_upgrade_journey"]
@@ -2597,12 +2604,13 @@ class UpgradeFramesTest(unittest.TestCase):
             terminal = SettingsTerminal(self.helper["KEYS"], events, lambda: (
                 sidebar_card("12 MB", "overview") if "released" in events else "Update failed")
                 + ("\n Version  0.70.10000 · up to date" if "Version" in events else ""))
-            def wait(predicate, description, *_args, **_kwargs):
+            settle = terminal.wait
+            def wait(predicate, *args, **kwargs):
                 if "retry-updating" not in events:
                     self.assertNotIn("/releases/latest", releases.status, "retried while GitHub still refused")
                     self.assertFalse(predicate(terminal.capture), "went on before the server saw the archive request")
                     events.append("archive requested")
-                self.assertTrue(predicate(terminal.capture), description)
+                settle(predicate, *args, **kwargs)
             terminal.wait = wait
             def capture(_run, _terminal, _out, specimen, _size, _reason):
                 self.assertEqual(terminal.open, specimen["name"] == "settings-version-up-to-date")
