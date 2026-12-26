@@ -701,20 +701,6 @@ pub const Ready = struct {
             return queue(reading, reader, reading.sessions[0..1], null, null);
         }
 
-        pub fn refreshModel(homes: Homes, reader: anytype, session: change_ring.Id, stopped: bool, served: *const provider_route.Served) !void {
-            if (!homes.owns(&session)) return;
-            var observed: StatementRow = .{ .session = session };
-            reader.readEach(readiness, .{ .from = &session, .every = true, .limit = 1 }, 1, &observed);
-            try reader.run();
-            var next = if (observed.row) |*row| readinessOf(row, served) else ready_set.Readiness{ .provider = null };
-            if (stopped) {
-                next.message = null;
-                next.open_turn_message = null;
-                next.continuation = null;
-            }
-            homes.homeOf(&session).changed(session, next) catch homes.distrust();
-        }
-
         fn queueRebuild(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, targets: Targets) Queued {
             for (homes.readies[0..homes.len]) |ready| {
                 ready.set.clear();
@@ -1456,16 +1442,6 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
     }
 }
 
-const RowFeed = struct {
-    row: Row,
-
-    pub fn readEach(feed: *RowFeed, comptime S: type, _: anytype, _: u64, into: anytype) void {
-        if (S == readiness) _ = into.visit(&feed.row);
-    }
-
-    pub fn run(_: *RowFeed) !void {}
-};
-
 fn messageRow(id: change_ring.Id) !Row {
     return .{
         .session_ref = try .from(&id),
@@ -1616,21 +1592,14 @@ test "L1 S2a a cold row another home owns is skipped and a count of one applies 
     try std.testing.expectEqual(@as(usize, 2), whole.modelsReady());
 }
 
-test "L1 S2b a refresh for a session another home owns neither reads nor inserts locally" {
-    const served = provider_route.builtIns(.endpoint);
+test "L1 S2b a refresh for a session another home owns reads nothing" {
     var ready: Ready = .{};
     defer ready.deinit();
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
-    var feed: RowFeed = .{ .row = try messageRow("000001".*) };
-    try local.refreshModel(&feed, "000001".*, false, &served);
-    try std.testing.expectEqual(@as(usize, 0), ready.modelsReady());
     var reading: Reading = .{};
     var rows: PendingRows = .{};
     const queued = local.queueStale(&reading, &rows, "000001".*);
     try std.testing.expectEqual(std.meta.Tag(Ready.Queued).none, std.meta.activeTag(queued));
-    feed.row = try messageRow("aaaaaa".*);
-    try local.refreshModel(&feed, "aaaaaa".*, false, &served);
-    try std.testing.expectEqual(@as(usize, 1), ready.modelsReady());
 }
 
 test "L1 S2c a split-home oracle certifies a global winner only when its home owns the winner" {

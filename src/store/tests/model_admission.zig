@@ -3750,7 +3750,6 @@ fn retryRoutes(case: *store_testing.Case) !void {
     }
     const homed_ops = [_]u64{ homed_admitted[0].permit.binding.operation_id, homed_admitted[1].permit.binding.operation_id };
     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
-    for (storage.lanes()) |*lane| lane.ready.distrust();
     const Running = struct {
         ids: []const u64,
         fn contains(context: *const anyopaque, id: u64) bool {
@@ -3760,7 +3759,6 @@ fn retryRoutes(case: *store_testing.Case) !void {
     };
     const both: Running = .{ .ids = &homed_ops };
     try std.testing.expect(try storage.tryAdmitNextModelRetry(.{ .context = &both, .containsFn = Running.contains, .maximum_exclusions = homed_ops.len }, .{}, null) == null);
-    for (storage.lanes()) |*lane| lane.ready.distrust();
     const first_only: Running = .{ .ids = homed_ops[0..1] };
     try std.testing.expectEqual(homed_ops[1], (try storage.tryAdmitNextModelRetry(.{ .context = &first_only, .containsFn = Running.contains, .maximum_exclusions = 1 }, .{}, null)).?.permit.binding.operation_id);
     for (storage.lanes()) |*lane| lane.ready.distrust();

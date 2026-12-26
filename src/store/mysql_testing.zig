@@ -289,7 +289,9 @@ fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptim
         run("SET SESSION foreign_key_checks=1") catch @panic("foreign keys stayed off");
     };
     try send(sql, args);
-    try drain(&root, &engineOf(storage.testingLane()).mysql.state.changes);
+    var changes: i64 = 0;
+    try drain(&root, &changes);
+    for (storage.lanes()) |*lane| engineOf(lane).mysql.state.changes +|= changes;
 }
 
 pub fn queryU64(storage: *Store, comptime sql: []const u8, args: anytype) !u64 {

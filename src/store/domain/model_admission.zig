@@ -2130,18 +2130,14 @@ pub const AdmitModel = struct {
             };
         }
 
-        pub fn gather(lane: *store_core.Lane, inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
+        pub fn gather(lane: *store_core.Lane, inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *?change_ring.Id) !usize {
             var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
                 .failed => |err| {
                     if (!lane.leaveOutFailed(inputs[i].session, err, "AdmitModel") and failure == null) failure = err;
                 },
-                .gone, .declined => {
-                    stale.sessions[stale.len] = inputs[i].session;
-                    if (answers[i].verdict == .declined) stale.stopped.set(stale.len);
-                    stale.len += 1;
-                },
+                .gone, .declined => stale.* = stale.* orelse inputs[i].session,
                 .deferred => {},
             };
             if (failure) |err| return err;
@@ -2435,12 +2431,6 @@ pub const AdmitModel = struct {
         pub fn committed(plan: *const InsertOffer) InsertOffer.Result {
             return .{ .key = plan.input.offered.key(), .set = plan.set };
         }
-    };
-
-    pub const Stale = struct {
-        sessions: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
-        stopped: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty,
-        len: usize = 0,
     };
 };
 
