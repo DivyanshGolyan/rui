@@ -34,6 +34,7 @@ pub const leader_bit: RetainedStyle = 1 << 9;
 pub const quoted_bit: RetainedStyle = 1 << 15;
 
 pub const foreground_mask: RetainedStyle = 0b111 << 3;
+pub const code_index: u8 = 5;
 pub const linked_index: u8 = 6;
 pub const address_index: u8 = 7;
 
@@ -41,9 +42,29 @@ pub fn foregroundIndex(value: RetainedStyle) u8 {
     return @intCast((value & foreground_mask) >> 3);
 }
 
-fn isLinked(value: RetainedStyle) bool {
+const code = @as(RetainedStyle, code_index) << 3;
+const tone_bit = 4;
+
+pub fn withTone(value: RetainedStyle, tone: TerminalText.CodeTone) RetainedStyle {
+    return (value & ~(foreground_mask | user_bit | 7)) | code | tone_bit | @backingInt(tone);
+}
+
+pub fn withInlineCode(value: RetainedStyle) RetainedStyle {
+    return (value & ~foreground_mask) | code | user_bit;
+}
+
+pub fn inlineCode(value: RetainedStyle) bool {
+    return foregroundIndex(value) == code_index and value & user_bit != 0;
+}
+
+pub fn codeTone(value: RetainedStyle) ?TerminalText.CodeTone {
+    if (value & (foreground_mask | user_bit | tone_bit) != code | tone_bit) return null;
+    return @fromBackingInt(@as(u2, @truncate(value)));
+}
+
+pub fn isLinked(value: RetainedStyle) bool {
     const index = foregroundIndex(value);
-    return index == linked_index or (index >= 1 and index <= 4 and value & 4 != 0);
+    return index == linked_index or (value & 4 != 0 and ((index >= 1 and index <= 4) or inlineCode(value)));
 }
 
 pub const CellStyle = struct {
@@ -55,18 +76,28 @@ pub const CellStyle = struct {
 };
 pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
     const index = foregroundIndex(value);
+    if (codeTone(value)) |tone| return .{
+        .bold = tone == .keyword,
+        .foreground = if (colour) switch (tone) {
+            .plain => null,
+            .keyword => .user,
+            .literal => .attention,
+            .comment => .quiet,
+        } else null,
+    };
     const sent_body = value & (body_bit | user_message_bit) == body_bit | user_message_bit;
     const quiet = colour and (sent_body or value & (user_bit | summary_bit) != 0);
     return .{
-        .bold = value & 1 != 0,
+        .bold = value & 1 != 0 or (!colour and inlineCode(value)),
         .quiet = quiet,
-        .italic = value & 2 != 0 and (sent_body or value & (user_bit | user_message_bit) == 0),
+        .italic = value & 2 != 0 and (inlineCode(value) or sent_body or value & (user_bit | user_message_bit) == 0),
         .underline = value & 4 != 0,
         .foreground = if (colour) switch (index) {
             1 => .attention,
             2 => .quiet,
             3 => .failure,
             4 => .user,
+            code_index => if (inlineCode(value)) .user else null,
             else => null,
         } else null,
     };
@@ -119,7 +150,7 @@ fn segmentStyle(self: Run, position: usize, colour: bool, plain: vaxis.Style, co
             .failure => colours.failure,
             .user => colours.user,
         } else if (value.quiet) colours.quiet else plain.fg,
-        .bg = plain.bg,
+        .bg = if (colour and inlineCode(self.styles[position])) colours.band else plain.bg,
         .reverse = plain.reverse,
         .dim = plain.dim,
     };
