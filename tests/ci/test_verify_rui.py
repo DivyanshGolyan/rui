@@ -338,6 +338,10 @@ class VerifyRuiTest(unittest.TestCase):
             ({"sessions": normal, "no_sessions": "true"}, listed, 0, False),
             (configured, {"sessions": rows * 2}, 0, False),
             (configured, {"sessions": rows + [{"reference": 1}]}, 0, False),
+            (configured, {"sessions": rows + [{"reference": " "}]}, 0, False),
+            ({"sessions": list(normal)}, listed, 0, False),
+            ({"sessions": {**normal, "number": 1}}, {"sessions": rows + [{"reference": 1}]}, 0, False),
+            ({"sessions": {**normal, 1: "extra"}}, {"sessions": rows + [{"reference": "extra"}]}, 0, False),
             (configured, {}, 0, False),
             (configured, "not JSON", 0, False),
             (configured, listed, 1, False),
@@ -584,6 +588,12 @@ class FramesTest(unittest.TestCase):
                 self.assertTrue(record["ok"])
                 self.assertIn("background:#345678", (root / record["files"]["html"]).read_text())
                 self.assertEqual((root / record["files"]["txt"]).read_text(), "Settings\n")
+                self.assertIn("ettings", (root / record["files"]["ansi"]).read_text())
+
+    def test_only_a_wide_glyph_gets_its_own_two_cells(self):
+        page = self.helper["cells_render"](committed("x")._replace(
+            cells=(tuple(Cell(char, None, False) for char in ("a", "界", "", "b")),)))[2]
+        self.assertEqual(re.findall(r'<span class="g">(.*?)</span>', page), ["界"])
 
     def test_mouse_withheld_repaint_fails_even_after_an_identical_commit(self):
         for target in ("Settings", [0, 0]):
@@ -1421,7 +1431,10 @@ while True:
             ({"expect": ""}, "expect"), ({"expect": ["valid", 42]}, "expect"), ({"expect_last": "a\nb"}, "expect_last"),
             ({"expect_next": {"label": 42}}, "expect_next"), ({"absent": "Stopping"}, "absent"),
             ({"absent": [""]}, "absent"), ({"absent": ["{session:Missing}"]}, "Missing"),
-            ({"absent_regex": ["("]}, "absent_regex"), ({"absent_regex": "x"}, "absent_regex"),
+            ({"absent": [1]}, "absent"), ({"absent": ["a\0b"]}, "absent"),
+            *(({"absent_regex": value}, "absent_regex") for value in ("x", ["("], [1], [""], ["a\0b"])),
+            ({"expect_regex": ["("]}, "expect_regex"), ({"expect_sidebar_regex": ["("]}, "expect_sidebar_regex"),
+            ({"expect_viewport": {"46x30": {"expect_regex": ["("]}}}, ("46x30", "expect_regex")),
             ({"expect_dim": [{"text": "Row", "dim": 1}]}, "expect_dim"),
             ({"expect_dim": [{"text": "Row", "dim": True, "unknown": 1}]}, "expect_dim"),
             ({"expect_background": {"x": "#fff"}}, "expect_background"),
@@ -1522,6 +1535,7 @@ while True:
             ("last\nb", {"expect_last": "last"}, "last"),
             ("▪ Job\n   Stopped", {"expect_next": {"▪ Job": "Stopped"}}, None),
             ("▪ Job\n   Old\n   Stopped", {"expect_next": {"▪ Job": "Stopped"}}, "Stopped"),
+            ("Other", {"expect_next": {"▪ Job": "Stopped"}}, "Stopped"),
             ("Context 18 of 9", {"expect_regex": ["Context +[0-9]"]}, None),
             ("Context unknown", {"expect_regex": ["Context +[0-9]"]}, "Context"),
             ("Chats  Archived".ljust(41) + " \n Root\nSettings", full, None),
@@ -1620,7 +1634,8 @@ while True:
                  (modal.replace("Welcome to Rui", "Sign in to Rui").replace("Close", "[ Close ]"), True),
                  (listed.replace("Settings", ""), False), (listed.replace("Chats  Archived", ""), False),
                  (" › What shall we work on?", False), (modal + "Opening…", False), (COMPOSER + "\nOpening…", False),
-                 *((modal.replace(label, ""), False) for label in ("Welcome to Rui", "ChatGPT", "API key", "Close"))]
+                 *((modal.replace(label, ""), False) for label in ("Welcome to Rui", "ChatGPT", "API key", "Close")),
+                 *((split_keys.replace(label, ""), False) for label in ("OpenAI API key", "Custom connection"))]
         for screen, ready in cases:
             with self.subTest(screen=screen):
                 self.assertEqual(self.initially_ready(screen), ready)
@@ -1754,11 +1769,12 @@ while True:
         for columns in (46, 140):
             with self.subTest(columns=columns), patch.dict(self.helper["frame_steps"].__globals__) as owner:
                 waited = []
-                owner["frame_wait"] = lambda _run, _terminal, text, *_a: waited.append(text)
+                owner["frame_wait"] = lambda _run, _terminal, text, gone, *_a: waited.append((text, gone))
                 terminal = types.SimpleNamespace(frame=committed("Input", columns=columns), status=None)
                 with contextlib.redirect_stderr(io.StringIO()) as log:
                     self.helper["frame_steps"](None, terminal, steps)
-                self.assertEqual(waited, ["Input"] if columns < 140 else ["Sidebar", "Old", "Input"])
+                expected = [("Sidebar", False), ("Old", True), ("Input", False)]
+                self.assertEqual(waited, expected[2:] if columns < 140 else expected)
                 self.assertEqual("Sidebar" in log.getvalue(), columns < 140)
 
     def test_frames_refuses_unusable_input_before_allocating_a_run(self):
@@ -1963,8 +1979,8 @@ os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *args])
                        RACE_REPO=str(root / "race"), PUBLISH_REMOTE=str(remote))
         return remote, log, env
 
-    def publish_run(self, out, env, *args):
-        return subprocess.run([sys.executable, str(SCRIPT), "publish", str(out), "--pr", "1549", "--repo", "DivyanshGolyan/rui", *args],
+    def publish_run(self, out, env, *args, script=SCRIPT):
+        return subprocess.run([sys.executable, str(script), "publish", str(out), "--pr", "1549", "--repo", "DivyanshGolyan/rui", *args],
                               env=env, text=True, capture_output=True)
 
     def dispatches(self, log):
@@ -2073,6 +2089,23 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
     def remote_files(self, remote):
         return subprocess.check_output(["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only",
                                         "pr-screens"], text=True).split()
+
+    def test_publish_goes_where_it_is_told_whatever_the_checkouts_origin(self):
+        for origin in (None, "https://github.com/fork/rui.git"):
+            with self.subTest(origin=origin), self.publication() as (root, out, (remote, log, env)):
+                script = root / "checkout" / SCRIPT.relative_to(Path(__file__).parents[2])
+                script.parent.mkdir(parents=True)
+                shutil.copyfile(SCRIPT, script)
+                git = ["git", "-C", str(root / "checkout")]
+                subprocess.run([*git, "init", "-q"], check=True)
+                if origin:
+                    subprocess.run([*git, "remote", "add", "origin", origin], check=True)
+                result = self.publish_run(out, env, script=script)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                gen, = self.dispatches(log)
+                self.assertIn(f"pr-1549/{self.head}/{gen}/diff.json", self.remote_files(remote))
+                self.assertEqual({arg.split("/")[1] + "/" + arg.split("/")[2] for line in log.read_text().splitlines()
+                                  for arg in json.loads(line) if arg.startswith("repos/")}, {"DivyanshGolyan/rui"})
 
     def test_publish_selected_media_and_dispatch(self):
         with self.publication() as (_root, out, (remote, log, env)):
@@ -2235,6 +2268,8 @@ class UpgradeFramesTest(unittest.TestCase):
     def test_sidebar_rule_junctions_and_legacy_vertical_endings(self):
         split = self.helper["frame_split_row"]
         failure = self.helper["frame_row_failure"]
+        for line in ("│ chat", "┤ chat", "Chats ┤ chat"):
+            self.assertEqual(split(line), ("", "", line))
         for line, separator in (("─" * 20 + "┤ Notifications", "┤"),
                                 ("-" * 20 + "+ Notifications", "+"),
                                 ("─" * 20 + "│ status", "│"),
@@ -2365,7 +2400,7 @@ class UpgradeFramesTest(unittest.TestCase):
                             tempfile.TemporaryDirectory() as directory:
                         chat = ("! Couldn't reach GitHub; nothing changed\ncouldn't reach GitHub\nUpdate failed\n"
                                 " · publishing\nUpdating…\n" + "\n".join(drawn_composer([placeholder])))
-                        waits = []
+                        waits, sent = [], []
                         def wait(predicate, description, *_args, **_kwargs):
                             waits.append(predicate)
                             self.assertTrue(predicate(types.SimpleNamespace(completed=chat)), description)
@@ -2373,7 +2408,13 @@ class UpgradeFramesTest(unittest.TestCase):
                         gate = object() if upgrade == "updating" else None
                         drive(types.SimpleNamespace(home=Path(directory)), types.SimpleNamespace(wait=wait),
                               {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"),
-                              steps=lambda *_a, **_kw: None)
+                              steps=lambda _run, _terminal, steps: sent.extend(steps))
+                        self.assertEqual([step["mouse"]["at"] for step in sent if "mouse" in step],
+                                         ["Settings"] if upgrade in ("updating", "failure") else [])
+                        self.assertEqual(sent[-1:], [{"gone": "Notifications"}] if sent else [])
+                        for marker in ([" · publishing"] + ["Updating…"] * (side == "after") if gate else []):
+                            unmarked = types.SimpleNamespace(completed=chat.replace(marker, ""))
+                            self.assertFalse(all(accepts(unmarked) for accepts in waits), marker)
                         drafted = chat.replace(placeholder, "a draft".ljust(len(placeholder)))
                         self.assertFalse(waits[0](types.SimpleNamespace(completed=drafted)))
                         if upgrade == "failure":
@@ -2390,28 +2431,35 @@ class UpgradeFramesTest(unittest.TestCase):
                  (140, True, "", "chat", "before", [])]
         for columns, visible, screen, upgrade, side, expected in cases:
             with self.subTest(columns=columns, upgrade=upgrade, side=side):
-                sent = []
+                sent, waits = [], []
                 terminal = types.SimpleNamespace(frame=types.SimpleNamespace(columns=columns, visible=visible),
                                                  capture=types.SimpleNamespace(completed=screen),
-                                                 wait=lambda *_a: None)
+                                                 wait=lambda predicate, _description: waits.append(predicate))
                 with patch.dict(reveal.__globals__, {"frame_steps": lambda _r, _t, steps:
                         sent.extend(step["keys"] for step in steps if "keys" in step)}):
                     reveal(None, terminal, {"upgrade": upgrade, "comparison_side": side})
                 self.assertEqual(sent, expected)
+                screens = (None, types.SimpleNamespace(visible=True), types.SimpleNamespace(visible=False))
+                self.assertEqual([[bool(accepts(types.SimpleNamespace(frame=frame))) for frame in screens] for accepts in waits],
+                                 [[False, False, True]] if expected == [["Left"]] else [])
 
     def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
         journey = self.helper["frame_upgrade_journey"]
-        events = []
-        gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: True),
+        events, waits = [], []
+        gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: "clicked Update failed" in events),
                                      release=types.SimpleNamespace(set=lambda: events.append("released")))
         releases = types.SimpleNamespace(status={"/releases/latest": 403}, gate_archive=lambda: gate)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
                 rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
-            terminal = types.SimpleNamespace(capture=types.SimpleNamespace(generation=3), mouse=lambda _e: None,
-                                             wait=lambda *_a, **_k: None)
+            terminal = types.SimpleNamespace(capture=types.SimpleNamespace(generation=3), mouse=lambda event: events.append(f"clicked {event['at']}"),
+                                             wait=lambda predicate, *_a, **_k: waits.append(predicate))
             def capture(_run, _terminal, _out, specimen, _size, _reason):
+                if specimen["name"] == "retry-updating":
+                    self.assertTrue(waits[0](None))
+                    events.remove("clicked Update failed")
+                    self.assertFalse(waits[0](None), "captured before the retry reached the archive")
                 events.append(specimen["name"])
                 return {"ok": True}
             with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture,
@@ -2491,10 +2539,12 @@ class UpgradeFramesTest(unittest.TestCase):
                 with self.upgrade_fixture_stubs(close, launch_host=launch), \
                         patch.object(type(run), "rui_cmd", command), copying, \
                         self.assertRaises(type(failure)) as caught:
-                    with frame_run(run, {"name": "failure", "upgrade": "failure"}, build) as (isolated, _state, _fixture):
+                    with frame_run(run, {"name": "failure", "upgrade": "failure"}, build) as (isolated, _state, fixture):
                         self.assertNotEqual(isolated.home, run.home)
                         self.assertNotEqual(isolated.store, run.store)
                         self.assertEqual(isolated.env()["HOME"], str(isolated.home))
+                        self.assertEqual(isolated.meta["store"], str(isolated.store))
+                        self.assertEqual(fixture[0].status, {"/releases/latest": 403})
                         (root / "run.json").write_text(json.dumps(isolated.meta))
                         raise failure
                 self.assertIs(caught.exception, failure)
