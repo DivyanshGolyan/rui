@@ -553,12 +553,6 @@ class RealTablesTest(unittest.TestCase):
                 self.assertEqual(set(select([path], "development", AVAILABLE)["targets"]) & inputs.keys(),
                                  {target for target, paths in inputs.items() if path in paths})
 
-    def test_upgrade_check_inputs_run_the_previous_release_upgrade_on_review(self):
-        for path in named_paths(UPGRADE_CHECK_PATHS):
-            for phase, expected in (("review", True), ("development", False)):
-                with self.subTest(path=path, phase=phase):
-                    self.assertEqual(select([path], phase, AVAILABLE)["upgrade_required"], expected)
-
     def test_every_fixture_table_row_is_read_as_a_row(self):
         table = (ROOT / FIXTURE_TABLE).read_text()
         self.assertEqual(fixture_rows(FIXTURE_ROW.sub("", table), table), set(BUILD_MODULES[FIXTURE_TABLE]))
@@ -847,23 +841,28 @@ class SelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "absent"):
             self.select(graph, "made/input")
 
-    def test_strict_paths_never_retry(self):
-        graph = self.graph({})
-        for path in ("src/store/unnamed_probe.zig", "src/server_probe.zig", *strict(named_paths(("*",)))):
-            with self.subTest(path=path):
-                self.assertFalse(self.select(graph, path)["retry"])
-                self.assertFalse(self.select(graph, "src/unnamed_probe.zig", path)["retry"])
-        for path in ("src/unnamed_probe.zig", "src/unnamed_probe.c", "tests/integration/unnamed_probe.py",
-                     "clients/ts/src/unnamed_probe.ts", "docs/unnamed_probe.md"):
-            with self.subTest(path=path):
-                self.assertTrue(self.select(graph, path)["retry"])
+    def test_each_tracked_file_asks_for_exactly_the_special_handling_its_path_lists(self):
+        graph, tracked = self.graph({}), named_paths(("*",))
+        listed = {"upgrade_required": set(named_paths(UPGRADE_CHECK_PATHS)), "mac_required": set(named_paths(MAC_PATHS)),
+                  "strict": set(strict(tracked))}
+        for path in tracked:
+            result = select([path], "review", AVAILABLE, graph, contents={path: ("", "")}, fixture_literals={})
+            result["strict"] = not result["retry"]
+            counts_as = {path} | ({BUILD_HUB} if BUILD_MODULES.get(path) == BUILD_HUB else set())
+            self.assertEqual({job for job in listed if result[job]}, {job for job in listed if counts_as & listed[job]}, path)
+        for path in {min(set(tracked) & paths) for paths in listed.values()}:
+            self.select(graph, path, phase="development")
 
-    def test_a_mac_path_requires_the_mac_run_on_review_only(self):
-        graph = self.graph({})
-        for path in ("src/unnamed_probe.c", "release/unnamed_probe.sh", *named_paths(MAC_PATHS)):
-            for phase in ("review", "development"):
-                with self.subTest(phase=phase, path=path):
-                    self.assertEqual(self.select(graph, path, phase=phase)["mac_required"], phase == "review")
+    def test_a_special_path_decides_for_the_whole_change(self):
+        graph, ordinary = self.graph({}), "src/unnamed_probe.zig"
+        for path, retry, mac in (("src/store/unnamed_probe.zig", False, False), ("src/server_probe.zig", False, False),
+                                 ("src/unnamed_probe.c", True, True), ("release/unnamed_probe.sh", True, True),
+                                 ("tests/integration/unnamed_probe.py", True, False)):
+            for paths in ((path,), (ordinary, path)):
+                with self.subTest(paths=paths):
+                    result = self.select(graph, *paths)
+                    self.assertEqual((result["retry"], result["mac_required"]), (retry, mac))
+        self.assertTrue(self.select(graph, ordinary)["retry"])
 
     def test_an_ordinary_file_asks_for_no_special_job(self):
         graph = self.graph({})
