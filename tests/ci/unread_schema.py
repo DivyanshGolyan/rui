@@ -89,9 +89,9 @@ def findings(ddl, shipped, elsewhere=frozenset(), untested=()):
     for number, sql in enumerate((*shipped, *untested)):
         if re.search(r'\bUSING\s*\(', sql):
             raise SystemExit(f'SQLite does not report what USING reads. Join with ON instead: {sql}')
-        written = re.match(r'(?:DELETE FROM|(?:INSERT|REPLACE)(?: OR \w+)? INTO|UPDATE(?: OR \w+)?) (\w+)(?: AS (\w+))?', sql)
-        own = written and not sql.startswith(('INSERT', 'REPLACE')) and written[1]
-        sql = without_self_reads(sql, set(written.groups()) if written else set())
+        written = re.search(r'\b(DELETE FROM|(?:INSERT|REPLACE)(?: OR \w+)? INTO|UPDATE(?: OR \w+)?) (\w+)(?: AS (\w+))?', sql)
+        own = written and not written[1].endswith('INTO') and written[2]
+        sql = without_self_reads(sql, set(written.groups()[1:]) if written else set())
         read = set()
         numbered = [int(digits) for digits in re.findall(r'\?(\d+)', sql)]
         db.set_authorizer(authorize)
