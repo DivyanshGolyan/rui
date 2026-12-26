@@ -4562,13 +4562,13 @@ pub const Lane = struct {
     }
 
     pub fn attach(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender) void {
-        while (!lane.attachFree(phase, wake)) {
+        while (!lane.attachFree(phase, wake, false)) {
             if (@import("builtin").is_test and yieldedForTesting(lane)) continue;
             unreachable;
         }
     }
 
-    fn attachFree(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender) bool {
+    fn attachFree(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender, testing_driven: bool) bool {
         const inbox = &lane.inbox;
         const queue = lane.host.queue();
         queue.hold();
@@ -4584,14 +4584,14 @@ pub const Lane = struct {
         inbox.owner = std.Thread.getCurrentId();
         inbox.wake = wake;
         inbox.stopping = false;
+        if (@import("builtin").is_test) lane.testing_driven = testing_driven;
         return true;
     }
 
     pub fn attachForTesting(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) bool {
         const noticed = lane.mail_notice.load(.acquire);
-        if (!lane.attachFree(&unit.phase, wake)) return false;
+        if (!lane.attachFree(&unit.phase, wake, true)) return false;
         lane.mail_notice.store(noticed, .release);
-        lane.testing_driven = true;
         return true;
     }
 
