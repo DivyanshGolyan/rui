@@ -108,6 +108,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	readonly #exchanges = new Set<(error: Error) => void>();
 	#backoff = FIRST_RESTART_MS;
 	#restart: NodeJS.Timeout | undefined;
+	readonly #stopServing = new AbortController();
 	#closing: Promise<void> | undefined;
 	#dead: Error | undefined;
 	#storeFailed: RuiStoreFailedError | undefined;
@@ -132,7 +133,9 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 				const host = await this.#ready(signal);
 				return Line.open({ socketPath: this.#launch.socketPath, instance: host.instance, handler, signal });
 			},
-		}, lane, tools, options),
+		}, lane, tools, {
+			signal: options?.signal ? AbortSignal.any([this.#stopServing.signal, options.signal]) : this.#stopServing.signal,
+		}),
 	};
 
 	private constructor(launch: Launch, runtimeDir: string, host: Host, profile: Recorder | undefined) {
@@ -206,11 +209,12 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	}
 
 	/**
-	 * Closes the child's stdin and resolves once it has exited, bounded by the
-	 * Host's 10 s shutdown (D129). Later calls fail with RuiUnavailableError.
+	 * Stops serving app tools and closes the child's stdin. Resolves when the child exits,
+	 * bounded by the Host's 10 s shutdown (D129). Later calls fail with RuiUnavailableError.
 	 */
 	close(): Promise<void> {
 		this.#closing ??= this.#close();
+		this.#stopServing.abort();
 		return this.#closing;
 	}
 

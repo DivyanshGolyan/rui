@@ -344,7 +344,7 @@ for (const reply of ["accepted", "stale", "refused", "lost", "malformed"]) {
 
 test("a failed delivery aborts running tools, closes the line and reports all failed submissions", async () => {
 	const pending: ((error: Error) => void)[] = [];
-	const running: AbortSignal[] = [];
+	const cancelled: string[] = [];
 	const host = scripted({
 		calls: [firstCall, { ...firstCall, handle: "h2", action: "2" }, { ...firstCall, handle: "h3", action: "3" }],
 		intercept(path) {
@@ -352,8 +352,8 @@ test("a failed delivery aborts running tools, closes the line and reports all fa
 		},
 	});
 	const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run(_input, context) {
+		context.signal.addEventListener("abort", () => cancelled.push(context.action), { once: true });
 		if (context.action !== "3") return "ok";
-		running.push(context.signal);
 		return new Promise<string>(() => {});
 	} }]);
 	const errors: [Error, Error] = [new Error("refused"), new Error("lost")];
@@ -366,11 +366,12 @@ test("a failed delivery aborts running tools, closes the line and reports all fa
 	assert.ok(first && second);
 	first(errors[0]);
 	await settle();
-	const stopped = host.isClosed() && running.length === 1 && running[0]?.aborted;
+	assert.ok(host.isClosed());
+	assert.deepEqual(cancelled, ["3"]);
 	second(errors[1]);
 	server.close();
 	const error = await done;
-	assert.ok(stopped);
+	assert.deepEqual(cancelled, ["3"]);
 	assert.ok(error instanceof AggregateError);
 	assert.deepEqual(error.errors, errors);
 });

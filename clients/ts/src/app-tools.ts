@@ -120,7 +120,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	const serveLine = async () => {
 		const departed = new AbortController();
 		const signal = AbortSignal.any([stopping, departed.signal]);
-		const runningCalls = new Map<string, { session: string; recheck(): void }>();
+		const runningCalls = new Map<string, { session: string; controller: AbortController; recheck(): void }>();
 		let token: string | undefined;
 		let line: Line | undefined;
 
@@ -148,7 +148,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 		const answer = async (call: Schemas["ClaimedAppCall"]) => {
 			const tool = byName.get(call.name);
 			const controller = new AbortController();
-			const running = AbortSignal.any([controller.signal, signal]);
+			const running = controller.signal;
 			const status = singleFlight(async () => {
 				if (running.aborted) return;
 				const reply = await new Session(statusLink, call.session).readAction(call.action);
@@ -160,7 +160,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 			}, (error) => {
 				if (!running.aborted) fail(error);
 			});
-			runningCalls.set(call.handle, { session: call.session, recheck: status.kick });
+			runningCalls.set(call.handle, { session: call.session, controller, recheck: status.kick });
 			if (changedDuringClaim) status.kick();
 			while (status.pending) await status.pending;
 			if (running.aborted) return;
@@ -192,9 +192,9 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 			}
 			do await status.pending; while (status.pending);
 			if (running.aborted) return;
+			runningCalls.delete(call.handle);
 			const delivery = submit(call.handle, outcome, text).catch(fail).finally(() => deliveries.delete(call.handle));
 			deliveries.set(call.handle, delivery);
-			runningCalls.delete(call.handle);
 		};
 
 		const claimAll = async () => {
@@ -246,7 +246,10 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 			if (!line.isOpen || signal.aborted) return;
 			line.watchAll();
 			if (token !== undefined) claimer.kick();
-			await new Promise<void>((resolve) => addAbortListener(signal, () => resolve()));
+			await new Promise<void>((resolve) => addAbortListener(signal, () => {
+				for (const call of runningCalls.values()) call.controller.abort(signal.reason);
+				resolve();
+			}));
 		} finally {
 			departed.abort();
 			line.close();
