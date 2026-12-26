@@ -244,13 +244,34 @@ pub const Driver = struct {
     pub fn discover(self: *Driver) !usize {
         const page = try transition.apply(self.storage.testingLane(), mail.Discover, null, .{});
         try std.testing.expectEqual(null, page.after);
-        try self.keys.appendSlice(std.testing.allocator, page.keys[0..page.len]);
+        for (page.keys[0..page.len]) |key| try self.notice(key);
         return page.len;
     }
 
+    fn notice(self: *Driver, key: Key) !void {
+        for (self.keys.items) |known| if (std.meta.eql(known, key)) return;
+        try self.keys.append(std.testing.allocator, key);
+    }
+
+    fn take(self: *Driver, batch: *[protocol.page]Key) []const Key {
+        var len: usize = 0;
+        var at: usize = 0;
+        next: while (at < self.keys.items.len and len < batch.len) {
+            const key = self.keys.items[at];
+            for (batch[0..len]) |taken| if (std.mem.eql(u8, &taken.target, &key.target)) {
+                at += 1;
+                continue :next;
+            };
+            batch[len] = self.keys.orderedRemove(at);
+            len += 1;
+        }
+        return batch[0..len];
+    }
+
     pub fn deliver(self: *Driver, hook: anytype, lose: bool, faults: store_core.Faults) !usize {
-        if (self.keys.items.len == 0) return 0;
-        const key = self.keys.items[0];
+        var batch: [protocol.page]Key = undefined;
+        const keys = self.take(&batch);
+        if (keys.len == 0) return 0;
         const Receive = mail.Receive(@TypeOf(hook.*));
         const Job = struct {
             fn commit(lane: *store_core.Lane, input: Receive.Input, initial: @TypeOf(hook.*), injected: store_core.Faults) !mail.Results {
@@ -260,16 +281,18 @@ pub const Driver = struct {
         };
         var scratch: mail.Scratch = undefined;
         var tentative = hook.*;
-        const results = try self.storage.queue().write(Job.commit, self.storage.testingLane(), .{ Receive.Input{ .keys = &.{key}, .hook = &tentative, .scratch = &scratch }, hook.*, faults });
+        const results = try self.storage.queue().write(Job.commit, self.storage.testingLane(), .{ Receive.Input{ .keys = keys, .hook = &tentative, .scratch = &scratch }, hook.*, faults });
         hook.* = tentative;
-        if (lose) return 1;
-        _ = self.keys.orderedRemove(0);
-        if (results[0] != .delivered) return 1;
-        const done = results[0].delivered;
-        if (done.replied) try self.keys.append(std.testing.allocator, Key.of(done.token.address.pair.reversed()));
-        try forget(self.storage, &.{done.token});
-        try self.keys.append(std.testing.allocator, key);
-        return 1;
+        for (keys, results[0..keys.len]) |key, result| {
+            if (!lose) {
+                if (result != .delivered) continue;
+                const done = result.delivered;
+                try forget(self.storage, &.{done.token});
+                if (done.replied) try self.notice(Key.of(done.token.address.pair.reversed()));
+            }
+            try self.notice(key);
+        }
+        return keys.len;
     }
 };
 
