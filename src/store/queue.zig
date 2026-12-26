@@ -103,7 +103,7 @@ pub const Queue = struct {
         };
     }
 
-    fn holdOffline(self: *Queue, context: *anyopaque) bool {
+    pub fn holdOffline(self: *Queue, context: *anyopaque) bool {
         const offline = self.batch.offline orelse {
             self.hold();
             return true;
