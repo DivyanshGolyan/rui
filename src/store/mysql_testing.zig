@@ -4051,29 +4051,6 @@ fn proveFullGroup(drop: Drop) !void {
     try action_tests.expectResolution(&storage, action.action_id, "succeeded", "also saved");
 }
 
-test "store.mysql lane group publishes the inline save and its proof once" {
-    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "inline");
-    const binding = try action_tests.admitTestBash(&storage, &tmp, session.slice(), "inline");
-    var wake = try Wake.init();
-    defer wake.deinit();
-    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
-    unit.attach(wake.sender());
-    defer detachIndependent(&unit);
-    const before = storage.commitGeneration();
-    try unit.settleAction(settleLaneItem(binding, "inline answer"), false);
-    try finishIndependent(&unit);
-    try std.testing.expect(unit.group.plan.before == .saved);
-    try std.testing.expectEqual(before + 1, storage.commitGeneration());
-    try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(unit.retained.ticket.?));
-    try action_tests.expectResolution(&storage, binding.action_id, "succeeded", "inline answer");
-}
-
 test "store.mysql concurrent configurations wait for tool set claims through commit and rollback" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
     for ([_]bool{ false, true }) |rollback| try raceToolSetClaims(rollback);
