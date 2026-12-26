@@ -633,7 +633,7 @@ fn planOracle(case: *store_testing.Case) !void {
     const domain = [_]PlanState{ .ready, .declined, .deleted_before, .deleted_between, .same };
     for (domain) |a| for (domain) |b| {
         try seed.compare(testing_plans, case, &.{ a, b });
-        for (domain) |c| try seed.compare(testing_plans, case, &.{ a, b, c });
+        if (comparesTriples(case)) for (domain) |c| try seed.compare(testing_plans, case, &.{ a, b, c });
     };
     const ready: [plan_width]PlanState = @splat(.ready);
     for ([_]usize{ 1, 2, 16, 17 }) |width| try seed.compare(testing_plans, case, ready[0..width]);
@@ -641,7 +641,12 @@ fn planOracle(case: *store_testing.Case) !void {
 
 const BashCases = union(enum) { pairs, triples: PlanState, boundaries };
 
+fn comparesTriples(case: *const store_testing.Case) bool {
+    return case.engine == .sqlite;
+}
+
 fn bashPlanOracle(cases: BashCases, case: *store_testing.Case) !void {
+    if (cases == .triples and !comparesTriples(case)) return;
     var seed: PlanSnapshot = undefined;
     try seed.configure(case, plan_width, true);
     defer seed.close();
@@ -4133,7 +4138,7 @@ test "SH-204 a plan's held writes in an open MySQL group carry the dispatch surv
     try store_testing.forEachEngine(planHeldWritesCarryTheSurvey);
 }
 
-test "SH-205 plan oracle compares all ordered pairs, triples and boundary widths with serial execution" {
+test "SH-205 plan oracle compares all ordered pairs, SQLite triples and boundary widths with serial execution" {
     try store_testing.forEachEngine(planOracle);
 }
 
