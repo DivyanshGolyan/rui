@@ -2098,7 +2098,7 @@ pub const Store = struct {
     pub const TurnRequest = enum { message, open_turn_message, tool_continuation, bash, core, action, retry };
     pub const TurnOrder = struct { lanes: [store_slice.max_count]u8 = undefined, len: u8 = 0 };
 
-    fn turnLane(self: *Store, request: TurnRequest) *Lane {
+    pub fn turnLane(self: *Store, request: TurnRequest) *Lane {
         const owned_lanes = self.lanes();
         if (owned_lanes.len == 1) return self.bind();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
@@ -2119,20 +2119,11 @@ pub const Store = struct {
         return order;
     }
 
-    fn turnServed(self: *Store, lane: *Lane) void {
+    pub fn turnServed(self: *Store, lane: *Lane) void {
         const count = self.lanes().len;
         if (count == 1) return;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         owned.turns.served(lane.index, @intCast(count));
-    }
-
-    pub fn pickTurn(self: *Store, request: TurnRequest) error{StoreFenced}!*Lane {
-        if (self.lanes().len == 1) return self.bind();
-        return self.queue().run(pickTurnHeld, self.bind(), .{request});
-    }
-
-    fn pickTurnHeld(lane: *Lane, request: TurnRequest) error{}!*Lane {
-        return lane.host.turnLane(request);
     }
 
     pub fn markTurnServed(self: *Store, lane: *Lane) error{StoreFenced}!void {
