@@ -498,7 +498,7 @@ int rui_process_snapshot(int pid, char *exe, size_t exe_cap, unsigned char *data
     *started = before.started;
 done:
     if (directory >= 0) close(directory);
-    if (check) { wipe(check, cap); free(check); }
+    if (check) { wipe(check, error ? cap : *length); free(check); }
     if (error) {
         wipe(data, cap);
         *length = *argc = *env_offset = 0;

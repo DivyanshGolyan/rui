@@ -252,36 +252,60 @@ class ShotsTest(unittest.TestCase):
             self.assertEqual(error.exception.code, 1)
             self.assertEqual(json.loads((root / 'out/shots-meta.json').read_text()), {**meta, 'failed': True})
 
-    def test_baseline_failure_produces_failure_exit_for_shots_and_merge(self):
-        scenario = json.loads(SCRIPT.with_name('frames.json').read_text())
-        scenario['states'] = scenario['states'][:1]
-        name = scenario['states'][0]['name']
+    def check_shots(self, out, *argv, failed):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            try:
+                self.module['main']([*map(str, argv), '--out', str(out)])
+                code = 0
+            except SystemExit as error:
+                code = error.code
+        self.assertEqual(code, 1 if failed else 0, stderr.getvalue())
+        meta = json.loads((out / 'shots-meta.json').read_text())
+        self.assertIs(meta['failed'], failed)
+        return meta, stderr.getvalue()
+
+    def test_both_comparisons_keep_run_failures_separate_from_failed_pairs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            baseline = root / 'baseline'
-            write_shots(baseline, [shot(name, 'old', False)])
-            args = argparse.Namespace(build='tree-build', only=None, shard=None, out=str(root / 'out'),
-                                      no_png=True, baseline=str(baseline))
+            recipe = root / 'recipe.json'
+            recipe.write_text(json.dumps({'sizes': ['80x24'], 'states': [
+                {'name': 'screen', 'open': 'overview', 'steps': []}]}))
             def frames(child):
-                (Path(child.out) / 'current.html').write_text('current')
-                Path(child.out, 'frames.json').write_text(json.dumps([{'name': name, 'size': '80x24',
-                    'ok': True, 'reason': None, 'cells_sha256': 'new', 'files': {'html': 'current.html'}}]))
-            with patch.dict(self.globals, {'load_build': lambda _: {'sha': 'build', 'source': '/repo', 'tree': 'tree'},
-                                          'run_frames': frames}), \
-                 patch('subprocess.check_output', return_value=json.dumps(scenario)), \
-                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
-                self.module['cmd_shots'](args)
-            self.assertEqual(error.exception.code, 1)
-            meta = json.loads((root / 'out/shots-meta.json').read_text())
-            self.assertEqual((meta['build'], meta['tree']), ('build', 'tree'))
-            self.assertEqual(len(meta['recipe_sha256']), 64)
-            self.assertTrue(meta['failed'])
-            self.assertEqual(len(json.loads((root / 'out/diff.json').read_text())['failed']), 1)
-            merge = argparse.Namespace(directories=[args.out], out=str(root / 'merged'), baseline=str(baseline))
-            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
-                self.module['cmd_shots_merge'](merge)
-            self.assertEqual(error.exception.code, 1)
-            self.assertEqual(len(json.loads((root / 'merged/diff.json').read_text())['failed']), 1)
+                record = shot('screen', 'current', child.sha != 'capture')
+                record['cells_sha256'] = record.pop('fingerprint')
+                (Path(child.out) / 'screen.html').write_text(child.sha)
+                rows = [] if child.sha == 'empty' else [record]
+                Path(child.out, 'frames.json').write_text(json.dumps(rows))
+                if child.sha in ('capture', 'run', 'empty'):
+                    raise SystemExit(1)
+            def build(name):
+                return {'sha': name, 'tree': 'tree-' + name}
+            options = ['--scenario', recipe, '--no-png']
+            with patch.dict(self.globals, load_build=build, run_frames=frames):
+                head, _ = self.check_shots(root / 'candidate', 'shots', 'head', *options, failed=False)
+                self.assertEqual((head['build'], head['tree']), ('head', 'tree-head'))
+                self.assertEqual(len(head['recipe_sha256']), 64)
+                for case in ('healthy', 'capture', 'legacy', 'run', 'empty'):
+                    baseline = root / case
+                    if case == 'legacy':
+                        write_shots(baseline, [shot('screen', 'old', False)])
+                    else:
+                        self.check_shots(baseline, 'shots', case, *options, failed=case != 'healthy')
+                    for command in (['shots', 'head', *options], ['shots-merge', root / 'candidate']):
+                        with self.subTest(case=case, command=command[0]):
+                            out = root / (case + '-' + command[0])
+                            meta, stderr = self.check_shots(out, *command, '--baseline', baseline,
+                                                            failed=case != 'healthy')
+                            self.assertEqual('baseline run failed' in stderr, case in ('run', 'empty'), stderr)
+                            for field in ('build', 'tree', 'recipe_sha256'):
+                                self.assertEqual(meta[field], head[field])
+                            diff = json.loads((out / 'diff.json').read_text())
+                            self.assertEqual(len(diff['failed']), int(case in ('capture', 'legacy')))
+                            self.assertEqual(len(diff['new']), int(case == 'empty'))
+                            self.assertEqual(diff['same_count'], int(case in ('healthy', 'run')))
+                            if case != 'empty':
+                                self.assertEqual((out / 'baseline/screen.html').read_text(),
+                                                 'screen' if case == 'legacy' else case)
 
     def test_run_failure_survives_merge_with_successful_or_empty_captures(self):
         scenario = json.loads(SCRIPT.with_name('frames.json').read_text())
@@ -323,39 +347,62 @@ class ShotsTest(unittest.TestCase):
                     self.assertEqual(error.exception.code, 1)
 
     def test_real_frames_failures_propagate_through_shots_and_merge(self):
-        scenario = {'sizes': ['80x24'], 'states': [{'name': 'screen', 'open': 'overview', 'steps': []}]}
-        for failure in ('capture', 'render', 'cleanup'):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+        def state(name, **options):
+            return {'name': name, 'open': 'overview', 'steps': [], **options}
+
+        for run_failure, fail_capture in (
+                (None, True), ('render', False), ('cleanup', False), ('cleanup', True),
+                ('prerequisite', True), ('disposal', False)):
+            with self.subTest(run_failure=run_failure, fail_capture=fail_capture), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 run = types.SimpleNamespace(root=root, home=root / 'home', evidence=root / 'evidence',
                                             meta={'sha': 'abc', 'sessions': {}})
-                args = argparse.Namespace(build='abc', only=None, shard=None, out=str(root / 'out'),
-                                          no_png=failure != 'render', baseline=None)
+                recipe = root / 'recipe.json'
+                screen = state('screen')
+                states = [screen, state('other')]
+                expected = [('screen', not fail_capture), ('other', True)]
+                options = [] if run_failure == 'render' else ['--no-png']
+                if run_failure == 'prerequisite':
+                    states.insert(0, state('setup'))
+                    screen['needs'] = ['setup']
+                    options += ['--only', 'screen,other']
+                elif run_failure == 'disposal':
+                    states += [state('upgrade', upgrade='current'), state('unreached')]
+                    expected.append(('upgrade', False))
+                recipe.write_text(json.dumps({'sizes': ['80x24'], 'states': states}))
                 class Terminal:
-                    def __init__(self, *_args):
-                        self.frame = types.SimpleNamespace(columns=80, lines=24)
+                    def __init__(self, _run, _state, size):
+                        self.resize(size)
+                    def resize(self, size):
+                        self.frame = types.SimpleNamespace(columns=size[0], lines=size[1])
                     def settle_shot(self, **_kwargs):
                         return self.frame
                     def close(self):
                         pass
+                def ready(_terminal, state, **_kwargs):
+                    if state['name'] == 'setup':
+                        raise RuntimeError('prerequisite failed')
                 def capture(_run, _terminal, out, state, size, reason):
-                    if failure == 'capture':
+                    if fail_capture and state['name'] == 'screen':
                         raise RuntimeError('capture failed')
-                    name = 'screen@80x24.html'
-                    (out / name).write_text('screen')
+                    name = f"{state['name']}@80x24.html"
+                    (out / name).write_text(state['name'])
                     return {'name': state['name'], 'size': '80x24', 'files': {'html': name},
                             'status': 'ok', 'ok': True, 'reason': reason, 'note': '', 'sha': 'abc'}
                 def cleanup(_):
-                    if failure == 'cleanup':
+                    if run_failure == 'cleanup':
                         raise SystemExit(1)
                 def process(command, **_kwargs):
                     if command[-1] != '--check':
-                        (Path(command[-1]).parent / 'screen@80x24.png').write_bytes(b'png')
+                        for name in ('screen', 'other'):
+                            (Path(command[-1]).parent / f'{name}@80x24.png').write_bytes(b'png')
                         return types.SimpleNamespace(returncode=1, stderr='render failed')
                     return types.SimpleNamespace(returncode=0, stderr='')
                 @contextlib.contextmanager
                 def upgrade(run, state, _build):
                     yield run, state, None
+                    if state.get('upgrade'):
+                        raise RuntimeError('upgrade disposal failed')
                 replacements = {'Run': lambda _: run, 'cmd_new': lambda _: print(root),
                     'cmd_cleanup': cleanup, 'load_build': lambda _: {'source': '/repo', 'tree': 'tree',
                                                                       'screen_library': '/test'},
@@ -363,23 +410,64 @@ class ShotsTest(unittest.TestCase):
                     'seed_cast': lambda *_a, **_k: None, 'shots_fixture_env': lambda _path: {},
                     'frame_initial_ready': lambda *_a, **_k: None,
                     'frame_drive_upgrade': lambda *_: None, 'frame_steps': lambda *_a, **_k: False,
-                    'frame_upgrade_viewport': lambda *_: None, 'frame_ready': lambda *_a, **_k: None,
-                    'frame_capture': capture, 'frame_upgrade_journey': lambda *_: None,
+                    'require_upgrade_fixture_user': lambda: None, 'upgrade_actor': lambda _: None,
+                    'frame_pause_owned_host': lambda _: None, 'frame_upgrade_viewport': lambda *_: None,
+                    'frame_ready': ready, 'frame_capture': capture, 'frame_upgrade_journey': lambda *_: None,
                     'frame_host_suspension': lambda *_: None, 'frame_finish_held_upgrade': lambda *_: None}
-                with patch.dict(self.globals, replacements), patch('subprocess.check_output', return_value=json.dumps(scenario)), \
-                     patch('subprocess.run', side_effect=process), patch('shutil.which', return_value='/test/node'), \
-                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
-                     self.assertRaises(SystemExit) as error:
-                    self.module['cmd_shots'](args)
-                self.assertEqual(error.exception.code, 1)
+                with patch.dict(self.globals, replacements), patch('subprocess.run', side_effect=process), \
+                     patch('shutil.which', return_value='/test/node'):
+                    self.check_shots(root / 'out', 'shots', 'abc', '--scenario', recipe, *options, failed=True)
                 records = json.loads((root / 'out/shots.json').read_text())
-                self.assertEqual(records[0]['ok'], failure != 'capture')
-                self.assertTrue(json.loads((root / 'out/shots-meta.json').read_text())['failed'])
-                merge = argparse.Namespace(directories=[args.out], out=str(root / 'merged'), baseline=None)
-                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
-                    self.module['cmd_shots_merge'](merge)
-                self.assertEqual(error.exception.code, 1)
-                self.assertTrue(json.loads((root / 'merged/shots-meta.json').read_text())['failed'])
+                self.assertEqual([(r['name'], r['ok']) for r in records], expected)
+                self.check_shots(root / 'merged', 'shots-merge', root / 'out', failed=True)
+
+                replacements['cmd_cleanup'] = lambda _: None
+                with patch.dict(self.globals, replacements):
+                    for previous in ('out', 'merged'):
+                        with self.subTest(previous=previous):
+                            out = root / ('selected-' + previous)
+                            baseline = root / previous
+                            _, stderr = self.check_shots(out, 'shots', 'candidate', '--scenario', recipe, '--no-png',
+                                                         '--only', 'other', '--baseline', baseline,
+                                                         failed=run_failure is not None)
+                            if run_failure is not None:
+                                self.assertIn(f'baseline run failed: {baseline.resolve()}', stderr)
+                            else:
+                                self.assertNotIn('baseline run failed', stderr)
+                            diff = json.loads((out / 'diff.json').read_text())
+                            self.assertEqual(diff['failed'], [])
+                            self.assertEqual([r['name'] for r in diff['changed']], ['other'])
+
+    def test_selection_distinguishes_failed_shards_and_legacy_capture_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recipe = root / 'recipe.json'
+            recipe.write_text(json.dumps({'sizes': ['80x24'], 'states': [
+                {'name': name, 'open': 'overview', 'steps': []} for name in ('one', 'two')]}))
+            def frames(child):
+                Path(child.out, 'frames.json').write_text(json.dumps([
+                    dict(name=name, size='80x24', ok=True, reason=None, files={}) for name in child.only.split(',')]))
+            command = ['shots', 'head', '--scenario', recipe, '--no-png']
+            with patch.dict(self.globals, load_build=lambda _: {'tree': 'head'}, run_frames=frames):
+                one, two = root / 'one', root / 'two'
+                write_shots(one, [shot('one', 'a')])
+                write_shots(two, [shot('two', 'b', False)])
+                (two / 'shots-meta.json').write_text(json.dumps({'failed': True}))
+                compared = root / 'compared'
+                self.check_shots(compared, *command, '--baseline', two, failed=True)
+                for failed in (False, True):
+                    (one / 'shots-meta.json').write_text(json.dumps({'failed': failed}))
+                    merged = root / f'merged-{failed}'
+                    self.check_shots(merged, 'shots-merge', one, two, failed=True)
+                    for scope, value in (('--only', 'one'), ('--shard', '1/2')):
+                        with self.subTest(failed=failed, scope=scope):
+                            self.check_shots(root / f'{scope}-{failed}', *command, '--baseline', merged,
+                                             scope, value, failed=failed)
+                for baseline in (two, compared):
+                    for name in ('one', 'two'):
+                        with self.subTest(baseline=baseline.name, name=name):
+                            self.check_shots(root / f'{baseline.name}-{name}', *command, '--baseline', baseline,
+                                             '--only', name, failed=name == 'two')
 
     def test_merge_validates_all_statuses_before_creating_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -389,7 +477,9 @@ class ShotsTest(unittest.TestCase):
             write_shots(b, [])
             (a / 'shots-meta.json').write_text(json.dumps({'failed': True}))
             args = argparse.Namespace(directories=[str(a), str(b)], out=str(root / 'out'), baseline=None)
-            for invalid in ({'failed': 'false'}, {}, {'failed': False, 'extra': 1}):
+            for invalid in ({'failed': 'false'}, {}, {'failed': False, 'extra': 1},
+                            {'failed': True, 'run_failed': 'false'}, {'failed': False, 'run_failed': True},
+                            {'failed': True, 'baseline_failures': 'bad'}, {'failed': True, 'baseline_failures': [1]}):
                 with self.subTest(invalid=invalid):
                     (b / 'shots-meta.json').write_text(json.dumps(invalid))
                     with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
