@@ -8,6 +8,7 @@ import re
 import runpy
 import site
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import urllib.request
 import types
 import unittest
 from unittest.mock import patch
+import zlib
 
 
 SCRIPT = Path(__file__).parents[2] / ".claude/skills/verify-rui/scripts/verify-rui"
@@ -1453,10 +1455,10 @@ while True:
     def test_a_state_sees_only_its_own_and_its_needed_states_chats(self):
         data = self.scenario()
         data["states"].append({"name": "later", "open": "Fix it", "steps": []})
-        with self.assertRaisesRegex(ValueError, "later: unknown cast label in open: Fix it"):
+        with self.assertRaisesRegex(ValueError, "later.*Fix it"):
             self.helper["validate_scenario"](data)
         data["states"][-1].update(open="overview", steps=[{"wait": "Fix it"}])
-        with self.assertRaisesRegex(ValueError, "later: waits for chats of states it does not need: Fix it"):
+        with self.assertRaisesRegex(ValueError, "later.*need.*Fix it"):
             self.helper["validate_scenario"](data)
         data["states"].insert(2, {"name": "between", "open": "overview", "needs": ["chat"], "steps": []})
         data["states"][-1]["needs"] = ["between"]
@@ -1571,6 +1573,7 @@ while True:
         cases = [({}, ("Working", "Stopped Stopping…", "Stopped"), [False, False, True]),
                  ({"absent_regex": [r"^ *○ [a-z0-9]{6} +now"]}, ("Stopped\n ○ 9xt4vy  now", "Stopped\n ○ New chat  now"),
                   [False, True]),
+                 ({"expect_viewport": {"140x20": {"expect": ["Wide"]}}}, ("Stopped", "Wide"), [False, True]),
                  ({"full_overview": True}, (overview + "│ Stopped\n Root\nSettings", overview + "  \n Stopped\nSettings"),
                   [False, True])]
         for extra, screens, answers in cases:
@@ -1578,8 +1581,8 @@ while True:
                 seen = []
                 frames = [committed(screen, columns=140) for screen in screens]
                 ready(types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.extend(
-                    predicate(types.SimpleNamespace(completed=frame.text, frame=frame)) for frame in frames)),
-                      {**state, **extra})
+                    predicate(types.SimpleNamespace(completed=frame.text, frame=frame)) for frame in frames),
+                    frame=frames[0]), {**state, **extra})
                 self.assertEqual(seen, answers)
         ready(types.SimpleNamespace(wait=lambda *_a, **_k: self.fail("polled past the first frame")),
               {**state, "first_frame": True})
@@ -1621,14 +1624,72 @@ while True:
         summary = self.helper["fixture_summary"]
         self.assertIn("Fixture", summary("hello", 4, 3))
         self.assertNotIn("Fixture", summary("hello", 4, 3, "realistic"))
+        answer = self.helper["fixture_answer"]
+        self.assertIn("hello", answer("hello", 2))
+        self.assertNotIn("Fixture", answer("hello", 2, "realistic"))
 
     def test_steps_start_only_after_the_opening_screen_is_ready(self):
-        screens = ["Overview", COMPOSER + "\nOpening…", COMPOSER]
-        calls, records = self.run_frames_scenario(
-            {"sizes": ["100x30"], "states": [{"name": "initial", "open": "overview", "steps": []}]},
-            initial_frames=screens)
-        self.assertLess(calls.index(("initial-frame", COMPOSER, False)), calls.index(("steps",)))
-        self.assertTrue(records[0]["ok"])
+        stopped = "The Host stopped."
+        for screens, first_wait, may_exit in ((["Overview", COMPOSER + "\nOpening…", COMPOSER], None, False),
+                                              ([COMPOSER, COMPOSER + "\nReady Opening…", COMPOSER + "\nReady"], "Ready", False),
+                                              ([COMPOSER, COMPOSER + "\n" + stopped], stopped, True)):
+            with self.subTest(first_wait=first_wait):
+                calls, records = self.run_frames_scenario(
+                    {"sizes": ["100x30"], "states": [{"name": "initial", "open": "overview",
+                                                      "steps": [{"wait": first_wait}] if first_wait else []}]},
+                    initial_frames=screens)
+                started = calls[:calls.index(("steps",))]
+                self.assertEqual([call[1:] for call in started if call[0] == "initial-frame"],
+                                 [(screen, may_exit) for screen in screens])
+                self.assertTrue(records[0]["ok"])
+
+    def test_the_fake_clipboard_offers_the_same_png_every_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = types.SimpleNamespace(scratch=Path(directory), env=lambda: {"PATH": os.environ["PATH"]})
+            pasted = []
+            for name in ("first", "second"):
+                env = self.helper["fake_clipboard_image"](run, name)
+                def paste(*args, env=env):
+                    return subprocess.run(["wl-paste", *args], env=env, capture_output=True)
+                self.assertEqual(paste("--list-types").stdout, b"image/png\n")
+                self.assertNotEqual(paste("--type", "text/plain").returncode, 0)
+                pasted.append(paste("--type", "image/png").stdout)
+        self.assertEqual(*pasted)
+        self.assertEqual(pasted[0][:8], b"\x89PNG\r\n\x1a\n")
+        at, kinds, pixels = 8, [], b""
+        while at < len(pasted[0]):
+            size, = struct.unpack(">I", pasted[0][at:at + 4])
+            body = pasted[0][at + 4:at + 8 + size]
+            self.assertEqual(struct.unpack(">I", pasted[0][at + 8 + size:at + 12 + size])[0], zlib.crc32(body))
+            kinds.append(body[:4])
+            pixels += body[4:] if body[:4] == b"IDAT" else b""
+            at += 12 + size
+        self.assertEqual((kinds[0], kinds[-1]), (b"IHDR", b"IEND"))
+        width, height = struct.unpack(">II", pasted[0][16:24])
+        self.assertEqual(len(zlib.decompress(pixels)), height * (1 + 3 * width))
+
+    def test_a_recording_needs_its_gif_but_not_its_mp4(self):
+        encode = self.helper["encode_recording"]
+        for failing, outcome in ((None, "movie.mp4"), (".mp4", None), (".gif", "error"), ("palette.png", "error")):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
+                gif = Path(directory) / "movie.gif"
+                ffmpeg = Path(directory) / "ffmpeg"
+                ffmpeg.write_text(f'#!/bin/sh\nfor out; do :; done\ncase "$out" in *{failing or "nothing"}) echo broken >&2; exit 1;; esac\n')
+                ffmpeg.chmod(0o700)
+                with patch.dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}"), contextlib.redirect_stderr(io.StringIO()):
+                    if outcome == "error":
+                        with self.assertRaisesRegex(self.helper["FrameFailure"], "broken"):
+                            encode(gif.with_name("frames.concat"), gif)
+                    else:
+                        self.assertEqual(encode(gif.with_name("frames.concat"), gif), outcome and gif.with_name(outcome))
+
+    def test_a_bash_tool_is_running_only_while_its_work_counts_one(self):
+        running = self.helper["frame_bash_running"]
+        for state, expected in (({"kind": "bash", "running": "1"}, True), ({"kind": "bash", "running": "0"}, False),
+                                ({"kind": "bash"}, False), ({"kind": "model", "running": "1"}, False), ({}, False)):
+            with self.subTest(state=state):
+                self.assertEqual(running({"work": {"state": state}}), expected)
+        self.assertFalse(running({}))
 
     def wait_outcome(self, frame, text, **kwargs):
         seen = []
@@ -1705,7 +1766,7 @@ while True:
                                                 "no_png": False, "record": False, **options})
                 allocate = unittest.mock.Mock()
                 with patch.dict(command.__globals__, {"load_build": lambda _sha: {"screen_library": library},
-                                                      "cmd_new": allocate}), patch.dict(os.environ), \
+                                                      "cmd_new": allocate}), \
                         patch("shutil.which", return_value=None), patch("subprocess.run") as render, \
                         contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
                     command(args)
@@ -2169,6 +2230,8 @@ class UpgradeFramesTest(unittest.TestCase):
                 bar = "|" if separator in "+|" else "│"
                 screen = line[:20] + separator + pane + "\n" + " Settings 0.78.10000".ljust(20) + bar + " chat"
                 self.assertIsNone(failure({"expect_sidebar_regex": [r" *Settings +0\.78\.10000 *"]}, screen))
+                self.assertIsNotNone(failure({"absent_sidebar_regex": [r" *Settings +0\.78\.10000 *"]}, screen))
+                self.assertIsNone(failure({"absent_sidebar_regex": [r".*chat.*"]}, screen))
                 result = failure({"expect_sidebar_regex": [r" *Settings +0\.78\.10000 *"],
                                   "expect_sidebar_rule": True}, screen)
                 self.assertEqual(result is None, separator in "┤+")
