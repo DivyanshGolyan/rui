@@ -3465,6 +3465,52 @@ test "openai-chat-completions/1 preserves exact calls, text, usage and metadata 
     }
 }
 
+test "openai-chat-completions/1 interleaved calls keep missing arguments empty only on the call cut short" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = ChatCalls;
+    const missing = comptime chatChunk("{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"g\"}}]}", "null");
+    const explicit = comptime chatChunk("{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]}", "null");
+    const length = comptime chatChunk("{}", "\"length\"") ++ "data: [DONE]\n\n";
+    const stop = comptime chatChunk("{}", "\"stop\"") ++ "data: [DONE]\n\n";
+    const third = comptime chatChunk("{\"tool_calls\":[{\"index\":2,\"id\":\"c\",\"function\":{\"name\":\"h\"}}]}", "null");
+    inline for (.{ length, stop, c.end, third ++ length, c.text ++ length }) |tail| {
+        inline for (.{ missing, explicit }) |second| {
+            const ordered = try validateTestingWire(&tmp, chat_codec, c.a ++ c.left ++ second ++ tail, 65536, .assistant_response);
+            const interleaved = try validateTestingWire(&tmp, chat_codec, c.a ++ second ++ c.left ++ tail, 65536, .assistant_response);
+            try std.testing.expectEqual(ordered.output.ending, interleaved.output.ending);
+            try std.testing.expectEqualStrings(ordered.items(), interleaved.items());
+        }
+    }
+}
+
+test "openai-chat-completions/1 interleaved calls preserve provider failures and their location" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = ChatCalls;
+    const ordered = c.a ++ c.left ++ c.b ++ c.right;
+    const interleaved = c.a ++ c.b ++ c.left ++ c.right;
+    const busy = "data: {\"error\":{\"message\":\"busy\",\"type\":\"server_error\",\"code\":null}}\n\n";
+    const overflow = "data: {\"error\":{\"message\":\"Too long.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}\n\n";
+    const quota = "data: {\"error\":{\"message\":\"Quota.\",\"type\":\"invalid_request_error\",\"code\":\"insufficient_quota\"}}\n\n";
+    inline for (.{ busy, overflow, quota }, .{ error.TemporaryProviderFailure, error.ContextOverflow, error.PermanentProviderFailure }) |failure, reason| {
+        try std.testing.expectError(reason, validateTestingWire(&tmp, chat_codec, ordered ++ failure, 65536, .assistant_response));
+        const expected = testing_interpretation.rejected;
+        const provider = testingProviderFailure().*;
+        try std.testing.expectError(reason, validateTestingWire(&tmp, chat_codec, interleaved ++ failure, 65536, .assistant_response));
+        const actual = testing_interpretation.rejected;
+        try std.testing.expectEqual(expected.kind, actual.kind);
+        try std.testing.expectEqualStrings(expected.code, actual.code);
+        try std.testing.expectEqual(expected.location, actual.location);
+        try std.testing.expectEqual(interleaved.len + "data: ".len, actual.location.byte_offset);
+        try std.testing.expectEqual(provider.refusal, testingProviderFailure().refusal);
+        var buffer: [outcome_code.max_report_bytes]u8 = undefined;
+        try expectReport(provider.report.joined(&buffer), &testingProviderFailure().report);
+    }
+    try std.testing.expectError(error.InvalidProviderIndex, validateTestingWire(&tmp, chat_codec, interleaved, 65536, .assistant_response));
+    try std.testing.expectError(error.InvalidProviderIndex, validateTestingWire(&tmp, chat_codec, c.b ++ c.a ++ busy, 65536, .assistant_response));
+}
+
 test "openai-chat-completions/1 rejects ambiguous identities, gap fills and returns across boundaries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
