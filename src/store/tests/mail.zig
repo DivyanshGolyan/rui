@@ -43,14 +43,17 @@ fn owed(pair: protocol.Pair) mail.Letter {
 
 const Send = struct {
     pub const Guards = error{CorruptStore};
+    pub const Ordinary = error{SendUndone};
     letters: []const mail.Letter,
+    undone: bool = false,
     posts: mail.Posts = .{},
     sent: [protocol.page]protocol.Address = undefined,
 
-    pub fn step(self: *Send, writer: anytype, _: u32) !fixtures.TestingAsk {
+    pub fn step(self: *Send, writer: anytype, ran: u32) !fixtures.TestingAsk {
+        if (ran != 0) return error.SendUndone;
         for (self.letters, 0..) |item, i| self.sent[i] = try self.posts.add(writer, item);
         self.posts.post(writer);
-        return .commit;
+        return if (self.undone) .round else .commit;
     }
 };
 
@@ -338,6 +341,46 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
             try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try testing.drainNoticedMail(&storage);
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
+        }
+    }.run);
+}
+
+test "Session mail loop stays idle after an access undoes its own writes, and wakes for the next post" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const lane = storage.testingLane();
+            var wake: @import("../../DispatchWake.zig") = .{};
+            var unit: Independent.Unit = .{ .lane = lane };
+            unit.attach(wake.sender());
+            var loop: mail_round.MailLoop = undefined;
+            loop.init(&storage, lane, .{}, Independent.files);
+            defer {
+                unit.stop();
+                std.debug.assert(loop.drain());
+                unit.detach();
+            }
+            while (try Independent.driveHome(&loop, &unit)) {}
+            const letters = [_]mail.Letter{letter(.{ .from = sender, .to = vacant }, .event)};
+            const before = lane.engineOf().totalChanges();
+            var send: Send = .{ .letters = &letters, .undone = true };
+            const batch = &storage.queue().batch;
+            batch.start(lane);
+            try std.testing.expectError(error.SendUndone, transition.apply(lane, fixtures.TestingScript(Send), &send, .{}));
+            try std.testing.expect(batch.finish(lane, false));
+            try std.testing.expect(lane.engineOf().totalChanges() > before);
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try std.testing.expect(!try Independent.driveHome(&loop, &unit));
+            batch.start(lane);
+            _ = try post(lane, &letters);
+            try std.testing.expect(batch.finish(lane, false));
+            while (try Independent.driveHome(&loop, &unit)) {}
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
         }
     }.run);
