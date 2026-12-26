@@ -7,6 +7,7 @@ pub const Cli = struct {
     group: enum { binding, settings } = .settings,
     on_start: bool = true,
 };
+pub const loaded_tools_label = "rui/core/configure/loaded-tools/v1";
 pub const Entry = struct {
     field: []const u8,
     spec: []const u8,
@@ -16,7 +17,7 @@ pub const Entry = struct {
     create: Create = .optional,
     changeable: bool = true,
     cli: ?Cli,
-    digest: enum { always, unless_omitted } = .always,
+    digest: union(enum) { always, tagged: []const u8, v1_content: []const u8 } = .always,
     column: []const u8,
     beside: bool = false,
     revision_tag: ?u8,
@@ -28,16 +29,16 @@ pub const entries = [_]Entry{
     .{ .field = "model", .spec = "model", .kind = .{ .text = 256 }, .create = .must_value, .changeable = true, .cli = .{ .name = "model", .group = .binding }, .column = "model", .revision_tag = 1 },
     .{ .field = "instructions", .spec = "instructions", .kind = .content, .cli = .{ .name = "instructions", .on_start = false }, .column = "instructions_content_id", .revision_tag = 2 },
     .{ .field = "tools", .spec = "tools", .kind = .tools, .cli = .{ .name = "tools" }, .column = "tool_set_id", .revision_tag = 3 },
-    .{ .field = "loaded_tools", .spec = "loadedTools", .kind = .tools, .cli = .{ .name = "loaded-tools" }, .digest = .unless_omitted, .column = "loaded_tool_set_id", .revision_tag = 4 },
+    .{ .field = "loaded_tools", .spec = "loadedTools", .kind = .tools, .cli = .{ .name = "loaded-tools" }, .digest = .{ .tagged = loaded_tools_label }, .column = "loaded_tool_set_id", .revision_tag = 4 },
     .{ .field = "permission_mode", .spec = "permissionMode", .kind = .{ .choice = 16 }, .cli = .{ .name = "permission-mode" }, .column = "permission_mode", .revision_tag = 5 },
     .{ .field = "output_schema", .spec = "outputSchema", .kind = .content, .json_object = true, .nullable = true, .cli = .{ .name = "output-schema", .on_start = false }, .column = "output_schema_content_id", .revision_tag = 6 },
     .{ .field = "compaction_trigger", .spec = "compactAt", .kind = .decimal_policy, .nullable = true, .cli = .{ .name = "compaction-trigger" }, .column = "compaction_trigger", .revision_tag = 7 },
     .{ .field = "output_reservation", .spec = "outputReservation", .kind = .decimal_policy, .nullable = true, .cli = .{ .name = "output-reservation" }, .column = "output_reservation", .revision_tag = 8 },
     .{ .field = "reasoning_effort", .spec = "effort", .kind = .{ .choice = 16 }, .nullable = true, .cli = .{ .name = "reasoning-effort" }, .column = "reasoning_effort", .revision_tag = 9 },
     .{ .field = "label", .spec = "label", .kind = .{ .text = 100 }, .nullable = true, .cli = .{ .name = "label" }, .column = "label", .revision_tag = 10 },
-    .{ .field = "app_tools", .spec = "appTools", .kind = .app_tools, .nullable = true, .cli = null, .digest = .unless_omitted, .column = "app_tool_set_id", .revision_tag = 12 },
-    .{ .field = "compaction_instructions", .spec = "compactionInstructions", .kind = .content, .nullable = true, .cli = .{ .name = "compaction-instructions", .on_start = false }, .digest = .unless_omitted, .column = "compaction_instructions_content_id", .beside = true, .revision_tag = 13 },
-    .{ .field = "metadata", .spec = "metadata", .kind = .content, .json_object = true, .nullable = true, .cli = null, .digest = .unless_omitted, .column = "metadata_content_id", .beside = true, .revision_tag = 14 },
+    .{ .field = "app_tools", .spec = "appTools", .kind = .app_tools, .nullable = true, .cli = null, .digest = .{ .v1_content = "rui/core/configure/app-tools/v1" }, .column = "app_tool_set_id", .revision_tag = 12 },
+    .{ .field = "compaction_instructions", .spec = "compactionInstructions", .kind = .content, .nullable = true, .cli = .{ .name = "compaction-instructions", .on_start = false }, .digest = .{ .v1_content = "rui/core/configure/compaction-instructions/v1" }, .column = "compaction_instructions_content_id", .beside = true, .revision_tag = 13 },
+    .{ .field = "metadata", .spec = "metadata", .kind = .content, .json_object = true, .nullable = true, .cli = null, .digest = .{ .v1_content = "rui/core/configure/metadata/v1" }, .column = "metadata_content_id", .beside = true, .revision_tag = 14 },
 };
 
 pub fn cliName(comptime field: []const u8) []const u8 {
@@ -48,7 +49,7 @@ pub fn cliName(comptime field: []const u8) []const u8 {
 }
 
 pub const relations = [_]Entry{
-    .{ .field = "parent", .spec = "parent", .kind = .{ .text = 6 }, .changeable = false, .cli = null, .digest = .unless_omitted, .column = "parent_ref", .revision_tag = null },
+    .{ .field = "parent", .spec = "parent", .kind = .{ .text = 6 }, .changeable = false, .cli = null, .digest = .{ .tagged = "rui/core/configure/parent/v1" }, .column = "parent_ref", .revision_tag = null },
 };
 pub const spec_entries = entries ++ relations;
 

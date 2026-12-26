@@ -306,24 +306,27 @@ fn configureDigest(session: []const u8, configuration: anytype, require_model: b
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hashField(&hash, "rui/core/configure/v1");
     hashField(&hash, session);
+    var complete_v1_content = true;
     inline for (session_settings.entries) |entry| {
-        const name = entry.field;
-        if (comptime entry.digest == .always) hashSetting(&hash, entry, &@field(configuration, name));
-    }
-    hash.update(&.{@intFromBool(require_model)});
-    inline for (session_settings.entries) |entry| {
-        if (comptime entry.digest == .unless_omitted) {
-            const name = entry.field;
-            const field = &@field(configuration, name);
-            if (field.state != .omitted) {
-                hashField(&hash, "rui/core/configure/loaded-tools/v1");
-                hashSetting(&hash, entry, field);
-            }
+        const field = &@field(configuration, entry.field);
+        switch (entry.digest) {
+            .always => hashSetting(&hash, entry, field),
+            .v1_content => complete_v1_content = complete_v1_content and field.state != .omitted,
+            .tagged => {},
         }
     }
-    if (configuration.parent.state != .omitted) {
-        hashField(&hash, "rui/core/configure/parent/v1");
-        hashOptional(&hash, &configuration.parent);
+    hash.update(&.{@intFromBool(require_model)});
+    inline for (session_settings.spec_entries) |entry| {
+        const label: []const u8 = switch (entry.digest) {
+            .always => continue,
+            .tagged => |label| label,
+            .v1_content => |label| if (complete_v1_content) session_settings.loaded_tools_label else label,
+        };
+        const field = &@field(configuration, entry.field);
+        if (field.state != .omitted) {
+            hashField(&hash, label);
+            hashSetting(&hash, entry, field);
+        }
     }
     if (configuration.preferences) |preferences| {
         hashField(&hash, "rui/core/configure/preferences/v1");

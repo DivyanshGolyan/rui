@@ -109,6 +109,11 @@ The entry’s `position` and `ordinal` identify the Activity row that `readConte
 The random keys create a fresh Session and Message each time this example runs.
 For an application retrying the same logical write, retain and reuse that write's idempotency key instead.
 
+Older Hosts recorded `appTools`, `compactionInstructions` and `metadata` in order without distinct field labels.
+If a saved configuration included just one or two of them, even a retry with the same values or clears can return `idempotency_key_conflict` after an upgrade.
+The old record cannot reliably identify which fields were present. Configurations with all three or none keep their original identities.
+This also applies to initial Messages and preset requests. Check the original key with `POST /v1/observe-command` before issuing new work.
+
 ## Connect your application's tools and storage
 
 Supply a SQLite directory as `store.sqlite.dir`, as above, or a MySQL URL source as `store.mysql.url` with the [required schema](../clients/ts/README.md#install).
