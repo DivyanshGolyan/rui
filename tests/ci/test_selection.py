@@ -1506,9 +1506,8 @@ class SelectionTest(unittest.TestCase):
         self.assertNotIn("check", targets)
 
     def test_each_fixture_input_alone_selects_its_target(self):
-        compiled = tree_graph().compiled
         for target, (scripts, executables, owners) in FIXTURES.items():
-            for path in (*scripts, *executables, *(path for path in named_paths(owners) if path in compiled)):
+            for path in (*scripts, *executables, *named_paths(owners)):
                 with self.subTest(target=target, path=path):
                     result = select([path], "review", AVAILABLE)
                     self.assertTrue(covers(target, set(result["targets"])), (path, target, result["targets"]))
