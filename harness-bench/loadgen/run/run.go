@@ -138,7 +138,7 @@ func newDriver(planDir, harness, out, workDir string, cpus int, stdout, stderr i
 		cpus:    cpus,
 		stdout:  stdout,
 		stderr:  stderr,
-		url:     fmt.Sprintf("%s:%d%s", origin, ln.Addr().(*net.TCPAddr).Port, prof.Route),
+		url:     fmt.Sprintf("%s:%d%s", origin, ln.Addr().(*net.TCPAddr).Port, prof.Route.RequestURI()),
 		caFile:  caFile,
 		events:  make(chan any, 256),
 		stop:    make(chan struct{}),

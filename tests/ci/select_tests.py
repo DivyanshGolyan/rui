@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 import build_files
 import fixture_reach
+import trusted_main
 from import_architecture import production_imports, scoped_imports, zig_tokens
 from platform_boundary import mac_path
 from strict_paths import strict
@@ -277,12 +278,12 @@ class Graph:
         return reached
 
     def targets(self, path):
-        if not (path in self.production or path in self.python
+        owned = {target for target, owners in self.owners.items() if path in owners}
+        if not (owned or path in self.production or path in self.python
                 or any(path in edges for graph in (self.every, self.python) for edges in graph.values())):
             return None
-        return ({target for target, reached in self.reached.items() if path in reached}
-                | {target for target, driven in self.driven.items()
-                   if path in driven and (path not in self.cores or path in self.owners[target])})
+        return (owned | {target for target, reached in self.reached.items() if path in reached}
+                | {target for target, driven in self.driven.items() if path in driven and path not in self.cores})
 
 
 @cache
@@ -1220,9 +1221,10 @@ def changed_paths(base, head):
 
 
 def revision_text(commit, path):
-    shown = subprocess.run(["git", "show", f"{commit}:{path}"], capture_output=True, text=True,
-                           encoding="utf-8", errors="surrogateescape")
-    return shown.stdout if shown.returncode == 0 else None
+    data = trusted_main.blob(".", commit, path)
+    if data is None:
+        return None
+    return data.decode("utf-8", "surrogateescape").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def calls_engine_fixture(source):

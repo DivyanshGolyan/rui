@@ -41,7 +41,7 @@ const CommitCounter = struct {
     }
 };
 
-test "Session list pages accepted creation order with exact workspace and fixed high water" {
+test "Session list pages accepted creation order with exact workspace, newest first" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -93,7 +93,7 @@ test "Session list pages accepted creation order with exact workspace and fixed 
                 }
             }
             var request = protocol.ListSessions{};
-            try std.testing.expectError(error.InvalidCursor, storage.readSessionList(&.{ .after = 2, .ceiling = 1 }, @as(*TestingListReply, undefined), @as(*session_list_read_domain.Scratch, undefined)));
+            try std.testing.expectError(error.InvalidCursor, storage.readSessionList(&.{ .before = std.math.maxInt(i64) + 1 }, @as(*TestingListReply, undefined), @as(*session_list_read_domain.Scratch, undefined)));
             request.workspace = .{};
             try request.workspace.?.set(workspace);
             const first = try testingSessionList(&storage, &tmp, request, &used, 2);
@@ -102,15 +102,14 @@ test "Session list pages accepted creation order with exact workspace and fixed 
             defer parsed.deinit();
             const sessions = parsed.value.object.get("sessions").?.array.items;
             try std.testing.expectEqual(@as(usize, 8), sessions.len);
-            const expected = [_][]const u8{ ids[0].slice(), ids[1].slice(), ids[2].slice(), ids[4].slice(), ids[5].slice(), ids[6].slice(), ids[7].slice(), ids[8].slice() };
+            const expected = [_][]const u8{ ids[9].slice(), ids[8].slice(), ids[7].slice(), ids[6].slice(), ids[5].slice(), ids[4].slice(), ids[2].slice(), ids[1].slice() };
             for (sessions, expected) |item, name| {
                 try std.testing.expectEqualStrings(name, item.object.get("reference").?.string);
                 try std.testing.expectEqualStrings(workspace, item.object.get("workspace").?.string);
                 try std.testing.expectEqualStrings("model\nwith-control", item.object.get("model").?.string);
             }
             const next = parsed.value.object.get("next").?.object;
-            request.after = try std.fmt.parseInt(u64, next.get("after").?.string, 10);
-            request.ceiling = try std.fmt.parseInt(u64, next.get("ceiling").?.string, 10);
+            request.before = try std.fmt.parseInt(u64, next.get("before").?.string, 10);
             try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
             var later = try completeConfiguration("list-later", "", workspace, "different");
             try std.testing.expect(try storage.configure(&later, .{}) == .accepted);
@@ -118,7 +117,7 @@ test "Session list pages accepted creation order with exact workspace and fixed 
             defer std.testing.allocator.free(second);
             var final = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, second, .{});
             defer final.deinit();
-            try std.testing.expectEqualStrings(ids[9].slice(), final.value.object.get("sessions").?.array.items[0].object.get("reference").?.string);
+            try std.testing.expectEqualStrings(ids[0].slice(), final.value.object.get("sessions").?.array.items[0].object.get("reference").?.string);
             try std.testing.expectEqual(@as(usize, 1), final.value.object.get("sessions").?.array.items.len);
             try std.testing.expect(final.value.object.get("next").? == .null);
             try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
@@ -318,6 +317,64 @@ test "a lane publishing a retry crossing proves it for line subscribers with no 
     }.run);
 }
 
+test "a Session at the highest creation sequence starts every full walk" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const older = try configureTestSession(&storage, "highest-older");
+            const highest = try configureTestSession(&storage, "highest");
+            try store_testing.exec(&storage, "UPDATE session SET created_seq=9223372036854775807 WHERE session_ref=?1", .{highest.slice()});
+            var workspace: protocol.ListSessions = .{ .workspace = .{} };
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            try workspace.workspace.?.set(try store_testing.canonicalCwd(std.testing.io, &workspace_buffer));
+            for ([_]protocol.ListSessions{ .{}, workspace }) |scope| {
+                var request = scope;
+                const all = try TestingListing.read(&storage, &tmp, request);
+                try all.expectReferences(&.{ highest.slice()[0..protocol.session_id_bytes].*, older.slice()[0..protocol.session_id_bytes].* });
+                request.before = std.math.maxInt(i64);
+                const below = try TestingListing.read(&storage, &tmp, request);
+                try below.expectReferences(&.{older.slice()[0..protocol.session_id_bytes].*});
+            }
+        }
+    }.run);
+}
+
+test "a full walk lists newest first and leaves a Session created during it to the first page's since token" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var newest_first: [2 * protocol.session_list_page_size + 3]change_ring.Id = undefined;
+            for (0..newest_first.len) |index| {
+                var key: [32]u8 = undefined;
+                const session = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "walk-newest-{d}", .{index}));
+                newest_first[newest_first.len - 1 - index] = session.slice()[0..protocol.session_id_bytes].*;
+            }
+            const first = try TestingListing.read(&storage, &tmp, .{});
+            try first.expectReferences(newest_first[0..protocol.session_list_page_size]);
+            const late = try configureTestSession(&storage, "walk-newest-late");
+            var page = first;
+            var seen: usize = page.count;
+            while (page.next) |next| {
+                page = try TestingListing.read(&storage, &tmp, next);
+                try page.expectReferences(newest_first[seen..][0..@min(protocol.session_list_page_size, newest_first.len - seen)]);
+                seen += page.count;
+            }
+            try std.testing.expectEqual(newest_first.len, seen);
+            const changed = try TestingListing.read(&storage, &tmp, .{ .since = first.since });
+            try std.testing.expectEqual(protocol.ListDelta.changed, changed.delta);
+            try changed.expectReferences(&.{late.slice()[0..protocol.session_id_bytes].*});
+        }
+    }.run);
+}
+
 test "a since listing answers only the Sessions changed since its token, or everything" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -409,7 +466,7 @@ test "a since listing answers only the Sessions changed since its token, or ever
                 const restarted = try TestingListing.read(&storage, &tmp, request);
                 try std.testing.expectEqual(protocol.ListDelta.full, restarted.delta);
                 try std.testing.expectEqual(@as(usize, 8), restarted.count);
-                try std.testing.expect(restarted.next.?.since == null and restarted.next.?.after != 0);
+                try std.testing.expect(restarted.next.?.since == null and restarted.next.?.before != 0);
                 try std.testing.expectEqual(storage.commit_generation.load(.acquire), restarted.since.generation);
             }
             _ = try Change.configure(&storage, &commands, &ids[0], workspace);
@@ -479,7 +536,7 @@ test "Session list capture and cursor storage stay page bounded as dormant Sessi
                     defer parsed.deinit();
                     const page = parsed.value.object;
                     try std.testing.expectEqual(@as(usize, protocol.session_list_page_size), page.get("sessions").?.array.items.len);
-                    var variable_bytes = page.get("since").?.string.len + page.get("next").?.object.get("ceiling").?.string.len;
+                    var variable_bytes = page.get("since").?.string.len + page.get("next").?.object.get("before").?.string.len;
                     for (page.get("sessions").?.array.items) |row| variable_bytes += row.object.get("read_version").?.string.len;
                     const fixed_bytes = bytes.len - variable_bytes;
                     if (i == 99) first_fixed_length = fixed_bytes else try std.testing.expectEqual(first_fixed_length, fixed_bytes);
@@ -876,12 +933,11 @@ test "a list page takes two rounds however many descendants its roots have" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const root = try configureTestSession(&storage, "descendant-rounds-root");
             var name: [48]u8 = undefined;
-            for (0..count) |index| {
-                const child = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "descendant-rounds-{d}", .{index}));
-                try link(&storage, linked, root.slice(), child.slice());
-            }
+            var members: [40]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            for (members[0..count], 0..) |*child, index| child.* = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "descendant-rounds-{d}", .{index}));
+            const root = try configureTestSession(&storage, "descendant-rounds-root");
+            for (members[0..count]) |*child| try link(&storage, linked, root.slice(), child.slice());
             return readListRoundsForTesting(&storage, &tmp, 0, &.{root.slice()}, &.{if (linked) count else 0});
         }
 
@@ -891,11 +947,12 @@ test "a list page takes two rounds however many descendants its roots have" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            var name: [48]u8 = undefined;
+            var members: [40]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            for (members[0..depth], 0..) |*child, index| child.* = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "descendant-chain-{d}", .{index}));
             const root = try configureTestSession(&storage, "descendant-chain-root");
             var creator = root;
-            var name: [48]u8 = undefined;
-            for (0..depth) |index| {
-                const child = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "descendant-chain-{d}", .{index}));
+            for (members[0..depth]) |child| {
                 try link(&storage, linked, creator.slice(), child.slice());
                 creator = child;
             }
@@ -908,13 +965,12 @@ test "a list page takes two rounds however many descendants its roots have" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            var name: [48]u8 = undefined;
+            var members: [40]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            for (members[0 .. count * 2], 0..) |*child, index| child.* = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "descendant-two-{d}", .{index}));
             const left = try configureTestSession(&storage, "descendant-two-left");
             const right = try configureTestSession(&storage, "descendant-two-right");
-            var name: [48]u8 = undefined;
-            for (0..count * 2) |index| {
-                const child = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "descendant-two-{d}", .{index}));
-                try link(&storage, linked, if (index % 2 == 0) left.slice() else right.slice(), child.slice());
-            }
+            for (members[0 .. count * 2], 0..) |*child, index| try link(&storage, linked, if (index % 2 == 0) left.slice() else right.slice(), child.slice());
             const expected: u64 = if (linked) count else 0;
             return readListRoundsForTesting(&storage, &tmp, 0, &.{ left.slice(), right.slice() }, &.{ expected, expected });
         }
@@ -968,9 +1024,9 @@ test "SL-9: a list page matches each row's work and settings to its own Session,
 
         fn expectPage(storage: *Store, tmp: *std.testing.TmpDir, refs: *const [page]change_ring.Id, shown: []const usize) !void {
             for (refs, 0..) |*ref, index| try store_testing.exec(storage, "UPDATE session SET created_seq=?1 WHERE session_ref=?2", .{ @as(u64, 3000 + index), ref });
-            for (shown, 0..) |index, at| try store_testing.exec(storage, "UPDATE session SET created_seq=?1 WHERE session_ref=?2", .{ @as(u64, 2001 + at), &refs[index] });
+            for (shown, 0..) |index, at| try store_testing.exec(storage, "UPDATE session SET created_seq=?1 WHERE session_ref=?2", .{ @as(u64, 2000 + shown.len - at), &refs[index] });
             var used = std.atomic.Value(u64).init(0);
-            const bytes = try testingSessionList(storage, tmp, .{ .after = 2000, .ceiling = 2000 + shown.len }, &used, 9);
+            const bytes = try testingSessionList(storage, tmp, .{ .before = 2001 + shown.len }, &used, 9);
             defer std.testing.allocator.free(bytes);
             var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
             defer parsed.deinit();
@@ -1072,6 +1128,8 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
             ids[0] = fixed.slice()[0..change_ring.id_bytes].*;
             var count: usize = 1;
             const limit = session_list_read_domain.delta_limit;
+            try store_testing.statisticsSay(&storage, "action_operation", .crowded);
+            defer store_testing.restoreStatistics(&storage, "action_operation");
             for ([_]usize{ 1, 32, limit - 1, limit, 512 }) |others| {
                 while (count <= others) : (count += 1) {
                     var key: [32]u8 = undefined;
@@ -1079,9 +1137,9 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
                     ids[count] = peer.slice()[0..change_ring.id_bytes].*;
                 }
                 var expected = ids;
-                if (count <= limit) std.mem.sort(change_ring.Id, expected[0..count], {}, testingIdLess);
-                inline for (.{ "tool_record", "session" }) |table| {
-                    try store_testing.statisticsSayEmpty(&storage, table);
+                if (count <= limit) std.mem.sort(change_ring.Id, expected[0..count], {}, testingIdLess) else std.mem.reverse(change_ring.Id, expected[0..count]);
+                inline for (.{ "tool_record", "session", "session_revision" }) |table| {
+                    try store_testing.statisticsSay(&storage, table, .empty);
                     defer store_testing.restoreStatistics(&storage, table);
                     var next: ?protocol.ListSessions = .{ .since = since };
                     var seen: usize = 0;
@@ -1114,7 +1172,10 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=substr(?1,1+6*(created_seq-?2),6) WHERE created_seq>=?2", .{ parents, last - limit + 1 });
             const overflow = try TestingListing.read(&storage, &tmp, .{ .since = recent });
             try std.testing.expectEqual(protocol.ListDelta.full, overflow.delta);
-            try overflow.expectReferences(ids[0..8]);
+            var newest: [protocol.session_list_page_size]change_ring.Id = undefined;
+            newest[0] = leaf.slice()[0..change_ring.id_bytes].*;
+            for (newest[1..], 1..) |*ref, age| ref.* = ids[count - age];
+            try overflow.expectReferences(&newest);
             const fresh = try TestingListing.read(&storage, &tmp, .{ .since = overflow.since });
             try std.testing.expectEqual(protocol.ListDelta.changed, fresh.delta);
             try fresh.expectReferences(&.{});
@@ -1699,20 +1760,11 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
             try std.testing.expectEqual(@as(u64, 400), try child_row.number(&.{"subtree_state_change_at"}));
             try std.testing.expectEqual(@as(u64, 1), try child_row.number(&.{"descendant_count"}));
             try std.testing.expectEqual(@as(u64, 1), try child_row.number(&.{"descendant_needs_you_count"}));
-            const first_page = try TestingListing.read(&storage, &tmp, .{});
             var used = std.atomic.Value(u64).init(0);
-            const later_bytes = try testingSessionList(&storage, &tmp, first_page.next.?, &used, 78);
-            defer std.testing.allocator.free(later_bytes);
-            var later_page = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, later_bytes, .{});
-            defer later_page.deinit();
-            var leaf_found = false;
-            for (later_page.value.object.get("sessions").?.array.items) |row| {
-                if (!std.mem.eql(u8, row.object.get("reference").?.string, nested.child.slice())) continue;
-                try std.testing.expectEqualStrings("400", row.object.get("state_change_at").?.string);
-                try std.testing.expectEqualStrings("400", row.object.get("subtree_state_change_at").?.string);
-                leaf_found = true;
-            }
-            try std.testing.expect(leaf_found);
+            var leaf_row = try testingListRow(&storage, &tmp, nested.child.slice());
+            defer leaf_row.deinit();
+            try std.testing.expectEqual(@as(u64, 400), try leaf_row.number(&.{"state_change_at"}));
+            try std.testing.expectEqual(@as(u64, 400), try leaf_row.number(&.{"subtree_state_change_at"}));
             var samples: [5]u64 = undefined;
             for (&samples) |*sample| {
                 var counter: store_testing.ReadWork = .{};
@@ -1745,7 +1797,6 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
             try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
             try store_testing.exec(&storage, "UPDATE session SET created_at=CASE WHEN session_ref=?1 THEN 100 WHEN session_ref=?2 THEN 200 ELSE 300 END WHERE session_ref IN (?1,?2,?3)", .{ filter_root.slice(), filter_child.slice(), filter_leaf.slice() });
             try store_testing.exec(&storage, "UPDATE command SET stopped_at=200 WHERE session_ref=?1", .{filter_child.slice()});
-            const start = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{filter_root.slice()});
             const end = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{filter_leaf.slice()});
             const ids = [3][]const u8{ filter_root.slice(), filter_child.slice(), filter_leaf.slice() };
             var other_workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
@@ -1765,7 +1816,7 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
                 .{ .filter = .all, .scope = .other, .visible = .{ false, false, false }, .own = .{ 0, 0, 0 }, .subtree = .{ 0, 0, 0 }, .descendants = .{ 0, 0, 0 } },
             };
             for (cases) |filter_case| {
-                var request: protocol.ListSessions = .{ .archive = filter_case.filter, .after = start - 1, .ceiling = end };
+                var request: protocol.ListSessions = .{ .archive = filter_case.filter, .before = end + 1 };
                 if (filter_case.scope != .any) {
                     request.workspace = .{};
                     try request.workspace.?.set(if (filter_case.scope == .matching) workspace else other_workspace);
@@ -1776,8 +1827,10 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
                 defer parsed.deinit();
                 const rows = parsed.value.object.get("sessions").?.array.items;
                 var row_index: usize = 0;
-                for (ids, filter_case.visible, 0..) |id, visible, index| {
-                    if (!visible) continue;
+                for (0..ids.len) |newest| {
+                    const index = ids.len - 1 - newest;
+                    const id = ids[index];
+                    if (!filter_case.visible[index]) continue;
                     try std.testing.expect(row_index < rows.len);
                     const row = rows[row_index].object;
                     row_index += 1;
@@ -1787,7 +1840,9 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
                     try std.testing.expectEqual(filter_case.descendants[index], try std.fmt.parseInt(u64, row.get("descendant_count").?.string, 10));
                     try std.testing.expectEqual(@as(u64, 0), try std.fmt.parseInt(u64, row.get("descendant_needs_you_count").?.string, 10));
                 }
-                try std.testing.expectEqual(row_index, rows.len);
+                for (rows[row_index..]) |older| {
+                    for (ids) |id| try std.testing.expect(!std.mem.eql(u8, id, older.object.get("reference").?.string));
+                }
             }
         }
     }.run);
@@ -2077,7 +2132,7 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
                 }
                 if (object.get("next").? != .object) return total;
                 const next = object.get("next").?.object;
-                request = .{ .after = try number(next, "after"), .ceiling = try number(next, "ceiling") };
+                request = .{ .before = try number(next, "before") };
             }
         }
 
@@ -2146,10 +2201,10 @@ test "a session list keeps a healthy parent of a damaged child" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const parent = try configureTestSession(&storage, "damaged-parent");
+            const child = try configureTestSession(&storage, "damaged-child");
             var key: [32]u8 = undefined;
             for (1..protocol.session_list_page_size) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "damaged-filler-{d}", .{index}));
-            const child = try configureTestSession(&storage, "damaged-child");
+            const parent = try configureTestSession(&storage, "damaged-parent");
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
             try submitTestMessage(&storage, &tmp, "damaged-child-input", "damaged-child-message", child.slice(), "q");
             _ = (try storage.admitModelAttempt(.message, .{})).?;

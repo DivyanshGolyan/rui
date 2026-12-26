@@ -1,6 +1,5 @@
 const std = @import("std");
 const first_line = @import("first_line.zig");
-const built_in_tool = @import("built_in_tool.zig");
 const cli_value = @import("cli_value.zig");
 const content_value = @import("content_value.zig");
 const idempotency_key = @import("idempotency_key.zig");
@@ -523,7 +522,7 @@ pub const CurrentJson = struct {
         const server = .{ ",\"server\":", H{ .json = ToolName } };
         const tail = .{ ",\"arguments\":", H{ .json = protocol.AvailableContentJson }, ",\"presentation\":", H{ .json = protocol.ToolPresentationJson }, "}" };
         pub const openapi_shapes = .{
-            head ++ .{ "\"", H{ .tag = built_in_tool.ReportedBuiltIn }, "\"" } ++ authorization ++ tail,
+            head ++ .{H{ .json = ToolName }} ++ authorization ++ tail,
             head ++ .{H{ .json = ToolName }} ++ authorization ++ server ++ tail,
             head ++ protocol.AvailableContentJson.unavailable_shape ++ authorization ++ tail,
         };
@@ -558,7 +557,7 @@ pub const CurrentJson = struct {
             "}",
         };
         pub const openapi_shapes = .{
-            head ++ .{ "\"", H{ .tag = built_in_tool.ReportedBuiltIn }, "\"" } ++ tail,
+            head ++ .{H{ .json = ToolName }} ++ tail,
             head ++ .{H{ .json = ToolName }} ++ server ++ tail,
             head ++ protocol.AvailableContentJson.unavailable_shape ++ tail,
         };

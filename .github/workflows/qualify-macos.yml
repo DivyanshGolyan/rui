@@ -243,6 +243,10 @@ jobs:
           publish-caches: 'false'
           targets: ${{ toJSON(matrix.targets) }}
           compiled: 'true'
+      - uses: ./.github/actions/linux-live-engines
+        if: ${{ matrix.live_mysql }}
+        with:
+          mysql: 'true'
       - name: Verify the successful producer's compiled artifact
         env:
           TARGETS: ${{ needs.plan.outputs.targets }}
@@ -251,14 +255,26 @@ jobs:
         run: python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID"
       - name: Record the compiler used by every suite
         run: zig version | tee "$EVIDENCE/zig-version.txt"
+      - name: Wait for MySQL 8.4
+        if: ${{ matrix.live_mysql }}
+        run: |
+          set -euo pipefail
+          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" 2>&1 \
+            | tee "$GITHUB_STEP_SUMMARY" "$EVIDENCE/mysql-ready.log" \
+            || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
       - name: Execute the existing gates without changing their verdicts
         id: gates
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           PART: ${{ matrix.part }}
+          MYSQL_DIALECT: ${{ matrix.mysql_dialect }}
         run: |
           set -euo pipefail
           python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$PART" --ci-artifacts .zig-cache/o/ci-compiled 2>&1 | tee "$EVIDENCE/gates.log"
+          if [ "$MYSQL_DIALECT" = true ]; then
+            python3 -B tests/ci/live_engine_step.py verify mysql 2>&1 \
+              | tee -a "$EVIDENCE/gates.log" | tee "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Retain setup's actual native-tool identity even if setup failed
         if: ${{ always() }}
         run: |

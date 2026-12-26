@@ -47,7 +47,7 @@ filter_drawn: bool = false,
 scroll: usize = 0,
 query_bytes: [catalog.max_model_bytes]u8 = undefined,
 editor: Editor = .initLocked(&.{}, .line_refusals_release),
-pasting: bool = false,
+paste_start_len: ?usize = null,
 hits: []const usize = &.{},
 hover: Hover = .{},
 kept_bytes: [catalog.max_model_bytes]u8 = undefined,
@@ -108,7 +108,7 @@ fn openWith(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, c
     self.source = null;
     self.menu = menu orelse &picker.fallback;
     self.editor = .initLocked(&self.query_bytes, .line_refusals_release);
-    self.pasting = false;
+    self.paste_start_len = null;
     self.scroll = 0;
     self.state = .opened(self.menu.entries, provider, current, accept_typed);
     self.keepFocus();
@@ -144,6 +144,10 @@ pub fn validate(self: *Self) bool {
     return self.state.active;
 }
 
+pub fn inPaste(self: *const Self) bool {
+    return self.paste_start_len != null;
+}
+
 pub fn takesKey(key: vaxis.Key) bool {
     if (keypress.named(key)) |name| if (@import("tui_keys.zig").focus.get(name) != null) return true;
     return keypress.named(key) == null or key.matches(vaxis.Key.up, .{}) or key.matches(vaxis.Key.down, .{}) or key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.right, .{});
@@ -161,7 +165,7 @@ pub fn widget(self: *Self) vxfw.Widget {
 }
 
 pub fn field(self: *Self, index: usize) Panel.CustomChoice {
-    return .{ .field = index, .widget = self.widget(), .value_widget = .{ .userdata = self, .drawFn = drawInput }, .reset_draw = resetDraw };
+    return .{ .field = index, .widget = self.widget(), .draw_with_value = drawField, .reset_draw = resetDraw };
 }
 
 fn resetDraw(raw: *anyopaque) void {
@@ -175,12 +179,13 @@ fn retireFrame(self: *Self) void {
     self.hover.targets = &.{};
 }
 
-fn drawInput(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-    const self: *Self = @ptrCast(@alignCast(raw));
+const Input = struct { surface: vxfw.Surface, editable: bool };
+
+fn drawInput(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!Input {
     const size = ctx.max.size();
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.props.ground });
-    if (!self.validate() or size.width == 0 or size.height == 0) return surface;
+    if (size.width == 0 or size.height == 0) return .{ .surface = surface, .editable = false };
     const original = self.editor.text();
     const bytes = try Panel.displayText(ctx.arena, original, self.props.unicode);
     const cursor = (try Panel.displayText(ctx.arena, original[0..self.editor.cursor()], self.props.unicode)).len;
@@ -190,9 +195,8 @@ fn drawInput(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const edit = cell_line.viewport(ctx, bytes, cursor, edit_width, .grapheme);
     _ = cell_line.paint(ctx, surface, edit.text, 0, 0, self.props.ground, edit_width);
     _ = cell_line.paint(ctx, surface, tail, edit_width, 0, self.props.quiet, size.width);
-    self.filter_drawn = edit_width > 0;
     if (edit_width > 0 and self.state.focus == .filter) surface.cursor = .{ .row = 0, .col = edit.caret };
-    return surface;
+    return .{ .surface = surface, .editable = edit_width > 0 };
 }
 
 pub fn pickProvider(self: *const Self) *const connection.Name {
@@ -207,16 +211,19 @@ fn row(self: *const Self, entry: picker.Entry) ?picker.Row {
     return step.row(self.context(), entry);
 }
 
+fn view(self: *const Self, editable: bool) step.View {
+    return .{ .menu = self.menu, .query = self.editor.text(), .filter_drawn = editable };
+}
+
 fn move(self: *Self, down: bool) void {
-    _ = self.state.update(.{ .move = .{ .entries = self.menu.entries, .query = self.editor.text(), .hits = self.hits, .down = down } });
+    _ = self.state.update(.{ .move = .{ .view = self.view(self.filter_drawn), .hits = self.hits, .down = down } });
 }
 
 fn pick(self: *Self, ctx: *vxfw.EventContext) !void {
     var typed: [catalog.max_model_bytes]u8 = undefined;
-    const id = switch (self.state.pick(self.editor.text(), self.filter_drawn)) {
+    const id = switch (self.state.pick(self.view(self.filter_drawn))) {
         .none, .refused => return,
-        .typed => blk: {
-            const text = self.editor.text();
+        .typed => |text| blk: {
             @memcpy(typed[0..text.len], text);
             break :blk typed[0..text.len];
         },
@@ -238,7 +245,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     try self.hover.handleEvent(ctx, input);
-    if (input == .key_press and !self.pasting and !takesKey(input.key_press)) return;
+    if (input == .key_press and !self.inPaste() and !takesKey(input.key_press)) return;
     if (input == .mouse) {
         const mouse = input.mouse;
         if (@import("widgets/pointer.zig").wheelDown(mouse.button)) |down| {
@@ -253,7 +260,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.consumeAndRedraw();
         return;
     }
-    if (input == .key_press and !self.pasting) {
+    if (input == .key_press and !self.inPaste()) {
         const key = input.key_press;
         if (@import("keypress.zig").named(key)) |name| if (@import("tui_keys.zig").focus.get(name)) |direction| {
             _ = self.state.update(.{ .tab = .{ .hits = self.hits, .filter_drawn = self.filter_drawn, .reverse = direction == .previous } });
@@ -276,32 +283,44 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     @memcpy(backup[0..self.editor.text().len], self.editor.text());
     const length = self.editor.text().len;
     const cursor = self.editor.cursor();
-    if (input == .paste_start) self.pasting = true;
+    const prior_len = if (self.state.accept_typed and self.editor.pasting()) self.paste_start_len.? else length;
+    if (input == .paste_start) self.paste_start_len = length;
     defer if (input == .paste_end) {
-        self.pasting = false;
+        self.paste_start_len = null;
     };
     var note = self.state.failure;
-    const outcome = panel_editor.event(&self.editor, input, self.pasting, &note);
+    const outcome = panel_editor.event(&self.editor, input, self.inPaste(), &note);
     _ = self.state.update(.{ .noted = note });
-    if (outcome != .submit) switch (input) {
-        .key_press, .paste_start, .paste_end => _ = self.state.update(.edited),
-        else => {},
-    };
     if (outcome == .submit) {
         try self.pick(ctx);
-    } else if (outcome == .append or outcome == .redraw) {
-        if (self.state.update(.{ .typed = .{ .entries = self.menu.entries, .query = self.editor.text() } }) == .revert) self.editor.revert(backup[0..length], cursor);
+    } else if (outcome != .refused and (!self.state.accept_typed or self.editor.takesInsertion())) {
+        if (self.editor.text().len != prior_len) {
+            if (self.state.update(.{ .typed = .{ .entries = self.menu.entries, .query = self.editor.text() } }) == .revert) self.editor.revert(backup[0..length], cursor);
+        } else if (self.editor.cursor() != cursor) _ = self.state.update(.caret);
     }
     ctx.redraw = true;
     if (!focus_left) ctx.consumeEvent();
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    return (try drawField(raw, ctx, 0)).rows;
+}
+
+fn drawField(raw: *anyopaque, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!Panel.CustomChoice.Drawn {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.hits = &.{};
-    self.hover.targets = &.{};
+    self.retireFrame();
+    if (!self.validate()) return .{ .rows = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = ctx.max.size().width, .height = 0 }) };
+    const input = if (width > 0) try self.drawInput(ctx.withConstraints(.{}, .{ .width = width, .height = 1 })) else null;
+    const editable = if (input) |shown| shown.editable else false;
+    const enter = self.state.target(self.view(editable));
+    const rows = try self.drawRows(ctx, enter);
+    self.filter_drawn = editable;
+    return .{ .rows = rows, .value = if (input) |shown| shown.surface else null };
+}
+
+fn drawRows(self: *Self, ctx: vxfw.DrawContext, enter: step.State.Pick) std.mem.Allocator.Error!vxfw.Surface {
     const limit = ctx.max.size();
-    if (!self.validate()) return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = limit.width, .height = 0 });
+    if (limit.height == 0) return vxfw.Surface.init(ctx.cell_arena, self.widget(), limit);
     var places: std.array_list.Managed(step.Place) = .init(ctx.arena);
     for (0..self.menu.entries.len) |at| if (step.place(self.context(), self.menu.entries, at)) |found| try places.append(found);
     std.mem.sort(step.Place, places.items, {}, struct {
@@ -310,9 +329,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }.lessThan);
     var indices: std.array_list.Managed(usize) = .init(ctx.arena);
+    const anchor = enter.anchor(self.state.focus);
     var selected_row: usize = 0;
     for (places.items) |found| {
-        if (self.state.focus.selected() == found.at) selected_row = indices.items.len;
+        if (anchor == found.at) selected_row = indices.items.len;
         try indices.append(found.at);
     }
     const size: vxfw.Size = .{ .width = limit.width, .height = @intCast(@min(limit.height, indices.items.len)) };
@@ -338,7 +358,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const picked = self.row(entry).?;
         const facts: lit.Row = .{
             .live = .{
-                .cursor = if (self.state.focus.selected() == at) .enter else .none,
+                .cursor = if (enter == .entry and enter.entry == at) .enter else .none,
                 .hovered = self.hover.contains(targets[y]),
                 .current = picked.current,
             },
@@ -423,31 +443,29 @@ const Second = struct {
     }
 };
 
-test "startup model entry commits an exact typed ID or an explicitly selected row" {
-    const SourceFixture = struct {
-        menu: picker.Menu,
-        picked: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
-
-        fn read(raw: *anyopaque) Snapshot {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            return .{ .menu = &self.menu };
-        }
-
-        fn pickModel(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.picked.set(id);
-        }
-    };
+test "startup model entry lights the ID Enter will submit and leaves a different or invalid match unlit" {
     const provider = connection.Name.parse("loopback").?;
     const listed = [_]picker.Entry{.{ .id = "model-listed", .offers = &.{.{ .provider = provider }} }};
-    const cases = [_]struct { entries: []const picker.Entry, text: []const u8, row: bool, expected: []const u8 }{
-        .{ .entries = &.{}, .text = "model", .row = false, .expected = "model" },
-        .{ .entries = &.{}, .text = "two words", .row = false, .expected = "" },
-        .{ .entries = &listed, .text = "model", .row = false, .expected = "model" },
-        .{ .entries = &listed, .text = "model", .row = true, .expected = "model-listed" },
-        .{ .entries = &listed, .text = "unlisted-id", .row = true, .expected = "unlisted-id" },
-        .{ .entries = &listed, .text = "", .row = false, .expected = "model-listed" },
-        .{ .entries = &listed, .text = "", .row = true, .expected = "model-listed" },
+    const Case = struct {
+        entries: []const picker.Entry,
+        text: []const u8,
+        key: ?u21 = null,
+        width: u16 = 46,
+        highlighted: ?bool = null,
+        expected: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .entries = &.{}, .text = "model", .expected = "model" },
+        .{ .entries = &.{}, .text = "two words", .expected = "" },
+        .{ .entries = &listed, .text = "model", .highlighted = false, .expected = "model" },
+        .{ .entries = &listed, .text = "model listed", .highlighted = false, .expected = "" },
+        .{ .entries = &listed, .text = "model-listed", .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "model", .key = vaxis.Key.down, .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "model", .key = vaxis.Key.tab, .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "model", .width = 21, .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "unlisted-id", .key = vaxis.Key.down, .expected = "unlisted-id" },
+        .{ .entries = &listed, .text = "", .highlighted = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "", .key = vaxis.Key.down, .highlighted = true, .expected = "model-listed" },
     };
     const notifications = [_][]const vxfw.Event{
         &.{},
@@ -457,25 +475,35 @@ test "startup model entry commits an exact typed ID or an explicitly selected ro
         &.{ .mouse_enter, .mouse_leave },
     };
     for (cases) |case| for (notifications) |sequence| {
-        var fixture: SourceFixture = .{ .menu = .{ .entries = case.entries } };
-        var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = SourceFixture.pickModel } };
+        var live: Swap = .{};
+        live.replace(case.entries);
+        var picked: Picked = .{};
+        var choice: Self = .{ .props = .{ .userdata = &picked, .on_pick = Picked.save } };
+        choice.openStartup(.{ .context = &live, .read = Swap.read }, provider);
+        var panel: Panel = .{ .props = .{ .fields = &.{.{ .label = "Model", .value = "" }}, .custom_choice = choice.field(0) } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 4 }, .cell_size = .{} };
-        choice.openStartup(.{ .context = &fixture, .read = SourceFixture.read }, provider);
-        _ = try choice.field(0).value_widget.?.draw(draw_ctx);
-        _ = try choice.widget().draw(draw_ctx);
-        for (case.text) |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
-        if (case.row) try press(&choice, &ctx, vaxis.Key.down);
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{ .width = 46 }, .max = .{ .width = 46, .height = 6 }, .cell_size = .{} };
+        _ = try panel.widget().draw(draw_ctx);
+        for (case.text) |char| try panel.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
+        if (case.key) |key| try press(&choice, &ctx, key);
         for (sequence) |focus_event| {
             ctx.consume_event = false;
             try choice.widget().handleEvent(&ctx, focus_event);
             if (focus_event == .focus_in or focus_event == .focus_out) try std.testing.expect(!ctx.consume_event);
         }
+        const frame = try panel.widget().draw(draw_ctx.withConstraints(.{ .width = case.width }, .{ .width = case.width, .height = 6 }));
+        var screen = try vaxis.Screen.init(arena.allocator(), .{ .cols = case.width, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
+        try frame.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = case.width, .height = 6, .screen = &screen }, panel.widget());
+        const cell = screen.readCell(5, 3).?;
+        if (case.highlighted) |highlighted| {
+            try std.testing.expectEqualStrings("m", cell.char.grapheme);
+            try std.testing.expectEqual(highlighted, cell.style.reverse);
+        } else try std.testing.expect(!cell.style.reverse);
         try press(&choice, &ctx, vaxis.Key.enter);
-        try std.testing.expectEqualStrings(case.expected, fixture.picked.slice());
-        try std.testing.expectEqual(case.expected.len == 0, choice.state.active);
+        try std.testing.expectEqualStrings(case.expected, picked.id.slice());
+        try std.testing.expectEqual(case.expected.len == 0, choice.isActive());
     };
 }
 
@@ -833,23 +861,95 @@ const Swap = struct {
     }
 };
 
+const Picked = struct {
+    id: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
+    fn save(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try self.id.set(id);
+    }
+};
+
+fn expectRefreshedModel(ids: []const []const u8, action: ?vxfw.Event, expected: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const entries = try arena.allocator().alloc(picker.Entry, ids.len);
+    for (ids, entries) |id, *entry| entry.* = .{ .id = id, .offers = &test_offers };
+    var live: Swap = .{};
+    live.replace(entries[0..1]);
+    var picked: Picked = .{};
+    var choice: Self = .{ .props = .{ .userdata = &picked, .on_pick = Picked.save } };
+    choice.openStartup(.{ .context = &live, .read = Swap.read }, provider_route.nameOf(.codex));
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
+    _ = try drawField(&choice, draw_ctx, 46);
+    try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'm', .text = "model" } });
+    _ = try drawField(&choice, draw_ctx, 46);
+    live.replace(entries);
+    var rows = (try drawField(&choice, draw_ctx, 46)).rows;
+    if (action) |input| {
+        try choice.widget().handleEvent(&ctx, input);
+        rows = (try drawField(&choice, draw_ctx, 46)).rows;
+    }
+    var highlighted: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (0..rows.size.height) |y| {
+        if (!rows.readCell(5, @intCast(y)).style.reverse) continue;
+        for (5..rows.size.width) |x| try highlighted.writer.writeAll(rows.readCell(@intCast(x), @intCast(y)).char.grapheme);
+    }
+    try std.testing.expectEqualStrings(expected, std.mem.trim(u8, highlighted.written(), " "));
+    try press(&choice, &ctx, vaxis.Key.enter);
+    try std.testing.expectEqualStrings(expected, picked.id.slice());
+}
+
+test "startup model choice scrolls to the exact ID among refreshed ties" {
+    const ids = [_][]const u8{ "a-model", "b-model", "c-model", "d-model", "e-model", "f-model", "g-model", "h-model", "model" };
+    try expectRefreshedModel(&ids, null, "model");
+    try expectRefreshedModel(&ids, .{ .key_press = .{ .codepoint = vaxis.Key.down } }, "model");
+}
+
+test "startup model choice navigates from the exact ID in the refreshed order" {
+    const ids = [_][]const u8{ "a-model", "b-model", "model", "z-model" };
+    try expectRefreshedModel(&ids, null, "model");
+    try expectRefreshedModel(&ids, .{ .key_press = .{ .codepoint = vaxis.Key.down } }, "z-model");
+    try expectRefreshedModel(&ids, .{ .key_press = .{ .codepoint = vaxis.Key.up } }, "b-model");
+    try expectRefreshedModel(&ids, .{ .mouse = .{ .button = .wheel_down, .type = .press, .mods = .{}, .row = 0, .col = 5 } }, "z-model");
+}
+
+test "startup model choice shows exact IDs through the model length limit only on eligible connections" {
+    const provider = provider_route.nameOf(.codex);
+    const cases = [_]struct { offer: picker.Offer, visible: bool }{
+        .{ .offer = .{ .provider = provider }, .visible = true },
+        .{ .offer = .{ .provider = provider_route.nameOf(.openai) }, .visible = false },
+        .{ .offer = .{ .provider = provider, .chat = false }, .visible = false },
+    };
+    const id: [catalog.max_model_bytes]u8 = @splat('m');
+    for ([_]usize{ 64, 65, id.len }) |length| for (cases) |case| {
+        var live: Swap = .{};
+        live.replace(&.{.{ .id = id[0..length], .offers = &.{case.offer} }});
+        var picked: Picked = .{};
+        var choice: Self = .{ .props = .{ .userdata = &picked, .on_pick = Picked.save } };
+        choice.openStartup(.{ .context = &live, .read = Swap.read }, provider);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 100, .height = 8 }, .cell_size = .{} };
+        try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'm', .text = id[0..length] } });
+        const rows = (try drawField(&choice, draw_ctx, 46)).rows;
+        try std.testing.expectEqual(@as(u16, @intFromBool(case.visible)), rows.size.height);
+        if (case.visible) try std.testing.expect(rows.readCell(5, 0).style.reverse);
+        try press(&choice, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqualStrings(id[0..length], picked.id.slice());
+    };
+}
+
 test "startup Model choice submits only the offered ID it held or the exact typed ID across a source change" {
-    const Picked = struct {
-        id: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
-        fn save(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.id.set(id);
-        }
+    const changes = [_]struct { entries: ?[]const picker.Entry, first: []const u8 = "", second: []const u8 = "" }{
+        .{ .entries = &.{ swap_new_a, swap_old[0] }, .first = "old-a" },
+        .{ .entries = &.{ swap_new_a, swap_old[1] }, .second = "old-b" },
+        .{ .entries = &.{ swap_old[1], swap_old[0] }, .first = "old-a", .second = "old-b" },
+        .{ .entries = &.{} },
+        .{ .entries = null },
     };
-    const retained = [_]picker.Entry{ swap_new_a, swap_old[0] };
-    const removed = [_]picker.Entry{ swap_new_a, swap_old[1] };
-    const changes = [_]struct { entries: ?[]const picker.Entry, held_survives: bool }{
-        .{ .entries = &retained, .held_survives = true },
-        .{ .entries = &removed, .held_survives = false },
-        .{ .entries = &.{}, .held_survives = false },
-        .{ .entries = null, .held_survives = false },
-    };
-    const Focus = enum { row, empty_filter, typed_filter };
+    const Focus = enum { row, empty_filter, typed_filter, exact_filter, tab, down };
     for (changes) |change| for (std.enums.values(Focus)) |focus| for ([_]bool{ false, true }) |validate_first| {
         var live: Swap = .{};
         var picked: Picked = .{};
@@ -858,26 +958,37 @@ test "startup Model choice submits only the offered ID it held or the exact type
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
-        _ = try choice.field(0).value_widget.?.draw(draw_ctx);
-        _ = try choice.widget().draw(draw_ctx);
+        _ = try drawField(&choice, draw_ctx, 46);
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        switch (focus) {
-            .row => try press(&choice, &ctx, vaxis.Key.tab),
-            .empty_filter => {},
-            .typed_filter => for ("old") |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } }),
-        }
+        const text: []const u8 = switch (focus) {
+            .row, .empty_filter => "",
+            .typed_filter, .tab, .down => "old",
+            .exact_filter => "old-a",
+        };
+        for (text) |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
+        const expected: []const u8 = switch (focus) {
+            .row, .tab => blk: {
+                try press(&choice, &ctx, vaxis.Key.tab);
+                break :blk change.first;
+            },
+            .down => blk: {
+                try press(&choice, &ctx, vaxis.Key.down);
+                break :blk change.second;
+            },
+            .empty_filter => change.first,
+            .typed_filter, .exact_filter => text,
+        };
         live.replace(change.entries);
         if (validate_first) try std.testing.expect(choice.validate());
         try press(&choice, &ctx, vaxis.Key.enter);
-        if (focus == .typed_filter) {
-            try std.testing.expectEqualStrings("old", picked.id.slice());
-        } else if (change.held_survives) {
-            try std.testing.expectEqualStrings("old-a", picked.id.slice());
-        } else {
+        try std.testing.expectEqualStrings(expected, picked.id.slice());
+        if (expected.len == 0) {
+            try std.testing.expect(choice.isActive());
+            const drawn = (try drawField(&choice, draw_ctx, 46)).rows;
+            try std.testing.expectEqual(@as(usize, 0), styledRows(drawn, choice.props.selection));
+            try press(&choice, &ctx, vaxis.Key.enter);
             try std.testing.expectEqualStrings("", picked.id.slice());
-            try std.testing.expect(choice.state.active);
-            _ = try choice.field(0).value_widget.?.draw(draw_ctx);
-            const drawn = try choice.widget().draw(draw_ctx);
+            try std.testing.expect(choice.isActive());
             if (drawn.size.height != 0) {
                 var first_row: std.Io.Writer.Allocating = .init(arena.allocator());
                 for (0..drawn.size.width) |column| try first_row.writer.writeAll(drawn.readCell(@intCast(column), 0).char.grapheme);
@@ -888,7 +999,7 @@ test "startup Model choice submits only the offered ID it held or the exact type
             } else {
                 for ("exact-id") |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
                 try press(&choice, &ctx, vaxis.Key.enter);
-                try std.testing.expectEqualStrings("exact-id", picked.id.slice());
+                try std.testing.expectEqualStrings(if (text.len == 0) "exact-id" else "oldexact-id", picked.id.slice());
             }
         }
     };
@@ -1025,7 +1136,7 @@ fn expectFilterRecovery(failure: RejectedInput) !void {
     try std.testing.expectEqual(cursor, choice.editor.cursor());
     try std.testing.expectEqual(@as(?keymap.Refusal, null), choice.editor.rejected);
     for ([_]u16{ 99, 46 }) |width| {
-        const shown = try choice.field(0).value_widget.?.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
+        const shown = (try choice.drawInput(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} })).surface;
         var line: std.Io.Writer.Allocating = .init(arena.allocator());
         for (shown.buffer[0..width]) |cell| try line.writer.writeAll(cell.char.grapheme);
         try std.testing.expect(std.mem.indexOf(u8, line.written(), "text couldn't be entered") != null);
@@ -1145,7 +1256,7 @@ test "Model choice input scrolls by grapheme and reserves refusal without a labe
     for ([_]?[]const u8{ null, " · text couldn't be entered" }) |failure| for ([_]usize{ 0, 4, 7, 8, query.len }) |caret| for (0..51) |width| {
         choice.state.failure = failure;
         choice.editor.setCursor(caret);
-        const drawn = try choice.field(0).value_widget.?.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = 1 }, .cell_size = .{} });
+        const drawn = (try choice.drawInput(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = 1 }, .cell_size = .{} })).surface;
         errdefer std.debug.print("input width={d} caret={d} failure={any} cursor={any}\n", .{ width, caret, failure != null, drawn.cursor });
         const tail_width = @min(width, if (failure != null) 27 else @as(usize, 0));
         if (width > tail_width) {
@@ -1204,7 +1315,7 @@ test "Model choice shared ASCII inline input and compact matches preserve PR4 ge
         for (drawn.buffer) |cell| for (cell.char.grapheme) |byte| try std.testing.expect(byte < 0x80);
         try std.testing.expectEqualStrings("+", drawn.readCell(3, 0).char.grapheme);
         try std.testing.expectEqualStrings("g", drawn.readCell(5, 0).char.grapheme);
-        const input_surface = try choice.field(0).value_widget.?.draw(ctx.withConstraints(.{}, .{ .width = width, .height = 1 }));
+        const input_surface = (try choice.drawInput(ctx.withConstraints(.{}, .{ .width = width, .height = 1 }))).surface;
         var out: std.Io.Writer.Allocating = .init(arena.allocator());
         for (input_surface.buffer) |cell| try out.writer.writeAll(cell.char.grapheme);
         for (out.written()) |byte| try std.testing.expect(byte < 0x80);
@@ -1245,7 +1356,7 @@ test "Model choice ASCII cursor projection stays bounded across Unicode prefixes
         defer arena.deinit();
         for (0..40) |width| {
             errdefer std.debug.print("ASCII cursor query={s} caret={d} projected={d} state={s} width={d}\n", .{ case.query, case.caret, case.projected, @tagName(state), width });
-            const drawn = try choice.field(0).value_widget.?.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = 1 }, .cell_size = .{} });
+            const drawn = (try choice.drawInput(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = 1 }, .cell_size = .{} })).surface;
             const edit_width = width -| expected_tail.len;
             if (edit_width == 0) {
                 try std.testing.expect(drawn.cursor == null);
@@ -1369,8 +1480,7 @@ test "Model Tab includes its drawn filter and excludes clipped results" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 1 }, .cell_size = .{} };
-    _ = try choice.widget().draw(draw_ctx);
-    _ = try drawInput(&choice, draw_ctx);
+    _ = try drawField(&choice, draw_ctx, 40);
     try std.testing.expectEqual(@as(usize, 1), choice.hits.len);
     const tab: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab } };
     try choice.widget().handleEvent(&ctx, tab);

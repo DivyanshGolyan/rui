@@ -79,6 +79,20 @@ fn messageRows(comptime field: []const u8, comptime cut: MessageCut) [:0]const u
         outbox ++ "('brhkcj',2,'rhvzwc',3,50,'brhkcj',2,1,'message');" ++ received ++ finished;
 }
 
+pub const pending_mysql_mail = messageRows("head", .pending) ++ edge ++ outbox ++
+    "('rhvzwc',3,'d8mv7p',1,1,'rhvzwc',3,1,'stop');";
+
+test "MySQL mail upgrade lets the Host recreate a missing Store row when the outbox is empty" {
+    if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try old_store.openAt(&.{ .engine = .mysql }, &db, &tmp, std.testing.io, &.{ .format = 175, .sql = .neutral("DELETE FROM store WHERE slot=1;") });
+    defer db.close() catch unreachable;
+    try equal(1, try count(&db, "SELECT count(*) FROM store WHERE slot=1", .{}));
+    try equal(0, try count(&db, "SELECT count(*) FROM session_mail", .{}));
+}
+
 fn messageTrace(case: *testing.Case, cut: MessageCut) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

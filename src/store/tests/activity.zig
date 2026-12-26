@@ -980,6 +980,54 @@ test "live tool activity survives completed Turns and split result pages" {
     }.run);
 }
 
+test "a full page of delivered Messages keeps the latest calls and counts every later Operation" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "page-config");
+            for (0..protocol.ActivityPage.items) |index| {
+                var buf: [24]u8 = undefined;
+                const key = try std.fmt.bufPrint(&buf, "ask-{d}", .{index});
+                try submitTestMessage(&storage, &tmp, key, key, session.slice(), "question");
+            }
+            var request: protocol.ActivityPage = .{};
+            try request.session.set(session.slice());
+            var operations: [33]u64 = undefined;
+            for (&operations, 1..) |*operation, total| {
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                operation.* = binding.operation_id;
+                var buf: [24]u8 = undefined;
+                const id = try std.fmt.bufPrint(&buf, "call-{d}", .{total});
+                try settleCallsForTesting(&storage, &tmp, binding, id, &.{.{ .item_id = id, .name = "unknown", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+                switch (total) {
+                    16, 17, 32, 33 => {},
+                    else => continue,
+                }
+                request.position = try store_testing.queryU64(&storage, "SELECT min(session_position)-1 FROM conversation_entry WHERE entry_kind=1", .{});
+                const page = try store_core.activityPageForTesting(&storage, request);
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expect(page.more);
+                try std.testing.expectEqual(protocol.ActivityPage.items, page.count);
+                for (page.items) |item| try std.testing.expect(item.value == .user);
+                const aggregates = &page.aggregates.?;
+                try std.testing.expectEqual(page.items[page.count - 1].position, aggregates.as_of);
+                const calls = &aggregates.call_activity;
+                try std.testing.expectEqual(total, calls.total);
+                try std.testing.expectEqual(protocol.CallActivity.max_entries, calls.count);
+                for (calls.entries, operations[total - calls.count .. total]) |entry, expected| {
+                    try std.testing.expectEqual(expected, entry.operation);
+                    try std.testing.expectEqual(0, entry.ordinal);
+                    try std.testing.expect(entry.presentation.code == .unknown_tool);
+                }
+            }
+        }
+    }.run);
+}
+
 test "live tool activity counts calls past the sixteenth Operation" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

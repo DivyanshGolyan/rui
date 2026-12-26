@@ -306,7 +306,10 @@ cp -R "$PUBLIC" "$dir"
         (tools / "npm").write_text('''#!/bin/sh
 case "$1" in
     install) exit 0 ;;
-    view) [ "$2" = "$PUBLISHED" ] || exit 1; echo 0.48.0 ;;
+    view)
+        if [ "$2" = "$PUBLISHED" ]; then echo 0.48.0; exit 0; fi
+        echo 'npm error code E404' >&2
+        exit 1 ;;
     publish) for file do :; done; cp "$file" "$LOG/"; echo "${file##*/}" >> "$LOG/order" ;;
     *) exit 1 ;;
 esac

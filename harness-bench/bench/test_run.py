@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -230,7 +231,7 @@ class DrainTest(unittest.TestCase):
                         session.events.put(event)
                     levels = [{'agents': agents, 'outcome': 'pass', 'failed': [], 'reasons': []}
                               for agents in (2, 3)]
-                    run.after_close(levels, run.drain(session), kills)
+                    run.after_close(levels, run.fault_of(session.finish), run.Measurement(kills))
                     result = run.concluded(levels, [], [2, 3])
                     self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
 
@@ -249,7 +250,9 @@ class FailingSampler(Stub):
         pass
 
     def stop(self):
-        pass
+        if self.mark == 'joined':
+            self.oom_kills = self.kills
+            return 'sampling failed'
 
 
 class SamplingTest(unittest.TestCase):
@@ -262,6 +265,7 @@ class SamplingTest(unittest.TestCase):
             ('while a level plays and again at its closing sample', OK, 'begin', ['sampling failed']),
             ('at the closing sample after a harness failure', [{'die': 'failed'}], 'broke', [lost, 'sampling failed']),
             ('in drain after a passed level', OK, 'drained', ['sampling failed']),
+            ('after the last foreground sample', OK, 'joined', ['sampling failed']),
         )
         for name, level, mark, reasons in cases:
             for kills in (0, 1):
@@ -275,6 +279,141 @@ class SamplingTest(unittest.TestCase):
                     if kills:
                         expected = ('fail', 'memory', [*reasons, 'the kernel killed 1 process(es) for memory'])
                     self.assertEqual((result['outcome'], result['broke_rule'], result['reasons']), expected)
+
+    def test_a_kill_confirmed_before_close_survives_a_later_sampler_failure(self):
+        with mock.patch.object(sample, 'Sampler', return_value=FailingSampler('joined', 0)), \
+                mock.patch.object(run.Run, 'oom_kills', side_effect=[1, 0]), mock.patch.object(run, 'SETTLE_EXIT_S', 0):
+            result = LevelsTest.played(self, [[{'die': 'failed'}]])
+        self.assertEqual((result['outcome'], result['broke_rule']), ('fail', 'memory'))
+        self.assertCountEqual(result['reasons'], ['turn: level 0 turn lost', 'sampling failed',
+                                                   'the kernel killed 1 process(es) for memory'])
+
+
+class AdmissionTest(unittest.TestCase):
+    def test_the_adapter_must_be_in_a_group_known_to_exclude_the_generator_and_runner(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        group = root / 'group'
+        (group / 'child').mkdir(parents=True)
+        adapter, generator = 700001, 700002
+        (root / 'adapter.pid').write_text(str(adapter))
+        limits = box.Limits(box.DEFAULT_SIZE.memory_bytes, 0, (0, 1, 2, 3), ((0, 1), (2, 3)))
+        read = Path.read_text
+
+        def reading(path):
+            if path == Path(f'/proc/{adapter}/cgroup'):
+                return '0::/group'
+            if path == group / 'child/cgroup.procs' and denied:
+                raise PermissionError('membership denied')
+            return read(path)
+
+        cases = (('', str(adapter), False, True), (str(adapter), str(generator), False, False),
+                 (str(adapter), str(os.getpid()), False, False), (str(adapter), str(generator), True, False),
+                 ('', '', False, False))
+        for parent, child, denied, accepted in cases:
+            with self.subTest(parent=parent, child=child, denied=denied), mock.patch.object(Path, 'read_text', reading), \
+                    mock.patch.object(box, 'read_limits', return_value=(group, limits)), \
+                    mock.patch.object(box, 'set_affinity'), mock.patch.object(sample, 'Sampler'):
+                (group / 'cgroup.procs').write_text(parent)
+                (group / 'child/cgroup.procs').write_text(child)
+                session = run.Run('slurm', root, root, {'agents': 1}, {}, {}, None)
+                session.allowed = set(range(6))
+                session.loadgen = mock.Mock()
+                session.loadgen.proc.pid = generator
+                fault = run.fault_of(session.enter_box)
+                self.assertEqual(fault and fault[0], None if accepted else 'invalid')
+                self.assertEqual(session.sampler is not None, accepted)
+                if denied:
+                    self.assertIn('membership denied', fault[1])
+
+
+class ScopeTest(unittest.TestCase):
+    def setUp(self):
+        LevelsTest.setUp(self)
+        self.group = self.root / 'scope'
+        self.group.mkdir()
+        (self.group / 'cgroup.procs').write_text('')
+
+    def played(self, systemctl, sampler):
+        def admit(session):
+            session.unit = 'fixture.scope'
+            session.group = self.group
+            session.sampler = sampler
+            self.socket = Path(session.socket_dir)
+
+        allowed = os.sched_getaffinity(0)
+        with mock.patch.object(run.Run, 'enter_box', admit), mock.patch.object(run, 'SETTLE_EXIT_S', 0), \
+                mock.patch.object(box, 'subprocess', mock.Mock(run=systemctl)), \
+                mock.patch.object(os, 'sched_setaffinity') as restore:
+            LevelsTest.played(self, [OK])
+        restore.assert_called_once_with(0, allowed)
+        self.assertFalse(self.socket.exists())
+        return json.loads((self.root / 'out/result.json').read_text())
+
+    def test_a_kill_visible_only_after_join_and_before_stop_survives_a_drain_failure(self):
+        result = 'success'
+
+        def joined():
+            nonlocal result
+            result = 'oom-kill'
+            return 'sampling failed'
+
+        def systemctl(argv, **options):
+            nonlocal result
+            if argv[1] in ('stop', 'reset-failed'):
+                result = 'success'
+            output = result if '--value' in argv else f'LoadState=loaded\nResult={result}\n'
+            return subprocess.CompletedProcess(argv, 0, output, '')
+
+        sampler = FailingSampler('drained', 0)
+        sampler.stop = joined
+        answer = self.played(systemctl, sampler)
+        self.assertEqual((answer['outcome'], answer['broke_rule']), ('fail', 'memory'))
+        self.assertEqual(answer['drain_error'], 'sampling failed')
+        self.assertEqual(answer['levels'][-1]['memory']['oom_kills'], 1)
+        self.assertEqual(answer['reasons'], ['sampling failed', 'the kernel killed 1 process(es) for memory'])
+
+    def test_a_removed_scope_is_harmless_but_a_failed_result_lookup_cannot_verify_a_pass(self):
+        for status, output, expected in ((0, 'LoadState=not-found\n', 'pass'), (1, '', 'invalid'),
+                                         (0, 'LoadState=loaded\n', 'invalid'),
+                                         (0, 'LoadState=error\nResult=success\n', 'invalid')):
+            with self.subTest(output=output):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+
+                def systemctl(argv, **options):
+                    if argv[1] == 'show':
+                        return subprocess.CompletedProcess(argv, status, output, 'lookup denied' if status else '')
+                    if 'not-found' in output:
+                        return subprocess.CompletedProcess(argv, 1, '', 'Unit fixture.scope not loaded.')
+                    return subprocess.CompletedProcess(argv, 0, '', '')
+
+                answer = self.played(systemctl, FailingSampler(None, 0))
+                self.assertEqual(answer['outcome'], expected)
+                self.assertFalse(answer.get('cleanup_errors'))
+                if status:
+                    self.assertIn('lookup denied', str(answer['reasons']))
+
+    def test_independent_cleanup_failures_are_reported_together_without_changing_the_verdict(self):
+        def systemctl(argv, **options):
+            if argv[1] == 'stop':
+                raise subprocess.TimeoutExpired(argv, options['timeout'])
+            if argv[1] == 'reset-failed':
+                return subprocess.CompletedProcess(argv, 1, '', 'reset denied')
+            return subprocess.CompletedProcess(argv, 0, 'LoadState=loaded\nResult=success\n', '')
+
+        (self.group / 'cgroup.procs').unlink()
+        for mark, kills, outcome in ((None, 0, 'pass'), ('joined', 1, 'fail')):
+            with self.subTest(outcome=outcome):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                answer = self.played(systemctl, FailingSampler(mark, kills))
+                self.assertEqual(answer['outcome'], outcome)
+                if kills:
+                    self.assertEqual(answer['broke_rule'], 'memory')
+                    self.assertIn('sampling failed', answer['reasons'])
+                errors = answer['cleanup_errors']
+                self.assertEqual(len(errors), 3)
+                for detail in ('cgroup.procs', 'stop', 'reset denied'):
+                    self.assertIn(detail, str(errors))
+                    self.assertIn(detail, report.run_line(answer, box.DEFAULT_SIZE))
 
 
 class ReadyTimeoutTest(unittest.TestCase):
@@ -320,9 +459,25 @@ class LateKillTest(unittest.TestCase):
         for name, outcome, failed, kills, expected in cases:
             with self.subTest(name):
                 level = {'agents': 2, 'outcome': outcome, 'failed': failed, 'reasons': ['why']}
-                run.after_close([level], None, kills)
+                run.after_close([level], None, run.Measurement(kills))
                 self.assertEqual((level['outcome'], level['failed']), expected)
                 self.assertEqual('why' in level['reasons'], outcome != 'pass')
+
+    def test_a_lookup_error_preserves_the_rule_that_already_failed(self):
+        for rule in ('correct', 'delay', 'memory'):
+            with self.subTest(rule):
+                level = {'outcome': 'fail', 'failed': [rule], 'reasons': ['why']}
+                run.after_close([level], None, run.Measurement(0, lookup_error='lookup denied'))
+                self.assertEqual((level['outcome'], level['failed']), ('fail', [rule]))
+                self.assertEqual(level['reasons'], ['why', 'lookup denied'])
+
+    def test_a_missing_slurm_log_is_optional_but_an_unreadable_one_is_a_failed_lookup(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        session = run.Run('slurm', root, root, {'agents': 1}, {}, {}, None)
+        self.assertEqual(session.oom_kills(), 0)
+        with mock.patch.object(Path, 'stat', side_effect=PermissionError), \
+                mock.patch.object(Path, 'read_text', side_effect=PermissionError), self.assertRaises(PermissionError):
+            session.oom_kills()
 
     def test_only_slurm_lines_report_a_kill(self):
         cases = (
@@ -369,16 +524,21 @@ def measure():
         sys.stdin.readline()
         fail('aborted')
     agents = header['levels'][level]
+    calls = attempt.get('calls', agents)
     slow = attempt.get('delay_s', 0)
     rows = [{'agent': agent, 'turn': 0, 'call': 0, 'kind': 'shell', 'sleep_ns': 0, 'sent_ns': begin + NS,
-             'next_ns': begin + NS + int(slow * NS)} for agent in range(agents)]
+             'next_ns': begin + NS + int(slow * NS)} for agent in range(calls)]
+    if not calls:
+        rows = [{'agent': 0, 'kind': 'message', 'sleep_ns': 0, 'sent_ns': begin + 40 * NS - int(slow * NS)}]
     name = f'levels/{level}-{tries}.ndjson'
-    (out / name).write_text(''.join(json.dumps(row) + '\\n' for row in rows))
+    contents = attempt.get('contents', ''.join(json.dumps(row) + '\\n' for row in rows))
+    if contents is not None:
+        (out / name).write_text(contents)
     health = {'verdict': 'valid', 'reasons': []}
     if attempt.get('late'):
         health = {'verdict': 'invalid', 'reasons': ['frame late']}
     say(type='measured', level=level, agents=agents, begin_ns=begin, end_ns=begin + 40 * NS,
-        calls=attempt.get('calls', 100), ideal_calls=100, rows=name, health=health)
+        calls=calls, ideal_calls=100, rows=name, health=health)
 
 
 say(type='listening', url='https://127.0.0.1:1', ca_file='/dev/null', **script.get('listening', {'version': 2}))
@@ -478,6 +638,50 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
                          ('fail', 2, 3, 'delay'))
         self.assertEqual((len(result['levels']), result['files_checked'], result['adapter_exit']), (2, True, 0))
+
+    def test_measurement_rows_must_account_for_the_replies_sent_in_the_window(self):
+        answer = {'agent': 0, 'kind': None, 'sleep_ns': 0, 'sent_ns': 100 * NS, 'next_ns': 100 * NS}
+        cases = (
+            ('missing', 1, None),
+            ('missing even when idle', 0, None),
+            ('empty', 1, ''),
+            ('truncated', 1, '{"agent":'),
+            ('not a row', 0, 'null'),
+            ('missing step fields', 1, json.dumps({'agent': 0, 'sent_ns': 100 * NS})),
+            ('invalid timing', 1, json.dumps(dict(answer, next_ns='late'))),
+            ('too few replies', 2, json.dumps(answer)),
+            ('too many replies', 0, json.dumps(answer)),
+            ('message', 1, json.dumps(dict(answer, kind='message'))),
+            ('reply before the window', 1, json.dumps(dict(answer, sent_ns=100 * NS - 1))),
+        )
+        for name, calls, contents in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                result = self.played([[{'calls': calls, 'contents': contents}]])
+                self.assertEqual((result['outcome'], result['invalid_at'], result['broke_rule']), ('invalid', 2, None))
+
+    def test_only_tool_calls_can_claim_a_planned_pause(self):
+        cases = (
+            ('message', 0, 2 * NS, 'invalid', None, None),
+            (None, 1, 2 * NS, 'invalid', None, None),
+            ('', 1, 2 * NS, 'invalid', None, None),
+            ('message', 0, 0, 'fail', 'delay', 2),
+            (None, 1, 0, 'fail', 'delay', 2),
+            ('shell', 1, 1_750_000_000, 'pass', None, .25),
+        )
+        for kind, calls, sleep, outcome, rule, delay in cases:
+            with self.subTest(kind=kind, sleep_ns=sleep):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                row = {'agent': 0, 'kind': kind, 'sleep_ns': sleep, 'sent_ns': 138 * NS}
+                result = self.played([[{'calls': calls, 'contents': json.dumps(row)}]])
+                self.assertEqual((result['outcome'], result['broke_rule']), (outcome, rule))
+                if delay is not None:
+                    self.assertEqual(result['levels'][0]['delay_s']['p99'], delay)
+
+    def test_zero_calls_still_counts_the_delay_of_a_pending_message(self):
+        result = self.played([[{'calls': 0, 'delay_s': .25}]])
+        level, = result['levels']
+        self.assertEqual((result['outcome'], level['steps'], level['delay_s']['p99']), ('pass', 1, .25))
 
     def test_a_late_generator_repeats_the_level_once(self):
         result = self.played([OK, [{'late': True}, {}]])

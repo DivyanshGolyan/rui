@@ -24,9 +24,12 @@ def step_delays(rows, begin_ns, end_ns):
     return delays, overlaps
 
 
+def reply_in_window(row, begin_ns, end_ns):
+    return row['kind'] != 'message' and begin_ns <= row.get('sent_ns', -1) < end_ns
+
+
 def calls_per_agent(agents, rows, begin_ns, end_ns):
-    made = collections.Counter(row['agent'] for row in rows
-                               if row['kind'] != 'message' and begin_ns <= row.get('sent_ns', -1) < end_ns)
+    made = collections.Counter(row['agent'] for row in rows if reply_in_window(row, begin_ns, end_ns))
     counts = [made[agent] for agent in range(agents)]
     return {'min': min(counts), 'max': max(counts), **distribution(counts)}
 

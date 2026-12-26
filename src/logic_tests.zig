@@ -771,7 +771,7 @@ test "the overview core reads session list pages as the client decodes them" {
     try std.testing.expect(restarted.restarts);
     try std.testing.expectEqual(overview_view.Answer{ .delta = .full, .since = full.since }, restarted.answer.?);
     _ = try overview_view.step(&state, .{ .list = .{ .page = restarted } });
-    try std.testing.expectEqual(@as(usize, 0), state.rows.items.len);
+    try std.testing.expect(state.walk.stale and !state.listedOnce());
     try std.testing.expect(state.walk.token == null);
     _ = try overview_view.step(&state, .{ .host = .{ .instance = full.since.instance, .started_at = 1_792_925_501, .slots = 2, .slots_in_use = 0 } });
     _ = try overview_view.testWalk(&state);
@@ -944,7 +944,7 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
 
 test "a since walk the Host answers in full ends on that page, and a full walk pages on" {
     var traversal = protocol_reply.SessionTraversal.init(.{ .instance = @splat(7), .generation = 40 });
-    var page: protocol_reply.SessionListPage = .{ .count = 0, .delta = .full, .since = .{ .instance = @splat(9), .generation = 3 }, .next = .{ .after = 8, .ceiling = 20 } };
+    var page: protocol_reply.SessionListPage = .{ .count = 0, .delta = .full, .since = .{ .instance = @splat(9), .generation = 3 }, .next = .{ .before = 8 } };
     var buffer: [overview_view.max_page_rows]overview_view.Listed = undefined;
     const ended = overview_view.Page.of(&traversal, &page, &buffer, true);
     try std.testing.expectEqual(overview_view.Answer{ .delta = .full, .since = page.since }, ended.answer.?);

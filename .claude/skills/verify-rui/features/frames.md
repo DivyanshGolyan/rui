@@ -2,6 +2,8 @@
 
 `frames SHA` captures each named state from a fresh run as plain PTY output, with PNG rendering unless `--no-png`. These are L1 synthetic-input captures, not physical keyboard or mouse evidence.
 
+For `frames --out DIR`, choose a new or empty directory. Keep the scenario file outside `DIR`. To retry after a failure, choose another directory or omit `--out` for a fresh one.
+
 ## Previewing all screens
 
 `shots` captures every state in the build's recipe at its own sizes; `--baseline DIR` compares the candidate with an earlier run. Changes are reported in `diff.json`. Differences alone do not fail the run.
