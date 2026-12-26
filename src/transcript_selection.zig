@@ -833,3 +833,29 @@ test "selection extraction frees a partially escaped table on allocation failure
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.quote, .{});
 }
+
+test "a drag across a quoted code wrap preserves indentation and skips the header, rails and continuation" {
+    const T = TerminalText;
+    const tone = comptime T.CodeTone.plain.code();
+    var storage: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&storage);
+    try out.writeAll(T.user_message_on ++ T.body_on ++ T.full_width_on ++ T.quote_leader);
+    try (T.CodeHeader{ .line = 2, .language = "zig" }).write(&out);
+    try out.writeAll(T.quote_leader ++ tone ++ "  abcdefghij\n\x1b[0m" ++ T.quote_leader ++ tone ++ "\n\x1b[0m" ++ T.full_width_off ++ T.body_off ++ T.user_message_off);
+    var doc: viewport.Sized(256, true) = .{ .quotes = true };
+    try doc.append(out.buffered());
+    try doc.prepare();
+    const width = 15;
+    var cells: [width * 6]vaxis.Cell = undefined;
+    layOut(&doc, .{}, width, 6, &cells);
+    const source = doc.nextLine(0).?;
+    const first: RowFor(@TypeOf(doc)) = .{ .document = &doc, .cells = cells[2 * width ..][0..width], .line = .{ .offset = source } };
+    const wrapped: RowFor(@TypeOf(doc)) = .{ .document = &doc, .cells = cells[3 * width ..][0..width], .line = .{ .offset = source } };
+    try std.testing.expectEqualStrings("↳", wrapped.cells[4].char.grapheme);
+    const drag_copy = try copy(std.testing.allocator, &doc, .of(first.spot(5), wrapped.spot(11)));
+    defer std.testing.allocator.free(drag_copy.text.bytes);
+    try std.testing.expectEqualStrings("  abcdefghij", drag_copy.text.bytes);
+    const all = try copy(std.testing.allocator, &doc, .{ .from = 0, .to = doc.length });
+    defer std.testing.allocator.free(all.text.bytes);
+    try std.testing.expectEqualStrings("  abcdefghij\n\n", all.text.bytes);
+}

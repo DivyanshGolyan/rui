@@ -203,6 +203,13 @@ pub const Listed = struct {
     from_person_at: ?u64 = null,
     unreadable: bool = false,
 
+    pub fn dupe(self: Listed, arena: Allocator) error{OutOfMemory}!Listed {
+        var copy = self;
+        copy.model = try arena.dupe(u8, self.model);
+        if (self.label) |label| copy.label = try arena.dupe(u8, label);
+        return copy;
+    }
+
     pub fn of(row: anytype) Listed {
         return .{
             .reference = referenceOf(row.reference.slice()),
@@ -1004,15 +1011,23 @@ const Walk = struct {
     stale: bool = false,
     token: ?Token = null,
     pending: Vec(Row) = .{},
+    shown: usize = 0,
     seen_above: u32 = 0,
     seen_below: u32 = 0,
     archived: ArchivedKeys = .{},
 
     fn clear(self: *Walk) void {
         self.pending.items.len = 0;
+        self.shown = 0;
         self.seen_above = 0;
         self.seen_below = 0;
         self.archived = .{};
+    }
+
+    fn showingDue(self: *const Walk) bool {
+        const arrived = self.pending.items.len;
+        const window_holds_all = self.seen_above == 0 and self.seen_below == 0;
+        return !self.listed and !self.asksChangesOnly() and window_holds_all and arrived != 0 and arrived >= 2 * self.shown;
     }
 
     fn stage(self: *Walk, row: Row, window: Window) void {
@@ -1072,10 +1087,11 @@ const Walk = struct {
                 break :blk .{ .start = .{ .since = null, .archive = .active } };
             },
             .host_changed => blk: {
+                const partial = self.shown != 0;
                 self.clear();
                 self.token = null;
                 if (self.phase == .walking) self.phase.walking.wanted = false;
-                break :blk .{};
+                break :blk if (partial) self.goStale() else .{};
             },
         };
         if (effect.ended != null) self.phase = .idle;
@@ -1769,7 +1785,16 @@ const Multi = struct {
         child_failed: bool = false,
         retry: bool = false,
     };
-    const Operation = enum { archive, pin, unpin, stop };
+    const Operation = enum {
+        archive,
+        pin,
+        unpin,
+        stop,
+
+        fn takesDescendants(self: Operation) bool {
+            return self == .archive or self == .stop;
+        }
+    };
     roster: std.AutoHashMapUnmanaged(Reference, Member) = .empty,
     staged: std.ArrayList(struct { ref: Reference, member: Member }) = .empty,
     marked: std.AutoHashMapUnmanaged(Reference, Marked) = .empty,
@@ -1921,6 +1946,7 @@ fn batchBlock(state: *const State, batch: *const Multi.Batch) ?ArchiveBlock {
 
 fn runBatch(gpa: Allocator, state: *State, operation: Multi.Operation, root: ?Reference, preview: ?*const Multi.Batch, effects: *Effects) !void {
     if (state.multi.busy()) return state.say(.attention, "Selection action in progress.", .{});
+    if (operation.takesDescendants() and !state.listedOnce()) return state.say(.attention, "Still loading chats; try again shortly.", .{});
     if (operation != .archive and !admitHostRequest(state)) return;
     var plan = try resolveBatch(gpa, state, operation, root);
     defer plan.targets.deinit(gpa);
@@ -1966,7 +1992,7 @@ fn resolveBatch(gpa: Allocator, state: *const State, operation: Multi.Operation,
             try plan.targets.append(gpa, .{ .ref = ref.*, .member = member });
         }
     }
-    if (operation == .stop or operation == .archive) try includeDescendants(gpa, state, &plan.targets);
+    if (operation.takesDescendants()) try includeDescendants(gpa, state, &plan.targets);
     return plan;
 }
 
@@ -2350,6 +2376,7 @@ pub const State = struct {
 
     fn walked(self: *State, event: WalkEvent, effects: *Effects) WalkEffect {
         self.multi.staged.clearRetainingCapacity();
+        if (self.walk.shown != 0) self.presentation_revision +%= 1;
         const effect = self.walk.apply(event);
         if (effect.became_stale) self.presentation_revision +%= 1;
         if (effect.ended) |ended| self.linked(if (ended.read) .{ .read_done = ended.ticket } else .{ .read_failed = ended.ticket }, effects);
@@ -3526,7 +3553,12 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         }
         state.walk.stage(row, windowOf(state));
     }
-    const answer = page.answer orelse return;
+    const answer = page.answer orelse {
+        if (!state.walk.showingDue()) return;
+        try showArrived(state);
+        try readFirstLines(state, effects);
+        return;
+    };
     if (answer.delta == .full and state.walk.asksChangesOnly()) {
         const restart = state.walked(.restart, effects);
         state.full_restarts +%= 1;
@@ -3581,21 +3613,48 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         if (row.archive_state != .archived) row.listed = false;
     };
     if (answer.delta != .not_modified) {
-        const before = state.rows.items.len;
-        for (state.walk.pending.items) |incoming| if (incoming.hasMembership() and incoming.archive_state != .archived and lookup(state.by_reference.items, incoming.reference) == null) {
-            var row = incoming;
-            row.read_version = null;
-            row.born_held = holding(state);
-            try state.rows.append(row);
-            if (classOf(state, &row).visible) state.presentation_revision +%= 1;
-        };
-        if (before != state.rows.items.len) try reindex(state);
+        try appendPending(state);
+        for (state.walk.pending.items) |*incoming| {
+            if (incoming.hasMembership() and incoming.archive_state == .archived) try routeArchived(state, incoming);
+        }
+        refreshArchived(state, state.walk.archived);
+        updateFromPending(state);
     }
-    if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
-        if (incoming.hasMembership() and incoming.archive_state == .archived) try routeArchived(state, incoming);
+    const dropped = capListed(state);
+    if (answer.delta == .full) {
+        state.older = state.walk.seen_below != 0 or dropped.below;
+        state.newer = state.walk.seen_above != 0 or dropped.above;
+        if (state.band == .above and !state.newer) state.band = .head;
+    } else {
+        state.older = state.older or dropped.below;
+        state.newer = state.newer or dropped.above;
+    }
+    for (state.rows.items) |row| if (!row.listed) {
+        if (state.entryOf(row.reference)) |entry| {
+            state.want(entry, null, false);
+            entry.listed = null;
+        }
     };
-    if (answer.delta != .not_modified) refreshArchived(state, state.walk.archived);
-    if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
+    try retainRows(state);
+    try arrange(state);
+    selectCursor(state, .{ .listed = .{ .opening = opening } });
+    if (stale or count != state.order.items.len or !std.meta.eql(selected, state.cursor.selected) or !std.meta.eql(summary, state.summary) or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
+}
+
+fn appendPending(state: *State) error{OutOfMemory}!void {
+    const before = state.rows.items.len;
+    for (state.walk.pending.items) |incoming| if (incoming.hasMembership() and incoming.archive_state != .archived and lookup(state.by_reference.items, incoming.reference) == null) {
+        var row = incoming;
+        row.read_version = null;
+        row.born_held = holding(state);
+        try state.rows.append(row);
+        if (classOf(state, &row).visible) state.presentation_revision +%= 1;
+    };
+    if (before != state.rows.items.len) try reindex(state);
+}
+
+fn updateFromPending(state: *State) void {
+    for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership()) {
             if (lookup(state.by_reference.items, incoming.reference)) |at| {
                 const row = &state.rows.items[at];
@@ -3637,26 +3696,28 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         retitle(state, row, title(state, &was).text);
         const after = RowPresentation.of(state, row);
         if (was_visible and classOf(state, row).visible and !before.eql(&after)) state.presentation_revision +%= 1;
-    };
-    const dropped = capListed(state);
-    if (answer.delta == .full) {
-        state.older = state.walk.seen_below != 0 or dropped.below;
-        state.newer = state.walk.seen_above != 0 or dropped.above;
-        if (state.band == .above and !state.newer) state.band = .head;
-    } else {
-        state.older = state.older or dropped.below;
-        state.newer = state.newer or dropped.above;
     }
-    for (state.rows.items) |row| if (!row.listed) {
-        if (state.entryOf(row.reference)) |entry| {
-            state.want(entry, null, false);
-            entry.listed = null;
-        }
-    };
+}
+
+fn showArrived(state: *State) error{OutOfMemory}!void {
+    try appendPending(state);
+    updateFromPending(state);
+    _ = capListed(state);
+    for (state.rows.items) |*row| row.listed = row.listed and (row.archive_state == .archived or creatorsArrived(state, row));
     try retainRows(state);
     try arrange(state);
-    selectCursor(state, .{ .listed = .{ .opening = opening } });
-    if (stale or count != state.order.items.len or !std.meta.eql(selected, state.cursor.selected) or !std.meta.eql(summary, state.summary) or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
+    state.walk.shown = state.walk.pending.items.len;
+    state.presentation_revision +%= 1;
+}
+
+fn creatorsArrived(state: *const State, row: *const Row) bool {
+    var creator = row.creator;
+    for (0..state.rows.items.len) |_| {
+        const at = lookup(state.by_reference.items, creator orelse return true) orelse return false;
+        if (!state.rows.items[at].listed) return false;
+        creator = state.rows.items[at].creator;
+    }
+    return false;
 }
 
 fn readableLine(first: ?First) FirstLineRead {
@@ -5379,7 +5440,8 @@ pub const Lines = struct {
     const Entry = union(enum) { gap, heading: usize, row: usize, empty, loading_older };
 
     fn loadingOlder(state: *const State) bool {
-        return state.band == .below and state.walk.phase == .walking and state.walk.token == null;
+        const under_arrivals = state.walk.shown != 0 and state.archive == .active and state.order.items.len != 0;
+        return state.walk.phase == .walking and state.walk.token == null and (state.band == .below or under_arrivals);
     }
 
     fn gapAt(state: *const State) ?usize {
@@ -6211,7 +6273,7 @@ fn answerWalk(state: *State, delta: Delta, since: Token, rows: []const Listed) !
         }
         const effects = try step(state, .{ .list = .{ .page = .{ .rows = stamped[0 .. end - at], .answer = last } } });
         if (end == rows.len) return effects;
-        try std.testing.expectEqual(@as(usize, 0), effects.len);
+        for (effects.slice()) |effect| try std.testing.expect(effect == .read_first_lines);
         at = end;
     }
 }
@@ -8128,12 +8190,17 @@ test "a first line arriving titles its unlabelled row" {
     var state = try testState();
     defer testRelease(&state);
     _ = try step(&state, .{ .tick = test_now_s * 1000 });
-    var reads: Reads = .{};
-    for ([_]struct { *const [6]u8, u64 }{ .{ "f6g7h8", 9 }, .{ "h8q2mz", 4 }, .{ "p3q4r5", 4 } }) |read| {
-        reads.items[reads.len] = .{ .reference = read[0].*, .position = 1, .admission = read[1], .content = test_first };
-        reads.len += 1;
-    }
-    try expectEffects(&.{.{ .read_first_lines = reads }}, try respond(&state, .full, testToken(1), &mixed));
+    _ = try testWalk(&state);
+    const first: Read = .{ .reference = "h8q2mz".*, .position = 1, .admission = 4, .content = test_first };
+    const second: Read = .{ .reference = "f6g7h8".*, .position = 1, .admission = 9, .content = test_first };
+    const third: Read = .{ .reference = "p3q4r5".*, .position = 1, .admission = 4, .content = test_first };
+    var early: Reads = .{ .len = 1 };
+    early.items[0] = first;
+    var later: Reads = .{ .len = 2 };
+    later.items[0..2].* = .{ second, third };
+    try expectEffects(&.{.{ .read_first_lines = early }}, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[0..max_page_rows], .answer = null } } }));
+    try expectEffects(&.{.{ .read_first_lines = later }}, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[max_page_rows .. 2 * max_page_rows], .answer = null } } }));
+    try expectEffects(&.{}, try step(&state, .{ .list = .{ .page = .{ .rows = mixed[2 * max_page_rows ..], .answer = .{ .delta = .full, .since = testToken(1) } } } }));
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "h8q2mz".*, .admission = 4, .line = "  summarize yesterday's CI failures\r\nand say which are new" } }));
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "f6g7h8".*, .admission = 9, .line = null } }));
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "p3q4r5".*, .admission = 5, .line = "not this one" } }));
@@ -8510,6 +8577,196 @@ test "a click that names a Session gone from the list since it was drawn changes
     try expectSelected(&state, &selected);
 }
 
+test "an opening walk shows chats as they arrive and ends as the same walk shown once" {
+    var refs: [20 * max_page_rows]Reference = undefined;
+    var rows: [refs.len]Listed = undefined;
+    for (&rows, &refs, 0..) |*row, *ref, at| {
+        _ = try std.fmt.bufPrint(ref, "c{d:0>5}", .{at});
+        row.* = session(ref, .{ .idle = ago(at + 1) }, .{ .read_version = testToken(1) });
+    }
+    rows[2].creator = refs[20];
+    rows[3].creator = refs[2];
+
+    for ([_]?usize{ null, 5 }) |picked| {
+        var shown = try testState();
+        defer testRelease(&shown);
+        var once = try testState();
+        defer testRelease(&once);
+        _ = try testWalk(&shown);
+        _ = try testWalk(&once);
+        _ = try step(&once, .{ .list = .{ .page = .{ .rows = &rows, .answer = .{ .delta = .full, .since = testToken(1) } } } });
+
+        const visible_after = [_]usize{ 6, 14, 14 } ++ @as([4]usize, @splat(32)) ++ @as([8]usize, @splat(64)) ++ @as([4]usize, @splat(128));
+        var at: usize = 0;
+        while (at < rows.len) : (at += max_page_rows) {
+            const end = at + max_page_rows;
+            const page: Page = .{ .rows = rows[at..end], .answer = if (end == rows.len) .{ .delta = .full, .since = testToken(1) } else null };
+            const effects = try step(&shown, .{ .list = .{ .page = page } });
+            if (end == rows.len) break;
+            try std.testing.expectEqual(visible_after[at / max_page_rows], shown.order.items.len);
+            try std.testing.expectEqual(@as(usize, 0), shown.arrivals.items.len);
+            try std.testing.expect(!shown.listedOnce());
+            if (at == 0) {
+                try std.testing.expect(hasEffect(effects, .read_first_lines));
+                try std.testing.expect(shown.find(refs[2]) == null and shown.find(refs[3]) == null);
+                const text = try screenText(&shown, 46, 30, .{});
+                defer std.testing.allocator.free(text);
+                try std.testing.expect(std.mem.indexOf(u8, text, "Loading older chats") != null);
+                if (picked) |row| selectCursor(&shown, .{ .row = refs[row] });
+            }
+            if (end >= 32) try std.testing.expect(shown.find(refs[3]) != null);
+        }
+        if (picked) |row| selectCursor(&once, .{ .row = refs[row] });
+
+        try std.testing.expect(shown.listedOnce());
+        try std.testing.expectEqual(rows.len, shown.order.items.len);
+        for (shown.order.items, once.order.items) |left, right| {
+            try std.testing.expectEqualStrings(&once.rows.items[right].reference, &shown.rows.items[left].reference);
+            try std.testing.expectEqual(once.nodes.items[right].depth, shown.nodes.items[left].depth);
+        }
+        try std.testing.expectEqualDeep(once.cursor.selected, shown.cursor.selected);
+        try std.testing.expectEqualDeep(once.summary, shown.summary);
+        try std.testing.expectEqual(once.older, shown.older);
+        try std.testing.expectEqual(once.newer, shown.newer);
+        const text = try screenText(&shown, 46, 30, .{});
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Loading older chats") == null);
+    }
+}
+
+test "an opening walk holds an open child back until its creator arrives, whichever is read first" {
+    var rows: [2 * max_page_rows]Listed = undefined;
+    for (&rows, 0..) |*row, at| row.* = session(&.{ 'd', 'd', 'd', 'd', '0' + @as(u8, @intCast(at / 10)), '0' + @as(u8, @intCast(at % 10)) }, .{ .idle = ago(at + 1) }, .{ .read_version = testToken(1) });
+    const child = rows[0].reference;
+    rows[0].creator = rows[max_page_rows].reference;
+    rows[1].creator = child;
+    const observed: Observed = .{ .read_version = testToken(3), .reference = child, .work = fixtureWork(.{ .state = .{ .working = ago(0) } }), .opening = false };
+    for ([_]bool{ false, true }) |observed_first| {
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .conversation = child });
+        if (observed_first) _ = try step(&state, .{ .observed = observed });
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
+        if (!observed_first) _ = try step(&state, .{ .observed = observed });
+        try std.testing.expectEqual(max_page_rows - 2, state.order.items.len);
+        try std.testing.expect(position(&state, child) == null and position(&state, rows[1].reference) == null);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[max_page_rows..], .answer = null } } });
+        try std.testing.expectEqual(rows.len, state.order.items.len);
+        try std.testing.expectEqual(1, state.nodes.items[state.order.items[position(&state, child).?]].depth);
+        try std.testing.expectEqualDeep(observed.work.state, state.find(child).?.state);
+    }
+}
+
+test "an opening walk leaves the Archived window's chats as that window read them" {
+    var rows: [2 * max_page_rows]Listed = undefined;
+    for (&rows, 0..) |*row, at| row.* = session(&.{ 'f', 'f', 'f', 'f', '0' + @as(u8, @intCast(at / 10)), '0' + @as(u8, @intCast(at % 10)) }, .{ .idle = ago(at + 1) }, .{ .read_version = testToken(1) });
+    var archived = session("arch01", .{ .stopped = .{ .since = test_now_s, .cause = .stop } }, .{ .label = "Kept archived", .archive_state = .archived, .archive_seq = 10 });
+    archived.creator = "gone01".*;
+    var state = try testState();
+    defer testRelease(&state);
+    _ = try testWalk(&state);
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
+    var effects: Effects = .{};
+    try changeArchiveView(&state, .archived, &effects);
+    const read = effects.slice()[0].read_archived;
+    _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(1), .rows = &.{archived}, .first = 10, .last = 10, .more_above = false, .more_below = false } } });
+    try std.testing.expect(state.find(archived.reference) != null);
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[max_page_rows..], .answer = null } } });
+    try std.testing.expectEqual(rows.len, state.walk.shown);
+    try std.testing.expect(state.find(archived.reference).?.listed);
+    try std.testing.expectEqual(1, state.order.items.len);
+}
+
+test "stopping or archiving a selection waits until the opening walk has every chat" {
+    var rows: [max_page_rows + 1]Listed = undefined;
+    for (&rows, 0..) |*row, at| row.* = session(&.{ 'e', 'e', 'e', 'e', 'e', '0' + @as(u8, @intCast(at)) }, .{ .working = ago(at + 1) }, .{ .read_version = testToken(1) });
+    rows[0].descendant_count = 1;
+    rows[max_page_rows].creator = rows[0].reference;
+    for ([_]struct { Action, std.meta.Tag(Effect) }{ .{ .bulk_stop, .stop }, .{ .bulk_archive, .archive } }) |case| for ([_]bool{ false, true }) |failed| {
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
+        state.cursor.selected = .{ .session = rows[0].reference };
+        _ = try press(&state, .toggle_row);
+        if (failed) _ = try step(&state, .{ .list = .failed });
+        const early = try press(&state, case[0]);
+        try std.testing.expect(!hasEffect(early, case[1]));
+        try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "Still loading chats") != null);
+        try std.testing.expect(state.marked(rows[0].reference));
+        if (failed) _ = try refresh(&state, .full, testToken(1), &rows) else _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[max_page_rows..], .answer = .{ .delta = .full, .since = testToken(1) } } } });
+        _ = try press(&state, .collapse_tree);
+        const target = switch ((try press(&state, case[0])).slice()[0]) {
+            .stop => |reference| reference,
+            .archive => |request| request.reference,
+            else => return error.UnexpectedEffect,
+        };
+        try std.testing.expectEqualStrings(&rows[max_page_rows].reference, &target);
+    };
+}
+
+test "an opening walk drops no chat it has shown: past the row window it waits for the last page" {
+    const rows = try std.testing.allocator.alloc(Listed, 2 * max_rows + max_page_rows);
+    defer std.testing.allocator.free(rows);
+    for (rows, 0..) |*row, at| {
+        var ref: Reference = undefined;
+        _ = try std.fmt.bufPrint(&ref, "g{d:0>5}", .{at});
+        row.* = session(&ref, .{ .idle = ago(at + 1) }, .{ .read_version = testToken(1) });
+    }
+    const pinned = &rows[max_rows + 1];
+    pinned.pin_order = 3;
+    var state = try testState();
+    defer testRelease(&state);
+    _ = try testWalk(&state);
+    var at: usize = 0;
+    while (at < 2 * max_rows) : (at += max_page_rows) {
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[at..][0..max_page_rows], .answer = null } } });
+        if (at + max_page_rows < max_rows) continue;
+        try std.testing.expectEqual(max_rows, state.order.items.len);
+        try std.testing.expect(state.find(rows[max_rows - 1].reference) != null and state.find(pinned.reference) == null);
+    }
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[at..], .answer = .{ .delta = .full, .since = testToken(1) } } } });
+    try std.testing.expect(state.find(rows[max_rows - 1].reference) == null and state.find(pinned.reference) != null);
+}
+
+test "pinning and unpinning a selection work while the opening walk loads" {
+    for ([_]bool{ false, true }) |pinned| {
+        var rows: [max_page_rows]Listed = undefined;
+        for (&rows, 0..) |*row, at| row.* = session(&.{ 'h', 'h', 'h', 'h', 'h', '0' + @as(u8, @intCast(at)) }, .{ .idle = ago(at + 1) }, .{ .pin_order = if (pinned) at + 1 else null, .read_version = testToken(1) });
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &rows, .answer = null } } });
+        state.cursor.selected = .{ .session = rows[0].reference };
+        _ = try press(&state, .toggle_row);
+        try expectEffects(&.{.{ .pin = .{ .reference = rows[0].reference, .pinned = !pinned } }}, try press(&state, .bulk_pin));
+    }
+}
+
+test "chats shown by an opening walk that fails or loses its Host stay stale until a walk that omits them drops them" {
+    var rows: [max_page_rows + 1]Listed = undefined;
+    for (&rows, 0..) |*row, at| row.* = session(&.{ 'b', 'b', 'b', 'b', 'b', '0' + @as(u8, @intCast(at)) }, .{ .idle = ago(at + 1) }, .{ .label = "kept", .read_version = testToken(1) });
+    for ([_]bool{ false, true }) |host_changed| {
+        var state = try testState();
+        defer testRelease(&state);
+        _ = try testWalk(&state);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
+        const revision = state.presentation_revision;
+        if (host_changed) {
+            var effects: Effects = .{};
+            _ = state.walked(.host_changed, &effects);
+        } else _ = try step(&state, .{ .list = .failed });
+        try std.testing.expect(state.presentation_revision != revision);
+        try std.testing.expect(state.walk.stale and !state.listedOnce());
+        try std.testing.expectEqual(max_page_rows, state.order.items.len);
+        if (host_changed) _ = try step(&state, .{ .list = .failed });
+        _ = try refresh(&state, .full, testToken(2), rows[1..]);
+        try std.testing.expectEqual(max_page_rows, state.order.items.len);
+        try std.testing.expect(state.find(rows[0].reference) == null and !state.walk.stale);
+    }
+}
+
 test "SUI-130 Active roster walks commit one complete listing at a time" {
     try activeRosterPaging();
     try activeRosterDuplicates();
@@ -8524,10 +8781,10 @@ test "the roster walk owner decides every phase and freshness against every even
     const ticket: host_link.Ticket = .{ .slot = .target0, .epoch = 7 };
     const known: Token = testToken(3);
     const good: Token = testToken(9);
-    for (std.enums.values(Phase)) |phase| for (std.enums.values(Freshness)) |freshness| for (std.enums.values(Happening)) |happening| {
+    for (std.enums.values(Phase)) |phase| for (std.enums.values(Freshness)) |freshness| for (std.enums.values(Happening)) |happening| for ([_]usize{ 0, max_page_rows }) |shown| {
         const listed_before = freshness == .fresh or freshness == .stale_listed;
         const stale_before = freshness == .stale_never or freshness == .stale_listed;
-        var walk: Walk = .{ .listed = listed_before, .stale = stale_before, .token = if (phase == .since_walking) known else null };
+        var walk: Walk = .{ .listed = listed_before, .stale = stale_before, .token = if (phase == .since_walking) known else null, .shown = shown };
         switch (phase) {
             .idle => {},
             .walking, .since_walking => walk.phase = .{ .walking = .{ .since = phase == .since_walking, .wanted = true, .ticket = ticket } },
@@ -8536,7 +8793,7 @@ test "the roster walk owner decides every phase and freshness against every even
         const idle = phase == .idle;
         if (happening != .host_changed and idle != (happening == .start)) continue;
         if (happening == .restart and phase != .since_walking) continue;
-        errdefer std.debug.print("phase={s} freshness={s} happening={s}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening) });
+        errdefer std.debug.print("phase={s} freshness={s} happening={s} shown={d}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening), shown });
 
         const effect = walk.apply(switch (happening) {
             .start => .{ .start = ticket },
@@ -8582,6 +8839,7 @@ test "the roster walk owner decides every phase and freshness against every even
             .host_changed => {
                 token = null;
                 if (walking) wanted = false;
+                stale = stale or shown != 0;
             },
         }
         try std.testing.expectEqual(started, effect.start);

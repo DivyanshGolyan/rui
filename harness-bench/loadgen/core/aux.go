@@ -36,7 +36,7 @@ type auxFile struct {
 	MaxPerAgent int             `json:"max_per_agent"`
 }
 
-func parseAux(raws []json.RawMessage, route string) ([]Aux, error) {
+func parseAux(raws []json.RawMessage, modelPath string) ([]Aux, error) {
 	var out []Aux
 	names := map[string]bool{}
 	for i, raw := range raws {
@@ -54,7 +54,7 @@ func parseAux(raws []json.RawMessage, route string) ([]Aux, error) {
 			err = errors.New("name is empty or used twice")
 		case !strings.HasPrefix(a.Match.Path, "/"):
 			err = errors.New("match path must start with /")
-		case a.Match.Path == route && a.Match == AuxMatch{Path: route}:
+		case a.Match.holds(AuxRequest{Path: modelPath}):
 			err = errors.New("a match on the route needs no_tools, system_contains or model")
 		case a.MaxPerAgent < 1:
 			err = errors.New("max_per_agent must be at least 1")

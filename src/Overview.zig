@@ -45,6 +45,7 @@ const stderr = @import("stderr.zig");
 const test_poll = @import("test_poll");
 const app_events = @import("testing/app_events.zig");
 const view = @import("overview_view.zig");
+const ListWalk = @import("list_walk.zig");
 const overview_search = @import("overview_search.zig");
 const tui_keys = @import("tui_keys.zig");
 const SearchWorker = @import("overview_search_worker.zig");
@@ -260,7 +261,7 @@ const Answer = union(enum) {
     host: HostRead,
     start_host: struct { read: HostRead, launch: HostLaunch },
     dialed: Dialed,
-    page: protocol_reply.SessionListPage,
+    list: struct { walk: ListWalk, batch: ListWalk.Batch, fetched: protocol_reply.SessionListPage },
     archived: protocol_reply.ArchivedWindowPage,
     lines: [view.max_first_line_reads]Line,
     reply: Reply,
@@ -276,6 +277,7 @@ const Answer = union(enum) {
 
     fn deinit(self: *Answer, gpa: std.mem.Allocator) void {
         switch (self.*) {
+            .list => |*list| list.batch.deinit(),
             .mcp => |reply| gpa.free(reply),
             .menu => |*menu| menu.value.deinit(gpa),
             .model_refresh => |*reply| reply.menu.deinit(gpa),
@@ -401,7 +403,7 @@ title: session_chrome.Title = .{},
 commands: Commands = .{},
 job: Job = .list,
 answer: Answer = .none,
-walk: @import("list_walk.zig") = .{},
+walk: ListWalk = .{},
 scratch: ?std.Io.File = null,
 
 opened: view.Reference = @splat(0),
@@ -2394,8 +2396,8 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             self.answer = .{ .start_host = .{ .launch = launch, .read = self.ops.host(self) } };
         },
         .list => {
-            self.answer = .{ .page = undefined };
-            if (try self.ops.list(self, requests, self.walk.traversal.cursor, self.walk.traversal.archive, &self.answer.page)) |failure| return failure.err();
+            self.answer = .{ .list = .{ .walk = self.walk, .batch = .init(self.init.gpa), .fetched = undefined } };
+            try self.readList(requests, &self.answer.list);
         },
         .archived => |read| {
             self.answer = .{ .archived = undefined };
@@ -2447,6 +2449,18 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             const result = edit.request.execute(self.init, self.options.store);
             self.answer = .{ .connection_edit = .{ .result = result, .saved = self.readSavedConnections() } };
         },
+    }
+}
+
+fn readList(self: *Self, requests: client.Requests, list: *@FieldType(Answer, "list")) !void {
+    const started = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
+    while (true) {
+        try requests.check();
+        if (try self.ops.list(self, requests, list.walk.traversal.cursor, list.walk.traversal.archive, &list.fetched)) |failure| return failure.err();
+        var rows: [view.max_page_rows]view.Listed = undefined;
+        try list.batch.add(list.walk.page(&list.fetched, &rows));
+        if (list.batch.done(std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds - started, list.walk.budget_ns)) return;
+        if (self.commands.waitingAcrossThreads()) return;
     }
 }
 
@@ -2507,8 +2521,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         },
         .list => {
             outcome catch return self.event(.{ .list = .failed });
-            var rows: [view.max_page_rows]view.Listed = undefined;
-            const page = self.walk.page(&answer.page, &rows);
+            self.walk = answer.list.walk;
+            const page = answer.list.batch.page();
             if (page.answer == null) self.queue(.list);
             return self.event(.{ .list = .{ .page = page } });
         },
@@ -3993,6 +4007,83 @@ test "overview search preserves canonical Store failures during polling upgrade 
             }
         }
     }
+}
+
+test "a walk reads several pages in each job until its budget is spent" {
+    const pages = 2 * ListWalk.max_batch_pages + 6;
+    const Listing = struct {
+        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            _ = try fake_operations.list(self, requests, cursor, archive, page);
+            const at = Seen.now.lists - 1;
+            var reference: [6]u8 = undefined;
+            _ = try std.fmt.bufPrint(&reference, "w{d:0>5}", .{at});
+            try page.rows[0].reference.set(&reference);
+            page.rows[0].label = try protocol.Bounded(100).from("Named");
+            if (at + 1 < pages) page.next = .{};
+            return null;
+        }
+    };
+    var ops = fake_operations;
+    ops.list = Listing.list;
+    var cancellation: client.Cancellation = .{};
+    for ([_]struct { budget_ns: i96, jobs: usize }{
+        .{ .budget_ns = std.math.maxInt(i96), .jobs = 3 },
+        .{ .budget_ns = 0, .jobs = pages },
+    }) |case| {
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        Seen.now.listed = 1;
+        try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
+        var jobs: usize = 0;
+        while (true) {
+            overview.walk.budget_ns = case.budget_ns;
+            try overview.dispatch(.all);
+            if (overview.worker.thread == null) break;
+            if (overview.job == .list) jobs += 1;
+            try rig.answered();
+            try std.testing.expect(try overview.complete() == null);
+        }
+        try std.testing.expectEqual(case.jobs, jobs);
+        try std.testing.expectEqual(pages, Seen.now.lists);
+        try std.testing.expectEqual(pages, view.Lines.count(&overview.state));
+    }
+}
+
+test "a command queued during a walk runs before its next page" {
+    const pages = 4;
+    const Listing = struct {
+        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            _ = try fake_operations.list(self, requests, cursor, archive, page);
+            const at = Seen.now.lists - 1;
+            var reference: [6]u8 = undefined;
+            _ = try std.fmt.bufPrint(&reference, "w{d:0>5}", .{at});
+            try page.rows[0].reference.set(&reference);
+            if (at + 1 < pages) page.next = .{};
+            if (at == 1) self.queueHost(null);
+            return null;
+        }
+    };
+    var ops = fake_operations;
+    ops.list = Listing.list;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    Seen.now.listed = 1;
+    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
+    var ran_after: ?usize = null;
+    while (true) {
+        overview.walk.budget_ns = std.math.maxInt(i96);
+        try overview.dispatch(.all);
+        if (overview.worker.thread == null) break;
+        if (overview.job == .host and Seen.now.lists != 0) ran_after = Seen.now.lists;
+        try rig.answered();
+        try std.testing.expect(try overview.complete() == null);
+    }
+    try std.testing.expectEqual(2, ran_after);
+    try std.testing.expectEqual(pages, Seen.now.lists);
+    try std.testing.expectEqual(pages, view.Lines.count(&overview.state));
 }
 
 test "a canonical Store failure in a listing ends the overview" {
@@ -10604,6 +10695,7 @@ test "SUI-108 App overview keyboard and pointer precedence" {
 fn pollIntoArchived(rig: *Rig) !void {
     const overview = rig.overview;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
+    overview.walk.budget_ns = 0;
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .list);
     try rig.answered();
@@ -10710,7 +10802,7 @@ fn archivedLaterWindowCase() !void {
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .list);
     try rig.answered();
-    try std.testing.expectEqualDeep(Script.archived, overview.answer.page.rows[0].read_version);
+    try std.testing.expectEqualDeep(Script.archived, overview.answer.list.batch.rows.items[0].read_version);
     try std.testing.expect(try overview.complete() == null);
     try std.testing.expectEqualDeep(Script.through, overview.state.walk.token.?);
     try std.testing.expectEqual(view.ArchiveState.archived, overview.state.find(Script.target).?.archive_state);

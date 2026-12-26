@@ -213,6 +213,23 @@ class StoreSchemaVersionTest(unittest.TestCase):
             with self.subTest(parent=parent, head=head, main=main, merged=merged):
                 self.assertIsNotNone(stacked_schema_error(*map(history, (parent, head, main, merged))))
 
+    def test_main_base_skips_only_an_absent_remote_ref(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            self.assertIsNone(main_base(root))
+            broken = root / "broken"
+            broken.mkdir()
+            (broken / ".git").write_text("gitdir: missing-repository\n")
+            probe = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=broken, capture_output=True, text=True)
+            self.assertEqual(probe.returncode, 128)
+            self.assertTrue(probe.stderr.strip())
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                main_base(broken)
+            self.assertEqual(failure.exception.returncode, probe.returncode)
+            self.assertEqual(failure.exception.stderr, probe.stderr)
+            self.assertIn(probe.stderr.strip(), str(failure.exception))
+
     def test_a_stacked_pr_counts_from_the_branch_it_names_and_otherwise_from_main(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -234,6 +251,7 @@ class StoreSchemaVersionTest(unittest.TestCase):
             run("update-ref", "refs/remotes/origin/parent", parent)
             run("update-ref", "refs/remotes/origin/copy", parent)
             commit("child")
+            run("tag", "origin/main", parent)
             saved = os.environ.get("GITHUB_BASE_REF")
             try:
                 for base_ref, expected in (("parent", [parent]), ("main", [main]), ("", [main])):

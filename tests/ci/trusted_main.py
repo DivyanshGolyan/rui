@@ -1,13 +1,51 @@
 import io
+from pathlib import Path
+import stat
 import subprocess
+
+import git_command
 
 
 def git(root, *args, input=None):
     return subprocess.check_output(["git", "-C", str(root), *args], input=input, stderr=subprocess.PIPE)
 
 
-def merge_base(root):
-    return git(root, "merge-base", "HEAD", "origin/main").decode().strip()
+def _ref_absent(root, ref):
+    loose = Path(root) / git_command.git("rev-parse", "--git-path", ref, cwd=root)
+    try:
+        if not stat.S_ISDIR(loose.lstat().st_mode):
+            return False
+    except FileNotFoundError:
+        try:
+            git_command.git("show-ref", "--exists", ref, cwd=root)
+            return False
+        except git_command.GitError as error:
+            if error.returncode != 129:
+                return error.returncode == 2
+    try:
+        git_command.git("show-ref", "--verify", "--quiet", ref, cwd=root)
+    except git_command.GitError as error:
+        return error.returncode == 1 and not error.stderr
+    return False
+
+
+def origin_main(root) -> str | None:
+    ref = "refs/remotes/origin/main"
+    try:
+        return git_command.git("show-ref", "--verify", "--hash", ref, cwd=root)
+    except git_command.GitError as failure:
+        if failure.returncode != 128:
+            raise
+        try:
+            if _ref_absent(root, ref):
+                return None
+        except OSError as error:
+            raise failure from error
+        raise
+
+
+def merge_base(root, main="origin/main"):
+    return git(root, "merge-base", "HEAD", main).decode().strip()
 
 
 def missing(base, subject):
@@ -15,7 +53,7 @@ def missing(base, subject):
 
 
 def blob(root, base, path) -> bytes | None:
-    entry = git(root, "--literal-pathspecs", "ls-tree", "-z", base, "--", path).split()
+    entry = git(root, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", base, "--", path).split()
     if entry[1:2] != [b"blob"]:
         return None
     return git(root, "cat-file", "blob", entry[2].decode())

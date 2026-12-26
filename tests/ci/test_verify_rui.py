@@ -437,9 +437,9 @@ case "$1 $2" in
         if [ "$FAIL" = request ] && [ "$6" = one ]; then exit 9; fi
         cat "$HOME/capture" ;;
     'session inspect')
-        [ "$5" = --session ] || exit 2
+        [ "$5" = --session ] && [ "$7" = --profile ] || exit 2
         [ "$FAIL" != session ] || exit 9
-        echo '{}' ;;
+        printf '{"session":{"reference":"%s"},"profile":"%s"}' "$6" "$8" ;;
     'session list') echo '[]' ;;
     'host status')
         if [ -f "$HOME/stopped" ]; then echo '{"status":"unavailable"}'
@@ -468,6 +468,36 @@ esac
         self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
+    def test_evidence_saves_a_distinct_full_report_for_each_registered_session(self):
+        sessions = {"Other": "c05f9p"}
+        self.meta.update(no_sessions=True, sessions=sessions)
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.module["cmd_evidence"](self.args)
+        out = self.evidence / "export"
+        original, = out.glob("*-inspect.json")
+
+        sessions.update({"other": "jm15ge", "Agent name": "tz05sr", "agent name": "j375n3", "../escape": "5amfa2",
+                         "a/b": "y85vcz", "a_b": "p8age3", "@612f62": "q4tnkc", "é" * 50: "my0qnp"})
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.module["cmd_evidence"](self.args)
+        reports = {path.stem: json.loads(path.read_text()) for path in out.glob("*-inspect.json")}
+        self.assertEqual(reports[original.stem]["session"]["reference"], sessions["Other"])
+        self.assertCountEqual([(r["session"]["reference"], r["profile"]) for r in reports.values()],
+                              [(sid, "full") for sid in sessions.values()])
+        self.assertEqual(len({name.casefold() for name in reports}), len(sessions))
+        for label in ("other", "agent name", "a_b"):
+            self.assertEqual(reports[f"{label}-inspect"]["session"]["reference"], sessions[label])
+        summary = json.loads((self.evidence / "summary.json").read_text())
+        self.assertEqual(summary["exports_rc"], {"request-list": 0, "sessions": 0, **dict.fromkeys(reports, 0)})
+
+    def test_evidence_includes_sessions_added_to_the_default_cast(self):
+        self.meta["sessions"]["other"] = "jm15ge"
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.module["cmd_evidence"](self.args)
+        commands = self.module["read_jsonl"](self.evidence / "commands.jsonl")
+        self.assertCountEqual([c["argv"][5:] for c in commands if c["argv"][1:3] == ["session", "inspect"]],
+                              [["--session", sid, "--profile", "full"] for sid in self.meta["sessions"].values()])
+
     def test_evidence_reports_incomplete_exports_and_keeps_inspection_results(self):
         for failure in ("request", "session", "parse", "none", "empty"):
             with self.subTest(failure=failure):
@@ -491,6 +521,68 @@ esac
                 else:
                     for name in ("demo-inspect", "approve-inspect"):
                         self.assertEqual(summary["exports_rc"][name], 9 if failure == "session" else 0)
+
+    def test_cleanup_keeps_scratch_until_the_session_registry_is_recorded(self):
+        self.meta.pop("sessions")
+        self.meta["no_sessions"] = True
+        for recorded in (False, True):
+            if recorded:
+                self.meta["sessions"] = {}
+            (self.root / "run.json").write_text(json.dumps(self.meta))
+            with self.assertRaises(SystemExit) as status:
+                self.module["cmd_cleanup"](self.args)
+            self.assertEqual(status.exception.code, 0 if recorded else 1)
+            summary = json.loads((self.evidence / "summary.json").read_text())
+            self.assertEqual(bool(summary.get("registry_error")), not recorded)
+            self.assertEqual(summary["exports_rc"], {"request-list": 0, "sessions": 0})
+            self.assertEqual([c["inspect_rc"] for c in summary["captures"]], [0, 0])
+            report = self.module["read_jsonl"](self.root / "cleanup.jsonl")[-1]
+            self.assertEqual(report["export"], "succeeded" if recorded else "failed")
+            self.assertEqual(report["teardown"], "succeeded")
+            self.assertEqual(self.capture.exists(), not recorded)
+
+    def export_with_timeout(self, resource, target):
+        class StalledRun(self.module["Run"]):
+            def rui_cmd(self, *argv, **kwargs):
+                if argv[:2] == (resource, "inspect") and target in argv:
+                    command = [str(self.rui), *map(str, argv)]
+                    raise subprocess.TimeoutExpired(command, 1, output=b"partial", stderr=b"diagnostic")
+                return super().rui_cmd(*argv, **kwargs)
+
+        with self.assertRaises(SystemExit) as status:
+            self.module["export_evidence"](StalledRun(self.root))
+        self.assertEqual(status.exception.code, 1)
+        commands = self.module["read_jsonl"](self.evidence / "commands.jsonl")
+        self.assertEqual([c["rc"] for c in commands if target in c["argv"]], [124])
+        return json.loads((self.evidence / "summary.json").read_text())
+
+    def test_evidence_keeps_other_reports_and_requests_after_a_session_timeout(self):
+        self.meta["sessions"] = {"other": "jm15ge", **self.meta["sessions"]}
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        summary = self.export_with_timeout("session", "jm15ge")
+        out = self.evidence / "export"
+        self.assertEqual(summary["exports_rc"]["other-inspect"], 124)
+        self.assertEqual((out / "other-inspect.json").read_text(), "partial")
+        diagnostic = out / "other-inspect.stderr"
+        self.assertIn("diagnostic", diagnostic.read_text())
+        self.assertIn("timed out", diagnostic.read_text())
+        for label in ("demo", "approve"):
+            self.assertEqual(summary["exports_rc"][f"{label}-inspect"], 0)
+            report = json.loads((out / f"{label}-inspect.json").read_text())
+            self.assertEqual((report["session"]["reference"], report["profile"]), (self.meta["sessions"][label], "full"))
+        self.assertEqual([(c["key"], c["inspect_rc"]) for c in summary["captures"]], [("one", 0), ("two", 0)])
+        for key in ("one", "two"):
+            self.assertEqual((out / f"request-{key}.json").read_text(), "saved request")
+        self.module["cmd_evidence"](self.args)
+        self.assertFalse(diagnostic.exists())
+        self.assertEqual(json.loads((out / "other-inspect.json").read_text())["session"]["reference"], "jm15ge")
+
+    def test_evidence_keeps_later_captures_after_a_request_timeout(self):
+        summary = self.export_with_timeout("request", "one")
+        self.assertEqual([(c["key"], c["inspect_rc"]) for c in summary["captures"]], [("one", 124), ("two", 0)])
+        out = self.evidence / "export"
+        self.assertIn("timed out", (out / "request-one.json").read_text())
+        self.assertEqual((out / "request-two.json").read_text(), "saved request")
 
     def test_cleanup_stops_the_fixture_and_keeps_captures_until_export_succeeds(self):
         def child(*argv, **kwargs):
@@ -2104,20 +2196,26 @@ while True:
             with self.subTest(label):
                 self.assertEqual(source(build, scenario), expected)
 
+    def run_frames_command(self, root, scenario, hooks, *, out=None, jobs=1, only=None, sizes=None):
+        command = self.helper["cmd_frames"]
+        source = root / "scenario.json"
+        source.write_text(scenario if isinstance(scenario, str) else json.dumps(scenario))
+        args = types.SimpleNamespace(sha="a" * 40, scenario=str(source), only=only, sizes=sizes,
+                                     out=out, jobs=jobs, no_png=True, keep=False, record=False)
+        replacements = {"CACHE": root, "load_build": lambda _sha: {"screen_library": "/test/library"}, **hooks}
+        with patch.dict(command.__globals__, replacements), patch.dict(os.environ), \
+                patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")):
+            command(args)
+
     def run_frames_scenario(self, scenario, sizes=None, capture_ok=True, only=None, failing_state=None,
                             initial_frames=(COMPOSER,), real_steps=False, hooks=None):
-        command = self.helper["cmd_frames"]
         calls = []
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            source = root / "scenario.json"
-            source.write_text(json.dumps(scenario))
             run = types.SimpleNamespace(root=root, home=root / "home", store=root / "store",
                                         evidence=root / "evidence", project=root, rui=Path("/pinned/rui"),
                                         sock=root / "tmux.sock", meta={"sha": "a" * 40},
                                         env=lambda **extra: extra, own=lambda *_args, **_kw: None)
-            args = types.SimpleNamespace(sha="a" * 40, scenario=str(source), only=only, sizes=sizes,
-                                         out=str(root / "out"), no_png=True, keep=False, record=False)
 
             class Terminal:
                 def __init__(self, _run, state, size):
@@ -2161,13 +2259,10 @@ while True:
                                 ("seed", [entry["label"] for entry in cast])),
                             "frame_wait": lambda _run, target, text, *a: calls.append(("wait", target.state["name"], text)),
                             "frame_ready": lambda target, state, **kw: calls.append(("ready", state["name"])), "FrameTerminal": Terminal,
-                            "load_build": lambda _sha: {"screen_library": "/test/library"},
                             "frame_steps": self.helper["frame_steps"] if real_steps else steps, "frame_capture": capture}
             replacements.update(hooks or {})
-            with patch.dict(command.__globals__, replacements), patch.dict(os.environ), \
-                    patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                command(args)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.run_frames_command(root, scenario, replacements, out=str(root / "out"), only=only, sizes=sizes)
             records = json.loads((root / "out/frames.json").read_text())
         return calls, records
 
@@ -2487,6 +2582,423 @@ while True:
         data["states"][-1]["needs"] = ["between"]
         self.helper["validate_scenario"](data)
 
+    def test_frames_preserve_occupied_output_before_starting_a_run_or_worker(self):
+        parallel = self.helper["frames_in_parallel"]
+
+        def unexpected(*_args, **_kwargs):
+            self.fail("started capture in an occupied output directory")
+
+        for jobs, artifact in ((1, "empty@140x40.png"), (1, "pairs.json"), (1, "scenario.json"),
+                               (2, ".shard-0/frames.json"), (2, ".notes")):
+            with self.subTest(jobs=jobs, artifact=artifact), tempfile.TemporaryDirectory() as temp:
+                out = Path(temp) / "out"
+                old = out / artifact
+                old.parent.mkdir(parents=True)
+                old.write_bytes(b"previous")
+                hooks = {"frame_run": unexpected, "frames_in_parallel": lambda *a: parallel(*a, spawn=unexpected)}
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as refused:
+                    self.run_frames_command(Path(temp), self.scenario(), hooks, out=str(out), jobs=jobs)
+                self.assertEqual(refused.exception.code, 2)
+                self.assertIn("output must be empty", err.getvalue())
+                self.assertEqual({p: p.read_bytes() for p in out.rglob("*") if p.is_file()}, {old: b"previous"})
+
+    def test_default_frame_output_keeps_failed_attempts_separate_when_the_clock_repeats(self):
+        parallel = self.helper["frames_in_parallel"]
+
+        def crashed(*_args, **_kwargs):
+            return types.SimpleNamespace(wait=lambda: 1)
+
+        with tempfile.TemporaryDirectory() as temp:
+            hooks = {"time": types.SimpleNamespace(strftime=lambda _fmt: "same-second"),
+                     "frames_in_parallel": lambda *a: parallel(*a, spawn=crashed)}
+            outputs = []
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()) as stdout, self.assertRaises(SystemExit) as failed:
+                    self.run_frames_command(Path(temp), self.scenario(), hooks, jobs=2)
+                self.assertEqual(failed.exception.code, 1)
+                outputs.append(Path(stdout.getvalue().strip()))
+            self.assertNotEqual(*outputs)
+            for out in outputs:
+                self.assertTrue((out / "frames.json").is_file())
+
+    def test_parallel_frames_capture_the_saved_recipe_when_the_source_changes(self):
+        recipe = r'''{"sizes": "80x24", "states": [
+            {"name": "default", "open": "overview", "steps": [], "note": "\u007bdivider}"},
+            {"name": "pinned", "open": "overview", "steps": [], "note": "\u007brule}", "sizes": "80x24"}
+        ]}'''
+        parallel = self.helper["frames_in_parallel"]
+
+        def spawn(argv, **_kwargs):
+            (root / "scenario.json").write_text(recipe.replace("80x24", "120x30"))
+            self.helper["main"](argv[2:])
+            return types.SimpleNamespace(wait=lambda: 0)
+
+        def capture(_args, run, _build, out, state, records, **_kwargs):
+            for size in state["sizes"]:
+                terminal = types.SimpleNamespace(frame=committed("ready", *size))
+                records.append(self.helper["frame_capture"](run, terminal, out, state, size, None))
+            return False
+
+        for override, sizes in ((None, ["80x24"]), ("100x30,46x30", ["100x30", "46x30"])):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "out"
+                run = types.SimpleNamespace(meta={"sha": "a" * 40}, evidence=root, cleanup_failed=False)
+                hooks = {"frame_run": lambda *_: contextlib.nullcontext((run, None)), "frame_state": capture,
+                         "frames_in_parallel": lambda *args: parallel(*args, spawn=spawn)}
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.run_frames_command(root, recipe, hooks, out=str(out), jobs=2, sizes=override)
+                saved = json.loads((out / "scenario.json").read_text())
+                records = json.loads((out / "frames.json").read_text())
+                expected = [("default", size, "{divider}") for size in sizes] + [("pinned", "80x24", "{rule}")]
+                self.assertEqual([(s["name"], size, s["note"]) for s in saved["states"] for size in s["sizes"]], expected)
+                self.assertEqual([(r["name"], r["size"], r["note"]) for r in records], expected)
+                self.assertTrue(all(r["ok"] for r in records))
+
+    def test_parallel_frames_leave_unrelated_files_alone_when_workers_exit_without_output(self):
+        scenario = self.helper["validate_scenario"](self.scenario())
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            args = types.SimpleNamespace(sha="a" * 40, scenario=None, sizes=None, out=temp, no_png=True, keep=False)
+            other = out / ".shard-0" / "notes"
+
+            def crashed(*_args, **_kwargs):
+                other.parent.mkdir(exist_ok=True)
+                other.write_bytes(b"unrelated")
+                return types.SimpleNamespace(wait=lambda: 9)
+
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                self.helper["frames_in_parallel"](args, scenario, {"empty", "chat"}, 2, spawn=crashed)
+            self.assertEqual(failed.exception.code, 1)
+            self.assertEqual(other.read_bytes(), b"unrelated")
+            self.assertEqual(self.helper["load_scenario"](out / "scenario.json"), scenario)
+
+    def capture_retry_and_peers(self, root, out, worker=None):
+        scenario = {"sizes": ["140x40", "46x30"], "states": [
+            {"name": "retry", "upgrade": "failure", "open": "overview", "steps": []},
+            {"name": "other", "open": "overview", "steps": []},
+            {"name": "last", "upgrade": "current", "open": "overview", "steps": []},
+        ]}
+        run = types.SimpleNamespace(meta={"sha": "a" * 40, "upgrade_previous_instance": "old"}, evidence=root,
+                                    home=root, store=root, cleanup_failed=False, rui_cmd=host_cli({"serving": True}))
+
+        class Terminal:
+            def __init__(self, _run, _state, size):
+                self.capture = types.SimpleNamespace(generation=0)
+                self.resize(size)
+
+            def resize(self, size):
+                self.size = size
+                self.paint("Chats  Archived\nSettings\nUpdate failed")
+
+            def paint(self, text):
+                self.frame = committed(text, *self.size)
+                self.capture.completed = text
+                self.capture.generation += 1
+
+            def wait(self, predicate, description, **_kwargs):
+                if not predicate(self.capture):
+                    raise AssertionError(description)
+
+            def mouse(self, _event):
+                self.paint("Updating…")
+
+            def close(self):
+                pass
+
+        def upgrade(run, state, _build):
+            gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: True), release=types.SimpleNamespace(
+                set=lambda: run.terminal.paint("╰──── Settings ─── 2 MB╯")))
+            releases = types.SimpleNamespace(status={}, gate_archive=lambda: gate)
+            return contextlib.nullcontext((run, state, (releases, None, "1.0.0")))
+
+        def steps(run, terminal, actions, **_kwargs):
+            run.terminal = terminal
+            if actions:
+                terminal.paint("Version · up to date")
+            return False
+
+        def spawn(argv, **_kwargs):
+            self.helper["main"](argv[2:])
+            shard = Path(argv[argv.index("--out") + 1])
+            code = worker(shard)
+            return types.SimpleNamespace(wait=lambda: code)
+
+        parallel = self.helper["frames_in_parallel"]
+        hooks = {"frame_run": lambda *_: contextlib.nullcontext((run, None)), "FrameTerminal": Terminal,
+                 "seed_cast": lambda *_a, **_kw: None, "frame_steps": steps, "frame_upgrade_run": upgrade,
+                 "require_upgrade_fixture_user": lambda: None, "upgrade_actor": lambda _: None,
+                 "frame_pause_owned_host": lambda _: None, "frame_drive_upgrade": lambda *_: None,
+                 "frames_in_parallel": lambda *args: parallel(*args, spawn=spawn)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.run_frames_command(root, scenario, hooks, out=str(out), jobs=2 if worker else 1)
+
+    def test_retry_evidence_survives_parallel_capture_shot_merge_and_baseline_copy(self):
+        def journey(out):
+            folder = out / "journeys/retry"
+            return {p.name: p.read_bytes() for p in folder.iterdir()}
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            serial, parallel, merged = root / "serial", root / "parallel", root / "merged"
+            self.capture_retry_and_peers(root, serial)
+            expected = journey(serial)
+            data = json.loads(expected["journey.json"])
+            self.assertEqual(data["selected"], str((root / ".local/bin/rui").resolve()))
+            self.assertEqual([step["generation"] for step in data["steps"]], [2, 3, 4, 5])
+            self.assertEqual([expected[r["files"]["txt"]].decode().strip() for r in data["records"]],
+                             ["Updating…", "╰──── Settings ─── 2 MB╯", "Version · up to date"])
+            self.assertEqual(len(expected), 10)
+            self.assertEqual(len({r["cells_sha256"] for r in data["records"]}), 3)
+            self.capture_retry_and_peers(root, parallel, lambda _: 0)
+            self.assertEqual((parallel / "frames.json").read_bytes(), (serial / "frames.json").read_bytes())
+            records = json.loads((serial / "frames.json").read_text())
+            self.assertEqual([r["files"]["journey"] for r in records if "journey" in r["files"]],
+                             ["journeys/retry/journey.json"])
+            (serial / "shots.json").write_text(json.dumps(records))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.helper["cmd_shots_merge"](types.SimpleNamespace(directories=[serial], out=merged, baseline=serial))
+            for out in (parallel, merged, merged / "baseline"):
+                with self.subTest(out=out.name):
+                    self.assertEqual(journey(out), expected)
+                    for row in records:
+                        for path in row["files"].values():
+                            self.assertEqual((out / path).read_bytes(), (serial / path).read_bytes())
+            diff = json.loads((merged / "diff.json").read_text())
+            self.assertEqual([r["before"]["files"]["journey"] for r in diff["changed"] if "journey" in r["before"]["files"]],
+                             ["baseline/journeys/retry/journey.json"])
+            for record in records:
+                record["files"].pop("journey", None)
+            legacy = self.helper["copy_shot_files"](records[::-1], serial, root / "legacy")
+            self.assertEqual(journey(root / "legacy"), expected)
+            self.assertEqual([(r["size"], r["files"]["journey"]) for r in legacy if "journey" in r["files"]],
+                             [("46x30", "journeys/retry/journey.json")])
+            self.assertTrue(all("journey" not in r["files"] for r in records))
+
+    def test_parallel_frames_require_the_assigned_build_and_consistent_outcome_on_every_frame(self):
+        for field, value in (("sha", "b" * 40), ("status", "failed")):
+            for retry in (False, True):
+                with self.subTest(field=field, retry=retry), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    out = root / "out"
+
+                    def worker(shard):
+                        if (shard / "journeys").exists():
+                            path = shard / ("journeys/retry/journey.json" if retry else "frames.json")
+                            data = json.loads(path.read_text())
+                            rows = data["records"] if retry else data
+                            rows[1][field] = value
+                            path.write_text(json.dumps(data))
+                        return 0
+
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                        self.capture_retry_and_peers(root, out, worker)
+                    self.assertEqual(failed.exception.code, 1)
+                    rows = json.loads((out / "frames.json").read_text())
+                    self.assertEqual([r["ok"] for r in rows], [not retry, False, True, True, True, True])
+                    if retry:
+                        self.assertNotIn("journey", rows[1]["files"])
+                        self.assertTrue((out / rows[1]["files"]["txt"]).is_file())
+
+    def test_retry_evidence_uses_the_build_of_each_shot_directory(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            head, base = root / "head", root / "base"
+            journey = "journeys/retry/journey.json"
+            for source, build in ((head, "a" * 40), (base, "tree-" + "b" * 64)):
+                self.capture_retry_and_peers(root, source)
+                rows = json.loads((source / "frames.json").read_text())
+                shots = [{key: r[key] for key in ("name", "size", "files", "ok", "reason")} for r in rows]
+                (source / "shots.json").write_text(json.dumps(shots))
+                meta = {"build": build, "tree": "tree", "recipe_sha256": "c" * 64}
+                (source / "shots-meta.json").write_text(json.dumps(meta))
+                data = json.loads((source / journey).read_text())
+                for shot in data["records"]:
+                    shot["sha"] = build
+                (source / journey).write_text(json.dumps(data))
+
+            for source in (head, base):
+                with self.subTest(source=source.name):
+                    path = source / "shots-meta.json"
+                    saved = path.read_bytes()
+                    path.write_text(json.dumps({**json.loads(saved), "build": "d" * 40}))
+                    args = types.SimpleNamespace(directories=[head], out=root / ("bad-" + source.name), baseline=base)
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                        self.helper["cmd_shots_merge"](args)
+                    self.assertEqual(failed.exception.code, 2)
+                path.write_bytes(saved)
+
+            out = root / "merged"
+            self.helper["cmd_shots_merge"](types.SimpleNamespace(directories=[head], out=out, baseline=base))
+            self.assertEqual((out / journey).read_bytes(), (head / journey).read_bytes())
+            self.assertEqual((out / "baseline" / journey).read_bytes(), (base / journey).read_bytes())
+
+    def test_parallel_frames_keep_valid_formats_and_report_each_invalid_reference(self):
+        for invalid, missing in (("wrong.html", False), (None, True)):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "out"
+
+                def worker(shard):
+                    path = shard / "frames.json"
+                    rows = json.loads(path.read_text())
+                    if rows[0]["name"] == "other":
+                        row = rows[0]
+                        row.update(ok=False, status="failed", reason="timeout")
+                        row["files"]["html"] = invalid
+                        if missing:
+                            (shard / row["files"]["ansi"]).unlink()
+                        path.write_text(json.dumps(rows))
+                    return 0
+
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                    self.capture_retry_and_peers(root, out, worker)
+                self.assertEqual(failed.exception.code, 1)
+                rows = json.loads((out / "frames.json").read_text())
+                self.assertEqual([r["ok"] for r in rows], [True, True, False, True, True, True])
+                row = rows[2]
+                self.assertEqual(set(row["files"]), {"txt"} if missing else {"txt", "ansi"})
+                self.assertTrue(all((out / path).is_file() for path in row["files"].values()))
+                self.assertIn("timeout", row["reason"])
+                self.assertIn("html", row["reason"])
+                if missing:
+                    self.assertIn("ansi", row["reason"])
+
+    def test_parallel_frames_restore_a_complete_journey_link_on_the_last_requested_viewport(self):
+        def worker(shard):
+            path = shard / "frames.json"
+            rows = json.loads(path.read_text())
+            for row in rows:
+                row["files"].pop("journey", None)
+            path.write_text(json.dumps(rows[::-1]))
+            return 0
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "out"
+            self.capture_retry_and_peers(root, out, worker)
+            rows = json.loads((out / "frames.json").read_text())
+            link = "journeys/retry/journey.json"
+            self.assertEqual([(r["name"], r["size"], r["files"]["journey"]) for r in rows if "journey" in r["files"]],
+                             [("retry", "46x30", link)])
+            self.assertTrue((out / link).is_file())
+            self.assertEqual((out / "index.html").read_text().count(f'href="{link}"'), 1)
+
+    def test_parallel_frames_report_every_assigned_size_and_keep_valid_siblings(self):
+        expected = [(name, size) for name in ("retry", "other", "last") for size in ("140x40", "46x30")]
+        for fault, failures in (("partial", [4, 5]), ("missing file", [1]), ("missing format", [1]),
+                                ("duplicate", [1]), ("extra", []), ("malformed", [1]), ("invalid JSON", [0, 1, 4, 5]),
+                                ("no terminal", [0, 1]), ("diagnostic", [1]), ("partial retry", [0, 1]),
+                                ("missing journey", [0, 1]), ("missing retry file", [0, 1]), ("short retry", [0, 1])):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "out"
+
+                def worker(shard):
+                    manifest = shard / "frames.json"
+                    rows = json.loads(manifest.read_text())
+                    if rows[0]["name"] != "retry":
+                        return 0
+                    journey = shard / "journeys/retry"
+                    if fault == "partial":
+                        rows = rows[:2]
+                    elif fault == "missing file":
+                        (shard / rows[1]["files"]["txt"]).unlink()
+                    elif fault == "missing format":
+                        del rows[1]["files"]["html"]
+                    elif fault == "duplicate":
+                        rows.append(rows[1])
+                    elif fault == "extra":
+                        rows.append({**rows[1], "name": "other", "files": {}})
+                    elif fault == "malformed":
+                        rows[1]["files"] = []
+                    elif fault == "invalid JSON":
+                        manifest.write_text("[")
+                        return 9
+                    elif fault == "no terminal":
+                        for row in rows[:2]:
+                            row.update(ok=False, status="failed", files={}, reason="no terminal")
+                        shutil.rmtree(journey)
+                    elif fault == "diagnostic":
+                        rows[1].update(ok=False, status="failed", reason="capture failed")
+                        (shard / rows[1]["files"]["html"]).unlink()
+                    elif fault in ("partial retry", "short retry"):
+                        data = json.loads((journey / "journey.json").read_text())
+                        data.update(steps=data["steps"][:2], records=data["records"][:1])
+                        (journey / "journey.json").write_text(json.dumps(data))
+                        if fault == "partial retry":
+                            for row in rows[:2]:
+                                row.update(ok=False, status="failed", reason="retry interrupted")
+                    elif fault == "missing journey":
+                        shutil.rmtree(journey)
+                    elif fault == "missing retry file":
+                        (journey / "retry-completed@46x30.txt").unlink()
+                    manifest.write_text(json.dumps(rows[::-1]))
+                    return 9 if fault == "partial" else 0
+
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                    self.capture_retry_and_peers(root, out, worker)
+                self.assertEqual(failed.exception.code, 1)
+                rows = json.loads((out / "frames.json").read_text())
+                self.assertEqual([(r["name"], r["size"]) for r in rows], expected)
+                self.assertEqual([i for i, r in enumerate(rows) if not r["ok"]], failures)
+                for i, row in enumerate(rows):
+                    self.assertEqual(row["status"], "failed" if i in failures else "ok")
+                    self.assertTrue(all((out / f).is_file() for f in row["files"].values()))
+                    if i in failures:
+                        self.assertTrue(row["reason"])
+                    else:
+                        self.assertIn("Settings", (out / row["files"]["txt"]).read_text())
+                if fault == "no terminal":
+                    self.assertEqual([r["reason"] for r in rows[:2]], ["no terminal"] * 2)
+                if fault == "diagnostic":
+                    self.assertIn("capture failed", rows[1]["reason"])
+                    self.assertIn("txt", rows[1]["files"])
+                if fault == "partial retry":
+                    self.assertEqual([r["reason"] for r in rows[:2]], ["retry interrupted"] * 2)
+                    self.assertEqual(len(list((out / "journeys/retry").iterdir())), 4)
+                if fault == "missing retry file":
+                    self.assertTrue(list(out.glob(".shard-*/**/journeys/retry/journey.json")))
+
+    def test_parallel_rendering_keeps_text_but_requires_requested_png_and_first_size_gif(self):
+        scenario = self.helper["validate_scenario"]({"sizes": ["80x24", "46x30"], "states": [
+            {"name": "checkpoint", "open": "overview", "steps": []},
+            {"name": "recorded", "record": True, "open": "overview", "steps": []},
+            {"name": "no-movie", "record": True, "open": "overview", "steps": []},
+        ]})
+        states = {s["name"]: s for s in scenario["states"]}
+        run = types.SimpleNamespace(meta={"sha": "a" * 40})
+
+        def spawn(argv, **_kwargs):
+            shard = Path(argv[argv.index("--out") + 1])
+            shard.mkdir()
+            rows = []
+            for name in argv[argv.index("--only") + 1].split(","):
+                for size in states[name]["sizes"]:
+                    terminal = types.SimpleNamespace(frame=committed(name, *size))
+                    row = self.helper["frame_capture"](run, terminal, shard, states[name], size, None)
+                    if name != "checkpoint":
+                        row["files"]["png"] = f"{name}@{row['size']}.png"
+                        (shard / row["files"]["png"]).write_bytes(b"png")
+                    if name == "recorded" and size == (80, 24):
+                        row["files"]["gif"] = "recorded@80x24.gif"
+                        (shard / row["files"]["gif"]).write_bytes(b"gif")
+                    rows.append(row)
+            (shard / "frames.json").write_text(json.dumps(rows))
+            return types.SimpleNamespace(wait=lambda: 0)
+
+        with tempfile.TemporaryDirectory() as temp:
+            args = types.SimpleNamespace(out=temp, no_png=False, keep=False, sha=run.meta["sha"])
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as failed:
+                self.helper["frames_in_parallel"](args, scenario, set(states), 2, spawn)
+            self.assertEqual(failed.exception.code, 1)
+            rows = json.loads((Path(temp) / "frames.json").read_text())
+            self.assertEqual([r["ok"] for r in rows], [False, False, True, True, False, True])
+            self.assertEqual((Path(temp) / rows[2]["files"]["gif"]).read_bytes(), b"gif")
+            for row in rows:
+                self.assertEqual((Path(temp) / row["files"]["txt"]).read_text(), row["name"] + "\n")
+
     def test_parallel_frames_keep_upgrades_together_and_merge_in_scenario_order(self):
         scenario = {"sizes": ["100x30"], "states": [
             {"name": "one", "open": "overview", "steps": []},
@@ -2496,6 +3008,7 @@ while True:
             {"name": "three", "open": "overview", "steps": []},
         ]}
         groups = []
+        capture = self.helper["frame_capture"]
 
         class Child:
             def __init__(self, argv, **_kwargs):
@@ -2504,10 +3017,9 @@ while True:
                 shard = Path(argv[argv.index("--out") + 1])
                 shard.mkdir(parents=True)
                 (shard / "scenario.json").write_text("{}")
-                records = [{"name": name, "size": "100x30", "files": {"txt": f"{name}@100x30.txt"}, "status": "ok",
-                            "ok": True, "reason": None, "note": ""} for name in group]
-                for record in records:
-                    (shard / record["files"]["txt"]).write_text(record["name"])
+                run = types.SimpleNamespace(meta={"sha": args.sha})
+                records = [capture(run, types.SimpleNamespace(frame=committed(name, 100, 30)), shard,
+                                   {"name": name, "steps": []}, (100, 30), None) for name in group]
                 (shard / "frames.json").write_text(json.dumps(records))
 
             def wait(self):
@@ -2523,7 +3035,7 @@ while True:
             self.assertEqual(groups, [["up-a", "up-b", "three"], ["one", "two"]])
             records = json.loads((out / "frames.json").read_text())
             self.assertEqual([r["name"] for r in records], ["one", "up-a", "two", "up-b", "three"])
-            self.assertEqual((out / "two@100x30.txt").read_text(), "two")
+            self.assertEqual((out / "two@100x30.txt").read_text(), "two\n")
             self.assertFalse(list(out.glob(".shard-*")))
 
         class Crashed:

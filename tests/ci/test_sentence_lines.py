@@ -3,6 +3,8 @@ import subprocess
 import tempfile
 import unittest
 
+import trusted_main
+from test_trusted_main import tree_with_missing_blob
 from sentence_lines import ROOT, documents, findings, reflow, rendered
 
 HAZARDS = (
@@ -16,6 +18,17 @@ HAZARDS = (
     "A <!-- c. D --> e", "Run `a. B` now.", "``x ` y. Z`` b. C", "Hard break. Kept  \nNext",
     "- First. Second.\n  1. Third. Fourth.", "> Quoted. Second.", "Use e.g. Zig here.",
 )
+
+
+def main_documents(root):
+    base = trusted_main.origin_main(root)
+    if base is None:
+        raise unittest.SkipTest("no origin/main in this checkout to compare documents against")
+    for path in documents(root):
+        name = path.relative_to(root).as_posix()
+        source = trusted_main.text(root, base, name)
+        if source is not None:
+            yield name, source.replace("\r\n", "\n").replace("\r", "\n")
 
 
 class SentenceLinesTest(unittest.TestCase):
@@ -45,15 +58,26 @@ class SentenceLinesTest(unittest.TestCase):
                 self.assertEqual(rendered(reflow(source)), rendered(source))
                 self.assertEqual(reflow(reflow(source)), reflow(source))
 
+    def test_main_documents_distinguish_missing_ref_new_document_and_unreadable_blob(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trusted_main.git(root, "init", "-q")
+            (root / "new.md").write_text("New document.")
+            (root / "old.md").write_bytes(b"First. Second.\r\n")
+            tree = tree_with_missing_blob(root, "old.md")
+            trusted_main.git(root, "tag", "refs/remotes/origin/main", tree)
+            with self.subTest(case="missing main"), self.assertRaises(unittest.SkipTest):
+                list(main_documents(root))
+            trusted_main.git(root, "update-ref", "refs/remotes/origin/main", tree)
+            with self.subTest(case="unreadable document"), self.assertRaises(subprocess.CalledProcessError):
+                list(main_documents(root))
+            trusted_main.git(root, "hash-object", "-w", "old.md")
+            self.assertEqual(list(main_documents(root)), [("old.md", "First. Second.\n")])
+
     def test_rewritten_documents_render_as_on_main(self):
-        for path in documents():
-            name = str(path.relative_to(ROOT))
-            main = subprocess.run(["git", "-C", str(ROOT), "show", f"origin/main:{name}"],
-                                  capture_output=True, text=True)
-            if main.returncode:
-                continue
+        for name, source in main_documents(ROOT):
             with self.subTest(document=name):
-                self.assertEqual(rendered(reflow(main.stdout)), rendered(main.stdout))
+                self.assertEqual(rendered(reflow(source)), rendered(source))
 
     def test_splits_a_paragraph_at_each_sentence(self):
         self.assertEqual(reflow("One thing. Two things! `Three` things? [Four](x) things."),

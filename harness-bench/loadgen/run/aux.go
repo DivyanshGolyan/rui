@@ -28,13 +28,13 @@ type auxEvent struct {
 	aux *core.Aux
 }
 
-func describe(r *http.Request, route string, req codec.Request, body hash.Hash) func() string {
+func describe(r *http.Request, onModelPath bool, req codec.Request, body hash.Hash) func() string {
+	method, path := r.Method, r.URL.Path
+	if !onModelPath {
+		path = fmt.Sprintf("undeclared path sha256=%x", sha256.Sum256([]byte(path)))
+	}
 	return func() string {
-		path := r.URL.Path
-		if path != route {
-			path = fmt.Sprintf("undeclared path sha256=%x", sha256.Sum256([]byte(path)))
-		}
-		return fmt.Sprintf("%s %s tools %d bytes %d body sha256=%x", r.Method, path, req.Tools, req.Bytes, body.Sum(nil))
+		return fmt.Sprintf("%s %s tools %d bytes %d body sha256=%x", method, path, req.Tools, req.Bytes, body.Sum(nil))
 	}
 }
 

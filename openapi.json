@@ -1338,7 +1338,7 @@
     "/v1/list-sessions": {
       "post": {
         "operationId": "listSessions",
-        "summary": "One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; token reads start with zero `after` and `ceiling`. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `after` and `ceiling`.",
+        "summary": "One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; a full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `before`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WireVersion"
@@ -9018,16 +9018,12 @@
               "next": {
                 "type": "object",
                 "properties": {
-                  "after": {
-                    "$ref": "#/components/schemas/Decimal"
-                  },
-                  "ceiling": {
+                  "before": {
                     "$ref": "#/components/schemas/Decimal"
                   }
                 },
                 "required": [
-                  "after",
-                  "ceiling"
+                  "before"
                 ],
                 "additionalProperties": false
               }
@@ -9274,10 +9270,7 @@
                   "all"
                 ]
               },
-              "after": {
-                "$ref": "#/components/schemas/Decimal"
-              },
-              "ceiling": {
+              "before": {
                 "$ref": "#/components/schemas/Decimal"
               },
               "since": {
@@ -9298,8 +9291,7 @@
               "kind",
               "store",
               "workspace",
-              "after",
-              "ceiling"
+              "before"
             ],
             "additionalProperties": false
           },
@@ -9332,10 +9324,7 @@
               "archive": {
                 "const": "archived"
               },
-              "after": {
-                "$ref": "#/components/schemas/Decimal"
-              },
-              "ceiling": {
+              "before": {
                 "$ref": "#/components/schemas/Decimal"
               },
               "window": {
@@ -9354,8 +9343,7 @@
               "store",
               "workspace",
               "archive",
-              "after",
-              "ceiling",
+              "before",
               "window",
               "limit"
             ],
