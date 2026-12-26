@@ -732,6 +732,28 @@ class FramesTest(unittest.TestCase):
             self.assertFalse(record["ok"])
             self.assertEqual(record["reason"], "state left full overview before capture")
 
+    def test_mermaid_frame_requires_an_image_at_readiness_and_capture(self):
+        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
+        state = next(entry for entry in scenario["states"] if entry["name"] == "mermaid-labels")
+        pending = committed("Diagram complete.")
+        graphics = KittyGraphics()
+        graphics.command("f=100,i=1", "QUJD", Cursor(0, 0))
+        graphics.command("a=p,i=1,c=6,r=3", "", Cursor(0, 1))
+        ready = pending._replace(images=graphics.shown())
+
+        def wait(predicate, *_args, **_kwargs):
+            self.assertFalse(predicate(types.SimpleNamespace(frame=pending, completed=pending.text)))
+            self.assertTrue(predicate(types.SimpleNamespace(frame=ready, completed=ready.text)))
+
+        terminal = types.SimpleNamespace(wait=wait, frame=pending)
+        self.helper["frame_ready"](terminal, state)
+        run = types.SimpleNamespace(meta={"sha": "a" * 40})
+        for frame in (pending, ready):
+            with self.subTest(images=len(frame.images)), tempfile.TemporaryDirectory() as temp:
+                terminal.frame = frame
+                captured = self.helper["frame_capture"](run, terminal, Path(temp), state, (100, 20), None)
+                self.assertEqual(captured["ok"], bool(frame.images))
+
     def test_creator_tree_nesting_is_indent_only_in_overview_and_sidebar(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
         frames = {

@@ -365,6 +365,15 @@ Open [sample clip](file:///tmp/sample%20clip.gif).
 
 Read [`` a]`b `` guide](/tmp/guide).
 """
+    if "Mermaid label specimen" in text:
+        return """```mermaid
+flowchart TD
+    A[Build · local] --> B[Test • CI]
+    B --> C[Deploy ☁]
+```
+
+Diagram complete.
+"""
     if "top-level fence specimen" in text:
         return """Run these lines:
 
@@ -2497,6 +2506,7 @@ def validate_scenario(data, sizes=None):
         require("note" not in state or isinstance(state["note"], str) and "\n" not in state["note"], f"{name}: note must be one line")
         require(type(state.get("first_frame", False)) is bool, f"{name}: first_frame must be a boolean")
         require(type(state.get("clipboard_image", False)) is bool, f"{name}: clipboard_image must be a boolean")
+        require(type(state.get("expect_image", False)) is bool, f"{name}: expect_image must be a boolean")
         styles = state.get("expect_dim", [])
         require(isinstance(styles, list) and all(isinstance(rule, dict)
                 and set(rule) <= {"text", "dim", "min_columns"}
@@ -3502,10 +3512,12 @@ def frame_ready(terminal, state, allow_exit=False, sessions=None):
         return
     expected, absent = frame_expectations(state), frame_absences(state, sessions)
     terminal.wait(lambda c: (not state.get("final_full_overview", state.get("full_overview")) or is_full_overview(c.frame))
+                  and (not state.get("expect_image") or c.frame.images)
                   and all(frame_contains(text, c.completed) for text in expected)
                   and all(not frame_wording_contains(text, c.completed) for text in absent)
                   and frame_row_failure(state, c.completed) is None,
                   "state expectations: " + repr({
+                      "expect_image": state.get("expect_image", False),
                       "expect": expected, "absent": absent, "absent_regex": frame_absent_regex(state)}),
                   allow_exit=allow_exit)
 
@@ -3520,6 +3532,8 @@ def frame_capture(run, target, out, state, size, reason):
     plain, ansi, page = cells_render(frame)
     if state.get("final_full_overview", state.get("full_overview")) and not is_full_overview(frame) and reason is None:
         reason = "state left full overview before capture"
+    if state.get("expect_image") and not frame.images and reason is None:
+        reason = "missing image at capture"
     missing = next((text for text in frame_expectations(state) if not frame_contains(text, plain)), None)
     if missing is not None and reason is None:
         reason = f"state left before capture: {missing}"
