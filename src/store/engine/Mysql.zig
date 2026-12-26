@@ -889,7 +889,7 @@ pub fn handlerReads(self: *Mysql) Failure!u64 {
     return readHandlerStatus(&self.state.connection) catch return error.CorruptStore;
 }
 
-pub fn readHandlerStatus(source: *wire.Connection) !u64 {
+fn readHandlerStatus(source: *wire.Connection) !u64 {
     const Row = struct { name: Bounded(64), value: Bounded(32) };
     var columns: row_decoder.Columns(Row) = undefined;
     var total: u64 = 0;
