@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-import textwrap
 import threading
 import unittest
 from unittest.mock import patch
@@ -97,11 +96,11 @@ class ManualQualificationTest(unittest.TestCase):
         execution, callers, fixture = shards(["check-full", "host-status-integration"],
                                              mysql_suites={"host-status-integration"})["include"]
         mac, = shards(["check-full"], "macos")["include"]
-        script = textwrap.dedent(self.gates.split("run: |\n", 1)[1])
+        script = self.gates.split("run: |\n", 1)[1]
         cases = ((execution, "", 1), (execution, "prepares=3 migrations=1 conformance=0", 1),
                  (execution, "prepares=3 migrations=1 conformance=1", 0),
                  (callers, "", 0), (fixture, "", 0), (mac, "", 0))
-        for row, counts, expected in cases:
+        for row, counts, expected_exit in cases:
             with self.subTest(row=row, counts=counts), tempfile.TemporaryDirectory() as directory:
                 zig = Path(directory, "zig")
                 zig.write_text('#!/bin/sh\nif [ -n "$COUNTS" ]; then echo "$COUNTS" > "$JOINED"; fi\n')
@@ -112,8 +111,12 @@ class ManualQualificationTest(unittest.TestCase):
                            PART=row["part"], MYSQL_DIALECT=json.dumps(row["mysql_dialect"]),
                            RUI_TEST_MYSQL_RECORD=record, JOINED=live_engines.accepted(record), COUNTS=counts)
                 result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+                summary = Path(env["GITHUB_STEP_SUMMARY"]).read_text()
+                if expected_exit:
+                    self.assertNotIn(": passed.", summary)
                 if counts:
+                    self.assertIn(counts, summary)
                     self.assertIn(counts, Path(directory, "gates.log").read_text())
 
 
