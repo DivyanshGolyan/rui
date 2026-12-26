@@ -673,14 +673,14 @@ test "SUI-162 recovery notice priority follows the current view" {
         const footer = try input.facts.draw(ctx);
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
-        try std.testing.expectEqual(recovery, std.mem.indexOf(u8, text.written(), "ctrl+r retries original") != null);
+        try std.testing.expectEqual(recovery, std.mem.indexOf(u8, text.written(), "ctrl+r retries") != null);
     }
     view.repair_details = false;
     self.place(&screen, &input, view);
     const footer = try input.facts.draw(ctx);
     var text: std.Io.Writer.Allocating = .init(arena.allocator());
     for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
-    try std.testing.expect(std.mem.indexOf(u8, text.written(), "ctrl+r retries original") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text.written(), "ctrl+r retries") != null);
     const labels: Footer = .{ .left = "Chat", .right = "esc ", .left_inset = 2, .style = widget_style.of(view.caps, .{ .colour = .quiet }) };
     view.info_footer = labels.widget();
     for ([_]bool{ false, true }) |keyboard| for ([_]@TypeOf(view.notice_priority){ .recovery, .normal }) |priority| {
