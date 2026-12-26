@@ -336,7 +336,8 @@ class VerifyRuiTest(unittest.TestCase):
                         providers.add(setting)
                 self.assertEqual(providers, {"providers.codex.unauthenticated=true",
                                              "providers.codex.endpoint=http://127.0.0.1:1234/responses"})
-                self.assertTrue([value for value in settings if value.startswith("models.catalogUrl=http://127.0.0.1:")])
+                in_force = dict(setting.split("=", 1) for setting in settings)
+                self.assertRegex(in_force["models.catalogUrl"], r"^http://127\.0\.0\.1:\d+/")
                 self.assertEqual(bool(set(argv) & hidden_serve_options()), not restartable,
                                  "Upgrade refuses to restart a Host launched with a hidden serve option")
                 if not restartable:
@@ -2643,7 +2644,7 @@ class UpgradeFramesTest(unittest.TestCase):
                 self.assertEqual(sent, self.helper["KEYS"][key] if key else b"")
                 self.assertEqual(settled, [sent] if key else [])
 
-    def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
+    def retry_upgrade(self, installed):
         journey = self.helper["frame_upgrade_journey"]
         events, specimens = [], []
         gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: "archive requested" in events),
@@ -2653,7 +2654,7 @@ class UpgradeFramesTest(unittest.TestCase):
             root = Path(directory)
             run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
                 rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="",
-                    stdout=json.dumps({"status": "ready", "instance": "new" if "installed" in events else "old"})))
+                    stdout=json.dumps(installed if "installed" in events else {"status": "ready", "instance": "old"})))
             terminal = SettingsTerminal(self.helper["KEYS"], events, lambda: (
                 sidebar_card("12 MB", "overview") if "installed" in events else
                 "Updating…" if "Update failed" in events else "Update failed")
@@ -2677,36 +2678,51 @@ class UpgradeFramesTest(unittest.TestCase):
                 events.append(specimen["name"])
                 specimens.append(specimen)
                 return {"ok": True}
-            with patch.dict(journey.__globals__, {"frame_capture": capture}), \
-                    WITHOUT_SLEEPING:
-                journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
-                        (releases, None, "0.70.10000"), root, (46, 30))
-            self.assertFalse(terminal.open)
-            order = [events.index(event) for event in (
-                "Update failed", "archive requested", "retry-updating", "released", "installed", "retry-completed",
-                "Settings", "Version", "settings-version-up-to-date")]
-            self.assertEqual(order, sorted(order))
-            def accepts(specimen, screen):
-                seen = []
-                self.helper["frame_ready"](types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.append(
-                    predicate(types.SimpleNamespace(completed=screen, frame=committed(screen))))), specimen)
-                return seen[0]
-            updating, completed, version = specimens
-            self.assertTrue(accepts(updating, "Updating…"))
-            for early in ("Settings", "Update failed", "Updating…\nUpdate failed", "Updating…\nNotifications"):
-                self.assertFalse(accepts(updating, early), early)
-            screens = [(sidebar_card(tail, "overview"), tail == "12 MB")
-                       for tail in ("12 MB", "Update to 0.70.10000", "0.70.10000", "Updating…")]
-            screens += [(sidebar_card("12 MB", layout), True) for layout in ("ascii-overview", "chat", "ascii-chat")]
-            screens += [(" Settings 12 MB", False), (sidebar_card("12", "overview"), False)]
-            screens += [(shown + "\n" + sidebar_card("12 MB", "overview"), False) for shown in (
-                "Rui 0.70.10000", "Update to 0.70.9", "Updating…", "Update failed", "Notifications")]
-            for screen, settled in screens:
-                with self.subTest(screen=screen):
-                    self.assertEqual(accepts(completed, screen), settled)
-            self.assertTrue(accepts(version, " Version  0.70.10000 · up to date"))
-            self.assertFalse(accepts(version, " Version  0.70.9999 · update available"))
-            self.assertEqual(len(json.loads((root / "journeys/failure/journey.json").read_text())["records"]), 3)
+            with patch.dict(journey.__globals__, {"frame_capture": capture}), WITHOUT_SLEEPING:
+                try:
+                    journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
+                            (releases, None, "0.70.10000"), root, (46, 30))
+                except self.helper["FrameFailure"]:
+                    events.append("refused")
+            record = json.loads((root / "journeys/failure/journey.json").read_text())
+        return events, specimens, terminal.open, record
+
+    def test_upgrade_retry_reports_success_only_with_a_new_ready_host(self):
+        for status, instance in (("ready", "old"), ("starting", "new")):
+            with self.subTest(status=status, instance=instance):
+                events, specimens, *_ = self.retry_upgrade({"status": status, "instance": instance})
+                self.assertIn("refused", events)
+                self.assertEqual([specimen["name"] for specimen in specimens], ["retry-updating"])
+
+    def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
+        events, specimens, still_open, record = self.retry_upgrade({"status": "ready", "instance": "new"})
+        self.assertFalse(still_open)
+        self.assertNotIn("refused", events)
+        order = [events.index(event) for event in (
+            "Update failed", "archive requested", "retry-updating", "released", "installed", "retry-completed",
+            "Settings", "Version", "settings-version-up-to-date")]
+        self.assertEqual(order, sorted(order))
+        def accepts(specimen, screen):
+            seen = []
+            self.helper["frame_ready"](types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.append(
+                predicate(types.SimpleNamespace(completed=screen, frame=committed(screen))))), specimen)
+            return seen[0]
+        updating, completed, version = specimens
+        self.assertTrue(accepts(updating, "Updating…"))
+        for early in ("Settings", "Update failed", "Updating…\nUpdate failed", "Updating…\nNotifications"):
+            self.assertFalse(accepts(updating, early), early)
+        screens = [(sidebar_card(tail, "overview"), tail == "12 MB")
+                   for tail in ("12 MB", "Update to 0.70.10000", "0.70.10000", "Updating…")]
+        screens += [(sidebar_card("12 MB", layout), True) for layout in ("ascii-overview", "chat", "ascii-chat")]
+        screens += [(" Settings 12 MB", False), (sidebar_card("12", "overview"), False)]
+        screens += [(shown + "\n" + sidebar_card("12 MB", "overview"), False) for shown in (
+            "Rui 0.70.10000", "Update to 0.70.9", "Updating…", "Update failed", "Notifications")]
+        for screen, settled in screens:
+            with self.subTest(screen=screen):
+                self.assertEqual(accepts(completed, screen), settled)
+        self.assertTrue(accepts(version, " Version  0.70.10000 · up to date"))
+        self.assertFalse(accepts(version, " Version  0.70.9999 · update available"))
+        self.assertEqual(len(record["records"]), 3)
 
     def upgrade_parent(self, root, **extra):
         (root / "evidence").mkdir()
