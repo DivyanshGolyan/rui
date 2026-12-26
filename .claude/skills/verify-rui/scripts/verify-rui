@@ -4831,7 +4831,7 @@ def cmd_publish(args):
         die(f"publish failed: {error}")
 
 
-def main():
+def main(argv=None):
     if not CACHE.is_absolute():
         die("VERIFY_RUI_CACHE must be an absolute path")
     parser = argparse.ArgumentParser(prog="verify-rui", description=__doc__)
@@ -4964,7 +4964,7 @@ def main():
     p = sub.add_parser("_fixture")
     p.add_argument("run")
     p.set_defaults(func=fixture_main)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.command in ("_tap",) and args.argv and args.argv[0] == "--":
         args.argv = args.argv[1:]
     if args.command == "term" and args.argv and args.argv[0] == "--":

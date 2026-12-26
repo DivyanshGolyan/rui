@@ -2199,7 +2199,7 @@ while True:
     def run_frames_command(self, root, scenario, hooks, *, out=None, jobs=1, only=None, sizes=None):
         command = self.helper["cmd_frames"]
         source = root / "scenario.json"
-        source.write_text(json.dumps(scenario))
+        source.write_text(scenario if isinstance(scenario, str) else json.dumps(scenario))
         args = types.SimpleNamespace(sha="a" * 40, scenario=str(source), only=only, sizes=sizes,
                                      out=out, jobs=jobs, no_png=True, keep=False, record=False)
         replacements = {"CACHE": root, "load_build": lambda _sha: {"screen_library": "/test/library"}, **hooks}
@@ -2620,6 +2620,40 @@ while True:
             self.assertNotEqual(*outputs)
             for out in outputs:
                 self.assertTrue((out / "frames.json").is_file())
+
+    def test_parallel_frames_capture_the_saved_recipe_when_the_source_changes(self):
+        recipe = r'''{"sizes": "80x24", "states": [
+            {"name": "default", "open": "overview", "steps": [], "note": "\u007bdivider}"},
+            {"name": "pinned", "open": "overview", "steps": [], "note": "\u007brule}", "sizes": "80x24"}
+        ]}'''
+        parallel = self.helper["frames_in_parallel"]
+
+        def spawn(argv, **_kwargs):
+            (root / "scenario.json").write_text(recipe.replace("80x24", "120x30"))
+            self.helper["main"](argv[2:])
+            return types.SimpleNamespace(wait=lambda: 0)
+
+        def capture(_args, run, _build, out, state, records, **_kwargs):
+            for size in state["sizes"]:
+                terminal = types.SimpleNamespace(frame=committed("ready", *size))
+                records.append(self.helper["frame_capture"](run, terminal, out, state, size, None))
+            return False
+
+        for override, sizes in ((None, ["80x24"]), ("100x30,46x30", ["100x30", "46x30"])):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "out"
+                run = types.SimpleNamespace(meta={"sha": "a" * 40}, evidence=root, cleanup_failed=False)
+                hooks = {"frame_run": lambda *_: contextlib.nullcontext((run, None)), "frame_state": capture,
+                         "frames_in_parallel": lambda *args: parallel(*args, spawn=spawn)}
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.run_frames_command(root, recipe, hooks, out=str(out), jobs=2, sizes=override)
+                saved = json.loads((out / "scenario.json").read_text())
+                records = json.loads((out / "frames.json").read_text())
+                expected = [("default", size, "{divider}") for size in sizes] + [("pinned", "80x24", "{rule}")]
+                self.assertEqual([(s["name"], size, s["note"]) for s in saved["states"] for size in s["sizes"]], expected)
+                self.assertEqual([(r["name"], r["size"], r["note"]) for r in records], expected)
+                self.assertTrue(all(r["ok"] for r in records))
 
     def test_parallel_frames_leave_unrelated_files_alone_when_workers_exit_without_output(self):
         scenario = self.helper["validate_scenario"](self.scenario())
