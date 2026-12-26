@@ -23,7 +23,7 @@ SCRIPT = Path(__file__).parents[2] / ".claude/skills/verify-rui/scripts/verify-r
 
 
 sys.path.insert(0, str(SCRIPT.parents[4] / "tests/integration"))
-from terminal_screen import Cell, Cursor, Frame, KittyGraphics, composer_drawing
+from terminal_screen import Cell, Cursor, DIVIDER_GLYPHS, Frame, KittyGraphics, composer_drawing
 
 
 COMPOSER = "\n".join(composer_drawing(30, ["What shall we work on?"], "gpt-6.1-sol · low"))
@@ -67,6 +67,10 @@ def real_spawn(argv, **kwargs):
 def host_processes(spawn):
     return types.SimpleNamespace(spawn=spawn, holds_store=lambda _run, _pid: True,
                                  clock=lambda: 0.0, sleep=lambda _seconds: None)
+
+
+DEVICE_URL = "https://auth.openai.com/codex/device"
+WRAPPED_URL = "  Open URL        https://auth.openai.com/cod\n                  ex/device\n"
 
 
 def committed(text, columns=100, lines=20):
@@ -342,6 +346,7 @@ class VerifyRuiTest(unittest.TestCase):
             ({"sessions": {}}, {"sessions": []}, 0, False),
             (empty, listed, 0, False),
             ({"sessions": {"demo": "demo-id"}}, listed, 0, False),
+            ({"sessions": {"approve": "approve-id"}}, listed, 0, False),
             (configured, {"sessions": rows[:1]}, 0, False),
             (configured, {"sessions": [{"reference": "other", "label": "demo-id"}, rows[1]]}, 0, False),
             ({"sessions": {"demo": "same", "approve": "same"}}, listed, 0, False),
@@ -1518,8 +1523,6 @@ while True:
                                      [explicit] if explicit else [])
 
     def test_capture_passes_or_names_what_is_wrong_with_the_screen(self):
-        url = "https://auth.openai.com/codex/device"
-        wrapped = "  Open URL        https://auth.openai.com/cod\n                  ex/device\n"
         raw_row = r"^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *(?:│.*)?$"
         unicode = {"absent_regex": [raw_row]}
         split = "Chats  Archived".ljust(40) + "│ chat\n Root\nSettings"
@@ -1532,13 +1535,16 @@ while True:
             ("Finished", {"steps": [{"wait": "Working"}]}, "Working"),
             ("Finished", {"steps": [{"wait": "Working"}], "expect": []}, None),
             ("Working", {"expect": ["Working", "Docs"]}, "Docs"),
-            (wrapped, {"expect": [url]}, None),
-            (wrapped.replace("ex/device", "xe/device"), {"expect": [url]}, url),
+            (WRAPPED_URL, {"expect": [DEVICE_URL]}, None),
+            (WRAPPED_URL.replace("ex/device", "xe/device"), {"expect": [DEVICE_URL]}, DEVICE_URL),
             ("Type a task", {"expect": ["What shall we work on?"]}, None),
+            ("Close", {"expect": ["[ Close ]"]}, None),
+            ("[ Close ]", {"absent": ["Close"]}, "Close"),
             ("No unarchived Sessions.", {"absent": ["No chats yet."]}, "No chats yet."),
             (" ○ New chat  now │ chat", unicode, None),
             (" ○ Existing 9xt4vy  2m", unicode, None),
-            *((f" ○ 9xt4vy  now {divider} chat", unicode, "9xt4vy") for divider in "│|"),
+            *((f" ○ 9xt4vy  now {divider} chat", {"absent_regex": [raw_row.replace("│", written)]}, "9xt4vy")
+              for divider in DIVIDER_GLYPHS for written in DIVIDER_GLYPHS if written != "|"),
             ("a\nlast", {"expect_last": "last"}, None),
             ("last\nb", {"expect_last": "last"}, "last"),
             ("▪ Job\n   Stopped", {"expect_next": {"▪ Job": "Stopped"}}, None),
@@ -1577,6 +1583,9 @@ while True:
                     frame = frame._replace(cells=(tuple(c._replace(faint=drawn) for c in frame.cells[0]),))
                     reason = self.capture(frame, expect_dim=[{"text": "Row", "dim": want}])
                     self.assertEqual(reason is None, want == drawn, reason)
+        older = committed("Type a task")
+        self.assertIsNone(self.capture(older, expect_dim=[{"text": marker, "dim": False}]))
+        self.assertIsNone(self.capture(older, expect_background={marker: "#" + older.background}))
         dim = {"text": "Row", "dim": True}
         self.assertIsNotNone(self.capture("Missing", expect_dim=[dim]))
         self.assertIsNone(self.capture("Missing", (46, 30), expect_dim=[{**dim, "min_columns": 140}]))
@@ -1611,6 +1620,7 @@ while True:
                  ({"absent_regex": [r"^ *○ [a-z0-9]{6} +now"]}, ("Stopped\n ○ 9xt4vy  now", "Stopped\n ○ New chat  now"),
                   [False, True]),
                  ({"expect_viewport": {"140x20": {"expect": ["Wide"]}}}, ("Stopped", "Wide"), [False, True]),
+                 ({"expect": [DEVICE_URL]}, (WRAPPED_URL.replace("ex/device", "xe/device"), WRAPPED_URL), [False, True]),
                  ({"full_overview": True}, (overview + "│ Stopped\n Root\nSettings", overview + "  \n Stopped\nSettings"),
                   [False, True])]
         for extra, screens, answers in cases:
@@ -2410,8 +2420,9 @@ class UpgradeFramesTest(unittest.TestCase):
             seen = []
             settle(types.SimpleNamespace(wait=lambda predicate, _d: seen.extend(
                 predicate(types.SimpleNamespace(completed=screen))
-                for screen in (empty + "\nHost paused", empty.replace(marker, ""), empty))), before)
-            self.assertEqual(seen, [False, False, True])
+                for screen in (empty + "\nHost paused", empty.replace(marker, ""),
+                               empty.replace("What shall we work on?", "a draft".ljust(22)), empty))), before)
+            self.assertEqual(seen, [False, False, False, True])
 
     def test_upgrade_driving_accepts_old_and_new_empty_composers_on_both_sides(self):
         drive = self.helper["frame_drive_upgrade"]
