@@ -7411,28 +7411,68 @@ test "capture routing reclaims orphans at the capture lock name limit" {
 }
 
 test "capture routing collisions preserve other explicit recovery records" {
+    for ([_][]const u8{ "job.routing", ".job.capture.tmp", ".job.routing.tmp" }) |name| {
+        try expectExplicitRecordPreserved(name, .collision);
+    }
+}
+
+test "capture routing preserves explicit records through successful and failed operand captures" {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("job", &digest, .{});
+    for ([_][]const u8{ "spool", "index" }) |suffix| {
+        var buffer: [128]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buffer, ".input-{s}-{s}", .{ std.fmt.bytesToHex(digest, .lower), suffix });
+        try expectExplicitRecordPreserved(name, .message);
+        try expectExplicitRecordPreserved(name, .invalid_message);
+    }
+}
+
+fn expectExplicitRecordPreserved(name: []const u8, attempt: enum { collision, message, invalid_message }) !void {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    for ([_][]const u8{ "job.routing", ".job.capture.tmp", ".job.routing.tmp" }) |name| {
-        var tmp = try @import("socket_fixture.zig").Directory.init();
-        defer tmp.cleanup();
-        const root = tmp.root[0..tmp.root_len];
-        const first = try std.fs.path.join(gpa, &.{ root, name });
-        defer gpa.free(first);
-        const second = try std.fs.path.join(gpa, &.{ root, "job" });
-        defer gpa.free(second);
-        var saved = try captureSessionStop(io, .{ .store = root, .session = "k7m2qx" }, .{ .explicit = .{ .record = first, .key = "stable" } });
-        saved.close(io);
-        const before = try tmp.dir.readFileAlloc(io, name, gpa, .limited(4096));
-        defer gpa.free(before);
-        try std.testing.expectError(error.RecordAlreadyExists, captureSessionStop(io, .{ .store = root, .session = "09azvw" }, .{ .explicit = .{ .record = second, .key = "different" } }));
-        const after = try tmp.dir.readFileAlloc(io, name, gpa, .limited(4096));
-        defer gpa.free(after);
-        try std.testing.expectEqualStrings(before, after);
-        var recovered = try openCaptured(io, .{ .explicit = .{ .store = root, .record = first, .kind = .session_stop } });
-        defer recovered.close(io);
-        try std.testing.expectEqualStrings(root, (try recovered.resolvePaths(io)).selector());
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    const first = try std.fs.path.join(gpa, &.{ root, name });
+    defer gpa.free(first);
+    const second = try std.fs.path.join(gpa, &.{ root, "job" });
+    defer gpa.free(second);
+    var saved = try captureSessionStop(io, .{ .store = root, .session = "k7m2qx" }, .{ .explicit = .{ .record = first, .key = "stable" } });
+    saved.close(io);
+    const before = try tmp.dir.readFileAlloc(io, name, gpa, .limited(4096));
+    defer gpa.free(before);
+    var route_buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
+    const route = try CaptureRouting.name(name, &route_buffer);
+    const routing = try tmp.dir.readFileAlloc(io, route, gpa, .limited(4096));
+    defer gpa.free(routing);
+
+    const target: CaptureTarget = .{ .explicit = .{ .record = second, .key = "different" } };
+    switch (attempt) {
+        .collision => try std.testing.expectError(error.RecordAlreadyExists, captureSessionStop(io, .{ .store = root, .session = "09azvw" }, target)),
+        .message, .invalid_message => {
+            const result = captureMessage(io, .{
+                .store = root,
+                .session = "09azvw",
+                .text_path = "",
+                .operands = &.{.{ .text = if (attempt == .message) "second" else "\xff" }},
+                .operand_stdin = .none,
+            }, target).get();
+            if (attempt == .message) {
+                var message = try result;
+                message.close(io);
+            } else try std.testing.expectError(error.InvalidUtf8, result);
+        },
     }
+
+    const after = try tmp.dir.readFileAlloc(io, name, gpa, .limited(4096));
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    const routing_after = try tmp.dir.readFileAlloc(io, route, gpa, .limited(4096));
+    defer gpa.free(routing_after);
+    try std.testing.expectEqualStrings(routing, routing_after);
+    var recovered = try openCaptured(io, .{ .explicit = .{ .store = root, .record = first, .kind = .session_stop } });
+    defer recovered.close(io);
+    try std.testing.expectEqualStrings(root, (try recovered.resolvePaths(io)).selector());
 }
 
 test "capture routing publication faults preserve request custody and never replace an existing pair" {
