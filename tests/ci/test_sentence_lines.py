@@ -21,12 +21,17 @@ HAZARDS = (
 
 
 def main_documents(root):
+    main = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
+                          capture_output=True, text=True)
+    if main.returncode == 1:
+        raise unittest.SkipTest("no origin/main in this checkout to compare documents against")
+    main.check_returncode()
+    base = main.stdout.strip()
     for path in documents(root):
         name = path.relative_to(root).as_posix()
-        main = subprocess.run(["git", "-C", str(root), "show", f"origin/main:{name}"],
-                              capture_output=True, text=True)
-        if main.returncode == 0:
-            yield name, main.stdout
+        source = trusted_main.text(root, base, name)
+        if source is not None:
+            yield name, source.replace("\r\n", "\n").replace("\r", "\n")
 
 
 class SentenceLinesTest(unittest.TestCase):
