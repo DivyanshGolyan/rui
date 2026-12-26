@@ -56,6 +56,9 @@ import live_engines
 ROOT = Path(__file__).resolve().parents[2]
 
 
+SCRIPT_COLUMN_INPUTS = (*SCHEMA_SOURCES, "tests/*.py", "tests/*.sh")
+
+
 SOURCE_POLICY = (
     ((TRUSTED_MAIN,), (("test_caller_errors.py", "*"), ("test_flake_sources.py", "*"), ("test_comments.py", "*"),
                        ("test_unit_reach.py", "*"), ("test_schema_rules.py", "*"), ("test_store_schema_version.py", "*"))),
@@ -541,6 +544,8 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None, whic
                            *[path for path in paths if comment_rule.in_scope(path)]]
     if TRUSTED_MAIN in paths or any(source in paths for source in SCHEMA_SOURCES):
         yield "schema rules", [sys.executable, "-B", "tests/ci/schema_rules.py", "check"]
+    if any(matches(path, SCRIPT_COLUMN_INPUTS) for path in paths):
+        yield "script columns", [sys.executable, "-B", "tests/ci/script_columns.py"]
     generation = {"openapi.json", *GENERATED[1:], "clients/ts/scripts/generate-settings.mjs"}
     if mode == "full" and any(path.startswith("src/") for path in paths):
         graph = tree_graph()
