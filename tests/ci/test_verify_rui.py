@@ -299,7 +299,7 @@ class VerifyRuiTest(unittest.TestCase):
             with self.subTest(restartable=restartable, without_preload=without_preload), \
                     tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                env = {"HOME": str(root), "LD_PRELOAD": "/fixture.so"}
+                env = {"HOME": str(root), "LD_PRELOAD": "/fixture.so", "FAKETIME_TIMESTAMP_FILE": "/clock"}
                 state = {"serving": False}
                 run = types.SimpleNamespace(
                     rui=root / "rui", store=root / "store", project=root, evidence=root,
@@ -329,8 +329,9 @@ class VerifyRuiTest(unittest.TestCase):
                     self.assertEqual(argv[argv.index("--test-call-ceiling") + 1], "8")
                 self.assertEqual(argv[:3], [str(run.rui), "host", "serve"])
                 self.assertEqual(argv[argv.index("--store") + 1], str(run.store))
-                self.assertEqual(captured["env"]["HOST_ONLY"], "secret")
-                self.assertEqual("LD_PRELOAD" in captured["env"], not without_preload)
+                self.assertEqual(captured["env"], {
+                    "HOME": str(root), "FAKETIME_TIMESTAMP_FILE": "/clock", "HOST_ONLY": "secret",
+                    **({} if without_preload else {"LD_PRELOAD": "/fixture.so"})})
 
     def test_doctor_passes_only_when_every_configured_session_is_listed(self):
         module = runpy.run_path(str(SCRIPT))
