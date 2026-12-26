@@ -72,7 +72,7 @@ pub fn homeSpread(touched: *const change_ring.Touched) Homes {
 }
 
 pub const Counters = extern struct {
-    version: u64 = 11,
+    version: u64 = 12,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -81,7 +81,6 @@ pub const Counters = extern struct {
     query_ns: u64 = 0,
     groups: [66]u64 = @splat(0),
     causes: [std.enums.values(Cause).len]u64 = @splat(0),
-    rewinds: u64 = 0,
     group_rollbacks: u64 = 0,
     transitions: [transition_slots]Transition = @splat(.{}),
     homes: Homes = .{},

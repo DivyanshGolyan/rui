@@ -33,8 +33,8 @@ Use --mysql-metrics-dir only with a matching instrumented binary and a dedicated
 It enables server-wide Performance Schema stage timers. See docs/verification/gates.md.
 trips_<transition>_per_call comes from the transition driver; trips_outside_transitions_per_call is the rest. A
 transition that runs in cohorts also reports cohorts_<transition>_per_call and the chats admitted per cohort:
-cohort_<transition>_mean, _p50 and _p95, where a partial cohort counts at its real size. redos_per_call and
-group_rollbacks_per_call count rewound attempts and held groups rolled back. homes_<name>_per_call split each commit by the lane homes its Sessions span: changed,
+cohort_<transition>_mean, _p50 and _p95, where a partial cohort counts at its real size. group_rollbacks_per_call
+counts held groups rolled back. homes_<name>_per_call split each commit by the lane homes its Sessions span: changed,
 everything, no_session, one_session, many_one_home2 and span_home2 partition the commits, span_home4 is independent
 of that partition: it counts multi-Session commits whose Sessions span more than one home at 4 lanes.
 

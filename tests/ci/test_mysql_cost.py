@@ -86,7 +86,7 @@ def slot(name, runs, trips, cohorts=(), wait_ms=0):
 
 
 def record(index=0, lanes=1, groups=(), causes=None, inline=0, rounds=0, query_ms=0, wait_ms=0, holds=None,
-           slots=(), redos=0, rollbacks=0, homes=()):
+           slots=(), rollbacks=0, homes=()):
     groups = [*groups, *[0] * (66 - len(groups))]
     commits = sum(groups)
     calls = sum(size * count for size, count in enumerate(groups))
@@ -95,10 +95,10 @@ def record(index=0, lanes=1, groups=(), causes=None, inline=0, rounds=0, query_m
         hold_counts[bucket] = count
     words = [rounds, 10 * rounds, commits, inline, calls, query_ms * 1_000_000, *groups]
     words += causes or [commits] + [0] * 13
-    words += [redos, rollbacks] + [n for counted in slots for n in counted] + [0] * (28 * (64 - len(slots)))
+    words += [rollbacks] + [n for counted in slots for n in counted] + [0] * (28 * (64 - len(slots)))
     words += list(homes) or [0] * 7
     words += [index, lanes, wait_ms * 1_000_000, *hold_counts]
-    return struct.pack(f'=Q{len(words)}Q', 11, *words)
+    return struct.pack(f'=Q{len(words)}Q', 12, *words)
 
 
 def write_lanes(root, lanes, pid=77):
@@ -145,13 +145,12 @@ class WireCostTest(unittest.TestCase):
         row = mysql_cost.per_call(cost, 5)
         self.assertEqual((row['commit_observed_write_per_call'], row['commit_group_idle_per_call']), (1.2, 0.8))
 
-    def test_report_trips_per_transition_and_redos(self):
+    def test_report_trips_per_transition_and_group_rollbacks(self):
         first = record(slots=[slot('Admit', 1, 1)])
-        cost = measure([first], [record(rounds=41, query_ms=1, groups=[6, 3, 1], redos=2, rollbacks=1,
+        cost = measure([first], [record(rounds=41, query_ms=1, groups=[6, 3, 1], rollbacks=1,
                                         slots=[slot('Admit', 6, 11), slot('SettleAttempt', 4, 8)])], 5, 10)
         self.assertEqual(cost['transitions']['Admit'], {'runs': 5, 'trips': 10, 'wait_ms': 0, 'members_per_cohort': [0] * 18})
         row = mysql_cost.per_call(cost, 5)
-        self.assertEqual(row['redos_per_call'], 0.4)
         self.assertEqual(row['group_rollbacks_per_call'], 0.2)
         self.assertEqual(row['trips_SettleAttempt_per_call'], 1.6)
         self.assertEqual(row['trips_outside_transitions_per_call'], 4.6)

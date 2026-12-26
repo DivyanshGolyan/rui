@@ -129,7 +129,6 @@ pub const Connection = struct {
     send_buffer: [prefix_len + batch_bytes]u8,
     writer: std.Io.Writer,
     large_batch: ?[]u8,
-    commit_mark: usize = 0,
     tail_mark: usize = 0,
     stream_left: ?usize,
     batch_limit: usize,
@@ -597,9 +596,7 @@ pub const Connection = struct {
         std.mem.copyBackwards(u8, self.send_buffer[at + len .. end + len], self.send_buffer[at..end]);
         self.writer.end = end + len;
         if (self.head >= at) self.head += len;
-        inline for (.{ &self.commit_mark, &self.tail_mark }) |mark| {
-            if (mark.* >= at and mark.* <= end) mark.* += len;
-        }
+        if (self.tail_mark >= at and self.tail_mark <= end) self.tail_mark += len;
         return self.send_buffer[at..][0..len];
     }
 
@@ -619,11 +616,6 @@ pub const Connection = struct {
 
     pub fn writeCommit(self: *Connection) std.Io.Writer.Error!void {
         try self.batch().writeAll("COMMIT;");
-        self.commit_mark = self.writer.end;
-    }
-
-    pub fn dropCommitTail(self: *Connection) void {
-        self.writer.end = self.commit_mark;
     }
 
     pub fn markTail(self: *Connection) void {
@@ -1813,13 +1805,12 @@ test "launch password is erased even when MySQL login options are refused" {
     for (connection.send_buffer[0..mysql.send_buffer_min]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 
-test "a COMMIT tail goes out on a sent, lost or dropped batch" {
+test "a COMMIT tail goes out on a sent batch and is lost with its connection" {
     const allocator = std.testing.allocator;
     const Loss = enum { none, disconnected, peer_closed };
     const Case = struct {
         tail: []const u8,
         loss: Loss,
-        drop_tail: bool = false,
         sent: []const u8 = "",
         replies: []const u8 = "",
     };
@@ -1833,13 +1824,6 @@ test "a COMMIT tail goes out on a sent, lost or dropped batch" {
         .{
             .tail = "",
             .loss = .none,
-            .sent = &([_]u8{ 17, 0, 0, 0, 3 } ++ "SET @a=1;COMMIT;".*),
-            .replies = &(okPacket(1, 0, true) ++ okPacket(2, 0, false)),
-        },
-        .{
-            .tail = "SET @b=2",
-            .loss = .none,
-            .drop_tail = true,
             .sent = &([_]u8{ 17, 0, 0, 0, 3 } ++ "SET @a=1;COMMIT;".*),
             .replies = &(okPacket(1, 0, true) ++ okPacket(2, 0, false)),
         },
@@ -1869,10 +1853,6 @@ test "a COMMIT tail goes out on a sent, lost or dropped batch" {
             w.writeAll("SET @a=1;") catch |err| break :drive err;
             connection.writeCommit() catch |err| break :drive err;
             w.writeAll(case.tail) catch |err| break :drive err;
-            if (case.drop_tail) {
-                connection.dropCommitTail();
-                std.testing.expectEqual("SET @a=1;COMMIT;".len, connection.batchLen()) catch |err| break :drive err;
-            }
             switch (case.loss) {
                 .none => {},
                 .disconnected => connection.disconnect(),
