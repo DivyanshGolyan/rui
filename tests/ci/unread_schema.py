@@ -4,38 +4,9 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-REPLACED = 'superseded by the JSON value beside it, to be dropped a release later'
-COPIED = 'superseded by the copy on the head session_revision, to be dropped a release later'
 STRICT = 'backs a foreign key of the strict schema, which only tests create'
 PAYLOAD = "MySQL's rendering of @payload reads it, src/store/rsql.zig"
 ALLOWED = {
-    'turn.outcome_report_code': REPLACED,
-    'turn.outcome_report_message': REPLACED,
-    'turn.outcome_report_code_cut': REPLACED,
-    'turn.outcome_report_message_cut': REPLACED,
-    'model_call.refusal_report_code': REPLACED,
-    'model_call.refusal_report_message': REPLACED,
-    'model_call.refusal_report_code_cut': REPLACED,
-    'model_call.refusal_report_message_cut': REPLACED,
-    'command.missing_settings': REPLACED,
-    'command.decision': REPLACED,
-    'command.pinned': REPLACED,
-    'command.selection': REPLACED,
-    'command.selection_position': REPLACED,
-    'action_operation.task_server': REPLACED,
-    'action_operation.task_id': REPLACED,
-    'action_operation.task_ttl_ms': REPLACED,
-    'action_operation.task_poll_interval_ms': REPLACED,
-    'session.model': COPIED,
-    'session.instructions_content_id': COPIED,
-    'session.tool_set_id': COPIED,
-    'session.loaded_tool_set_id': COPIED,
-    'session.permission_mode': COPIED,
-    'session.output_schema_content_id': COPIED,
-    'session.compaction_trigger': COPIED,
-    'session.output_reservation': COPIED,
-    'session.reasoning_effort': COPIED,
-    'session.app_tool_set_id': COPIED,
     'action_operation.tool_kind': STRICT,
     'index content_part_by_part': STRICT,
     'index session_obligation_parent': STRICT,

@@ -320,7 +320,7 @@ test "schema 66 migration freezes actual effort emission and prior admitted fall
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=101 AND previous_reasoning_effort='high' AND effort_source_revision=?1 AND effort_update=?2 AND resolution_code IS NULL", .{ source, @intFromBool(emitted) }));
             if (choice == .legacy_new_choice) {
                 try store_testing.exec(&storage, "UPDATE session_revision SET refused_operation_id=99,refused_position=30,refused_at=1793781802 WHERE session_ref='d8mv7p' AND revision=2 AND refused_operation_id IS NULL", .{});
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session s WHERE session_ref='d8mv7p' AND " ++ configuration_domain.reasoningEffortOverrideSql("s") ++ "='xhigh'", .{}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session s JOIN session_revision r ON r.session_ref=s.session_ref AND r.revision=s.revision WHERE s.session_ref='d8mv7p' AND " ++ configuration_domain.reasoningEffortOverrideSql("r") ++ "='xhigh'", .{}));
                 try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT effort_source_revision FROM session_revision WHERE session_ref='d8mv7p' AND revision=3", .{}));
             }
             try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
@@ -503,13 +503,11 @@ test "schema 53 moves forward with loaded tools defaulting to NULL" {
     try opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     try std.testing.expectEqual(@as(u64, schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT format FROM store", .{}));
-    inline for (.{ "session", "session_revision" }) |table| {
-        try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ table, .{})) > 0);
-        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ table ++ " WHERE loaded_tool_set_id IS NOT NULL", .{}));
-    }
+    try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{})) > 0);
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE loaded_tool_set_id IS NOT NULL", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key IN ('legacy-configure','legacy-create-message')", .{}));
     try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{})) > 0);
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE missing_settings IS NOT NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE @json_length(reply,'$.missing') IS NOT NULL", .{}));
     var configure: wire_request.ConfigureCommand = .{};
     try configure.key.set("legacy-configure");
     const configure_replay = try storage.configure(&configure, .{});

@@ -2910,11 +2910,11 @@ const projection_sequence = "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT
 
 fn seedProjectionRows(storage: *Store, session: []const u8, turn: u64, first: u64, count: u64) !void {
     try store_testing.withoutForeignKeys(storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++ projection_sequence ++
-        "SELECT ?2+i-1,?3,?2+i,?4,instructions_content_id,100+i,1,1 FROM seq JOIN session s ON s.session_ref=?3", .{ count, first, session, turn });
+        "SELECT ?2+i-1,?3,?2+i,?4,instructions_content_id,100+i,1,1 FROM seq JOIN session_revision s ON s.session_ref=?3 AND s.revision=1", .{ count, first, session, turn });
     try store_testing.withoutForeignKeys(storage, "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,compaction_trigger) " ++ projection_sequence ++
         "SELECT session_ref,i+1,?2+i,workspace,provider,codec,model,instructions_content_id,1,tool_set_id,permission_mode,compaction_trigger FROM seq JOIN session_revision r ON r.session_ref=?3 AND r.revision=1", .{ count, first, session });
     try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id) " ++ projection_sequence ++
-        "SELECT ?2,i,'agents_md','/repo',zeroblob(32),instructions_content_id FROM seq JOIN session s ON s.session_ref=?2", .{ count, session });
+        "SELECT ?2,i,'agents_md','/repo',zeroblob(32),instructions_content_id FROM seq JOIN session_revision s ON s.session_ref=?2 AND s.revision=1", .{ count, session });
 }
 
 test "model projection work grows with new entries and ignores another Session's batch" {
@@ -3009,7 +3009,7 @@ test "model projection partitions one write across Sessions with prior turns and
                 try seedProjectionRows(storage, &batch.session, batch.turn, batch.first, batch.count);
                 try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id) " ++ skill_sequence ++
                     "SELECT ?2,?1+i+p-1,'skill',?3+i-1,p,CASE p WHEN 1 THEN 'first' ELSE 'second' END,instructions_content_id " ++
-                    "FROM seq CROSS JOIN skills JOIN session s ON s.session_ref=?2 WHERE i%2=1", .{ batch.count, &batch.session, batch.first });
+                    "FROM seq CROSS JOIN skills JOIN session_revision s ON s.session_ref=?2 AND s.revision=1 WHERE i%2=1", .{ batch.count, &batch.session, batch.first });
             }
 
             fn skillCount(batch: Batch) u64 {

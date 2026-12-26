@@ -46,9 +46,9 @@ test "creating a Session takes the same work however many Sessions exist" {
     _ = try configureTestSession(&storage, "creation-steps-prepare");
     const few = try Creation.steps(&storage, "creation-steps-few");
     try store_testing.sqlite_only.withoutForeignKeys(&storage, "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<2000) " ++
-        "INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode," ++
-        "output_schema_content_id,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
-        "SELECT printf('%06d',value),'/','codex','model-a',1,1,0,NULL,1,1,value+1000000,value+1000000,zeroblob(32),value+1000000 FROM sequence", .{});
+        "INSERT INTO session(session_ref,workspace,provider," ++
+        "revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
+        "SELECT printf('%06d',value),'/','codex',1,1,value+1000000,value+1000000,zeroblob(32),value+1000000 FROM sequence", .{});
     _ = try configureTestSession(&storage, "creation-steps-prepare-again");
     try std.testing.expectEqual(few, try Creation.steps(&storage, "creation-steps-many"));
 }
