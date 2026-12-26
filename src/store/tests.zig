@@ -812,17 +812,16 @@ pub fn testingSessionList(storage: *Store, tmp: *std.testing.TmpDir, request: pr
 pub fn expectActiveWalk(case: *store_testing.Case, storage: *Store, total: usize) !void {
     const Page = session_list_read_domain.list_page;
     const Cursor = struct {
-        after: u64 = 0,
+        before: u64 = std.math.maxInt(i64),
         count: usize = 0,
 
         pub fn visit(cursor: *@This(), row: *const Page.Row) bool {
             if (cursor.count == protocol.session_list_page_size) return false;
-            cursor.after = row.created_seq.get();
+            cursor.before = row.created_seq.get();
             cursor.count += 1;
             return true;
         }
     };
-    const ceiling = try store_testing.queryU64(storage, "SELECT max(created_seq) FROM session", .{});
     const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var access: reads_domain.ReadAccess = .open(&entry);
@@ -832,12 +831,12 @@ pub fn expectActiveWalk(case: *store_testing.Case, storage: *Store, total: usize
     var counter: store_testing.ReadWork = .{};
     try counter.begin(case, storage);
     defer counter.cancel();
-    while (cursor.after < ceiling) {
+    while (seen < total) {
         cursor.count = 0;
-        const previous = cursor.after;
-        access.readEach(Page, .{ .after = previous, .ceiling = ceiling, .archive = .active }, protocol.session_list_page_size + 1, &cursor);
+        const previous = cursor.before;
+        access.readEach(Page, .{ .before = previous, .archive = .active }, protocol.session_list_page_size + 1, &cursor);
         try access.run();
-        try std.testing.expect(cursor.after > previous);
+        try std.testing.expect(cursor.before < previous);
         seen += cursor.count;
     }
     const cost = try counter.finish();
@@ -879,8 +878,7 @@ pub const TestingListing = struct {
                 continued.since = request.since;
                 continued.changed = .{ .through = try std.fmt.parseInt(u64, through.string, 10), .after_reference = next.get("after_reference").?.string[0..protocol.session_id_bytes].* };
             } else {
-                continued.after = try std.fmt.parseInt(u64, next.get("after").?.string, 10);
-                continued.ceiling = try std.fmt.parseInt(u64, next.get("ceiling").?.string, 10);
+                continued.before = try std.fmt.parseInt(u64, next.get("before").?.string, 10);
             }
             result.next = continued;
         }
@@ -1056,14 +1054,20 @@ pub const TestingListRow = struct {
 
 pub fn testingListRow(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8) !TestingListRow {
     var used = std.atomic.Value(u64).init(0);
-    const bytes = try testingSessionList(storage, tmp, .{}, &used, 77);
-    defer std.testing.allocator.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{ .allocate = .alloc_always });
-    errdefer parsed.deinit();
-    for (parsed.value.object.get("sessions").?.array.items) |row| {
-        if (std.mem.eql(u8, row.object.get("reference").?.string, session)) return .{ .parsed = parsed, .row = row };
+    var request: protocol.ListSessions = .{};
+    while (true) {
+        const bytes = try testingSessionList(storage, tmp, request, &used, 77);
+        defer std.testing.allocator.free(bytes);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        for (parsed.value.object.get("sessions").?.array.items) |row| {
+            if (std.mem.eql(u8, row.object.get("reference").?.string, session)) return .{ .parsed = parsed, .row = row };
+        }
+        const next = parsed.value.object.get("next").?;
+        if (next != .object) return error.TestUnexpectedResult;
+        request.before = try std.fmt.parseInt(u64, next.object.get("before").?.string, 10);
+        parsed.deinit();
     }
-    return error.TestUnexpectedResult;
 }
 
 pub fn expectOneWork(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, kind: []const u8) !u64 {

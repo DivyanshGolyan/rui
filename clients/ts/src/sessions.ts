@@ -457,11 +457,9 @@ export class Sessions {
 	async list(options?: ListSessionsOptions): Promise<SessionSummary[]> {
 		const archive = options?.archive ?? "active";
 		const summaries: SessionSummary[] = [];
-		let after = "0";
-		let ceiling = "0";
+		let before = "0";
 		for (;;) {
-			const wireAfter = after;
-			const wireCeiling = ceiling;
+			const wireBefore = before;
 			const page = parse<Exclude<Schemas["ListSessionsReply"], { next: { more_above: boolean } }>>(
 				await this.#link.exchange(
 					"/v1/list-sessions",
@@ -471,8 +469,7 @@ export class Sessions {
 						store,
 						workspace: null,
 						archive,
-						after: wireAfter,
-						ceiling: wireCeiling,
+						before: wireBefore,
 					} satisfies Schemas["ListSessionsRequest"]),
 				),
 			);
@@ -483,9 +480,8 @@ export class Sessions {
 					descendantCount: row.descendant_count, descendantNeedsYouCount: row.descendant_needs_you_count,
 				});
 			}
-			if (page.next === null || !("after" in page.next)) return summaries.reverse();
-			after = page.next.after;
-			ceiling = page.next.ceiling;
+			if (page.next === null || !("before" in page.next)) return summaries;
+			before = page.next.before;
 		}
 	}
 }

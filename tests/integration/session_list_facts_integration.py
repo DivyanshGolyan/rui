@@ -172,13 +172,13 @@ def main():
                 elif mode == "version":
                     page["version"] = "zzzzzzzz"
                 elif mode == "cursor":
-                    page["next"]["after"] = "0" + page["next"]["after"]
+                    page["next"]["before"] = "0" + page["next"]["before"]
                 elif mode == "delta":
                     assert page["delta"] == "full", page
                     page["delta"] = "changed"
                 elif mode == "exhausted" and page["next"] is not None:
-                    assert len(page["sessions"]) == 8 and int(page["next"]["after"]) < int(page["next"]["ceiling"]), page
-                    page["next"]["after"] = page["next"]["ceiling"]
+                    assert len(page["sessions"]) == 8 and int(page["next"]["before"]) > 0, page
+                    page["next"]["before"] = "0"
                 elif mode == "failure":
                     page = {"version": host_process.WIRE_VERSION, "type": "busy", "code": "ordinary_capacity_exhausted",
                         "wire_only": "discard-me"}
@@ -203,7 +203,7 @@ def main():
                     listed = json.loads(result.stdout)
                     assert listed["type"] == "session_list" and listed["next"] is None, result
                     references = [row["reference"] for row in listed["sessions"]]
-                    assert references == allocated, result
+                    assert references == allocated[::-1], result
                 elif mode == "failure":
                     assert result.returncode == 5 and result.stdout == "", result
                     assert json.loads(result.stderr.splitlines()[0]) == {"status": 503, "type": "busy", "code": "ordinary_capacity_exhausted"}, result

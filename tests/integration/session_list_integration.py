@@ -53,11 +53,11 @@ def main():
 
             def listing(workspace=None, cursor=None):
                 nonlocal latest_invocation
-                cursor = cursor or {"after": "0", "ceiling": "0"}
+                cursor = cursor or {"before": "0"}
                 began_ns = time.monotonic_ns()
                 deadline = time.monotonic() + 10
                 result = subprocess.run(
-                    [client, store, workspace if workspace is not None else "-", cursor["after"], cursor["ceiling"]],
+                    [client, store, workspace if workspace is not None else "-", cursor["before"]],
                     capture_output=True, timeout=10,
                 )
                 latest_invocation = (began_ns, time.monotonic_ns(), deadline)
@@ -89,15 +89,15 @@ def main():
             assert configure("rejected", "", str(root), model="")[1]["answer"]["status"] == "rejected"
             names = [create(f"created-{i}", str(other) if i == 3 else str(root)) for i in range(10)]
             first_status, first = listing(str(root))
-            assert first_status == 200 and [item["reference"] for item in first["sessions"]] == [names[i] for i in (0, 1, 2, 4, 5, 6, 7, 8)], first
+            assert first_status == 200 and [item["reference"] for item in first["sessions"]] == [names[i] for i in (9, 8, 7, 6, 5, 4, 2, 1)], first
             assert all(item["workspace"] == str(root) for item in first["sessions"])
-            assert first["next"] and int(first["next"]["ceiling"]) == 10
+            assert first["next"] and int(first["next"]["before"]) == 2
             later = create("created-later", str(root))
             continued = listing(str(root), first["next"])
             assert continued[0] == 200 and continued[1]["next"] is None and len(continued[1]["sessions"]) == 1, continued
             row = continued[1]["sessions"][0]
             assert {name: row[name] for name in ("reference", "workspace", "connection", "model", "tools", "permission_mode")} == {
-                "reference": names[9], "workspace": str(root), "connection": "codex", "model": "gpt-6-sol", "tools": ["bash", "web_search"],
+                "reference": names[0], "workspace": str(root), "connection": "codex", "model": "gpt-6-sol", "tools": ["bash", "web_search"],
                 "permission_mode": "bypass"}, row
             assert int(row["created_at"]) > 0 and row["label"] is None and row["revision"] == "1" and row["end"] == "0", row
             assert row["first_message"] is None and row["peers"] == {"from_person_at": None}, row
@@ -106,14 +106,14 @@ def main():
                 "actions": {"stop": False, "interrupt": None, "decide": None, "retry_offer": None}}, row
             assert [item["reference"] for item in listing(str(other))[1]["sessions"]] == [names[3]]
             assert listing(str(root) + "-alias")[1]["sessions"] == []
-            assert [item["reference"] for item in listing()[1]["sessions"]] == names[:8]
+            assert [item["reference"] for item in listing()[1]["sessions"]] == [later] + names[:2:-1]
             current = subprocess.run([binary, "session", "list", "--store", store],
                 cwd=root, capture_output=True, text=True, timeout=10)
             assert current.returncode == 0, current.stderr
             current_list = json.loads(current.stdout)
             assert current_list["version"] == host_process.WIRE_VERSION and current_list["type"] == "session_list" and current_list["next"] is None, current_list
             assert [row["reference"] for row in current_list["sessions"]] == [
-                names[i] for i in (0, 1, 2, 4, 5, 6, 7, 8, 9)] + [later]
+                later] + [names[i] for i in (9, 8, 7, 6, 5, 4, 2, 1, 0)]
             all_workspaces = subprocess.run([binary, "session", "list", "--store", store, "--all"],
                 cwd=root, capture_output=True, text=True, timeout=10)
             assert all_workspaces.returncode == 0, all_workspaces.stderr
@@ -141,7 +141,7 @@ def main():
             refused = subprocess.run([binary, "session", "list", "--store", store, "--since", "nope"],
                 cwd=root, capture_output=True, text=True, timeout=10)
             assert refused.returncode != 0 and refused.stdout == "" and "--since" in refused.stderr, refused
-            assert exchange(address, "list-sessions", {**base("list_sessions"), "workspace": None, "after": "12", "ceiling": "11"})[0] == 400
+            assert exchange(address, "list-sessions", {**base("list_sessions"), "workspace": None, "before": "9223372036854775808"})[0] == 400
             long_model = "x" * 126 + "\x01\x00"
             escaped = create("long-model", str(root), model=long_model)
             dormant = [create(f"dormant-{index}", str(root)) for index in range(88)]
@@ -176,7 +176,7 @@ def main():
                 assert status == 200 and len(page["sessions"]) <= 8
                 seen.extend(item["reference"] for item in page["sessions"])
                 cursor = page["next"]
-            assert seen == [names[i] for i in (0, 1, 2, 4, 5, 6, 7, 8, 9)] + [later, escaped] + dormant
+            assert seen == dormant[::-1] + [escaped, later] + [names[i] for i in (9, 8, 7, 6, 5, 4, 2, 1, 0)]
             grown = released_resources(process.pid, diagnostics, latest_invocation)
             if baseline and grown:
                 assert_resources(baseline, grown)

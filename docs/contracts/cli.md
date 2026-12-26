@@ -50,6 +50,7 @@ The static saved-code facts are replay-affecting and must not be silently reinte
 Nothing is cached or persisted as a Session phase, and there is no mutable last-activity order or second Session registry.
 `not_modified` is answered before any Store entry, lock or scratch and never while the Store is fenced.
 Sessions are never deleted, so `created_seq` keeps creation order.
+A full walk lists Sessions newest first. Its `next.before` is the oldest `created_seq` the page took, and a Session created during the walk is above it, so the first page's `since` token reports it.
 Selective archive filters may scan the whole scope before finding eligible rows.
 Like the [history memo](model-io.md#history-memo), the change hint is derived, never durable and never read by recovery.
 A Workspace's key is the `created_seq` of its first Session, which never changes.

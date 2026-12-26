@@ -1451,13 +1451,12 @@ fn AttentionRows(comptime Item: type, comptime Reference: type, comptime tag: st
 }
 
 pub const SessionListCursor = struct {
-    after: u64 = 0,
-    ceiling: u64 = 0,
+    before: u64 = 0,
     since: ?protocol.SinceToken = null,
     changed: ?protocol.ListSessions.ChangedCursor = null,
 
     pub fn validate(self: SessionListCursor) !void {
-        const request: protocol.ListSessions = .{ .after = self.after, .ceiling = self.ceiling, .since = self.since, .changed = self.changed };
+        const request: protocol.ListSessions = .{ .before = self.before, .since = self.since, .changed = self.changed };
         try request.validate();
     }
 };
@@ -1595,8 +1594,7 @@ pub const SessionListPage = struct {
         delta: JsonEnum(protocol.ListDelta),
         since: JsonString(protocol.SinceToken.max_bytes),
         next: ?struct {
-            after: ?JsonString(20) = null,
-            ceiling: ?JsonString(20) = null,
+            before: ?JsonString(20) = null,
             through: ?JsonString(20) = null,
             after_reference: ?JsonString(protocol.max_session_bytes) = null,
         },
@@ -1650,7 +1648,7 @@ pub const SessionListPage = struct {
                     if (previous) |reference| if (std.mem.order(u8, reference, row.reference.slice()) != .lt) return error.InvalidSessionPage;
                 }
                 if (wire.next) |next| {
-                    if (next.after != null or next.ceiling != null or result.count != protocol.session_list_page_size) return error.InvalidSessionPage;
+                    if (next.before != null or result.count != protocol.session_list_page_size) return error.InvalidSessionPage;
                     const through = decimalId(next.through orelse return error.InvalidSessionPage, true) catch return error.InvalidSessionPage;
                     const reference = next.after_reference orelse return error.InvalidSessionPage;
                     if (through != result.since.generation or !reference.eql(result.rows[result.count - 1].reference.slice())) return error.InvalidSessionPage;
@@ -1659,14 +1657,11 @@ pub const SessionListPage = struct {
             },
             .full => {
                 const keyset: SessionListCursor = if (cursor.since == null) cursor else .{};
-                if (keyset.after != 0 and keyset.after == keyset.ceiling and result.count != 0) return error.InvalidSessionPage;
                 if (wire.next) |next| {
                     if (next.through != null or next.after_reference != null) return error.InvalidSessionPage;
-                    const after = decimalId(next.after orelse return error.InvalidSessionPage, false) catch return error.InvalidSessionPage;
-                    const ceiling = decimalId(next.ceiling orelse return error.InvalidSessionPage, false) catch return error.InvalidSessionPage;
-                    if (after <= keyset.after or after >= ceiling or
-                        ceiling > std.math.maxInt(i64) or (keyset.after != 0 and ceiling != keyset.ceiling)) return error.InvalidSessionPage;
-                    result.next = .{ .after = after, .ceiling = ceiling };
+                    const before = decimalId(next.before orelse return error.InvalidSessionPage, false) catch return error.InvalidSessionPage;
+                    if (before > std.math.maxInt(i64) or (keyset.before != 0 and before >= keyset.before)) return error.InvalidSessionPage;
+                    result.next = .{ .before = before };
                 }
             },
         }
@@ -1684,7 +1679,7 @@ pub const SessionListPage = struct {
             if (next.changed) |changed|
                 try writer.print("{{\"through\":\"{d}\",\"after_reference\":\"{s}\"}}}}", .{ changed.through, &changed.after_reference })
             else
-                try writer.print("{{\"after\":\"{d}\",\"ceiling\":\"{d}\"}}}}", .{ next.after, next.ceiling });
+                try writer.print("{{\"before\":\"{d}\"}}}}", .{next.before});
         } else try writer.writeAll("null}");
     }
 
@@ -3717,7 +3712,7 @@ fn listValidationCase1() !void {
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[]}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}false",
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "{\"after\":\"11\",\"ceiling\":\"11\"}}",
+        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "{\"before\":\"0\"}}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ row ++ "," ++ row ++ testing_list_facts ++ "null}",
     }, 0..) |wire, index| {
         const file = try tmp.dir.createFile(io, std.fmt.comptimePrint("page-{d}", .{index}), .{ .read = true });
@@ -3849,8 +3844,8 @@ test "a since reply answers its request's token: unchanged, changed rows in ID o
         .{ .cursor = asked, .references = eight[0..7], .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00006\"}}", .valid = false },
         .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"47\",\"after_reference\":\"d00007\"}}", .valid = false },
         .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00006\"}}", .valid = false },
-        .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"after\":\"8\",\"ceiling\":\"20\"}}", .valid = false },
-        .{ .cursor = continued, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"full\",\"since\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.3\",\"next\":{\"after\":\"8\",\"ceiling\":\"20\"}}", .valid = true },
+        .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"before\":\"8\"}}", .valid = false },
+        .{ .cursor = continued, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"full\",\"since\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.3\",\"next\":{\"before\":\"8\"}}", .valid = true },
         .{ .cursor = asked, .references = &eight, .facts = "],\"left_out\":[],\"delta\":\"full\",\"since\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.3\",\"next\":{\"through\":\"3\",\"after_reference\":\"d00007\"}}", .valid = false },
         .{ .cursor = .{}, .references = &.{}, .facts = "],\"since\":\"abababababababababababababababab.42\",\"next\":null}", .valid = false },
         .{ .cursor = .{}, .references = &.{}, .facts = "],\"left_out\":[],\"delta\":\"full\",\"next\":null}", .valid = false },
@@ -3885,8 +3880,8 @@ test "a traversal keeps its first page's token, and a changed one that turns ful
     const other = try protocol.SinceToken.parse("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.3");
     const changed_next: SessionListCursor = .{ .since = first, .changed = .{ .through = 48, .after_reference = "d00007".* } };
     var full = SessionTraversal.init(null);
-    try std.testing.expect(full.advance(&.{ .delta = .full, .since = first, .next = .{ .after = 8, .ceiling = 20 } }));
-    try std.testing.expectEqualDeep(SessionListCursor{ .after = 8, .ceiling = 20 }, full.cursor);
+    try std.testing.expect(full.advance(&.{ .delta = .full, .since = first, .next = .{ .before = 8 } }));
+    try std.testing.expectEqualDeep(SessionListCursor{ .before = 8 }, full.cursor);
     try std.testing.expect(!full.restarts(&.{ .delta = .full, .since = later }));
     try std.testing.expect(!full.advance(&.{ .delta = .full, .since = later }));
     try std.testing.expectEqual(protocol.ListDelta.full, full.delta);
@@ -3899,7 +3894,7 @@ test "a traversal keeps its first page's token, and a changed one that turns ful
     try std.testing.expectEqual(protocol.ListDelta.changed, traversal.delta);
     try std.testing.expectEqualDeep(changed_next, traversal.cursor);
     try std.testing.expect(traversal.restarts(&.{ .delta = .full, .since = other }));
-    try std.testing.expect(traversal.advance(&.{ .delta = .full, .since = other, .next = .{ .after = 8, .ceiling = 20 } }));
+    try std.testing.expect(traversal.advance(&.{ .delta = .full, .since = other, .next = .{ .before = 8 } }));
     try std.testing.expectEqual(protocol.ListDelta.full, traversal.delta);
     try std.testing.expectEqualDeep(other, traversal.since.?);
     try std.testing.expect(!traversal.advance(&.{ .delta = .full, .since = later }));
@@ -3910,7 +3905,7 @@ test "a traversal keeps its first page's token, and a changed one that turns ful
     try std.testing.expectEqualDeep(first, unchanged.since.?);
 }
 
-test "Session list terminal cursor accepts only empty rows without rejecting initial or continuing pages" {
+test "Session list page without a next cursor ends both initial and continuing walks" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3918,15 +3913,14 @@ test "Session list terminal cursor accepts only empty rows without rejecting ini
     defer file.close(io);
     const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, wire, 0);
-    inline for (.{ SessionListCursor{}, SessionListCursor{ .after = 7, .ceiling = 8 } }) |cursor| {
+    inline for (.{ SessionListCursor{}, SessionListCursor{ .before = 8 } }) |cursor| {
         const reply = try SessionListReply.decode(io, file, null, cursor, .{ .report = .{ .bytes = wire.len } });
         try std.testing.expectEqual(@as(usize, 1), reply.page.count);
         try std.testing.expectEqual(@as(?SessionListCursor, null), reply.page.next);
     }
-    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, null, .{ .after = 7, .ceiling = 7 }, .{ .report = .{ .bytes = wire.len } }));
     const empty = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, empty, 0);
-    const reply = try SessionListReply.decode(io, file, null, .{ .after = 7, .ceiling = 7 }, .{ .report = .{ .bytes = empty.len } });
+    const reply = try SessionListReply.decode(io, file, null, .{ .before = 7 }, .{ .report = .{ .bytes = empty.len } });
     try std.testing.expectEqual(@as(usize, 0), reply.page.count);
     try std.testing.expectEqual(@as(?SessionListCursor, null), reply.page.next);
 }
@@ -3937,11 +3931,11 @@ test "Session list reads an empty full page that continues" {
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "empty-continuing", .{ .read = true });
     defer file.close(io);
-    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "{\"after\":\"8\",\"ceiling\":\"9\"}}";
+    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "{\"before\":\"8\"}}";
     try file.writePositionalAll(io, wire, 0);
     const page = try SessionListPage.read(io, file, wire.len, null, .{});
     try std.testing.expectEqual(@as(usize, 0), page.count);
-    try std.testing.expectEqual(@as(u64, 8), page.next.?.after);
+    try std.testing.expectEqual(@as(u64, 8), page.next.?.before);
 }
 
 test "Session list rows retain host tool names" {
@@ -3998,16 +3992,15 @@ fn listValidationCase2() !void {
         try maximal.reference.set(&reference);
         try maximal.writeJson(writer);
     }
-    try writer.writeAll(testing_list_facts ++ "{\"after\":\"19\",\"ceiling\":\"23\"}}");
+    try writer.writeAll(testing_list_facts ++ "{\"before\":\"19\"}}");
     try writer.flush();
     const length = try file.length(io);
     try std.testing.expect(length > protocol.content_window_bytes);
     try std.testing.expect(length <= protocol.session_list_reply.max_bytes);
-    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, protocol.session_list_reply.max_bytes + 1, &workspace, .{ .after = 11, .ceiling = 23 }));
-    const page = try SessionListPage.read(io, file, length, &workspace, .{ .after = 11, .ceiling = 23 });
+    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, protocol.session_list_reply.max_bytes + 1, &workspace, .{ .before = 23 }));
+    const page = try SessionListPage.read(io, file, length, &workspace, .{ .before = 23 });
     try std.testing.expectEqual(@as(usize, 8), page.count);
-    try std.testing.expectEqual(@as(u64, 19), page.next.?.after);
-    try std.testing.expectEqual(@as(u64, 23), page.next.?.ceiling);
+    try std.testing.expectEqual(@as(u64, 19), page.next.?.before);
     for (page.rows[0..8], 0..) |*row, index| {
         try std.testing.expectEqualDeep(maximal.read_version, row.read_version);
         try std.testing.expectEqual(@as(u8, @intCast('0' + index)), row.reference.bytes[0]);
@@ -4019,18 +4012,18 @@ fn listValidationCase2() !void {
         try std.testing.expectEqualStrings(&call_text, row.work.state.bash.description.?.slice());
     }
     try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, "/wrong", .{}));
-    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, null, .{ .after = 19, .ceiling = 23 }));
-    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, null, .{ .after = 11, .ceiling = 29 }));
-    const tail = testing_list_facts ++ "{\"after\":\"19\",\"ceiling\":\"23\"}}";
+    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, null, .{ .before = 19 }));
+    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, null, .{ .before = 11 }));
+    const tail = testing_list_facts ++ "{\"before\":\"19\"}}";
     const prefix_length = length - tail.len;
-    try file.writePositionalAll(io, testing_list_facts ++ "{\"after\":\"23\",\"ceiling\":\"23\"}}", prefix_length);
+    try file.writePositionalAll(io, testing_list_facts ++ "{\"before\":\"00\"}}", prefix_length);
     try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, &workspace, .{}, .{ .report = .{ .bytes = length } }));
     const terminal = testing_list_facts ++ "null}";
     try file.writePositionalAll(io, terminal, prefix_length);
     const last = try SessionListReply.decode(io, file, &workspace, .{}, .{ .report = .{ .bytes = prefix_length + terminal.len } });
     try std.testing.expectEqual(@as(usize, 8), last.page.count);
     try std.testing.expectEqual(@as(?SessionListCursor, null), last.page.next);
-    try (SessionListCursor{ .after = 23, .ceiling = 23 }).validate();
+    try (SessionListCursor{ .before = 23 }).validate();
 }
 
 const testing_observation_input = ",\"input\":{\"type\":\"text\",\"bytes\":\"11\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}";

@@ -68,7 +68,7 @@ pub fn Reply(comptime Capture: type) type {
             const shapes = protocol.session_list_reply;
             switch (values) {
                 .window => |window| try appendShape(reply.capture, shapes.window_tail, .{ session_list.ListDelta.window, window.since, window.first, window.last, window.more_above, window.more_below }),
-                .full => |full| try appendShape(reply.capture, shapes.full_tail, .{ protocol.LeftOutJson{ .references = full.left_out }, session_list.ListDelta.full, full.since, full.after, full.ceiling }),
+                .full => |full| try appendShape(reply.capture, shapes.full_tail, .{ protocol.LeftOutJson{ .references = full.left_out }, session_list.ListDelta.full, full.since, full.before }),
                 .changed => |changed| try appendShape(reply.capture, shapes.changed_tail, .{ protocol.LeftOutJson{ .references = &.{} }, session_list.ListDelta.changed, changed.since, changed.through, changed.after_reference }),
                 .last => |last| try appendShape(reply.capture, shapes.last_tail, .{ protocol.LeftOutJson{ .references = last.left_out }, last.delta, last.since }),
             }

@@ -63,7 +63,6 @@ pub fn Watched(comptime Visitor: type) type {
 }
 
 pub const list_failures = .{
-    .{ list_ceiling, error.SessionReadFailed },
     .{ list_page, error.SessionReadFailed },
     .{ workspace_list_page, error.SessionReadFailed },
     .{ workspace_key, error.SessionReadFailed },
@@ -78,26 +77,19 @@ fn runList(a: anytype) !void {
     return store_access.runNamed(a, list_failures, error.CorruptStore);
 }
 
-const list_ceiling = rsql.Read(.{
-    .sql = "SELECT coalesce(max(created_seq),0) AS ceiling FROM session WHERE created_seq>0",
-    .Args = struct {},
-    .Row = struct { ceiling: u64 },
-    .cardinality = .each,
-});
-
 const list_limit = session_list.session_list_page_size + 1;
 
 pub const list_page = rsql.Read(.{
-    .sql = "SELECT created_seq,session_ref FROM session @mysql_unique(created_seq) WHERE created_seq>?1 AND created_seq<=?2" ++ archive_membership.filterSql("session", "?3") ++ " ORDER BY created_seq LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
-    .Args = struct { after: u64, ceiling: u64, archive: session_archive.Filter },
+    .sql = "SELECT created_seq,session_ref FROM session @mysql_unique(created_seq) WHERE created_seq>0 AND created_seq<?1" ++ archive_membership.filterSql("session", "?2") ++ " ORDER BY created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
+    .Args = struct { before: u64, archive: session_archive.Filter },
     .Row = ListPage.Row,
     .cardinality = .each,
 });
 
 const workspace_list_page = rsql.Read(.{
     .sql = "SELECT created_seq,session_ref FROM session @index(session_workspace_list) " ++
-        "WHERE workspace_digest=?3 AND workspace=?4 AND created_seq>?1 AND created_seq<=?2" ++ archive_membership.filterSql("session", "?5") ++ " ORDER BY created_seq LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
-    .Args = struct { after: u64, ceiling: u64, digest: [32]u8, workspace: []const u8, archive: session_archive.Filter },
+        "WHERE workspace_digest=?2 AND workspace=?3 AND created_seq>0 AND created_seq<?1" ++ archive_membership.filterSql("session", "?4") ++ " ORDER BY created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
+    .Args = struct { before: u64, digest: [32]u8, workspace: []const u8, archive: session_archive.Filter },
     .Row = ListPage.Row,
     .cardinality = .each,
 });
@@ -134,11 +126,8 @@ const ListPage = struct {
     taken: usize = 0,
     last: u64 = 0,
     more: bool = false,
-    maximum: reads_domain.First(list_ceiling.Row) = .{},
 
     fn take(page: *ListPage, seq: u64) bool {
-        const maximum = page.maximum.row orelse return false;
-        if (seq > maximum.ceiling) return false;
         if (page.taken == page.refs.len) {
             page.more = true;
             return false;
@@ -163,16 +152,16 @@ const ListPage = struct {
     }
 };
 
-test "the first list page ignores later publications before deciding whether there is another page" {
+test "a list page takes its eight newest rows and marks that there is another" {
     const width = session_list.session_list_page_size;
-    var page: ListPage = .{ .maximum = .{ .row = .{ .ceiling = width } } };
-    for (1..width + 2) |seq| {
-        const row: ListPage.Row = .{ .created_seq = .of(seq), .session_ref = try .from("d8mv7p") };
-        try std.testing.expectEqual(seq <= width, page.visit(&row));
+    var page: ListPage = .{};
+    for (0..width + 1) |index| {
+        const row: ListPage.Row = .{ .created_seq = .of(width + 1 - index), .session_ref = try .from("d8mv7p") };
+        try std.testing.expectEqual(index < width, page.visit(&row));
     }
     try std.testing.expectEqual(width, page.count);
-    try std.testing.expectEqual(width, page.last);
-    try std.testing.expect(!page.more);
+    try std.testing.expectEqual(2, page.last);
+    try std.testing.expect(page.more);
 }
 
 const retry_crossings = rsql.Read(.{
@@ -465,9 +454,7 @@ pub const Reading = struct {
                 if (self.seeds.len != 0) return try self.queueAncestors(a);
                 self.settleCandidates();
             },
-            .page => {
-                if (scratch.page.maximum.row == null) return error.SessionReadFailed;
-            },
+            .page => {},
             .rows => return self.settleRows(a, db),
         }
         return self.rows(a, db);
@@ -489,14 +476,13 @@ pub const Reading = struct {
         self.kept = 0;
         self.left = 0;
         const request = self.request;
-        const bound: u64 = if (request.after == 0) std.math.maxInt(i64) else request.ceiling;
+        const before: u64 = if (request.before == 0) std.math.maxInt(i64) else request.before;
         const page = &self.scratch.page;
         page.* = .{};
-        if (request.after == 0) a.readEach(list_ceiling, .{}, 1, &page.maximum) else page.maximum.row = .{ .ceiling = bound };
         if (request.workspace) |*workspace|
-            a.readEach(workspace_list_page, .{ .after = request.after, .ceiling = bound, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, page)
+            a.readEach(workspace_list_page, .{ .before = before, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, page)
         else
-            a.readEach(list_page, .{ .after = request.after, .ceiling = bound, .archive = request.archive }, list_limit, page);
+            a.readEach(list_page, .{ .before = before, .archive = request.archive }, list_limit, page);
         return .page;
     }
 
@@ -624,7 +610,7 @@ pub const Reading = struct {
         }
         const page = &self.scratch.page;
         const since = self.version.format(&token);
-        try visitor.tail(if (page.more) .{ .full = .{ .left_out = self.scratch.left_out[0..self.left], .since = since, .after = page.last, .ceiling = page.maximum.row.?.ceiling } } else .{ .last = .{ .left_out = self.scratch.left_out[0..self.left], .delta = .full, .since = since } });
+        try visitor.tail(if (page.more) .{ .full = .{ .left_out = self.scratch.left_out[0..self.left], .since = since, .before = page.last } } else .{ .last = .{ .left_out = self.scratch.left_out[0..self.left], .delta = .full, .since = since } });
     }
 };
 

@@ -86,7 +86,7 @@ fn published(storage: *store.Store) !u64 {
     return testing.queryU64(storage, "SELECT last_seq FROM session_publication WHERE slot=1", .{});
 }
 
-test "creation publishes a delayed birth after the faster root and outside its list ceiling" {
+test "creation publishes a delayed birth after the faster root and above the list's first page" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -114,11 +114,13 @@ test "creation publishes a delayed birth after the faster root and outside its l
             }
             const fast = try testing.configureTestSession(&storage, "fast");
             const page = try fixtures.TestingListing.read(&storage, &tmp, .{});
-            try page.expectReferences(&first);
+            var newest_first: [width][6]u8 = undefined;
+            newest_first[0] = fast.slice()[0..6].*;
+            for (newest_first[1..], 0..) |*ref, index| ref.* = first[width - 1 - index];
+            try page.expectReferences(&newest_first);
             const cursor = page.next.?;
-            try std.testing.expectEqual(width, cursor.after);
-            try std.testing.expectEqual(width + 1, cursor.ceiling);
-            try std.testing.expectEqual(cursor.ceiling, try published(&storage));
+            try std.testing.expectEqual(2, cursor.before);
+            try std.testing.expectEqual(width + 1, try published(&storage));
             const since = storage.recordedGeneration();
             var driver: Driver = .{ .storage = &storage };
             defer driver.deinit();
@@ -128,16 +130,18 @@ test "creation publishes a delayed birth after the faster root and outside its l
             try expectOnlyChange(&storage, since, &posted.pair.to.ref);
             try std.testing.expectEqual(1, try driver.deliver(&hook, false, .{}));
             const end = try published(&storage);
-            try std.testing.expectEqual(cursor.ceiling + 1, end);
+            try std.testing.expectEqual(width + 2, end);
             const tail = try fixtures.TestingListing.read(&storage, &tmp, cursor);
-            try tail.expectReferences(&.{fast.slice()[0..6].*});
+            try tail.expectReferences(&.{first[0]});
             const later = try fixtures.TestingListing.read(&storage, &tmp, .{ .since = page.since });
             var changed = [_][6]u8{ posted.pair.from.ref, posted.pair.to.ref };
             std.mem.sort([6]u8, &changed, {}, fixtures.testingIdLess);
             try later.expectReferences(&changed);
             const fresh = try fixtures.TestingListing.read(&storage, &tmp, .{});
             const rest = try fixtures.TestingListing.read(&storage, &tmp, fresh.next.?);
-            try rest.expectReferences(&.{ fast.slice()[0..6].*, posted.pair.to.ref });
+            try std.testing.expectEqualSlices(u8, &posted.pair.to.ref, &fresh.references[0]);
+            try std.testing.expectEqualSlices(u8, fast.slice(), &fresh.references[1]);
+            try rest.expectReferences(&.{ first[1], first[0] });
             try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?4 AND birth_id=?1 AND created_seq=?2 AND workspace_key=1 AND parent_seq=?3", .{ birth, end, posted.pair.from.id, @as([]const u8, &posted.pair.to.ref) }));
             try std.testing.expectEqual(end, try testing.queryU64(&storage, "SELECT count(DISTINCT birth_id) FROM session", .{}));
             try std.testing.expectEqual(end, try testing.queryU64(&storage, "SELECT birth_id_mark FROM store_lane WHERE lane=0", .{}));
