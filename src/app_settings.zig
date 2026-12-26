@@ -131,6 +131,7 @@ requests: settings_requests.Requests = .{},
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
 stored: settings_read.Stored = .{},
+drawn_notifications: ?bool = null,
 panel: Panel = .{},
 model_choice: ModelChoice = .{},
 fields: [row_count]Panel.Field = undefined,
@@ -187,6 +188,7 @@ pub fn back(self: *Self) void {
 }
 
 pub fn retireFrame(self: *Self) void {
+    self.drawn_notifications = null;
     self.connection_frames.dueAt(null);
     self.panel.retireFrame();
     self.reference_list.retireFrame();
@@ -541,7 +543,10 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         },
         .effort => self.showEfforts(),
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
-        .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
+        .notifications => {
+            const enabled = self.drawn_notifications orelse self.stored.values.notifications;
+            try self.save(ctx, row, .{ .notifications = !enabled });
+        },
         .version, .memory, .profiling, .keys, .connections, .mcp => {},
     }
     ctx.redraw = true;
@@ -1271,6 +1276,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             return surface;
         },
         .keys, .connections => {
+            self.drawn_notifications = null;
             self.connection_frames.dueAt(null);
             self.panel.retireFrame();
             return self.drawReference(ctx);
@@ -1296,6 +1302,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.fields[@backingInt(Row.memory)].visible = text.len != 0 and !self.startupModelOpen();
     const surface = try self.panel.widget().draw(ctx);
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
+    if (!self.stored.failed and self.panel.fieldRow(@backingInt(Row.notifications)) != null)
+        self.drawn_notifications = self.stored.values.notifications;
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
     return .{ .widget = self.widget(), .size = surface.size, .buffer = &.{}, .children = children, .cursor = surface.cursor };
 }
