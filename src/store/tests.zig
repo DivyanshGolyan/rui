@@ -460,7 +460,6 @@ fn settleCalls(
         .answer_length = 0,
         .answer_digest = protocol.contentDigest(""),
         .ending = .whole,
-        .response_id = .{},
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
     };
@@ -526,7 +525,6 @@ pub const TestOutput = struct {
             .answer_length = 0,
             .answer_digest = protocol.contentDigest(""),
             .ending = .whole,
-            .response_id = .{},
             .model_evidence = testing_absent_model_evidence,
             .request_id = .{},
         };

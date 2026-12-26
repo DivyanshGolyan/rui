@@ -5264,7 +5264,6 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *Provi
         .answer_length = validated.answer_length,
         .answer_digest = validated.answer_digest,
         .ending = validated.ending,
-        .response_id = validated.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = answered.request_id,
     };
@@ -6855,7 +6854,7 @@ test "forced refresh captures retire before custody publication across Store cla
             if (kind == .changed) {
                 try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms!=0 AND last_failure_code='provider_http_401'", .{binding.operation_id}));
             } else {
-                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call m JOIN turn t ON t.turn_id=m.turn_id WHERE m.operation_id=?1 AND m.request_id='refused-request' AND t.outcome_report_code='invalid_api_key' AND @octets(t.outcome_report_message)=?2 AND t.outcome_report_message_cut=1", .{ binding.operation_id, @as(u64, failure_report.max_part_bytes) }));
+                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call m JOIN turn t ON t.turn_id=m.turn_id WHERE m.operation_id=?1 AND m.request_id='refused-request' AND t.outcome_report=?2", .{ binding.operation_id, "{\"v\":1,\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes]u8, @splat('x')) ++ "\",\"message_cut\":true}" }));
             }
             if (kind == .accepted or kind == .issuer_unavailable) try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{ .primary = provider_facts.answered(401), .capture = .disabled, .renewal = renewal, .dropped = 1 });
         } else {

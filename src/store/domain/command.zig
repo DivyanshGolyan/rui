@@ -1243,9 +1243,29 @@ const OutcomeFacts = struct {
     outcome_report_message_cut: bool,
     stopped: bool,
     confirmation: bool,
+
+    pub fn report(self: *const OutcomeFacts, outcome: TurnOutcome) error{CorruptStore}!failure_report.Report {
+        const restored = failure_report.Report.restore(
+            if (self.outcome_report_code) |*part| part.slice() else null,
+            self.outcome_report_code_cut,
+            if (self.outcome_report_message) |*part| part.slice() else null,
+            self.outcome_report_message_cut,
+        ) catch return error.CorruptStore;
+        if (!outcome.reports() and !restored.isEmpty()) return error.CorruptStore;
+        return restored;
+    }
+
+    fn keepReport(self: *OutcomeFacts, saved: *const failure_report.Report) void {
+        const code = saved.code.text.slice();
+        const message = saved.message.text.slice();
+        self.outcome_report_code = if (code.len == 0) null else Bounded(failure_report.max_part_bytes).from(code) catch unreachable;
+        self.outcome_report_message = if (message.len == 0) null else Bounded(failure_report.max_stored_bytes).from(message) catch unreachable;
+        self.outcome_report_code_cut = saved.code.cut;
+        self.outcome_report_message_cut = saved.message.cut;
+    }
 };
 
-const outcome_columns = "t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns;
+const outcome_columns = "t.outcome_code,t.outcome_content_id,c.digest,c.byte_length,t.outcome_report";
 const closing = rsql.Read(.{
     .sql = "SELECT s.birth_id,s.parent_ref,s.parent_seq,t.operation_id,t.outcome_at,m.admitted_at," ++ outcome_columns ++
         " FROM @rows(?1) k JOIN turn t ON t.turn_id=k.turn AND t.session_ref=k.session JOIN session s ON s.session_ref=k.session JOIN admission m ON m.session_ref=t.session_ref AND m.admission_id=t.first_admission_id " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
@@ -1262,10 +1282,7 @@ const closing = rsql.Read(.{
         outcome_content_id: ?u64,
         digest: ?[32]u8,
         byte_length: ?u64,
-        outcome_report_code: ?Bounded(failure_report.max_part_bytes),
-        outcome_report_message: ?Bounded(failure_report.max_stored_bytes),
-        outcome_report_code_cut: bool,
-        outcome_report_message_cut: bool,
+        outcome_report: ?Bounded(failure_report.json.max_bytes),
     },
     .cardinality = .one,
 });
@@ -1285,7 +1302,7 @@ pub const FrozenResult = struct {
         if ((f.digest == null) != (f.byte_length == null) or (f.digest != null and f.outcome_content_id == null)) return error.CorruptStore;
         const outcome = try TurnOutcome.decode(f.outcome_code.slice(), if (f.outcome_content_id) |id| @intCast(id) else null);
         if (f.confirmation and (!f.stopped or outcome != .cancelled)) return error.CorruptStore;
-        _ = try outcome.decodeReport(&.{ .code = f.outcome_report_code, .message = f.outcome_report_message, .code_cut = f.outcome_report_code_cut, .message_cut = f.outcome_report_message_cut });
+        _ = try f.report(outcome);
     }
 };
 
@@ -1308,8 +1325,10 @@ pub const Publication = struct {
         inline for (comptime std.meta.fieldNames(OutcomeFacts)) |name| {
             if (@hasField(Read.Row, name)) @field(value.facts, name) = @field(row, name);
         }
+        const outcome = try TurnOutcome.decode(row.outcome_code.slice(), if (row.outcome_content_id) |id| @intCast(id) else null);
+        value.facts.keepReport(&try outcome.decodeReport(if (row.outcome_report) |*saved| saved.slice() else null));
         value.facts.stopped = stop.parent != null;
-        value.facts.confirmation = (stop.parent orelse false) and (try TurnOutcome.decode(row.outcome_code.slice(), if (row.outcome_content_id) |id| @intCast(id) else null)) == .cancelled;
+        value.facts.confirmation = (stop.parent orelse false) and outcome == .cancelled;
         try value.validate();
         var arena: std.heap.FixedBufferAllocator = .init(&self.buf);
         self.bytes = @import("frozen_creation.zig").encode(arena.allocator(), &value) catch return error.CorruptStore;
@@ -1351,7 +1370,7 @@ pub fn endingPayload(row: *const OutcomeFacts) !Ending {
         },
         .unavailable => try payload.text.set(unavailable_answer_text),
         .none => {
-            const report = try outcome.decodeReport(&.{ .code = row.outcome_report_code, .message = row.outcome_report_message, .code_cut = row.outcome_report_code_cut, .message_cut = row.outcome_report_message_cut });
+            const report = try row.report(outcome);
             var line: [outcome_code.max_report_bytes]u8 = undefined;
             var text: [96 + outcome_code.max_report_bytes + model_refusal_guidance.len]u8 = undefined;
             try payload.text.set(endingText(&text, outcome.ending(row.stopped), if (report.isEmpty()) null else report.joined(&line), @import("../../failure_class.zig").of(row.outcome_code.slice()) == .model));
@@ -3105,7 +3124,7 @@ pub const InterruptModel = struct {
         if (rejection == null) {
             const head = t.target.?.session;
             try interrupt_operation.queue(r, .{ .operation_id = command.operation_id, .command_key = command.key.slice(), .session = head });
-            if (!t.pending.pending) try turn_domain.queueCloseOr(r, try r.positions(head), command.turn_id, .cancelled, &failure_report.Report.empty, error.InterruptionTargetChanged);
+            if (!t.pending.pending) try turn_domain.queueCloseOr(r, try r.positions(head), command.turn_id, .cancelled, null, error.InterruptionTargetChanged);
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.trace = r.faults().control_trace;

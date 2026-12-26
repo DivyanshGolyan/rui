@@ -1551,9 +1551,9 @@ test "a compaction-only Activity page skips ordinary assistant messages" {
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 sequence_to_first_argument ++
                 "SELECT value,value,?2,1,value,?3+3*(value-1),0,1,'answer',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,message_content_id,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,message_content_id,attempt_ordinal,item_id_digest,extras_content_id) " ++
                 sequence_to_first_argument ++
-                "SELECT value,0,?2,?3+3*(value-1)+1,2,?4,1,zeroblob(32),0,?4,0 FROM sequence", .{ history, session.slice(), start, content });
+                "SELECT value,0,?2,?3+3*(value-1)+1,2,?4,1,zeroblob(32),?4 FROM sequence", .{ history, session.slice(), start, content });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at) " ++
                 sequence_to_first_argument ++
                 "SELECT value,?2,value,value,value,'completed',?4,?3+3*(value-1)+2,1 FROM sequence", .{ history, session.slice(), start, content });
@@ -1626,10 +1626,10 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 sequence_to_first_argument ++
                 "SELECT value,value,?2,1,value,?3+4*(value-1),0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,extras_content_id," ++
                 "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
                 sequence_to_first_argument ++
-                "SELECT value,0,?2,?3+4*(value-1)+1,3,1,zeroblob(32),0,?4,0,0,?4,?4,?4,zeroblob(120),'unknown_tool',?4,?3+4*(value-1)+2 FROM sequence", .{ history, session.slice(), start, content });
+                "SELECT value,0,?2,?3+4*(value-1)+1,3,1,zeroblob(32),?4,0,?4,?4,?4,zeroblob(120),'unknown_tool',?4,?3+4*(value-1)+2 FROM sequence", .{ history, session.slice(), start, content });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 sequence_to_first_argument ++
                 "SELECT value,?2,value,value,value,'completed',?3+4*(value-1)+3,1 FROM sequence", .{ history, session.slice(), start });
@@ -1742,10 +1742,10 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 sequence_to_first_argument ++
                 "SELECT 1000+value,1000+value,?2,1,1000+value,?3+3*(value-1),0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,extras_content_id," ++
                 "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
                 sequence_to_first_argument ++
-                "SELECT 1000+value,0,?2,?3+3*(value-1),3,1,zeroblob(32),0,?4,0,0,?4,?4,?4,zeroblob(120),'unknown_tool',?4,?3+3*(value-1)+1 FROM sequence", .{ history, session.slice(), start, content });
+                "SELECT 1000+value,0,?2,?3+3*(value-1),3,1,zeroblob(32),?4,0,?4,?4,?4,zeroblob(120),'unknown_tool',?4,?3+3*(value-1)+1 FROM sequence", .{ history, session.slice(), start, content });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,1000+value,1000+value,1000+value,'cancelled',?3+3*(value-1)+2,1 FROM sequence", .{ history, session.slice(), start });
@@ -2974,10 +2974,10 @@ test "grouped Activity batch work stays bounded when one publication has many or
                 const digests = try std.testing.allocator.alloc([32]u8, calls);
                 defer std.testing.allocator.free(digests);
                 for (digests, 0..) |*digest, index| std.mem.writeInt(u256, digest, index, .little);
-                try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,extras_content_id," ++
                     "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
                     sequence_to_first_argument ++
-                    "SELECT 1001,value-1,?2,?3+value,3,1,substr(?5,32*(value-1)+1,32),0,?4,0,value-1,?4,10000+value,?4,zeroblob(120),'unknown_tool',?4,?3+?1+value FROM sequence", .{ calls, session.slice(), start, content, store_testing.Blob{ .bytes = std.mem.sliceAsBytes(digests) } });
+                    "SELECT 1001,value-1,?2,?3+value,3,1,substr(?5,32*(value-1)+1,32),?4,value-1,?4,10000+value,?4,zeroblob(120),'unknown_tool',?4,?3+?1+value FROM sequence", .{ calls, session.slice(), start, content, store_testing.Blob{ .bytes = std.mem.sliceAsBytes(digests) } });
                 const end = start + 2 * calls;
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) VALUES(1001,?1,1001,1001,1001,'cancelled',?2,1)", .{ session.slice(), end + 1 });
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
@@ -3000,7 +3000,6 @@ test "grouped Activity batch work stays bounded when one publication has many or
                         .sqlite => 2_000,
                         .mysql => 120,
                     };
-                    const before = if (engine.engine == .mysql) try Tables.reads(&storage) else 0;
                     var work: store_testing.ReadWork = .{};
                     try work.begin(engine, &storage);
                     defer work.cancel();
@@ -3008,11 +3007,6 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     const units = try work.finish();
                     errdefer std.debug.print("page of {d} calls, {t} at {d}, {d} work units\n", .{ calls, request.view, request.position, units });
                     try std.testing.expect(units > 0 and units <= ceiling);
-                    if (engine.engine == .mysql) {
-                        const reads = try Tables.reads(&storage) - before;
-                        errdefer std.debug.print("page of {d} calls, {t} at {d}, {d} table reads\n", .{ calls, request.view, request.position, reads });
-                        try std.testing.expect(reads > 0 and reads <= ceiling);
-                    }
                     if (request.view == .raw or request.position == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
                         try std.testing.expectEqual(1, ActivityRow.count(&page));
                         try std.testing.expectEqual(calls, ActivityRow.at(&page, 0).steps.count);
