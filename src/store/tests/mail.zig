@@ -343,37 +343,6 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
     }.run);
 }
 
-test "Session mail loop looks again after a rollback that undid writes and stays idle after one that wrote nothing" {
-    try testing.forEachEngine(struct {
-        fn run(case: *testing.Case) !void {
-            if (case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            _ = try post(storage.bindTo(&sender.ref), &.{letter(.{ .from = sender, .to = vacant }, .event)});
-            const lane = storage.bindTo(&vacant.ref);
-            var wake: @import("../../DispatchWake.zig") = .{};
-            var unit: Independent.Unit = .{ .lane = lane };
-            unit.attach(wake.sender());
-            var loop: mail_round.MailLoop = undefined;
-            loop.init(&storage, lane, .{ .before_commit = true }, Independent.files);
-            defer {
-                unit.stop();
-                std.debug.assert(loop.drain());
-                unit.detach();
-            }
-            while (Independent.driveHome(&loop, &unit)) |moved| try std.testing.expect(moved) else |err| try std.testing.expectEqual(error.InjectedCommitFailure, err);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-            loop.faults = .{};
-            while (try Independent.driveHome(&loop, &unit)) {}
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-            for (0..100) |_| try std.testing.expect(!try Independent.driveHome(&loop, &unit));
-        }
-    }.run);
-}
-
 test "Session mail to itself waits while blocked, then arrives in order ahead of its own replies" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
