@@ -340,6 +340,9 @@ class VerifyRuiTest(unittest.TestCase):
         empty = {"sessions": {}, "no_sessions": True}
         cases = [
             (configured, listed, 0, True),
+            ({**configured, "sha": "tree-" + "a" * 64}, listed, 0, True),
+            ({"sessions": {"Agent": "agent-id"}, "no_sessions": True}, {"sessions": [{"reference": "agent-id"}]}, 0, True),
+            ({"sessions": {**normal, "Agent": "agent-id"}}, listed, 0, False),
             ({"sessions": normal, "no_sessions": False}, {"sessions": rows + [{"reference": "extra"}]}, 0, True),
             (empty, {"sessions": []}, 0, True),
             ({"sessions": {}}, {"sessions": []}, 0, False),
@@ -1594,6 +1597,11 @@ while True:
                     frame = frame._replace(cells=(tuple(c._replace(faint=drawn) for c in frame.cells[0]),))
                     reason = self.capture(frame, expect_dim=[{"text": "Row", "dim": want}])
                     self.assertEqual(reason is None, want == drawn, reason)
+        for faint, ok in (((2, 3, 4), True), ((2, 3), False), ((3, 4), False)):
+            with self.subTest(faint=faint):
+                cells = tuple(Cell(char, None, False, faint=index in faint) for index, char in enumerate("a Row and more"))
+                reason = self.capture(committed("a Row and more")._replace(cells=(cells,)), expect_dim=[{"text": "Row", "dim": True}])
+                self.assertEqual(reason is None, ok, reason)
         older = committed("Type a task")
         self.assertIsNone(self.capture(older, expect_dim=[{"text": marker, "dim": False}]))
         self.assertIsNone(self.capture(older, expect_background={marker: "#" + older.background}))
@@ -1614,6 +1622,10 @@ while True:
                                           {"text": "ne", "within": "› /new", "bold": True}]}
                 self.assertEqual(failure(state, frame) is None, bad is None, failure(state, frame))
         self.assertIsNotNone(failure({"expect_style": [{"text": "gone", "bold": True}]}, committed("Row")))
+        row = tuple(Cell(char, None, index > 6) for index, char in enumerate(" /new › /new"))
+        twice = committed("")._replace(cells=(row,))
+        self.assertIsNone(failure({"expect_style": [{"text": "/new", "within": "› /new", "bold": True}]}, twice))
+        self.assertIsNotNone(failure({"expect_style": [{"text": "/new", "bold": True}]}, twice))
         listed = tuple(Cell(char, None, False, fg_rgb=body) for char in "  /new            start a new chat")
         typed = tuple(Cell(char, None, False, fg_rgb=ink) for char in "/new")
         draft = {"expect_style": [{"text": "/new", "draft": True, "foreground": "#" + ink}]}
@@ -1631,6 +1643,7 @@ while True:
                  ({"absent_regex": [r"^ *○ [a-z0-9]{6} +now"]}, ("Stopped\n ○ 9xt4vy  now", "Stopped\n ○ New chat  now"),
                   [False, True]),
                  ({"expect_viewport": {"140x20": {"expect": ["Wide"]}}}, ("Stopped", "Wide"), [False, True]),
+                 ({"full_overview": True, "final_full_overview": False}, ("Stopping…", "Stopped"), [False, True]),
                  ({"expect": [DEVICE_URL]}, (WRAPPED_URL.replace("ex/device", "xe/device"), WRAPPED_URL), [False, True]),
                  ({"full_overview": True}, (overview + "│ Stopped\n Root\nSettings", overview + "  \n Stopped\nSettings"),
                   [False, True])]
@@ -1687,7 +1700,8 @@ while True:
                 self.assertEqual(result, before)
         self.assertEqual(self.helper["fixture_bash_stdout"]({}), "")
         summary = self.helper["fixture_summary"]
-        self.assertIn("Fixture", summary("hello", 4, 3))
+        for text in ("hello", "long tool output", "huge tool output", "relay to abc123"):
+            self.assertIn("Fixture", summary(text, 4, 3))
         self.assertNotIn("Fixture", summary("hello", 4, 3, "realistic"))
         answer = self.helper["fixture_answer"]
         self.assertIn("hello", answer("hello", 2))
@@ -1725,6 +1739,7 @@ while True:
                 pasted.append(picture)
         self.assertEqual(*pasted)
         self.assertEqual(pasted[0][:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(pasted[0][12:16], b"IHDR")
         self.assertTrue(all(struct.unpack(">II", pasted[0][16:24])))
 
     def test_a_recording_needs_its_gif_but_not_its_mp4(self):
