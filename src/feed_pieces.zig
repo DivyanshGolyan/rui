@@ -316,6 +316,50 @@ test "feed_pieces cuts at line ends past the piece size, resumes styles, and cop
     }
 }
 
+test "feed_pieces keeps one empty item and publishes only continuations with body text" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "pieces", .{ .read = true });
+    defer file.close(io);
+    var pieces: Pieces(TestRow) = .{};
+    const drawn: Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .unicode, .tiles = false };
+    var empty = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
+    try empty.finish(.{});
+    try std.testing.expectEqual(1, pieces.of(drawn).?);
+    try std.testing.expectEqual(0, pieces.rowOf(0, 0).length);
+
+    const heading = tool_fold.heading_marker ++ "Run\n";
+    const bold = "\x1b[1m";
+    const body: [hard_bytes]u8 = @splat('x');
+    const link = Text.link_open ++ "https://example.org" ++ Text.link_end ++ "!" ++ Text.link_close;
+    for ([_]bool{ false, true }) |forced| for ([_][]const u8{ "", bold ++ heading }) |prefix| {
+        const resumed = if (prefix.len == 0) @as(usize, 0) else bold.len;
+        for ([_][]const u8{ "", "!", "\n", link, Text.TableMark.left.code() }) |tail| {
+            var writer = Pieces(TestRow).Writer.begin(io, file, &pieces, drawn);
+            try writer.feed(prefix);
+            try writer.feed(body[0 .. piece_bytes - prefix.len - 1]);
+            try writer.feed("\n");
+            if (forced) {
+                try writer.feed(body[resumed..]);
+            } else {
+                try writer.feed(body[resumed .. piece_bytes - 1]);
+                try writer.feed("\n");
+            }
+            try writer.feed("\x1b[");
+            try writer.feed("0m");
+            try writer.feed(tail);
+            try writer.finish(.{ .ended_turn = 9 });
+            const last: u32 = if (tail.len == 0) 1 else 2;
+            try std.testing.expectEqual(last + 1, pieces.of(drawn).?);
+            try std.testing.expectEqual(null, pieces.neighbour(drawn, last, true));
+            try std.testing.expectEqual(last - 1, pieces.neighbour(drawn, last, false).?);
+            try std.testing.expectEqual(null, pieces.rowOf(last - 1, 0).ended_turn);
+            try std.testing.expectEqual(9, pieces.rowOf(last, 0).ended_turn.?);
+        }
+    };
+}
+
 test "feed_pieces cuts a line too long for a row between characters, and stops at its last piece" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

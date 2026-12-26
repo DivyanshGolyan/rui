@@ -10357,6 +10357,16 @@ const FeedFixture = struct {
         held.root.visit(.{ .select = visit });
         held.root.visit(.{ .bound = visits.bind(visit, held.self.session).? });
     }
+    fn appendPieces(self: FeedFixture, alloc: std.mem.Allocator, segments: std.Io.File, drawn: reads.Env.Drawn) !void {
+        const pieces = &self.held.self.pieces;
+        const rows = try alloc.alloc(reads.RenderedRow, pieces.of(drawn).?);
+        var offset: u64 = 0;
+        for (rows, 0..) |*row, i| {
+            row.* = try pieces.copy(std.testing.io, segments, @intCast(i), self.file, offset);
+            offset += row.length;
+        }
+        try self.held.screen.feed.append(try self.held.self.stagedEntries(alloc, rows));
+    }
     fn longPage(self: FeedFixture, read: feed_reads.Read, first: u64) !void {
         var rows: [16]Row = undefined;
         var words: [16][160]u8 = undefined;
@@ -10381,8 +10391,6 @@ test "feed selection joins forced cuts and copies each displayed body byte once"
     defer fixture.destroy();
     const segments = try fixture.held.tmp.dir.createFile(io, "segments", .{ .read = true });
     defer segments.close(io);
-    const pieces = try std.testing.allocator.create(reads.Env.Pieces);
-    defer std.testing.allocator.destroy(pieces);
     const drawn: reads.Env.Drawn = .{ .key = .{ .position = 7 }, .fold = .closed, .colour = true, .width_method = .unicode, .tiles = false };
     const left: [feed_window.row_capacity]u8 = @splat('a');
     const right: [feed_window.row_capacity]u8 = @splat('b');
@@ -10394,7 +10402,7 @@ test "feed selection joins forced cuts and copies each displayed body byte once"
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
-        var writer = reads.Env.Pieces.Writer.begin(io, segments, pieces, drawn);
+        var writer = reads.Env.Pieces.Writer.begin(io, segments, &fixture.held.self.pieces, drawn);
         try writer.feed(if (is_tool) tool else sent);
         try writer.feed(&left);
         try writer.feed(separator);
@@ -10402,13 +10410,7 @@ test "feed selection joins forced cuts and copies each displayed body byte once"
         try writer.feed(&right);
         try writer.feed("\n");
         try writer.finish(.{ .key = drawn.key, .offset = 0, .length = writer.length, .tight = true });
-        const rows = try alloc.alloc(reads.RenderedRow, pieces.of(drawn).?);
-        var offset: u64 = 0;
-        for (rows, 0..) |*row, i| {
-            row.* = try pieces.copy(io, segments, @intCast(i), fixture.file, offset);
-            offset += row.length;
-        }
-        try window.append(try fixture.held.self.stagedEntries(alloc, rows));
+        try fixture.appendPieces(alloc, segments, drawn);
         defer window.trim(window.count, 0);
         const layout: viewport.Layout = .{ .width = 96, .method = .unicode };
         const copy = try window.extractSelection(alloc, .{ .body = .{ .text = .{ .from = 0, .to = window.document.length } } }, layout, .{}, .clipboard);
@@ -10416,6 +10418,45 @@ test "feed selection joins forced cuts and copies each displayed body byte once"
         try std.testing.expectEqual(expected.len, copy.text.bytes.len);
         try std.testing.expectEqualStrings(expected, copy.text.bytes);
     };
+}
+
+test "feed selection from a closing mark into the next item has one line break at a piece cut" {
+    const io = std.testing.io;
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    const segments = try held.tmp.dir.createFile(io, "segments", .{ .read = true });
+    defer segments.close(io);
+    const drawn: reads.Env.Drawn = .{ .key = .{ .position = 7 }, .fold = .{ .open = .{ .output = true } }, .colour = true, .width_method = .unicode, .tiles = false };
+    const window = &held.screen.feed;
+    try window.tools.set(drawn.key, .{ .open = true, .parts = .{ .output = true } });
+    const line: [@import("feed_pieces.zig").piece_bytes]u8 = @splat('x');
+    var writer = reads.Env.Pieces.Writer.begin(io, segments, &held.self.pieces, drawn);
+    try writer.feed(tool_fold.heading_marker ++ "Run\n" ++ tool_fold.output_marker ++ "  Output\n" ++ tool_fold.output_marker);
+    try writer.feed(&line);
+    try writer.feed("\n");
+    const output = line[0 .. line.len - View.Mark.body.len - 2];
+    var body: View.UserBody(*reads.Env.Pieces.Writer) = undefined;
+    try body.init(&writer, output.len, true);
+    try body.feed(output);
+    _ = try body.finishMessage(.{ .position = drawn.key.position, .ordinal = 0, .content = .{ .text = .{ .length = output.len, .digest = @splat(0) } }, .part = .output });
+    try writer.feed("\n");
+    try writer.finish(.{ .key = drawn.key, .offset = 0, .length = writer.length, .tight = true });
+    const alloc = held.arena.allocator();
+    try fixture.appendPieces(alloc, segments, drawn);
+    try window.append(&.{.{ .key = .{ .position = 8 }, .text = .{ .bytes = "next\n" }, .tight = true }});
+
+    const view = &held.self.app_content;
+    const frame = try view.widget().draw(.{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = held.size, .cell_size = .{} });
+    const start = screenTextPoint(frame, "show less", 0, 0) orelse return error.TestUnexpectedResult;
+    const end = screenTextPoint(frame, "next", 0, 0) orelse return error.TestUnexpectedResult;
+    var ctx = held.context();
+    for ([_]vaxis.Mouse.Type{ .press, .drag, .release }) |kind| {
+        const at: ScreenPoint = if (kind == .press) start else .{ .col = end.col + 4, .row = end.row };
+        try view.screenMouse(&ctx, .{ .row = at.row, .col = at.col, .button = .left, .type = kind, .mods = .{} });
+    }
+    try std.testing.expectEqualStrings("show less\nnext", lastClipboard(&ctx).?);
+    try std.testing.expectEqual(start.row + 1, end.row);
 }
 
 test "SessionFrontend a feed read started before a send is retried without advancing or losing a reveal" {
