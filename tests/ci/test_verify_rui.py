@@ -328,6 +328,8 @@ class VerifyRuiTest(unittest.TestCase):
                                  "Upgrade refuses to restart a Host launched with a hidden serve option")
                 if not restartable:
                     self.assertEqual(argv[argv.index("--test-call-ceiling") + 1], "8")
+                self.assertEqual(argv[:3], [str(run.rui), "host", "serve"])
+                self.assertEqual(argv[argv.index("--store") + 1], str(run.store))
                 self.assertEqual(captured["env"]["HOST_ONLY"], "secret")
                 self.assertEqual("LD_PRELOAD" in captured["env"], not without_preload)
 
@@ -361,6 +363,9 @@ class VerifyRuiTest(unittest.TestCase):
             ({"sessions": {**normal, "number": 1}}, {"sessions": rows + [{"reference": 1}]}, 0, False),
             ({"sessions": {**normal, 1: "extra"}}, {"sessions": rows + [{"reference": "extra"}]}, 0, False),
             (configured, {}, 0, False),
+            ({"no_sessions": True}, {"sessions": []}, 0, False),
+            (configured, None, 0, False),
+            (configured, {"sessions": rows + [None]}, 0, False),
             (configured, "not JSON", 0, False),
             (configured, listed, 1, False),
         ]
