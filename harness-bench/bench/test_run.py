@@ -505,6 +505,24 @@ class LevelsTest(unittest.TestCase):
                 result = self.played([[{'calls': calls, 'contents': contents}]])
                 self.assertEqual((result['outcome'], result['invalid_at'], result['broke_rule']), ('invalid', 2, None))
 
+    def test_only_tool_calls_can_claim_a_planned_pause(self):
+        cases = (
+            ('message', 0, 2 * NS, 'invalid', None, None),
+            (None, 1, 2 * NS, 'invalid', None, None),
+            ('', 1, 2 * NS, 'invalid', None, None),
+            ('message', 0, 0, 'fail', 'delay', 2),
+            (None, 1, 0, 'fail', 'delay', 2),
+            ('shell', 1, 1_750_000_000, 'pass', None, .25),
+        )
+        for kind, calls, sleep, outcome, rule, delay in cases:
+            with self.subTest(kind=kind, sleep_ns=sleep):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                row = {'agent': 0, 'kind': kind, 'sleep_ns': sleep, 'sent_ns': 138 * NS}
+                result = self.played([[{'calls': calls, 'contents': json.dumps(row)}]])
+                self.assertEqual((result['outcome'], result['broke_rule']), (outcome, rule))
+                if delay is not None:
+                    self.assertEqual(result['levels'][0]['delay_s']['p99'], delay)
+
     def test_zero_calls_still_counts_the_delay_of_a_pending_message(self):
         result = self.played([[{'calls': 0, 'delay_s': .25}]])
         level, = result['levels']
