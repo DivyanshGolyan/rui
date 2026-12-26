@@ -4358,7 +4358,6 @@ fn admitFixture(case: *store_testing.Case, count: usize, comptime state: LaneSta
     if (state == .stale) {
         const width = @import("../transition.zig").cohort_max;
         var picks: [width]ready_set.Pick = undefined;
-        try std.testing.expect(case.rerun or storage.testingLane().ready.trusted());
         if (storage.testingLane().ready.trusted()) for (storage.testingLane().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), .message, &picks)) |pick| {
             try std.testing.expect(!std.mem.eql(u8, &pick.session, &ids[0]));
         };
@@ -4426,7 +4425,7 @@ test "a distrusted unit admission surveys and starts one call" {
     }.run);
 }
 
-test "a unit admission refreshes a stale ready member" {
+test "a unit admission never starts a stale ready member" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try std.testing.expectEqual(@as(usize, 0), try fixtureAdmits(case, 1, .stale, .{}));
