@@ -6,6 +6,12 @@ import unittest
 import trusted_main
 
 
+def tree_with_missing_blob(root, path):
+    oid = trusted_main.git(root, "hash-object", path).decode().strip()
+    trusted_main.git(root, "update-index", "--add", "--cacheinfo", "100644", oid, path)
+    return trusted_main.git(root, "write-tree", "--missing-ok").decode().strip()
+
+
 class TrustedMainTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -44,9 +50,7 @@ class TrustedMainTest(unittest.TestCase):
 
     def test_an_unreadable_blob_is_not_an_absent_file(self):
         (self.root / "allowance").write_text("unavailable")
-        oid = self.git("hash-object", "allowance")
-        self.git("update-index", "--add", "--cacheinfo", "100644", oid, "allowance")
-        tree = self.git("write-tree", "--missing-ok")
+        tree = tree_with_missing_blob(self.root, "allowance")
         with self.assertRaises(subprocess.CalledProcessError):
             trusted_main.text(self.root, tree, "allowance")
         with self.assertRaisesRegex(ValueError, "allowance"):
