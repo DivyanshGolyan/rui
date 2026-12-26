@@ -1935,7 +1935,7 @@ fn batchBlock(state: *const State, batch: *const Multi.Batch) ?ArchiveBlock {
 
 fn runBatch(gpa: Allocator, state: *State, operation: Multi.Operation, root: ?Reference, preview: ?*const Multi.Batch, effects: *Effects) !void {
     if (state.multi.busy()) return state.say(.attention, "Selection action in progress.", .{});
-    if (operation != .pin and state.walk.shown != 0 and !state.listedOnce()) return state.say(.attention, "Still loading chats; try again shortly.", .{});
+    if (operation != .pin and !state.listedOnce()) return state.say(.attention, "Still loading chats; try again shortly.", .{});
     if (operation != .archive and !admitHostRequest(state)) return;
     var plan = try resolveBatch(gpa, state, operation, root);
     defer plan.targets.deinit(gpa);
@@ -8652,18 +8652,19 @@ test "stopping or archiving a selection waits until the opening walk has every c
     for (&rows, 0..) |*row, at| row.* = session(&.{ 'e', 'e', 'e', 'e', 'e', '0' + @as(u8, @intCast(at)) }, .{ .working = ago(at + 1) }, .{ .read_version = testToken(1) });
     rows[0].descendant_count = 1;
     rows[max_page_rows].creator = rows[0].reference;
-    for ([_]struct { Action, std.meta.Tag(Effect) }{ .{ .bulk_stop, .stop }, .{ .bulk_archive, .archive } }) |case| {
+    for ([_]struct { Action, std.meta.Tag(Effect) }{ .{ .bulk_stop, .stop }, .{ .bulk_archive, .archive } }) |case| for ([_]bool{ false, true }) |failed| {
         var state = try testState();
         defer testRelease(&state);
         _ = try testWalk(&state);
         _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
         state.cursor.selected = .{ .session = rows[0].reference };
         _ = try press(&state, .toggle_row);
+        if (failed) _ = try step(&state, .{ .list = .failed });
         const early = try press(&state, case[0]);
         try std.testing.expect(!hasEffect(early, case[1]));
         try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "Still loading chats") != null);
         try std.testing.expect(state.marked(rows[0].reference));
-        _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[max_page_rows..], .answer = .{ .delta = .full, .since = testToken(1) } } } });
+        if (failed) _ = try refresh(&state, .full, testToken(1), &rows) else _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[max_page_rows..], .answer = .{ .delta = .full, .since = testToken(1) } } } });
         _ = try press(&state, .collapse_tree);
         const target = switch ((try press(&state, case[0])).slice()[0]) {
             .stop => |reference| reference,
@@ -8671,7 +8672,7 @@ test "stopping or archiving a selection waits until the opening walk has every c
             else => return error.UnexpectedEffect,
         };
         try std.testing.expectEqualStrings(&rows[max_page_rows].reference, &target);
-    }
+    };
 }
 
 test "chats shown by a failed opening walk stay stale until a walk that omits them drops them" {
