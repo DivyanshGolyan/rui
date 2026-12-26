@@ -55,7 +55,8 @@ class UnreadSchemaTest(unittest.TestCase):
         self.assertEqual(findings(DDL, SHIPPED, untested=('SELECT 1 FROM turn JOIN log USING(updated_at)',)), findings(DDL, SHIPPED))
 
     def test_message_names_the_column_and_fix_and_a_stale_entry_fails(self):
-        unread, stale = errors(findings(DDL, (*SHIPPED, 'SELECT line FROM log')), {'index turn_spare': 'x', 'turn.code': 'x'})
+        found = findings(DDL, (*SHIPPED, 'SELECT line FROM log'))
+        unread, stale = errors(found, found, {'index turn_spare': 'x', 'turn.code': 'x'})
         self.assertIn('reads column turn.spare. Drop it from src/store/catalog.zig', unread)
         self.assertIn('Remove turn.code from ALLOWED', stale)
 
@@ -67,6 +68,15 @@ class UnreadSchemaTest(unittest.TestCase):
     def test_a_statement_only_the_release_holds_counts_when_sqlite_can_read_it(self):
         untested = 'SELECT spare FROM turn WHERE spare=?1', 'SELECT line,missing FROM log'
         self.assertEqual(set(findings(DDL, SHIPPED, untested=untested)), {'table log'})
+
+    def test_raw_sql_excuses_an_unread_object_but_never_makes_its_entry_stale(self):
+        shipped = findings(DDL, SHIPPED)
+        for following, reads in (('', False), ('1', True)):
+            unread = findings(DDL, SHIPPED, untested=('SELECT line FROM log WHERE line=' + following,))
+            with self.subTest(following):
+                self.assertEqual('table log' not in unread, reads)
+                self.assertEqual(errors(unread, shipped, dict.fromkeys(shipped, 'x')), [])
+                self.assertEqual(errors(unread, shipped, dict.fromkeys(set(shipped) - {'table log'}, 'x')), [] if reads else [shipped['table log']])
 
     def test_mysql_objects(self):
         found = objects(DDL + 'CREATE INDEX turn_updated_at ON turn(updated_at);')

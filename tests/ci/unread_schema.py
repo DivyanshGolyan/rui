@@ -113,22 +113,23 @@ def objects(ddl):
     return found
 
 
-def errors(found, allowed):
-    return ([message for name, message in found.items() if name not in allowed] +
+def errors(unread, unread_by_shipped, allowed):
+    return ([message for name, message in unread.items() if name not in allowed] +
             [f'Remove {name} from ALLOWED in tests/ci/unread_schema.py: it is read now, or gone.'
-             for name in allowed if name not in found])
+             for name in allowed if name not in unread_by_shipped])
 
 
 def main(rui, tests):
     rui, tests = Path(rui).read_bytes(), Path(tests).read_bytes()
     ddl, mysql_ddl, shipped, untested = inventory(rui, tests)
     mysql_only = objects(mysql_ddl) - objects(ddl)
-    found = findings(ddl, shipped, {re.split(r'[ .]', name)[-1] for name in mysql_only}, untested)
-    for name in sorted(mysql_only):
-        if f"table {name.partition('.')[0]}" not in mysql_only - {name}:
-            found[name] = f'MySQL-only {name} is outside this SQLite check; list it in ALLOWED with what reads it'
-    print(f'{len(shipped)} shipped statements, {len(found)} unread or unchecked schema objects', flush=True)
-    return '\n'.join(errors(found, ALLOWED)) or None
+    elsewhere = {re.split(r'[ .]', name)[-1] for name in mysql_only}
+    unchecked = {name: f'MySQL-only {name} is outside this SQLite check; list it in ALLOWED with what reads it'
+                 for name in sorted(mysql_only) if f"table {name.partition('.')[0]}" not in mysql_only - {name}}
+    unread_by_shipped = findings(ddl, shipped, elsewhere) | unchecked
+    unread = findings(ddl, shipped, elsewhere, untested) | unchecked
+    print(f'{len(shipped)} shipped statements, {len(unread_by_shipped)} unread or unchecked schema objects', flush=True)
+    return '\n'.join(errors(unread, unread_by_shipped, ALLOWED)) or None
 
 
 if __name__ == '__main__':
