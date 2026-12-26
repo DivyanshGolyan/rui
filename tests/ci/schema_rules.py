@@ -33,7 +33,12 @@ def statements(step, dialect):
     body = step[step.index(marker) + len(marker):]
     if dialect == "sqlite" and ".mysql=&.{" in body:
         body = body[:body.index(".mysql=&.{")]
-    return [zig_string_value(literal) for literal in ZIG_STRING.findall(body)]
+    return [prepared(zig_string_value(literal)) for literal in ZIG_STRING.findall(body)]
+
+
+def prepared(sql):
+    text = "\n".join(re.findall(r"'((?:[^']|'')*)'", sql)) if sql.startswith("SET @") else ""
+    return text[text.index("ALTER TABLE "):] if "ALTER TABLE " in text else sql
 
 
 def added_to(sql):

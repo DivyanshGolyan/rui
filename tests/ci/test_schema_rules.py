@@ -53,6 +53,9 @@ class SchemaRulesTest(unittest.TestCase):
                                      [(start, "sqlite", table)] if refused else [])
         both = "ALTER TABLE command ADD COLUMN reply TEXT, ADD COLUMN extra TEXT"
         self.assertEqual(side_table_violations({189: step(189, ["SELECT 1"], [both])}), [(189, "mysql", "command")])
+        for add, refused in ((both.partition(",")[0], []), (both, [(189, "mysql", "command")])):
+            text = f"SET @add=(SELECT IF(COUNT(*)=0,'{add}','DO 0') FROM information_schema.COLUMNS WHERE COLUMN_NAME='reply')"
+            self.assertEqual(side_table_violations({189: step(189, ["SELECT 1"], [text])}), refused)
 
     def test_a_rebuild_that_keeps_the_columns_passes(self):
         table = SIDE_TABLE_ONLY[0]
