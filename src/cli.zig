@@ -2370,7 +2370,11 @@ fn requireInteractiveTerminal(init: std.process.Init, purpose: []const u8) !void
 fn newSession(init: std.process.Init, args: []const []const u8) !void {
     const options = try NewSessionOptions.parse(args) orelse return std.Io.File.stdout().writeStreamingAll(init.io, usage_text);
     try requireInteractiveTerminal(init, "to open the overview");
-    if (try RelaunchStartup.read(init, options.store)) |restored| {
+    const restoration = RelaunchStartup.read(init, options.store) catch |err| {
+        stderr.diagnosticBytes("rui: Could not restore the open Session and drafts after relaunch.\n");
+        return reportedFailure(err);
+    };
+    if (restoration) |restored| {
         defer restored.handoff.deinit();
         return openExistingOverview(init, restored.paths.selector(), if (restored.handoff.value.open) |id| id[0..protocol.session_id_bytes].* else null, .{
             .store = restored.paths.selector(),
@@ -2429,11 +2433,11 @@ const RelaunchStartup = struct {
         const home = init.environ_map.get("HOME") orelse return null;
         const handoff = @import("relaunch_handoff.zig");
         const destination = explicit_store orelse {
-            if (handoff.read(init, home, "")) |value| value.deinit();
+            if (try handoff.read(init, home, "")) |value| value.deinit();
             return null;
         };
         const paths = try preflightExistingOverview(init.io, destination);
-        return .{ .paths = paths, .handoff = handoff.read(init, home, paths.selector()) orelse return null };
+        return .{ .paths = paths, .handoff = try handoff.read(init, home, paths.selector()) orelse return null };
     }
 };
 
