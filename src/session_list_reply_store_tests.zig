@@ -34,7 +34,7 @@ const detail_damages = [_][:0]const u8{
 
 const live_damages = [_][:0]const u8{
     "UPDATE session SET parent_ref='bad-id' WHERE session_ref=?1",
-    "UPDATE session SET model='' WHERE session_ref=?1",
+    "UPDATE session_revision SET model='' WHERE session_ref=?1",
     "UPDATE session SET created_at=0 WHERE session_ref=?1",
     "UPDATE session_state SET next_position=0 WHERE session_ref=?1",
     "UPDATE admission SET source_kind=NULL WHERE session_ref=?1",

@@ -306,7 +306,7 @@ pub fn admitNextModelAttempt(allocator: std.mem.Allocator, storage: *Store, faul
 
 pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, active: action_domain.ActiveOperationFilter, faults: Faults, scheduled: ?*?u64) !?admission.AttemptAdmission {
     const now_ms: u64 = @intCast(std.Io.Timestamp.now(storage.io, .real).toMilliseconds());
-    for (0..2) |_| {
+    for (0..16) |_| {
         try surveyStale(allocator, storage, false, .fromFree(1, true));
         if (scheduled) |next| {
             next.* = null;
@@ -328,9 +328,9 @@ pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, act
             lane.finishAttempt(.of(saved.permit.binding), null);
             return saved;
         }
-        if (!declined) break;
+        if (!declined) return null;
     }
-    return null;
+    return error.AdmissionDidNotSettle;
 }
 
 pub fn admitNextBash(allocator: std.mem.Allocator, storage: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *action_domain.ActionExecutionInput) !?action_domain.ActionAttemptAdmission {

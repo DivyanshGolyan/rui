@@ -11686,6 +11686,8 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         defer host.model_lists.deinit();
         var parts: TestParts = undefined;
         parts.attach(&host, undefined);
+        host.lifecycle.dispatch_wake = try DispatchWake.init();
+        defer host.lifecycle.dispatch_wake.deinit();
         var dispatch: Run = testing_parts.dispatchOf(&host);
         var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
         const home = &homes[0];
@@ -11704,6 +11706,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                 unit.stop();
                 unit.detach();
             };
+            errdefer if (multiple_lanes and target != null and !drained) {
+                drained = true;
+                drainHomes(&native, homes);
+            };
             if (multiple_lanes) {
                 if (target) |other| try std.testing.expect(try testing.pickHomeTool(other) == null);
                 const work = (try testing.pickHomeTool(unit)) orelse return error.MissingCoreCall;
@@ -11719,7 +11725,10 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                     const other = target.?;
                     const cut = loss != .normal and !other_saved;
                     if (cut) {
-                        testing.engineOf(other.lane).mysql.state.testing_drop = .next_pass;
+                        const connection_state = testing.engineOf(other.lane).mysql.state;
+                        connection_state.testing_drop = .next_pass;
+                        connection_state.testing_hold_recovery = true;
+                        defer connection_state.testing_hold_recovery = false;
                         try std.testing.expect(other.receive(false));
                         while (other.phase != .reclaiming) {
                             try std.testing.expect(!other.advance());
@@ -11727,6 +11736,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
                         }
                         try std.testing.expect(storage.redoPending() and home.takeParked() == null);
                         if (loss == .shutdown) {
+                            connection_state.testing_hold_recovery = false;
                             drained = true;
                             drainHomes(&native, homes);
                             try std.testing.expect(caller.ready.parked == null and !storage.redoPending());

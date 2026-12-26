@@ -39,8 +39,9 @@ def seed_future_retries(store, sessions):
         inserted = database.executemany(
             "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,"
             "admission_position,attempt_ordinal,retry_due_at_ms,retry_scheduled_at,output_reservation,tool_set_id,context_window) "
-            "SELECT ?,?,session_ref,revision,1,1,1,9223372036854775807,1,0,"
-            "coalesce(loaded_tool_set_id,tool_set_id),? FROM session WHERE session_ref=?",
+            "SELECT ?,?,s.session_ref,s.revision,1,1,1,9223372036854775807,1,0,"
+            "coalesce(head.loaded_tool_set_id,head.tool_set_id),? FROM session s JOIN session_revision head "
+            "ON head.session_ref=s.session_ref AND head.revision=s.revision WHERE s.session_ref=?",
             [(index, index, DEFAULTS.unlisted_context_window, session) for index, session in enumerate(sessions, 1)],
         )
         assert inserted.rowcount == len(sessions), inserted.rowcount
@@ -2452,11 +2453,10 @@ def main(mode="all", correlation_case="all"):
             ).fetchone()[0]
             assert "created_by" not in json.loads("{" + reasoning_bag + "}"), reasoning_bag
             observations = database.execute(
-                "SELECT response_id,model_evidence,request_id,resolution_code,usage_output_tokens IS NOT NULL FROM model_call ORDER BY operation_id"
+                "SELECT model_evidence,request_id,resolution_code,usage_output_tokens IS NOT NULL FROM model_call ORDER BY operation_id"
             ).fetchall()
-            assert [(row[0], *decode_model_evidence(row[1]), *row[2:]) for row in observations] == [
+            assert [(*decode_model_evidence(row[0]), *row[1:]) for row in observations] == [
                 (
-                    "response-1",
                     "model-a-served",
                     "model-a-served",
                     None,
@@ -2465,7 +2465,6 @@ def main(mode="all", correlation_case="all"):
                     1,
                 ),
                 (
-                    "response-2",
                     "model-a-served",
                     "model-a-served",
                     None,
@@ -2895,10 +2894,10 @@ def main(mode="all", correlation_case="all"):
         processes.remove(contradictory_host)
         database = sqlite3.connect(contradictory_store / "rui.sqlite3")
         saved = database.execute(
-            "SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,response_id,model_evidence,request_id FROM model_call"
+            "SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,model_evidence,request_id FROM model_call"
         ).fetchone()
-        assert (*saved[:3], decode_model_evidence(saved[3]), saved[4]) == (
-            0, "answer", "contradictory-response",
+        assert (*saved[:2], decode_model_evidence(saved[2]), saved[3]) == (
+            0, "answer",
             ("model-body", "model-openai-header", "model-x-openai-header"), contradictory_request_id,
         ), saved
         assert database.execute(
@@ -2931,7 +2930,7 @@ def main(mode="all", correlation_case="all"):
         processes.remove(contradictory_reopened)
         with sqlite3.connect(contradictory_store / "rui.sqlite3") as database:
             assert database.execute(
-                "SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,response_id,model_evidence,request_id FROM model_call"
+                "SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,model_evidence,request_id FROM model_call"
             ).fetchone() == saved, "restart changed source evidence"
         assert len(contradictory_endpoint.requests) == 1
         stop_endpoint(contradictory_endpoint, endpoints)
@@ -5387,7 +5386,8 @@ def main(mode="all", correlation_case="all"):
         processes.remove(host)
         database = sqlite3.connect(race_store / "rui.sqlite3")
         original_instructions = database.execute(
-            "SELECT instructions_content_id FROM session WHERE session_ref=?", (other_session,)
+            "SELECT instructions_content_id FROM session_revision WHERE session_ref=? AND revision=(SELECT revision FROM session WHERE session_ref=?)",
+            (other_session, other_session),
         ).fetchone()[0]
         database.execute(
             "INSERT INTO content(content_id,digest,byte_length,private,payload,form) "
@@ -5396,7 +5396,8 @@ def main(mode="all", correlation_case="all"):
         )
         database.execute("PRAGMA foreign_keys=OFF")
         database.execute(
-            "UPDATE session SET instructions_content_id=(SELECT max(content_id) FROM content) WHERE session_ref=?", (other_session,)
+            "UPDATE session_revision SET instructions_content_id=(SELECT max(content_id) FROM content) WHERE session_ref=? AND revision=(SELECT revision FROM session WHERE session_ref=?)",
+            (other_session, other_session),
         )
         database.commit()
         database.close()
@@ -5424,8 +5425,8 @@ def main(mode="all", correlation_case="all"):
         database = sqlite3.connect(race_store / "rui.sqlite3")
         database.execute("PRAGMA foreign_keys=OFF")
         database.execute(
-            "UPDATE session SET instructions_content_id=? WHERE session_ref=?",
-            (original_instructions, other_session),
+            "UPDATE session_revision SET instructions_content_id=? WHERE session_ref=? AND revision=(SELECT revision FROM session WHERE session_ref=?)",
+            (original_instructions, other_session, other_session),
         )
         database.commit()
         database.close()

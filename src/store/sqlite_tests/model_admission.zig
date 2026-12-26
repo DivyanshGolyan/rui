@@ -43,6 +43,7 @@ const testingBytesContent = tests.testingBytesContent;
 const testingContent = tests.testingContent;
 const testingStore = store_testing.testingSqliteStore;
 const ConstraintProbe = shared_fixtures.ConstraintProbe;
+const TestingStatementFault = shared_fixtures.TestingStatementFault;
 const busyStatements = shared_fixtures.busyStatements;
 const expectModelRevisions = shared_fixtures.expectModelRevisions;
 const probeConstraint = shared_fixtures.probeConstraint;
@@ -1003,8 +1004,8 @@ test "a model admission selects outside its transaction, and one that selects no
     try std.testing.expect(!storage.isFenced());
 }
 
-test "model admission keeps a saved sibling beside a damaged peer and drops it on rollback" {
-    const Fault = enum { damaged, rollback };
+test "model admission keeps a saved sibling across observation and refresh errors and drops it on rollback" {
+    const Fault = enum { damaged, rollback, refresh };
     for (std.enums.values(Fault)) |fault| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1016,7 +1017,11 @@ test "model admission keeps a saved sibling beside a damaged peer and drops it o
         try submitTestMessage(&storage, &tmp, "first", "first", healthy.slice(), "a");
         try submitTestMessage(&storage, &tmp, "second", "second", other.slice(), "b");
         _ = try storage.dispatchWork(false, .fromFree(2, true));
-        try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{other.slice()});
+        if (fault == .refresh) {
+            try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{other.slice()});
+        } else {
+            try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{other.slice()});
+        }
         const engine = store_testing.engineOf(storage.testingLane());
         engine.sqlite.clearTouchOracleForTesting();
         storage.testingLane().hand_edits.left(engine.totalChanges());
@@ -1026,9 +1031,20 @@ test "model admission keeps a saved sibling beside a damaged peer and drops it o
         defer mapped.value.deinit();
         var out: [2]model_admission_domain.AttemptAdmission = undefined;
         var batch: Store.ModelAdmissions = .{ .out = &out };
+        var read: TestingStatementFault = .{ .sql = tests.namedStatementForTesting(@import("../domain/readiness.zig").failures, error.TurnReadFailed, "AS retry_operation") };
+        if (fault == .refresh) {
+            read.arm(storage.sqliteDatabase());
+            c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, struct {
+                fn once(ctx: ?*anyopaque) callconv(.c) c_int {
+                    const active: *TestingStatementFault = @ptrCast(@alignCast(ctx.?));
+                    return if (active.failed != 0) 0 else TestingStatementFault.progress(ctx);
+                }
+            }.once, &read);
+        }
         if (fault == .rollback) store_testing.failCommits(&storage, true);
         const result = @import("../tests/model_admission.zig").admitUnit(storage.testingLane(), .message, .{}, mapped.value, &batch);
         if (fault == .rollback) store_testing.failCommits(&storage, false);
+        if (fault == .refresh) read.disarm(storage.sqliteDatabase());
         switch (fault) {
             .damaged => {
                 try std.testing.expectEqual(1, try result);
@@ -1038,7 +1054,9 @@ test "model admission keeps a saved sibling beside a damaged peer and drops it o
                 try std.testing.expectError(error.StoreFenced, result);
                 try std.testing.expect(storage.isFenced());
             },
+            .refresh => try std.testing.expectError(error.StatementFailed, result),
         }
+        try std.testing.expectEqual(@intFromBool(fault == .refresh), read.failed);
         const saved = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{healthy.slice()});
         try std.testing.expectEqual(@intFromBool(fault != .rollback), saved);
         try std.testing.expectEqual(saved, batch.items().len);

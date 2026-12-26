@@ -17,9 +17,16 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 
 const settings = rsql.Read(.{
-    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id,discover_mcp," ++ tool_set.modeSql("s") ++ " AS tool_mode FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT revision,discover_mcp," ++ tool_set.modeSql("s") ++ " AS tool_mode FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive, discover_mcp: ?bool, tool_mode: u64 },
+    .Row = struct { revision: rsql.Positive, discover_mcp: ?bool, tool_mode: u64 },
+    .cardinality = .one,
+});
+
+const held_sets = rsql.Read(.{
+    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id FROM session_revision WHERE session_ref=?1 ORDER BY revision DESC LIMIT 1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive },
     .cardinality = .one,
 });
 
@@ -102,9 +109,9 @@ const SearchScratch = struct {
     matchers: [8]word_search.Matcher = undefined,
 };
 
-const update_loaded = rsql.Write(.{
-    .sql = "UPDATE session SET loaded_tool_set_id=?2,revision=?3,tool_set_id=?4 WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, loaded: ?u64, revision: u64, configured: u64 },
+const advance_revision = rsql.Write(.{
+    .sql = "UPDATE session SET revision=?2 WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, revision: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -160,6 +167,7 @@ pub const FindTools = struct {
     key: []const u8 = &.{},
     facts: action.core_facts.Result = undefined,
     current: settings.Result = undefined,
+    held: held_sets.Result = undefined,
     catalog: host_catalog.Result = undefined,
     matches: *Matches = undefined,
     pending: *Candidates = undefined,
@@ -208,6 +216,7 @@ pub const FindTools = struct {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (found.stopped) return .{ .done = false };
         r.read(settings, .{ .session = &found.session.ref }, &t.current);
+        r.read(held_sets, .{ .session = &found.session.ref }, &t.held);
         r.read(host_catalog, .{}, &t.catalog);
         return .{ .round = .settings };
     }
@@ -218,14 +227,15 @@ pub const FindTools = struct {
     }
 
     fn configured(t: *const FindTools) u64 {
-        return t.current.tool_set_id.get();
+        return t.held.tool_set_id.get();
     }
 
     fn loadedIntent(t: *const FindTools) ?u64 {
-        return if (t.current.loaded_tool_set_id) |id| id.get() else null;
+        return if (t.held.loaded_tool_set_id) |id| id.get() else null;
     }
 
     noinline fn offer(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
+        if (t.held.revision.get() != t.current.revision.get()) return error.CorruptStore;
         const arena = t.input.arena;
         t.matches = try arena.create(Matches);
         t.matches.* = .{};
@@ -420,12 +430,18 @@ pub const FindTools = struct {
             .same_as_loaded => selected_set,
             .separate => try tool_set.finishSelection(r, &t.allowed.?.selection.selected, t.configured(), t.discoverySet(), null),
         };
-        r.write(update_loaded, .{ .session = found.session, .configured = configured_set, .loaded = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set, .revision = revision });
+        r.write(advance_revision, .{ .session = found.session, .revision = revision });
+        const sets = try t.input.arena.create(configuration.ToolSets);
+        sets.* = .{
+            .set = configured_set,
+            .loaded = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set,
+        };
         const applied = try t.input.arena.create(configuration.Applied);
         applied.* = .{
             .session = .{},
             .head = found.session,
             .revision = revision,
+            .settings = .{ .tools = sets },
             .instructions_id = null,
             .output_schema_id = null,
             .instructions_updated = false,
