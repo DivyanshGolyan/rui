@@ -495,9 +495,12 @@ esac
                     self.assertEqual(bool(status.exception.code), bool(rc))
                     self.assertEqual(self.scratch.exists(), bool(rc))
                     self.assertEqual((self.capture if rc else self.evidence / "export/request-one.json").read_text(), "saved request")
+                    last = (self.root / "cleanup.jsonl").read_text().splitlines()[-1]
+                    report = json.loads(last)
+                    self.assertEqual(report["export"], "failed" if rc else "succeeded")
+                    self.assertEqual(report["teardown"], "succeeded")
                     if rc:
                         self.assertNotIn("exported evidence", self.output.getvalue())
-                        last = (self.root / "cleanup.jsonl").read_text().splitlines()[-1]
                         self.assertIn("refused" if rc == 7 else "TimeoutExpired", last)
             finally:
                 if fixture.poll() is None:
@@ -510,6 +513,9 @@ esac
         with self.assertRaises(SystemExit) as status:
             self.module["cmd_cleanup"](self.args)
         self.assertNotEqual(status.exception.code, 0)
+        summary = json.loads(self.output.getvalue().splitlines()[-1])
+        self.assertEqual(summary["export"], "skipped")
+        self.assertEqual(summary["teardown"], "failed")
         listing = subprocess.check_output([sys.executable, SCRIPT, "list"], text=True, env=self.env)
         self.assertIn("cleanup failed", listing)
 
