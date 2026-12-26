@@ -6145,7 +6145,7 @@ pub const Entry = struct {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
             if (sessionDamaged(Expected, err)) {
-                stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ request, @errorName(err) });
+                stderr.print("rui: {s} answered SessionDamaged: {s}{f}\n", .{ request, @errorName(err), self.lane.engine.lastError().behind(err) });
                 return error.SessionDamaged;
             }
             return self.finish(Expected, @as(Result, err));

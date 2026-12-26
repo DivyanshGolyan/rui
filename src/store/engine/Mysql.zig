@@ -418,6 +418,10 @@ pub const ServerErrorText = struct {
         stderr.print("rui: Store rollback failed: {s}{f}\n", .{ @errorName(err), self });
     }
 
+    pub fn behind(self: ServerErrorText, err: anyerror) ServerErrorText {
+        return if (err == error.ValueRefused) self else .{};
+    }
+
     fn keep(self: *ServerErrorText, err: wire.mysql.ServerError) void {
         const kept = err.message[0..@min(err.message.len, self.bytes.len)];
         @memcpy(self.bytes[0..kept.len], kept);
@@ -1792,6 +1796,14 @@ test "a MySQL refusal keeps the server's code and words for the failure log" {
     state.connection.writer.end = 0;
     try mysql.control(.begin);
     try std.testing.expectEqualStrings("", try std.fmt.bufPrint(&text, "{f}", .{mysql.lastError()}));
+}
+
+test "a MySQL error is shown behind the value it refused and no other failure" {
+    var text: ServerErrorText = .{};
+    text.keep(.{ .code = 1062, .sql_state = "23000".*, .message = "Duplicate entry" });
+    var buffer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(" (last MySQL error 1062 23000: Duplicate entry)", try std.fmt.bufPrint(&buffer, "{f}", .{text.behind(error.ValueRefused)}));
+    try std.testing.expectEqualStrings("", try std.fmt.bufPrint(&buffer, "{f}", .{text.behind(error.CorruptStore)}));
 }
 
 test "MySQL error mapping clears only lost transactions" {
