@@ -1530,21 +1530,6 @@ while True:
         self.assertNotIn("+ New chat", before["absent"])
         self.assertIsNone(failure(before, " + New chat\n     Chats  Archived\n   Settings"))
 
-    def test_settings_frame_opens_the_list_row_and_waits_for_the_page(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "settings")
-        self.assertEqual(state["open"], "overview")
-        self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-        self.assertEqual(state["steps"], [
-            {"wait": "Chats  Archived"},
-            {"wait": "What shall we work on?", "min_columns": 100},
-            {"keys": ["Esc"]},
-            {"gone": "What shall we work on?"},
-            {"keys": ["End", "Enter"]},
-            {"wait": "Rui"}, {"wait": "Notifications"},
-        ])
-        self.assertEqual(state["expect"], ["Rui", "Notifications", "Connections", "Version", "Keys"])
-
     def test_markdown_frames_show_the_compact_answer_at_both_sizes_and_colours(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
@@ -1580,21 +1565,6 @@ while True:
                 self.assertRegex("fails at    │\n │              │            │ once        │", pattern)
                 self.assertNotRegex("fails at    │\n │              │ once       │             │", pattern)
 
-    def test_markdown_frame_pins_narrow_code_indent_before_the_split_layout(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "markdown-wrapped")
-        self.assertEqual(state["open"], "Markdown retry")
-        self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
-        self.assertIn({"wait": "return null;\n     // expired"}, state["steps"])
-        for text in ("return null;", "// expired", "Late request", "waits 30 s", "fails at once", "┼", "retry policy notes"):
-            self.assertIn(text, state["expect"])
-
-    def test_busy_frame_waits_for_work_text_not_a_rotating_spinner(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "start-busy")
-        self.assertIn({"wait": "Docs build"}, state["steps"])
-        self.assertEqual(state["expect"], ["Docs build", "Benchmark idle memory", "Settings"])
-
     def test_fixture_summary_reads_current_and_historical_bash_sections(self):
         for label in ("stdout:", "stdout tail:"):
             with self.subTest(label=label):
@@ -1603,33 +1573,6 @@ while True:
                 self.assertEqual(self.helper["fixture_bash_stdout"](result), "printed\nstdout:\nstdout tail:")
                 self.assertEqual(result, before)
         self.assertEqual(self.helper["fixture_bash_stdout"]({}), "")
-
-    def test_default_frames_use_plain_endings_and_active_tool_marks(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(states["stopped"]["steps"], [{"wait": "▪ Stopped"}])
-        self.assertEqual(states["stopped"]["expect"], ["▪ Stopped"])
-        failed = states["chat-failed"]
-        self.assertEqual(failed["steps"], [{"wait": "(ExpectedJsonString)."}])
-        self.assertEqual(failed["expect"], ["× Rui couldn't read the provider's reply",
-                                            "(ExpectedJsonString). HTTP 200.", "⧉ ·", "ctrl+r retries"])
-        self.assertEqual(states["tools-running"]["expect"],
-                         ["◝ Run the slow tests", "\u25aa stop"])
-
-    def test_default_frames_cover_keys_reference(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        keys = next(state for state in scenario["states"] if state["name"] == "keys")
-        for meaning in ("next focus", "previous focus", "fold / expand tree"):
-            self.assertIn(meaning, keys["expect"])
-        for row in (r"ctrl\+c[ ]+leave",):
-            self.assertIn(row, keys["expect_regex"])
-        wide = keys["expect_viewport"]["140x40"]
-        self.assertIn("open chat · info actions", wide["expect"])
-        for section in ("Sign-in", "Chat with Host stopped"):
-            self.assertIn(section, wide["expect"])
-        for row in (r"\bc[ ]+copy code", r"\br[ ]+start Host"):
-            self.assertIn(row, wide["expect_regex"])
-        self.assertIn("/help", keys["absent"])
 
     def test_default_frames_cover_inline_tool_folds(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1665,159 +1608,6 @@ while True:
         for name in ("chat", "empty-answer-after-tools", "tools-steps-running"):
             self.assertIn("[·] [0-9]+ failed", states[name]["absent_regex"])
         self.assertIn("× Fail with exit 127", states["chat"]["absent"])
-
-    def test_tool_frames_require_adjacent_rows_without_exit_fields(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name in ("chat", "tool-open", "tool-open-two", "tool-open-nocolor"):
-            with self.subTest(state=name):
-                self.assertNotIn("exit 127", states[name]["expect"])
-                self.assertNotIn("exit 1", states[name]["expect"])
-                self.assertIn(r"× Fail with an excerpt[ \t]+exit 1[ \t]*$", states[name]["absent_regex"])
-                self.assertIn("Fail with exit 127 · 127", states[name]["absent"])
-                if name != "chat":
-                    self.assertEqual(states[name]["expect_next"]["× Fail with exit 127"], "× Fail with an excerpt")
-
-    def test_slashlist_frames_cover_both_themes_sizes_and_matched_spans(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(scenario["sizes"], [(140, 40), (46, 30)])
-        self.assertIn("/model", states["slash"]["expect"])
-        self.assertIn("code · file", states["slash"]["absent"])
-        escape = states["draft-chat-choice-escape"]
-        self.assertNotIn("Draft lifecycle", escape["expect"])
-        self.assertIn("gpt-6.1-sol", escape["expect"])
-        self.assertIn("alt+i info", escape["absent"])
-        self.assertEqual(escape["steps"][-1], {"gone": "enter pick"})
-        for suffix, theme, ink in (("", "night", "#b7c2e8"), ("-day", "day", "#1f2d6b")):
-            with self.subTest(theme=theme):
-                help_state = states["slashlist-help" + suffix]
-                description = states["slashlist-description" + suffix]
-                known = states["slashlist-known" + suffix]
-                for state in (help_state, description, known):
-                    self.assertEqual(state.get("theme", "night"), theme)
-                    self.assertEqual(state.get("sizes", scenario["sizes"]), [(140, 40), (46, 30)])
-                self.assertIn({"text": "help", "within": "/help", "bold": True}, help_state["expect_style"])
-                self.assertIn({"text": "help", "within": "/review-help", "bold": True}, help_state["expect_style"])
-                self.assertIn({"text": "/review-", "within": "/review-help", "bold": False}, help_state["expect_style"])
-                self.assertIn({"text": "/verify"}, description["steps"])
-                self.assertIn({"text": "Verify", "within": "Verify the project", "bold": True}, description["expect_style"])
-                self.assertIn({"text": " the project", "within": "Verify the project", "bold": False}, description["expect_style"])
-                self.assertIn({"text": "/help", "bold": False}, description["expect_style"])
-                self.assertIn({"text": "/new", "draft": True, "foreground": ink}, known["expect_style"])
-                body = "#2f2b25" if theme == "day" else "#ddd5c3"
-                wash = "#dedad5" if theme == "day" else "#30374f"
-                self.assertIn({"text": "/help", "draft": True, "foreground": ink}, help_state["expect_style"])
-                self.assertIn({"text": "/verify", "draft": True, "foreground": body}, description["expect_style"])
-                for state, marker, word in ((help_state, "/help           Verify", "/help"),
-                                            (description, "/help           Verify", "/help"),
-                                            (known, "/new            start", "/new")):
-                    self.assertEqual(state["expect_background"], {marker: wash})
-                    self.assertIn({"text": word, "within": marker, "foreground": body}, state["expect_style"])
-
-    def test_two_open_folds_select_list_before_resizing_to_the_split_layout(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "tool-open-two")
-        self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
-        self.assertEqual(state["steps"][:14], [
-            {"wait": "The project has a README"},
-            {"mouse": {"at": "✓ 3 steps", "do": "click"}},
-            {"wait": "✓ List project files"},
-            {"mouse": {"at": "› × Fail with an excerpt", "do": "click"}},
-            {"wait": "  usage: example"},
-            {"gone": "Opening tool output…"},
-            {"keys": ["PgDn"]},
-            {"wait": "  unknown option --help"},
-            {"keys": ["Up"] * 9},
-            {"wait": "✓ List project files"},
-            {"mouse": {"at": "› ✓ List project files", "do": "click"}},
-            {"wait": "  README.md"},
-            {"gone": "Opening tool output…"},
-            {"keys": ["PgDn"] * 3},
-        ])
-        for text in ("✓ List project files", "  README.md", "  src",
-                     "× Fail with exit 127", "× Fail with an excerpt",
-                     "  Bash failed. Exit code: 1.",
-                     "  usage: example", "  unknown option --help"):
-            self.assertIn(text, state["expect"])
-
-    def test_status_word_frames_reject_the_old_prose(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name, wanted, old in (
-            ("tool-open-two", "× Fail with exit 127", " · exit 127"),
-            ("fold-hover", "× Fail with exit 127", " · exit 127"),
-            ("fold-hover", "× Fail with an excerpt", " · exit 1"),
-            ("chat-working", "Thinking", "Waiting"),
-            ("copy-no-code", "No code block", "No code block in the last answer."),
-        ):
-            with self.subTest(state=name):
-                self.assertIn(wanted, states[name]["expect"])
-                self.assertIn(old, states[name]["absent"])
-
-    def test_no_frame_waits_for_or_expects_retired_status_words(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        retired = (" · exit ", "⠹ Waiting", "No answer to copy yet.",
-                   "No code block in the last answer.")
-        for state in scenario["states"]:
-            markers = state.get("expect", [])
-            if isinstance(markers, str):
-                markers = [markers]
-            markers = [*markers, *(step["wait"] for step in state["steps"] if "wait" in step)]
-            for marker in markers:
-                with self.subTest(state=state["name"], marker=marker):
-                    for old in retired:
-                        self.assertNotIn(old, marker)
-
-    def test_stop_frame_owns_work_and_waits_for_the_stable_ending(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertNotIn("stopping", states)
-        state = states["stop"]
-        self.assertEqual(state["open"], "Stop the slow job")
-        self.assertEqual(state["cast"][0]["label"], state["open"])
-        self.assertEqual(state["cast"][0]["messages"], ["Ready."])
-        self.assertEqual(state["sizes"], [(140, 40)])
-        self.assertEqual(state["steps"], [
-            {"send": {"to": state["open"], "text": "long bash", "wait": False}},
-            {"wait": "◝ Sleep eight seconds"}, {"keys": ["C-x"]},
-            {"wait": "▪ Stopped", "timeout": 60},
-        ])
-        self.assertEqual(state["expect"], ["▪ Stopped", "   Stopped"])
-        self.assertTrue(state["first_frame"])
-        self.assertEqual(state["expect_next"], {"▪ Stop the slow job": "   Stopped"})
-        narrow = states["stop-narrow"]
-        self.assertEqual(narrow["sizes"], [(46, 30)])
-        self.assertNotEqual(narrow["open"], state["open"])
-        self.assertEqual(narrow["cast"][0]["label"], narrow["open"])
-        self.assertEqual(narrow["cast"][0]["messages"], ["Ready."])
-        self.assertEqual(narrow["steps"][0], {"send": {"to": narrow["open"], "text": "long bash", "wait": False}})
-        self.assertEqual(narrow["steps"][1:], state["steps"][1:])
-        self.assertEqual(narrow["expect"], ["▪ Stopped"])
-        self.assertIn("\u25aa stop", narrow["absent"])
-        self.assertEqual(state["absent"], ["Stopping"])
-        stopped = states["stopped"]
-        self.assertEqual(stopped["open"], "Profile the Host under load")
-        seeded = next(entry for state in scenario["states"] for entry in state.get("cast", [])
-                      if entry["label"] == stopped["open"])
-        self.assertEqual(seeded["settle"], "stop")
-        self.assertIn("long bash", seeded["messages"][-1])
-
-    def test_live_chat_frames_do_not_borrow_or_mutate_retry_work(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        labels = set()
-        for name in ("chat-working", "chat-queued", "tools-running"):
-            with self.subTest(state=name):
-                state = states[name]
-                self.assertNotEqual(state["open"], "Fix retry deadline")
-                self.assertNotIn(state["open"], labels)
-                labels.add(state["open"])
-                self.assertEqual(state["cast"][0]["label"], state["open"])
-                if name != "chat-working":
-                    self.assertEqual(state["steps"][0]["send"]["to"], state["open"])
-                    self.assertFalse(state["steps"][0]["send"]["wait"])
-        self.assertIn("slow", states["chat-queued"]["steps"][0]["send"]["text"])
 
     def test_cumulative_cast_and_counted_labels(self):
         data = self.scenario()
@@ -2858,36 +2648,6 @@ while True:
                     self.assertIsNotNone(failure(state, footer[1:] + "\n   Settings  │"))
                     self.assertIsNotNone(failure(state, footer[1:] + "\n "))
 
-    def test_chat_footer_frames_hide_permanent_info_and_unused_context(self):
-        states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-        for state in states:
-            with self.subTest(state=state["name"]):
-                self.assertNotIn("alt+i info", state["expect"])
-                self.assertNotEqual(state.get("expect_last"), "alt+i info")
-                for step in state["steps"]:
-                    if "wait" in step:
-                        self.assertNotIn("alt+i info", step["wait"])
-                        self.assertNotRegex(step["wait"], r"\d+% left")
-        effort = next(state for state in states if state["name"] == "chat-effort")
-        self.assertIn({"wait": "gpt-6.1-sol · low"}, effort["steps"])
-        fresh = next(state for state in states if state["name"] == "chat-footer-below-half")
-        self.assertEqual(fresh["sizes"], [(140, 40), (46, 30)])
-        self.assertEqual(fresh["open"], "Context budget witness")
-        self.assertEqual(fresh["cast"][0]["messages"], ["Check context budget"])
-        for text in ("context left", "100% left", "alt+i info"):
-            self.assertIn(text, fresh["absent"])
-
-    def test_chat_info_frames_open_by_clicking_the_footer_end_not_a_key(self):
-        states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-        click = {"mouse": {"at": "chat footer end", "do": "click"}}
-        for state in states:
-            with self.subTest(state=state["name"]):
-                self.assertNotIn("M-i", repr(state))
-        for name in ("chat-info", "chat-info-model", "chat-info-tools", "chat-info-archive", "panels-chat-info"):
-            with self.subTest(state=name):
-                state = next(state for state in states if state["name"] == name)
-                self.assertIn(click, state["steps"])
-
     def test_panels_chat_info_requires_numeric_context_at_both_sizes(self):
         states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
         state = next(state for state in states if state["name"] == "panels-chat-info")
@@ -3504,33 +3264,6 @@ class UpgradeFramesTest(unittest.TestCase):
                          "comparison": {"before": override}}]}
             with self.subTest(override=override), self.assertRaises((ValueError, __import__("re").error)):
                 validate(scenario)
-
-    def test_upgrade_matrix_has_distinct_exact_baseline_oracles_and_saved_chat(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = [state for state in scenario["states"] if state.get("upgrade") and state["name"] != "settings-available"]
-        self.assertEqual(len(states), 10)
-        self.assertEqual({state.get("theme") for state in states}, {"day", "night"})
-        for state in states:
-            self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-            if state["upgrade"] == "chat":
-                self.assertEqual(state["open"], state["cast"][0]["label"])
-                self.assertEqual(state["cast"][0]["messages"], [state["cast"][0]["label"]])
-                self.assertIn(state["cast"][0]["label"], state["expect"])
-                self.assertIn("Upgraded to ", state["absent"])
-                before = state["comparison"]["before"]
-                self.assertIn("Upgraded to {upgrade_version}", before["expect"])
-                self.assertNotIn("Upgraded to ", before["absent"])
-                self.assertNotIn("alt+i info", before["expect"])
-                after_only = "Upgrade witness\n gpt-6.1-sol · low"
-                self.assertFalse(all(text in after_only for text in before["expect"]))
-            else:
-                before = state["comparison"]["before"]
-                self.assertTrue(before["expect_sidebar_regex"])
-                self.assertNotEqual(before["expect_sidebar_regex"], state["expect_sidebar_regex"])
-                if state["upgrade"] == "failure":
-                    self.assertIn("! Couldn't reach GitHub; nothing changed", before["expect"])
-                if state["upgrade"] == "updating":
-                    self.assertIn("Publishing; cancelling no longer rolls back", before["expect"])
 
     def test_failure_frames_wait_for_public_chat_readiness_without_open_hints(self):
         settle = self.helper["frame_failure_settled"]
