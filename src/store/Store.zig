@@ -4355,10 +4355,17 @@ pub const Lane = struct {
 
     pub fn offer(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
         if (@import("builtin").is_test and dispatch == .direct) {
-            if (lane.host.queue().groupedForTesting()) _ = yieldedForTesting(lane) else if (try lane.serveForTesting(client, session)) return true;
+            if (lane.host.queue().groupedForTesting()) return lane.queueForTesting(client, session);
+            if (try lane.serveForTesting(client, session)) return true;
         }
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         try client.wait(lane.host.io);
+        return true;
+    }
+
+    fn queueForTesting(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
+        if (!try @import("testing_live.zig").enqueue(std.testing.io, lane, client, session)) return false;
+        try client.wait(std.testing.io);
         return true;
     }
 
@@ -4432,13 +4439,9 @@ pub const Lane = struct {
         return true;
     }
 
-    /// Returns false on a lane that this thread's own idle unit already serves.
-    pub fn attachForTesting(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) error{StoreFenced}!bool {
+    pub fn attachForTesting(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) bool {
         const noticed = lane.mail_notice.load(.acquire);
-        if (!lane.attachFree(&unit.phase, wake)) {
-            if (lane.ownsCurrentThread() and lane.acceptsClients() and lane.available()) return false;
-            return error.StoreFenced;
-        }
+        if (!lane.attachFree(&unit.phase, wake)) return false;
         lane.mail_notice.store(noticed, .release);
         lane.testing_driven = true;
         return true;

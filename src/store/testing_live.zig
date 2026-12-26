@@ -15,7 +15,7 @@ const mail_round = @import("mail_round.zig");
 const capture = @import("domain/mail_capture.zig");
 const MessageCapture = @import("domain/skills.zig").MessageCapture;
 
-const Driven = struct { lane: *Lane, unit: *Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
+const Driven = struct { lane: *Lane, unit: Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
 
 var serial: std.Io.Mutex = .init;
 var freed: std.Io.Condition = .init;
@@ -28,15 +28,15 @@ fn linkTo(lane: *const Lane) *?*Driven {
     return link;
 }
 
-fn attach(allocator: std.mem.Allocator, lane: *Lane) !*Driven {
+fn attach(allocator: std.mem.Allocator, lane: *Lane) !?*Driven {
     const held = try allocator.create(Driven);
     errdefer allocator.destroy(held);
-    var wake = try DispatchWake.init();
-    errdefer wake.deinit();
-    held.* = .{ .lane = lane, .wake = wake, .owner = std.Thread.getCurrentId(), .unit = try allocator.create(Unit) };
+    held.* = .{ .lane = lane, .wake = try DispatchWake.init(), .owner = std.Thread.getCurrentId(), .unit = undefined };
     held.unit.init(lane);
-    std.debug.assert(try lane.attachForTesting(held.unit, held.wake.sender()));
-    return held;
+    if (lane.attachForTesting(&held.unit, held.wake.sender())) return held;
+    held.wake.deinit();
+    allocator.destroy(held);
+    return null;
 }
 
 pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
@@ -48,16 +48,15 @@ pub fn serve(allocator: std.mem.Allocator, lane: *Lane, client: *LaneLoan, sessi
         if (held.owner == std.Thread.getCurrentId()) @panic("Store call on a lane whose snapshot marker this thread holds");
         freed.waitUncancelable(io, &serial);
     }
-    if (lane.unit != null) return false;
+    const held = try attach(allocator, lane) orelse return false;
     driving = true;
     defer driving = false;
-    const held = try attach(allocator, lane);
     defer if (lane.snapshotHeld()) {
         held.next = driven;
         driven = held;
     } else close(allocator, held);
     std.debug.assert(try lane.enqueue(client, session, .fixture));
-    drive(held.unit);
+    drive(&held.unit);
     std.debug.assert(client.returned());
     return true;
 }
@@ -66,11 +65,23 @@ pub fn yielded(io: std.Io, lane: *Lane) bool {
     if (driving) return false;
     serial.lockUncancelable(io);
     defer serial.unlock(io);
+    return othersReleased(io, lane) and lane.detachedForTesting();
+}
+
+pub fn enqueue(io: std.Io, lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
+    if (driving) return lane.enqueue(client, session, .{ .client = .direct });
+    serial.lockUncancelable(io);
+    defer serial.unlock(io);
+    _ = othersReleased(io, lane);
+    return lane.enqueue(client, session, .{ .client = .direct });
+}
+
+fn othersReleased(io: std.Io, lane: *Lane) bool {
     while (linkTo(lane).*) |held| {
         if (held.owner == std.Thread.getCurrentId()) return false;
         freed.waitUncancelable(io, &serial);
     }
-    return lane.detachedForTesting();
+    return true;
 }
 
 pub fn whileDriven(allocator: std.mem.Allocator, lane: *Lane, comptime call: fn (*Store) anyerror!void, storage: *Store) !void {
@@ -88,7 +99,7 @@ pub fn whileDriven(allocator: std.mem.Allocator, lane: *Lane, comptime call: fn 
         const io = lane.host.io;
         serial.lockUncancelable(io);
         defer serial.unlock(io);
-        const held = try attach(allocator, lane);
+        const held = (try attach(allocator, lane)).?;
         defer close(allocator, held);
         const thread = try std.Thread.spawn(.{}, Caller.run, .{ &caller, storage });
         while (serial.state.load(.acquire) != .contended and !caller.returned.load(.acquire)) std.Thread.yield() catch {};
@@ -106,7 +117,6 @@ fn close(allocator: std.mem.Allocator, held: *Driven) void {
     held.unit.stop();
     held.unit.detach();
     held.wake.deinit();
-    allocator.destroy(held.unit);
     allocator.destroy(held);
 }
 
@@ -117,7 +127,7 @@ pub fn released(allocator: std.mem.Allocator, lane: *Lane) void {
     const held = link.* orelse return;
     driving = true;
     defer driving = false;
-    drive(held.unit);
+    drive(&held.unit);
     link.* = held.next;
     close(allocator, held);
     freed.broadcast(lane.host.io);
@@ -217,14 +227,15 @@ const Homes = struct {
             home.lane = lane;
             home.noticed = lane.takeMailNotice() or rescan;
             if (linkTo(lane).*) |held| {
-                home.unit = held.unit;
+                home.unit = &held.unit;
                 home.attached = false;
             } else {
                 home.wake = try DispatchWake.init();
+                errdefer home.wake.deinit();
                 home.own.init(lane);
                 home.unit = &home.own;
                 home.attached = true;
-                std.debug.assert(try lane.attachForTesting(home.unit, home.wake.sender()));
+                if (!lane.attachForTesting(home.unit, home.wake.sender())) return error.StoreFenced;
                 _ = lane.takeMailNotice();
             }
             if (rescan) lane.noticeMail();
@@ -319,7 +330,8 @@ const Driver = struct {
             seat.unit.init(lane);
             seat.wake = try DispatchWake.init();
             errdefer seat.wake.deinit();
-            seat.attached = try lane.attachForTesting(&seat.unit, seat.wake.sender());
+            seat.attached = lane.attachForTesting(&seat.unit, seat.wake.sender());
+            if (!seat.attached and !(lane.ownsCurrentThread() and lane.acceptsClients() and lane.available())) return error.StoreFenced;
             taken += 1;
         }
         driving = true;
