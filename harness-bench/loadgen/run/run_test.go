@@ -135,6 +135,10 @@ func TestRunRequiresUsersCloseBeforeSuccess(t *testing.T) {
 			phase, reason := "close", os.ErrDeadlineExceeded.Error()
 			if command == "abort" {
 				phase, reason = "runner", "cancelled"
+				want := "close users: " + os.ErrDeadlineExceeded.Error()
+				if !strings.Contains(stderr.String(), want) {
+					t.Errorf("stderr = %q, want close diagnostic containing %q", stderr.String(), want)
+				}
 			}
 			var msg failedOut
 			if err := json.Unmarshal(stdout.Bytes(), &msg); err != nil || d.result != 1 || msg.Type != "failed" || msg.Phase != phase || !strings.Contains(msg.Reason, reason) {
