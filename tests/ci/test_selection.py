@@ -570,9 +570,13 @@ class SelectionTest(unittest.TestCase):
                         {**dict.fromkeys(PR_UNIT_ROOTS, ()), **(unit_roots or {})})
         return Graph(tree, tree.__getitem__, tables)
 
-    def select(self, graph, *paths, phase="review", **options):
+    def select(self, graph, *paths, phase="review", linux_only=frozenset(), **options):
         options.setdefault("fixture_literals", {})
-        return select(list(paths), phase, AVAILABLE | graph.tables.fixtures.keys(), graph, **options)
+        result = select(list(paths), phase, AVAILABLE | graph.tables.fixtures.keys(), graph, **options)
+        rules_agree = all(set(native) == set(checks) - LINUX_ONLY for _, checks, native, _ in graph.tables.rules)
+        if phase == "review" and rules_agree:
+            self.assertEqual(set(result["native_targets"]), set(result["targets"]) - LINUX_ONLY - linux_only)
+        return result
 
     def test_a_script_selects_the_fixtures_that_import_or_read_it(self):
         fixtures = {"one-integration": (("tests/integration/one.py",), (), ()),
@@ -824,7 +828,7 @@ class SelectionTest(unittest.TestCase):
         }
         for case, (reach, fast, direct) in cases.items():
             with self.subTest(case=case):
-                result = self.select(graph, path, contents=contents, reach=reach)
+                result = self.select(graph, path, contents=contents, reach=reach, linux_only=set(fixtures))
                 self.assertEqual(set(result["fast_targets"]) & fixtures.keys(), fast)
                 self.assertLessEqual(fast, set(result["targets"]))
                 tiers = attribute(path, graph, available, contents=contents, fixture_literals={}, reach=reach)
@@ -848,7 +852,7 @@ class SelectionTest(unittest.TestCase):
                 ("tests/qualification/other/measure.py", ["test-logic"], True, False),
                 ("tests/qualification/linux-memory/results.json", [], False, False)):
             with self.subTest(path=path):
-                result = self.select(graph, path)
+                result = self.select(graph, path, linux_only={"test-logic"})
                 self.assertEqual((result["targets"], bool(result["manual_checks"]), result["linux_memory_checks"]),
                                  (targets, manual, memory))
 
