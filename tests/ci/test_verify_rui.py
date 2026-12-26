@@ -2772,6 +2772,115 @@ while True:
             self.helper["copy_shot_files"](records, serial, root / "legacy")
             self.assertEqual(journey(root / "legacy"), expected)
 
+    def test_parallel_frames_require_the_assigned_build_and_consistent_outcome_on_every_frame(self):
+        for field, value in (("sha", "b" * 40), ("status", "failed")):
+            for retry in (False, True):
+                with self.subTest(field=field, retry=retry), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    out = root / "out"
+
+                    def worker(shard):
+                        if (shard / "journeys").exists():
+                            path = shard / ("journeys/retry/journey.json" if retry else "frames.json")
+                            data = json.loads(path.read_text())
+                            rows = data["records"] if retry else data
+                            rows[1][field] = value
+                            path.write_text(json.dumps(data))
+                        return 0
+
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                        self.capture_retry_and_peers(root, out, worker)
+                    self.assertEqual(failed.exception.code, 1)
+                    rows = json.loads((out / "frames.json").read_text())
+                    self.assertEqual([r["ok"] for r in rows], [not retry, False, True, True, True, True])
+                    if retry:
+                        self.assertNotIn("journey", rows[1]["files"])
+                        self.assertTrue((out / rows[1]["files"]["txt"]).is_file())
+
+    def test_retry_evidence_uses_the_build_of_each_shot_directory(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            head, base = root / "head", root / "base"
+            journey = "journeys/retry/journey.json"
+            for source, build in ((head, "a" * 40), (base, "tree-" + "b" * 64)):
+                self.capture_retry_and_peers(root, source)
+                rows = json.loads((source / "frames.json").read_text())
+                shots = [{key: r[key] for key in ("name", "size", "files", "ok", "reason")} for r in rows]
+                (source / "shots.json").write_text(json.dumps(shots))
+                meta = {"build": build, "tree": "tree", "recipe_sha256": "c" * 64}
+                (source / "shots-meta.json").write_text(json.dumps(meta))
+                data = json.loads((source / journey).read_text())
+                for shot in data["records"]:
+                    shot["sha"] = build
+                (source / journey).write_text(json.dumps(data))
+
+            for source in (head, base):
+                with self.subTest(source=source.name):
+                    path = source / "shots-meta.json"
+                    saved = path.read_bytes()
+                    path.write_text(json.dumps({**json.loads(saved), "build": "d" * 40}))
+                    args = types.SimpleNamespace(directories=[head], out=root / ("bad-" + source.name), baseline=base)
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                        self.helper["cmd_shots_merge"](args)
+                    self.assertEqual(failed.exception.code, 2)
+                path.write_bytes(saved)
+
+            out = root / "merged"
+            self.helper["cmd_shots_merge"](types.SimpleNamespace(directories=[head], out=out, baseline=base))
+            self.assertEqual((out / journey).read_bytes(), (head / journey).read_bytes())
+            self.assertEqual((out / "baseline" / journey).read_bytes(), (base / journey).read_bytes())
+
+    def test_parallel_frames_keep_valid_formats_and_report_each_invalid_reference(self):
+        for invalid, missing in (("wrong.html", False), (None, True)):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "out"
+
+                def worker(shard):
+                    path = shard / "frames.json"
+                    rows = json.loads(path.read_text())
+                    if rows[0]["name"] == "other":
+                        row = rows[0]
+                        row.update(ok=False, status="failed", reason="timeout")
+                        row["files"]["html"] = invalid
+                        if missing:
+                            (shard / row["files"]["ansi"]).unlink()
+                        path.write_text(json.dumps(rows))
+                    return 0
+
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                    self.capture_retry_and_peers(root, out, worker)
+                self.assertEqual(failed.exception.code, 1)
+                rows = json.loads((out / "frames.json").read_text())
+                self.assertEqual([r["ok"] for r in rows], [True, True, False, True, True, True])
+                row = rows[2]
+                self.assertEqual(set(row["files"]), {"txt"} if missing else {"txt", "ansi"})
+                self.assertTrue(all((out / path).is_file() for path in row["files"].values()))
+                self.assertIn("timeout", row["reason"])
+                self.assertIn("html", row["reason"])
+                if missing:
+                    self.assertIn("ansi", row["reason"])
+
+    def test_parallel_frames_restore_a_complete_journey_link_on_the_last_requested_viewport(self):
+        def worker(shard):
+            path = shard / "frames.json"
+            rows = json.loads(path.read_text())
+            for row in rows:
+                row["files"].pop("journey", None)
+            path.write_text(json.dumps(rows[::-1]))
+            return 0
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "out"
+            self.capture_retry_and_peers(root, out, worker)
+            rows = json.loads((out / "frames.json").read_text())
+            link = "journeys/retry/journey.json"
+            self.assertEqual([(r["name"], r["size"], r["files"]["journey"]) for r in rows if "journey" in r["files"]],
+                             [("retry", "46x30", link)])
+            self.assertTrue((out / link).is_file())
+            self.assertEqual((out / "index.html").read_text().count(f'href="{link}"'), 1)
+
     def test_parallel_frames_report_every_assigned_size_and_keep_valid_siblings(self):
         expected = [(name, size) for name in ("retry", "other", "last") for size in ("140x40", "46x30")]
         for fault, failures in (("partial", [4, 5]), ("missing file", [1]), ("missing format", [1]),
