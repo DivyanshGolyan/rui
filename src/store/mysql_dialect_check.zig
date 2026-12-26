@@ -1797,6 +1797,7 @@ test "ordinary MySQL indexes admit fresh Stores and keep sparse and dense compac
                 const reads = try live.tableReads(probe, "model_call") - before;
                 errdefer std.debug.print("compaction {s} {s} boundary {d} read {d} entries\n", .{ @tagName(form), case[0], case[1], reads });
                 try std.testing.expect(reads < 100);
+                if (case[2] != 0) try std.testing.expect(reads > 0);
                 if (case[1] > 1) {
                     var plan: std.Io.Writer.Allocating = .init(std.testing.allocator);
                     defer plan.deinit();
