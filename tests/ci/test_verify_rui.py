@@ -2284,8 +2284,9 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         ran = []
 
         def run(args):
-            states = {state["name"]: state
-                      for state in self.helper["load_scenario"](args.scenario or head_path, args.sizes)["states"]}
+            kind, where = self.helper["recipe_source"](args.sha, args.scenario)
+            load = self.helper["revision_scenario" if kind == "revision" else "load_scenario"]
+            states = {state["name"]: state for state in load(where, args.sizes)["states"]}
             records, failed = [], fail_before and args.sha == base
             for name in args.only.split(",") if args.only else states:
                 ran.append((shas[args.sha], name, states[name]["steps"], states[name]["expect"]))
