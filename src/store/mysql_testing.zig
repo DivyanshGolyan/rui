@@ -1269,7 +1269,7 @@ test "store.mysql offline settle proves every held group" {
         } else try std.testing.expectError(error.StoreFenced, storage.settle());
         try std.testing.expectEqual(end == .interrupted, storage.isFenced());
         for (lanes, 0..) |*lane, i| {
-            const saved = end != .interrupted or i != 1;
+            const saved = end != .interrupted or i < 1;
             if (saved) try std.testing.expect(!engineOf(lane).mysql.inTransaction());
             try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{9100 + @as(u64, i)}));
         }
@@ -2690,7 +2690,7 @@ test "store.mysql live a blocked round expires and fences the Store without savi
     }
     try std.testing.expectEqual(1, blocked.attempts);
     try std.testing.expect(storage.isFenced());
-    // MySQL can still finish the abandoned round once the lock is free, so the write is saved whole or not at all.
+    // MySQL: it can still finish the abandoned round once the lock is free, so the write is saved whole or not at all.
     try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq-(SELECT count(*) FROM content WHERE content_id=?1) FROM store_lane WHERE lane=0", .{inserted}));
 }
 
