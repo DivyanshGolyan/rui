@@ -56,6 +56,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
@@ -282,9 +283,66 @@ def thread_cpu_s(pid) -> dict:
     return threads
 
 
+def start_worker(work, *args):
+    import host_process
+    outcome = Future()
+
+    def run():
+        try:
+            outcome.set_result(work(*args))
+        except BaseException as error:
+            outcome.set_exception(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+
+    def join(cancel=None):
+        try:
+            thread.join()
+        except BaseException:
+            if cancel is not None:
+                cancel()
+            host_process.dispose_all(thread.join, outcome.result)
+            raise
+        return outcome.result()
+
+    return join
+
+
 def drain(stream, path):
-    with open(path, "wb") as sink:
-        shutil.copyfileobj(stream, sink)
+    import host_process
+
+    def discard():
+        while stream.read(64 * 1024):
+            pass
+
+    try:
+        sink = open(path, "wb")
+        try:
+            shutil.copyfileobj(stream, sink)
+        except BaseException:
+            host_process.dispose_all(sink.close)
+            raise
+    except BaseException:
+        host_process.dispose_all(discard)
+        raise
+    else:
+        sink.close()
+    finally:
+        host_process.dispose_all(stream.close)
+
+
+@contextlib.contextmanager
+def serving_host(host, root):
+    import host_process
+    readers = []
+    try:
+        for name in ("stdout", "stderr"):
+            readers.append(start_worker(drain, getattr(host, name), root / f"host.{name}"))
+            setattr(host, name, None)
+        yield
+    finally:
+        host_process.dispose_all(lambda: host_process.stop_process(host, timeout=120), *readers)
 
 
 def quiet(pid):
@@ -372,42 +430,37 @@ def smaps_rollup(pid, metric):
     raise ValueError(f"/proc/{pid}/smaps_rollup has no {metric}")
 
 
-def memory_summary(samples: list) -> dict:
-    if not samples:
-        raise ValueError("no Host Private_Dirty sample: the Host exited before the first read")
-    return {"peak": max(samples), "end": samples[-1]}
+def measure_memory(read, wait):
+    peak = 0
+    try:
+        while not wait(MEMORY_SAMPLE_S):
+            peak = max(peak, read())
+        end = read()
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Host Private_Dirty measurement failed: {error}") from error
+    return {"peak": max(peak, end), "end": end}
 
 
-class MemorySampler:
+def sample_window(begun, snapshot, receive):
+    import host_process
+    cancelled = threading.Event()
 
-    def __init__(self, pid):
-        self.pid = pid
-        self.samples = []
-        self.stopped = threading.Event()
-        self.thread = threading.Thread(target=self.run, daemon=True)
+    def collect():
+        samples = []
+        for point in ("begin_ns", "end_ns"):
+            if cancelled.wait(max(0, begun[point] / NS - time.monotonic())):
+                return
+            samples.append(snapshot())
+        return samples
 
-    def start(self):
-        self.thread.start()
-        return self
-
-    def run(self):
-        while not self.stopped.wait(MEMORY_SAMPLE_S):
-            self.read()
-
-    def read(self):
-        try:
-            self.samples.append(smaps_rollup(self.pid, "Private_Dirty"))
-        except (OSError, ValueError):
-            pass
-
-    def stop(self):
-        self.stopped.set()
-        self.thread.join()
-
-    def finish(self):
-        self.stop()
-        self.read()
-        return memory_summary(self.samples)
+    join = start_worker(collect)
+    try:
+        drained = receive("drained")
+    except BaseException:
+        cancelled.set()
+        host_process.dispose_all(join)
+        raise
+    return drained, join(cancelled.set)
 
 
 LOADGEN_BUILT = {}
@@ -480,9 +533,10 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
     import h2_fixture
     import host_process
 
-    with contextlib.ExitStack() as cleanup:
+    cleanup = []
+    try:
         root = Path(tempfile.mkdtemp(prefix="rui-loop-cost-", dir=scratch))
-        cleanup.callback(shutil.rmtree, root, ignore_errors=True)
+        cleanup.append(lambda: shutil.rmtree(root, ignore_errors=True))
         store = root / "store"
         store.mkdir(mode=0o700)
         host_cpus, workload_cpus = cpus
@@ -503,12 +557,13 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         generator_cpus = len(workload_cpus) if workload_cpus is not None else os.cpu_count()
         if workload_cpus is not None:
             os.sched_setaffinity(0, workload_cpus)
-        errors = cleanup.enter_context(open(root / "loadgen.err", "w"))
+        errors = open(root / "loadgen.err", "w")
+        cleanup.append(errors.close)
         generator = subprocess.Popen([binary, "run", "--plan", str(root / "plan"), "--harness",
                                       str(ROOT / "harness-bench/loadgen/harness/rui.json"), "--out", str(ledger),
                                       "--cpus", str(generator_cpus)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True, bufsize=1)
-        cleanup.callback(stop_generator, generator)
+        cleanup.append(lambda: stop_generator(generator))
 
         def receive(want):
             line = generator.stdout.readline()
@@ -534,7 +589,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             raise AssertionError("load generator read a different plan")
         env = dict(os.environ)
         if mysql is not None:
-            cleanup.callback(mysql.drop)
+            cleanup.append(mysql.drop)
             mysql.create(rui)
             if mysql_metrics_dir is not None:
                 mysql_cost.enable(mysql)
@@ -546,8 +601,9 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 "--set", f"providers.codex.endpoint={listening['url']}",
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={listening['ca_file']}"]
         if mysql is not None:
-            runtime = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="rui-loop-if-", dir="/var/tmp"))
-            args.extend(["--set", f"interface.dir={runtime}"])
+            runtime = tempfile.TemporaryDirectory(prefix="rui-loop-if-", dir="/var/tmp")
+            cleanup.append(runtime.cleanup)
+            args.extend(["--set", f"interface.dir={runtime.name}"])
         if host_cpus is not None:
             os.sched_setaffinity(0, host_cpus)
         try:
@@ -556,129 +612,124 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         finally:
             if workload_cpus is not None:
                 os.sched_setaffinity(0, workload_cpus)
-        serving = cleanup.enter_context(contextlib.ExitStack())
-        serving.callback(host_process.stop_process, host, timeout=120)
-        memory = MemorySampler(host.pid).start()
-        cleanup.callback(memory.stop)
-        for stream, name in ((host.stdout, "stdout"), (host.stderr, "stderr")):
-            threading.Thread(target=drain, args=(stream, root / f"host.{name}"), daemon=True).start()
-        configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
-        if timed:
-            (root / '.git').mkdir()
-            configuration['tools'] = ['bash', 'skill', 'read_transcript']
-            demo = root / '.agents/skills/demo'
-            demo.mkdir(parents=True)
-            (demo / 'SKILL.md').write_text('---\nname: demo\ndescription: Demo\n---\nSynthetic check\n')
-        identity = ready["store"] if isinstance(ready["store"], str) else str(Path(ready["store"]).resolve())
-
-        def baseline():
-            base = {}
-            if mysql_metrics_dir is not None:
-                if os.sched_getaffinity(host.pid) != host_cpus:
-                    raise ValueError("Host CPU affinity does not match requested allocation")
-                base["stages"] = mysql_cost.snapshot(mysql)
-                base["commit_ms"] = mysql.commit_ms()
-            base["commit_seq"] = mysql.commit_seq() if mysql else None
-            base["threads"] = thread_cpu_s(host.pid)
-            base["server"] = mysql.totals() if mysql else None
-            base["digests"] = mysql.digests() if mysql else None
-            if mysql_metrics_dir is not None:
-                base["wire"] = mysql_cost.read_wire(mysql_metrics_dir, host.pid)
-            return base
-
-        if not timed:
-            before = baseline()
-            started = time.monotonic()
-        send({"type": "attach", "users": {"socket": str(ready["socket"]), "store": identity,
-                                          "wire_version": host_process.WIRE_VERSION, "configuration": configuration}})
-        receive("prepared")
-        if timed:
-            before = baseline()
-            started = time.monotonic()
-        send({"type": "go"})
-        begun = receive("started")
-        samples = []
-        sampler = None
-        ended = threading.Event()
-        cleanup.callback(ended.set)
-        if timed and mysql_metrics_dir is not None:
-            def sample(at_ns):
-                if ended.wait(max(0, at_ns / NS - time.monotonic())):
-                    return
-                samples.append({'at': time.monotonic(), 'wire': mysql_cost.read_wire(mysql_metrics_dir, host.pid),
-                                'stages': mysql_cost.snapshot(mysql), 'wait_ms': mysql.totals()['wait_ms']})
-
-            sampler = threading.Thread(target=lambda: (sample(begun['begin_ns']), sample(begun['end_ns'])), daemon=True)
-            sampler.start()
-        drained = receive("drained")
-        if sampler is not None:
-            sampler.join()
-        quiet(host.pid)
-        elapsed = time.monotonic() - started
-        if mysql_metrics_dir is not None:
-            wire_after = mysql_cost.read_wire(mysql_metrics_dir, host.pid)
-        after_threads = thread_cpu_s(host.pid)
-        send({"type": "seal"})
-        finished = receive("finished")
-        generator.stdin.close()
-        generator.wait(120)
-        run_json = json.loads((ledger / "run.json").read_text())
-        generator_health = {"verdict": finished["health"], "reasons": run_json["health"].get("reasons") or []}
-        refusal = generator_refusal(generator_health["verdict"], generator_health["reasons"], timing_claim)
-        if refusal:
-            raise AssertionError(refusal)
-        calls = [json.loads(line) for line in (ledger / "calls.ndjson").read_text().splitlines()]
-        if not timed:
-            expected = agents * turns * PROFILES[profile].calls_per_turn
-            if run_json["calls"] != expected:
-                raise AssertionError(f"{run_json['calls']} model calls, expected {expected}")
-        used = {tid: after_threads[tid] - before["threads"].get(tid, 0.0) for tid in after_threads}
-        tid, loop_cpu = loop_thread(used)
-        run = {"engine": engine, "profile": profile, "agents": agents, "turns": turns, "rui": str(rui),
-               "calls": run_json["calls"], "elapsed_s": elapsed, "loop_cpu_s": loop_cpu,
-               "host_cpu_s": sum(used.values()), "loop_tid_rank": sorted(after_threads, key=int).index(tid),
-               "request_kb_p50": round(statistics.median(c["request_bytes"] for c in calls) / 1024, 1),
-               "request_kb_max": round(max(c["request_bytes"] for c in calls) / 1024, 1),
-               "host_private_dirty_kib": memory.finish(), "generator": run_json["health"]["measured"],
-               "generator_health": generator_health}
-        if timed:
-            run['turns'] = None
-            run['window'] = mixed_workload.reduce(run_json, calls)
-            run['drain_s'] = round((drained["at_ns"] - begun["end_ns"]) / NS, 3)
-        if timed and not mysql:
-            serving.close()
-            check_store(sqlite_rows(store / "rui.sqlite3", outcomes_sql()), calls)
-        if mysql:
-            run["server"] = server_delta(before["server"], mysql.totals())
-            run["top_statements"] = mysql.top()
-            workload = digests_delta(before["digests"], mysql.digests())
-            if timed:
-                run['workload_digests'] = sorted(workload, key=lambda d: -d['elapsed_ms'])[:30]
-            run["off_list"] = off_list(workload)
-            run["commits"] = mysql.commit_seq() - before["commit_seq"]
-            run["commit_digests"] = commits(workload)
-            run["plumbing"] = plumbing(workload)
-            if mysql_metrics_dir is not None:
-                cost = mysql_cost.wire_delta(before["wire"], wire_after, run["calls"], run["commits"])
-                cost.update(mysql_cost.delta(before["stages"], mysql_cost.snapshot(mysql)))
-                cost["commit_ms"] = mysql.commit_ms() - before["commit_ms"]
-                if cost["commit_ms"] <= 0 or sum(v for k, v in cost.items() if k.startswith("stage_")) <= 0:
-                    raise ValueError("Missing MySQL stage or commit timers")
-                run["mysql_cost"] = cost
+        with serving_host(host, root):
+            stopped = threading.Event()
+            memory = start_worker(measure_memory, lambda: smaps_rollup(host.pid, "Private_Dirty"), stopped.wait)
+            try:
+                configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
                 if timed:
-                    if len(samples) != 2:
-                        raise ValueError('Steady window samples missing')
-                    run['window_cost'] = mysql_cost.window_intervals(*samples, run['window']['calls'])
+                    (root / '.git').mkdir()
+                    configuration['tools'] = ['bash', 'skill', 'read_transcript']
+                    demo = root / '.agents/skills/demo'
+                    demo.mkdir(parents=True)
+                    (demo / 'SKILL.md').write_text('---\nname: demo\ndescription: Demo\n---\nSynthetic check\n')
+                identity = ready["store"] if isinstance(ready["store"], str) else str(Path(ready["store"]).resolve())
+
+                def baseline():
+                    base = {}
+                    if mysql_metrics_dir is not None:
+                        if os.sched_getaffinity(host.pid) != host_cpus:
+                            raise ValueError("Host CPU affinity does not match requested allocation")
+                        base["stages"] = mysql_cost.snapshot(mysql)
+                        base["commit_ms"] = mysql.commit_ms()
+                    base["commit_seq"] = mysql.commit_seq() if mysql else None
+                    base["threads"] = thread_cpu_s(host.pid)
+                    base["server"] = mysql.totals() if mysql else None
+                    base["digests"] = mysql.digests() if mysql else None
+                    if mysql_metrics_dir is not None:
+                        base["wire"] = mysql_cost.read_wire(mysql_metrics_dir, host.pid)
+                    return base
+
+                if not timed:
+                    before = baseline()
+                    started = time.monotonic()
+                send({"type": "attach", "users": {"socket": str(ready["socket"]), "store": identity,
+                                                  "wire_version": host_process.WIRE_VERSION, "configuration": configuration}})
+                receive("prepared")
+                if timed:
+                    before = baseline()
+                    started = time.monotonic()
+                send({"type": "go"})
+                begun = receive("started")
+                if timed and mysql_metrics_dir is not None:
+                    def snapshot():
+                        return {'at': time.monotonic(), 'wire': mysql_cost.read_wire(mysql_metrics_dir, host.pid),
+                                'stages': mysql_cost.snapshot(mysql), 'wait_ms': mysql.totals()['wait_ms']}
+
+                    drained, samples = sample_window(begun, snapshot, receive)
+                else:
+                    drained = receive("drained")
+                quiet(host.pid)
+                elapsed = time.monotonic() - started
+                if mysql_metrics_dir is not None:
+                    wire_after = mysql_cost.read_wire(mysql_metrics_dir, host.pid)
+                after_threads = thread_cpu_s(host.pid)
+                send({"type": "seal"})
+                finished = receive("finished")
+                generator.stdin.close()
+                generator.wait(120)
+                run_json = json.loads((ledger / "run.json").read_text())
+                generator_health = {"verdict": finished["health"], "reasons": run_json["health"].get("reasons") or []}
+                refusal = generator_refusal(generator_health["verdict"], generator_health["reasons"], timing_claim)
+                if refusal:
+                    raise AssertionError(refusal)
+                calls = [json.loads(line) for line in (ledger / "calls.ndjson").read_text().splitlines()]
+                if not timed:
+                    expected = agents * turns * PROFILES[profile].calls_per_turn
+                    if run_json["calls"] != expected:
+                        raise AssertionError(f"{run_json['calls']} model calls, expected {expected}")
+                used = {tid: after_threads[tid] - before["threads"].get(tid, 0.0) for tid in after_threads}
+                tid, loop_cpu = loop_thread(used)
+                run = {"engine": engine, "profile": profile, "agents": agents, "turns": turns, "rui": str(rui),
+                       "calls": run_json["calls"], "elapsed_s": elapsed, "loop_cpu_s": loop_cpu,
+                       "host_cpu_s": sum(used.values()), "loop_tid_rank": sorted(after_threads, key=int).index(tid),
+                       "request_kb_p50": round(statistics.median(c["request_bytes"] for c in calls) / 1024, 1),
+                       "request_kb_max": round(max(c["request_bytes"] for c in calls) / 1024, 1),
+                       "generator": run_json["health"]["measured"],
+                       "generator_health": generator_health}
+            except BaseException:
+                stopped.set()
+                host_process.dispose_all(memory)
+                raise
+            stopped.set()
+            run["host_private_dirty_kib"] = memory()
             if timed:
-                check_store(mysql.sql(outcomes_sql(f"{mysql.database}.")), calls)
-            if trace:
-                rows = mysql.sql(f"SELECT request_id,operation_id FROM {mysql.database}.model_call")
-                operations = {rid: int(op) for rid, op in (row.split('\t') for row in rows.splitlines())}
-                serving.close()
-                run['bash_timing'] = bash_timing.checked(host.rui_observations.records,
-                                                         mixed_workload.trace_view(run_json, calls), operations,
-                                                         require_group=True)
+                run['turns'] = None
+                run['window'] = mixed_workload.reduce(run_json, calls)
+                run['drain_s'] = round((drained["at_ns"] - begun["end_ns"]) / NS, 3)
+            if mysql:
+                run["server"] = server_delta(before["server"], mysql.totals())
+                run["top_statements"] = mysql.top()
+                workload = digests_delta(before["digests"], mysql.digests())
+                if timed:
+                    run['workload_digests'] = sorted(workload, key=lambda d: -d['elapsed_ms'])[:30]
+                run["off_list"] = off_list(workload)
+                run["commits"] = mysql.commit_seq() - before["commit_seq"]
+                run["commit_digests"] = commits(workload)
+                run["plumbing"] = plumbing(workload)
+                if mysql_metrics_dir is not None:
+                    cost = mysql_cost.wire_delta(before["wire"], wire_after, run["calls"], run["commits"])
+                    cost.update(mysql_cost.delta(before["stages"], mysql_cost.snapshot(mysql)))
+                    cost["commit_ms"] = mysql.commit_ms() - before["commit_ms"]
+                    if cost["commit_ms"] <= 0 or sum(v for k, v in cost.items() if k.startswith("stage_")) <= 0:
+                        raise ValueError("Missing MySQL stage or commit timers")
+                    run["mysql_cost"] = cost
+                    if timed:
+                        run['window_cost'] = mysql_cost.window_intervals(*samples, run['window']['calls'])
+                if timed:
+                    check_store(mysql.sql(outcomes_sql(f"{mysql.database}.")), calls)
+                if trace:
+                    rows = mysql.sql(f"SELECT request_id,operation_id FROM {mysql.database}.model_call")
+                    operations = {rid: int(op) for rid, op in (row.split('\t') for row in rows.splitlines())}
+        if timed and not mysql:
+            check_store(sqlite_rows(store / "rui.sqlite3", outcomes_sql()), calls)
+        if trace:
+            run['bash_timing'] = bash_timing.checked(host.rui_observations.records,
+                                                     mixed_workload.trace_view(run_json, calls), operations,
+                                                     require_group=True)
         return run
+    finally:
+        host_process.dispose_all(*reversed(cleanup))
 
 
 def main(argv=None):

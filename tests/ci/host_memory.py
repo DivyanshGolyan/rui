@@ -347,7 +347,8 @@ def history_runs(binary, mode="early"):
 
 
 def reason(error):
-    text = " ".join(str(error).split()) or type(error).__name__
+    details = [str(error).strip() or type(error).__name__, *getattr(error, "__notes__", ())]
+    text = " ".join(". ".join(details).split())
     return text if len(text) <= 300 else text[:297] + "..."
 
 

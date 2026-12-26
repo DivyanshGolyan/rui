@@ -1,9 +1,11 @@
+import errno
 import os
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -193,10 +195,31 @@ class TargetListTest(unittest.TestCase):
 
 
 class HostMemoryTest(unittest.TestCase):
-    def test_memory_summary_takes_the_peak_and_the_last_sample(self):
-        self.assertEqual(loop_cost.memory_summary([3000, 5000, 4000]), {"peak": 5000, "end": 4000})
-        with self.assertRaisesRegex(ValueError, "Host exited before the first read"):
-            loop_cost.memory_summary([])
+    def series(self, *readings):
+        observations = iter(readings)
+        ticks = iter([False] * (len(readings) - 1) + [True])
+
+        def read():
+            value = next(observations)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        return loop_cost.measure_memory(read, lambda interval: next(ticks))
+
+    def test_memory_includes_every_interval_and_a_distinct_final_read(self):
+        self.assertEqual(self.series(3000, 5000, 4000), {"peak": 5000, "end": 4000})
+        self.assertEqual(self.series(3000, 6000), {"peak": 6000, "end": 6000})
+        self.assertEqual(self.series(7000), {"peak": 7000, "end": 7000})
+
+    def test_missing_required_read_invalidates_the_entire_peak_with_its_cause(self):
+        failure = PermissionError("smaps denied")
+        for readings in ((failure, 6000), (6000, failure, 7000), (6000, failure),
+                         (6000, failure, ValueError("no metric")), (ValueError("no metric"),)):
+            with self.subTest(readings=readings):
+                with self.assertRaises(ValueError) as failed:
+                    self.series(*readings)
+                self.assertIs(failed.exception.__cause__, next(r for r in readings if isinstance(r, Exception)))
 
     def test_per_call_carries_the_peak_only_when_the_run_measured_it(self):
         self.assertEqual(loop_cost.per_call(run(host_private_dirty_kib={"peak": 10000, "end": 9000}))["host_private_dirty_peak_kib"],
@@ -219,11 +242,98 @@ class HostMemoryTest(unittest.TestCase):
 
     @unittest.skipUnless(os.path.exists("/proc/self/smaps_rollup"), "needs procfs smaps_rollup")
     def test_sampler_reads_a_live_host_and_fails_a_gone_one(self):
-        self.assertGreater(loop_cost.MemorySampler(os.getpid()).start().finish()["peak"], 0)
+        def measure(pid):
+            return loop_cost.measure_memory(lambda: loop_cost.smaps_rollup(pid, "Private_Dirty"), lambda _: True)
+
+        self.assertGreater(measure(os.getpid())["peak"], 0)
         gone = subprocess.Popen([sys.executable, "-c", "pass"])
         gone.wait()
-        with self.assertRaises(ValueError):
-            loop_cost.MemorySampler(gone.pid).start().finish()
+        with self.assertRaises(ValueError) as failed:
+            measure(gone.pid)
+        self.assertIsInstance(failed.exception.__cause__, FileNotFoundError)
+
+
+class MeasurementWorkersTest(unittest.TestCase):
+    def test_steady_window_requires_both_snapshots_and_keeps_the_failed_read(self):
+        begun = {"begin_ns": 0, "end_ns": 0}
+        for failed in (None, "begin", "end"):
+            with self.subTest(failed=failed):
+                points = iter(("begin", "end"))
+
+                def snapshot():
+                    point = next(points)
+                    if point == failed:
+                        raise OSError(f"{point} snapshot failed")
+                    return point
+
+                if failed:
+                    with self.assertRaisesRegex(OSError, f"{failed} snapshot failed"):
+                        loop_cost.sample_window(begun, snapshot, str)
+                else:
+                    drained, samples = loop_cost.sample_window(begun, snapshot, str)
+                    self.assertEqual((drained, tuple(samples)), ("drained", ("begin", "end")))
+
+    def test_generator_failure_waits_for_inflight_snapshot_and_keeps_both_errors(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def snapshot():
+            entered.set()
+            self.assertTrue(release.wait(5))
+            raise OSError("snapshot failed")
+
+        def receive(message):
+            self.assertTrue(entered.wait(5))
+            release.set()
+            raise AssertionError("generator departed")
+
+        with self.assertRaisesRegex(AssertionError, "generator departed") as failure:
+            loop_cost.sample_window({"begin_ns": 0, "end_ns": 0}, snapshot, receive)
+        self.assertIn("snapshot failed", str(failure.exception.__notes__))
+
+    def test_cancellation_after_the_first_snapshot_skips_the_pending_second_one(self):
+        started = threading.Event()
+        readings = []
+
+        def snapshot():
+            readings.append(threading.current_thread())
+            started.set()
+
+        def receive(message):
+            self.assertTrue(started.wait(5))
+            raise KeyboardInterrupt()
+
+        begun = {"begin_ns": 0, "end_ns": time.monotonic_ns() + 60 * loop_cost.NS}
+        with self.assertRaises(KeyboardInterrupt):
+            loop_cost.sample_window(begun, snapshot, receive)
+        self.assertEqual(len(readings), 1)
+        self.assertFalse(readings[0].is_alive())
+
+    def output(self, size):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        child = subprocess.Popen([sys.executable, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {size}); "
+                                  "sys.stderr.buffer.write(b'tail')"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.enterContext(child)
+        self.addCleanup(child.kill)
+        return root, child
+
+    def test_host_output_reaches_both_files_before_return(self):
+        root, child = self.output(1024 * 1024)
+        with loop_cost.serving_host(child, root):
+            self.assertEqual(child.wait(timeout=5), 0)
+        self.assertEqual((root / "host.stdout").read_bytes(), b"x" * (1024 * 1024))
+        self.assertEqual((root / "host.stderr").read_bytes(), b"tail")
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "needs /dev/full")
+    def test_a_failed_sink_still_drains_the_host_and_reports_write_or_close_failure(self):
+        for size in (1, 1024 * 1024):
+            with self.subTest(size=size):
+                root, child = self.output(size)
+                (root / "host.stdout").symlink_to("/dev/full")
+                with self.assertRaises(OSError) as failed:
+                    with loop_cost.serving_host(child, root):
+                        self.assertEqual(child.wait(timeout=5), 0)
+                self.assertEqual(failed.exception.errno, errno.ENOSPC)
+                self.assertEqual((root / "host.stderr").read_bytes(), b"tail")
 
 
 class LoadgenTest(unittest.TestCase):
@@ -344,6 +454,15 @@ signal.pause()
         detail = str(getattr(failed.exception, "__notes__", ()))
         self.assertIn("host.stdout", detail)
         self.assertIn("host.stderr", detail)
+
+    def test_database_disposal_preserves_the_measurement_error(self):
+        class FailedDrop(FailingMysql):
+            def drop(self):
+                raise OSError("database cleanup failed")
+
+        failure = self.measure("/usr/bin/false", FailedDrop())
+        self.assertEqual(str(failure), "database refused")
+        self.assertIn("database cleanup failed", str(failure.__notes__))
 
     def test_mysql_runs_reclaim_scratch_after_host_failure(self):
         root = Path(self.stub).parent
