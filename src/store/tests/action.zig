@@ -1111,6 +1111,8 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                 return;
             }
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});
+            var input: action_domain.ActionExecutionInput = undefined;
+            if (runner == .bash) try std.testing.expect(try storage.admitNextBash(capacity, 1234, .{}, &input) == null);
             const selected = (try storage.nextCoreWork(capacity)).?.unavailable_arguments;
             try std.testing.expectEqual(action, selected.action_id);
             try std.testing.expectEqual(runner, selected.runner);
@@ -1597,6 +1599,36 @@ const NativePromotion = struct {
         try std.testing.expectEqual(expected, page.work.work.first_action);
     }
 };
+
+test "a Bash call with deleted arguments does not hold back the calls on other lanes" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var gone: u64 = 0;
+            for (0..6) |i| {
+                var name: [32]u8 = undefined;
+                var text: [96]u8 = undefined;
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, try std.fmt.bufPrint(&name, "lane-{d}", .{i}), "bypass");
+                const action = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), try std.fmt.bufPrint(&text, "{{\"description\":\"Call {d}\",\"cmd\":\"true {d}\"}}", .{ i, i }));
+                if (i == 0) gone = action;
+            }
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT i.arguments_content_id FROM action_operation a " ++
+                "JOIN model_output_item i ON i.operation_id=a.parent_operation_id AND i.call_ordinal IS NOT NULL WHERE a.action_id=?1)", .{gone});
+            const capacity: action_domain.Capacity = .fromFree(6, true);
+            for (0..5) |_| {
+                var input: action_domain.ActionExecutionInput = undefined;
+                const admitted = (try storage.admitNextBash(capacity, 30_000, .{}, &input)).?;
+                try std.testing.expect(admitted.permit.binding.action_id != gone);
+            }
+            try std.testing.expectEqual(gone, (try storage.nextCoreWork(capacity)).?.unavailable_arguments.action_id);
+        }
+    }.run);
+}
 
 test "a damaged Bash call is left out and every other call is launched and watched, before or after it" {
     try store_testing.forEachEngine(struct {
@@ -4524,9 +4556,9 @@ test "a core call that is gone or cannot be read gives way at once, and another 
             if (rebuild) lane.ready.distrust();
             _ = try storage.dispatchWork(false, capacity);
             try std.testing.expect(try storage.nextCoreWork(capacity) == null);
-            try std.testing.expect(!lane.eligible(.core) and lane.eligible(.bash));
             try std.testing.expectEqual(damage.ptr == unreadable.ptr, lane.ready.leftOut().contains(id));
-            _ = try storage.dispatchWork(false, capacity);
+            const work = try storage.dispatchWork(false, capacity);
+            try std.testing.expect(!work.core and work.bash);
             const next = (try storage.admitNextActionAttempt(capacity, 30_000, .{})).?;
             try std.testing.expectEqualStrings(healthy.slice(), &next.permit.binding.session);
             try std.testing.expect(!storage.isFenced());

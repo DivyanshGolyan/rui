@@ -9278,7 +9278,7 @@ fn runCoreCall(run: *Run) !void {
         unit.detach();
     }
     try LaunchHost.survey(unit);
-    if (!unit.lane.ready.coreWorkReady()) return error.MissingCoreCall;
+    if (unit.lane.ready.actionsReady(.core) == 0) return error.MissingCoreCall;
     try std.testing.expect(try unit.submit(.{ .pick_core = .fromFree(1, true) }));
     while (!unit.idle() or unit.lane.ready.parked != null) {
         if (!unit.idle()) {

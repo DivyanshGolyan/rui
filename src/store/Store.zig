@@ -228,7 +228,7 @@ pub const Store = struct {
         }
         if (next.pacing == owned.pauses.pacing) return;
         const serial = self.lanes().len == 1;
-        if (serial) self.queue().hold();
+        if (serial and !self.queue().holdOffline(self.bind())) self.queue().hold();
         defer if (serial) self.queue().release();
         owned.pauses = next;
     }
@@ -921,7 +921,7 @@ pub const Store = struct {
     };
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        self.queue().hold();
+        if (!self.queue().holdOffline(self.bind())) return error.StoreFenced;
         const asked = requestAllHeld(self.bind(), .settle);
         self.queue().release();
         return waitAsked(self, &asked);
@@ -2035,10 +2035,9 @@ pub const Store = struct {
         }
     };
 
-    pub const TurnRequest = enum { message, open_turn_message, tool_continuation, bash, core, action, retry };
     pub const TurnOrder = struct { lanes: [store_slice.max_count]u8 = undefined, len: u8 = 0 };
 
-    pub fn turnLane(self: *Store, request: TurnRequest) *Lane {
+    pub fn turnLane(self: *Store, request: model_admission_domain.ModelAdmissionKind) *Lane {
         const owned_lanes = self.lanes();
         if (owned_lanes.len == 1) return self.bind();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
@@ -2048,13 +2047,11 @@ pub const Store = struct {
         return &owned_lanes[index];
     }
 
-    pub fn turnOrder(self: *Store, request: TurnRequest) TurnOrder {
-        const owned_lanes = self.lanes();
+    pub fn turnOrder(self: *Store) TurnOrder {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        var has_work: [store_slice.max_count]bool = undefined;
-        for (owned_lanes, has_work[0..owned_lanes.len]) |*other, *work| work.* = !other.currentForTesting() or other.eligible(request);
+        const every: [store_slice.max_count]bool = @splat(true);
         var order: TurnOrder = .{};
-        const indices = owned.turns.order(has_work[0..owned_lanes.len], &order.lanes);
+        const indices = owned.turns.order(every[0..self.lanes().len], &order.lanes);
         order.len = @intCast(indices.len);
         return order;
     }
@@ -2173,7 +2170,7 @@ pub const Store = struct {
     }
 
     pub fn independentHome(self: *Store, session: *const change_ring.Id) bool {
-        return self.bindTo(session).unit != null;
+        return self.bindTo(session).served();
     }
 
     pub fn withActionDispatchHandoff(
@@ -4377,7 +4374,7 @@ pub const Lane = struct {
     }
 
     fn served(lane: *Lane) bool {
-        if (@import("builtin").is_test) _ = yieldedForTesting(lane);
+        if (@import("builtin").is_test and yieldedForTesting(lane)) return false;
         return lane.unit != null;
     }
 
@@ -4649,15 +4646,10 @@ pub const Lane = struct {
         return lane.host.lossOf().redo.stateFor(RecoveryGate.bit(lane.index)) == .recovering;
     }
 
-    pub fn eligible(lane: *Lane, request: Store.TurnRequest) bool {
+    pub fn eligible(lane: *Lane, request: model_admission_domain.ModelAdmissionKind) bool {
         if (!lane.ready.trusted() or !lane.current()) return true;
         var one: [1]ready_set.Pick = undefined;
-        return switch (request) {
-            inline .message, .open_turn_message, .tool_continuation => |kind| lane.ready.oldestModels(lane.admissionGate(), @field(model_admission_domain.ModelAdmissionKind, @tagName(kind)), &one).len != 0,
-            .bash => lane.ready.actionsReady(.bash) != 0,
-            .core => lane.ready.coreWorkReady(),
-            .action, .retry => true,
-        };
+        return lane.ready.oldestModels(lane.admissionGate(), request, &one).len != 0;
     }
 
     pub fn requestStarting(lane: *Lane, start: ?historical_domain.RequestStart) ?model_admission_domain.AdmitModel.Starting {
@@ -6308,22 +6300,6 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
     }
 }
 
-const TurnWant = struct {
-    message: bool,
-    bash: bool,
-    core: bool,
-    action: bool,
-    retry: bool,
-
-    fn expect(want: TurnWant, lane: *Lane) !void {
-        try std.testing.expectEqual(want.message, lane.eligible(.message));
-        try std.testing.expectEqual(want.bash, lane.eligible(.bash));
-        try std.testing.expectEqual(want.core, lane.eligible(.core));
-        try std.testing.expectEqual(want.action, lane.eligible(.action));
-        try std.testing.expectEqual(want.retry, lane.eligible(.retry));
-    }
-};
-
 fn turnRow(kind: ?ready_set.Lane) ready_set.Readiness {
     var actions: std.enums.EnumArray(ready_set.Lane, ?ready_set.Action) = .initFill(null);
     if (kind) |lane| actions.set(lane, .{ .key = 1, .gone = false });
@@ -6358,27 +6334,23 @@ test "L1 S7f a command lookup goes to the lane that homes its creation: the key 
     try std.testing.expect(routes_differ);
 }
 
-test "L1 W2a eligible answers each request from a trusted and current lane's ready set" {
+test "L1 W2a eligible answers from a trusted and current lane's ready set" {
     var storage: Store = undefined;
     try storage.initKindForTesting(std.testing.io, .sqlite);
     defer storage.deinitKindForTesting();
     storage.servedSet().* = provider_route.builtIns(.endpoint);
     const lane = storage.bind();
     const session: change_ring.Id = "w2aone".*;
-    const cases = [_]struct { row: ?ready_set.Readiness, want: TurnWant }{
-        .{ .row = null, .want = .{ .message = false, .bash = false, .core = false, .action = true, .retry = true } },
-        .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .message = true, .bash = false, .core = false, .action = true, .retry = true } },
-        .{ .row = turnRow(.bash), .want = .{ .message = false, .bash = true, .core = false, .action = true, .retry = true } },
-        .{ .row = turnRow(.core), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = turnRow(.local), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = turnRow(.mcp), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = .{ .provider = 0, .declined = 1 }, .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
+    const cases = [_]struct { row: ?ready_set.Readiness, message: bool }{
+        .{ .row = null, .message = false },
+        .{ .row = .{ .provider = 0, .message = 1 }, .message = true },
+        .{ .row = turnRow(.bash), .message = false },
     };
     for (cases) |case| {
         lane.ready.through = lane.recorded;
         defer lane.ready.deinit();
         if (case.row) |row| try lane.ready.set.apply(std.testing.allocator, session, row);
-        try case.want.expect(lane);
+        try std.testing.expectEqual(case.message, lane.eligible(.message));
     }
 }
 
@@ -6389,15 +6361,14 @@ test "L1 W2a an untrusted or stale lane is eligible for every request" {
     const lane = storage.bind();
     defer lane.ready.deinit();
     const session: change_ring.Id = "w2atwo".*;
-    const all: TurnWant = .{ .message = true, .bash = true, .core = true, .action = true, .retry = true };
     try lane.ready.set.apply(std.testing.allocator, session, turnRow(.bash));
-    try all.expect(lane);
+    for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |kind| try std.testing.expect(lane.eligible(kind));
     lane.ready.through = lane.recorded;
     lane.ready.held = true;
-    try all.expect(lane);
+    for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |kind| try std.testing.expect(lane.eligible(kind));
     lane.ready.held = false;
     lane.ready.through = lane.recorded + 1;
-    try all.expect(lane);
+    for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |kind| try std.testing.expect(lane.eligible(kind));
 }
 
 test "L1 W2a at one lane turnLane is always the bound lane whatever the ready sets hold" {
@@ -6411,7 +6382,7 @@ test "L1 W2a at one lane turnLane is always the bound lane whatever the ready se
         lane.ready.through = lane.recorded;
         defer lane.ready.deinit();
         if (row) |ready| try lane.ready.set.apply(std.testing.allocator, session, ready);
-        for (std.enums.values(Store.TurnRequest)) |request| {
+        for (std.enums.values(model_admission_domain.ModelAdmissionKind)) |request| {
             try std.testing.expectEqual(lane, storage.turnLane(request));
             storage.turnServed(lane);
         }

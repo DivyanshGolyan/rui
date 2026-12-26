@@ -322,7 +322,7 @@ const Driver = struct {
         const seats = try allocator.alloc(Seat, storage.lanes().len);
         errdefer allocator.free(seats);
         var taken: usize = 0;
-        errdefer for (seats[0..taken]) |*seat| leave(seat);
+        errdefer leaveFirstLaneLast(seats[0..taken]);
         for (seats, storage.lanes()) |*seat, *lane| {
             seat.unit.init(lane);
             seat.wake = try DispatchWake.init();
@@ -343,8 +343,13 @@ const Driver = struct {
         seat.wake.deinit();
     }
 
+    fn leaveFirstLaneLast(seats: []Seat) void {
+        var left = seats.len;
+        while (left != 0) : (left -= 1) leave(&seats[left - 1]);
+    }
+
     fn close(d: Driver) void {
-        for (d.seats) |*seat| leave(seat);
+        leaveFirstLaneLast(d.seats);
         d.allocator.free(d.seats);
         driving = false;
         serial.unlock(d.storage.io);
@@ -388,11 +393,7 @@ pub fn nextAction(allocator: std.mem.Allocator, storage: *Store, comptime runner
 fn nextPicked(allocator: std.mem.Allocator, storage: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?(if (runner == .core) action_domain.CoreWork else action_domain.ReadyAction) {
     const driver = try Driver.open(allocator, storage);
     defer driver.close();
-    const order = storage.turnOrder(switch (runner) {
-        .core => .core,
-        .bash => .bash,
-        else => .action,
-    });
+    const order = storage.turnOrder();
     for (order.lanes[0..order.len]) |index| {
         const lane = &storage.lanes()[index];
         while (true) {
@@ -448,9 +449,7 @@ pub fn admitModels(allocator: std.mem.Allocator, storage: *Store, kind: admissio
         .idle => {
             const width = @min(out.len, Store.AdmissionUnit.limit);
             try driver.survey(false, .fromFree(width, true));
-            const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else storage.turnLane(switch (kind) {
-                inline else => |tag| @field(Store.TurnRequest, @tagName(tag)),
-            });
+            const lane = if (preparation.pending()) storage.bindTo(&preparation.owner()) else storage.turnLane(kind);
             var fallback = false;
             const count = admitted: {
                 const done = (try driver.run(lane, .{ .admit = .{ .kind = kind, .preparation = preparation, .width = width, .first = start, .faults = faults } })).?.admission;
@@ -525,16 +524,17 @@ pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, act
 pub fn admitNextBash(allocator: std.mem.Allocator, storage: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *action_domain.ActionExecutionInput) !?action_domain.ActionAttemptAdmission {
     const driver = try Driver.open(allocator, storage);
     defer driver.close();
-    while (true) {
-        try driver.survey(false, capacity);
-        const lane = storage.turnLane(.bash);
-        const admitted = admitted: {
-            const done = try driver.run(lane, .{ .bash = .{ .reservation = .{ .out = out, .capacity = capacity, .timeout_ms = timeout_ms }, .faults = faults } }) orelse return null;
-            const saved = try done.bash orelse break :admitted null;
+    const order = storage.turnOrder();
+    for (order.lanes[0..order.len]) |index| {
+        const lane = &storage.lanes()[index];
+        while (true) {
+            try driver.survey(false, capacity);
+            const done = try driver.run(lane, .{ .bash = .{ .reservation = .{ .out = out, .capacity = capacity, .timeout_ms = timeout_ms }, .faults = faults } }) orelse break;
+            const saved = try done.bash orelse continue;
             lane.finishAttempt(.of(saved.permit.binding), null);
-            break :admitted saved;
-        } orelse continue;
-        storage.turnServed(lane);
-        return admitted;
+            storage.turnServed(lane);
+            return saved;
+        }
     }
+    return null;
 }
