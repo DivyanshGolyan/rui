@@ -1,5 +1,6 @@
 from pathlib import Path
 import contextlib
+import errno
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 
+import loop_cost
 from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, GATE_AGENTS, MIXED_BUDGET,
                          MIN_RAMP_RUNS, MIXED_ROW, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings,
                          SCENARIOS, WAITING_BUDGET, mcp_listing, raise_descriptor_limit, ramp_runs, reason, restored_process_state, summary,
@@ -131,6 +133,23 @@ class MixedVerdictTest(unittest.TestCase):
         self.assertIn("Host stderr flush failed", judged.line)
         failure.add_note("x" * 300)
         self.assertEqual(len(reason(failure)), 300)
+
+    def test_mixed_reason_names_both_failed_outputs_alongside_a_short_or_long_primary(self):
+        for size in (0, 350):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "host.stdout").mkdir()
+                (root / "host.stderr").mkdir()
+                with subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    with self.assertRaisesRegex(RuntimeError, "preparation failed") as failure:
+                        with loop_cost.serving_host(child, root):
+                            raise RuntimeError("load generator failed: preparation failed " + "x" * size)
+                detail = reason(failure.exception)
+                self.assertLessEqual(len(detail), 300)
+                self.assertIn("preparation failed", detail)
+                self.assertIn("host.stdout", detail)
+                self.assertIn("host.stderr", detail)
+                self.assertGreaterEqual(detail.count(os.strerror(errno.EISDIR)), 2)
 
     def test_ci_95_mixed_budget_verdict_over_its_whole_domain(self):
         good = runs(3000, 3000, 3000, 3000, 3000)

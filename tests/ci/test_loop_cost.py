@@ -463,7 +463,10 @@ class SetupFailureTest(unittest.TestCase):
         return refused[0]
 
     def test_generator_failure_keeps_both_output_errors_through_host_cleanup(self):
-        import host_memory
+        Path(self.stub).write_text(GENERATOR_STUB + """
+sys.stdin.readline()
+print(json.dumps({"type": "failed", "reason": "preparation failed"}), flush=True)
+""")
         host = Path(self.stub).parent / "host"
         host.write_text(f"#!{sys.executable}\n" + """
 import signal, sys
@@ -475,23 +478,15 @@ print('ready execution=enabled socket=fixture store=fixture', flush=True)
 signal.pause()
 """)
         host.chmod(0o755)
-        for extra in ("", "x" * 350):
-            with self.subTest(length=len(extra)), patch.object(sys, "argv", sys.argv):
-                Path(self.stub).write_text(GENERATOR_STUB + f"""
-sys.stdin.readline()
-print(json.dumps(dict(type="failed", reason="preparation failed {extra}")), flush=True)
-""")
-                with self.assertRaisesRegex(AssertionError, "preparation failed") as failed:
-                    loop_cost.measure(host, "sqlite", 1, 1, (None, None), profile="mixed", binary=self.stub)
-                detail = str(getattr(failed.exception, "__notes__", ()))
-                self.assertIn("host.stdout", detail)
-                self.assertIn("host.stderr", detail)
-                reason = host_memory.reason(failed.exception)
-                self.assertLessEqual(len(reason), 300)
-                self.assertIn("preparation failed", reason)
-                self.assertIn("host.stdout", reason)
-                self.assertIn("host.stderr", reason)
-                self.assertGreaterEqual(reason.count(os.strerror(errno.EISDIR)), 2)
+        original = sys.argv
+        try:
+            with self.assertRaisesRegex(AssertionError, "preparation failed") as failed:
+                loop_cost.measure(host, "sqlite", 1, 1, (None, None), profile="mixed", binary=self.stub)
+        finally:
+            sys.argv = original
+        detail = str(getattr(failed.exception, "__notes__", ()))
+        self.assertIn("host.stdout", detail)
+        self.assertIn("host.stderr", detail)
 
     def test_database_disposal_preserves_the_measurement_error(self):
         class FailedDrop(FailingMysql):
