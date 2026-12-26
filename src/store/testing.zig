@@ -837,12 +837,12 @@ const entry_totals_from = "FROM conversation_entry e JOIN content c ON c.content
 const background_totals_from = "FROM action_operation a JOIN content c ON c.content_id=a.background_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NOT NULL";
 const result_totals_from = "FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NULL AND a.acceptance_position IS NOT NULL";
 
-const first_parts_backfill = "UPDATE session_state SET first_parts_position=coalesce((SELECT min(p) FROM (" ++
+const first_parts_backfill = "UPDATE session_state SET first_parts_position=(SELECT min(p) FROM (" ++
     "SELECT e.session_position AS p FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=session_state.session_ref AND e.entry_kind=1 AND c.form<>0 " ++
-    "UNION ALL SELECT a.background_position " ++ background_totals_from ++ " AND c.form<>0 UNION ALL SELECT a.acceptance_position " ++ result_totals_from ++ " AND c.form<>0) parts),0)";
+    "UNION ALL SELECT a.background_position " ++ background_totals_from ++ " AND c.form<>0 UNION ALL SELECT a.acceptance_position " ++ result_totals_from ++ " AND c.form<>0) parts)";
 
-const base_operation_backfill = "UPDATE session_state SET context_base_operation=coalesce((SELECT min(m.operation_id) FROM model_call m WHERE m.session_ref=session_state.session_ref " ++
-    "AND m.admission_position=session_state.context_base_position AND m.purpose=1 AND m.resolution_code='compacted'),0) WHERE context_base_position<>0 AND context_base_operation=0";
+const base_operation_backfill = "UPDATE session_state SET context_base_operation=(SELECT min(m.operation_id) FROM model_call m WHERE m.session_ref=session_state.session_ref " ++
+    "AND m.admission_position=session_state.context_base_position AND m.purpose=1 AND m.resolution_code='compacted') WHERE context_base_position IS NOT NULL AND context_base_operation IS NULL";
 
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().lockedForTesting() or storage.isFenced()) return;
@@ -859,7 +859,7 @@ fn rederiveHeads(storage: *Store) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try rawExec(storage, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,detail) " ++
-        "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,?1 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)", .{session_state.detail.idle_text});
+        "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,NULL,NULL,?1 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)", .{session_state.detail.idle_text});
     const states = try tableRows(storage, arena, "session_state");
     const turns = try tableRows(storage, arena, "turn");
     const admissions = try tableRows(storage, arena, "admission");
@@ -925,7 +925,7 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
             if (stored != value) break false;
         } else true;
         if (same) continue;
-        try rawExec(storage, "UPDATE session_state SET open_turn_id=?1,open_operation_id=?2,turn_continues=?3,queue_first=NULLIF(?4,0) WHERE session_ref=?5", .{ want[0].?, want[1].?, want[2].?, want[3] orelse 0, ref });
+        try rawExec(storage, "UPDATE session_state SET open_turn_id=NULLIF(?1,0),open_operation_id=NULLIF(?2,0),turn_continues=?3,queue_first=NULLIF(?4,0) WHERE session_ref=?5", .{ want[0] orelse 0, want[1] orelse 0, want[2].?, want[3] orelse 0, ref });
     }
 }
 
@@ -985,7 +985,7 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3, comptime model: []const u8,
         "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1','" ++ model ++ "',1," ++
         "0," ++ tool_set ++ ",0,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
     try sqlite.exec(database, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_operation_id,detail) " ++
-        "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,'{\"v\":3}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
+        "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,NULL,NULL,'{\"v\":3}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
     try sqlite.exec(database, "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":3}' AND session_ref IN " ++
         "(SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)");
 }
@@ -1080,7 +1080,7 @@ pub const sqlite_only = struct {
             "SELECT ?1,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record WHERE owner='rui' AND name='watch_github'", .{name});
         try sqlite_only.exec(storage, "UPDATE tool_set_member SET tool_record_id=(SELECT tool_record_id FROM tool_record WHERE owner='rui' AND name=?1) WHERE tool_set_id=" ++ offered, .{name});
         try sqlite_only.exec(storage, "UPDATE tool_set SET digest=?1,detail=replace(detail,'watch_github',?2) WHERE tool_set_id=" ++ offered ++ " AND member_count=1", .{ Blob{ .bytes = &selection.final() }, name });
-        try sqlite_only.exec(storage, "UPDATE session_state SET offer_key=0", .{});
+        try sqlite_only.exec(storage, "UPDATE session_state SET offer_key=NULL", .{});
 
         const digest = protocol.contentDigest(name);
         const Certificate = @import("../activity_read.zig").FieldCertificate;

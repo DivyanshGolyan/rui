@@ -42,7 +42,7 @@ pub const Positions = struct {
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
     closing_turn: ?u64 = null,
-    context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
+    context: ?struct { text: []const u8, base_position: ?u64, new_base: ?u64 } = null,
     offer: ?struct { key: u64, set: u64 } = null,
     history: history_totals.Totals = .{},
 
@@ -114,11 +114,11 @@ pub const Positions = struct {
         self.history.entry_parts += weight.parts;
     }
 
-    pub fn writeContext(self: *Positions, text: []const u8, base_position: u64, new_base: u64) void {
+    pub fn writeContext(self: *Positions, text: []const u8, base_position: ?u64, new_base: ?u64) void {
         self.context = .{ .text = text, .base_position = base_position, .new_base = new_base };
     }
 
-    pub fn writeOffer(self: *Positions, stored_key: u64, stored_set: u64, key: u64, set: u64) void {
+    pub fn writeOffer(self: *Positions, stored_key: ?u64, stored_set: ?u64, key: u64, set: u64) void {
         if (key != stored_key or set != stored_set) self.offer = .{ .key = key, .set = set };
     }
 
@@ -147,10 +147,10 @@ pub const HeadChange = struct {
         previous: u64,
         following_position: u64,
         state_detail: rsql.RowText(session_state.detail.max_bytes),
-        turn_id: u64,
-        call_id: u64,
+        turn_id: ?u64,
+        call_id: ?u64,
         continues: u64,
-        queued: u64,
+        queued: ?u64,
         entry_bytes: u64,
         entry_parts: u64,
         item_bytes: u64,
@@ -159,8 +159,8 @@ pub const HeadChange = struct {
     };
     const Admission = struct {
         writes_offer: bool,
-        offer_key: u64,
-        offer_set: u64,
+        offer_key: ?u64,
+        offer_set: ?u64,
     };
     const AdmissionRow = blk: {
         const base = @typeInfo(Base).@"struct";
@@ -183,10 +183,10 @@ pub const HeadChange = struct {
     fn SetHead(comptime Row: type, comptime extra: []const u8) type {
         return rsql.Write(.{
             .sql = "UPDATE session_state SET next_position=r.following_position,detail=r.state_detail," ++
-                "open_turn_id=r.turn_id,open_operation_id=r.call_id,turn_continues=r.continues,queue_first=nullif(r.queued,0)," ++
+                "open_turn_id=r.turn_id,open_operation_id=r.call_id,turn_continues=r.continues,queue_first=r.queued," ++
                 "history_entry_bytes=history_entry_bytes+r.entry_bytes,history_entry_parts=history_entry_parts+r.entry_parts,history_item_bytes=history_item_bytes+r.item_bytes," ++
                 "history_result_bytes=history_result_bytes+r.result_bytes,history_result_parts=history_result_parts+r.result_parts," ++
-                "first_parts_position=CASE WHEN first_parts_position=0 AND r.entry_parts+r.result_parts<>0 THEN r.previous ELSE first_parts_position END" ++
+                "first_parts_position=CASE WHEN first_parts_position IS NULL AND r.entry_parts+r.result_parts<>0 THEN r.previous ELSE first_parts_position END" ++
                 extra ++ " " ++
                 "FROM @rows(?1) r WHERE session_state.session_ref=r.session AND session_state.next_position=r.previous",
             .Args = rsql.RowList(Row),
@@ -246,17 +246,17 @@ pub const HeadChange = struct {
             .expected = expected,
             .writes_context = projection != null,
             .context = if (projection) |context| context.text else "",
-            .context_base_position = if (projection) |context| context.base_position else 0,
+            .context_base_position = if (projection) |context| context.base_position else null,
             .queue_first = open.queue_first,
             .entry_bytes = self.history.entry,
             .entry_parts = self.history.entry_parts,
             .item_bytes = self.history.item,
             .result_bytes = self.history.result,
             .result_parts = self.history.result_parts,
-            .new_base = if (projection) |context| context.new_base else 0,
+            .new_base = if (projection) |context| context.new_base else null,
             .writes_offer = self.offer != null,
-            .offer_key = if (self.offer) |offer| offer.key else 0,
-            .offer_set = if (self.offer) |offer| offer.set else 0,
+            .offer_key = if (self.offer) |offer| offer.key else null,
+            .offer_set = if (self.offer) |offer| offer.set else null,
         };
     }
 
@@ -279,7 +279,7 @@ pub const HeadChange = struct {
             .turn_id = values.turn_id,
             .call_id = values.call_id,
             .continues = @intFromBool(values.continues),
-            .queued = values.queue_first orelse 0,
+            .queued = values.queue_first,
             .entry_bytes = values.entry_bytes,
             .entry_parts = values.entry_parts,
             .item_bytes = values.item_bytes,
@@ -302,32 +302,32 @@ const record_state = rsql.Write(.{
         "context=CASE WHEN ?9 THEN ?10 ELSE context END,context_base_position=CASE WHEN ?9 THEN ?11 ELSE context_base_position END," ++
         "history_entry_bytes=history_entry_bytes+?12,history_entry_parts=history_entry_parts+?13,history_item_bytes=history_item_bytes+?14," ++
         "history_result_bytes=history_result_bytes+?15,history_result_parts=history_result_parts+?16,queue_first=CASE WHEN ?5 THEN ?17 ELSE queue_first END," ++
-        "first_parts_position=CASE WHEN first_parts_position=0 AND ?13+?16<>0 THEN ?7 ELSE first_parts_position END," ++
-        "context_base_operation=CASE WHEN ?18<>0 THEN ?18 ELSE context_base_operation END," ++
+        "first_parts_position=CASE WHEN first_parts_position IS NULL AND ?13+?16<>0 THEN ?7 ELSE first_parts_position END," ++
+        "context_base_operation=coalesce(?18,context_base_operation)," ++
         "offer_key=CASE WHEN ?19 THEN ?20 ELSE offer_key END,offer_set=CASE WHEN ?19 THEN ?21 ELSE offer_set END " ++
         "WHERE session_ref=@session(?1) AND next_position=?7",
     .Args = struct {
         session: rsql.SessionHead,
         next: u64,
-        turn_id: u64,
-        call_id: u64,
+        turn_id: ?u64,
+        call_id: ?u64,
         writes_open: bool,
         detail: []const u8,
         expected: u64,
         continues: bool,
         writes_context: bool,
         context: []const u8,
-        context_base_position: u64,
+        context_base_position: ?u64,
         entry_bytes: u64,
         entry_parts: u64,
         item_bytes: u64,
         result_bytes: u64,
         result_parts: u64,
         queue_first: ?u64,
-        new_base: u64,
+        new_base: ?u64,
         writes_offer: bool,
-        offer_key: u64,
-        offer_set: u64,
+        offer_key: ?u64,
+        offer_set: ?u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -1898,7 +1898,7 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             claim.history = .{ .result = 29, .result_parts = 1 };
             try compare(HeadChange.Statement, &scalar, &grouped, &claim);
 
-            claim.writeOffer(0, 0, 31, 37);
+            claim.writeOffer(null, null, 31, 37);
             try compare(HeadChange.AdmissionStatement, &scalar, &grouped, &claim);
             claim.writeOffer(31, 37, 31, 37);
             try std.testing.expect(try HeadChange.of(&claim) == null);

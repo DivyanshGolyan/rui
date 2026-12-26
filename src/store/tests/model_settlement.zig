@@ -782,7 +782,7 @@ test "settlement after reopen closes only the current call and leaves a later Tu
             try std.testing.expectError(error.StaleAttemptBinding, settleMessagesForTesting(&storage, &tmp, first.binding, 1, false, null));
             try expectOpenCall(&storage, second);
             try storage.settleModelAttemptFailure(second, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state WHERE open_operation_id<>0 OR open_turn_id<>0", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state WHERE open_operation_id IS NOT NULL OR open_turn_id IS NOT NULL", .{}));
             try std.testing.expect(!storage.isFenced());
         }
 

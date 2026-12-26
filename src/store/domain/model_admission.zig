@@ -904,8 +904,8 @@ const SelectedRow = struct {
     loaded_tool_set_id: ?rsql.Positive,
     app_tool_set_id: ?rsql.Positive,
     host_tool_set_id: u64,
-    offer_key: u64,
-    offer_set: u64,
+    offer_key: ?u64,
+    offer_set: ?u64,
     offer_stale: bool,
     latest_turn: ?rsql.Positive,
     latest_active: bool,
@@ -1287,7 +1287,7 @@ pub const AdmissionPreparation = struct {
     measurement: ?Measurement = null,
     chosen: ?AdmitModel.ChosenFloor = null,
     floor_revision: u64 = 0,
-    offer: tool_offer.Stored = .{},
+    offer: ?tool_offer.Stored = null,
 
     pub fn next(self: *const AdmissionPreparation) enum { idle, pressure, floor, dropped, measure, freeze } {
         if (self.freezing != null) return .freeze;
@@ -1408,7 +1408,7 @@ pub const AdmissionPreparation = struct {
         self.freezing = null;
         self.measurement = null;
         self.chosen = null;
-        self.offer = .{};
+        self.offer = null;
     }
 
     pub fn deinit(self: *AdmissionPreparation) void {
@@ -1841,7 +1841,7 @@ pub const Opening = struct {
     offer: ?OfferRecord = null,
 };
 
-pub const OfferRecord = struct { stored_key: u64, stored_set: u64, key: u64, set: u64 };
+pub const OfferRecord = struct { stored_key: ?u64, stored_set: ?u64, key: u64, set: u64 };
 
 pub const OperationValues = struct {
     revision: u64,
@@ -2099,7 +2099,7 @@ pub const AdmitModel = struct {
         prepared_cutoff: ?u64,
         measurement: ?*const Measurement = null,
         floor: ?ChosenFloor = null,
-        offer: tool_offer.Stored = .{},
+        offer: ?tool_offer.Stored = null,
         starting: ?*Starting = null,
 
         pub fn cohort(lane: *store_core.Lane, kind: ModelAdmissionKind, preparation: ?*const AdmissionPreparation, starting: ?*Starting, picks: []ready_set.Pick, inputs: []Input, contexts: []Context) []Input {
@@ -2317,7 +2317,8 @@ pub const AdmitModel = struct {
             .app = rsql.Positive.optional(facts.app_tool_set_id) orelse 0,
         };
         const offer = try offered.decided(facts.offer_key, facts.offer_set, facts.offer_stale) orelse
-            if (member.offer.key == offered.key()) member.offer.set else return .{ .deferred = .{ .offer = offered } };
+            (if (member.offer) |frozen| if (frozen.key == offered.key()) frozen.set else null else null) orelse
+            return .{ .deferred = .{ .offer = offered } };
         const compact = purpose == .compaction;
         return .{ .proceed = .{ .message_cutoff = messageCutoff(state, selection.cutoff.get()), .weighed = weighed, .opening = .{
             .offer = .{ .stored_key = facts.offer_key, .stored_set = facts.offer_set, .key = offered.key(), .set = offer },

@@ -236,7 +236,7 @@ fn attemptStanding(facts: anytype, binding: AttemptBinding) error{ StaleAttemptB
     return error.StaleAttemptBinding;
 }
 
-const open_operation_sql = "(s_state.open_turn_id=o.turn_id AND s_state.open_operation_id=o.operation_id)";
+const open_operation_sql = "(s_state.open_turn_id IS NOT NULL AND s_state.open_turn_id=o.turn_id AND s_state.open_operation_id IS NOT NULL AND s_state.open_operation_id=o.operation_id)";
 
 const attempt_facts = rsql.Read(.{
     .loop_debt = true,
@@ -1711,7 +1711,7 @@ pub const SettleSuccess = struct {
         const context = try settledContext(row, output_fact, usage, last_item, if (output.item_count == 0) null else try seenTotals(row, s.positions.history));
         const batch: *Batch = r.settlementBatch();
         batch.context = context.encode();
-        s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else 0, if (output_fact == .compacted) binding.operation_id else 0);
+        s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else null, if (output_fact == .compacted) binding.operation_id else null);
         const rejected_from = s.first_item_position + output.item_count;
         const newest = s.positions.head.next_position.get() + s.positions.taken - 1;
         if (newest >= rejected_from) r.write(tool_fulfillment.group_entry, .{ .session = row.session, .operation = binding.operation_id, .position = newest });

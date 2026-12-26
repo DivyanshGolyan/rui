@@ -370,7 +370,7 @@ test "exhausted retry recovery skips a damaged Session and ends another Session'
             inline for (.{
                 "UPDATE session SET provider='' WHERE session_ref=?1",
                 "UPDATE session_state SET detail='invalid' WHERE session_ref=?1",
-                "UPDATE session_state SET open_turn_id=0,open_operation_id=0 WHERE session_ref=?1",
+                "UPDATE session_state SET open_turn_id=NULL,open_operation_id=NULL WHERE session_ref=?1",
                 "UPDATE model_call SET turn_id=0 WHERE session_ref=?1",
                 "DELETE FROM session WHERE session_ref=?1",
                 "DELETE FROM turn WHERE session_ref=?1",

@@ -163,17 +163,17 @@ pub const Offered = struct {
         return std.hash.Wyhash.hash(rules, std.mem.sliceAsBytes(&ids)) >> 1 | 1;
     }
 
-    pub fn decided(sets: Offered, stored_key: u64, stored_set: u64, oracle_stale: bool) error{CorruptStore}!?u64 {
-        if (stored_set == 0 or stored_key != sets.key()) return null;
+    pub fn decided(sets: Offered, stored_key: ?u64, stored_set: ?u64, oracle_stale: bool) error{CorruptStore}!?u64 {
+        if (stored_set == null or stored_key != sets.key()) return null;
         if (@import("builtin").is_test and @import("../self_checks.zig").testing_on and oracle_stale == (stored_set == sets.loaded orelse sets.allowed)) return error.CorruptStore;
         return stored_set;
     }
 };
 
-pub const Stored = struct { key: u64 = 0, set: u64 = 0 };
+pub const Stored = struct { key: u64, set: u64 };
 
-pub fn created(allowed: u64, loaded: ?u64, host: u64, lane_apps: bool, mode: u64) Stored {
-    if (lane_apps) return .{};
+pub fn created(allowed: u64, loaded: ?u64, host: u64, lane_apps: bool, mode: u64) ?Stored {
+    if (lane_apps) return null;
     const sets: Offered = .{ .allowed = allowed, .loaded = loaded, .host = host, .app = 0, .mode = mode };
     return .{ .key = sets.key(), .set = loaded orelse allowed };
 }
