@@ -190,6 +190,28 @@ const Borrowed = struct {
     }
 };
 
+fn current(lane: *Lane) bool {
+    serial.lockUncancelable(lane.host.io);
+    defer serial.unlock(lane.host.io);
+    return lane.currentForTesting();
+}
+
+fn leftOut(lane: *Lane) usize {
+    serial.lockUncancelable(lane.host.io);
+    defer serial.unlock(lane.host.io);
+    return lane.ready.leftOut().count();
+}
+
+fn nextRetryDue(storage: *Store, now_ms: u64) ?u64 {
+    serial.lockUncancelable(storage.io);
+    defer serial.unlock(storage.io);
+    var next: ?u64 = null;
+    for (storage.lanes()) |*lane| if (lane.nextAdmittedRetry(now_ms)) |due| {
+        next = @min(due, next orelse due);
+    };
+    return next;
+}
+
 fn borrowedRun(allocator: std.mem.Allocator, lane: *Lane, request: Unit.Request) !Unit.Result {
     var borrowed: Borrowed = undefined;
     try borrowed.init(allocator, lane);
@@ -199,7 +221,7 @@ fn borrowedRun(allocator: std.mem.Allocator, lane: *Lane, request: Unit.Request)
 
 fn surveyStale(allocator: std.mem.Allocator, storage: *Store, paused: bool, capacity: action_domain.Capacity) !void {
     for (storage.lanes()) |*lane| {
-        if (lane.currentForTesting()) continue;
+        if (current(lane)) continue;
         try (try borrowedRun(allocator, lane, .{ .survey = .{ .paused = paused, .capacity = capacity } })).survey;
     }
 }
@@ -208,6 +230,8 @@ pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool,
     if (storage.isFenced()) return error.StoreFenced;
     try surveyStale(allocator, storage, paused, capacity);
     var work: DispatchWork = .{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
+    serial.lockUncancelable(storage.io);
+    defer serial.unlock(storage.io);
     for (storage.lanes()) |*lane| {
         try lane.checkSurveyForTesting(paused, capacity);
         work = work.merge(lane.surveyedWork(paused, capacity));
@@ -218,9 +242,9 @@ pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool,
 pub fn pickCore(allocator: std.mem.Allocator, lane: *Lane, capacity: action_domain.Capacity) !?action_domain.CoreWork {
     while (true) {
         try surveyStale(allocator, lane.host, false, capacity);
-        const left = lane.ready.leftOut().count();
+        const left = leftOut(lane);
         if (try (try borrowedRun(allocator, lane, .{ .pick_core = capacity })).core_pick) |work| return work;
-        if (lane.ready.leftOut().count() == left) return null;
+        if (leftOut(lane) == left) return null;
     }
 }
 
@@ -308,12 +332,7 @@ pub fn tryAdmitNextModelRetry(allocator: std.mem.Allocator, storage: *Store, act
     const now_ms: u64 = @intCast(std.Io.Timestamp.now(storage.io, .real).toMilliseconds());
     while (true) {
         try surveyStale(allocator, storage, false, .fromFree(1, true));
-        if (scheduled) |next| {
-            next.* = null;
-            for (storage.lanes()) |*lane| if (lane.nextAdmittedRetry(now_ms)) |due| {
-                next.* = @min(due, next.* orelse due);
-            };
-        }
+        if (scheduled) |next| next.* = nextRetryDue(storage, now_ms);
         var declined = false;
         for (storage.lanes()) |*lane| {
             var borrowed: Borrowed = undefined;
