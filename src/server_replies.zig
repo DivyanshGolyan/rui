@@ -747,14 +747,14 @@ pub const Replies = struct {
     }
 
     noinline fn replyAppCallResult(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "app_call_result"), request: ?*store_module.ClientRequest, result: store_module.ClientRequest.Result) !void {
-        if (result == .app_settle) return self.answerAppResult(fd, true);
+        if (result == .app_settle) return self.answerAppResult(fd, result.app_settle);
         const handle = command.handle.slice()[0..store_module.app_call_handle_bytes];
         const held = if (request) |client| switch (result) {
             .start => return client.submit(.{ .held = handle }),
             .held_call => result.held_call,
             else => unreachable,
         } else self.store.heldAppCall(handle) catch |err| return Replies.refuseRead(self, fd, "app call result", err);
-        const call = held orelse return self.answerAppResult(fd, false);
+        const call = held orelse return self.answerAppResult(fd, null);
         const alloc = if (request) |client| client.arena() else self.allocator;
         const bytes = try alloc.alloc(u8, @intCast(command.text.length));
         defer if (request == null) alloc.free(bytes);
@@ -770,15 +770,16 @@ pub const Replies = struct {
             .evidence = .{ .primary = .{ .effect = .answered } },
         }, .faults = self.probes.storeFaults(.command) };
         if (request) |client| return client.submit(.{ .settle = item });
-        _ = self.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults) catch |err| switch (err) {
-            error.StaleActionAttemptBinding => return self.answerAppResult(fd, false),
+        const settlement = self.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults) catch |err| switch (err) {
+            error.StaleActionAttemptBinding => return self.answerAppResult(fd, null),
             else => return Replies.refuseRead(self, fd, "app call result", err),
         };
-        return self.answerAppResult(fd, true);
+        return self.answerAppResult(fd, settlement);
     }
 
-    fn answerAppResult(self: *Replies, fd: *Reply, settled: bool) !void {
-        if (settled) self.lifecycle.wakeDispatch();
+    fn answerAppResult(self: *Replies, fd: *Reply, settlement: ?store_module.ActionSettlement) !void {
+        if (settlement != null) self.lifecycle.wakeDispatch();
+        const settled = if (settlement) |answer| answer.kept else false;
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_result_reply), renderAppCallResult, .{settled});
     }
 
@@ -1164,7 +1165,7 @@ pub const Replies = struct {
             .read_action_arguments => self.actionContentError(reply, false, err),
             .read_action_call_id => self.actionContentError(reply, true, err),
             .action_publish => return self.publicationFailed(reply, err),
-            .app_call_result => if (err == error.StaleActionAttemptBinding) return self.answerAppResult(reply, false) else self.refuseRead(reply, "app call result", err),
+            .app_call_result => if (err == error.StaleActionAttemptBinding) return self.answerAppResult(reply, null) else self.refuseRead(reply, "app call result", err),
             .app_call_claim => self.refuseRead(reply, "app call claim", err),
             .inspect_session => |*inspect| if (inspect.failed_response != null) self.failedResponseRefused(reply, err) else self.reportFailure(reply, err),
             else => return err,
@@ -2649,10 +2650,11 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
 test "an app claims a call only on its open line, a retried claim answers the same call, and only the holding handle settles it" {
     try exerciseAppReply(.success);
     try exerciseAppReply(.failure);
+    try exerciseAppReply(.expired);
     try exerciseAppReply(.reoffered_failure);
 }
 
-fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !void {
+fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure, expired }) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2735,13 +2737,14 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !voi
     }
 
     const answered_id = (try storage.heldAppCall(&handle)).?.binding.action_id;
+    if (scenario == .expired) try store_module.testing.exec(&storage, "UPDATE action_operation SET app_wait_until=5 WHERE action_id=?1", .{answered_id});
     const answer = "the app's answer";
     const file = try tmp.dir.createFile(io, "app-claim-result", .{ .read = true });
     defer file.close(io);
     try file.writeStreamingAll(io, answer);
     var result: @FieldType(wire_request.Request, "app_call_result") = .{ .outcome = if (scenario == .success) .succeeded else .failed };
     result.text = .{ .state = .value, .file = file, .length = answer.len };
-    for ([_][]const u8{ &storage.appClaimant(5).handle(2), &handle, &handle }, [_][]const u8{ "false", "true", "false" }) |by, settled| {
+    for ([_][]const u8{ &storage.appClaimant(5).handle(2), &handle, &handle }, [_][]const u8{ "false", if (scenario == .expired) "false" else "true", "false" }) |by, settled| {
         try result.handle.set(by);
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
@@ -2760,7 +2763,7 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !voi
     try storage.readDiagnostics(&request, &page);
     const expected: u8 = switch (scenario) {
         .success => 0,
-        .failure => 1,
+        .failure, .expired => 1,
         .reoffered_failure => 2,
     };
     try std.testing.expectEqual(expected, page.count);
@@ -2768,7 +2771,7 @@ fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !voi
         try std.testing.expectEqual(answered_id, row.subject.action.id);
         try std.testing.expectEqual(.attempted, row.subject.action.edge);
         try std.testing.expectEqual(occurrence, row.subject.action.occurrence);
-        if (occurrence == expected) {
+        if (occurrence == expected and scenario != .expired) {
             try std.testing.expectEqual(.answered, row.evidence.?.primary.effect);
         } else {
             try std.testing.expectEqual(.possible, row.evidence.?.primary.effect);

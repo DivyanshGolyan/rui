@@ -2194,7 +2194,8 @@ fn waitUntil(storage: *Store, action_id: u64) !?u64 {
 }
 
 fn resolutionText(storage: *Store, action_id: u64, expected: []const u8) !void {
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND c.byte_length=?2", .{ action_id, expected.len }));
+    const id = try store_testing.queryU64(storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{action_id});
+    try shared_fixtures.expectContent(storage, try shared_fixtures.testingContentReference(storage, id), expected);
 }
 
 test "SH-172 after an app call's wait ends, the next model request carries the text the model reads" {
@@ -2258,7 +2259,9 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var clock = std.testing.io.vtable.*;
+            clock.now = appTime(10_999);
+            try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
             defer storage.close() catch unreachable;
             var buffer: [128]u8 = undefined;
             const waits_before = storage.appCallWaits();
@@ -2268,8 +2271,8 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, unresolved, .{call.action_id}));
             try std.testing.expectEqual(@as(u64, tool_record.default_app_wait_ms), try store_testing.queryU64(&storage, "SELECT app_wait_ms FROM action_operation WHERE action_id=?1", .{call.action_id}));
             const due = (try waitUntil(&storage, call.action_id)).?;
-            const decided_ms = 1000 * try store_testing.queryU64(&storage, "SELECT decided_at FROM action_operation WHERE action_id=?1", .{call.action_id});
-            try std.testing.expectEqual(decided_ms + tool_record.default_app_wait_ms, due);
+            try std.testing.expectEqual(10, try store_testing.queryU64(&storage, "SELECT decided_at FROM action_operation WHERE action_id=?1", .{call.action_id}));
+            try std.testing.expectEqual(10_999 + tool_record.default_app_wait_ms, due);
             try std.testing.expectEqual(@as(?u64, due), try unit_calls.nextAppCallDue(&storage));
             try std.testing.expect(!try unit_calls.expireAppCall(&storage, due - 1, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, unresolved, .{call.action_id}));
@@ -2458,7 +2461,9 @@ test "SH-191 in ask mode an app call's wait starts when it is allowed, and a den
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var clock = std.testing.io.vtable.*;
+            clock.now = appTime(10_001);
+            try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
             defer storage.close() catch unreachable;
             inline for (.{ protocol.PermissionDecision.allow_once, protocol.PermissionDecision.deny }, 0..) |decision, index| {
                 var buffer: [128]u8 = undefined;
@@ -2476,8 +2481,8 @@ test "SH-191 in ask mode an app call's wait starts when it is allowed, and a den
                     .allow_once => {
                         try std.testing.expect(storage.appCallWaits() != waits);
                         const due = (try waitUntil(&storage, call.action_id)).?;
-                        const decided_ms = 1000 * try store_testing.queryU64(&storage, "SELECT decided_at FROM action_operation WHERE action_id=?1", .{call.action_id});
-                        try std.testing.expectEqual(decided_ms + tool_record.default_app_wait_ms, due);
+                        try std.testing.expectEqual(10, try store_testing.queryU64(&storage, "SELECT decided_at FROM action_operation WHERE action_id=?1", .{call.action_id}));
+                        try std.testing.expectEqual(10_001 + tool_record.default_app_wait_ms, due);
                         try std.testing.expect(try unit_calls.expireAppCall(&storage, due, .{}));
                         try resolutionText(&storage, call.action_id, app_wait_text);
                     },
@@ -3022,11 +3027,14 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var clock = std.testing.io.vtable.*;
+            clock.now = appTime(10_000);
+            try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
             defer storage.close() catch unreachable;
             var buffer: [128]u8 = undefined;
             const call = try appCall(&storage, &tmp, "sh193", "bypass", two_app_tools, &buffer);
             const now = (try waitUntil(&storage, call.action_id)).? - 1;
+            clock.now = appTime(909_999);
             const first = (app_call_domain.Claimant{ .instance = hostId(1), .line = 1 }).handle(1);
             const second = (app_call_domain.Claimant{ .instance = hostId(1), .line = 2 }).handle(1);
             const other = tool_record.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask differently.", .input_schema = "{\"type\":\"object\"}" });
@@ -3041,7 +3049,7 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.claimAppCall(call.root, &.{askDigest()}, &second, now, .{}));
             try std.testing.expectEqual(binding, (try storage.heldAppCall(&first)).?.binding);
             try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.heldAppCall(&second));
-            _ = try storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "answered" }, .claimant = &first }, .{});
+            try std.testing.expect((try storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "answered" }, .claimant = &first }, .{})).kept);
             try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.heldAppCall(&first));
             try resolutionText(&storage, call.action_id, "answered");
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{call.action_id}));
@@ -3117,28 +3125,142 @@ fn safeAskDigest() [32]u8 {
 
 const offered_again_text = "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL AND attempt_ordinal=0 AND sender_handle IS NULL";
 
+fn appTime(comptime ms: u64) @TypeOf(std.testing.io.vtable.now) {
+    return struct {
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .real) return std.testing.io.vtable.now(userdata, clock);
+            return .fromNanoseconds(ms * std.time.ns_per_ms);
+        }
+    }.now;
+}
+
+fn noAppLines(_: *const anyopaque, _: u64) bool {
+    return false;
+}
+
+test "an app wait lasts the full declared duration from authorization and each safe restart" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var clock = std.testing.io.vtable.*;
+            clock.now = appTime(10_001);
+            try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
+            defer storage.close() catch unreachable;
+            const declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":1,\"wait_ms\":1000}]";
+            const digest = tool_record.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}", .app = .{ .replay = .safe, .restart_limit = 1, .wait_ms = 1000 } });
+            for ([_][]const u8{ "bypass", "ask" }, 0..) |mode, i| {
+                var buffer: [128]u8 = undefined;
+                clock.now = appTime(10_001);
+                const call = try appCall(&storage, &tmp, mode, mode, declaration, &buffer);
+                if (i == 1) {
+                    try std.testing.expectEqual(null, try unit_calls.nextAppCallDue(&storage));
+                    clock.now = appTime(10_999);
+                    var decide: protocol.PermissionDecisionCommand = .{ .action_id = call.action_id, .decision = .allow_once };
+                    try decide.key.set("app-wait-allow");
+                    try decide.session.set(call.root);
+                    try std.testing.expect(storage.decidePermission(&decide, .{}) == .accepted);
+                }
+                const due: u64 = if (i == 0) 11_001 else 11_999;
+                try std.testing.expectEqual(due, (try unit_calls.nextAppCallDue(&storage)).?);
+                const first = storage.appClaimant(1).handle(i + 1);
+                try std.testing.expect((try storage.claimAppCall(call.root, &.{digest}, &first, due - 1, .{})) != null);
+                clock.now = if (i == 0) appTime(11_000) else appTime(11_998);
+                try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = noAppLines }));
+                const restarted: u64 = if (i == 0) 12_000 else 12_998;
+                try std.testing.expectEqual(restarted, (try unit_calls.nextAppCallDue(&storage)).?);
+                const next = storage.appClaimant(2).handle(i + 1);
+                try std.testing.expect((try storage.claimAppCall(call.root, &.{digest}, &next, restarted - 1, .{})) != null);
+                try std.testing.expect(!try unit_calls.expireAppCall(&storage, restarted - 1, .{}));
+                try std.testing.expect(try unit_calls.expireAppCall(&storage, restarted, .{}));
+                try resolutionText(&storage, call.action_id, "The app claimed this call but did not answer within 1 second.");
+            }
+        }
+    }.run);
+}
+
+test "an app wait that has elapsed is final whether answer, cutoff, Host recovery or timer runs first" {
+    try store_testing.forEachEngine(struct {
+        const First = enum { answer, cutoff, recovery, timer };
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var clock = std.testing.io.vtable.*;
+            clock.now = appTime(10_000);
+            try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
+            defer storage.close() catch unreachable;
+            const closed: app_call_domain.OpenLine = .{ .context = &storage, .contains = noAppLines };
+            const cases = [_]struct { now: @TypeOf(clock.now), stopped: bool = false }{
+                .{ .now = appTime(910_000) },
+                .{ .now = appTime(910_001) },
+                .{ .now = appTime(910_000), .stopped = true },
+            };
+            for (cases, 0..) |row, i| for (std.enums.values(First)) |first| {
+                var key: [32]u8 = undefined;
+                var buffer: [128]u8 = undefined;
+                clock.now = appTime(10_000);
+                const call = try appCall(&storage, &tmp, try std.fmt.bufPrint(&key, "due-{s}-{d}", .{ @tagName(first), i }), "bypass", safe_ask_tool, &buffer);
+                const handle = storage.appClaimant(1).handle(call.action_id);
+                const binding = (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &handle, 909_999, .{})).?.binding;
+                if (row.stopped) {
+                    var stop: command_input.ActionStopCommand = .{ .action_id = call.action_id };
+                    try stop.key.set(try std.fmt.bufPrint(&key, "stop-{s}", .{@tagName(first)}));
+                    try stop.session.set(call.root);
+                    try std.testing.expect(storage.requestActionStop(&stop, .{}) == .accepted);
+                }
+                clock.now = row.now;
+                const now: u64 = @intCast(try store_core.readUnixMilliseconds(storage.io));
+                const answer: Store.AttemptResult = .{ .value = .{ .text = "late" }, .claimant = &handle };
+                switch (first) {
+                    .answer => try std.testing.expect(!(try storage.settleActionAttemptResult(binding, .succeeded, answer, .{})).kept),
+                    .cutoff => try std.testing.expect(try storage.cutOffAppCall(closed)),
+                    .recovery => {
+                        storage.instance[0] ^= 1;
+                        try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+                    },
+                    .timer => try std.testing.expect(try unit_calls.expireAppCall(&storage, now, .{})),
+                }
+                try std.testing.expect(!try unit_calls.expireAppCall(&storage, now, .{}));
+                try std.testing.expect(!try storage.cutOffAppCall(closed));
+                try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, answer, .{}));
+                const next = storage.appClaimant(2).handle(call.action_id);
+                try std.testing.expect((try storage.claimAppCall(call.root, &.{safeAskDigest()}, &next, now, .{})) == null);
+                try std.testing.expectEqual(null, try unit_calls.nextAppCallDue(&storage));
+                if (row.stopped) {
+                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='cancelled'", .{call.action_id}));
+                    try resolutionText(&storage, call.action_id, "Action was stopped.");
+                } else {
+                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{call.action_id}));
+                    try resolutionText(&storage, call.action_id, "The app claimed this call but did not answer within 15 minutes.");
+                }
+            };
+        }
+    }.run);
+}
+
 test "SH-195 a cut-off safe call is offered again under its id while it has restarts left, then fails at its limit; a stopped one is not" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var clock = std.testing.io.vtable.*;
+            clock.now = appTime(10_000);
+            try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
             defer storage.close() catch unreachable;
             var buffer: [128]u8 = undefined;
             const call = try appCall(&storage, &tmp, "sh195", "bypass", safe_ask_tool, &buffer);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT app_restarts_left FROM action_operation WHERE action_id=?1", .{call.action_id}));
             const now = (try waitUntil(&storage, call.action_id)).? - 1;
+            clock.now = appTime(909_999);
             storage.instance[0..4].* = .{ 0, 0, 0, 7 };
             const first = (app_call_domain.Claimant{ .instance = hostId(7), .line = 1 }).handle(1);
             const second = (app_call_domain.Claimant{ .instance = hostId(7), .line = 2 }).handle(1);
             const binding = (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &first, now, .{})).?.binding;
-            const NoLine = struct {
-                fn contains(_: *const anyopaque, _: u64) bool {
-                    return false;
-                }
-            };
-            try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = NoLine.contains }));
+            try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = noAppLines }));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{call.action_id}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT app_restarts_left FROM action_operation WHERE action_id=?1", .{call.action_id}));
             try std.testing.expect((try waitUntil(&storage, call.action_id)) != null);
@@ -3167,7 +3289,7 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             _ = (try storage.claimAppCall(stopped.root, &.{safeAskDigest()}, &held, now, .{})).?;
             var stop = try shared_fixtures.completeSessionStop("sh195-stop", stopped.root);
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = NoLine.contains }));
+            try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = noAppLines }));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, offered_again_text, .{stopped.action_id}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{stopped.action_id}));
         }

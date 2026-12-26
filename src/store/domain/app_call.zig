@@ -80,8 +80,8 @@ pub const restart_limit_text = "The app lost this call after every restart its t
 
 pub const CutOff = enum { indeterminate, offer_again, restart_limit };
 
-pub fn restartWait(a: anytype, action_id: u64, session: rsql.SessionHead) void {
-    a.write(restart, .{ .action_id = action_id, .session = session });
+pub fn restartWait(a: anytype, action_id: u64, session: rsql.SessionHead) !void {
+    a.write(restart, .{ .action_id = action_id, .session = session, .now_ms = try a.milliseconds() });
     noteWaits(a);
 }
 
@@ -104,15 +104,15 @@ const offered_app = " FROM model_call operation JOIN tool_set_member member ON m
 const insert = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE action_operation SET app_wait_ms=(SELECT tool.wait_ms" ++ offered_app ++
-        ",app_wait_until=CASE WHEN ?4 THEN @now*1000+(SELECT tool.wait_ms" ++ offered_app ++ " END" ++
+        ",app_wait_until=?4+(SELECT tool.wait_ms" ++ offered_app ++
         ",app_restarts_left=(SELECT CASE WHEN tool.replay='safe' THEN tool.restart_limit END" ++ offered_app ++
         " WHERE action_id=?1 AND session_ref=@session(?5) AND app_wait_ms IS NULL AND EXISTS(SELECT 1" ++ offered_app,
-    .Args = struct { action_id: u64, operation_id: u64, name: []const u8, ready: bool, session: rsql.SessionHead },
+    .Args = struct { action_id: u64, operation_id: u64, name: []const u8, start_ms: ?u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub fn record(a: anytype, action_id: u64, session: rsql.SessionHead, operation_id: u64, name: []const u8, ready: bool) void {
-    a.write(insert, .{ .action_id = action_id, .operation_id = operation_id, .name = name, .ready = ready, .session = session });
+pub fn record(a: anytype, action_id: u64, session: rsql.SessionHead, operation_id: u64, name: []const u8, ready: bool) !void {
+    a.write(insert, .{ .action_id = action_id, .operation_id = operation_id, .name = name, .start_ms = if (ready) try a.milliseconds() else null, .session = session });
     if (ready) noteWaits(a);
 }
 
@@ -122,13 +122,13 @@ fn noteWaits(a: anytype) void {
 }
 
 const start_wait = rsql.Write(.{
-    .sql = "UPDATE action_operation SET app_wait_until=@now*1000+app_wait_ms WHERE action_id=?1 AND session_ref=@session(?2) AND app_wait_ms IS NOT NULL AND app_wait_until IS NULL",
-    .Args = struct { action_id: u64, session: rsql.SessionHead },
+    .sql = "UPDATE action_operation SET app_wait_until=?3+app_wait_ms WHERE action_id=?1 AND session_ref=@session(?2) AND app_wait_ms IS NOT NULL AND app_wait_until IS NULL",
+    .Args = struct { action_id: u64, session: rsql.SessionHead, now_ms: u64 },
     .expect = .{ .at_most = 1 },
 });
 
-pub fn allowed(a: anytype, action_id: u64, session: rsql.SessionHead) void {
-    a.write(start_wait, .{ .action_id = action_id, .session = session });
+pub fn allowed(a: anytype, action_id: u64, session: rsql.SessionHead) !void {
+    a.write(start_wait, .{ .action_id = action_id, .session = session, .now_ms = try a.milliseconds() });
     noteWaits(a);
 }
 
@@ -144,7 +144,7 @@ pub fn endWait(a: anytype, action_id: u64, session: rsql.SessionHead) void {
 }
 
 const restart = rsql.Write(.{
-    .sql = "UPDATE action_operation SET app_restarts_left=app_restarts_left-1,app_wait_until=@now*1000+app_wait_ms WHERE action_id=?1 AND session_ref=@session(?2) AND app_restarts_left>0",
-    .Args = struct { action_id: u64, session: rsql.SessionHead },
+    .sql = "UPDATE action_operation SET app_restarts_left=app_restarts_left-1,app_wait_until=?3+app_wait_ms WHERE action_id=?1 AND session_ref=@session(?2) AND app_restarts_left>0",
+    .Args = struct { action_id: u64, session: rsql.SessionHead, now_ms: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });

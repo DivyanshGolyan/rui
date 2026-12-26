@@ -2016,7 +2016,7 @@ test "Store failure diagnostics retain stage and error without changing replies 
             try std.testing.expect(storage.isFenced());
             try std.testing.expect(storage.testingLane().shard.batch == .none);
             try std.testing.expectEqual(@as(usize, 0), storage.testingLane().shard.transaction.admitted_len);
-            try std.testing.expectEqual(@as(u64, 0), storage.testingLane().shard.transaction.second);
+            try std.testing.expectEqual(@as(u64, 0), storage.testingLane().shard.transaction.milliseconds);
             try std.testing.expectEqual(stage == .rollback, store_testing.engineOf(storage.testingLane()).inTransaction());
             var bytes: [512]u8 = undefined;
             const count = try output.readPositional(std.testing.io, &.{&bytes}, 0);

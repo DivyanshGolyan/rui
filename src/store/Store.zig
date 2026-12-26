@@ -4763,6 +4763,15 @@ pub const Lane = struct {
         return .local(&lane.ready, lane.home());
     }
 
+    pub fn transactionMilliseconds(lane: *Lane) error{ClockReadFailed}!u64 {
+        const transaction = &lane.shard.transaction;
+        if (transaction.milliseconds != 0) return transaction.milliseconds;
+        const ms: u64 = @intCast(try readUnixMilliseconds(lane.host.io));
+        if (ms < 1000 or ms / 1000 > std.math.maxInt(u32)) return error.ClockReadFailed;
+        if (lane.engine.inTransaction()) transaction.milliseconds = ms;
+        return ms;
+    }
+
     pub fn noteAppCallWaits(lane: *Lane) void {
         lane.outbox.noteAppWaits();
     }
@@ -5069,7 +5078,7 @@ pub const Shard = struct {
 
     const Transaction = struct {
         taken: std.EnumSet(Identity) = .empty,
-        second: u32 = 0,
+        milliseconds: u64 = 0,
         admitted: [65]Admitted = undefined,
         admitted_len: u8 = 0,
         announce_peer: bool = false,
@@ -5530,7 +5539,7 @@ pub const BatchExecutor = struct {
 
     pub fn verifyIdentities(executor: *BatchExecutor) void {
         const values = &executor.lane.shard.transaction;
-        std.debug.assert(values.taken.count() == 0 and values.second == 0);
+        std.debug.assert(values.taken.count() == 0 and values.milliseconds == 0);
     }
 
     pub fn resetIdentities(executor: *BatchExecutor) void {
@@ -5549,7 +5558,7 @@ pub const BatchExecutor = struct {
     }
 
     pub fn resetSecond(executor: *BatchExecutor) void {
-        executor.lane.shard.transaction.second = 0;
+        executor.lane.shard.transaction.milliseconds = 0;
     }
 
     pub fn rollbackFailed(executor: *BatchExecutor, err: anyerror) void {
@@ -5900,11 +5909,7 @@ pub fn announce(lane: *Lane, announcement: Announcement) void {
 }
 
 pub fn transactionSecond(lane: *Lane) error{ClockReadFailed}!i64 {
-    if (lane.shard.transaction.second != 0) return lane.shard.transaction.second;
-    const second = std.math.cast(u32, @divFloor(try readUnixMilliseconds(lane.host.io), 1000)) orelse return error.ClockReadFailed;
-    if (second == 0) return error.ClockReadFailed;
-    if (lane.engine.inTransaction()) lane.shard.transaction.second = second;
-    return second;
+    return @intCast(try lane.transactionMilliseconds() / 1000);
 }
 
 pub fn workspaceDigest(workspace: []const u8) [32]u8 {
@@ -6499,7 +6504,7 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     var undo = a.startRollback(.{});
 
     b.apply(.{ .open = .{ .savepoint = true, .outlived = false } });
-    second.shard.transaction = .{ .second = 42, .taken = .initOne(.action_id) };
+    second.shard.transaction = .{ .milliseconds = 42_999, .taken = .initOne(.action_id) };
     second.shard.touched.touch("second", 2);
     var notice: Notice = .{};
     announce(second, .{ .creation = .{ .callback = .{ .context = &notice, .call = Notice.receive }, .session = "second" } });
@@ -6508,6 +6513,7 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     try std.testing.expect(first.shard.touched.everything);
     try std.testing.expectEqual(0, notice.calls);
     try std.testing.expect(second.shard.batch.open.savepoint);
+    try std.testing.expectEqual(42_999, try second.transactionMilliseconds());
     try std.testing.expectEqual(42, try transactionSecond(second));
     try std.testing.expect(second.shard.transaction.taken.eql(.initOne(.action_id)));
     try std.testing.expectEqualStrings("second", &second.shard.touched.listed()[0].session);

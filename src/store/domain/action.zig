@@ -1315,7 +1315,7 @@ pub const SettleAttempt = struct {
     pub fn fromClient(t: *const SettleAttempt) bool {
         return t.input.claimant != null;
     }
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .expired = .{.branch}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const SettleAttempt) transition.Owner {
@@ -1325,7 +1325,7 @@ pub const SettleAttempt = struct {
     pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, evidence: ?Evidence = null, result: []const u8, saving: *content_parts.Saving, stopped: *content_parts.Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
     pub const Result = ActionSettlement;
     pub const Ordinary = store_core.Ordinary.action_attempt;
-    pub const Guards = store_core.Ordinary.action_attempt;
+    pub const Guards = Ordinary || error{ActionSelectionChanged};
     pub const Declined = error{};
 
     input: Input,
@@ -1337,6 +1337,7 @@ pub const SettleAttempt = struct {
     code: ActionResolutionCode = undefined,
     completion: turn_domain.stopped_turn.Result = null,
     kept: bool = true,
+    expiry: AppExpiry = .{},
 
     pub fn step(t: *SettleAttempt, r: *transition.Round(SettleAttempt), ran: ?rounds.At) !transition.Next(SettleAttempt) {
         const binding = t.input.binding;
@@ -1359,8 +1360,10 @@ pub const SettleAttempt = struct {
                     .direct_stop = found.direct_stop,
                 };
                 const claimant: ?[]const u8 = if (t.input.claimant) |handle| handle else null;
+                const settlement = try attempt_settlement.settle(facts, binding.turn_id, claimant, t.input.result);
+                if (try t.expiry.beginIfDue(r, binding.action_id, found, &t.completion)) return .{ .round = .expired };
                 var replaced = false;
-                switch (try attempt_settlement.settle(facts, binding.turn_id, claimant, t.input.result)) {
+                switch (settlement) {
                     .as_reported => t.code = t.input.code,
                     .stopped => |text| {
                         t.code = .cancelled;
@@ -1373,6 +1376,11 @@ pub const SettleAttempt = struct {
                 if (found.stopped) r.read(turn_domain.stopped_turn, .{ .turn_id = binding.turn_id, .resolving_action_id = binding.action_id }, &t.completion);
                 if (replaced or found.stopped) return .{ .round = .content };
                 if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
+            },
+            .expired => {
+                try t.expiry.finishHeld(r, &t.final_input, binding.action_id, found, t.completion);
+                t.kept = false;
+                return .commit;
             },
             .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
             .capture => {
@@ -1436,13 +1444,13 @@ const line_claims = rsql.Read(.{
 
 pub const held_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,held_turn.turn_id AS held_turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle,action.app_restarts_left AS restarts_left FROM action_operation action " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,held_turn.turn_id AS held_turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle,action.app_restarts_left AS restarts_left,action.app_wait_until AS wait_until,action.app_wait_ms AS wait_ms FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=action.session_ref " ++
         "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "LEFT JOIN turn held_turn ON held_turn.turn_id=operation.turn_id AND held_turn.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND (?2 IS NULL OR action.session_ref=?2) AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64, session: ?[]const u8 = null },
-    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, held_turn_id: ?rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(app_call.handle_bytes), restarts_left: ?u64 },
+    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, held_turn_id: ?rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(app_call.handle_bytes), restarts_left: ?u64, wait_until: ?u64, wait_ms: ?u64 },
     .cardinality = .optional,
 });
 
@@ -1494,9 +1502,9 @@ fn attemptRunnerSql() []const u8 {
     return "(" ++ offeredCallSelectSql("action", "operation", tool_defs.sql.runnerOf("tool.owner", "tool.name")) ++ ")";
 }
 
-pub const stopped_text = "Action was stopped.";
+const stopped_text = attempt_settlement.direct_stop_text;
 
-pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, sized: history_totals.Sized, otherwise: ActionResolutionCode) !void {
+fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, sized: history_totals.Sized, otherwise: ActionResolutionCode) !void {
     const turn_id = found.turn_id.get();
     const positions = try r.positions(found.session);
     const position = try positions.take(1);
@@ -1509,6 +1517,82 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
     try turn_domain.queueStopCompletion(r, completion, turn_id);
     try turn_domain.queueContinuation(r, turn_id, found.session);
 }
+
+pub const AppExpiry = struct {
+    value: content_domain.Import = undefined,
+    text_bytes: ExpiryBuffer = undefined,
+    text: []const u8 = &.{},
+
+    fn beginIfDue(e: *AppExpiry, r: anytype, id: u64, held: *const held_facts.Row, completion: *turn_domain.stopped_turn.Result) !bool {
+        if (held.runner != .app) return false;
+        const until = held.wait_until orelse return error.CorruptStore;
+        if (try r.milliseconds() < until) return false;
+        e.beginHeld(r, id, held.turn_id.get(), held.wait_ms orelse return error.CorruptStore, held.direct_stop, completion);
+        return true;
+    }
+
+    pub fn beginUnclaimed(e: *AppExpiry, r: anytype, wait_ms: u64) void {
+        e.lookup(r, e.expiredText(.unclaimed, wait_ms));
+    }
+
+    pub fn beginHeld(e: *AppExpiry, r: anytype, id: u64, turn_id: u64, wait_ms: u64, direct_stop: bool, completion: *turn_domain.stopped_turn.Result) void {
+        e.lookup(r, if (direct_stop) stopped_text else e.expiredText(.claimed, wait_ms));
+        r.read(turn_domain.stopped_turn, .{ .turn_id = turn_id, .resolving_action_id = id }, completion);
+    }
+
+    fn lookup(e: *AppExpiry, r: anytype, text: []const u8) void {
+        e.text = text;
+        e.value = .ofBytes(text, false);
+        content_domain.lookup(r, &e.value);
+    }
+
+    pub fn save(e: *AppExpiry, r: anytype) !u64 {
+        if (r.faults().content_import) return error.InjectedContentImportFailure;
+        return content_domain.singleChunk(r, &e.value, e.text);
+    }
+
+    pub fn finishHeld(e: *AppExpiry, r: anytype, final: *sourced_input.Final, id: u64, held: *const held_facts.Row, completion: turn_domain.stopped_turn.Result) !void {
+        const content_id = try e.save(r);
+        try endHeld(r, final, id, held, completion, content_id, e.value.sized(), .indeterminate);
+        app_call.endWait(r, id, held.session);
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+    }
+
+    const ExpiryBuffer = [96]u8;
+
+    const Stage = enum { unclaimed, claimed };
+
+    fn expiredText(e: *AppExpiry, stage: Stage, wait_ms: u64) []const u8 {
+        const lead = switch (stage) {
+            .unclaimed => "No app claimed this call within",
+            .claimed => "The app claimed this call but did not answer within",
+        };
+        const Unit = struct { ms: u64, name: []const u8 };
+        const units = [_]Unit{ .{ .ms = 3_600_000, .name = "hour" }, .{ .ms = 60_000, .name = "minute" }, .{ .ms = 1_000, .name = "second" } };
+        for (units) |unit| if (wait_ms % unit.ms == 0) {
+            const count = wait_ms / unit.ms;
+            return std.fmt.bufPrint(&e.text_bytes, "{s} {d} {s}{s}.", .{ lead, count, unit.name, if (count == 1) "" else "s" }) catch unreachable;
+        };
+        return std.fmt.bufPrint(&e.text_bytes, "{s} {d} ms.", .{ lead, wait_ms }) catch unreachable;
+    }
+
+    test "the expiry text names the stage and the wait in its largest whole unit" {
+        var expiry: AppExpiry = .{};
+        const cases = [_]struct { Stage, u64, []const u8 }{
+            .{ .unclaimed, 900_000, "No app claimed this call within 15 minutes." },
+            .{ .unclaimed, 60_000, "No app claimed this call within 1 minute." },
+            .{ .unclaimed, 3_600_000, "No app claimed this call within 1 hour." },
+            .{ .unclaimed, 7_200_000, "No app claimed this call within 2 hours." },
+            .{ .unclaimed, 90_000, "No app claimed this call within 90 seconds." },
+            .{ .unclaimed, 1_000, "No app claimed this call within 1 second." },
+            .{ .unclaimed, 1_500, "No app claimed this call within 1500 ms." },
+            .{ .unclaimed, std.math.maxInt(u64), "No app claimed this call within 18446744073709551615 ms." },
+            .{ .claimed, 600_000, "The app claimed this call but did not answer within 10 minutes." },
+            .{ .claimed, std.math.maxInt(u64), "The app claimed this call but did not answer within 18446744073709551615 ms." },
+        };
+        for (cases) |case| try std.testing.expectEqualStrings(case[2], expiry.expiredText(case[0], case[1]));
+    }
+};
 
 const UncertainChoice = struct {
     page: *RecoveryPage,
@@ -1545,7 +1629,7 @@ pub const RecoverUncertain = struct {
     pub fn fromClient(t: *const RecoverUncertain) bool {
         return t.input.scope == .closed;
     }
-    pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
+    pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch}, .expired = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const scans_sessions: transition.Scan = .routed;
@@ -1562,6 +1646,7 @@ pub const RecoverUncertain = struct {
     final_input: sourced_input.Final = .{},
     choice: UncertainChoice = undefined,
     facts: held_facts.Result = undefined,
+    expiry: AppExpiry = .{},
     cut: app_call.CutOff = .indeterminate,
     content: content_domain.Import = undefined,
     completion: turn_domain.stopped_turn.Result = undefined,
@@ -1596,10 +1681,11 @@ pub const RecoverUncertain = struct {
                 };
                 if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
                 if (found.held_turn_id == null) return error.SessionDamaged;
+                if (try t.expiry.beginIfDue(r, action_id, &found, &t.completion)) return .{ .round = .expired };
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.decide(found.restarts_left);
                 if (t.cut == .offer_again) {
                     queueAction(r, found.session, action_id, facts_writer.interrupted);
-                    app_call.restartWait(r, action_id, found.session);
+                    try app_call.restartWait(r, action_id, found.session);
                     r.write(offer_again, .{ .action_id = action_id, .session = found.session });
                     (try r.positions(found.session)).event(.action_offered_again);
                     return .commit;
@@ -1617,6 +1703,10 @@ pub const RecoverUncertain = struct {
                 content_domain.lookup(r, &t.content);
                 r.read(turn_domain.stopped_turn, .{ .turn_id = found.turn_id.get(), .resolving_action_id = action_id }, &t.completion);
                 return .{ .round = .completion };
+            },
+            .expired => {
+                try t.expiry.finishHeld(r, &t.final_input, action_id, &t.facts.?, t.completion);
+                return .commit;
             },
             .completion => {
                 const found = &t.facts.?;

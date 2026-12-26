@@ -62,41 +62,6 @@ pub const HomeWait = struct {
     }
 };
 
-const max_expired_text_bytes = 96;
-
-const Stage = enum { unclaimed, claimed };
-
-fn expiredText(stage: Stage, wait_ms: u64, buffer: *[max_expired_text_bytes]u8) []const u8 {
-    const lead = switch (stage) {
-        .unclaimed => "No app claimed this call within",
-        .claimed => "The app claimed this call but did not answer within",
-    };
-    const Unit = struct { ms: u64, name: []const u8 };
-    const units = [_]Unit{ .{ .ms = 3_600_000, .name = "hour" }, .{ .ms = 60_000, .name = "minute" }, .{ .ms = 1_000, .name = "second" } };
-    for (units) |unit| if (wait_ms % unit.ms == 0) {
-        const count = wait_ms / unit.ms;
-        return std.fmt.bufPrint(buffer, "{s} {d} {s}{s}.", .{ lead, count, unit.name, if (count == 1) "" else "s" }) catch unreachable;
-    };
-    return std.fmt.bufPrint(buffer, "{s} {d} ms.", .{ lead, wait_ms }) catch unreachable;
-}
-
-test "the expiry text names the stage and the wait in its largest whole unit" {
-    var buffer: [max_expired_text_bytes]u8 = undefined;
-    const cases = [_]struct { Stage, u64, []const u8 }{
-        .{ .unclaimed, 900_000, "No app claimed this call within 15 minutes." },
-        .{ .unclaimed, 60_000, "No app claimed this call within 1 minute." },
-        .{ .unclaimed, 3_600_000, "No app claimed this call within 1 hour." },
-        .{ .unclaimed, 7_200_000, "No app claimed this call within 2 hours." },
-        .{ .unclaimed, 90_000, "No app claimed this call within 90 seconds." },
-        .{ .unclaimed, 1_000, "No app claimed this call within 1 second." },
-        .{ .unclaimed, 1_500, "No app claimed this call within 1500 ms." },
-        .{ .unclaimed, std.math.maxInt(u64), "No app claimed this call within 18446744073709551615 ms." },
-        .{ .claimed, 600_000, "The app claimed this call but did not answer within 10 minutes." },
-        .{ .claimed, std.math.maxInt(u64), "The app claimed this call but did not answer within 18446744073709551615 ms." },
-    };
-    for (cases) |case| try std.testing.expectEqualStrings(case[2], expiredText(case[0], case[1], &buffer));
-}
-
 pub const ExpireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
@@ -114,9 +79,7 @@ pub const ExpireOne = struct {
     waiting: oldest_waiting.Result = null,
     held: action.held_facts.Result = null,
     completion: turn_domain.stopped_turn.Result = null,
-    content: content.Import = undefined,
-    text_bytes: [max_expired_text_bytes]u8 = undefined,
-    text: []const u8 = &.{},
+    expiry: action.AppExpiry = .{},
     final_input: sourced_input.Final = .{},
     ended: bool = false,
 
@@ -136,31 +99,29 @@ pub const ExpireOne = struct {
         const action_id = waiting.action_id.get();
         if (r.discovered(&waiting.session.ref)) |away| return .{ .done = .{ .routed = away } };
         if (at == .facts) {
-            t.text = if (waiting.claimed and waiting.direct_stop) action.stopped_text else expiredText(if (waiting.claimed) .claimed else .unclaimed, waiting.wait_ms, &t.text_bytes);
-            t.content = .ofBytes(t.text, false);
-            content.lookup(r, &t.content);
             if (waiting.claimed) {
+                t.expiry.beginHeld(r, action_id, waiting.turn_id.get(), waiting.wait_ms, waiting.direct_stop, &t.completion);
                 r.read(action.held_facts, .{ .action_id = action_id, .session = &t.waiting.?.session.ref }, &t.held);
-                r.read(turn_domain.stopped_turn, .{ .turn_id = waiting.turn_id.get(), .resolving_action_id = action_id }, &t.completion);
+            } else {
+                t.expiry.beginUnclaimed(r, waiting.wait_ms);
             }
             return .{ .round = .content };
         }
-        if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const content_id = try content.singleChunk(r, &t.content, t.text);
         if (waiting.claimed) {
             const held = &(t.held orelse return error.ActionSelectionChanged);
-            try action.endHeld(r, &t.final_input, action_id, held, t.completion, content_id, t.content.sized(), .indeterminate);
+            try t.expiry.finishHeld(r, &t.final_input, action_id, held, t.completion);
         } else {
+            const content_id = try t.expiry.save(r);
             try action.queueLocalResolution(r, .{
                 .session = waiting.session.ref,
                 .action_id = action_id,
                 .parent_operation_id = waiting.parent_operation_id.get(),
                 .turn_id = waiting.turn_id.get(),
-            }, waiting.session, .refused(content_id, t.content.sized()), waiting.background, null);
-            try t.final_input.admit(r, &waiting.session, action_id, content_id, t.content.sized(), .{ .background = waiting.background, .stopped = false });
+            }, waiting.session, .refused(content_id, t.expiry.value.sized()), waiting.background, null);
+            try t.final_input.admit(r, &waiting.session, action_id, content_id, t.expiry.value.sized(), .{ .background = waiting.background, .stopped = false });
+            app_call.endWait(r, action_id, waiting.session);
+            if (r.faults().before_commit) return error.InjectedCommitFailure;
         }
-        app_call.endWait(r, action_id, waiting.session);
-        if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.ended = true;
         return .commit;
     }
