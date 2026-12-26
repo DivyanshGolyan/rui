@@ -9933,9 +9933,9 @@
     },
     {
       "name": "host-settings-restore",
-      "note": "Runs before host-settings-invalid and leaves the Store as it found it. A start refused for invalid host.json offers restore beside retry; restore puts back the applied settings and the Host starts",
+      "note": "Opening Overview after the Host stops applies saved settings. Restore puts them back after invalid host.json prevents startup.",
       "open": "overview",
-      "needs": ["settings-connections-saved", "settings-connections-signed-in"],
+      "needs": ["host-stopped"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -9958,9 +9958,9 @@
     },
     {
       "name": "host-settings-invalid",
-      "note": "Keep last: it leaves host.json invalid for any state after it. A start refused for invalid host.json gives the Host's reason on the Host line (short words when narrow) and offers retry",
+      "note": "With an applied checkpoint and invalid host.json, the stopped Host offers retry and restore. The wide view also shows why startup failed.",
       "open": "overview",
-      "needs": ["settings-connections-saved", "settings-connections-signed-in"],
+      "needs": ["host-stopped"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
