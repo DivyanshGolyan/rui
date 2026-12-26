@@ -70,7 +70,7 @@ function retryStatusRead(error: unknown, attempt: number): boolean {
 	return error instanceof RuiUnavailableError || attempt === 0;
 }
 
-function singleFlight(pass: () => Promise<void>, fail: (error: unknown) => void): { kick(): void; idle(): Promise<void> } {
+function singleFlight(pass: () => Promise<void>, fail: (error: unknown) => void) {
 	let running: Promise<void> | undefined;
 	let again = false;
 	const kick = () => {
@@ -88,10 +88,7 @@ function singleFlight(pass: () => Promise<void>, fail: (error: unknown) => void)
 				}
 			});
 	};
-	const idle = async () => {
-		while (running) await running;
-	};
-	return { kick, idle };
+	return { kick, get pending() { return running; } };
 }
 
 export function serveAppTools(link: ServeLink, lane: string, tools: readonly AppTool[], options: ServeOptions = {}): AppToolServer {
@@ -164,10 +161,8 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				if (!running.aborted) fail(error);
 			});
 			runningCalls.set(call.handle, { session: call.session, recheck: status.kick });
-			if (changedDuringClaim) {
-				status.kick();
-				await status.idle();
-			}
+			if (changedDuringClaim) status.kick();
+			while (status.pending) await status.pending;
 			if (running.aborted) return;
 			let outcome: "succeeded" | "failed" = "succeeded";
 			let text: string;
@@ -176,7 +171,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				const argumentsText = (await link.exchange("/v1/read-action-arguments", (store) => JSON.stringify({
 					version: WIRE_VERSION, kind: "read_action_arguments", store, session: call.session, action: call.action,
 				} satisfies Schemas["ReadActionArgumentsRequest"]), undefined, undefined, running)).toString("utf8");
-				await status.idle();
+				do await status.pending; while (status.pending);
 				if (running.aborted) return;
 				const result = await tool.run(JSON.parse(argumentsText), {
 					session: call.session,
@@ -195,7 +190,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 				outcome = "failed";
 				text = error instanceof Error ? error.message || error.name : String(error);
 			}
-			await status.idle();
+			do await status.pending; while (status.pending);
 			if (running.aborted) return;
 			const delivery = submit(call.handle, outcome, text).catch(fail).finally(() => deliveries.delete(call.handle));
 			deliveries.set(call.handle, delivery);
@@ -256,7 +251,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 			departed.abort();
 			line.close();
 			runningCalls.clear();
-			await claimer.idle();
+			while (claimer.pending) await claimer.pending;
 		}
 	};
 
