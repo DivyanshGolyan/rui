@@ -1608,6 +1608,8 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
             request.fallback = null;
             self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
                 stderr.diagnostic("rui: leaving this window: {s}\n", .{@errorName(err)});
+        } else {
+            _ = stderr.writeReceipt(self.kept.relaunchReceipts().previous);
         }
         return request;
     }
@@ -1690,7 +1692,7 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
     errdefer gpa.free(bytes);
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.kept.build.?});
     errdefer gpa.free(executable);
-    const fallback: ?Relaunch.Fallback = if (guided) null else .{ .receipt = try gpa.dupe(u8, self.kept.receipt()), .open = open };
+    const fallback: ?Relaunch.Fallback = if (guided) null else .{ .receipt = try gpa.dupe(u8, self.kept.relaunchReceipts().fallback), .open = open };
     errdefer if (fallback) |value| gpa.free(value.receipt);
     try self.images.handOver();
     return .{ .executable = executable, .handoff = bytes, .fallback = fallback };

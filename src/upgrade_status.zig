@@ -339,7 +339,7 @@ pub const Window = struct {
         const space = self.columns -| gwidth.gwidth(self.running, self.width);
         if (space >= gwidth.gwidth(detail, self.width)) return detail;
         if (result == .incompatible) return " · restart";
-        const compact = std.fmt.bufPrint(buffer, "{s}{f}", .{ if (self.unicode) " → " else " ->", version }) catch unreachable;
+        const compact = std.fmt.bufPrint(buffer, "{s}{f}", .{ if (self.unicode) "→" else "->", version }) catch unreachable;
         if (space >= gwidth.gwidth(compact, self.width)) return compact;
         return if (self.relaunch_held) " · held" else reopen;
     }
