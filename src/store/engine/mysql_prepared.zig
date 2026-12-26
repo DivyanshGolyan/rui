@@ -15,8 +15,6 @@ pub fn eligible(comptime S: type) bool {
 
 pub const Node = struct {
     generations: [store_slice.max_count]u64 = @splat(0),
-    next: ?*Node = null,
-    statement: ?*const Statement = null,
 };
 
 pub const Buffered = struct {
@@ -53,12 +51,6 @@ pub const Buffered = struct {
     }
 };
 
-pub const Statement = struct {
-    name: []const u8,
-    prepare: []const u8,
-};
-
-threadlocal var registry: ?*Node = null;
 var generations: std.atomic.Value(u64) = .init(0);
 
 pub fn newGeneration() u64 {
@@ -71,7 +63,6 @@ pub fn For(comptime S: type) type {
         const text = preparedText(S.mysql, S.Args);
         pub const name = nameOf(text);
         pub const prepare = "PREPARE " ++ name ++ " FROM '" ++ quoted(text) ++ "';";
-        const statement: Statement = .{ .name = name, .prepare = prepare };
         threadlocal var node: Node = .{};
 
         pub fn preparing(lane: usize, generation: u64, building: *const Buffered) bool {
@@ -79,11 +70,6 @@ pub fn For(comptime S: type) type {
         }
 
         fn buffer(building: *Buffered, entry: u8) void {
-            if (node.statement == null) {
-                node.statement = &statement;
-                node.next = registry;
-                registry = &node;
-            }
             building.entries[building.len] = entry;
             building.nodes[building.len] = &node;
             building.len += 1;

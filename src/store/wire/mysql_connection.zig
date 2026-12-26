@@ -139,8 +139,6 @@ pub const Connection = struct {
     quiet: u16,
     quiet_due: u16,
     assign_end: usize,
-    assign_start: usize,
-    assign_last: usize,
     assigned: u16,
     context: ?tls.Context,
     session: ?tls.Session,
@@ -329,9 +327,7 @@ pub const Connection = struct {
         self.head = prefix_len;
         self.quiet = 0;
         self.quiet_due = 0;
-        self.assign_start = 0;
         self.assign_end = 0;
-        self.assign_last = 0;
         self.assigned = 0;
         self.session = null;
         self.cipher_len = 0;
@@ -570,7 +566,6 @@ pub const Connection = struct {
             const gap = self.quietStatement("SET ".len + len + 1);
             @memcpy(gap[0..4], "SET ");
             gap[gap.len - 1] = ';';
-            self.assign_start = self.head - gap.len;
             self.assign_end = self.head - 1;
             self.assigned = number;
             return .{ .number = number, .into = gap[4 .. gap.len - 1] };
@@ -679,7 +674,6 @@ pub const Connection = struct {
         self.recordQuery(end - prefix_len);
         self.settings_due = self.messageSettings().len != 0;
         self.quiet_due = self.quiet;
-        self.assign_last = self.assign_end;
         self.plaintext = self.writer.buffer[0..end];
     }
 
