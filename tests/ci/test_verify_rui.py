@@ -284,6 +284,7 @@ class VerifyRuiTest(unittest.TestCase):
                     launch(run, restartable=restartable, without_preload=without_preload,
                            processes=host_processes(real_spawn))
                 argv = captured["argv"]
+                self.assertIn("providers={}", argv)
                 self.assertIn("providers.codex.unauthenticated=true", argv)
                 self.assertIn("providers.codex.endpoint=http://127.0.0.1:1234/responses", argv)
                 self.assertIn(str(run.store), argv)
