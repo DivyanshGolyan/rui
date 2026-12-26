@@ -2192,9 +2192,9 @@ pub const Store = struct {
         return &owned_lanes[index];
     }
 
-    fn turnOrderHeld(lane: *Lane, request: TurnRequest) error{}!TurnOrder {
-        const owned_lanes = lane.host.lanes();
-        const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
+    pub fn turnOrder(self: *Store, request: TurnRequest) TurnOrder {
+        const owned_lanes = self.lanes();
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         var has_work: [store_slice.max_count]bool = undefined;
         for (owned_lanes, has_work[0..owned_lanes.len]) |*other, *work| work.* = !other.currentForTesting() or other.eligible(request);
         var order: TurnOrder = .{};
@@ -2208,15 +2208,6 @@ pub const Store = struct {
         if (count == 1) return;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         owned.turns.served(lane.index, @intCast(count));
-    }
-
-    pub fn markTurnServed(self: *Store, lane: *Lane) error{StoreFenced}!void {
-        if (self.lanes().len == 1) return;
-        return self.queue().runSettled(markTurnServedHeld, lane, .{});
-    }
-
-    fn markTurnServedHeld(lane: *Lane) error{}!void {
-        lane.host.turnServed(lane);
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -2686,15 +2677,7 @@ pub const Store = struct {
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
-        const order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.core});
-        for (order.lanes[0..order.len]) |index| {
-            const lane = &self.lanes()[index];
-            if (try @import("testing_live.zig").pickCore(std.testing.allocator, lane, capacity)) |work| {
-                try self.markTurnServed(lane);
-                return work;
-            }
-        }
-        return null;
+        return @import("testing_live.zig").nextCoreWork(std.testing.allocator, self, capacity);
     }
 
     fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime runner: tool_record.Runner) !PickWork(runner).Result {
@@ -2810,18 +2793,10 @@ pub const Store = struct {
 
     pub fn nextAction(self: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         if (runner != .bash and runner != .mcp and runner != .read_image and runner != .github_pr_watch and runner != .timer) @compileError("only Action runners can select Actions");
-        const request: TurnRequest = if (runner == .bash) .bash else .action;
-        const order = try self.queue().run(turnOrderHeld, self.bind(), .{request});
-        for (order.lanes[0..order.len]) |index| {
-            const lane = &self.lanes()[index];
-            if (try self.queue().run(nextActionHeld, lane, .{ runner, capacity })) |selected| {
-                try self.markTurnServed(lane);
-                return selected;
-            }
-        }
-        return null;
+        return @import("testing_live.zig").nextAction(std.testing.allocator, self, runner, capacity);
     }
-    fn nextActionHeld(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
+
+    pub fn pickAction(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         const entry = try enter(lane, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, switch (runner) {
@@ -4611,7 +4586,7 @@ pub const Lane = struct {
 
     pub fn detach(lane: *Lane) void {
         const inbox = &lane.inbox;
-        lane.awaitAnswers();
+        if (@import("builtin").is_test) lane.awaitUngroupedForTesting() else lane.awaitAnswers();
         const queue = lane.host.queue();
         queue.hold();
         defer queue.release();

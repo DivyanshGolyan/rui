@@ -4546,7 +4546,7 @@ test "a core call that is gone or cannot be read gives way at once, and another 
     }.run);
 }
 
-test "a test admission is refused while the lane's owner is using or has stopped it" {
+test "a test call is refused while the lane's owner is using or has stopped it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -4563,6 +4563,8 @@ test "a test admission is refused while the lane's owner is using or has stopped
             try std.testing.expect(try unit.submit(.{ .survey = .{ .paused = false, .capacity = .{ .free_credit = .one, .mcp_open = false } } }));
             try std.testing.expect(!unit.idle());
             try std.testing.expectError(error.StoreFenced, storage.admitNextModelAttempt(.{}));
+            try std.testing.expectError(error.StoreFenced, storage.nextAction(.bash, .{ .free_credit = .one, .mcp_open = false }));
+            try std.testing.expectError(error.StoreFenced, storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false }));
             unit.settleForTesting();
             try unit.completion().survey;
             try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
