@@ -685,6 +685,83 @@ pub fn startBash(self: *Slots, lifecycle: *server_host.Lifecycle, slot: *Executi
     if (ready) |set| self.changeBash(slot, watchBash, .{ set, @as(u32, @intCast(self.indexOf(slot))) });
 }
 
+test "quiet Bash deadlines retain their order and expire exactly once across the full timeout range" {
+    const last_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
+    const started = std.Io.Timestamp.fromNanoseconds(std.math.maxInt(u64) % std.time.ns_per_ms).withClock(.awake);
+    const timeouts = [_]u64{ std.math.maxInt(i64), last_ms + 1, last_ms, 10 };
+    var entries: [timeouts.len]Entry = undefined;
+    var slots: Slots = .{ .table = testSlots(&entries, &.{}), .pool = undefined };
+    var lifecycle: server_host.Lifecycle = undefined;
+    const ready = try bash.ReadySet.open();
+    defer ready.close();
+    var commands: [timeouts.len]bash.Execution = undefined;
+    var watches: [timeouts.len]?bash.ReadySet = @splat(null);
+    defer for (watches) |watch| if (watch) |set| set.close();
+    for (timeouts, 0..) |ms, index| {
+        watches[index] = try bash.ReadySet.open();
+        commands[index] = testExecution(1, started, ms, watches[index].?.handle);
+        const slot = slots.at(index);
+        slots.table.set(slot, .{ .bash_preparing = .{ .attempt = .{
+            .parts = undefined,
+            .token = .{ .index = @intCast(index), .generation = 1 },
+            .labels = undefined,
+            .background_after_ms = null,
+            .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = index },
+        } } });
+        slots.startBash(&lifecycle, slot, &commands[index], ready);
+    }
+
+    const Service = struct {
+        fn expire(command: *bash.Execution, now: std.Io.Clock.Timestamp) ?bash.Execution.TimeoutAction {
+            command.faults.lifecycle = .signal;
+            return command.applyDueDeadline(now);
+        }
+    };
+    var remaining: usize = timeouts.len;
+    while (remaining > 0) {
+        remaining -= 1;
+        const expected_ns = started.raw.nanoseconds + @as(i96, timeouts[remaining]) * std.time.ns_per_ms;
+        const before = std.Io.Timestamp.fromNanoseconds(expected_ns - 1).withClock(.awake);
+        const now = std.Io.Timestamp.fromNanoseconds(expected_ns).withClock(.awake);
+        try std.testing.expect(slots.dueBash(before) == null);
+        var due = slots.dueBash(now) orelse return error.TestExpectedResult;
+        const slot = due.next() orelse return error.TestExpectedResult;
+        try std.testing.expectEqual(slots.at(remaining), slot);
+        const expiry = slots.changeBash(slot, Service.expire, .{now}) orelse return error.TestExpectedResult;
+        try std.testing.expectEqual(expected_ns, expiry.deadline_ns);
+        try std.testing.expect(expiry.signal_failed);
+        try std.testing.expect(due.next() == null);
+        try std.testing.expect(slots.dueBash(now) == null);
+    }
+}
+
+test "Bash deadline traces report the original nanoseconds at launch and after late service" {
+    const started = std.Io.Timestamp.fromNanoseconds(551_615).withClock(.awake);
+    var command = testExecution(1, started, std.math.maxInt(i64), null);
+    command.faults.lifecycle = .signal;
+    const established = command.deadlineNs();
+    const late = std.Io.Timestamp.fromNanoseconds(@as(i96, established) + 1).withClock(.awake);
+    const expiry = command.applyDueDeadline(late) orelse return error.TestExpectedResult;
+    const binding: store_module.ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = 1 };
+    var probes = server_host.Probes.init(std.testing.io, .{ .phase_trace = true });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const output = try tmp.dir.createFile(std.testing.io, "trace", .{ .read = true });
+    defer output.close(std.testing.io);
+    const saved = std.c.dup(2);
+    if (saved < 0) return error.TestRedirectFailed;
+    defer _ = std.c.close(saved);
+    {
+        if (std.c.dup2(output.handle, 2) != 2) return error.TestRedirectFailed;
+        defer std.debug.assert(std.c.dup2(saved, 2) == 2);
+        probes.traceActionDeadline("bash_deadline_established", established, false, binding);
+        probes.traceActionDeadline("bash_deadline_serviced", expiry.deadline_ns, expiry.signal_failed, binding);
+    }
+    var bytes: [1024]u8 = undefined;
+    const written = bytes[0..try output.readPositionalAll(std.testing.io, &bytes, 0)];
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, written, "\"deadline_ns\":\"9223372036854775807551615\""));
+}
+
 fn watchBash(command: *bash.Execution, set: bash.ReadySet, token: u32) void {
     set.watch(command, token);
 }
