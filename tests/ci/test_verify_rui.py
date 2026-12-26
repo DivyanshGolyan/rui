@@ -1780,9 +1780,10 @@ while True:
         for failing, outcome in ((None, "movie.mp4"), (".mp4", None), (".gif", "error")):
             with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
                 gif = Path(directory) / "movie.gif"
-                gif.with_name("frames.concat").touch()
+                gif.with_name("frames.concat").write_text("frames")
                 ffmpeg = Path(directory) / "ffmpeg"
-                ffmpeg.write_text('#!/bin/sh\nfor out; do [ "$before" != -i ] || cat "$out" || exit 1; before=$out; done\n'
+                ffmpeg.write_text('#!/bin/sh\nfor out; do [ "$before" != -i ] || seen=$seen$(cat "$out") || exit 1; before=$out; done\n'
+                                  'case "$seen" in frames*) ;; *) echo "no frames" >&2; exit 1;; esac\n'
                                   f'case "$out" in *{failing or "nothing"}) echo broken >&2; exit 1;; esac\n: > "$out"\n')
                 ffmpeg.chmod(0o700)
                 with patch.dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}"), contextlib.redirect_stderr(io.StringIO()):
@@ -1823,15 +1824,16 @@ while True:
 
     def test_select_row_walks_a_full_overview_and_refuses_a_scrolled_one(self):
         steps, keys = self.helper["frame_steps"], self.helper["KEYS"]
-        def painted(selected):
+        def painted(selected, bold=False):
             rows = ["   Chats  Archived", " Root"]
             def cell(data, row):
-                return types.SimpleNamespace(data=data, bold=False, reverse=False, underline=0,
+                return types.SimpleNamespace(data=data, bold=row == 1 and bold, reverse=False, underline=0,
                                              bg=(1, 2, 3) if row == 1 and selected else None)
             cells = [[cell(data, row) for data in text] for row, text in enumerate(rows)]
             return types.SimpleNamespace(completed="\n".join(rows), completed_cells=cells,
                                          style=lambda _text: cells[1][1])
-        self.assertFalse(self.helper["overview_selected"](painted(False), "Root"))
+        for bold in (False, True):
+            self.assertFalse(self.helper["overview_selected"](painted(False, bold), "Root"))
         written = []
         terminal = types.SimpleNamespace(status=None, write=written.append,
                                          wait=lambda predicate, *_a, **_k: self.assertTrue(predicate(painted(True))))
