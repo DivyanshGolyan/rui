@@ -829,7 +829,7 @@ class SelectionTest(unittest.TestCase):
         before = "fn run() void {\n    one();\n}\nfn idle() void {}\n"
         contents = {path: (before, before.replace("one()", "two()"))}
         fixtures = dict.fromkeys(("runner", "larger", "bystander"), ((), (), ()))
-        graph = self.graph({path: "", other_path: ""}, fixtures)
+        graph = self.graph({path: "", other_path: ""}, fixtures, unit_roots={"test-logic": (path,)})
         available = AVAILABLE | fixtures.keys()
         cases = {
             "map names runners": ({"fixtures": {"runner": {path: ["run"]}, "larger": {path: ["run", "idle"]},
