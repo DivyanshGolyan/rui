@@ -25,11 +25,20 @@ session_refs() {
     "$rui" session list --store "$store" --all | python3 -c 'import json, sys; print(json.dumps(sorted(row["reference"] for row in json.load(sys.stdin)["sessions"])))'
 }
 
+ready_socket() {
+    PYTHONPATH="$root/tests/integration" python3 - "$1" <<'PY'
+import sys
+from host_process import readiness_fields
+with open(sys.argv[1]) as ready:
+    print(readiness_fields(ready.readline())["socket"])
+PY
+}
+
 wire_configure() {
     PYTHONPATH="$root/tests/integration" python3 - "$rui" "$store" "$ready" "$@" <<'PYWIRE'
 import json, pathlib, socket, subprocess, sys
 import os_semantics
-from host_process import WIRE_VERSION
+from host_process import WIRE_VERSION, readiness_fields
 from product_defaults import compaction_trigger
 binary, store, ready, key, record, encoded, *drop = sys.argv[1:]
 values = json.loads(encoded)
@@ -53,7 +62,7 @@ if not drop:
     sys.exit(subprocess.run([binary, 'request', 'recover', '--store', store,
         '--record', record, '--kind', 'configure'], timeout=15).returncode)
 assert drop == ['after-commit'], drop
-socket_path = dict(part.split('=', 1) for part in pathlib.Path(ready).read_text().split()[1:])['socket']
+socket_path = readiness_fields(pathlib.Path(ready).read_text())['socket']
 with os_semantics.unix_stream() as client:
     client.settimeout(15)
     client.connect(socket_path)
@@ -295,7 +304,7 @@ while ! grep -q '^ready ' "$drain_ready"; do
     fi
     sleep 0.01
 done
-drain_socket=$(sed -n 's/.* socket=\([^ ]*\).*/\1/p' "$drain_ready")
+drain_socket=$(ready_socket "$drain_ready")
 PYTHONPATH="$root/tests/integration" python3 - "$rui" "$drain_socket" "$drain_store" "$root" "$state" <<'PY'
 import json, os, pathlib, socket, subprocess, sys, time
 import os_semantics
@@ -647,7 +656,7 @@ contains "$before_retry" '"status":"accepted"'
 contains "$before_retry" '"replayed":false'
 before_session=$(printf '%s' "$before_retry" | session_id)
 
-socket=$(sed -n 's/.* socket=\([^ ]*\).*/\1/p' "$ready")
+socket=$(ready_socket "$ready")
 PYTHONPATH="$root/tests/integration" python3 - "$socket" "$store" "$main_session" <<'PY'
 import json, socket, sys
 import os_semantics
@@ -848,9 +857,9 @@ start_host
 PYTHONPATH="$root/tests/integration" python3 - "$ready" "$store" "$host_pid" <<'PYCRASH'
 import json, os, signal, socket, sys, time
 import os_semantics
-from host_process import WIRE_VERSION
+from host_process import WIRE_VERSION, readiness_fields
 ready, store, pid = sys.argv[1:]
-fields = dict(part.split("=", 1) for part in open(ready).read().split()[1:])
+fields = readiness_fields(open(ready).readline())
 request = {"version":WIRE_VERSION, "kind":"configure", "store":store, "key":"crashed-first", "session":"", "configuration":{}}
 prefix = json.dumps(request)[:-2] + '"instructions":"'
 with os_semantics.unix_stream() as connection:
@@ -1037,7 +1046,7 @@ while ! grep -q '^ready ' "$format_ready"; do
     fi
     sleep 0.01
 done
-format_socket=$(sed -n 's/.* socket=\([^ ]*\).*/\1/p' "$format_ready")
+format_socket=$(ready_socket "$format_ready")
 kill -9 "$extra_pid"
 wait "$extra_pid" 2>/dev/null || true
 extra_pid=

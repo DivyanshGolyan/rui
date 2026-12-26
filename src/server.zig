@@ -1707,6 +1707,17 @@ noinline fn reportWrongStoreVersion(store_path: []const u8, found_schema_version
     _ = rui_write_readiness(2, text.ptr, text.len);
 }
 
+const ReadinessPath = struct {
+    bytes: []const u8,
+
+    pub fn format(self: ReadinessPath, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (std.mem.findAny(u8, self.bytes, "\r\n") == null) return writer.writeAll(self.bytes);
+        try writer.writeAll("file:");
+        const path: std.Uri.Component = .{ .raw = self.bytes };
+        try path.formatPath(writer);
+    }
+};
+
 noinline fn writeReadiness(
     paths: *const platform.Paths,
     instance: protocol.InstanceId,
@@ -1719,10 +1730,10 @@ noinline fn writeReadiness(
 ) !void {
     var ready: protocol.DiagnosticBuffer = .{};
     const instance_hex = std.fmt.bytesToHex(instance, .lower);
-    try ready.appendFmt("ready instance={s} store={s} socket={s} active_capacity={d} intake_capacity={d} descriptor_requirement={d} descriptor_limit={s} custody_record_bytes={d} execution_slot_bytes={d} model_preparation_bytes={d} scratch_limit_bytes={d} retention_entry_bytes={d} retention_capacity={d} bash_execution=enabled execution={s}", .{
+    try ready.appendFmt("ready instance={s} store={f} socket={f} active_capacity={d} intake_capacity={d} descriptor_requirement={d} descriptor_limit={s} custody_record_bytes={d} execution_slot_bytes={d} model_preparation_bytes={d} scratch_limit_bytes={d} retention_entry_bytes={d} retention_capacity={d} bash_execution=enabled execution={s}", .{
         &instance_hex,
-        paths.store_identity.slice(),
-        paths.socket.slice(),
+        ReadinessPath{ .bytes = paths.store_identity.slice() },
+        ReadinessPath{ .bytes = paths.socket.slice() },
         active_capacity,
         intake_capacity,
         descriptor_requirement,

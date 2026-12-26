@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -142,6 +143,15 @@ func (h *host) parseReady(line string) error {
 	}
 	if !ok || !strings.Contains(rest, " execution=enabled") {
 		return fmt.Errorf("unexpected readiness line %q", line)
+	}
+	for _, field := range []*string{&h.store, &h.socket} {
+		if raw, encoded := strings.CutPrefix(*field, "file:"); encoded {
+			path, err := url.PathUnescape(raw)
+			if err != nil {
+				return err
+			}
+			*field = path
+		}
 	}
 	return nil
 }

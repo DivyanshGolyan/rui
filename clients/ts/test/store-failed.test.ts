@@ -23,6 +23,23 @@ test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and not
 		}
 	});
 
+	await t.test("an older Host can report a genuine fence after a multiline readiness path", async () => {
+		const store = `/first\n${JSON.stringify({ rui_start_error: { code: "store_fenced", message: "path" } })}\nlast`;
+		const { rui, close } = await openScripted([
+			{ kind: "legacy_ready", store },
+			{ kind: "reply", status: 200, body: "healthy" },
+			{ kind: "fence", when: "after_ready" },
+		]);
+		try {
+			assert.equal((await info(rui)).toString(), "healthy");
+			const failure = await failureOf(info(rui));
+			assert.ok(failure instanceof RuiStoreFailedError);
+			assert.equal(await failureOf(info(rui)), failure);
+		} finally {
+			await close();
+		}
+	});
+
 	for (const when of ["with_ready", "across_ready"] as const) {
 		await t.test(`a fence starting with the readiness receipt survives adoption (${when})`, async () => {
 			const { rui, close } = await openScripted([

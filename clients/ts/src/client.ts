@@ -524,42 +524,51 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 		throw new AttemptFailed(new RuiUnavailableError(`could not start ${launch.binary}`, { cause: error }), undefined);
 	}
 	spawned(child);
-	const stdout: Buffer[] = [];
 	const receipt = Buffer.alloc(READINESS_RECEIPT_BYTES);
 	let receiptBytes = 0;
 	let readyInstance: string | undefined;
-	let outputBytes = 0;
-	const capture = (chunk: Buffer) => {
-		if (receiptBytes < receipt.length) {
-			receiptBytes += chunk.copy(receipt, receiptBytes, 0, receipt.length - receiptBytes);
-			if (receiptBytes === receipt.length) readyInstance = readinessInstance(receipt);
-		}
-		if (outputBytes + chunk.length <= 64 * 1024) {
-			stdout.push(chunk);
-			outputBytes += chunk.length;
-		} else chunk.fill(0);
-	};
-	let capturing = true;
+	let refusal: RuiStartError | undefined;
 	let fence!: (cause: RuiStartError) => void;
 	const fenced = new Promise<RuiStartError>((done) => (fence = done));
 	const decoder = new StringDecoder("utf8");
 	let pending = "";
-	const fenceIn = (line: string) => {
-		const refusal = line.includes("store_fenced") ? startError(line) : undefined;
-		if (refusal?.code === "store_fenced") fence(refusal);
+	let readingLegacyPaths = false;
+	const observeLine = (line: string) => {
+		if (refusal?.code === "store_fenced") return;
+		if (line.startsWith("ready instance=") && (line.includes(" store=/") || line.includes(" socket=/"))) readingLegacyPaths = true;
+		if (readingLegacyPaths) {
+			readingLegacyPaths = !line.includes(`/${SOCKET_NAME} active_capacity=`);
+			return;
+		}
+		if (!line.includes("rui_start_error")) return;
+		const error = startError(line);
+		if (!error) return;
+		refusal = error;
+		if (error.code === "store_fenced") fence(error);
 	};
 	child.stdout?.on("data", (chunk: Buffer) => {
+		if (receiptBytes < receipt.length) {
+			receiptBytes += chunk.copy(receipt, receiptBytes, 0, receipt.length - receiptBytes);
+			if (receiptBytes === receipt.length) readyInstance = readinessInstance(receipt);
+		}
 		const lines = (pending + decoder.write(chunk)).split("\n");
-		if (capturing) capture(chunk);
-		else chunk.fill(0);
+		chunk.fill(0);
 		pending = lines.pop() ?? "";
 		if (pending.length > MAX_LINE_CHARS) pending = "";
-		for (const line of lines) fenceIn(line);
+		for (const line of lines) observeLine(line);
 	});
-	const outputEnded = new Promise<void>((done) => child.stdout?.once("close", done));
-	void outputEnded.then(() => fenceIn(pending + decoder.end()));
+	const outputEnded = new Promise<void>((done) => child.stdout?.once("close", () => {
+		observeLine(pending + decoder.end());
+		done();
+	}));
 	const launchError = new Promise<Error>((done) => child.once("error", done));
 	const exited = exitOf(child);
+	const exitObserved = observe(exited);
+	const outputObserved = observe(outputEnded);
+	const failAttempt = async (error: Error, exit?: Exit): Promise<never> => {
+		await waitForObservation(outputObserved, OUTPUT_GRACE_MS);
+		throw new AttemptFailed(refusal ?? error, exit);
+	};
 	child.unref();
 	(child.stdout as Socket | null)?.unref();
 	(child.stdin as unknown as Socket | null)?.unref();
@@ -579,38 +588,22 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 		while (ended === undefined) {
 			const info = readyInstance === undefined ? undefined : await probe(launch, readyInstance).catch(async (error: unknown) => {
 				if (error instanceof ConnectionError) return undefined;
+				if (error instanceof HostFenceReply && error.kind === "dispatch") {
+					await waitForObservation(exitObserved, CLOSE_GRACE_MS);
+				}
 				// Node: an unref'd child does not hold the event loop, which can drain while its exit is awaited.
-				child.kill("SIGKILL");
-				throw new AttemptFailed(error as Error, await exitHoldingLoop(child, exited));
+				if (!exitObserved.aborted) child.kill("SIGKILL");
+				return failAttempt(error as Error, await exitHoldingLoop(child, exited));
 			});
-			if (info) {
-				return {
-					child, instance: info.instance, info, exited, fenced,
-					exitObserved: observe(exited), outputObserved: observe(outputEnded),
-				};
-			}
+			if (info) return { child, instance: info.instance, info, exited, fenced, exitObserved, outputObserved };
 			await sleep(READY_POLL_MS);
 		}
 		if (ended instanceof Error) {
-			throw new AttemptFailed(new RuiUnavailableError(`could not start ${launch.binary}: ${ended.message}`, { cause: ended }), undefined);
+			return await failAttempt(new RuiUnavailableError(`could not start ${launch.binary}: ${ended.message}`, { cause: ended }));
 		}
-		await Promise.race([outputEnded, sleep(1_000)]);
-		const output = Buffer.concat(stdout);
-		let refusal: RuiStartError | undefined;
-		try {
-			refusal = startError(output.toString("utf8"));
-		} finally {
-			output.fill(0);
-		}
-		throw new AttemptFailed(
-			refusal ?? new RuiUnavailableError(`rui exited before it was ready (code ${ended.code}, signal ${ended.signal})`),
-			ended,
-		);
+		return await failAttempt(new RuiUnavailableError(`rui exited before it was ready (code ${ended.code}, signal ${ended.signal})`), ended);
 	} finally {
-		capturing = false;
 		receipt.fill(0);
-		for (const chunk of stdout) chunk.fill(0);
-		stdout.length = 0;
 	}
 }
 
@@ -686,17 +679,14 @@ export function readinessInstance(prefix: Buffer): string | undefined {
 	return /^ready instance=([0-9a-f]{32}) $/.exec(prefix.toString("latin1"))?.[1];
 }
 
-export function startError(output: string): RuiStartError | undefined {
-	for (const line of output.split("\n").reverse()) {
-		if (!line.trim()) continue;
-		try {
-			const parsed: Partial<Schemas["StartError"]> | null = JSON.parse(line);
-			const refusal = parsed?.rui_start_error;
-			if (refusal && typeof refusal.code === "string") {
-				return new RuiStartError(refusal.code, typeof refusal.message === "string" ? refusal.message : refusal.code);
-			}
-		} catch {
+export function startError(line: string): RuiStartError | undefined {
+	try {
+		const parsed: Partial<Schemas["StartError"]> | null = JSON.parse(line);
+		const refusal = parsed?.rui_start_error;
+		if (refusal && typeof refusal.code === "string") {
+			return new RuiStartError(refusal.code, typeof refusal.message === "string" ? refusal.message : refusal.code);
 		}
+	} catch {
 	}
 	return undefined;
 }
