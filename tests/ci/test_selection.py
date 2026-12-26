@@ -606,10 +606,13 @@ class SelectionTest(unittest.TestCase):
         }, unit_roots={"test-native": ("src/native.zig",), "test-store": ("src/store/entry.zig",)})
         for path in ("src/a.zig", "src/only_tested.zig", "src/prose.txt", source):
             with self.subTest(path=path):
-                targets = self.select(graph, path)["targets"]
-                self.assertIn("test-native", targets)
-                self.assertNotIn("test-store", targets)
-        self.assertIn("test-store", self.select(graph, "src/store/shared.zig")["targets"])
+                result = self.select(graph, path)
+                for family in ("targets", "native_targets"):
+                    self.assertIn("test-native", result[family])
+                    self.assertNotIn("test-store", result[family])
+        result = self.select(graph, "src/store/shared.zig")
+        for family in ("targets", "native_targets"):
+            self.assertIn("test-store", result[family])
         result = self.select(graph, "src/a.zig")
         self.assertIn("deep-modules", result["targets"])
         self.assertNotIn("deep-modules", result["native_targets"])
