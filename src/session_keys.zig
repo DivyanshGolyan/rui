@@ -741,7 +741,7 @@ test "a held quote takes only Escape, and the open tools list takes every key bu
         var plain_footer: session_chrome.Footer = .{};
         const plain = step(.{ .footer = &plain_footer, .focus = &plain_owner }, .{ .first_pending = first_pending, .draft_empty = false }, input);
         const escape = input.key == .intent and input.key.intent == .escape;
-        const want: Take = if (quote_held and escape) .quote_ended else if (!tools_open) plain else switch (input.key) {
+        const want: Take = if (tools_open and pasted) .ignored else if (quote_held and escape) .quote_ended else if (!tools_open) plain else switch (input.key) {
             .paste_start, .paste_end => .ignored,
             .enter => .{ .list = .enter },
             .intent => |intent| switch (intent) {
@@ -754,7 +754,7 @@ test "a held quote takes only Escape, and the open tools list takes every key bu
             else => .{ .list = .other },
         };
         try std.testing.expectEqualDeep(want, take);
-        if (take == .quote_ended or take == .list) {
+        if (take == .quote_ended or take == .list or (tools_open and pasted)) {
             try std.testing.expectEqualDeep(@as(@import("app_input.zig").State, .{}), owner);
             try std.testing.expectEqualDeep(session_chrome.Footer{}, footer_state);
         }
