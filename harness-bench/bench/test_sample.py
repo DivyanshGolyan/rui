@@ -83,21 +83,27 @@ class SampleTest(unittest.TestCase):
         spent = account.spent(groups(commands=[process(4, '/bin/sh', own=2)]), 2.0)
         self.assertEqual(spent, {'adapter': 0, 'harness': 0, 'commands': 2.0})
 
-    def foreground_sampler(self):
-        group = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    def cgroup(self):
+        group = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'group'
+        group.mkdir()
         (group / 'cgroup.procs').write_text(str(os.getpid()))
         (group / 'memory.events').write_text('oom 0\noom_kill 0\n')
         (group / 'memory.current').write_text('100')
         (group / 'memory.stat').write_text('anon 60\nfile 30\n')
         (group / 'cpu.stat').write_text('usage_usec 9\nuser_usec 5\nsystem_usec 4\n')
+        return group
+
+    def foreground_sampler(self):
+        group = self.cgroup()
         with mock.patch.object(sample.Sampler, 'loop', return_value=None):
-            sampler = sample.Sampler(group / 'samples', 0, group=group)
+            sampler = sample.Sampler(group.parent / 'samples', 0, group=group)
         self.addCleanup(sampler.stop)
         return group, sampler
 
     def test_a_failed_counter_read_rejects_the_sample_even_after_a_valid_reading(self):
         read = Path.read_text
         cases = (('memory.events', PermissionError), ('memory.events', FileNotFoundError),
+                 ('memory.stat', FileNotFoundError), ('memory.current', FileNotFoundError),
                  ('cpu.stat', OSError), ('cpu.stat', FileNotFoundError), ('io.stat', PermissionError))
         for name, error in cases:
             with self.subTest(name, error=error):
@@ -125,13 +131,62 @@ class SampleTest(unittest.TestCase):
         with self.assertRaisesRegex(sample.Failed, 'PermissionError'):
             sampler.sample()
 
-    def test_shutdown_reports_a_poll_error_even_after_the_last_process_exits(self):
-        with tempfile.TemporaryDirectory() as directory:
-            group = Path(directory)
-            (group / 'memory.events').write_text('malformed\n')
-            sampler = sample.Sampler(group / 'samples', 0, group=group)
-            sampler.thread.join(10)
+    def test_a_departing_group_loses_only_the_incomplete_row(self):
+        read = Path.read_text
+        for name in ('memory.stat', 'cpu.stat', 'memory.current'):
+            with self.subTest(name):
+                group, sampler = self.foreground_sampler()
+                sampler.sample('begin')
+                (group / 'memory.events').write_text('oom 1\noom_kill 1\n')
+
+                def retiring(path):
+                    if path == group / name:
+                        group.rename(group.parent / 'retired')
+                    return read(path)
+
+                with mock.patch.object(Path, 'read_text', retiring):
+                    self.assertIsNone(sampler.sample('end'))
+                self.assertIsNone(sampler.stop())
+                self.assertEqual(sampler.oom_kills, 1)
+                self.assertEqual([row['mark'] for row in sampler.rows], ['begin'])
+
+    def test_unreadable_membership_rejects_the_whole_sample(self):
+        group, sampler = self.foreground_sampler()
+        (group / 'child').mkdir()
+        read = Path.read_text
+
+        def denied(path):
+            if path == group / 'child/cgroup.procs':
+                raise PermissionError('membership denied')
+            return read(path)
+
+        (group / 'child/cgroup.procs').write_text('2')
+        with mock.patch.object(Path, 'read_text', denied), self.assertRaisesRegex(sample.Failed, 'membership denied'):
+            sampler.sample()
+        self.assertEqual(sampler.rows, [])
+
+    def test_shutdown_reports_a_poll_error_after_a_complete_sample(self):
+        group = self.cgroup()
+        events = group / 'memory.events'
+        events.write_text('oom 1\noom_kill 1\n')
+        read = Path.read_text
+
+        def corrupt_next_poll(path):
+            text = read(path)
+            if path == events:
+                events.write_text('malformed\n')
+            if path == group / 'cgroup.procs':
+                path.write_text('')
+            return text
+
+        with mock.patch.object(Path, 'read_text', corrupt_next_poll), \
+                mock.patch.object(sample.time, 'monotonic_ns', lambda: 0), \
+                mock.patch.object(sample, 'EVENTS_WAIT_S', 0):
+            sampler = sample.Sampler(group.parent / 'samples', 0, group=group)
+            sampler.thread.join(5)
             self.assertRegex(str(sampler.stop()), 'ValueError')
+        self.assertEqual([row['oom_kill'] for row in sampler.rows], [1])
+        self.assertEqual(sampler.oom_kills, 1)
 
     def test_shutdown_reports_a_failed_flush(self):
         _, sampler = self.foreground_sampler()
