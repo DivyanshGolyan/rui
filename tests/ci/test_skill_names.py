@@ -1,10 +1,12 @@
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+CHECKER = Path(__file__).resolve().relative_to(ROOT).as_posix()
 SPAN = re.compile(r"`([^`]+)`")
 DOTTED = re.compile(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(?:\([^()]*\))?")
 CASED = re.compile(r"[a-z0-9][A-Z]|^[A-Z]\w*[a-z]")
@@ -29,12 +31,12 @@ def skill_errors(skills, names):
     return list(dict.fromkeys(errors))
 
 
-def repository_names():
+def repository_names(root):
     listed = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT)
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root)
     names = set()
     for path in listed.decode().split("\0"):
-        file = ROOT / path
+        file = root / path
         if path.endswith(".md") or not file.is_file():
             continue
         if path.endswith(".zig"):
@@ -48,8 +50,22 @@ class SkillNamesTest(unittest.TestCase):
         skills = {path.relative_to(ROOT).as_posix(): path.read_text()
                   for path in ROOT.glob(".claude/skills/verify-*/**/*.md")}
         self.assertTrue(skills)
-        errors = skill_errors(skills, repository_names())
+        errors = skill_errors(skills, repository_names(ROOT))
         self.assertEqual(errors, [], "Skills name code that no longer exists:\n" + "\n".join(errors))
+
+    def test_checker_identifiers_count_but_example_strings_do_not(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            checker = root / CHECKER
+            checker.parent.mkdir(parents=True)
+            checker.write_text('class ExampleCheck:\n    example = "removedCall()"\n')
+            subprocess.run(["git", "add", CHECKER], cwd=root, check=True)
+
+            skills = {"skill.md": "See `ExampleCheck` and `removedCall()`."}
+            self.assertEqual(skill_errors(skills, repository_names(root)), ["skill.md:1: removedCall"])
+            (root / "calls.zig").write_text("pub fn removedCall() void {}\n")
+            self.assertEqual(skill_errors(skills, repository_names(root)), [])
 
     def errors(self, line):
         names = {"Store", "closeHeld", "lost", "src/store/access.zig", "access.zig"}
