@@ -2515,7 +2515,7 @@ class UpgradeFramesTest(unittest.TestCase):
                               steps=lambda _run, _terminal, steps: sent.extend(steps))
                         self.assertEqual([step["mouse"]["at"] for step in sent if "mouse" in step],
                                          ["Settings"] if upgrade in ("updating", "failure") else [])
-                        self.assertEqual(sent[-1:], [{"gone": "Notifications"}] if sent else [])
+                        self.assert_settings_seen_closed(sent)
                         for marker in ([" · publishing"] + ["Updating…"] * (side == "after") if gate else []):
                             unmarked = types.SimpleNamespace(completed=chat.replace(marker, ""))
                             self.assertFalse(all(accepts(unmarked) for accepts in waits), marker)
@@ -2523,6 +2523,20 @@ class UpgradeFramesTest(unittest.TestCase):
                         self.assertFalse(waits[0](types.SimpleNamespace(completed=drafted)))
                         if upgrade == "failure":
                             self.assertFalse(waits[-1](types.SimpleNamespace(completed=chat + "\nHost paused")))
+
+    def assert_settings_seen_closed(self, steps):
+        settings = "closed"
+        for step in steps:
+            if step.get("mouse", {}).get("at") == "Settings":
+                settings = "open"
+            elif "Esc" in step.get("keys", ()):
+                settings = "closing"
+            elif step.get("wait") == "Notifications":
+                self.assertEqual(settings, "open")
+            elif step.get("gone") == "Notifications":
+                self.assertEqual(settings, "closing")
+                settings = "closed"
+        self.assertEqual(settings, "closed")
 
     def test_upgrade_viewport_reveals_the_list_only_when_a_chat_hides_it(self):
         reveal = self.helper["frame_upgrade_viewport"]
@@ -2580,7 +2594,7 @@ class UpgradeFramesTest(unittest.TestCase):
                 "clicked Update failed", "archive requested", "retry-updating", "released", "retry-completed",
                 "clicked Settings", "clicked Version", "settings-version-up-to-date")]
             self.assertEqual(order, sorted(order))
-            self.assertEqual(driven[-1], {"gone": "Notifications"})
+            self.assert_settings_seen_closed(driven)
             def accepts(specimen, screen):
                 seen = []
                 self.helper["frame_ready"](types.SimpleNamespace(wait=lambda predicate, *_a, **_k: seen.append(
