@@ -22,7 +22,7 @@ from dependency_replay import with_entry
 from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BROAD, BUILD_HUB, BUILD_MODULES, CACHE_POLICY,
                           CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEEP_MODULES, DEEP_MODULES_TEST,
                           DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, DIRECT, EXTRA_OWN_FILES, FIXTURES,
-                          FIXTURE_ROW, FIXTURE_TABLE, FUNCTIONAL_CORES, GRAPH, HOST, INSTALLER_PATHS,
+                          FIXTURE_COVERS, FIXTURE_ROW, FIXTURE_TABLE, FUNCTIONAL_CORES, GRAPH, HOST, INSTALLER_PATHS,
                           LINUX_ONLY, LIVE_RULES, MIXED_WORKLOAD_IMPORTS, MODULES, POLICY_SELF_CHECKS,
                           PR_UNIT_ROOTS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS,
                           STATEMENT_TABLE, STORE_MYSQL_TIMES, TEST_CODE, UNIT_ROOTS, UPGRADE_CHECK_PATHS,
@@ -745,14 +745,15 @@ class SelectionTest(unittest.TestCase):
         for family in ("targets", "native_targets", "fast_targets"):
             self.assertEqual(result[family], ["one", "outside"])
 
-    def test_no_broad_gate_stands_in_for_the_logic_root(self):
+    def test_a_broad_gate_keeps_the_logic_root_and_every_fixture_it_does_not_cover(self):
+        nested = set().union(*FIXTURE_COVERS.values())
+        separate = {"test-logic", *FIXTURES} - CHECK_COVERS - nested
+        self.assertTrue(separate - LINUX_ONLY)
         for gate in ("check", "check-full"):
-            graph = self.graph({"src/logic.zig": ""}, rules=((("made/gate",), (gate,), (gate,), "A made-up gate"),),
-                               unit_roots={"test-logic": ("src/logic.zig",)})
-            result = self.select(graph, "made/gate", "src/logic.zig")
-            for family in ("targets", "native_targets"):
-                with self.subTest(gate=gate, family=family):
-                    self.assertLessEqual({gate, "test-logic"}, set(result[family]))
+            with self.subTest(gate=gate):
+                checks = (gate, "test-logic", *FIXTURES)
+                graph = self.graph({}, rules=((("made/gate",), checks, tuple({*checks} - LINUX_ONLY), "A made-up gate"),))
+                self.assertEqual(set(self.select(graph, "made/gate")["targets"]), {gate} | separate)
 
     def test_the_native_and_store_roots_together_are_one_gate_that_starts_the_store_server(self):
         rule = (("src/store/live.zig",), ("test-store",), (), "A made-up server", frozenset({"test", "test-store"}))
