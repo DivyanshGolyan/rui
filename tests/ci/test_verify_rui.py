@@ -1823,6 +1823,27 @@ while True:
         self.assertTrue(self.wait_outcome(committed("Type a task"), "What shall we work on?"))
         self.assertFalse(self.wait_outcome(committed("Type a task"), "What shall we work on?", absent=True))
 
+    def test_every_named_key_sends_what_a_terminal_sends_for_it(self):
+        cursor, page = dict(Up="A", Down="B", Right="C", Left="D", End="F", Home="H"), dict(PgUp=5, PgDn=6)
+        plain = {"Enter": b"\r", "Esc": b"\x1b", "Tab": b"\t", "BTab": b"\x1b[Z", "BSpace": b"\x7f",
+                 "SGRWheelUp": b"\x1b[<64;10;10M", "SGRWheelDown": b"\x1b[<65;10;10M"}
+        def sent(key):
+            modifier, _, name = key.rpartition("-")
+            code = {"": 1, "S": 2, "M": 3}.get(modifier)
+            if key in plain:
+                return plain[key]
+            if name in cursor:
+                return f"\x1b[{'' if code == 1 else f'1;{code}'}{cursor[name]}".encode()
+            if name in page:
+                return f"\x1b[{page[name]}{'' if code == 1 else f';{code}'}~".encode()
+            self.assertEqual(modifier, "C", key)
+            return bytes([ord(name) - ord("a") + 1])
+        for key in self.helper["KEYS"]:
+            with self.subTest(key=key):
+                written = bytearray()
+                self.helper["frame_steps"](None, types.SimpleNamespace(status=None, write=written.extend), [{"keys": [key]}])
+                self.assertEqual(bytes(written), sent(key))
+
     def test_select_row_walks_a_full_overview_and_refuses_a_scrolled_one(self):
         steps, keys = self.helper["frame_steps"], self.helper["KEYS"]
         def painted(selected, bold=False):
