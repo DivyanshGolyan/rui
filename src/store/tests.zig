@@ -909,7 +909,7 @@ pub fn TestingScript(comptime Body: type) type {
         pub const begin: ?rounds.At = .round;
         pub const Input = *Body;
         pub const Result = void;
-        pub const Ordinary = error{};
+        pub const Ordinary = if (@hasDecl(Body, "Ordinary")) Body.Ordinary else error{};
         pub const Guards = Body.Guards;
         pub const Declined = error{};
 
