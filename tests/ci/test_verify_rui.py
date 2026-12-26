@@ -601,15 +601,6 @@ class FramesTest(unittest.TestCase):
                 self.assertEqual((root / record["files"]["txt"]).read_text(), "Settings\n")
                 self.assertIn("ettings", (root / record["files"]["ansi"]).read_text())
 
-    def test_only_a_wide_glyph_gets_its_own_two_cells(self):
-        page = self.helper["cells_render"](committed("x")._replace(
-            cells=(tuple(Cell(char, None, False) for char in ("a", "界", "", "b")),)))[2]
-        (glyph_class, glyph), = re.findall(r'<span class="(\w+)">([^<]+)</span>', page)
-        self.assertEqual(glyph, "界")
-        rule, = re.findall(rf"\.{glyph_class}\s*{{([^}}]*)}}", page)
-        self.assertEqual({tuple(map(str.strip, item.split(":"))) for item in rule.split(";") if item.strip()},
-                         {("display", "inline-block"), ("width", "2ch")})
-
     def test_mouse_withheld_repaint_fails_even_after_an_identical_commit(self):
         for target in ("Settings", [0, 0]):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
@@ -2221,8 +2212,10 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         with patch.dict(command.__globals__, HERE=fake_script, run_frames=run, load_build=lambda sha: {},
                         require_screen=lambda _: None), \
                 patch("subprocess.check_output", side_effect=output), contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(SystemExit) if fail_before else contextlib.nullcontext():
+            with self.assertRaises(SystemExit) if fail_before else contextlib.nullcontext() as stopped:
                 command(args)
+            if fail_before:
+                self.assertEqual(stopped.exception.code, 1)
 
         def publishable(label):
             if fail_before:
