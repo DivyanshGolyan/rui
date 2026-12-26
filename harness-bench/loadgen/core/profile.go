@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -16,12 +17,13 @@ type Tool struct {
 }
 
 type Profile struct {
-	Name, Wire, Route, Users string
-	TLS, HTTP2               bool
-	MaxStreams               int
-	Tools                    map[string]Tool
-	Aux                      []Aux
-	Digest                   string
+	Name, Wire, Users string
+	Route             url.URL
+	TLS, HTTP2        bool
+	MaxStreams        int
+	Tools             map[string]Tool
+	Aux               []Aux
+	Digest            string
 }
 
 type profileFile struct {
@@ -74,12 +76,13 @@ func parseProfile(data []byte) (*Profile, error) {
 	if err := decodeObject(data, &f, profileKeys...); err != nil {
 		return nil, err
 	}
+	rawRoute := defaultRoutes[f.Wire]
 	switch {
 	case f.Version != 1:
 		return nil, fmt.Errorf("version %d is not 1", f.Version)
 	case f.Name == "":
 		return nil, errors.New("name is empty")
-	case defaultRoutes[f.Wire] == "":
+	case rawRoute == "":
 		return nil, fmt.Errorf("wire %q is not openai-responses, anthropic-messages or openai-chat", f.Wire)
 	case f.Route != nil && *f.Route == "":
 		return nil, errors.New("route is empty")
@@ -98,19 +101,22 @@ func parseProfile(data []byte) (*Profile, error) {
 	if tr.HTTP2 && !tr.TLS {
 		return nil, errors.New("transport http2 needs tls")
 	}
-	p := &Profile{
-		Name: f.Name, Wire: f.Wire, Route: defaultRoutes[f.Wire], Users: f.Users,
-		TLS: tr.TLS, HTTP2: tr.HTTP2, MaxStreams: tr.MaxStreams,
-		Tools: map[string]Tool{},
-	}
 	if f.Route != nil {
-		p.Route = *f.Route
+		rawRoute = *f.Route
 	}
-	aux, err := parseAux(f.Aux, p.Route)
+	route, err := url.ParseRequestURI(rawRoute)
+	if err != nil || !strings.HasPrefix(rawRoute, "/") {
+		return nil, errors.New("route must be an absolute path with an optional query")
+	}
+	aux, err := parseAux(f.Aux, route.Path)
 	if err != nil {
 		return nil, err
 	}
-	p.Aux = aux
+	p := &Profile{
+		Name: f.Name, Wire: f.Wire, Route: *route, Users: f.Users,
+		TLS: tr.TLS, HTTP2: tr.HTTP2, MaxStreams: tr.MaxStreams,
+		Tools: map[string]Tool{}, Aux: aux,
+	}
 	for kind, raw := range f.Tools {
 		t, err := parseTool(raw)
 		if err != nil {

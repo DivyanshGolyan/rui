@@ -3,7 +3,7 @@ import { searchSessions, type SessionSearchRequest, type SessionSearchPage } fro
 import { randomUUID } from "node:crypto";
 
 import type { SESSION_UPDATE_FIELDS } from "./session-update.ts";
-import { mutate } from "./mutation.ts";
+import { createdSessionId, mutate } from "./mutation.ts";
 import type { Follows } from "./follow.ts";
 import { RuiRequestError, RuiWaitTimeoutError, type RequestRejectionCode } from "./errors.ts";
 import { servedWork, listActivity, watchActivity, searchActivity, type ActivitySearchEntry, type SearchActivityOptions, readContent, readContentBytes, type ContentOptions, type FeedEntry, type ListActivityOptions, type WatchOptions } from "./feed.ts";
@@ -448,6 +448,12 @@ export class Sessions {
 		return new Session(this.#link, id);
 	}
 
+	/** Look up an accepted `sessions.create` by key. Returns undefined for an absent key, a rejection or a different command. */
+	async createdBy(key: string, signal?: AbortSignal): Promise<Session | undefined> {
+		const id = await createdSessionId(this.#link, key, signal);
+		return id === undefined ? undefined : new Session(this.#link, id);
+	}
+
 	/** Find one page of public Activity across this Store's Sessions. */
 	search(request: SessionSearchRequest, options?: { signal?: AbortSignal }): Promise<SessionSearchPage> {
 		return searchSessions(this.#link, request, options?.signal);
@@ -457,11 +463,9 @@ export class Sessions {
 	async list(options?: ListSessionsOptions): Promise<SessionSummary[]> {
 		const archive = options?.archive ?? "active";
 		const summaries: SessionSummary[] = [];
-		let after = "0";
-		let ceiling = "0";
+		let before = "0";
 		for (;;) {
-			const wireAfter = after;
-			const wireCeiling = ceiling;
+			const wireBefore = before;
 			const page = parse<Exclude<Schemas["ListSessionsReply"], { next: { more_above: boolean } }>>(
 				await this.#link.exchange(
 					"/v1/list-sessions",
@@ -471,8 +475,7 @@ export class Sessions {
 						store,
 						workspace: null,
 						archive,
-						after: wireAfter,
-						ceiling: wireCeiling,
+						before: wireBefore,
 					} satisfies Schemas["ListSessionsRequest"]),
 				),
 			);
@@ -483,9 +486,8 @@ export class Sessions {
 					descendantCount: row.descendant_count, descendantNeedsYouCount: row.descendant_needs_you_count,
 				});
 			}
-			if (page.next === null || !("after" in page.next)) return summaries.reverse();
-			after = page.next.after;
-			ceiling = page.next.ceiling;
+			if (page.next === null || !("before" in page.next)) return summaries;
+			before = page.next.before;
 		}
 	}
 }

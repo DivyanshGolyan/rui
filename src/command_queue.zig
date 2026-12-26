@@ -30,6 +30,10 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
             return self.len == 0;
         }
 
+        pub fn waitingAcrossThreads(self: *const Self) bool {
+            return @atomicLoad(usize, &self.len, .monotonic) != 0;
+        }
+
         pub fn holds(self: *const Self, kind: Kind) bool {
             return self.find(kind) != null;
         }
@@ -47,7 +51,7 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
             };
             if (self.full()) return error.CommandQueueFull;
             self.items[self.len] = command;
-            self.len += 1;
+            @atomicStore(usize, &self.len, self.len + 1, .monotonic);
         }
 
         pub fn next(self: *Self, lent: bool) ?Command {
@@ -82,7 +86,7 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
         fn take(self: *Self, index: usize) Command {
             const command = self.items[index];
             std.mem.copyForwards(Command, self.items[index .. self.len - 1], self.items[index + 1 .. self.len]);
-            self.len -= 1;
+            @atomicStore(usize, &self.len, self.len - 1, .monotonic);
             return command;
         }
     };

@@ -1766,6 +1766,86 @@ test "exchange: an answer longer than the buffer is refused, as sent" {
     try std.testing.expectEqual(http.End{ .cause = .sink_refused, .request_sent = true }, outcome.failed);
 }
 
+const SettingsWait = struct {
+    const budget = 100 * ns_per_ms;
+    var peer: *Peer = undefined;
+    var expire: bool = undefined;
+
+    fn release(client: *http.Client) http.DriveError!void {
+        if (!client.hasConnections() or http.test_access.engineOf(client).connections.usable()[0].state != .awaiting_settings) return;
+        peer.pump() catch return error.PollFailed;
+        if (expire) TestClock.advance(budget);
+    }
+
+    fn cancelled() bool {
+        return peer.seen.connections != 0;
+    }
+
+    fn drained(server: *Peer) !bool {
+        try server.pump();
+        return server.connections.items[0].closed;
+    }
+
+    fn check(event: enum { cancel, deadline }) !void {
+        peer = try Peer.start(std.testing.allocator, .{ .on_request = hold });
+        defer peer.stop();
+        expire = event == .deadline;
+        http.test_access.before_wait = release;
+        defer http.test_access.before_wait = null;
+        var response: [64]u8 = undefined;
+        var request = exchangeRequest(peer.url(), &response);
+        request.total_timeout_ns = budget;
+        if (event == .cancel) request.cancelled = cancelled;
+        const outcome = http.exchange(TestClock.start(), request);
+        try std.testing.expectEqual(@as(u32, 1), peer.seen.connections);
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(3)), peer, drained);
+        try std.testing.expectEqual(@as(u32, 0), peer.seen.requests);
+        switch (event) {
+            .cancel => try std.testing.expectError(error.Interrupted, outcome),
+            .deadline => try std.testing.expect(!(try outcome).timed_out.request_sent),
+        }
+    }
+};
+
+test "exchange: cancellation while waiting for SETTINGS prevents submission" {
+    try SettingsWait.check(.cancel);
+}
+
+test "exchange: reaching the total deadline while waiting for SETTINGS prevents submission" {
+    try SettingsWait.check(.deadline);
+}
+
+test "exchange: an exhausted budget prevents even the initial connection" {
+    const peer = try Peer.start(std.testing.allocator, .{});
+    defer peer.stop();
+    var response: [64]u8 = undefined;
+    var request = exchangeRequest(peer.url(), &response);
+    request.total_timeout_ns = 0;
+    const outcome = try http.exchange(TestClock.start(), request);
+    try std.testing.expect(!outcome.timed_out.request_sent);
+    try peer.pump();
+    try std.testing.expectEqual(@as(u32, 0), peer.seen.connections);
+}
+
+test "exchange: a completed answer wins over cancellation observed after delivery" {
+    const Cancel = struct {
+        var response: [64]u8 = @splat(0);
+
+        fn cancelled() bool {
+            return response[0] != 0;
+        }
+    };
+    var peer: PeerThread = undefined;
+    try peer.start(.{});
+    defer peer.stop();
+    var request = exchangeRequest(peer.peer.url(), &Cancel.response);
+    request.cancelled = Cancel.cancelled;
+    const outcome = try http.exchange(std.testing.io, request);
+    try peer.join();
+    try std.testing.expect(Cancel.cancelled());
+    try std.testing.expectEqualStrings("ok", outcome.answered.body);
+}
+
 test "exchange: the total deadline ends a request the peer never answers" {
     var peer: PeerThread = undefined;
     try peer.start(.{ .on_request = hold });

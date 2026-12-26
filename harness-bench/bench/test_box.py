@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bench import box
 
@@ -110,6 +111,35 @@ class BoxTest(unittest.TestCase):
                 ({'cores': ((0,), (1,), (2,), (3,))}, 'physical core')):
             with self.subTest(change=change), self.assertRaisesRegex(box.Refused, word):
                 box.check_limits(good._replace(**change))
+
+    def test_membership_requires_every_live_group_and_skips_departed_children(self):
+        group = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        child = group / 'sub'
+        tree(group, {'cgroup.procs': '1', 'sub/cgroup.procs': '2\n2', 'sub/leaf/cgroup.procs': '3'})
+        self.assertCountEqual(box.members(group), [1, 2, 3])
+        scan = os.scandir
+
+        def denied(path):
+            if Path(path) == child:
+                raise PermissionError('traversal denied')
+            return scan(path)
+
+        with mock.patch.object(os, 'scandir', denied), self.assertRaises(PermissionError):
+            box.members(group)
+        (child / 'cgroup.procs').unlink()
+        with self.assertRaises(FileNotFoundError):
+            box.members(group)
+        read = Path.read_text
+
+        def departing(path):
+            if path == child / 'leaf/cgroup.procs':
+                path.unlink()
+                path.parent.rmdir()
+            return read(path)
+
+        (child / 'cgroup.procs').write_text('2')
+        with mock.patch.object(Path, 'read_text', departing):
+            self.assertCountEqual(box.members(group), [1, 2])
 
     def test_affinity_reaches_every_thread_of_a_running_process(self):
         script = ('import sys, threading\n'

@@ -7,6 +7,8 @@ lines with addr2line and the lines to the Zig functions that hold them, giving t
 `{"src/x.zig": ["Type.method", ...]}`, where "" stands for code outside every function. Names, not lines,
 so a reach recorded on one commit still applies after unrelated edits move a function. `run` does this for
 every fixture PR selection knows and writes the reach map the fixture-reach workflow publishes.
+Each run prepares recording-status/ok. A failed recorder removes ok without opening a descriptor
+or creating a file. Standalone recordings create the status directory only on failure.
 """
 import argparse
 import difflib
@@ -22,6 +24,7 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
+RECORDING_STATUS = "recording-status"
 
 DECLARATION = re.compile(r"^( *)(?:pub )?(?:(?:inline|noinline|export|extern) )?fn (\w+)\(")
 CONTAINER = re.compile(r"^( *)(?:pub )?const (\w+) = (?:extern |packed )?(?:struct|union|enum|opaque)\b.*\{$")
@@ -92,8 +95,11 @@ def addresses(paths, table):
 
 def recordings(directory):
     found = {}
-    for path in sorted(Path(directory).glob("*.pcs")):
-        found.setdefault(path.stem.rsplit("-", 1)[0], []).append(path)
+    for path in sorted(Path(directory).iterdir()):
+        if path.name == RECORDING_STATUS and not (path / "ok").is_file():
+            raise SystemExit(f"{directory}: fixture reach recording failed")
+        if path.suffix == ".pcs":
+            found.setdefault(path.stem.rsplit("-", 1)[0], []).append(path)
     return found
 
 
@@ -134,19 +140,28 @@ def collect(directory, binaries, root):
     return reach(root, located)
 
 
+def record_fixture(command, recorded, binaries, root):
+    shutil.rmtree(recorded, ignore_errors=True)
+    recorded.mkdir(mode=0o1777, parents=True)
+    recorded.chmod(0o1777)
+    status = recorded / RECORDING_STATUS
+    status.mkdir()
+    (status / "ok").touch()
+    status.chmod(0o777)
+    result = subprocess.run(command, cwd=root)
+    return result.returncode, collect(recorded, binaries, root)
+
+
 def run(targets, directory, root):
     directory, recorded = Path(directory), Path(directory) / "pcs"
     zig = ["zig", "build", f"-Dfixture-reach={recorded}"]
     subprocess.run([*zig, "fixture-reach-binaries", "--prefix", str(directory / "bin")], cwd=root, check=True)
     fixtures, failed = {}, []
     for target in targets:
-        shutil.rmtree(recorded, ignore_errors=True)
-        recorded.mkdir(mode=0o1777, parents=True)
-        recorded.chmod(0o1777)
         print(f"fixture-reach: {target}", file=sys.stderr, flush=True)
-        if subprocess.run([*zig, target], cwd=root).returncode != 0:
+        status, fixtures[target] = record_fixture([*zig, target], recorded, directory / "bin" / "bin", root)
+        if status != 0:
             failed.append(target)
-        fixtures[target] = collect(recorded, directory / "bin" / "bin", root)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
     return {"commit": commit, "failed": failed, "fixtures": fixtures}
 

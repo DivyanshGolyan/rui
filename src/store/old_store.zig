@@ -557,41 +557,49 @@ test "a revision saved with codec options is still refused after the unread sche
     }.run);
 }
 
-test "a Store built at every format from the baseline to the current one upgrades to a current Store" {
+fn everySqliteFormatUpgrades(comptime form: schema.Form) !void {
     const io = std.testing.io;
-    inline for (.{ schema.Form.plain, schema.Form.strict }) |form| {
-        var seed_tmp = std.testing.tmpDir(.{});
-        defer seed_tmp.cleanup();
-        const first = if (form == .plain) schema.migration_baseline else constraint_drop_step + 1;
-        var seed = try build(io, .sqlite, &seed_tmp, &.{ .format = first, .kept_constraints = form == .strict });
-        defer seed.deinit();
-        try sqlite.exec(seed.raw.?, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
-        var format: u32 = first;
-        while (format <= schema.schema_version) : (format += 1) {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var built = try copySqliteHistory(&seed, &tmp, format);
-            defer built.deinit();
-            try std.testing.expectEqual(format, try built.storedFormat());
-            try built.upgrade();
-            try schema.openExisting(io, built.raw.?, built.root(), null, null);
-            try schema.validateObjects(built.raw.?, form, true);
-            try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
-            if (format < schema.schema_version) try nextSqliteHistory(&seed, format);
-        }
+    var seed_tmp = std.testing.tmpDir(.{});
+    defer seed_tmp.cleanup();
+    const first = if (form == .plain) schema.migration_baseline else constraint_drop_step + 1;
+    var seed = try build(io, .sqlite, &seed_tmp, &.{ .format = first, .kept_constraints = form == .strict });
+    defer seed.deinit();
+    try sqlite.exec(seed.raw.?, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    var format: u32 = first;
+    while (format <= schema.schema_version) : (format += 1) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var built = try copySqliteHistory(&seed, &tmp, format);
+        defer built.deinit();
+        try std.testing.expectEqual(format, try built.storedFormat());
+        try built.upgrade();
+        try schema.openExisting(io, built.raw.?, built.root(), null, null);
+        try schema.validateObjects(built.raw.?, form, true);
+        try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
+        if (format < schema.schema_version) try nextSqliteHistory(&seed, format);
     }
-    if (try mysql_testing.available()) {
-        for ([_]u32{ schema.migration_baseline, schema.schema_version - 1, schema.schema_version }) |format| {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            const start: Start = .{ .format = format };
-            var built = try build(io, .mysql, &tmp, &start);
-            defer built.deinit();
-            try std.testing.expectEqual(format, try built.storedFormat());
-            try built.upgrade();
-            try mysql_dialect_check.historyExpectUpgraded(built.root(), built.baseline_only);
-            try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
-        }
+}
+
+test "a SQLite Store built at every format from the baseline to the current one upgrades to a current Store" {
+    try everySqliteFormatUpgrades(.plain);
+}
+
+test "a strict SQLite Store built at every format it exists in upgrades to a current Store" {
+    try everySqliteFormatUpgrades(.strict);
+}
+
+test "a MySQL Store built at the baseline and the two newest formats upgrades to a current Store" {
+    if (!try mysql_testing.available()) return error.SkipZigTest;
+    for ([_]u32{ schema.migration_baseline, schema.schema_version - 1, schema.schema_version }) |format| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const start: Start = .{ .format = format };
+        var built = try build(std.testing.io, .mysql, &tmp, &start);
+        defer built.deinit();
+        try std.testing.expectEqual(format, try built.storedFormat());
+        try built.upgrade();
+        try mysql_dialect_check.historyExpectUpgraded(built.root(), built.baseline_only);
+        try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
     }
 }
 

@@ -122,13 +122,13 @@ test "SL-2: a fixed creator subtree skips unrelated Sessions in its Workspace" {
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    _ = try configureTestSession(&storage, "creator-cost-sentinel");
     const root = try configureTestSession(&storage, "creator-cost-root");
     const child = try configureTestSession(&storage, "creator-cost-child");
     const grandchild = try configureTestSession(&storage, "creator-cost-grandchild");
+    _ = try configureTestSession(&storage, "creator-cost-sentinel");
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ child.slice(), grandchild.slice() });
-    const request: protocol.ListSessions = .{ .after = 1, .ceiling = 4 };
+    const request: protocol.ListSessions = .{ .before = 4 };
     const Facts = struct { own: u64, subtree: u64, descendants: u64, needs_you: u64 };
     const Measure = struct {
         fn run(store: *Store, dir: *std.testing.TmpDir, list: protocol.ListSessions, ids: [3][]const u8) !struct { steps: u64, facts: [3]Facts } {
@@ -156,13 +156,13 @@ test "SL-2: a fixed creator subtree skips unrelated Sessions in its Workspace" {
                     .needs_you = try std.fmt.parseInt(u64, row.object.get("descendant_needs_you_count").?.string, 10),
                 };
                 try std.testing.expect(fact.own > 0 and fact.subtree >= fact.own);
-                try std.testing.expectEqual(@as(u64, 2 - index), fact.descendants);
+                try std.testing.expectEqual(@as(u64, index), fact.descendants);
                 try std.testing.expectEqual(@as(u64, 0), fact.needs_you);
             }
             return .{ .steps = counter.steps, .facts = facts };
         }
     };
-    const ids = [3][]const u8{ root.slice(), child.slice(), grandchild.slice() };
+    const ids = [3][]const u8{ grandchild.slice(), child.slice(), root.slice() };
     const before = try Measure.run(&storage, &tmp, request, ids);
     for (0..128) |index| {
         var key: [48]u8 = undefined;
@@ -880,10 +880,10 @@ test "a session list leaves out a child with a malformed timestamp, not its heal
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const parent = try configureTestSession(&storage, "malformed-parent");
+    const child = try configureTestSession(&storage, "malformed-child");
     var key: [32]u8 = undefined;
     for (1..protocol.session_list_page_size) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "malformed-filler-{d}", .{index}));
-    const child = try configureTestSession(&storage, "malformed-child");
+    const parent = try configureTestSession(&storage, "malformed-parent");
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET created_at=0 WHERE session_ref=?1", .{child.slice()});

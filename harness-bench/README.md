@@ -93,7 +93,7 @@ Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.jso
 
 - `result.json`: `format` and `size` (both must match to score or resume), `hold`, `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
   against the plan, delay of all steps and of tool calls, messages and finished turns apart, CPU per model call, memory, disk writes and pressure. It also records the measured limits,
-  host and commit.
+  host and commit. If cleanup fails, `cleanup_errors` lists each failure. The run summary shows them separately from the verdict.
   [Rule 3](RULES.md#when-a-harness-breaks) says when a level fails on memory.
 - `ledger/`: every model call and turn, and each level's rows, from the load generator.
 - `samples.ndjson`: memory, CPU and pressure once a second.

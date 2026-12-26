@@ -23,8 +23,7 @@ pub const ListSessions = struct {
     archive: session_archive.Filter = .active,
     store: Bounded(store_path.max_bytes) = .{},
     workspace: ?Bounded(workspace_path.max_bytes) = null,
-    after: u64 = 0,
-    ceiling: u64 = 0,
+    before: u64 = 0,
     since: ?change_ring.Token = null,
     changed: ?ChangedCursor = null,
     window: ?ArchivedWindow = null,
@@ -46,12 +45,10 @@ pub const ListSessions = struct {
     }
 
     pub fn validate(self: *const ListSessions) error{InvalidCursor}!void {
-        if (self.after > std.math.maxInt(i64) or self.ceiling > std.math.maxInt(i64) or
-            (self.after == 0 and self.ceiling != 0) or
-            (self.after != 0 and self.after > self.ceiling)) return error.InvalidCursor;
-        if (self.since != null and self.after != 0) return error.InvalidCursor;
+        if (self.before > std.math.maxInt(i64)) return error.InvalidCursor;
+        if (self.since != null and self.before != 0) return error.InvalidCursor;
         if (self.window) |window| {
-            if (self.archive != .archived or self.workspace != null or self.since != null or self.changed != null or self.after != 0 or self.ceiling != 0) return error.InvalidCursor;
+            if (self.archive != .archived or self.workspace != null or self.since != null or self.changed != null or self.before != 0) return error.InvalidCursor;
             if (window.rows == 0 or window.rows > max_window_rows) return error.InvalidCursor;
             switch (window.cursor) {
                 .head, .tail => {},
@@ -240,7 +237,7 @@ pub const ArchivedRow = struct {
 };
 
 pub const Tail = union(enum) {
-    full: struct { left_out: []const change_ring.Id, since: []const u8, after: u64, ceiling: u64 },
+    full: struct { left_out: []const change_ring.Id, since: []const u8, before: u64 },
     changed: struct { since: []const u8, through: u64, after_reference: *const change_ring.Id },
     last: struct { left_out: []const change_ring.Id = &.{}, delta: ListDelta, since: []const u8 },
     window: struct { since: []const u8, first: ?ArchiveSeq, last: ?ArchiveSeq, more_above: bool, more_below: bool },

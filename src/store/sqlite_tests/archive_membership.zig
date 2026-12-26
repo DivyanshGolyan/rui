@@ -94,11 +94,10 @@ test "the active list includes an open turn and an unpositioned turn with no una
         "UPDATE session SET archive_seq=40 WHERE session_ref='rhvzwc';UPDATE session SET archive_seq=41 WHERE session_ref='d8mv7p';");
     const active_page = try sqlite.prepare(raw, session_list_read.list_page.sql);
     defer _ = c.sqlite3_finalize(active_page);
-    try sqlite.bindI64(active_page, 1, 0);
-    try sqlite.bindI64(active_page, 2, 1000);
+    try sqlite.bindI64(active_page, 1, 1000);
     var found_open = false;
     var found_unpositioned = false;
-    try sqlite.bindText(active_page, 3, "active");
+    try sqlite.bindText(active_page, 2, "active");
     while (c.sqlite3_step(active_page) == c.SQLITE_ROW) {
         const ref = std.mem.span(c.sqlite3_column_text(active_page, 1));
         if (std.mem.eql(u8, ref, "rhvzwc")) found_open = true;
