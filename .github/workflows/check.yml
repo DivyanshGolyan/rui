@@ -447,6 +447,7 @@ jobs:
       contents: read
       actions: read
     env:
+      LOADGEN: ${{ needs.plan.outputs.loadgen }}
       RUI_FOCUSED_DIAGNOSTIC: ${{ github.event_name == 'workflow_dispatch' }}
       RUI_STACK_BASE_SHA: ${{ github.event_name == 'pull_request' && github.base_ref != 'main' && github.event.pull_request.base.sha || '' }}
     steps:
