@@ -895,12 +895,22 @@ fn expectMysqlExport(from: u32, rows: []const u8, comptime check: []const u8) !v
     defer mutex.unlock(io);
     defer restoreNamed("USE " ++ database_sql);
     try load(history_sql, rows, false);
-    try setup("SET @original_limit=@@SESSION.group_concat_max_len, SESSION group_concat_max_len=1024");
-    defer restore("SET SESSION group_concat_max_len=@original_limit");
+    try setup("SET @original_limit=@@SESSION.group_concat_max_len,@original_depth=@@SESSION.cte_max_recursion_depth," ++
+        "SESSION group_concat_max_len=1024,SESSION cte_max_recursion_depth=1");
+    defer restore("SET SESSION group_concat_max_len=@original_limit,SESSION cte_max_recursion_depth=@original_depth");
     for (schema.mysqlSchemaExport(from).?) |part| try load(history_sql, part, false);
-    try expectSameResults(&.{ "SELECT format,@@SESSION.group_concat_max_len FROM store", check }, &.{
-        std.fmt.comptimePrint("SELECT {d},1024", .{schema.schema_version}), "SELECT 1",
+    try expectSameResults(&.{ "SELECT format,@@SESSION.group_concat_max_len,@@SESSION.cte_max_recursion_depth FROM store", check }, &.{
+        std.fmt.comptimePrint("SELECT {d},1024,1", .{schema.schema_version}), "SELECT 1",
     });
+}
+
+test "MySQL export preserves app lanes beyond the session recursion limit" {
+    try expectMysqlExport(
+        93,
+        "UPDATE session SET parent_ref='brhkcj' WHERE session_ref='rhvzwc';" ++
+            "UPDATE session SET parent_ref='rhvzwc' WHERE session_ref='d8mv7p'",
+        "SELECT count(*)=3 FROM session WHERE app_lane='brhkcj'",
+    );
 }
 
 test "MySQL export preserves ordered tool names beyond the session group limit" {
