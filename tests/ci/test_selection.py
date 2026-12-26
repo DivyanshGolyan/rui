@@ -748,8 +748,8 @@ class SelectionTest(unittest.TestCase):
 
     def test_a_broad_gate_keeps_the_logic_root_and_every_fixture_it_does_not_cover(self):
         nested = set().union(*FIXTURE_COVERS.values())
-        separate = {"test-logic", *FIXTURES} - CHECK_COVERS - nested
-        self.assertTrue(separate - LINUX_ONLY)
+        separate = {"test-logic", *(FIXTURES.keys() - CHECK_COVERS - nested)}
+        self.assertGreater(len(separate - LINUX_ONLY), 1)
         for gate in ("check", "check-full"):
             with self.subTest(gate=gate):
                 checks = (gate, "test-logic", *FIXTURES)
