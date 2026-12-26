@@ -1672,7 +1672,8 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "conversation_entry", .step = 182 },
     .{ .name = "model_call", .step = 154 },
     .{ .name = "model_output_item", .step = 182 },
-    .{ .name = "action_operation", .step = 157 },
+    .{ .name = "action_operation", .step = 189 },
+    .{ .name = "command", .step = 189 },
     .{ .name = "session_inbox", .step = 176 },
     .{ .name = "session_child", .step = 176 },
     .{ .name = "store", .step = 168 },
@@ -2436,6 +2437,7 @@ const strict_rebuilds: []const Object = blk: {
             for (step.sqlite) |sql| {
                 if (createsTable(sql, table.name)) break;
             } else continue;
+            if (recreatedAfter(migrations[index + 1 ..], .sqlite, table.name)) continue;
             var rebuilt = table;
             rebuilt.columns = &.{};
             columns: for (table.columns) |column| {

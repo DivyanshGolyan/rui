@@ -170,7 +170,7 @@ test "Current and import reads bound work as local and unrelated history grow" {
 
         fn measure(case: *store_testing.Case, storage: *Store, item: Subject, query: Query, last: usize) !u64 {
             const session = item.session;
-            const entry = try store_core.enter(storage.testingLane(), .none);
+            const entry = try store_core.enterFixture(storage.testingLane(), .none);
             defer entry.release();
             var a: reads_domain.ReadAccess = .open(&entry);
             defer a.deinit();
@@ -1076,7 +1076,7 @@ fn reportRoundsForTesting(case: *store_testing.Case, shape: TestingWorkShape) !u
     var capture: report_domain.SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 1024 * 1024 } };
     try capture.create(root[0..length], 1, false);
     defer capture.deinit();
-    const entry = try store_core.enter(storage.testingLane(), .none);
+    const entry = try store_core.enterFixture(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.EdgeReadAccess = .open(&entry);
     defer a.deinit();

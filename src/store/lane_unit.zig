@@ -260,7 +260,7 @@ const Bash = struct {
     result: anyerror!?action.ActionAttemptAdmission,
 
     fn begin(b: *Bash, lane: *Lane) bool {
-        b.entry = core.enter(lane, .none) catch |err| {
+        b.entry = core.enter(lane, .admitBash, .none) catch |err| {
             b.result = err;
             return false;
         };
@@ -393,7 +393,7 @@ const Retry = struct {
     result: anyerror!usize = 0,
 
     fn claim(retry: *Retry, lane: *Lane) bool {
-        retry.entry = core.enter(lane, .none) catch |err| {
+        retry.entry = core.enter(lane, .admitRetries, .none) catch |err| {
             retry.result = err;
             return false;
         };
@@ -780,7 +780,7 @@ pub const Unit = struct {
         mcp_input: struct { binding: action.ActionAttemptBinding, out: *action.ActionExecutionInput, bytes: ?*McpBytes },
         hosted_check: action.ActionAttemptBinding,
         mcp_hand: struct { input: task.HandToServer.Input, faults: core.Faults },
-        mcp_tasks: struct { after: u64, out: []task.Open },
+        mcp_tasks: struct { after: u64, out: []task.Open, decoded: *task.open_tasks.Row },
         pick_core: action.Capacity,
         decline: struct { decision: @import("../command_input.zig").PermissionDecisionCommand, faults: core.Faults },
         skill_context: struct { session: []const u8, arena: std.mem.Allocator, reload: bool },
@@ -829,7 +829,12 @@ pub const Unit = struct {
                 const lane = u.lane;
                 u.select(.survey);
                 const s = &u.work.survey;
-                s.entry = try core.enter(lane, .none);
+                s.entry = try core.enter(lane, switch (request) {
+                    .survey => .dispatchWork,
+                    .crossings => .publishRetryCrossings,
+                    .app_wait => .nextAppCallDue,
+                    else => unreachable,
+                }, .none);
                 s.reader.initResumable(&s.entry);
                 switch (request) {
                     .app_wait => {
@@ -891,7 +896,7 @@ pub const Unit = struct {
                         const stamp = Store.stampWatch(u.lane, &input.session);
                         break :blk .{ .binding = input, .generation = stamp.generation, .staged = stamp.staged };
                     },
-                    .mcp_tasks => .{ .after = input.after, .page = .{ .out = input.out } },
+                    .mcp_tasks => .{ .after = input.after, .page = .{ .out = input.out, .decoded = input.decoded } },
                     else => unreachable,
                 };
                 if (tag == .mcp_input) assert(u.lane.homes(&input.binding.session));
@@ -1402,7 +1407,7 @@ pub const Unit = struct {
         u.select(.arguments);
         const lane = u.lane;
         const a = &u.work.arguments;
-        a.* = .{ .entry = try core.enter(lane, .none), .reader = undefined, .source = source, .start = start, .into = into[0..count] };
+        a.* = .{ .entry = try core.enter(lane, .readOwnedContent, .none), .reader = undefined, .source = source, .start = start, .into = into[0..count] };
         a.reader.initResumable(&a.entry);
         a.reader.sendRaw(@intCast(source.window.content_id), start, count);
         u.enterPhase(.arguments);
@@ -1891,7 +1896,7 @@ pub const Unit = struct {
             },
             .pick_core => |*job| _ = try u.submit(.{ .pick_core = job.t.capacity }),
             .hosted_check => |*job| _ = try u.submit(.{ .hosted_check = job.t.binding }),
-            .mcp_tasks => |*job| _ = try u.submit(.{ .mcp_tasks = .{ .after = job.t.after, .out = job.t.page.out } }),
+            .mcp_tasks => |*job| _ = try u.submit(.{ .mcp_tasks = .{ .after = job.t.after, .out = job.t.page.out, .decoded = job.t.page.decoded } }),
             .mcp_input => |*job| _ = try u.submit(.{ .mcp_input = .{ .binding = job.t.facts.binding, .out = job.t.facts.out, .bytes = job.t.bytes } }),
             inline .catalog, .skill_context, .transcript, .parts, .action_read => |*job, tag| {
                 switch (tag) {

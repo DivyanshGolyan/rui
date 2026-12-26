@@ -71,7 +71,7 @@ pub fn deriveSelected(self: *Store, lane: *store_core.Lane, selected: []const rs
 }
 
 fn readPageHeld(lane: *store_core.Lane, after: []const u8, page: *head_derivation.Page) !void {
-    const entry = try store_core.enter(lane, .none);
+    const entry = try store_core.enter(lane, .readPage, .none);
     defer entry.release();
     var read: head_derivation.ReadPage = .{ .input = .{ .after = after, .page = page } };
     return entry.finish(store_core.Ordinary.none, transition.run(&entry, head_derivation.ReadPage, &read, .{}));

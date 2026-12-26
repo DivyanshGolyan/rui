@@ -384,7 +384,7 @@ pub fn drainResultHeld(lane: *Lane, target: protocol.Birth, captured: ?*const Ca
 }
 
 pub fn heldBindingHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Allocator) !?Store.MailBinding {
-    const entry = try core.enter(lane, .none);
+    const entry = try core.enter(lane, .heldBinding, .none);
     defer entry.release();
     var a: Reader = .open(&entry);
     defer a.deinit();
@@ -414,7 +414,7 @@ fn resultBinding(a: *Reader, handle: content.Field.Present, arena: std.mem.Alloc
 }
 
 pub fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview, bindings: []?Store.MailBinding, arena: std.mem.Allocator) !void {
-    const entry = try core.enter(lane, .none);
+    const entry = try core.enter(lane, .mailPreflight, .none);
     defer entry.release();
     var a: Reader = .open(&entry);
     defer a.deinit();

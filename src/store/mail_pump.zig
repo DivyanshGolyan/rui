@@ -53,7 +53,7 @@ const Submission = struct {
 
     fn selectBirthHeld(lane: *Lane, input: Submission) !claims.Selection {
         const self = lane.host;
-        const entry = try core.enter(lane, .none);
+        const entry = try core.enter(lane, .selectBirth, .none);
         defer entry.release();
         var a: Reader = .open(&entry);
         defer a.deinit();

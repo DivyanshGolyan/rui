@@ -4,6 +4,7 @@ const action_receipt = @import("../../action_receipt.zig");
 const tool_defs = @import("../../tool_record.zig");
 const limits = @import("../../mcp_task_limits.zig");
 const attempt = @import("../../attempt.zig");
+const stored_json = @import("../../stored_json.zig");
 const rsql = @import("../rsql.zig");
 const rules = @import("../rules/rule.zig");
 const transition = @import("../transition.zig");
@@ -14,6 +15,16 @@ const content = @import("content.zig");
 
 pub const max_task_id_bytes = limits.max_task_id_bytes;
 pub const max_server_page = 32;
+
+const Stored = struct {
+    v: u64,
+    server: []const u8,
+    id: []const u8,
+    ttl_ms: ?u64 = null,
+    poll_ms: ?u64 = null,
+};
+
+pub const max_stored_bytes = limits.max_stored_task_bytes;
 
 pub const Handle = struct {
     server: []const u8,
@@ -38,9 +49,9 @@ const hand_facts = rsql.Read(.{
 });
 
 const insert = rsql.Write(.{
-    .sql = "UPDATE action_operation SET task_server=?2,task_id=?3,task_ttl_ms=?4,task_poll_interval_ms=?5,task_handed_at=@now " ++
-        "WHERE action_id=?1 AND session_ref=@session(?6) AND task_handed_at IS NULL",
-    .Args = struct { action_id: u64, server: []const u8, task_id: []const u8, ttl_ms: ?u64, poll_interval_ms: ?u64, session: rsql.SessionHead },
+    .sql = "UPDATE action_operation SET task=?2,task_handed_at=@now " ++
+        "WHERE action_id=?1 AND session_ref=@session(?3) AND task_handed_at IS NULL",
+    .Args = struct { action_id: u64, task: []const u8, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleActionAttemptBinding } },
 });
 
@@ -81,7 +92,8 @@ pub const HandToServer = struct {
         if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
         if (found.stopped) return error.SupersededByControl;
         const handle = t.input.handle;
-        r.write(insert, .{ .action_id = binding.action_id, .server = handle.server, .task_id = handle.task_id, .ttl_ms = handle.ttl_ms, .poll_interval_ms = handle.poll_interval_ms, .session = found.session });
+        const task = stored_json.encode(Stored{ .v = stored_json.version, .server = handle.server, .id = handle.task_id, .ttl_ms = handle.ttl_ms, .poll_ms = handle.poll_interval_ms }, try r.declarationArena().create([max_stored_bytes]u8));
+        r.write(insert, .{ .action_id = binding.action_id, .task = task, .session = found.session });
         if (!found.background) _ = try action_control.background(r, .{ .action_id = binding.action_id, .operation_id = binding.parent_operation_id, .turn_id = binding.turn_id, .session = found.session }, &t.receipt, t.text);
         return .commit;
     }
@@ -98,9 +110,9 @@ pub const Open = struct {
     handed_at: u64,
 };
 
-const open_tasks = rsql.Read(.{
-    .sql = "SELECT @bytes(action.session_ref) AS session_ref,action.action_id,action.parent_operation_id,operation.turn_id,action.task_server AS server,action.task_id,action.task_ttl_ms AS ttl_ms," ++
-        "action.task_poll_interval_ms AS poll_interval_ms,action.task_handed_at AS handed_at " ++
+pub const open_tasks = rsql.Read(.{
+    .sql = "SELECT @bytes(action.session_ref) AS session_ref,action.action_id,action.parent_operation_id,operation.turn_id,action.task," ++
+        "action.task_handed_at AS handed_at " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session_state state ON state.session_ref=action.session_ref " ++
         "WHERE action.action_id>?1 AND action.task_handed_at IS NOT NULL AND action.resolution_code IS NULL AND " ++ attempted_sql ++ " ORDER BY action.action_id",
@@ -110,10 +122,7 @@ const open_tasks = rsql.Read(.{
         action_id: rsql.Positive,
         parent_operation_id: rsql.Positive,
         turn_id: rsql.Positive,
-        server: Bounded(tool_defs.max_server_bytes),
-        task_id: Bounded(max_task_id_bytes),
-        ttl_ms: ?u64,
-        poll_interval_ms: ?u64,
+        task: Bounded(max_stored_bytes),
         handed_at: rsql.Positive,
     },
     .cardinality = .each,
@@ -122,20 +131,39 @@ const open_tasks = rsql.Read(.{
 const Page = struct {
     out: []Open,
     count: usize = 0,
+    corrupt: bool = false,
+    decoded: *open_tasks.Row,
 
     pub fn visit(page: *Page, row: *const open_tasks.Row) bool {
-        page.out[page.count] = .{
-            .binding = .{ .session = row.session_ref, .turn_id = row.turn_id.get(), .parent_operation_id = row.parent_operation_id.get(), .action_id = row.action_id.get() },
-            .server = row.server,
-            .task_id = row.task_id,
-            .ttl_ms = row.ttl_ms,
-            .poll_interval_ms = row.poll_interval_ms,
-            .handed_at = row.handed_at.get(),
+        page.out[page.count] = opened(row) catch {
+            page.corrupt = true;
+            return false;
         };
         page.count += 1;
         return page.count < page.out.len;
     }
+
+    fn read(page: *const Page) error{CorruptStore}!usize {
+        return if (page.corrupt) error.CorruptStore else page.count;
+    }
 };
+
+fn opened(row: *const open_tasks.Row) error{CorruptStore}!Open {
+    var scratch: stored_json.Scratch(max_stored_bytes) = undefined;
+    const task = stored_json.decode(Stored, row.task.slice(), &scratch) orelse return error.CorruptStore;
+    if (!validHandle(.{ .server = task.server, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_ms })) return error.CorruptStore;
+    var open: Open = .{
+        .binding = .{ .session = row.session_ref, .turn_id = row.turn_id.get(), .parent_operation_id = row.parent_operation_id.get(), .action_id = row.action_id.get() },
+        .server = .{},
+        .task_id = .{},
+        .ttl_ms = task.ttl_ms,
+        .poll_interval_ms = task.poll_ms,
+        .handed_at = row.handed_at.get(),
+    };
+    open.server.set(task.server) catch unreachable;
+    open.task_id.set(task.id) catch unreachable;
+    return open;
+}
 
 pub const OpenPage = struct {
     pub const path: transition.Path = .edge;
@@ -151,7 +179,7 @@ pub const OpenPage = struct {
         return .host;
     }
     pub fn step(t: *OpenPage, r: *transition.Round(OpenPage), ran: ?rounds.At) !transition.Next(OpenPage) {
-        if (ran != null) return .{ .done = t.page.count };
+        if (ran != null) return .{ .done = try t.page.read() };
         r.readEach(open_tasks, .{ .after = t.after }, t.page.out.len, &t.page);
         return .{ .round = .tasks };
     }
@@ -159,10 +187,11 @@ pub const OpenPage = struct {
 
 pub fn readOpen(a: anytype, after: u64, out: []Open) !usize {
     std.debug.assert(out.len > 0);
-    var page: Page = .{ .out = out };
+    var decoded: open_tasks.Row = undefined;
+    var page: Page = .{ .out = out, .decoded = &decoded };
     a.readEach(open_tasks, .{ .after = after }, out.len, &page);
     try a.run();
-    return page.count;
+    return page.read();
 }
 
 pub fn keepSmallest(out: []Open, kept: usize, row: Open) usize {

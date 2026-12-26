@@ -1047,7 +1047,7 @@ test "Session mail discovery and head lookup stay flat behind ten thousand deliv
             const page = try transition.apply(db.testingLane(), mail.Discover, null, .{});
             try std.testing.expectEqual(1, page.len);
             {
-                const entry = try @import("../Store.zig").enter(db.testingLane(), .none);
+                const entry = try @import("../Store.zig").enterFixture(db.testingLane(), .none);
                 defer entry.release();
                 var reader: @import("../domain/reads.zig").EdgeReadAccess = .open(&entry);
                 defer reader.deinit();
@@ -1380,6 +1380,7 @@ fn answerBindings(case: *testing.Case, cross: bool) !void {
     const reference = Recorded.reference orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(6, reference.length);
     try std.testing.expectEqualSlices(u8, &content_string.digest("answer"), &reference.digest);
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission a JOIN content c ON c.content_id=a.content_id WHERE a.session_ref=?1 AND c.digest=?2", .{ parent.slice(), testing.Blob{ .bytes = &content_string.digest("answer") } }));
 }
 
 test "L1 T07a a child's answer on another lane reaches its parent's mail binder as stored content" {
