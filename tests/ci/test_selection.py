@@ -575,6 +575,8 @@ class SelectionTest(unittest.TestCase):
         rules_agree = all(set(native) == set(checks) - LINUX_ONLY for _, checks, native, _ in graph.tables.rules)
         if phase == "review" and rules_agree:
             self.assertEqual(set(result["native_targets"]), set(result["targets"]) - LINUX_ONLY - linux_only)
+        if phase == "review" and "check-full" not in result["targets"]:
+            self.assertLessEqual((PR_UNIT_ROOTS - {"test-store"}) & set(result["targets"]), set(result["fast_targets"]))
         return result
 
     def test_a_script_selects_the_fixtures_that_import_or_read_it(self):
