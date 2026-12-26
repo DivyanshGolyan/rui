@@ -40,19 +40,10 @@ pub const Declined = enum {
     refused,
     unattached,
 
-    pub const Caller = enum { bash, hosted_call };
-
-    pub fn answer(self: Declined, caller: Caller) TurnAdmission {
-        return switch (caller) {
-            .bash => switch (self) {
-                .busy, .none => .no_work,
-                .refused => .retry_later,
-                .unattached => .admitted,
-            },
-            .hosted_call => switch (self) {
-                .busy, .refused => .retry_later,
-                .none, .unattached => .admitted,
-            },
+    pub fn answer(self: Declined) TurnAdmission {
+        return switch (self) {
+            .busy, .refused => .retry_later,
+            .none, .unattached => .admitted,
         };
     }
 };
@@ -108,28 +99,6 @@ pub const Launch = union(enum) {
 pub fn admit(parts: Parts, call: store.ReadyAction, timeout_ms: u64, labels: Labels) Admission {
     const token = parts.custody.reserve() orelse return .{ .declined = .busy };
     return attach(parts, token, labels, parts.store.admitActionAttempt(call, timeout_ms, parts.probes.storeFaults(.attempt_admission)));
-}
-
-pub fn admitBash(
-    parts: Parts,
-    capacity: execution.DispatchCapacity,
-    timeout_ms: u64,
-    labels: Labels,
-    tokens: []const execution.CustodyToken,
-    outs: []const *store.ActionExecutionInput,
-    into: []Admission,
-) void {
-    var admissions: store.BashAdmissions = .{ .outs = outs };
-    const failed: ?anyerror = if (parts.store.admitBash(capacity, timeout_ms, parts.probes.storeFaults(.attempt_admission), &admissions)) null else |err| err;
-    for (admissions.answered(), tokens, into) |answer, token, *admission| {
-        admission.* = attach(parts, token, labels, memberAnswer(store.BashAdmissions.Answer, failed, answer));
-    }
-}
-
-fn memberAnswer(comptime Answer: type, failed: ?anyerror, answer: Answer) Answer {
-    const err = failed orelse return answer;
-    const admitted = answer catch |member| return member;
-    return if (admitted) |committed| committed else err;
 }
 
 pub fn attachSettled(parts: Parts, token: execution.CustodyToken, labels: Labels, settled: anytype) !?Attempt {
@@ -432,36 +401,10 @@ fn admittedAttempt(fx: *Fixture) !Attempt {
     };
 }
 
-test "a failed Bash cohort call keeps every committed member's admission and each member's own error, and answers the rest with the call's error" {
-    const Answer = anyerror!?u8;
-    const Row = struct { failed: ?anyerror, answer: Answer, want: Answer };
-    const rows = [_]Row{
-        .{ .failed = null, .answer = 7, .want = 7 },
-        .{ .failed = null, .answer = null, .want = null },
-        .{ .failed = null, .answer = error.Member, .want = error.Member },
-        .{ .failed = error.Call, .answer = 7, .want = 7 },
-        .{ .failed = error.Call, .answer = null, .want = error.Call },
-        .{ .failed = error.Call, .answer = error.Member, .want = error.Member },
-    };
-    for (rows) |row| {
-        const got = memberAnswer(Answer, row.failed, row.answer);
-        if (row.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
+test "a declined hosted call retries a busy or refused admission" {
+    for ([_]Declined{ .busy, .none, .refused, .unattached }, [_]TurnAdmission{ .retry_later, .admitted, .retry_later, .admitted }) |declined, answer| {
+        try std.testing.expectEqual(answer, declined.answer());
     }
-}
-
-test "a declined admission answers each caller's turn: bash waits for work, a hosted call retries a busy or refused admission" {
-    const Row = struct { declined: Declined, caller: Declined.Caller, answer: TurnAdmission };
-    const rows = [_]Row{
-        .{ .declined = .busy, .caller = .bash, .answer = .no_work },
-        .{ .declined = .none, .caller = .bash, .answer = .no_work },
-        .{ .declined = .refused, .caller = .bash, .answer = .retry_later },
-        .{ .declined = .unattached, .caller = .bash, .answer = .admitted },
-        .{ .declined = .busy, .caller = .hosted_call, .answer = .retry_later },
-        .{ .declined = .none, .caller = .hosted_call, .answer = .admitted },
-        .{ .declined = .refused, .caller = .hosted_call, .answer = .retry_later },
-        .{ .declined = .unattached, .caller = .hosted_call, .answer = .admitted },
-    };
-    for (rows) |row| try std.testing.expectEqual(row.answer, row.declined.answer(row.caller));
 }
 
 test "EXR-95 an admission that yields no attempt leaves no Store effect and holds no custody, and an admitted attempt holds custody until Closing.finish" {

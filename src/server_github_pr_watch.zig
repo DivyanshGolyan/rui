@@ -346,7 +346,7 @@ pub const Active = struct {
             .attempt => |attempt| attempt,
             .declined => |declined| {
                 results.allocator.destroy(active);
-                return .{ .answer = declined.answer(.hosted_call) };
+                return .{ .answer = declined.answer() };
             },
         };
         return .{ .active = active };
