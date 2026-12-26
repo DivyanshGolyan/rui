@@ -28,6 +28,7 @@ const slash_commands = @import("slash_commands.zig");
 const queued_line = @import("queued_line.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const AnswerRenderer = @import("AnswerRenderer.zig");
+const MarkdownBlock = @import("MarkdownBlock.zig");
 const answer_copy = @import("answer_copy.zig");
 const status_page = @import("status_page.zig");
 const background_list = @import("background_list.zig");
@@ -1148,6 +1149,30 @@ const CopySink = struct {
         self.offset += bytes.len;
         if (self.code) |*code| code.feed(bytes);
     }
+
+    fn clipboard(self: *CopySink) !answer_copy.Copied {
+        const code = if (self.code) |*value| value else return answer_copy.clipboard(.{ .start = 0, .length = self.offset });
+        const range = code.finish() orelse return .no_code;
+        if (code.quote_depth == 0) return answer_copy.clipboard(range);
+
+        var input: [4096]u8 = undefined;
+        var output: [4096]u8 = undefined;
+        var reader = self.file.reader(self.io, &input);
+        try reader.seekTo(range.start);
+        var writer = self.file.writer(self.io, &output);
+        const end = range.start + range.length;
+        while (reader.logicalPos() < end) {
+            const peek = try reader.interface.peek(@intCast(@min(end - reader.logicalPos(), MarkdownBlock.prefix_limit)));
+            const prefix = peek[0 .. std.mem.indexOfScalar(u8, peek, '\n') orelse peek.len];
+            const strip = MarkdownBlock.Quote.strip(prefix, code.quote_depth) orelse return .no_code;
+            reader.interface.toss(strip);
+            _ = try reader.interface.streamDelimiter(&writer.interface, '\n');
+            if (reader.logicalPos() < end) try writer.interface.writeByte('\n');
+            reader.interface.toss(1);
+        }
+        try writer.flush();
+        return answer_copy.clipboard(.{ .start = 0, .length = writer.logicalPos() });
+    }
 };
 
 fn copyMessage(job: Work, task: *Task, message: feed_window.MessageCopy) !void {
@@ -1170,10 +1195,17 @@ fn copyMessage(job: Work, task: *Task, message: feed_window.MessageCopy) !void {
         .failure => |failure| return requests.failRead(failure),
     };
     try job.env.files.scratch.setLength(task.io, 0);
-    var sink: CopySink = .{ .io = task.io, .file = job.env.files.scratch, .code = null };
+    var sink: CopySink = .{
+        .io = task.io,
+        .file = job.env.files.scratch,
+        .code = if (message.code_line) |line| .{
+            .wanted = line,
+            .citations = AnswerRenderer.citationFilter(.{ .viewport = job.request.width_method }, item.value == .assistant),
+        } else null,
+    };
     if (try display.streamBound(&sink)) |failure| return requests.failRead(failure);
     if (sink.offset != display.length) return error.ContentLengthMismatch;
-    if (sink.offset != 0) job.result.copied = answer_copy.clipboard(.{ .start = 0, .length = sink.offset });
+    if (sink.offset != 0) job.result.copied = try sink.clipboard();
 }
 
 fn copyAnswer(job: Work, task: *Task, copy: @FieldType(Inspection, "copy")) !void {
@@ -1205,7 +1237,7 @@ fn copyAnswer(job: Work, task: *Task, copy: @FieldType(Inspection, "copy")) !voi
     var sink: CopySink = .{ .io = task.io, .file = job.env.files.scratch, .code = if (copy == .code) .{} else null };
     if (try requests.readActivityContent(.{ .selected = job.env.store }, job.env.session, answer.position, answer.ordinal, answer.content, &sink)) |failure| return requests.failRead(failure);
     if (sink.offset != answer.content.bytes) return error.ContentLengthMismatch;
-    job.result.copied = answer_copy.clipboard(if (sink.code) |*code| code.finish() else .{ .start = 0, .length = sink.offset });
+    job.result.copied = try sink.clipboard();
 }
 
 const LastAnswer = struct { position: u64, ordinal: u64, content: protocol_reply.CommandObservation.ContentReference };
@@ -1863,6 +1895,49 @@ test "whole message source copies the selected Activity Markdown without reading
         try std.testing.expect(std.mem.indexOf(u8, host.shown, "Heading") != null);
         try std.testing.expectEqual(value != .assistant, std.mem.indexOf(u8, host.shown, "【0†source】") != null);
     }
+}
+
+test "copy a code block chooses its opening line in either author's original message" {
+    const markdown = "Use `check()` here.\n> > ```zig\n> >   a > b\n> >\n> > > literal\n> > ```\n\n~~~sh\necho second\n~~~\n```\nunfinished";
+    var message = FakeHost.message(1).admission;
+    message.state = .applied;
+    message.turn = 1;
+    message.content = .{ .value = .{ .text = .{ .length = markdown.len, .digest = protocol.contentDigest(markdown) } } };
+    for ([_]protocol.ActivityItem.Value{ .{ .user = message }, .{ .assistant = .{ .content = message.content, .final = true } } }) |value| {
+        for ([_]struct { line: u64, expected: ?[]const u8 }{
+            .{ .line = 1, .expected = "  a > b\n\n> literal" },
+            .{ .line = 7, .expected = "echo second" },
+            .{ .line = 8, .expected = null },
+            .{ .line = 10, .expected = null },
+        }) |case| {
+            var host: FakeHost = .{ .history = 0, .tail = &.{ .{ .value = value }, .{ .value = FakeHost.message(2) } }, .end = 2, .content_texts = &.{ markdown, "later" } };
+            var job: Job = .{ .request = .{ .read = .{ .inspection = .{ .copy_message = .{ .key = .{ .position = 1 }, .tiles = false, .code_line = case.line } } } } };
+            try host.read(&job);
+            if (case.expected) |expected| {
+                const range = job.result.copied.clipboard;
+                try std.testing.expectEqualStrings(expected, host.shown[@intCast(range.start)..][0..@intCast(range.length)]);
+            } else try std.testing.expectEqual(answer_copy.Copied.no_code, job.result.copied);
+        }
+    }
+}
+
+test "copy a code block streams long quoted lines and keeps slash copy on the last complete fence" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const scratch = try tmp.dir.createFile(io, "code", .{ .read = true });
+    defer scratch.close(io);
+    var sink: CopySink = .{ .io = io, .file = scratch, .code = .{} };
+    try sink.feed("```\nfirst\n```\n> ~~~\n> ");
+    const long: [9000]u8 = @splat('x');
+    try sink.feed(&long);
+    try sink.feed("\n> \t雪\n> ~~~\n```\nunclosed");
+    const range = (try sink.clipboard()).clipboard;
+    var copied: [long.len + "\n\t雪".len]u8 = undefined;
+    try std.testing.expectEqual(copied.len, range.length);
+    try std.testing.expectEqual(copied.len, try scratch.readPositionalAll(io, &copied, range.start));
+    try std.testing.expectEqualStrings(&long, copied[0..long.len]);
+    try std.testing.expectEqualStrings("\n\t雪", copied[long.len..]);
 }
 
 test "whole message source keeps image labels only when the feed shows them" {

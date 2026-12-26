@@ -661,7 +661,8 @@ def persistent_copy_case():
     here = state / "here"
     here.mkdir()
     code = "  print('é')"
-    answer = "Run:\n```sh\nzig build\n```\nThen:\n  ~~~~ py extra info\n" + code + "\n~~~~~ \t\nDone."
+    question = "Can `next()` retry?\n```zig\nif (now > deadline) return null;\n```"
+    answer = "Run:\n> > ```sh\n> > zig build\n> >\n> > echo x > out\n> > ```\nThen:\n  ~~~~ py extra info\n" + code + "\n~~~~~ \t\nDone."
     block = ("x" * 99 + "\n") * 1500 + "雪!"
     large = "```\n" + block + "\n```\nLarge done."
     endpoint = fixture.SuccessEndpoint([fixture.sse_answer("copy-0", "r-0", "m-0", answer)[0],
@@ -680,7 +681,7 @@ def persistent_copy_case():
             terminal_step(master, "/copy", "No answer to copy", composer=True)
             terminal_step(master, "/copy code", "No answer to copy", composer=True)
             assert capture.clipboard == [] and not any(here.iterdir()), capture.clipboard
-            terminal_step(master, "Copy request", "Done.", composer=True)
+            terminal_step(master, "\x1b[200~" + question + "\x1b[201~", "Done.", composer=True)
             lines = current_screen(master).split("\n")
             row = next(index for index, line in enumerate(lines) if line.strip() == "Done.")
             column = lines[row].index("Done.")
@@ -700,6 +701,17 @@ def persistent_copy_case():
 
             def osc52(text):
                 return "\x1b]52;c;" + base64.b64encode(text.encode()).decode() + "\x1b\\"
+
+            narrow = resize_live(master, 46, 38)
+            targets = [(line.index("⧉"), row) for row, line in enumerate(narrow.splitlines()) if "⧉" in line]
+            assert len(targets) == 3, narrow
+            for (x, y), expected in zip(targets, ("if (now > deadline) return null;", "zig build\n\necho x > out", code)):
+                before = len(capture.clipboard)
+                click = capture.mouse("press", x, y) + capture.mouse("release", x, y)
+                checked = panel_frame(master, lambda frame: len(capture.clipboard) > before and "✓" in frame.splitlines()[y], click)
+                assert checked.splitlines()[y].index("✓") == x, checked
+                assert capture.clipboard[before:] == [osc52(expected)], capture.clipboard
+            resize_live(master, 80, 50)
 
             assert sent("/copy") == osc52(answer)
             copied = len(capture.clipboard)
