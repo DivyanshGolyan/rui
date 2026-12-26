@@ -190,6 +190,20 @@ pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
     return migration.script.ptr[start..migration.script.len :0];
 }
 
+const mysql_group_limit = "SESSION group_concat_max_len=@@session.max_allowed_packet";
+
+pub fn mysqlSchemaExport(from: ?u64) ?[3][]const u8 {
+    const format = from orelse return .{ "", ddlIn(.mysql, .plain), "" };
+    const script = mysqlMigrationFrom(format) orelse return null;
+    if (script.len == 0) return .{ "", "", "" };
+    return .{
+        "SET @rui_export_gcml=COALESCE(@rui_export_gcml,@@SESSION.group_concat_max_len);\n" ++
+            "SET " ++ mysql_group_limit ++ ";\n",
+        script,
+        "SET SESSION group_concat_max_len=@rui_export_gcml;\nSET @rui_export_gcml=NULL;\n",
+    };
+}
+
 fn mysqlMigrations() MysqlMigrations {
     return comptime blk: {
         @setEvalBranchQuota(1_000_000);
@@ -241,10 +255,10 @@ test "SH-8 MySQL schema export emits bootstrap and requested migrations" {
         }
         try std.testing.expectEqualStrings(expected.written(), mysqlMigrationFrom(@intCast(from)).?);
     }
-    try std.testing.expectEqualStrings("", mysqlMigrationFrom(schema_version).?);
-    try std.testing.expect(mysqlMigrationFrom(migration_baseline - 1) == null);
-    try std.testing.expect(mysqlMigrationFrom(schema_version + 1) == null);
-    try std.testing.expect(mysqlMigrationFrom(std.math.maxInt(u64)) == null);
+    for (mysqlSchemaExport(schema_version).?) |part| try std.testing.expectEqualStrings("", part);
+    try std.testing.expect(mysqlSchemaExport(migration_baseline - 1) == null);
+    try std.testing.expect(mysqlSchemaExport(schema_version + 1) == null);
+    try std.testing.expect(mysqlSchemaExport(std.math.maxInt(u64)) == null);
 }
 
 const catalog = @import("catalog.zig");
@@ -563,7 +577,7 @@ pub const mysql_sql_mode = "ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ZERO_IN_DATE
 
 pub const mysql_session = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin" ++
     ",SESSION sql_mode='" ++ mysql_sql_mode ++ "'" ++
-    ",SESSION group_concat_max_len=@@session.max_allowed_packet" ++
+    "," ++ mysql_group_limit ++
     std.fmt.comptimePrint(",SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}) ++
     ",SESSION autocommit=1" ++
     // MySQL: REPEATABLE READ takes next-key locks under a NOT EXISTS read, which blocks other connections'

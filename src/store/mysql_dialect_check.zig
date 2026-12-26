@@ -897,7 +897,7 @@ fn expectMysqlExport(from: u32, rows: []const u8, comptime check: []const u8) !v
     try load(history_sql, rows, false);
     try setup("SET @original_limit=@@SESSION.group_concat_max_len, SESSION group_concat_max_len=1024");
     defer restore("SET SESSION group_concat_max_len=@original_limit");
-    try load(history_sql, schema.mysqlMigrationFrom(from).?, false);
+    for (schema.mysqlSchemaExport(from).?) |part| try load(history_sql, part, false);
     try expectSameResults(&.{ "SELECT format,@@SESSION.group_concat_max_len FROM store", check }, &.{
         std.fmt.comptimePrint("SELECT {d},1024", .{schema.schema_version}), "SELECT 1",
     });

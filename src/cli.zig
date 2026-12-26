@@ -294,19 +294,16 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
         .store_schema => {
             if (!std.mem.eql(u8, parsed.get("engine").?, "mysql")) return error.InvalidArguments;
             const store_schema = @import("store.zig");
-            const text = if (try parsed.number(u64, "from")) |from|
-                store_schema.mysqlMigrationFrom(from) orelse {
-                    reportParseProblem(.{
-                        .code = .count_malformed,
-                        .token = "from",
-                        .value = parsed.get("from"),
-                        .accepted = .{ .grammar = std.fmt.comptimePrint("a decimal from {d} to {d}", .{ store_schema.minimum_schema_version, store_schema.schema_version }) },
-                    }, "store", "schema", null);
-                    return error.InvalidInvocation;
-                }
-            else
-                store_schema.mysql_schema;
-            try std.Io.File.stdout().writeStreamingAll(init.io, text);
+            const parts = store_schema.mysqlSchemaExport(try parsed.number(u64, "from")) orelse {
+                reportParseProblem(.{
+                    .code = .count_malformed,
+                    .token = "from",
+                    .value = parsed.get("from"),
+                    .accepted = .{ .grammar = std.fmt.comptimePrint("a decimal from {d} to {d}", .{ store_schema.minimum_schema_version, store_schema.schema_version }) },
+                }, "store", "schema", null);
+                return error.InvalidInvocation;
+            };
+            for (parts) |part| try std.Io.File.stdout().writeStreamingAll(init.io, part);
         },
         .store_check => if (parsed.get("engine")) |engine| {
             if (!std.mem.eql(u8, engine, "mysql")) return error.InvalidArguments;
