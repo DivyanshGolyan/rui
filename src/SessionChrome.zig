@@ -9,6 +9,7 @@ const ActivityBlock = @import("ActivityBlock.zig");
 const StatusRow = @import("StatusRow.zig");
 const Chip = @import("Chip.zig");
 const Hover = @import("widgets/Hover.zig");
+const session_notice = @import("session_notice.zig");
 const lit = @import("widgets/lit.zig");
 const Footer = @import("widgets/Footer.zig");
 const session_line = @import("session_line.zig");
@@ -27,7 +28,7 @@ pub const Actions = struct {
     model: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     effort: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     details: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
-    key: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
+    recovery: std.enums.EnumArray(session_notice.Key, *const fn (*anyopaque, *vxfw.EventContext) anyerror!void),
     stop: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
     tools: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     back: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
@@ -57,7 +58,7 @@ pub const View = struct {
     browsing: bool = false,
     new_entries: u64 = 0,
     needs: ?chrome.Say = null,
-    needs_key: []const u8 = "",
+    needs_key: ?session_notice.Key = null,
     progress: ?chrome.Say = null,
     stoppable: bool = false,
     keyboard: bool = false,
@@ -74,6 +75,7 @@ pub const View = struct {
 };
 
 status: StatusRow,
+recovery: @FieldType(Actions, "recovery"),
 facts: struct {
     identity: Identity = .{},
     style: vaxis.Style = .{},
@@ -112,13 +114,14 @@ pub fn init(actions: Actions) Self {
         }
     }.of;
     return .{
-        .status = .{ .key = chip(actions.key, actions.userdata), .stop = chip(actions.stop, actions.userdata) },
+        .status = .{ .key = chip(actions.recovery.get(.status), actions.userdata), .stop = chip(actions.stop, actions.userdata) },
+        .recovery = actions.recovery,
         .facts = .{ .back = chip(actions.back, actions.userdata), .connection = chip(actions.connection orelse actions.status_page, actions.userdata), .model = chip(actions.model orelse actions.status_page, actions.userdata), .effort = chip(actions.effort orelse actions.status_page, actions.userdata) },
         .marker = .{ .label = "", .userdata = actions.userdata, .on_click = actions.latest },
         .info = chip(actions.status_page, actions.userdata),
         .pick = chip(actions.pick orelse actions.status_page, actions.userdata),
         .close = chip(actions.close orelse actions.status_page, actions.userdata),
-        .details = chip(actions.details orelse actions.key, actions.userdata),
+        .details = chip(actions.details orelse actions.recovery.get(.status), actions.userdata),
         .tools = chip(actions.tools orelse actions.status_page, actions.userdata),
     };
 }
@@ -157,7 +160,11 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
         .width = view.width,
         .method = self.status.method,
     });
-    self.status.key.label = if (view.needs != null) view.needs_key else "";
+    self.status.key.label = "";
+    if (view.needs_key) |key| {
+        self.status.key.on_click = self.recovery.get(key);
+        if (view.needs != null) self.status.key.label = session_notice.keyWords(key);
+    }
     self.facts.identity = view.facts;
     self.list_visible = view.list_visible;
     self.stoppable = view.stoppable;
@@ -234,7 +241,7 @@ fn drawInfoEdge(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
     return surface;
 }
 
-const state_text_bytes = @import("marks.zig").attention_sign.len + @import("session_notice.zig").max_line_bytes;
+const state_text_bytes = @import("marks.zig").attention_sign.len + session_notice.max_line_bytes;
 
 fn keysWidth(ctx: vxfw.DrawContext, keys: []const *Chip, script: glyphs.Script) usize {
     var total: usize = 0;
@@ -402,7 +409,7 @@ fn footerChip(chip: *Chip, quiet: vaxis.Style, open: bool, method: vaxis.gwidth.
 }
 
 const Recorder = struct {
-    const Action = enum { key, stop, back, latest, status_page, model, effort, pick, close };
+    const Action = enum { retry, discard, status, stop, back, latest, status_page, model, effort, pick, close };
     clicked: std.enums.EnumArray(Action, usize) = .initFill(0),
     fn on(comptime which: anytype) *const fn (*anyopaque, *vxfw.EventContext) anyerror!void {
         return struct {
@@ -413,7 +420,7 @@ const Recorder = struct {
         }.click;
     }
     fn actions(self: *Recorder) Actions {
-        return .{ .userdata = self, .key = on(.key), .stop = on(.stop), .back = on(.back), .latest = on(.latest), .status_page = on(.status_page), .model = on(.model), .effort = on(.effort), .pick = on(.pick), .close = on(.close) };
+        return .{ .userdata = self, .recovery = .init(.{ .retry = on(.retry), .discard = on(.discard), .status = on(.status) }), .stop = on(.stop), .back = on(.back), .latest = on(.latest), .status_page = on(.status_page), .model = on(.model), .effort = on(.effort), .pick = on(.pick), .close = on(.close) };
     }
     fn event(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) !void {}
 };
@@ -472,8 +479,8 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     const view: View = .{
         .caps = .{ .width = .unicode },
         .activity = .{ .work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 12 } }, .live = .{ .total = 5 } },
-        .needs = .attention("Not confirmed · ctrl+r retries"),
-        .needs_key = "ctrl+r retries",
+        .needs = .attention("Not confirmed · ctrl+r retries original"),
+        .needs_key = .retry,
         .stoppable = true,
         .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(62) } },
         .width = 80,
@@ -487,7 +494,7 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     try clickAt(live, arena.allocator(), &ctx, 22, 73);
     try std.testing.expectEqual(@as(usize, 0), recorder.clicked.get(.status_page));
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.back));
-    try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.key));
+    try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.retry));
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.stop));
 
     var browsing = view;
@@ -538,8 +545,8 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
             .caps = caps,
             .browsing = browsing,
             .new_entries = 3,
-            .needs = .attention("Not confirmed · ctrl+r retries"),
-            .needs_key = "ctrl+r retries",
+            .needs = .attention("Not confirmed · ctrl+r retries original"),
+            .needs_key = .retry,
             .stoppable = true,
             .details = true,
             .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(62) } },
@@ -615,10 +622,10 @@ test "SessionChrome puts notices in Footer without a state row and preserves nee
 
     self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80 });
     try std.testing.expect(input.panel == null);
-    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .needs = .attention("Not confirmed · ctrl+r retries"), .needs_key = "ctrl+r retries" });
-    try std.testing.expectEqualStrings("Not confirmed · ctrl+r retries", self.status.bar.left.words);
+    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .needs = .attention("Not confirmed · ctrl+r retries original"), .needs_key = .retry });
+    try std.testing.expectEqualStrings("Not confirmed · ctrl+r retries original", self.status.bar.left.words);
     try std.testing.expectEqualStrings("! ", self.status.bar.left.sign());
-    try std.testing.expectEqualStrings("ctrl+r retries", self.status.key.label);
+    try std.testing.expectEqualStrings("ctrl+r retries original", self.status.key.label);
 }
 
 test "SessionChrome queued recovery keeps the retry notice and a clickable details action when it fits" {

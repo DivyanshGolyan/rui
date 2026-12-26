@@ -11,7 +11,7 @@ hover: vaxis.Style = Hover.underlined(.{}),
 method: vaxis.gwidth.Method = .unicode,
 userdata: *anyopaque,
 on_click: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
-pressed: bool = false,
+pressed: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
 hovered: bool = false,
 focused: bool = false,
 
@@ -34,14 +34,14 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     switch (input) {
         .mouse => |mouse| {
             if (mouse.button == .left and mouse.type == .press) {
-                self.pressed = true;
+                self.pressed = self.on_click;
                 return ctx.consumeAndRedraw();
             }
-            if (mouse.releases(.left) and self.pressed) {
-                self.pressed = false;
+            if (mouse.releases(.left)) if (self.pressed) |pressed| {
+                self.pressed = null;
                 ctx.consumeAndRedraw();
-                return self.on_click(self.userdata, ctx);
-            }
+                if (pressed == self.on_click) try pressed(self.userdata, ctx);
+            };
         },
         .mouse_enter => {
             self.hovered = true;
@@ -50,7 +50,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         },
         .mouse_leave => {
             self.hovered = false;
-            self.pressed = false;
+            self.pressed = null;
             try ctx.setMouseShape(.default);
             ctx.redraw = true;
         },
@@ -126,6 +126,35 @@ test "a Chip runs its action on press and release over it, and not when the poin
     try std.testing.expectEqual(@as(u16, 4), hovered.size.width);
     try std.testing.expect(hovered.readCell(0, 0).style.ul_style == .single);
     try std.testing.expectEqual(@as(usize, 1), count.clicks);
+}
+
+test "a Chip released after its action changed under the press runs neither action" {
+    const Count = struct {
+        first: usize = 0,
+        second: usize = 0,
+        fn one(raw: *anyopaque, _: *vxfw.EventContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.first += 1;
+        }
+        fn two(raw: *anyopaque, _: *vxfw.EventContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.second += 1;
+        }
+    };
+    var count: Count = .{};
+    var chip: Self = .{ .label = "retry", .userdata = &count, .on_click = Count.one };
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+    const press: vaxis.Mouse = .{ .col = 1, .row = 0, .button = .left, .mods = .{}, .type = .press };
+    var release = press;
+    release.type = .release;
+    try chip.widget().handleEvent(&ctx, .{ .mouse = press });
+    chip.on_click = Count.two;
+    ctx.consume_event = false;
+    try chip.widget().handleEvent(&ctx, .{ .mouse = release });
+    try std.testing.expect(ctx.consume_event);
+    try chip.widget().handleEvent(&ctx, .{ .mouse = release });
+    try std.testing.expectEqual(@as(usize, 0), count.first);
+    try std.testing.expectEqual(@as(usize, 0), count.second);
 }
 
 test "SUI-247 a focused Chip is underlined and never reversed, and hover still tints it" {
