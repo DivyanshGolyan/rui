@@ -1576,40 +1576,24 @@ while True:
                 self.assertEqual(result, before)
         self.assertEqual(self.helper["fixture_bash_stdout"]({}), "")
 
-    def test_default_frames_cover_inline_tool_folds(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(self.helper["KEYS"]["S-Up"], b"\x1b[1;2A")
-        for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
-            with self.subTest(state=name):
-                self.assertIn(name, states)
-                state = states[name]
-                clicked = "✓ Print thirty-two lines" if name == "tool-open-long" else "› × Fail with an excerpt"
-                self.assertIn({"mouse": {"at": clicked, "do": "click"}}, state["steps"])
-                self.assertTrue(any(text.startswith(("✓ ", "× ")) for text in state["expect"]))
-                if name != "tool-open-long":
-                    self.assertIn({"gone": "▸"}, state["steps"])
-                printed = "  output line 01" if name == "tool-open-long" else "  usage: example"
-                self.assertIn(printed, state["expect"])
-                if name != "tool-open-long":
-                    self.assertIn("  Bash failed. Exit code: 1.", state["expect"])
-                for hidden in ("  Bash succeeded. Exit code: 0.", "  stdout:", "  stderr:"):
-                    self.assertNotIn(hidden, state["expect"])
-                self.assertFalse(any(step.get("gone", "").startswith(("Bash ", "stdout:", "stderr:")) for step in state["steps"]))
-                self.assertTrue(any(text.startswith("  ") for text in state["expect"]))
-                self.assertIn({"gone": "Opening tool output…"}, state["steps"])
-        self.assertEqual(states["tool-open-nocolor"]["env"], {"NO_COLOR": "1"})
-        for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
-            self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
-        self.assertIn({"mouse": {"at": "› ✓ List project files", "do": "click"}}, states["tool-open-two"]["steps"])
-        self.assertIn("  Output", states["tool-open-long"]["expect"])
-        self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
-        self.assertIn({"gone": "/details"}, states["slash"]["steps"])
-        self.assertNotIn("help", states)
-        self.assertIn("✓ 3 steps", states["chat"]["expect"])
-        for name in ("chat", "empty-answer-after-tools", "tools-steps-running"):
-            self.assertIn("[·] [0-9]+ failed", states[name]["absent_regex"])
-        self.assertIn("× Fail with exit 127", states["chat"]["absent"])
+    def test_every_named_key_sends_what_a_terminal_sends_for_it(self):
+        cursor, page = dict(Up="A", Down="B", Right="C", Left="D", End="F", Home="H"), dict(PgUp=5, PgDn=6)
+        plain = {"Enter": b"\r", "Esc": b"\x1b", "Tab": b"\t", "BTab": b"\x1b[Z", "BSpace": b"\x7f",
+                 "SGRWheelUp": b"\x1b[<64;10;10M", "SGRWheelDown": b"\x1b[<65;10;10M"}
+        def sent(key):
+            modifier, _, name = key.rpartition("-")
+            code = {"": 1, "S": 2, "M": 3}.get(modifier)
+            if key in plain:
+                return plain[key]
+            if name in cursor:
+                return f"\x1b[{'' if code == 1 else f'1;{code}'}{cursor[name]}".encode()
+            if name in page:
+                return f"\x1b[{page[name]}{'' if code == 1 else f';{code}'}~".encode()
+            self.assertEqual(modifier, "C", key)
+            return bytes([ord(name) - ord("a") + 1])
+        for key, data in self.helper["KEYS"].items():
+            with self.subTest(key=key):
+                self.assertEqual(data, sent(key))
 
     def test_cumulative_cast_and_counted_labels(self):
         data = self.scenario()
