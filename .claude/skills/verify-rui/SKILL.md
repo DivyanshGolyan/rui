@@ -104,7 +104,7 @@ Fixture scenarios are chosen by the latest user text; they are defined in `scrip
 
 ## Evidence
 
-Everything lives under `$RUN/evidence/`. `$V evidence "$RUN"` exports requests, inspects and a merged `timeline.txt`.
+`$V evidence "$RUN"` exports requests, inspections and a merged `timeline.txt` under `$RUN/evidence/`. A failed inspection makes `evidence` exit nonzero. Check `summary.json` for individual results.
 
 Proof standards:
 - Drive the real `session resume` path. Never use internal setters or test endpoints.
@@ -121,7 +121,9 @@ Proof standards:
 $V cleanup "$RUN"
 ```
 
-Cleanup runs `evidence` first, then stops the private tmux server and the owned processes whose start time still matches, pauses the Host, and archives the Store. It never kills by process name; that is not yet enforced. Run it after failed attempts too. Evidence under `~/.cache/verify-rui/runs/ID/` survives. `$V list` shows runs still `LIVE`.
+Cleanup runs `evidence` first, then stops the private tmux server and the owned processes whose start time still matches, pauses the Host, and archives the Store. It never kills by process name; that is not yet enforced. Run it after failed attempts too. Evidence under `~/.cache/verify-rui/runs/ID/` survives. `$V list` shows `LIVE`, `cleaned` or `cleanup failed`.
+
+If export fails, cleanup still stops owned processes and archives the Store. It exits nonzero and keeps scratch, including the original request captures. Check `$RUN/cleanup.jsonl` for the failure and `$RUN/run.json` for the synthetic `home` path. Save the captures before using `cleanup --no-export`, which skips export and can remove scratch.
 
 ## Gotchas
 
