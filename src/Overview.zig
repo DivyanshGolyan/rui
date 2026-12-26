@@ -4018,6 +4018,7 @@ test "a walk reads several pages in each job until its budget is spent" {
             var reference: [6]u8 = undefined;
             _ = try std.fmt.bufPrint(&reference, "w{d:0>5}", .{at});
             try page.rows[0].reference.set(&reference);
+            page.rows[0].label = try protocol.Bounded(100).from("Named");
             if (at + 1 < pages) page.next = .{};
             return null;
         }
