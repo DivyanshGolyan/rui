@@ -142,10 +142,13 @@ class Run:
         result = subprocess.run([str(self.rui), *args], env=self.env(), cwd=self.project,
                                 capture_output=True, text=True, timeout=timeout, input=input)
         if log:
-            append_jsonl(self.evidence / "commands.jsonl", {
-                "t_ns": started, "t_end_ns": now_ns(), "argv": [str(self.rui), *args],
-                "rc": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
+            self.log_command(started, result)
         return result
+
+    def log_command(self, started, result):
+        append_jsonl(self.evidence / "commands.jsonl", {
+            "t_ns": started, "t_end_ns": now_ns(), "argv": result.args,
+            "rc": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
 
     def own(self, kind, pid, **facts):
         start = process_start(pid)
@@ -1552,21 +1555,41 @@ def cmd_evidence(args):
     out.mkdir(exist_ok=True)
     exports = {}
 
-    def export(name, *argv):
-        result = run.rui_cmd(*argv)
-        (out / f"{name}.json").write_text(result.stdout)
-        if result.stderr:
-            (out / f"{name}.stderr").write_text(result.stderr)
-        exports[name] = result.returncode
+    def export(*argv):
+        started = now_ns()
+        try:
+            return run.rui_cmd(*argv)
+        except subprocess.TimeoutExpired as error:
+            stdout = (error.stdout or b"").decode(errors="replace")
+            stderr = (error.stderr or b"").decode(errors="replace")
+            result = subprocess.CompletedProcess(error.cmd, 124, stdout, f"{error}\n{stderr}")
+            run.log_command(started, result)
+            return result
 
-    export("request-list", "request", "list")
-    export("sessions", "session", "list", "--store", run.store, "--all")
-    for label, sid in run.meta.get("sessions", {}).items():
-        export(session_export_name(label), "session", "inspect", "--store", run.store,
-               "--session", sid, "--profile", "full")
+    def save_report(name, *argv):
+        result = export(*argv)
+        (out / f"{name}.json").write_text(result.stdout)
+        diagnostic = out / f"{name}.stderr"
+        if result.stderr:
+            diagnostic.write_text(result.stderr)
+        else:
+            diagnostic.unlink(missing_ok=True)
+        exports[name] = result.returncode
+        return result.stdout
+
+    request_list = save_report("request-list", "request", "list")
+    save_report("sessions", "session", "list", "--store", run.store, "--all")
+    sessions = run.meta.get("sessions")
+    registry_error = None
+    if isinstance(sessions, dict):
+        for label, sid in sessions.items():
+            save_report(session_export_name(label), "session", "inspect", "--store", run.store,
+                        "--session", sid, "--profile", "full")
+    else:
+        registry_error = "Missing or invalid sessions map in run.json"
     captures = []
     try:
-        listed = json.loads((out / "request-list.json").read_text())
+        listed = json.loads(request_list)
         entries = listed if isinstance(listed, list) else listed.get("requests", listed.get("captures"))
         if not isinstance(entries, list):
             raise ValueError("missing request list")
@@ -1575,7 +1598,7 @@ def cmd_evidence(args):
             if not key:
                 captures.append({"error": "missing request key", "entry": entry})
                 continue
-            inspect = run.rui_cmd("request", "inspect", "--store", run.store, "--key", key)
+            inspect = export("request", "inspect", "--store", run.store, "--key", key)
             (out / f"request-{key}.json").write_text(inspect.stdout + inspect.stderr)
             captures.append({"key": key, "entry": entry, "inspect_rc": inspect.returncode,
                              "inspect": inspect.stdout[:4000]})
@@ -1603,10 +1626,12 @@ def cmd_evidence(args):
     summary = {"t_ns": now_ns(), "wall": wall(), "sha": run.meta["sha"], "exports_rc": exports,
                "captures": captures, "provider_requests": [{k: r[k] for k in ("n", "kind", "user_text", "t_ns")} for r in provider],
                "terms": terms, "injections": len(injections)}
+    if registry_error:
+        summary["registry_error"] = registry_error
     (run.evidence / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
     print(json.dumps(summary, indent=1, ensure_ascii=False)[:6000])
     print(f"timeline: {run.evidence / 'timeline.txt'}")
-    if any(exports.values()) or any(c.get("inspect_rc") != 0 for c in captures):
+    if registry_error or any(exports.values()) or any(c.get("inspect_rc") != 0 for c in captures):
         die(f"incomplete evidence export, see {run.evidence / 'summary.json'}", 1)
 
 

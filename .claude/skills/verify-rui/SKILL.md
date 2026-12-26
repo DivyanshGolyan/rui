@@ -106,7 +106,9 @@ Fixture scenarios are chosen by the latest user text; they are defined in `scrip
 
 `$V evidence "$RUN"` exports requests, inspections and a merged `timeline.txt` under `$RUN/evidence/`. It saves a full report in `export/` for each Session registered in `run.json`, including those added after `--no-sessions`.
 
-Check `exports_rc` in `summary.json` for report names and exit codes. Append `.json` to the name, for example `demo-inspect.json`. A name starting with `@` uses the label's UTF-8 bytes in hex to keep filenames distinct and local. A failed inspection makes `evidence` exit nonzero.
+Check `exports_rc` in `summary.json` for report names and exit codes. Append `.json` to the name, for example `demo-inspect.json`. A name starting with `@` uses the label's UTF-8 bytes in hex to keep filenames distinct and local. Each request has an `inspect_rc` in `captures`.
+
+An empty `sessions` map requests no Session inspections. If startup leaves `run.json` without a `sessions` map, `summary.json` reports `registry_error`. A timed-out command has status `124` and may leave partial output. In either case, `evidence` continues the other exports and exits nonzero, as it does for a failed inspection.
 
 Proof standards:
 - Drive the real `session resume` path. Never use internal setters or test endpoints.
