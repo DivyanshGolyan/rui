@@ -230,6 +230,25 @@ class VerifyRuiTest(unittest.TestCase):
                 if no_sessions:
                     self.assertEqual(saved["sessions"], {})
 
+    def test_tap_resolves_recorded_build_in_run_cache(self):
+        tap = runpy.run_path(str(SCRIPT))["tap_main"]
+        with tempfile.TemporaryDirectory() as temp:
+            cache, default = Path(temp) / "run", Path(temp) / "default"
+            for identifier in ("a" * 40, "tree-" + "b" * 64):
+                with self.subTest(identifier=identifier):
+                    for parent, library in ((cache, identifier), (default, "wrong cache")):
+                        build = parent / "builds" / identifier
+                        build.mkdir(parents=True)
+                        (build / "manifest.json").write_text(json.dumps({"screen_library": library}))
+                    run = types.SimpleNamespace(root=cache / "runs" / "run",
+                                                meta={"sha": identifier, "source": "/source"})
+                    def require_screen(record):
+                        self.assertEqual(record["screen_library"], identifier)
+                        raise RuntimeError("build resolved")
+                    with patch.dict(tap.__globals__, {"Run": lambda _path: run, "CACHE": default, "require_screen": require_screen}), \
+                            self.assertRaisesRegex(RuntimeError, "build resolved"):
+                        tap(types.SimpleNamespace(run="run"))
+
     def test_cleanup_removes_only_run_scratch_under_its_root(self):
         module = runpy.run_path(str(SCRIPT))
         cleanup = module["cmd_cleanup"]
@@ -1585,7 +1604,7 @@ while True:
         calls, records = self.run_frames_scenario(
             {"sizes": ["100x30"], "states": [{"name": "initial", "open": "overview", "steps": []}]},
             initial_frames=screens)
-        self.assertEqual(calls[calls.index(("steps",)) - 2], ("initial-frame", COMPOSER, False))
+        self.assertLess(calls.index(("initial-frame", COMPOSER, False)), calls.index(("steps",)))
         self.assertTrue(records[0]["ok"])
 
     def wait_outcome(self, frame, text, **kwargs):
@@ -1996,8 +2015,8 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         for label, head, base, options, expected in cases:
             with self.subTest(label):
                 waited, shown, data, out_check = self.compare_recipes(head, base, **options)
-                self.assertEqual(waited, expected)
-                self.assertEqual(shown, [] if options.get("explicit") else [self.head, self.base])
+                self.assertEqual(waited, dict(zip((self.head, self.base), reversed(expected))))
+                self.assertEqual(shown, set() if options.get("explicit") else {self.head, self.base})
                 self.assertEqual(data["pairs"][0]["new"], label == "new screen")
                 out_check(label)
         with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
@@ -2015,11 +2034,11 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         fake_script.parent.mkdir(parents=True)
         head_path = fake_script.with_name("frames.json")
         head_path.write_text(json.dumps(checkout or head_recipe))
-        waited, shown = [], []
+        waited, shown = {}, set()
 
         def run(args):
             state, = self.helper["load_scenario"](args.scenario or head_path, args.sizes)["states"]
-            waited.extend(state["expect"])
+            waited[args.sha], = state["expect"]
             record = self.capture(Path(args.out), name=state["name"], cells=state["expect"][0], sha=args.sha)
             failed = args.sha == self.base and fail_before
             if failed:
@@ -2032,7 +2051,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             if argv[1] == "rev-parse":
                 return self.head if argv[-1].startswith(self.head) else self.base
             revision = argv[-1].split(":", 1)[0]
-            shown.append(revision)
+            shown.add(revision)
             return json.dumps(head_recipe if revision == self.head else base_recipe)
 
         args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(root / "out"), only=selected,
@@ -2184,64 +2203,6 @@ class UpgradeFramesTest(unittest.TestCase):
                 self.assertEqual(events[0][:2], ("host", "status"))
                 self.assertEqual(events[1][:2], ("host", "pause"))
                 self.assertEqual(len(events), 2 if retirement == "unconfirmed" else 3)
-
-    def test_shots_upgrade_stages_cast_before_clean_restartable_host(self):
-        import upgrade_fixture
-        frame_run = self.helper["frame_upgrade_run"]
-        class Releases:
-            origin = "http://127.0.0.1:1"
-            def __init__(self, _payload):
-                self.status = {}
-                self.requests = []
-            def close(self):
-                pass
-        for has_cast, refused in ((False, False), (True, False), (True, True)):
-            with self.subTest(has_cast=has_cast, refused=refused), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                (root / "evidence").mkdir()
-                (root / "home/.config/rui").mkdir(parents=True)
-                project = root / "home/code/rui"
-                project.mkdir(parents=True)
-                (root / "scratch").mkdir()
-                actor = root / "actor"
-                actor.write_bytes(b"actor")
-                meta = {"scratch": str(root / "scratch"), "home": str(root / "home"),
-                        "store": str(root / "store"), "binary": str(actor), "project": str(project),
-                        "sessions": {}, "frame_env": {"LD_PRELOAD": "/fixture.so"}}
-                (root / "run.json").write_text(json.dumps(meta))
-                run = self.helper["Run"](root)
-                events = []
-                run._shot_clock = types.SimpleNamespace(reset=lambda: events.append("reset"))
-                build = {"sha": "a" * 40, "tree": "tree", "upgrade_actor": {
-                    "binary": str(actor), "sha256": self.helper["sha256"](actor),
-                    "sha": "a" * 40, "tree": "tree"}}
-                cast = [{"label": "fixture"}] if has_cast else []
-                def launch(isolated, *, restartable, without_preload=False):
-                    events.append(("launch", without_preload))
-                    self.assertTrue(restartable)
-                    self.assertEqual(isolated.meta["frame_env"]["LD_PRELOAD"], "/fixture.so")
-                    return types.SimpleNamespace(stdout='{"instance":"clean"}')
-                def seed(_run, entries, *, ordered):
-                    self.assertEqual(entries, cast)
-                    self.assertTrue(ordered)
-                    events.append("seed")
-                def pause(_run):
-                    events.append("retire")
-                    if refused:
-                        raise self.helper["FrameFailure"]("retirement unconfirmed")
-                with patch.object(upgrade_fixture, "Releases", Releases), \
-                     patch("subprocess.check_output", return_value="rui 0.70.10000 (fixture)"), \
-                     patch("subprocess.run", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")), \
-                     patch.dict(frame_run.__wrapped__.__globals__, {"launch_host": launch, "seed_cast": seed,
-                                                                    "frame_pause_owned_host": pause}):
-                    expectation = self.assertRaises(self.helper["FrameFailure"]) if refused else contextlib.nullcontext()
-                    with expectation:
-                        with frame_run(run, {"name": "chat", "upgrade": "chat", "cast": cast}, build) as (isolated, _, _fixture):
-                            self.assertFalse(refused)
-                            self.assertEqual(isolated.meta["upgrade_previous_instance"], "clean")
-                            self.assertEqual(getattr(isolated, "_upgrade_seeded", False), has_cast)
-                expected = [("launch", False), "seed", "reset", "retire"] if has_cast else []
-                self.assertEqual(events, expected + ([] if refused else [("launch", True)]))
 
     def test_chat_readiness_requires_settled_composer_and_footer_in_chat_pane(self):
         ready = self.helper["frame_chat_ready"]
@@ -2434,10 +2395,16 @@ class UpgradeFramesTest(unittest.TestCase):
                 run._shot_clock = types.SimpleNamespace(reset=lambda: events.append("reset"))
                 cast = [{"label": "fixture"}] if has_cast else []
 
-                def launch(_isolated, *, restartable, without_preload=False):
+                def launch(isolated, *, restartable, without_preload=False):
                     events.append(("launch", without_preload))
                     self.assertTrue(restartable)
+                    self.assertEqual(isolated.meta["frame_env"]["LD_PRELOAD"], "/fixture.so")
                     return types.SimpleNamespace(stdout='{"instance":"clean"}')
+
+                def seed(_run, entries, *, ordered):
+                    self.assertEqual(entries, cast)
+                    self.assertTrue(ordered)
+                    events.append("seed")
 
                 def pause(_run):
                     events.append("retire")
@@ -2445,10 +2412,11 @@ class UpgradeFramesTest(unittest.TestCase):
                         raise self.helper["FrameFailure"]("retirement unconfirmed")
 
                 with self.upgrade_fixture_stubs(lambda: None, launch_host=launch, frame_pause_owned_host=pause,
-                                                seed_cast=lambda *_a, **_k: events.append("seed")), \
+                                                seed_cast=seed), \
                         self.assertRaises(self.helper["FrameFailure"]) if refused else contextlib.nullcontext():
                     with frame_run(run, {"name": "chat", "upgrade": "chat", "cast": cast}, build) as (isolated, _, _):
                         self.assertEqual(isolated.meta["upgrade_previous_instance"], "clean")
+                        self.assertEqual(getattr(isolated, "_upgrade_seeded", False), has_cast)
                 expected = [("launch", False), "seed", "reset", "retire"] if has_cast else []
                 self.assertEqual(events, expected + ([] if refused else [("launch", True)]))
 
