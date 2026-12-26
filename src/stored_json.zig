@@ -36,9 +36,9 @@ pub fn decode(comptime Stored: type, text: []const u8, scratch: []u8) ?Stored {
 }
 
 fn object(comptime Stored: type, allocator: std.mem.Allocator, scanner: *std.json.Scanner) !Stored {
-    const Field = std.meta.FieldEnum(Stored);
+    const fields = @typeInfo(Stored).@"struct";
     var stored: Stored = undefined;
-    var seen: std.enums.EnumSet(Field) = .empty;
+    var seen: [fields.field_names.len]bool = @splat(false);
     if (try scanner.next() != .object_begin) return error.Invalid;
     while (true) {
         const name = switch (try scanner.nextAlloc(allocator, .alloc_if_needed)) {
@@ -46,18 +46,18 @@ fn object(comptime Stored: type, allocator: std.mem.Allocator, scanner: *std.jso
             inline .string, .allocated_string => |bytes| bytes,
             else => return error.Invalid,
         };
-        switch (std.meta.stringToEnum(Field, name) orelse return error.Invalid) {
-            inline else => |field| {
-                if (seen.contains(field)) return error.Invalid;
-                seen.insert(field);
-                @field(stored, @tagName(field)) = try exact(@FieldType(Stored, @tagName(field)), try scanner.nextAlloc(allocator, .alloc_if_needed));
-            },
-        }
+        inline for (fields.field_names, fields.field_types, &seen) |field, Value, *found| {
+            if (std.mem.eql(u8, name, field)) {
+                if (found.*) return error.Invalid;
+                found.* = true;
+                @field(stored, field) = try exact(Value, try scanner.nextAlloc(allocator, .alloc_if_needed));
+                break;
+            }
+        } else return error.Invalid;
     }
     if (try scanner.next() != .end_of_document) return error.Invalid;
-    const fields = @typeInfo(Stored).@"struct";
-    inline for (fields.field_names, fields.field_types, fields.field_attrs) |name, Value, attrs| {
-        if (!seen.contains(@field(Field, name))) @field(stored, name) = attrs.defaultValue(Value) orelse return error.Invalid;
+    inline for (fields.field_names, fields.field_types, fields.field_attrs, seen) |name, Value, attrs, found| {
+        if (!found) @field(stored, name) = attrs.defaultValue(Value) orelse return error.Invalid;
     }
     return stored;
 }
