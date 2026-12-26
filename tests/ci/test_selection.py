@@ -573,6 +573,9 @@ class SelectionTest(unittest.TestCase):
     def select(self, graph, *paths, phase="review", linux_only=frozenset(), **options):
         options.setdefault("fixture_literals", {})
         result = select(list(paths), phase, AVAILABLE | graph.tables.fixtures.keys(), graph, **options)
+        if len(paths) > 1:
+            backwards = select(list(reversed(paths)), phase, AVAILABLE | graph.tables.fixtures.keys(), graph, **options)
+            self.assertEqual(backwards, result, "the order of the changed files decided something")
         rules_agree = all(set(native) == set(checks) - LINUX_ONLY for _, checks, native, _ in graph.tables.rules)
         if phase == "review" and rules_agree:
             self.assertEqual(set(result["native_targets"]), set(result["targets"]) - LINUX_ONLY - linux_only)
@@ -810,6 +813,7 @@ class SelectionTest(unittest.TestCase):
         for pattern in STRICT:
             with self.subTest(pattern=pattern):
                 path = pattern.replace("*", "probe") + ("probe" if pattern.endswith("/") else "")
+                self.assertFalse(self.select(graph, path)["retry"])
                 self.assertFalse(self.select(graph, "src/unnamed_probe.zig", path)["retry"])
         self.assertTrue(self.select(graph, "src/unnamed_probe.zig")["retry"])
 
