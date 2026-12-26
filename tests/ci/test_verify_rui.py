@@ -1433,7 +1433,7 @@ while True:
             ({"absent": [""]}, "absent"), ({"absent": ["{session:Missing}"]}, "Missing"),
             ({"absent": [1]}, "absent"), ({"absent": ["a\0b"]}, "absent"),
             *(({"absent_regex": value}, "absent_regex") for value in ("x", ["("], [1], [""], ["a\0b"])),
-            ({"expect_regex": ["("]}, "expect_regex"), ({"expect_regex": ["a{4294967296}"]}, "expect_regex"), ({"expect_sidebar_regex": ["("]}, "expect_sidebar_regex"),
+            *(({"expect_regex": [bad]}, "expect_regex") for bad in ("(", "(" * 600, "a{4294967296}", "a{" + "9" * 4301 + "}")), ({"expect_sidebar_regex": ["("]}, "expect_sidebar_regex"),
             ({"expect_viewport": {"46x30": {"expect_regex": ["("]}}}, ("46x30", "expect_regex")),
             ({"expect_dim": [{"text": "Row", "dim": 1}]}, "expect_dim"),
             ({"expect_dim": [{"text": "Row", "dim": True, "unknown": 1}]}, "expect_dim"),
@@ -2445,7 +2445,7 @@ class UpgradeFramesTest(unittest.TestCase):
 
     def test_upgrade_retry_releases_the_archive_only_after_capturing_the_update(self):
         journey = self.helper["frame_upgrade_journey"]
-        events, waits, specimens, driven = [], [], [], []
+        events, specimens, driven = [], [], []
         gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: "clicked Update failed" in events),
                                      release=types.SimpleNamespace(set=lambda: events.append("released")))
         releases = types.SimpleNamespace(status={"/releases/latest": 403}, gate_archive=lambda: gate)
@@ -2453,24 +2453,28 @@ class UpgradeFramesTest(unittest.TestCase):
             root = Path(directory)
             run = types.SimpleNamespace(home=root, store=root / "store", meta={"upgrade_previous_instance": "old"},
                 rui_cmd=lambda *_a: types.SimpleNamespace(returncode=0, stderr="", stdout='{"status":"ready","instance":"new"}'))
+            def wait(predicate, *_args, **_kwargs):
+                if "retry-updating" not in events:
+                    self.assertTrue(predicate(None), "waited for an archive request nothing had asked for")
+                    events.append("archive requested")
             terminal = types.SimpleNamespace(capture=types.SimpleNamespace(generation=3), mouse=lambda event: events.append(f"clicked {event['at']}"),
-                                             wait=lambda predicate, *_a, **_k: waits.append(predicate))
+                                             wait=wait)
+            def drive(_run, _terminal, steps):
+                driven.extend(steps)
+                events.extend(f"clicked {step['mouse']['at']}" for step in steps if "mouse" in step)
             def capture(_run, _terminal, _out, specimen, _size, _reason):
-                if specimen["name"] == "retry-updating":
-                    self.assertTrue(waits[0](None))
-                    events.remove("clicked Update failed")
-                    self.assertFalse(waits[0](None), "captured before the retry reached the archive")
                 events.append(specimen["name"])
                 specimens.append(specimen)
                 return {"ok": True}
             with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture,
-                                                  "frame_steps": lambda _run, _terminal, steps: driven.extend(steps)}):
+                                                  "frame_steps": drive}):
                 journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
                         (releases, None, "0.70.10000"), root, (46, 30))
             self.assertNotIn("/releases/latest", releases.status)
-            self.assertLess(events.index("retry-updating"), events.index("released"))
-            self.assertLess(events.index("released"), events.index("retry-completed"))
-            self.assertEqual([step["mouse"]["at"] for step in driven if "mouse" in step], ["Settings", "Version"])
+            order = [events.index(event) for event in (
+                "clicked Update failed", "archive requested", "retry-updating", "released", "retry-completed",
+                "clicked Settings", "clicked Version", "settings-version-up-to-date")]
+            self.assertEqual(order, sorted(order))
             self.assertEqual(driven[-1], {"gone": "Notifications"})
             def accepts(specimen, screen):
                 seen = []

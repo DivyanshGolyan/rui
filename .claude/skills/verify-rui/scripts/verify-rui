@@ -2340,7 +2340,7 @@ def require_regexes(state, key, patterns):
     for pattern in patterns:
         try:
             re.compile(pattern)
-        except (re.error, OverflowError) as error:
+        except (re.error, OverflowError, RecursionError, ValueError) as error:
             raise ValueError(f"{state['name']}: invalid {key} {pattern!r}: {error}") from error
 
 
