@@ -6145,7 +6145,8 @@ pub const Entry = struct {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
             if (sessionDamaged(Expected, err)) {
-                stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ request, @errorName(err) });
+                const refused: Mysql.ServerErrorText = if (err == error.ValueRefused) self.lane.engine.lastError() else .{};
+                stderr.print("rui: {s} answered SessionDamaged: {s}{f}\n", .{ request, @errorName(err), refused });
                 return error.SessionDamaged;
             }
             return self.finish(Expected, @as(Result, err));
