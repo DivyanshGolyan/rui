@@ -34,6 +34,7 @@ import tempfile
 import types
 import unicodedata
 import zlib
+from collections import Counter
 from urllib.parse import quote
 
 CACHE = pathlib.Path(os.environ.get("VERIFY_RUI_CACHE", pathlib.Path.home() / ".cache/verify-rui"))
@@ -1541,22 +1542,33 @@ def cmd_rui(args):
     sys.exit(result.returncode)
 
 
+def session_export_names(sessions):
+    spellings = Counter(label.lower() for label in sessions)
+    for label, sid in sessions.items():
+        plain = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]*", label)
+        folded = label.lower()
+        keep_spelling = label == folded or spellings[folded] == 1
+        stem = label if plain and keep_spelling else "@" + label.encode().hex()
+        yield f"{stem}-inspect", sid
+
+
 def cmd_evidence(args):
     run = Run(args.run)
     out = run.evidence / "export"
     out.mkdir(exist_ok=True)
     exports = {}
-    commands = {"request-list": ["request", "list"], "sessions": ["session", "list", "--store", run.store, "--all"]}
-    if not run.meta.get("no_sessions"):
-        for name in ("demo", "approve"):
-            commands[f"{name}-inspect"] = ["session", "inspect", "--store", run.store,
-                                           "--session", run.sid(name), "--profile", "full"]
-    for name, argv in commands.items():
+
+    def export(name, *argv):
         result = run.rui_cmd(*argv)
         (out / f"{name}.json").write_text(result.stdout)
         if result.stderr:
             (out / f"{name}.stderr").write_text(result.stderr)
         exports[name] = result.returncode
+
+    export("request-list", "request", "list")
+    export("sessions", "session", "list", "--store", run.store, "--all")
+    for name, sid in session_export_names(run.meta.get("sessions", {})):
+        export(name, "session", "inspect", "--store", run.store, "--session", sid, "--profile", "full")
     captures = []
     try:
         listed = json.loads((out / "request-list.json").read_text())
