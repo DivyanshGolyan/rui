@@ -514,16 +514,20 @@ def read_ndjson(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line]
 
 
-def wrong_files(work, expected):
-    wrong = []
-    for (agent, path), line in expected.items():
+def check_files(work, expected):
+    wrong, errors = [], []
+    for agent, path, data in expected:
+        name = f'agent-{agent}/{path}'
         try:
-            found = workload.first_line((work / f'agent-{agent}' / path).read_bytes())
-        except (OSError, UnicodeError) as error:
-            found = type(error).__name__
-        if found != line:
-            wrong.append(f'agent-{agent}/{path}')
-    return wrong
+            found = (work / name).read_bytes()
+        except FileNotFoundError:
+            found = None
+        except OSError as error:
+            errors.append(f'{name}: {type(error).__name__}: {error}')
+            continue
+        if found != data:
+            wrong.append(name)
+    return wrong, errors
 
 
 def memory_of(rows, agents, embedded, oom_kills, peak_before=0):
@@ -575,13 +579,16 @@ def level_rates(measured, begin, end):
             'disk_write_bytes': writes, 'disk_write_bytes_per_s': writes_per_s}
 
 
-def concluded(levels, wrong, planned):
+def concluded(levels, wrong, planned, errors=()):
+    if wrong:
+        return {'outcome': 'fail', 'passed': 0, 'broke_at': planned[0], 'broke_rule': 'correct', 'invalid_at': None,
+                'reasons': [f'{len(wrong)} files differ from the plan, first {wrong[:5]}', *errors], 'files_wrong': True}
+    if errors:
+        return {'outcome': 'invalid', 'passed': 0, 'broke_at': None, 'broke_rule': None, 'invalid_at': levels[-1]['agents'],
+                'reasons': errors, 'files_wrong': False}
     broke = next((one for one in levels if one['outcome'] == 'fail'), None)
     invalid = next((one for one in levels if one['outcome'] == 'invalid'), None)
     passed = max((one['agents'] for one in levels if one['outcome'] == 'pass'), default=0)
-    if wrong:
-        return {'outcome': 'fail', 'passed': 0, 'broke_at': planned[0], 'broke_rule': 'correct', 'invalid_at': None,
-                'reasons': [f'{len(wrong)} files differ from the plan, first {wrong[:5]}'], 'files_wrong': True}
     ended = broke or invalid
     return {'outcome': ended['outcome'] if ended else 'pass', 'passed': passed,
             'broke_at': broke['agents'] if broke else None,
@@ -666,19 +673,19 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     for one in reached:
         if one['outcome'] == 'fail' and session.adapter_code and not one['reasons'][0].startswith('adapter'):
             one['reasons'].append(f'adapter exited with code {session.adapter_code}')
-    checked = record.get('status') == 'ok'
-    wrong = []
-    if checked:
+    sealed = record.get('status') == 'ok'
+    wrong, errors = [], []
+    if sealed:
         opened = max(one['agents'] for one in reached)
-        wrong = wrong_files(root / 'work', workload.final_files(seed, opened, edits, calls))
+        wrong, errors = check_files(root / 'work', workload.final_files(seed, opened, edits, calls))
     result = {
         'format': RESULT_FORMAT, 'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
         'hold': hold,
         'embedded': manifest['embedded'],
         'official': not unofficial, 'unofficial_reasons': unofficial,
-        **concluded(reached, wrong, header['levels']),
+        **concluded(reached, wrong, header['levels'], errors),
         'exited_before_ready': session.exited_before_ready,
-        'files_checked': checked, 'drain_error': drain_fault and drain_fault[1], 'stage_reached': session.stage,
+        'files_checked': sealed and not errors, 'drain_error': drain_fault and drain_fault[1], 'stage_reached': session.stage,
         'settle_s': header['settle_ns'] / NS, 'window_s': header['window_ns'] / NS,
         'min_calls': header['min_calls'], 'max_window_s': header['max_window_ns'] / NS,
         'process_groups': sample.RULE,

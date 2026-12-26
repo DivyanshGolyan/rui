@@ -90,7 +90,8 @@ class PiecesTest(unittest.TestCase):
                     else:
                         target.write_bytes(contents)
                     expected = workload.final_files(seed, 1, edits, calls)
-                    self.assertEqual(run.wrong_files(work, expected), [] if contents == data else [f'agent-0/{path}'])
+                    wrong = [] if contents == data else [f'agent-0/{path}']
+                    self.assertEqual(run.check_files(work, expected), (wrong, []))
 
 
 class HoldWindowTest(unittest.TestCase):
@@ -513,6 +514,22 @@ class LevelsTest(unittest.TestCase):
                 self.assertIn('agent-0/files/f0.txt', result['reasons'][0])
                 self.assertIn(str(error), result['reasons'][0])
                 self.assertEqual(climb.next_find([result], 2, 2), [2])
+
+    def test_an_unreadable_file_does_not_hide_a_proven_mismatch(self):
+        read = Path.read_bytes
+
+        def inspect(path):
+            if path.name == 'f0.txt':
+                raise PermissionError('denied')
+            if path.name == 'f1.txt':
+                return read(path)[:-1]
+            return read(path)
+
+        with mock.patch.object(Path, 'read_bytes', inspect):
+            result = self.played([OK])
+        self.assertEqual((result['outcome'], result['files_checked'], result['files_wrong']), ('fail', False, True))
+        self.assertIn('agent-0/files/f1.txt', result['reasons'][0])
+        self.assertIn('denied', result['reasons'][1])
 
     def test_score_prints_recorded_server_use_even_when_no_call_completed(self):
         self.played([OK, [{'calls': 0, 'delay_s': 3}]])
