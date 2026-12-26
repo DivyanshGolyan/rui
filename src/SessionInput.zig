@@ -409,8 +409,18 @@ pub fn textTyped(self: *const Self) bool {
     return self.composition().bytes.len != 0;
 }
 
-pub fn heldImages(self: *const Self) [2][]const Image {
-    return .{ self.attachments[0].slice(), self.attachments[1].slice() };
+pub fn heldImages(self: *const Self) [3][]const Image {
+    return .{
+        self.attachments[0].slice(),
+        self.attachments[1].slice(),
+        if (self.stash) |*held| held.images.slice() else &.{},
+    };
+}
+
+pub fn heldImageCount(self: *const Self) usize {
+    var count: usize = 0;
+    for (self.heldImages()) |held| count += held.len;
+    return count;
 }
 
 test "dropping an image by its place keeps the others in paste order and ignores a place past the end" {
@@ -858,6 +868,7 @@ test "sending a recalled message, or leaving while one shows, keeps the typed dr
             try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
             try input.fill(io, file, newest);
             try std.testing.expectEqualStrings("newest", input.composition().bytes);
+            try std.testing.expectEqual(1, input.heldImageCount());
         }
         switch (way) {
             .send => {
@@ -870,8 +881,7 @@ test "sending a recalled message, or leaving while one shows, keeps the typed dr
                 try std.testing.expect(!input.stashed() and !input.recalled() and !input.browsing());
                 try input.release(ticket);
                 try std.testing.expectEqualStrings("abc", input.composition().bytes);
-                const held = input.heldImages();
-                try std.testing.expectEqual(1, held[0].len + held[1].len);
+                try std.testing.expectEqual(1, input.heldImageCount());
                 try std.testing.expectEqualStrings("abc", input.kept().snapshot.bytes);
             },
             .refused => {
@@ -881,8 +891,7 @@ test "sending a recalled message, or leaving while one shows, keeps the typed dr
                 try std.testing.expectEqualStrings("abc", input.composition().bytes);
                 try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
                 try std.testing.expectEqual(1, input.images().len);
-                const held = input.heldImages();
-                try std.testing.expectEqual(1, held[0].len + held[1].len);
+                try std.testing.expectEqual(1, input.heldImageCount());
                 try std.testing.expectEqualStrings("abc", input.kept().snapshot.bytes);
             },
             .leave => {

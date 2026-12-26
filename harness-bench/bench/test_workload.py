@@ -142,6 +142,7 @@ class WorkloadTest(unittest.TestCase):
         self.assertEqual(list(workload.noting_edits(self.rows, noted)), self.rows)
         first, later = next(found for found in per_file.values() if len(found) > 1)[:2]
         place = first['agent'], first['action']['path']
+        original = {(agent, path): data for agent, path, data in workload.files(6, SEED)}
         cases = (
             ('nothing ran', [], first['action']['old']),
             ('proposed, no result', [ledger_row(first, 'none')], first['action']['old']),
@@ -150,9 +151,9 @@ class WorkloadTest(unittest.TestCase):
         )
         for name, calls, expected in cases:
             with self.subTest(name):
-                found = workload.final_files(SEED, 6, noted, calls)
-                self.assertEqual(found[place], expected)
-                self.assertEqual(len(found), 48)
+                found = {(agent, path): data for agent, path, data in workload.final_files(SEED, 6, noted, calls)}
+                edited = original[place].replace(first['action']['old'].encode(), expected.encode(), 1)
+                self.assertEqual(found, {**original, place: edited})
 
 
 if __name__ == '__main__':

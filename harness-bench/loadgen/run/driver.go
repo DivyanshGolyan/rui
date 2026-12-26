@@ -436,6 +436,9 @@ func (d *driver) fail(f failure) {
 		return
 	}
 	d.result = 1
+	if err := d.stopUsers(); err != nil {
+		fmt.Fprintf(d.stderr, "loadgen run: close users: %v\n", err)
+	}
 	if d.lv != nil && d.lv.level >= 0 {
 		level := d.lv.level
 		f.Level = &level
@@ -461,6 +464,10 @@ func (d *driver) seal() {
 		d.fail(failure{Phase: "runner", Reason: "runner sealed before the run drained"})
 		return
 	}
+	if err := d.stopUsers(); err != nil {
+		d.fail(failure{Phase: "close", Reason: err.Error()})
+		return
+	}
 	h := assess(d.calls, d.userRows, d.sampler, d.limits())
 	d.result = 0
 	if err := d.finish("ok", nil, &h); err != nil {
@@ -476,11 +483,23 @@ func (d *driver) seal() {
 	say(d.stdout, d.stderr, finishedMsg{Type: "finished", Status: "ok", Calls: len(d.calls), Health: h.Verdict})
 }
 
-func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
+func (d *driver) stopUsers() error {
 	d.stopOnce.Do(func() { close(d.stop) })
 	if d.sampler != nil {
 		d.sampler.finish()
 	}
+	if d.lv != nil && d.lv.window != nil {
+		d.lv.window.finish()
+	}
+	if d.client == nil {
+		return nil
+	}
+	client := d.client
+	d.client = nil
+	return client.Close()
+}
+
+func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
 	rf := runFile{
 		Version:       ledgerVersion,
 		Status:        status,
@@ -504,19 +523,9 @@ func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
 	}
 	rf.Health = h
 	if d.lv != nil {
-		if d.lv.window != nil {
-			d.lv.window.finish()
-		}
 		rf.Levels = d.lv.measured
 	}
-	err := writeLedger(d.out, d.calls, d.userRows, d.aux, rf)
-	if d.client != nil {
-		if cerr := d.client.Close(); cerr != nil {
-			fmt.Fprintf(d.stderr, "loadgen run: close users: %v\n", cerr)
-		}
-		d.client = nil
-	}
-	return err
+	return writeLedger(d.out, d.calls, d.userRows, d.aux, rf)
 }
 
 func (d *driver) limits() limitsOut {

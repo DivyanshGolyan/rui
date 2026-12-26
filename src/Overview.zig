@@ -1342,8 +1342,8 @@ fn keepImage(raw: *anyopaque, image: @import("SessionInput.zig").Image, bytes: [
 }
 
 fn sweepDroppedImages(self: *Self) void {
-    const held = self.openHeldImages();
-    const count = held[0].len + held[1].len;
+    const frontend = if (self.app_session) |left| left.frontend else null;
+    const count = if (frontend) |open| open.input.heldImageCount() else 0;
     if (self.images.dropped(count)) self.sweepImages();
 }
 
@@ -1352,20 +1352,14 @@ fn storedImageStore(raw: *anyopaque) ?draft_image_store.Store {
     return self.images.store;
 }
 
-fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Image {
-    const left = self.app_session orelse return .{ &.{}, &.{} };
-    const frontend = left.frontend orelse return .{ &.{}, &.{} };
-    return frontend.input.heldImages();
-}
-
 fn sweepImages(self: *Self) void {
     const store = self.images.store orelse return;
     const gpa = self.init.gpa;
     var live: std.ArrayList(draft_image_store.Digest) = .empty;
     defer live.deinit(gpa);
     collect: {
-        for (self.openHeldImages()) |images| for (images) |image| live.append(gpa, image.digest()) catch break :collect;
         if (self.app_session) |left| if (left.frontend) |frontend| {
+            for (frontend.input.heldImages()) |images| for (images) |image| live.append(gpa, image.digest()) catch break :collect;
             var history = frontend.heldHistoryImages();
             while (history.next()) |image| live.append(gpa, image.digest) catch break :collect;
         };
@@ -8033,6 +8027,51 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
     defer drafts.close(io);
     var entries = drafts.iterate();
     try std.testing.expect(try entries.next(io) == null);
+}
+
+test "a sweep keeps a hidden draft image until editing the recalled message discards the draft" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    const rig = fixture.rig;
+    const overview = rig.overview;
+    overview.openImageStore();
+    _ = try fixture.resumeHistoricalEmpty();
+    const store = overview.images.store.?;
+    const input = &fixture.frontend().input;
+    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+    const root = overview.root.widget();
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(gpa);
+    var result: vxfw.clipboard.Result = .{
+        .generation = Root.clipboardGeneration(root).?,
+        .outcome = .{ .binary = .{ .mime = "image/png", .bytes = try std.heap.page_allocator.dupe(u8, png) } },
+    };
+    defer if (result.takeBinary()) |bytes| std.heap.page_allocator.free(bytes);
+    try root.handleEvent(&ctx, .{ .clipboard_read = &result });
+    const digest = input.images()[0].digest();
+    var draft = try rig.shown(90, 28);
+    draft.deinit();
+    try std.testing.expect(store.has(io, digest));
+
+    const file = try fixture.tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "newest", 0);
+    const found: SessionInput.Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6 };
+    input.press(true);
+    try input.fill(io, file, input.land(input.nextStep().?, found).show);
+    var recalled = try rig.shown(90, 28);
+    recalled.deinit();
+    try std.testing.expect(store.has(io, digest));
+    overview.sweepImages();
+    const restored = try store.read(gpa, io, digest);
+    defer gpa.free(restored);
+    try std.testing.expectEqualSlices(u8, png, restored);
+
+    _ = input.typed("x");
+    overview.sweepImages();
+    try std.testing.expect(!store.has(io, digest));
 }
 
 test "a sweep keeps the images of held history rows and deletes the rest" {

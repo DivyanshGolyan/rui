@@ -59,7 +59,7 @@ test "obligation projection recomputes a dirty forest together in either head or
                 } else {
                     try refreshFrontiersForTesting(&storage, &.{ left.slice(), right.slice(), root.slice(), separate.slice() });
                 }
-                if (!case.rerun) try std.testing.expectEqual(@as(u32, 2), storage.testing_content_work.rounds - before);
+                try std.testing.expectEqual(@as(u32, 2), storage.testing_content_work.rounds - before);
                 try store_testing.drainPeerMail(&storage);
                 try std.testing.expectEqual(@as(u64, 200), try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{root.slice()}));
                 try std.testing.expectEqual(@as(u64, 300), try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{left.slice()}));
@@ -195,7 +195,7 @@ const TreeAdmission = struct {
             try std.testing.expectEqualStrings(session.slice(), &many.watch.?.session);
             try std.testing.expectEqualDeep(one.permit, many.permit);
         }
-        try std.testing.expectEqualDeep(try store_testing.logicalDigest(&serial, case.rerun), try store_testing.logicalDigest(&storage, case.rerun));
+        try std.testing.expectEqualDeep(try store_testing.logicalDigest(&serial), try store_testing.logicalDigest(&storage));
         try store_testing.drainPeerMail(&storage);
         try std.testing.expect((try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{sessions[root].slice()})) > 11);
         var refs: [sessions.len][]const u8 = undefined;

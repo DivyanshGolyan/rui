@@ -35,11 +35,6 @@ pub const Source = enum { statement, finish, reset };
 pub fn fences(err: anyerror) bool {
     return err == error.StoreConnectionLost or err == error.CommitOutcomeUnknown or err == error.OwnershipLost or err == error.GroupRolledBack or err == error.FailedAfterCommit;
 }
-pub fn afterSettle(comptime E: type, failure: ?E, settle: E!void) ?E {
-    settle catch |err| return err;
-    const err = failure orelse return null;
-    return if (err == error.CommitOutcomeUnknown) null else err;
-}
 pub fn surviving(statement: Class, tail_failed: bool, finish: Class, reset: Class) ?Source {
     var result: ?Source = if (statement == .none) null else .statement;
     if (finish == .fencing or (finish == .ordinary and result == null and !tail_failed)) result = .finish;
@@ -115,17 +110,5 @@ test "a wrong row count refuses or reads as corrupt before COMMIT runs, and fenc
     for (verdicts, before, after) |v, not_ran, ran| {
         try std.testing.expectEqual(not_ran, outcome(v, false));
         try std.testing.expectEqual(ran, outcome(v, true));
-    }
-}
-
-test "a settled COMMIT clears its unknown outcome, and a failure to settle replaces the batch's failure" {
-    const E = error{ CommitOutcomeUnknown, StoreConnectionLost, OwnershipLost, StatementFailed };
-    const failures = [_]?E{ null, error.CommitOutcomeUnknown, error.StatementFailed, error.StoreConnectionLost };
-    const kept = [_]?E{ null, null, error.StatementFailed, error.StoreConnectionLost };
-    for (failures, kept) |failure, expected| {
-        try std.testing.expectEqual(expected, afterSettle(E, failure, {}));
-        for ([_]E{ error.CommitOutcomeUnknown, error.StoreConnectionLost, error.OwnershipLost, error.StatementFailed }) |settle| {
-            try std.testing.expectEqual(@as(?E, settle), afterSettle(E, failure, settle));
-        }
     }
 }

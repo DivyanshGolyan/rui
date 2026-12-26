@@ -469,7 +469,7 @@ test "Session list capture and cursor storage stay page bounded as dormant Sessi
                 const key = try std.fmt.bufPrint(&key_buffer, "dormant-key-{d}", .{i});
                 var config = try completeConfiguration(key, "", workspace, "model");
                 const reply = try storage.configure(&config, .{});
-                errdefer std.debug.print("dormant Session {d} (every write run twice: {}): {any}\n", .{ i, case.rerun, reply });
+                errdefer std.debug.print("dormant Session {d}: {any}\n", .{ i, reply });
                 try std.testing.expect(reply == .accepted);
                 if (i == 99 or i == 999) {
                     _ = storage.commit_generation.fetchAdd(if (i == 99) 900 else 100000, .release);
@@ -1011,7 +1011,6 @@ test "creating a Session takes the same work however many Sessions exist, in rou
 test "a Workspace's changed page reads only its own Sessions, however many others changed, in rounds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1062,7 +1061,6 @@ test "a Workspace's changed page reads only its own Sessions, however many other
 test "Session list delta caps seeds and ancestors and restarts in creation order" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1127,7 +1125,6 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
 test "Session list changed page adds one round for each 64 changed Sessions past the first 64" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1165,7 +1162,6 @@ test "Session list changed page adds one round for each 64 changed Sessions past
 test "SH-110 a changed page of eight changed Sessions takes its pass budget on every engine" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             try pageBudget(case, false);
             try pageBudget(case, true);
         }
@@ -1202,7 +1198,6 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
 test "Session list changed page round budget holds for a changed root with sixteen descendants" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1246,7 +1241,6 @@ test "Session list changed page round budget holds for a changed root with sixte
 test "Session list shows every chat of a creator cycle" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1268,7 +1262,6 @@ test "Session list shows every chat of a creator cycle" {
 test "Session list refresh answers in full when a changed chat is in a creator cycle" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -2148,7 +2141,6 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
 test "a session list keeps a healthy parent of a damaged child" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;

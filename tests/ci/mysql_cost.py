@@ -1,10 +1,10 @@
 import struct
 
 
-_VERSION = 11
+_VERSION = 12
 _CAUSES = (
-    'standalone', 'unbatched', 'fenced', 'observed_write', 'alone', 'announcement', 'byte_cap',
-    'observation', 'settle', 'action_handoff', 'model_handoff', 'group_idle', 'explicit_close', 'retry',
+    'standalone', 'unbatched', 'fenced', 'observed_write', 'announcement', 'byte_cap',
+    'observation', 'settle', 'action_handoff', 'model_handoff', 'group_idle',
 )
 _HOMES = ('changed', 'everything', 'no_session', 'one_session', 'many_one_home2', 'span_home2', 'span_home4')
 _COHORT_BUCKETS = 18
@@ -14,7 +14,7 @@ _NAME_WORDS = 7
 _SLOT_WORDS = _NAME_WORDS + 2 + _COHORT_BUCKETS + 1
 _HEAD_WORDS = 6 + 66 + len(_CAUSES)
 _TRAILER_WORDS = 3 + _HOLD_BUCKETS
-_HOMES_AT = _HEAD_WORDS + 2 + _SLOTS * _SLOT_WORDS
+_HOMES_AT = _HEAD_WORDS + 1 + _SLOTS * _SLOT_WORDS
 _RECORD = struct.Struct(f'={1 + _HOMES_AT + len(_HOMES) + _TRAILER_WORDS}Q')
 _PARSE_OPTIMIZE = {
     'stage/sql/starting', 'stage/sql/optimizing', 'stage/sql/statistics', 'stage/sql/preparing',
@@ -162,11 +162,11 @@ def _slot_name(words):
 
 
 def _transitions_delta(before, after, round_trips):
-    rewinds, rollbacks = (end - start for start, end in zip(before[:2], after[:2], strict=True))
-    if min(rewinds, rollbacks) < 0:
-        raise ValueError('MySQL redo counters reset during benchmark')
+    rollbacks = after[0] - before[0]
+    if rollbacks < 0:
+        raise ValueError('MySQL rollback counter reset during benchmark')
     transitions = {}
-    for at in range(2, len(after), _SLOT_WORDS):
+    for at in range(1, len(after), _SLOT_WORDS):
         old, new = before[at:at + _SLOT_WORDS], after[at:at + _SLOT_WORDS]
         name = _slot_name(new[:_NAME_WORDS])
         if not name:
@@ -180,7 +180,7 @@ def _transitions_delta(before, after, round_trips):
             transitions[name] = {'runs': runs, 'trips': trips, 'wait_ms': wait_ns / 1_000_000, 'members_per_cohort': cohorts}
     if sum(t['trips'] for t in transitions.values()) > round_trips:
         raise ValueError('MySQL transition trips exceed all round trips')
-    return {'redos': rewinds, 'group_rollbacks': rollbacks, 'transitions': transitions}
+    return {'group_rollbacks': rollbacks, 'transitions': transitions}
 
 
 def _homes_delta(values):
@@ -275,8 +275,7 @@ def percentile(groups, percent):
 def _transitions(cost, calls):
     if 'transitions' not in cost:
         return {}
-    row = {'redos_per_call': round(cost['redos'] / calls, 4),
-           'group_rollbacks_per_call': round(cost['group_rollbacks'] / calls, 4)}
+    row = {'group_rollbacks_per_call': round(cost['group_rollbacks'] / calls, 4)}
     traced = 0
     for name, counts in sorted(cost['transitions'].items(), key=lambda item: -item[1]['trips']):
         traced += counts['trips']
