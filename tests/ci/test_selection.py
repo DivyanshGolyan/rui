@@ -530,6 +530,8 @@ class RealTablesTest(unittest.TestCase):
                 with self.subTest(target=target, path=path):
                     result = select([path], "review", AVAILABLE)
                     self.assertTrue(covers(target, set(result["targets"])), (path, target, result["targets"]))
+                    if target not in LINUX_ONLY:
+                        self.assertTrue(covers(target, set(result["native_targets"])), result["native_targets"])
                     if path in scripts:
                         self.assertTrue(covers(target, set(result["fast_targets"])), result["fast_targets"])
 
