@@ -2548,9 +2548,8 @@ class UpgradeFramesTest(unittest.TestCase):
                         terminal.wait = wait
                         releases = types.SimpleNamespace(version="1", requests=["/releases/redirect"])
                         gate = object() if upgrade == "updating" else None
-                        with patch("time.sleep"):
-                            drive(types.SimpleNamespace(home=Path(directory)), terminal,
-                                  {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"))
+                        drive(types.SimpleNamespace(home=Path(directory)), terminal,
+                              {"upgrade": upgrade, "comparison_side": side}, (releases, gate, "1"))
                         self.assertEqual(activated, ["Settings", "Version"] if updates else [])
                         self.assertFalse(terminal.open)
                         for marker in ([" · publishing"] + ["Updating…"] * (side == "after") if gate else []):
@@ -2609,8 +2608,7 @@ class UpgradeFramesTest(unittest.TestCase):
                 events.append(specimen["name"])
                 specimens.append(specimen)
                 return {"ok": True}
-            with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture}), \
-                    patch("time.sleep"):
+            with patch.dict(journey.__globals__, {"frame_ready": lambda *_a: None, "frame_capture": capture}):
                 journey(run, terminal, {"name": "failure", "upgrade": "failure", "comparison_side": "after"},
                         (releases, None, "0.70.10000"), root, (46, 30))
             self.assertFalse(terminal.open)
