@@ -619,6 +619,18 @@ class PrepushTest(unittest.TestCase):
         self.run_checks(["true"])
         self.assertTrue(prepush.receipt_covers(prepush.read_receipt(), [(tree, "BASE")]))
 
+    def test_an_incomplete_status_cannot_certify_a_prepush_receipt(self):
+        tree = self.receipt_repository()
+        self.file("private/untracked")
+        directory = self.root / "private"
+        self.addCleanup(directory.chmod, directory.stat().st_mode)
+        directory.chmod(0o111)
+        if os.access(directory, os.R_OK):
+            self.skipTest("requires directory read restrictions")
+        with self.assertRaisesRegex(subprocess.SubprocessError, "private"):
+            self.run_checks(["true"])
+        self.assertFalse(prepush.receipt_covers(prepush.read_receipt(), [(tree, "BASE")]))
+
     def test_pushing_a_tree_with_a_passing_receipt_does_not_run_the_checks_again(self):
         self.git("init", "-q", "-b", "main")
         self.commit("a", "1\n", "root")

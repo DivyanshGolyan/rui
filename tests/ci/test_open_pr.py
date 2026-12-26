@@ -31,19 +31,30 @@ class OpenPrTest(unittest.TestCase):
         git("config", "status.showUntrackedFiles", "no")
         body = Path(self.enterContext(tempfile.TemporaryDirectory())) / "body.md"
         body.write_text(GOAL)
-        draft = {"number": 9, "draft": True, "body": GOAL, "head": {"sha": head}, "base": {"ref": "parent"}}
+        draft = {"number": 9, "draft": True, "body": GOAL, "head": {"sha": head}, "base": {"ref": "parent", "sha": head}}
         run = subprocess.run
+        warning = "warning: could not open directory 'private/': Permission denied"
 
-        def read(method, path):
-            self.assertEqual(method, "GET")
-            return [draft] if "head=example:fix-x" in path else []
+        def check(command, refusal=None, failed=None, *, edit_during=None):
+            verdicts = []
 
-        def edit_during_lookup(method, path):
-            Path("unrelated").touch()
-            return read(method, path)
+            def api(method, path, fields=()):
+                if method == "POST":
+                    self.assertEqual(path, "repos/example/rui/issues/9/comments")
+                    verdicts.append(dict(fields)["body"])
+                    if edit_during == "post":
+                        Path("unrelated").touch()
+                    return
+                self.assertEqual(method, "GET")
+                if "head=example:fix-x" in path:
+                    if edit_during == "lookup":
+                        Path("unrelated").touch()
+                    return [draft]
+                return []
 
-        def check(command, refusal=None, failed=None, lookup=read):
             def fault(args, **kwargs):
+                if args[:2] == ["git", "status"] and failed == "warning":
+                    return subprocess.CompletedProcess(args, 0, "", warning)
                 if args[:2] == ["git", failed]:
                     return subprocess.CompletedProcess(args, 128, "", "checkout unavailable")
                 return run(args, **kwargs)
@@ -51,29 +62,41 @@ class OpenPrTest(unittest.TestCase):
             argv = ["open_pr.py", command]
             if command == "open":
                 argv.extend(["--title", "Test", "--body-file", str(body), "--base", "parent"])
-            stderr = io.StringIO()
-            with self.subTest(command=command, refusal=refusal, failed=failed, lookup=lookup.__name__), \
+            if command == "review":
+                argv.extend(["--reviewer", "Example", "--head", head, "--base", head])
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self.subTest(command=command, refusal=refusal, failed=failed, edit_during=edit_during), \
                  patch("sys.argv", argv), patch.object(subprocess, "run", fault), \
                  patch.object(open_pr, "origin_repo", return_value="example/rui"), \
-                 patch.object(open_pr, "github", lookup), \
+                 patch.object(open_pr, "github", api), \
                  patch.object(open_pr, "gh", return_value='{"number": 9, "html_url": "url"}') as gh, \
-                 redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                 redirect_stdout(stdout), redirect_stderr(stderr):
                 code = open_pr.main()
+                message = stderr.getvalue() if code else stdout.getvalue()
+                self.assertEqual(len(verdicts), int(command == "review"))
+                if verdicts:
+                    self.assertIn(head, verdicts[0])
+                    self.assertIn("Posted the review verdict", message)
                 if refusal is None:
-                    self.assertEqual(code, 0, stderr.getvalue())
+                    self.assertEqual(code, 0, message)
                     gh.assert_called_once()
                 else:
                     gh.assert_not_called()
-                    self.assertEqual(code, 1, stderr.getvalue())
-                    self.assertIn(refusal, stderr.getvalue())
-                    self.assertNotIn("Cannot reach GitHub", stderr.getvalue())
+                    self.assertEqual(code, int(command != "review" or failed is not None), message)
+                    self.assertIn(refusal, message)
+                    self.assertNotIn("Cannot reach GitHub", message)
 
-        for command in ("open", "ready"):
+        for command in ("open", "ready", "review"):
             check(command)
-            for failed in ("branch", "rev-parse", "status"):
-                check(command, "checkout unavailable", failed)
-        check("ready", "local changes", lookup=edit_during_lookup)
+            check(command, "checkout unavailable", "status")
+            check(command, warning, "warning")
         for command in ("open", "ready"):
+            for failed in ("branch", "rev-parse"):
+                check(command, "checkout unavailable", failed)
+        check("ready", "local changes", edit_during="lookup")
+        Path("unrelated").unlink()
+        check("review", "local changes", edit_during="post")
+        for command in ("open", "ready", "review"):
             check(command, "local changes")
         Path("unrelated").unlink()
         git("update-ref", "-d", "refs/remotes/origin/fix-x")
@@ -472,6 +495,7 @@ class OpenPrTest(unittest.TestCase):
             self.assertIn("### Without this part\nNobody could resume a chat.\n\n---\n", comments[-1]["body"])
 
     def test_landing_readies_a_draft_without_authorizing_future_pushes(self):
+        self.pushed_checkout()
         ready = [("pr", "ready", "9", "--repo", "o/r")]
         for draft, base, calls in ((False, "main", []), (True, "parent", ready)):
             with self.subTest(draft=draft, base=base):

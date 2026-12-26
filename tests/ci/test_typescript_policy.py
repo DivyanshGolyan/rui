@@ -62,6 +62,7 @@ class TypescriptPolicyTest(unittest.TestCase):
                 result = subprocess.run([sys.executable, "-B", owner.__file__], env=environment,
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                return result
 
             check(0)
             for path, expected in (("node_modules/pkg/index.js", 0), ("src/added.ts", 23), ("test/added.test.ts", 23)):
@@ -71,6 +72,19 @@ class TypescriptPolicyTest(unittest.TestCase):
                 with self.subTest(path=path):
                     check(expected)
                 added.unlink()
+            with self.subTest(failure="unreadable untracked source"):
+                src = client / "src"
+                hidden = src / "hidden.ts"
+                hidden.touch()
+                try:
+                    src.chmod(0o111)
+                    if os.access(src, os.R_OK):
+                        self.skipTest("requires directory read restrictions")
+                    result = check(23)
+                    self.assertIn("clients/ts/src", result.stdout + result.stderr)
+                finally:
+                    src.chmod(0o755)
+                    hidden.unlink()
             index = Path(".git/index")
             saved = index.read_bytes()
             index.write_bytes(b"invalid index")
