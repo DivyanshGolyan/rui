@@ -1366,6 +1366,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.resetQueued() catch |err| {
                 a.failure = err;
             };
+            if (@import("builtin").is_test and (a.sent or a.raw == .sent)) @panic("a read was sent and its answer never received");
             if (a.transactional() and a.phase == .opened) @panic("a write Access neither committed nor abandoned its transaction");
         }
 
