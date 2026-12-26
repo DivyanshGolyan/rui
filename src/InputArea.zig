@@ -36,7 +36,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     } else self.permission;
     const at: Span = self.column orelse .{ .x = 0, .width = size.width };
     const edge = Composer.edged(at.width, layout.min_rule_height);
-    const status_room = if (edge) size.height -| layout.min_rule_height else layout.fixedBottom(size.height, status_lines, .chat).status_rows;
+    const status_room = if (edge) size.height -| layout.min_rule_height else layout.fixedBottom(size.height, status_lines).status_rows;
     const status = if (status_room == 0) null else if (self.status) |shown| status: {
         const drawn = try shown.draw(ctx.withConstraints(.{ .width = at.width }, .{ .width = at.width, .height = status_room }));
         break :status if (drawn.size.height == 0) null else drawn;
@@ -46,7 +46,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const bottom: layout.FixedBottom = if (on_edge)
         .{ .footer_rows = 0, .status_rows = status_rows, .rule = size.height - status_rows - layout.min_rule_height }
     else
-        layout.fixedBottom(size.height, status_rows, .chat);
+        layout.fixedBottom(size.height, status_rows);
     if (self.bottom) |shared| shared.* = bottom;
     const facts_rows = bottom.footer_rows;
     const footer_rows = facts_rows + bottom.status_rows;
@@ -383,7 +383,7 @@ test "InputArea footer lands on the box's bottom edge with or without a card, an
         const expected: layout.FixedBottom = if (on_edge)
             .{ .footer_rows = 0, .status_rows = status_rows, .rule = height - status_rows - layout.min_rule_height }
         else
-            layout.fixedBottom(height, status_rows, .chat);
+            layout.fixedBottom(height, status_rows);
         try std.testing.expectEqualDeep(expected, bottom);
         const box = drawn.children[0].surface.size.height;
         try std.testing.expectEqual(box + expected.footer_rows + expected.status_rows, drawn.size.height);

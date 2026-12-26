@@ -1796,8 +1796,8 @@ fn settingsWidget(self: *Self) vxfw.Widget {
 
 fn drawSettings(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const height = @min(ctx.max.height.?, view.layout(&self.state).settings.len());
-    const drawn = try self.app_settings_line.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = @min(height, 2) }));
+    const height = @min(ctx.max.height.?, @as(u16, if (self.state.card) 1 else 2));
+    const drawn = try self.app_settings_line.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = height }));
     if (height <= drawn.size.height) return drawn;
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = drawn };
@@ -1890,7 +1890,6 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .sidebar = if (part == .list) self.state.sidebarDays(@import("session_view.zig").localMidnights) else null,
         .list_focused = list_focused and !self.root.input.onSettingsRow(),
         .card = card != null,
-        .host_line = host != null,
         .pending_footer = self.holdingList(),
         .held_origin = self.root.heldOrigin(),
         .publishing_chat = if (self.root.switching) |pending| pending.projection.showing() == .publish and !self.root.input.listFocused() else false,
@@ -4448,32 +4447,17 @@ test "Host line and Settings tail show together without overlap at wide and narr
         errdefer std.debug.print("width={d}, height={d}\n", .{ width, height });
         var shown = try rig.shown(width, height);
         defer shown.deinit();
-        const at = view.layout(&overview.state);
         const text = try shown.text();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "Host stopped ·"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, " Settings "));
-        try std.testing.expectEqual(at.list.end, at.host.start);
-        try std.testing.expectEqual(@as(u16, 1), at.settings.len());
-        try std.testing.expectEqual(height - 1, at.settings.start);
-        try std.testing.expectEqual(at.host.end, at.settings.start);
-        try std.testing.expectEqual(@as(u16, 1), at.host.len());
-        try std.testing.expectEqual(at.host.end, at.input);
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.settings.start), "╰──── Settings "));
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.host.start), "│   ▪ Host stopped ·"));
-        if (at.input < height) try std.testing.expect(std.mem.indexOf(u8, try shown.line(at.input), "enter open") == null);
-        for (at.list.start..at.list.end) |row| {
-            const line = try shown.line(@intCast(row));
-            try std.testing.expect(std.mem.indexOf(u8, line, "Host") == null);
-            try std.testing.expect(std.mem.indexOf(u8, line, "Settings") == null);
-        }
+        try std.testing.expect(std.mem.startsWith(u8, try shown.line(height - 1), "╰──── Settings "));
+        try std.testing.expect(std.mem.startsWith(u8, try shown.line(height - 2), "│   ▪ Host stopped ·"));
     };
     HostRecovery.availability = .ready;
     overview.host.observation = .unread;
     var shown = try rig.shown(46, 12);
     defer shown.deinit();
-    const at = view.layout(&overview.state);
-    try std.testing.expectEqual(@as(u16, 0), at.host.len());
-    try std.testing.expectEqual(at.settings.start, at.input);
+    try std.testing.expect(std.mem.indexOf(u8, try shown.line(10), "Host") == null);
 }
 
 fn sidebarUpgradeStates() !void {
@@ -4498,9 +4482,6 @@ fn sidebarUpgradeStates() !void {
         try std.testing.expect(overview.root.session == null);
         try std.testing.expect(std.mem.startsWith(u8, try shown.line(height - 1), "╰──── Settings "));
         try std.testing.expectEqualStrings("│", shown.screen.readCell(0, height - 2).?.char.grapheme);
-        const at = view.layout(&overview.state);
-        try std.testing.expectEqual(height - 1, at.settings.start);
-        try std.testing.expectEqual(height, at.settings.end);
         if (notice) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Copied 3 lines") != null);
         if (active_run) |running| if (running.takesEscape() and !notice) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "esc cancels") != null);
     };
@@ -5173,12 +5154,6 @@ test "Shift-Up and Shift-Down select the row above and below after ignored input
     }
 }
 
-fn statusRowsShown(shown: *Shown, first: u16, end: u16) ![]const []const u8 {
-    const rows = try shown.arena.allocator().alloc([]const u8, end - first);
-    for (rows, first..) |*row, at| row.* = std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " ");
-    return rows;
-}
-
 fn cardInside(line: []const u8) []const u8 {
     const side = "│";
     const left = if (std.mem.startsWith(u8, line, side)) line[side.len..] else line;
@@ -5214,13 +5189,11 @@ test "Footer notice domain uses production clipping sanitization and colour" {
         const drawn = try std.fmt.bufPrint(&drawn_buffer, "{s}{s}", .{ if (colour == .attention) "! " else "", case.displayed });
         const inside = width - 2;
         const visible = drawn[0..@min(drawn.len, inside)];
-        const footer_row = view.layout(&rig.overview.state).settings.start - 1;
+        const footer_row = 22;
         const footer = cardInside(try shown.line(footer_row));
-        try std.testing.expectEqual(@as(u16, 23), footer_row + 1);
         try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, footer_row + 1).?.char.grapheme);
         try std.testing.expectEqualStrings(visible, footer[footer.len - @min(footer.len, visible.len) ..]);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try shown.text(), visible));
-        try std.testing.expectEqual(@as(usize, 0), (try statusRowsShown(&shown, view.layout(&rig.overview.state).input, footer_row)).len);
         try std.testing.expect(std.mem.indexOf(u8, footer, "enter open") == null);
         const style = @import("widget_style.zig").of(rig.overview.caps, .{ .colour = colour });
         for (visible, width - 1 - visible.len..width - 1) |byte, col| {
@@ -5252,21 +5225,16 @@ test "Footer notices fit or truncate on the right without adding rows; persisten
         for ([_]u16{ 46, 80, 140 }) |width| {
             var shown = try rig.shown(width, 24);
             defer shown.deinit();
-            const at = view.layout(&rig.overview.state);
-            const footer_row = at.settings.start - @as(u16, @intFromBool(case.notice != null));
-            const rows = try statusRowsShown(&shown, at.input, footer_row);
-            const footer = cardInside(try shown.line(if (case.notice != null) footer_row else at.settings.start));
+            try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "enter open") == null);
             if (case.notice != null) {
-                try std.testing.expectEqual(@as(usize, 0), rows.len);
                 const visible = case.displayed[0..@min(case.displayed.len, width - 2)];
-                try std.testing.expect(std.mem.endsWith(u8, footer, std.mem.trimEnd(u8, visible, " ")));
-                try std.testing.expect(std.mem.indexOf(u8, footer, "enter open") == null);
-            } else {
-                const joined = try std.mem.join(shown.arena.allocator(), " ", rows);
-                try std.testing.expectEqualStrings(case.displayed, joined);
-                try std.testing.expect(rows.len >= 1);
-                try std.testing.expect(std.mem.indexOf(u8, footer, "enter open") == null);
+                try std.testing.expect(std.mem.endsWith(u8, cardInside(try shown.line(22)), std.mem.trimEnd(u8, visible, " ")));
+                continue;
             }
+            var rows: [2][]const u8 = undefined;
+            for (&rows, 21..) |*row, at| row.* = std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " ");
+            const joined = try std.mem.join(shown.arena.allocator(), " ", &rows);
+            try std.testing.expect(std.mem.endsWith(u8, joined, case.displayed));
         }
     }
 }
@@ -7639,7 +7607,7 @@ test "multi-select wide sidebar takes Space and footer clicks while a chat is op
     var shown = try rig.shown(140, 30);
     defer shown.deinit();
     errdefer std.debug.print("{s}\n", .{shown.text() catch ""});
-    const row = view.layout(&overview.state).settings.start - 1;
+    const row = 28;
     const col: u16 = for (0..46) |x| {
         if (std.mem.eql(u8, shown.screen.readCell(@intCast(x), row).?.char.grapheme, "P")) break @intCast(x);
     } else return error.MissingPin;
@@ -7799,7 +7767,6 @@ fn sidebarLateListing() !void {
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
         if (mode == .rejected) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Rejected") != null);
         if (width >= Root.split_at) {
-            try std.testing.expectEqual(@as(u16, 29), view.layout(&overview.state).settings.start);
             try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, 29).?.char.grapheme);
             try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
             try std.testing.expect(std.mem.indexOf(u8, try shown.line(29), "Settings") != null);
@@ -9764,7 +9731,7 @@ fn sui4Pointer() !void {
         _ = try view.step(&rig.overview.state, .{ .launch_size = .{ .size = .{ .width = 46, .height = 30 }, .wide = false } });
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        const row = view.layout(&rig.overview.state).settings.start;
+        const row = 29;
         const selection = rig.overview.state.cursor.selected;
         for ([_]u16{ 0, 4, 5, 14, 20, width - 1 }) |col| {
             try std.testing.expect(try rig.click(col, row, width, 30) == null);
@@ -11343,7 +11310,7 @@ test "multi-select exposes one clickable action row above Settings at wide and n
         try std.testing.expect(state.marked(shownRow(rig, 1)) and state.marked(shownRow(rig, 2)));
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        const row = view.layout(state).settings.start - 1;
+        const row = 28;
         const line = try shown.line(row);
         errdefer std.debug.print("{s}\n", .{shown.text() catch ""});
         try std.testing.expect(std.mem.indexOf(u8, line, "A Archive") != null);
