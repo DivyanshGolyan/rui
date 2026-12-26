@@ -522,6 +522,68 @@ esac
                     for name in ("demo-inspect", "approve-inspect"):
                         self.assertEqual(summary["exports_rc"][name], 9 if failure == "session" else 0)
 
+    def test_cleanup_keeps_scratch_until_the_session_registry_is_recorded(self):
+        self.meta.pop("sessions")
+        self.meta["no_sessions"] = True
+        for recorded in (False, True):
+            if recorded:
+                self.meta["sessions"] = {}
+            (self.root / "run.json").write_text(json.dumps(self.meta))
+            with self.assertRaises(SystemExit) as status:
+                self.module["cmd_cleanup"](self.args)
+            self.assertEqual(status.exception.code, 0 if recorded else 1)
+            summary = json.loads((self.evidence / "summary.json").read_text())
+            self.assertEqual(bool(summary.get("registry_error")), not recorded)
+            self.assertEqual(summary["exports_rc"], {"request-list": 0, "sessions": 0})
+            self.assertEqual([c["inspect_rc"] for c in summary["captures"]], [0, 0])
+            report = self.module["read_jsonl"](self.root / "cleanup.jsonl")[-1]
+            self.assertEqual(report["export"], "succeeded" if recorded else "failed")
+            self.assertEqual(report["teardown"], "succeeded")
+            self.assertEqual(self.capture.exists(), not recorded)
+
+    def export_with_timeout(self, resource, target):
+        execute = subprocess.run
+
+        def inspect(argv, **kwargs):
+            if argv[1:3] == [resource, "inspect"] and target in argv:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"partial", stderr=b"diagnostic")
+            return execute(argv, **kwargs)
+
+        with patch("subprocess.run", inspect), self.assertRaises(SystemExit) as status:
+            self.module["cmd_evidence"](self.args)
+        self.assertEqual(status.exception.code, 1)
+        commands = self.module["read_jsonl"](self.evidence / "commands.jsonl")
+        self.assertEqual([c["rc"] for c in commands if target in c["argv"]], [124])
+        return json.loads((self.evidence / "summary.json").read_text())
+
+    def test_evidence_keeps_other_reports_and_requests_after_a_session_timeout(self):
+        self.meta["sessions"] = {"other": "jm15ge", **self.meta["sessions"]}
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        summary = self.export_with_timeout("session", "jm15ge")
+        out = self.evidence / "export"
+        self.assertEqual(summary["exports_rc"]["other-inspect"], 124)
+        self.assertEqual((out / "other-inspect.json").read_text(), "partial")
+        diagnostic = out / "other-inspect.stderr"
+        self.assertIn("diagnostic", diagnostic.read_text())
+        self.assertIn("timed out", diagnostic.read_text())
+        for label in ("demo", "approve"):
+            self.assertEqual(summary["exports_rc"][f"{label}-inspect"], 0)
+            report = json.loads((out / f"{label}-inspect.json").read_text())
+            self.assertEqual((report["session"]["reference"], report["profile"]), (self.meta["sessions"][label], "full"))
+        self.assertEqual([(c["key"], c["inspect_rc"]) for c in summary["captures"]], [("one", 0), ("two", 0)])
+        for key in ("one", "two"):
+            self.assertEqual((out / f"request-{key}.json").read_text(), "saved request")
+        self.module["cmd_evidence"](self.args)
+        self.assertFalse(diagnostic.exists())
+        self.assertEqual(json.loads((out / "other-inspect.json").read_text())["session"]["reference"], "jm15ge")
+
+    def test_evidence_keeps_later_captures_after_a_request_timeout(self):
+        summary = self.export_with_timeout("request", "one")
+        self.assertEqual([(c["key"], c["inspect_rc"]) for c in summary["captures"]], [("one", 124), ("two", 0)])
+        out = self.evidence / "export"
+        self.assertIn("timed out", (out / "request-one.json").read_text())
+        self.assertEqual((out / "request-two.json").read_text(), "saved request")
+
     def test_cleanup_stops_the_fixture_and_keeps_captures_until_export_succeeds(self):
         def child(*argv, **kwargs):
             if rc == "timeout":
