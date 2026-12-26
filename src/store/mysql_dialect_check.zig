@@ -890,6 +890,32 @@ test "MySQL export preserves ordered tool names beyond the session group limit" 
     );
 }
 
+test "MySQL mail upgrade keeps the pending Message claim and Stop until the original Store row is restored" {
+    if (try rootConfig() == null) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var built = try @import("old_store.zig").build(io, .mysql, &tmp, &.{ .format = 175 });
+    defer built.deinit();
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    defer restoreNamed("USE " ++ database_sql);
+    try load(history_sql, @import("tests/mail_upgrade.zig").pending_mysql_mail ++
+        "CREATE TEMPORARY TABLE saved_store AS SELECT * FROM store;DELETE FROM store WHERE slot=1", false);
+    defer restore("DROP TEMPORARY TABLE saved_store");
+    const script = try std.mem.concat(std.testing.allocator, u8, &schema.mysqlSchemaExport(175).?);
+    defer std.testing.allocator.free(script);
+    const refusal = try run(script) orelse return error.MissingStoreIdentityAccepted;
+    try std.testing.expectEqual(1062, refusal.code);
+    try setup("INSERT INTO store SELECT * FROM saved_store");
+    try load(history_sql, script, false);
+    try expectSameResults(&.{
+        "SELECT count(*) FROM session_mail WHERE kind='stop' AND delivered IS NULL",
+        "SELECT count(*) FROM session_mail m JOIN action_operation a ON a.session_ref=m.sender_ref AND a.peer_outbox_id=m.outbox_id " ++
+            "WHERE m.kind='message' AND m.delivered IS NULL AND a.action_id=1 AND a.resolution_code IS NULL",
+    }, &.{ "SELECT 1", "SELECT 1" });
+}
+
 test "MySQL export preserves Message text from escaped arguments beyond the session group limit" {
     try expectMysqlExport(
         175,
