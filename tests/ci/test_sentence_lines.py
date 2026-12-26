@@ -21,12 +21,9 @@ HAZARDS = (
 
 
 def main_documents(root):
-    main = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
-                          capture_output=True, text=True)
-    if main.returncode == 1:
+    base = trusted_main.origin_main(root)
+    if base is None:
         raise unittest.SkipTest("no origin/main in this checkout to compare documents against")
-    main.check_returncode()
-    base = main.stdout.strip()
     for path in documents(root):
         name = path.relative_to(root).as_posix()
         source = trusted_main.text(root, base, name)

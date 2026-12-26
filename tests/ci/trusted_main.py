@@ -1,13 +1,30 @@
 import io
 import subprocess
 
+import git_command
+
 
 def git(root, *args, input=None):
     return subprocess.check_output(["git", "-C", str(root), *args], input=input, stderr=subprocess.PIPE)
 
 
-def merge_base(root):
-    return git(root, "merge-base", "HEAD", "origin/main").decode().strip()
+def origin_main(root) -> str | None:
+    ref = "refs/remotes/origin/main"
+    try:
+        refs = git_command.git("show-ref", ref, cwd=root)
+    except git_command.GitError as error:
+        if error.returncode == 1 and not error.stderr:
+            return None
+        raise
+    for line in refs.splitlines():
+        oid, name = line.split(" ", 1)
+        if name == ref:
+            return oid
+    return None
+
+
+def merge_base(root, main="origin/main"):
+    return git(root, "merge-base", "HEAD", main).decode().strip()
 
 
 def missing(base, subject):
