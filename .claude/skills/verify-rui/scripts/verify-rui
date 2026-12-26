@@ -4123,6 +4123,31 @@ def frame_run(args, scenario, chain):
             shutil.rmtree(clock_dir)
 
 
+def empty_capture_output(path, kind):
+    out = pathlib.Path(path).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise ValueError(f"{kind} output must be empty: {out}")
+    return out
+
+
+def frames_output(args, scenario):
+    try:
+        if args.out:
+            out = empty_capture_output(args.out, "frames")
+        else:
+            parent = (CACHE / "frames").resolve()
+            parent.mkdir(parents=True, exist_ok=True)
+            prefix = f"{time.strftime('%Y%m%dT%H%M%S')}-{args.sha[:7]}-"
+            out = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+        snapshot = out / "scenario.json"
+        with snapshot.open("x") as file:
+            file.write(json.dumps(scenario_snapshot(scenario), indent=2) + "\n")
+        return out, snapshot
+    except (OSError, ValueError) as error:
+        die(str(error))
+
+
 def frames_in_parallel(args, scenario, selected, jobs, spawn=subprocess.Popen):
     order = [state["name"] for state in scenario["states"] if state["name"] in selected]
     groups = [[] for _ in range(jobs)]
@@ -4130,23 +4155,19 @@ def frames_in_parallel(args, scenario, selected, jobs, spawn=subprocess.Popen):
         groups[0].append(name)
     for name in (name for name in order if not scenario_state(scenario, name).get("upgrade")):
         groups[min(range(jobs), key=lambda k: (len(groups[k]), k))].append(name)
-    out = (pathlib.Path(args.out) if args.out else
-           CACHE / "frames" / f"{time.strftime('%Y%m%dT%H%M%S')}-{args.sha[:7]}-{os.getpid()}").resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    out, snapshot = frames_output(args, scenario)
+    staging = pathlib.Path(tempfile.mkdtemp(prefix=".shard-", dir=out))
     children = []
     for index, group in enumerate(group for group in groups if group):
-        shard = out / f".shard-{index}"
+        shard = staging / str(index)
         argv = [sys.executable, str(pathlib.Path(__file__).resolve()), "frames", args.sha, "--only", ",".join(group),
-                "--out", str(shard), "--jobs", "1"]
-        for flag, value in (("--scenario", args.scenario), ("--sizes", args.sizes)):
-            if value:
-                argv += [flag, value]
+                "--out", str(shard), "--jobs", "1", "--worker-snapshot", str(snapshot)]
         argv += [flag for flag, on in (("--no-png", args.no_png), ("--record", getattr(args, "record", False)),
                                        ("--keep", args.keep)) if on]
-        children.append((shard, spawn(argv, stdout=subprocess.DEVNULL)))
+        children.append((group, shard, spawn(argv, stdout=subprocess.DEVNULL)))
     failed = False
     records = []
-    for (shard, child), group in zip(children, (group for group in groups if group)):
+    for group, shard, child in children:
         code = child.wait()
         failed = code != 0 or failed
         if not (shard / "frames.json").exists():
@@ -4155,17 +4176,15 @@ def frames_in_parallel(args, scenario, selected, jobs, spawn=subprocess.Popen):
                          "reason": f"capture process exited {code} without output", "sha": args.sha,
                          "note": scenario_state(scenario, name).get("note", "")}
                         for name in group for size in scenario_state(scenario, name)["sizes"]]
-            shutil.rmtree(shard, ignore_errors=True)
             continue
         for record in json.loads((shard / "frames.json").read_text()):
             for name in record["files"].values():
                 if (shard / name).exists():
                     shutil.move(shard / name, out / name)
             records.append(record)
-        shutil.copyfile(shard / "scenario.json", out / "scenario.json")
-        shutil.rmtree(shard)
     records.sort(key=lambda record: order.index(record["name"]))
     frames_index(out, records, not args.no_png)
+    shutil.rmtree(staging)
     print(out)
     if failed:
         raise SystemExit(1)
@@ -4177,8 +4196,11 @@ def scenario_state(scenario, name):
 
 def run_frames(args):
     try:
-        kind, where = recipe_source(getattr(args, "sha", None), args.scenario)
-        scenario = revision_scenario(where, args.sizes) if kind == "revision" else load_scenario(where, args.sizes)
+        if snapshot := getattr(args, "worker_snapshot", None):
+            scenario = validate_scenario(json.loads(snapshot.read_text()))
+        else:
+            kind, where = recipe_source(getattr(args, "sha", None), args.scenario)
+            scenario = revision_scenario(where, args.sizes) if kind == "revision" else load_scenario(where, args.sizes)
         selected = set(args.only.split(",")) if args.only else {s["name"] for s in scenario["states"]}
         unknown = selected - {s["name"] for s in scenario["states"]}
         if unknown:
@@ -4211,10 +4233,7 @@ def run_frames(args):
         jobs = 1
     if jobs > 1:
         return frames_in_parallel(args, scenario, selected, jobs)
-    out = (pathlib.Path(args.out) if args.out else
-           CACHE / "frames" / f"{time.strftime('%Y%m%dT%H%M%S')}-{args.sha[:7]}-{os.getpid()}").resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "scenario.json").write_text(json.dumps(scenario_snapshot(scenario), indent=2) + "\n")
+    out, _ = frames_output(args, scenario)
     records, evidence = [], {}
     failed = False
     for state in scenario["states"]:
@@ -4378,10 +4397,10 @@ def cmd_frames(args):
             after_path.write_text(json.dumps(scenario_snapshot(head_scenario)))
         except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
             die(f"cannot prepare comparison recipes: {error}")
-        out = pathlib.Path(args.out).resolve() if args.out else CACHE / "pairs" / f"{time.time_ns()}-{head[:7]}"
-        if out.exists() and any(out.iterdir()):
-            die(f"comparison output must be empty: {out}")
-        out.mkdir(parents=True, exist_ok=True)
+        try:
+            out = empty_capture_output(args.out or CACHE / "pairs" / f"{time.time_ns()}-{head[:7]}", "comparison")
+        except (OSError, ValueError) as error:
+            die(str(error))
         failed = False
         for side, sha in (("before", base), ("after", head)):
             child = argparse.Namespace(**{**vars(args), "sha": sha, "out": str(out / side), "before": None, "jobs": 1})
@@ -4475,12 +4494,7 @@ def shots_diff(out, records, baseline, selected=None):
 
 
 def shots_output(path):
-    out = pathlib.Path(path).resolve() if path else CACHE / "shots" / str(time.time_ns())
-    if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise ValueError(f"shots output must be empty: {out}")
-    out.mkdir(parents=True, exist_ok=True)
-    return out
-
+    return empty_capture_output(path or CACHE / "shots" / str(time.time_ns()), "shots")
 
 
 def cmd_shots(args):
@@ -4818,7 +4832,7 @@ def cmd_publish(args):
         die(f"publish failed: {error}")
 
 
-def main():
+def main(argv=None):
     if not CACHE.is_absolute():
         die("VERIFY_RUI_CACHE must be an absolute path")
     parser = argparse.ArgumentParser(prog="verify-rui", description=__doc__)
@@ -4843,9 +4857,10 @@ def main():
     p.add_argument("sha")
     p.add_argument("--before", help="compare the same states against this already-built commit")
     p.add_argument("--scenario", help="explicit recipe for both builds (default: each revision’s own recipe)")
+    p.add_argument("--worker-snapshot", type=pathlib.Path, help=argparse.SUPPRESS)
     p.add_argument("--only", metavar="NAME,...")
     p.add_argument("--sizes", metavar="WxH,...")
-    p.add_argument("--out")
+    p.add_argument("--out", help="new or empty directory for this capture")
     p.add_argument("--no-png", action="store_true")
     p.add_argument("--record", action="store_true", help="record committed transitions at each state's first size as GIF")
     p.add_argument("--keep", action="store_true")
@@ -4951,7 +4966,10 @@ def main():
     p = sub.add_parser("_fixture")
     p.add_argument("run")
     p.set_defaults(func=fixture_main)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.command == "frames" and args.worker_snapshot and any(
+            value is not None for value in (args.before, args.scenario, args.sizes)):
+        parser.error("--worker-snapshot cannot be combined with --before, --scenario or --sizes")
     if args.command in ("_tap",) and args.argv and args.argv[0] == "--":
         args.argv = args.argv[1:]
     if args.command == "term" and args.argv and args.argv[0] == "--":
