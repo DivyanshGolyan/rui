@@ -259,9 +259,24 @@ run.conversations; // each conversation's Session, what landed, and what it left
 run.failed; // conversations that failed and their errors
 ```
 
-Pass the same `session` spec on every run of a namespace. The Host refuses to reuse a Session key with a different spec.
+Keep the same `session` spec when you retry an import. A changed spec fails with `idempotency_key_conflict`.
+Older Hosts recorded `appTools`, `compactionInstructions` and `metadata` without distinct field labels. After a Host upgrade, even the original spec can conflict if it included one or two of those settings.
 
-If either version changes, the Host reports `source_format_changed` before the importer sends any items. A sealed import from an older translation stays sealed and unchanged. To restart an unfinished import, pass its conversation ID and a new `namespace` to `importConversation` from `ruicode/pi-durable`. This creates a new Session for that conversation. Running `importAll` with the new namespace would also copy the completed conversations.
+If the original spec conflicts after an upgrade, keep the same Store, namespace, conversation ID and source snapshot. Pass `session: "existing"` in place of the spec to resume with the saved Session and its settings. Use the `conversationId` from the affected entry in `run.failed`.
+
+```ts
+import { importConversation } from "ruicode/pi-durable";
+
+const resumed = await importConversation(rui, storage, conversationId, {
+	namespace: "maps",
+	context: BACKGROUND_CONTEXT,
+	session: "existing",
+});
+```
+
+The importer looks up the accepted Session creation by key. It never submits a spec or creates a Session in this mode. `importAll` and CLI plans also accept `session: "existing"`. Conversations without a saved creation appear in `failed`. Import those individually with a spec.
+
+If the pi-durable release or translation version changes, the Host reports `source_format_changed` before the importer sends any items. A sealed import from an older translation stays sealed and unchanged. To restart an unfinished import, pass its conversation ID, a new `namespace` and a Session spec to `importConversation` from `ruicode/pi-durable`. This creates a new Session for that conversation. Running `importAll` with the new namespace would also copy the completed conversations.
 
 For each completed scan the importer checks this balance before requesting a seal. A mismatch fails the conversation.
 
