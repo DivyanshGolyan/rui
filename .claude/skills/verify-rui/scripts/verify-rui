@@ -1541,22 +1541,29 @@ def cmd_rui(args):
     sys.exit(result.returncode)
 
 
+def session_export_name(label):
+    stem = label if re.fullmatch(r"[a-z0-9][a-z0-9_. -]*", label) else "@" + label.encode().hex()
+    return f"{stem}-inspect"
+
+
 def cmd_evidence(args):
     run = Run(args.run)
     out = run.evidence / "export"
     out.mkdir(exist_ok=True)
     exports = {}
-    commands = {"request-list": ["request", "list"], "sessions": ["session", "list", "--store", run.store, "--all"]}
-    if not run.meta.get("no_sessions"):
-        for name in ("demo", "approve"):
-            commands[f"{name}-inspect"] = ["session", "inspect", "--store", run.store,
-                                           "--session", run.sid(name), "--profile", "full"]
-    for name, argv in commands.items():
+
+    def export(name, *argv):
         result = run.rui_cmd(*argv)
         (out / f"{name}.json").write_text(result.stdout)
         if result.stderr:
             (out / f"{name}.stderr").write_text(result.stderr)
         exports[name] = result.returncode
+
+    export("request-list", "request", "list")
+    export("sessions", "session", "list", "--store", run.store, "--all")
+    for label, sid in run.meta.get("sessions", {}).items():
+        export(session_export_name(label), "session", "inspect", "--store", run.store,
+               "--session", sid, "--profile", "full")
     captures = []
     try:
         listed = json.loads((out / "request-list.json").read_text())
