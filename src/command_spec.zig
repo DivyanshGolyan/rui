@@ -115,7 +115,7 @@ const ConfigureObservation = struct {
 
     pub fn accepted(comptime Wire: type) type {
         const o = Wire.command_observation_reply;
-        return Shapes(.{ o.revision, o.revision_with_choice });
+        return Shapes(.{ o.revision, o.revision_with_choice, o.code ++ o.existing_revision });
     }
 
     pub fn rejected(comptime _: type) type {
