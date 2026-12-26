@@ -1791,10 +1791,10 @@ test "ordinary MySQL indexes admit fresh Stores and keep sparse and dense compac
                 const Args = @import("domain/model_admission.zig").context_changed.Args;
                 w = .fixed(&buffer);
                 try keyQuery("WITH context_session AS (SELECT @operand(session.session_ref,?1) AS session_ref,?2 AS boundary) SELECT COALESCE(" ++ newest ++ ",0) AS result_count FROM context_session context", Args{ .session = case[0], .boundary = case[1] }, &w);
-                const before = try live.connectionReads(probe);
+                const before = try live.tableReads(probe, "model_call");
                 try probe.query(w.buffered());
                 try std.testing.expectEqual(@as(u64, case[2]), try live.readU64(probe));
-                const reads = try live.connectionReads(probe) - before;
+                const reads = try live.tableReads(probe, "model_call") - before;
                 errdefer std.debug.print("compaction {s} {s} boundary {d} read {d} entries\n", .{ @tagName(form), case[0], case[1], reads });
                 try std.testing.expect(reads < 100);
                 if (case[1] > 1) {
