@@ -20,7 +20,7 @@ pub const Facts = struct {
     mode: Mode,
     selection: ?Seen(Selection) = null,
     release: ?Seen(Version) = null,
-    census: ?Seen(usize) = null,
+    census: ?Seen(status.Found) = null,
     resumed: bool = false,
     prepared: ?Seen(void) = null,
     published: ?Seen(Published) = null,
@@ -105,7 +105,7 @@ pub fn exit(f: Facts) Exit {
     if (f.mode == .check) return .done;
     if (!installable(f)) return .not_installable;
     if (failed(f.prepared) or failed(f.published)) return .install_failed;
-    if (hostsOf(f).counts.failed != 0) return .restart_failed;
+    if (hostsOf(f).counts.hasFailures()) return .restart_failed;
     return .done;
 }
 
@@ -205,7 +205,7 @@ const world = struct {
             switch (kind) {
                 .selection => trace.facts.selection = .{ .ok = script.selection },
                 .release => trace.facts.release = .{ .ok = release },
-                .census => trace.facts.census = .{ .ok = 2 },
+                .census => trace.facts.census = .{ .ok = .{ .host = .{ .running = 2 } } },
                 .prepare => trace.facts.prepared = .{ .ok = {} },
                 .publish => trace.facts.published = .{ .ok = .{ .changed = effect.publish == .prepared, .selected = release } },
                 .pin => trace.facts.pinned = .{ .ok = {} },
@@ -297,7 +297,7 @@ test "SH-73 a run prepares a release only to replace an older managed selection"
         .{ .mode = .check, .selection = .{ .released = above }, .first = .end, .exit = .done },
     };
     for (rows) |row| {
-        var facts: Facts = .{ .mode = row.mode, .selection = .{ .ok = row.selection }, .release = .{ .ok = world.release }, .census = .{ .ok = 0 }, .resumed = true };
+        var facts: Facts = .{ .mode = row.mode, .selection = .{ .ok = row.selection }, .release = .{ .ok = world.release }, .census = .{ .ok = .{ .host = .none } }, .resumed = true };
         try std.testing.expectEqual(row.first, next(facts));
         try std.testing.expectEqual(row.selection == .released, installable(facts));
         if (row.first == .end) {
@@ -383,7 +383,7 @@ test "SH-74 nothing reaches a Host before publication, and nothing after it undo
                     try std.testing.expect(trace.facts.published.? == .ok);
                     try std.testing.expectEqual(kind == .hosts, trace.has(.restart_hosts));
                     const hosts = hostsOf(trace.facts);
-                    try std.testing.expectEqual(activation.Counts{ .failed = 1 }, hosts.counts);
+                    try std.testing.expectEqual(activation.Counts{ .batch_failure = if (cause == .cancelled) .cancelled else .other }, hosts.counts);
                     try std.testing.expectEqual(activation.GuidanceScope.local_or_unknown, hosts.guidance);
                     try std.testing.expectEqual(cause == .cancelled, activation.selectedClientSafe(hosts.own));
                     const receipt = trace.facts.published.?.ok.selected;
@@ -476,7 +476,7 @@ pub fn failedBeyondCancel(f: Facts) bool {
 }
 
 pub fn windowGuidance(f: Facts, cleanup_retained: bool, path_selected: bool) bool {
-    if (failedBeyondCancel(f) or cleanup_retained or !path_selected) return true;
+    if (cleanup_retained or !path_selected or (f.resumed and failedBeyondCancel(f))) return true;
     const hosts = hostsOf(f);
     return switch (hosts.guidance) {
         .none => false,
@@ -494,8 +494,8 @@ pub fn windowGuidance(f: Facts, cleanup_retained: bool, path_selected: bool) boo
 pub fn run(f: Facts, stopping: bool, finished: bool, phase: Phase) status.Run {
     if (finished) return .{ .ended = .{ .how = ending(f, stopping), .outcome = outcome(f) } };
     if (stopping) return .cancelling;
-    if (f.resumed and checkComplete(f) and !(holdsRelease(f) and f.census.?.ok == 0)) return .{ .installing = .{
-        .found = .{ .host = if (f.census.?.ok == 0) .none else .{ .running = f.census.?.ok } },
+    if (f.resumed and checkComplete(f) and !(holdsRelease(f) and f.census.?.ok.host == .none)) return .{ .installing = .{
+        .found = f.census.?.ok,
         .step = switch (phase) {
             .checking, .preparing, .finished => .preparing,
             .publishing => .publishing,
@@ -543,7 +543,7 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
     };
     const selections = [_]Selection{ .absent, .ineligible, .source, .unknown_managed, .{ .released = receipt } };
     for (rows) |row| for (releases) |release_row| for (selections) |selection| for ([_]bool{ false, true }) |stopping| {
-        const f: Facts = .{ .mode = .install, .selection = .{ .ok = selection }, .release = .{ .ok = release_row[0] }, .census = .{ .ok = 0 }, .resumed = true, .published = .{ .ok = .{ .changed = row.changed, .selected = receipt } }, .pinned = .{ .ok = {} }, .hosts = .{ .ok = row.hosts } };
+        const f: Facts = .{ .mode = .install, .selection = .{ .ok = selection }, .release = .{ .ok = release_row[0] }, .census = .{ .ok = .{ .host = .none } }, .resumed = true, .published = .{ .ok = .{ .changed = row.changed, .selected = receipt } }, .pinned = .{ .ok = {} }, .hosts = .{ .ok = row.hosts } };
         const expected = if (row.ended == .superseded) release_row[1] else row.ended;
         try std.testing.expectEqualDeep(expected, ending(f, stopping));
         try std.testing.expectEqual(row.result, outcome(f));
@@ -579,13 +579,13 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         .{ .absent, .first_install }, .{ .source, .source_build }, .{ .unknown_managed, .unknown_build }, .{ .ineligible, .package_managed },
     };
     for (cases) |row| {
-        const f: Facts = .{ .mode = .install, .selection = .{ .ok = row[0] }, .release = .{ .ok = receipt }, .census = .{ .ok = 0 }, .resumed = true };
+        const f: Facts = .{ .mode = .install, .selection = .{ .ok = row[0] }, .release = .{ .ok = receipt }, .census = .{ .ok = .{ .host = .none } }, .resumed = true };
         try std.testing.expectEqualDeep(status.Ended{ .refused = row[1] }, ending(f, false));
         try std.testing.expectEqual(status.Ended.cancelled, ending(f, true));
         try std.testing.expectEqual(Exit.not_installable, exit(f));
     }
     for (rows) |row| for (releases) |release_row| for (selections) |selection| for ([_]bool{ false, true }) |stopping| {
-        var f: Facts = .{ .mode = .install, .selection = .{ .ok = selection }, .release = .{ .ok = release_row[0] }, .census = .{ .ok = 0 }, .resumed = true, .hosts = .{ .ok = row.hosts } };
+        var f: Facts = .{ .mode = .install, .selection = .{ .ok = selection }, .release = .{ .ok = release_row[0] }, .census = .{ .ok = .{ .host = .none } }, .resumed = true, .hosts = .{ .ok = row.hosts } };
         if (selection != .released or stopping) {
             const expected: status.Ended = if (stopping) .cancelled else .{ .refused = switch (selection) {
                 .absent => .first_install,
@@ -611,7 +611,7 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         .{ .download, .download }, .{ .release, .release }, .{ .preparation, .release }, .{ .other, .other }, .{ .cancelled, .other },
     };
     for (errors) |row| for ([_]bool{ false, true }) |stopping| {
-        var f: Facts = .{ .mode = .install, .selection = .{ .ok = .{ .released = receipt } }, .release = .{ .ok = receipt }, .census = .{ .ok = 0 }, .resumed = true, .published = .{ .failed = row[0] } };
+        var f: Facts = .{ .mode = .install, .selection = .{ .ok = .{ .released = receipt } }, .release = .{ .ok = receipt }, .census = .{ .ok = .{ .host = .none } }, .resumed = true, .published = .{ .failed = row[0] } };
         try std.testing.expectEqualDeep(if (stopping) status.Ended.cancelled else status.Ended{ .failed = row[1] }, ending(f, stopping));
         try std.testing.expectEqual(status.Outcome.unchanged, outcome(f));
         try std.testing.expect(!installed(f));
@@ -627,11 +627,11 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         .{ .verifying, .restarting }, .{ .finished, .preparing },
     };
     for (phases) |row| {
-        const f: Facts = .{ .mode = .install, .selection = .{ .ok = .{ .released = .{ .schema = 60, .patch = 0 } } }, .release = .{ .ok = receipt }, .census = .{ .ok = 2 }, .resumed = true };
+        const f: Facts = .{ .mode = .install, .selection = .{ .ok = .{ .released = .{ .schema = 60, .patch = 0 } } }, .release = .{ .ok = receipt }, .census = .{ .ok = .{ .host = .{ .running = 2 } } }, .resumed = true };
         try std.testing.expectEqualDeep(status.Run{ .installing = .{ .found = .{ .host = .{ .running = 2 } }, .step = row[1] } }, run(f, false, false, row[0]));
         try std.testing.expectEqual(status.Run.cancelling, run(f, true, false, row[0]));
     }
-    const cancelled_before_publication: Facts = .{ .mode = .install, .selection = .{ .ok = .{ .released = receipt } }, .release = .{ .ok = receipt }, .census = .{ .ok = 0 }, .resumed = true, .published = .{ .failed = .cancelled } };
+    const cancelled_before_publication: Facts = .{ .mode = .install, .selection = .{ .ok = .{ .released = receipt } }, .release = .{ .ok = receipt }, .census = .{ .ok = .{ .host = .none } }, .resumed = true, .published = .{ .failed = .cancelled } };
     try std.testing.expectEqual(status.Ended.cancelled, ending(cancelled_before_publication, true));
     try std.testing.expect(!windowGuidance(cancelled_before_publication, false, true));
 }
