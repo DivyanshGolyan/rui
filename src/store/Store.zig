@@ -4355,8 +4355,8 @@ pub const Lane = struct {
 
     pub fn offer(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
         if (@import("builtin").is_test and dispatch == .direct) {
-            if (lane.host.queue().groupedForTesting()) return lane.queueForTesting(client, session);
-            if (try lane.serveForTesting(client, session)) return true;
+            if (!lane.host.queue().groupedForTesting() and try lane.serveForTesting(client, session)) return true;
+            return lane.queueForTesting(client, session);
         }
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         try client.wait(lane.host.io);
@@ -4417,7 +4417,10 @@ pub const Lane = struct {
     }
 
     pub fn attach(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender) void {
-        std.debug.assert(lane.attachFree(phase, wake));
+        while (!lane.attachFree(phase, wake)) {
+            if (@import("builtin").is_test and yieldedForTesting(lane)) continue;
+            unreachable;
+        }
     }
 
     fn attachFree(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender) bool {
