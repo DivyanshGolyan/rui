@@ -587,6 +587,8 @@ class SelectionTest(unittest.TestCase):
         if phase == "development":
             for review_only in ("native_targets", "mac_required", "upgrade_required", "cache_execution_checks"):
                 self.assertFalse(result[review_only], review_only)
+            review = select(list(paths), "review", AVAILABLE | graph.tables.fixtures.keys(), graph, **options)
+            self.assertLessEqual(set(review["targets"]) & graph.tables.unit_roots.keys(), set(result["targets"]))
         if len(paths) > 1:
             backwards = select(list(reversed(paths)), phase, AVAILABLE | graph.tables.fixtures.keys(), graph, **options)
             self.assertEqual(backwards, result, "the order of the changed files decided something")
@@ -775,6 +777,9 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(result["native_targets"], [])
         self.assertFalse(result["mac_required"] or result["upgrade_required"])
         self.assertEqual(self.select(graph, script, phase="development")["targets"], ["test-logic"])
+        for path, fixture in (("src/UpgradeProbe.zig", "upgrade-integration"), ("src/cli_args.zig", "installer-integration")):
+            graph = self.graph({path: ""}, unit_roots={"test-native": (path,)})
+            self.assertLessEqual({"test-native", fixture}, set(self.select(graph, path, phase="development")["targets"]))
 
     def test_a_broad_gate_replaces_only_the_checks_it_covers(self):
         fixtures = {name: ((f"tests/integration/{name}.py",), (), ()) for name in ("one", "two", "outside")}
