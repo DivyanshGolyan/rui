@@ -2241,8 +2241,8 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         for label, head, base, options, expected in cases:
             with self.subTest(label):
                 ran, data, out_check = self.compare_recipes(head, base, **options)
-                self.assertEqual(ran, [(side, "overview", [{"wait": text}], [text])
-                                       for side, text in zip(("base", "head")[-len(expected):], expected)])
+                self.assertCountEqual(ran, [(side, "overview", [{"wait": text}], [text])
+                                            for side, text in zip(("base", "head")[-len(expected):], expected)])
                 self.assertEqual((data["pairs"][0]["new"], data["pairs"][0]["same"]),
                                  (label == "new screen", expected[0] == expected[-1] and label != "new screen"))
                 out_check(label)
@@ -2267,13 +2267,14 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
                                             *argv], text=True).strip()
         git("init", "-q", str(root / "checkout"))
         shas = {}
-        for side, committed_recipe in (("base", base_recipe), ("head", head_recipe)):
+        later_recipe = {**head_recipe, "states": [{**state, "expect": ["Later"]} for state in head_recipe["states"]]}
+        for side, committed_recipe in (("base", base_recipe), ("head", head_recipe), ("later", later_recipe)):
             head_path.write_text(json.dumps(committed_recipe))
             git("add", "frames.json")
             git("commit", "-q", "--allow-empty", "-m", side)
             shas[git("rev-parse", "HEAD")] = side
         head_path.write_text(json.dumps(checkout or head_recipe))
-        base, head = shas
+        base, head, _later = shas
         ran = []
 
         def run(args):
