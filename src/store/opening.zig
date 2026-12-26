@@ -25,16 +25,17 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     }
     for ([_]bool{ false, true }) |authorized| {
         var after: u64 = 0;
-        while (try retireOne(self, .{ .after = after, .authorized = authorized })) |id| after = id;
+        var seen: u64 = 0;
+        while (retireOne(self, .{ .after = after, .authorized = authorized, .seen = &seen }) catch |err| if (seen != after and err == error.SessionDamaged) true else return err) after = seen;
     }
     for (self.lanes()) |*lane| try self.queue().run(store_core.Lane.releaseOpeningMemory, lane, .{});
 }
 
-pub fn retireOne(self: *Store, input: action.RetireOne.Input) !?u64 {
+pub fn retireOne(self: *Store, input: action.RetireOne.Input) !bool {
     return self.routeScan(retireOneHeld, .{input});
 }
 
-fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !transition.Routed(?u64) {
+fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !transition.Routed(bool) {
     return transition.apply(lane, action.RetireOne, input, .{});
 }
 
@@ -47,11 +48,14 @@ pub fn deriveHeads(self: *Store) !void {
     var checked: []const u8 = "";
     while (true) {
         try readPage(self, checked, &page);
-        if (page.count == 0) return;
         for (lanes) |*lane| {
             const heads = page.selectHome(lane.index, @intCast(lanes.len), &selected);
             if (heads.len == 0) continue;
-            try deriveSelected(self, lane, heads, &derived);
+            deriveSelected(self, lane, heads, &derived) catch |err| {
+                if (err != error.SessionDamaged) return err;
+                for (0..heads.len) |at| deriveSelected(self, lane, heads[at..][0..1], &derived) catch |alone|
+                    if (alone != error.SessionDamaged) return alone;
+            };
         }
         after = page.after() orelse return;
         checked = &after;
