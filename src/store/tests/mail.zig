@@ -257,7 +257,7 @@ pub const Driver = struct {
         try self.keys.append(std.testing.allocator, key);
     }
 
-    fn take(self: *Driver, batch: *[mail.page]Key) []const Key {
+    fn take(self: *Driver, batch: *[protocol.page]Key) []const Key {
         var len: usize = 0;
         var at: usize = 0;
         next: while (at < self.keys.items.len and len < batch.len) {
@@ -273,7 +273,7 @@ pub const Driver = struct {
     }
 
     pub fn deliver(self: *Driver, hook: anytype, lose: bool, faults: store_core.Faults) !usize {
-        var batch: [mail.page]Key = undefined;
+        var batch: [protocol.page]Key = undefined;
         const keys = self.take(&batch);
         if (keys.len == 0) return 0;
         const Receive = mail.Receive(@TypeOf(hook.*));
