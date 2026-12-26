@@ -364,7 +364,7 @@ test "schema 165 migrates only missing ending effects in sender position order" 
             try openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             const count = store_testing.queryU64;
-            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session WHERE (created_seq=1 AND parent_seq=2) OR (created_seq=2 AND parent_seq=3) OR (created_seq=3 AND parent_seq IS NULL)", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session WHERE (created_seq=1 AND parent_birth=2) OR (created_seq=2 AND parent_birth=3) OR (created_seq=3 AND parent_birth IS NULL)", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE sender_ref='d8mv7p' AND sender_birth=1 AND target_ref='brhkcj' AND target_birth=2 AND kind='input' AND delivered IS NULL", .{}));
             try std.testing.expectEqual(3, try count(&storage, "SELECT count(*) FROM session_mail WHERE sender_ref='brhkcj' AND sender_birth=2 AND target_ref='rhvzwc' AND target_birth=3 AND delivered IS NULL AND kind IN ('ending','event')", .{}));
             try std.testing.expectEqual(@as(u64, 2), try count(&storage, "SELECT count(*) FROM session_inbox", .{}));

@@ -212,8 +212,8 @@ test "mail upgrade handles tied positions, edge receipts, exact reservations and
                 "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) VALUES('brhkcj',2,'v948er',500),('brhkcj',2,'v948er',501);" ++
                 "INSERT INTO birth_reservation(target_ref,birth_id,command_key,input_digest,source,sender_ref,sender_birth,request_id) VALUES('v948er',500,'reservation'," ++ zeros ++ ",'attached_agent','brhkcj',2,700);"));
             defer db.close() catch unreachable;
-            try equal(1, try count(&db, "SELECT count(*) FROM session_child WHERE child_seq=500 AND retired=0", .{}));
-            try equal(1, try count(&db, "SELECT count(*) FROM session_child WHERE child_seq=501 AND retired=1", .{}));
+            try equal(1, try count(&db, "SELECT count(*) FROM session_child WHERE child_birth=500 AND retired=0", .{}));
+            try equal(1, try count(&db, "SELECT count(*) FROM session_child WHERE child_birth=501 AND retired=1", .{}));
             try equal(2, try count(&db, "SELECT through_id FROM session_received WHERE sender_ref=?1", .{"d8mv7p"}));
             try equal(1, try count(&db, "SELECT through_id FROM session_received WHERE sender_ref=?1", .{"rhvzwc"}));
             var buf: [256]u8 = undefined;
@@ -265,7 +265,7 @@ test "mail upgrade relays quiet confirmations and events without creating wake d
                 const relayed = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome) VALUES(1000,'rhvzwc','d8mv7p','ending',1,2,1,1,'applied');UPDATE session_state SET next_position=3 WHERE session_ref='rhvzwc';";
                 try open(case, &db, &tmp, if (forwarded) .neutral(quiet ++ relayed ++ outbox ++ "('rhvzwc',3,'brhkcj',2,50,'d8mv7p',1,1,'event');") else .neutral(quiet ++ outbox ++ "('d8mv7p',1,'rhvzwc',3,50,'d8mv7p',1,1,'ending');"));
                 defer db.close() catch unreachable;
-                try equal(0, try count(&db, "SELECT count(*) FROM session_child WHERE child_seq=1 AND since IS NOT NULL", .{}));
+                try equal(0, try count(&db, "SELECT count(*) FROM session_child WHERE child_birth=1 AND since IS NOT NULL", .{}));
                 try equal(0, try count(&db, "SELECT count(*) FROM session WHERE birth_id<>2 AND obligation_since IS NOT NULL", .{}));
                 const wanted: []const u8 = if (forwarded) "event" else "ending";
                 try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind=?1", .{wanted}));

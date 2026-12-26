@@ -230,7 +230,7 @@ const State = struct {
         const key = &req.key;
         const success = self.reply.?.outcome == .created;
         if ((success and req.task_content_id != null) != (self.reply.?.admission != null)) return error.CorruptStore;
-        if (!self.parent_gone) self.edge.checkBirth(r, .{ .session = key.sender.ref, .parent_seq = key.sender.seq, .child = try .from(key.child()), .child_seq = key.target.seq });
+        if (!self.parent_gone) self.edge.checkBirth(r, .{ .session = key.sender.ref, .parent_birth = key.sender.seq, .child = try .from(key.child()), .child_birth = key.target.seq });
         if (req.action) |*action| {
             r.read(actions.claimed_action, .{ .action_id = action.action_id, .sender = &key.sender.ref, .birth = key.sender.seq, .outbox_id = key.outbox_id, .name_digest = content_string.digest("start_agent") }, &self.claim);
             r.read(turn.stopped_turn, .{ .turn_id = action.turn_id, .resolving_action_id = action.action_id }, &self.stopped);

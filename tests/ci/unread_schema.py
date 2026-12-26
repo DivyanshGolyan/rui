@@ -13,7 +13,6 @@ ALLOWED = {
     'index session_revision_refused_operation': STRICT,
     'store.epoch': 'the MySQL writer fence reads it in raw SQL, src/store/engine/mysql_open.zig and Mysql.zig',
     'store_lane.commit_seq': 'MySQL settles a lost COMMIT from it in raw SQL, src/store/engine/mysql_open.zig',
-    'turn.imported': 'its own update marks an unmarked turn once, src/store/domain/history_import.zig',
     'content.head': PAYLOAD,
     'table content_chunk': PAYLOAD,
 }

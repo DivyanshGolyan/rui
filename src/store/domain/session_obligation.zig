@@ -19,7 +19,7 @@ pub fn backgroundSql(comptime session: []const u8) []const u8 {
 }
 
 pub fn hasChildrenSql() []const u8 {
-    return "EXISTS(SELECT 1 FROM session_child c WHERE c.sender_ref=s.session_ref AND c.sender_seq=s.birth_id AND c.retired=0)";
+    return "EXISTS(SELECT 1 FROM session_child c WHERE c.sender_ref=s.session_ref AND c.sender_birth=s.birth_id AND c.retired=0)";
 }
 
 pub fn treeSql() []const u8 {
@@ -28,7 +28,7 @@ pub fn treeSql() []const u8 {
 }
 
 fn registeredSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
-    return "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=" ++ session ++ " AND c.sender_seq=" ++ birth ++
+    return "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=" ++ session ++ " AND c.sender_birth=" ++ birth ++
         " AND c.retired=0 AND c.since IS NOT NULL ORDER BY c.since LIMIT 1)";
 }
 
@@ -153,7 +153,7 @@ pub const ReconcileSet = struct {
         session_ref: Ref,
         workspace_key: rsql.Positive,
         birth_id: u64,
-        parent_seq: ?u64,
+        parent_birth: ?u64,
         parent_ref: ?Ref,
         saved: ?rsql.Positive,
         open_turn: ?rsql.Positive,
@@ -164,7 +164,7 @@ pub const ReconcileSet = struct {
 
     const mail_facts = rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_seq" ++ localColumns("session_ref=s.session_ref AND ") ++
+        .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_birth" ++ localColumns("session_ref=s.session_ref AND ") ++
             registeredSql("s.session_ref", "s.birth_id") ++ " AS child," ++ heldSql("s.session_ref", "s.birth_id") ++ " AS held " ++
             "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
         .Args = Keys,
@@ -201,7 +201,7 @@ pub const ReconcileSet = struct {
             const parent = found.parent_ref orelse continue;
             const address = try @import("mail.zig").Posts.issue(writer, .{
                 .from = .{ .ref = place.*, .id = found.birth_id },
-                .to = .{ .ref = parent.bytes, .id = found.parent_seq orelse return error.CorruptStore },
+                .to = .{ .ref = parent.bytes, .id = found.parent_birth orelse return error.CorruptStore },
             });
             state.posts.append(address, .owed, .{ .small = if (update.since) |time| .{ .number = time } else .clear }) catch return error.CorruptStore;
         }
@@ -215,7 +215,7 @@ pub const ReconcileSet = struct {
 pub const Oracle = if (@import("builtin").is_test) struct {
     const projection_sql = "WITH RECURSIVE obligation_walk(root_ref,session_ref,birth) AS (" ++
         "SELECT session_ref,session_ref,birth_id FROM session WHERE session_ref" ++ in_level ++ " UNION " ++
-        "SELECT w.root_ref,c.session_ref,c.birth_id FROM obligation_walk w JOIN session c ON c.parent_ref=w.session_ref AND c.parent_seq=w.birth)," ++
+        "SELECT w.root_ref,c.session_ref,c.birth_id FROM obligation_walk w JOIN session c ON c.parent_ref=w.session_ref AND c.parent_birth=w.birth)," ++
         "seeds(session_ref,since) AS (" ++
         "SELECT t.session_ref,m.admitted_at FROM turn t JOIN admission m ON m.admission_id=t.first_admission_id WHERE t.outcome_at=0 UNION ALL " ++
         "SELECT m.session_ref,m.admitted_at FROM admission m WHERE m.turn_id IS NULL AND NOT EXISTS(" ++

@@ -114,12 +114,12 @@ const mail_value = @import("../mail_value.zig");
 const rsql = @import("../rsql.zig");
 
 const EdgeChanges = struct {
-    const Item = struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64, retire: u64, since: ?u64 };
+    const Item = struct { session: Id, parent_birth: u64, child: Ref, child_birth: u64, retire: u64, since: ?u64 };
     const matching = rsql.Read(.{
-        .sql = "SELECT r.session AS owner,r.parent_seq,r.child,r.child_seq,r.retire,r.since FROM @rows(?1) r JOIN session_child ON " ++ child_domain.edge_key ++
+        .sql = "SELECT r.session AS owner,r.parent_birth,r.child,r.child_birth,r.retire,r.since FROM @rows(?1) r JOIN session_child ON " ++ child_domain.edge_key ++
             " WHERE r.retire=1 OR coalesce(session_child.since,0)<>coalesce(r.since,0)",
         .Args = rsql.RowList(Item),
-        .Row = struct { owner: Ref, parent_seq: u64, child: Ref, child_seq: u64, retire: u64, since: ?u64 },
+        .Row = struct { owner: Ref, parent_birth: u64, child: Ref, child_birth: u64, retire: u64, since: ?u64 },
         .cardinality = .each,
     });
     const replace = rsql.Write(.{
@@ -142,7 +142,7 @@ const EdgeChanges = struct {
             },
             else => return error.CorruptStore,
         };
-        self.keys.add(.{ .session = pair.to.ref, .parent_seq = pair.to.id, .child = .{ .bytes = pair.from.ref, .len = session_id.bytes }, .child_seq = pair.from.id, .retire = @intFromBool(kind == .reply), .since = since });
+        self.keys.add(.{ .session = pair.to.ref, .parent_birth = pair.to.id, .child = .{ .bytes = pair.from.ref, .len = session_id.bytes }, .child_birth = pair.from.id, .retire = @intFromBool(kind == .reply), .since = since });
     }
 
     fn read(self: *EdgeChanges, r: anytype) void {
@@ -151,7 +151,7 @@ const EdgeChanges = struct {
 
     pub fn visit(self: *EdgeChanges, row: *const matching.Row) bool {
         self.owners[self.changes.count] = row.owner.bytes;
-        self.changes.add(.{ .session = row.owner.bytes, .parent_seq = row.parent_seq, .child = row.child, .child_seq = row.child_seq, .retire = row.retire, .since = row.since });
+        self.changes.add(.{ .session = row.owner.bytes, .parent_birth = row.parent_birth, .child = row.child, .child_birth = row.child_birth, .retire = row.retire, .since = row.since });
         return true;
     }
 

@@ -2496,6 +2496,34 @@ fn createsTable(statement: []const u8, name: []const u8) bool {
         statement.len > prefix.len + name.len and statement[prefix.len + name.len] == '(';
 }
 
+fn withRenames(allocator: std.mem.Allocator, later: []const Migration, engine: Engine, table: []const u8, text: []u8) ![]u8 {
+    var renamed = text;
+    errdefer allocator.free(renamed);
+    for (later) |step| for (switch (engine) {
+        .sqlite => step.sqlite,
+        .mysql => step.mysql,
+    }) |statement| {
+        const prefix = "ALTER TABLE ";
+        const altered = statement[std.mem.indexOf(u8, statement, prefix) orelse continue ..];
+        if (!std.mem.startsWith(u8, altered[prefix.len..], table) or
+            altered.len <= prefix.len + table.len or altered[prefix.len + table.len] != ' ') continue;
+        var clauses = std.mem.splitSequence(u8, altered[prefix.len + table.len ..], ",");
+        while (clauses.next()) |clause| {
+            const trimmed = std.mem.trim(u8, clause, " ");
+            const rename = "RENAME COLUMN ";
+            if (!std.mem.startsWith(u8, trimmed, rename)) continue;
+            var words = std.mem.tokenizeAny(u8, trimmed[rename.len..], " '");
+            const from = words.next() orelse return error.InvalidRename;
+            if (!std.mem.eql(u8, words.next() orelse return error.InvalidRename, "TO")) return error.InvalidRename;
+            const to = words.next() orelse return error.InvalidRename;
+            const next = try std.mem.replaceOwned(u8, allocator, renamed, from, to);
+            allocator.free(renamed);
+            renamed = next;
+        }
+    };
+    return renamed;
+}
+
 fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, engine: Engine, table: []const u8, later: []const Migration) ![]u8 {
     var kept: std.ArrayList(u8) = .empty;
     errdefer kept.deinit(allocator);
@@ -2517,9 +2545,12 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
                 try kept.appendSlice(allocator, options);
             } else try kept.appendSlice(allocator, line);
             first = false;
+        } else if (std.mem.indexOf(u8, line, ", created_at ")) |tail| {
+            if (std.mem.endsWith(u8, kept.items, ",")) _ = kept.pop();
+            try kept.appendSlice(allocator, line[tail..]);
         }
     }
-    return kept.toOwnedSlice(allocator);
+    return withRenames(allocator, later, engine, table, try kept.toOwnedSlice(allocator));
 }
 
 fn modifiedAfter(allocator: std.mem.Allocator, later: []const Migration, engine: Engine, table: []const u8, line: []const u8) !?[]u8 {
@@ -2537,14 +2568,6 @@ fn modifiedAfter(allocator: std.mem.Allocator, later: []const Migration, engine:
         var clauses = std.mem.splitSequence(u8, statement[prefix.len + table.len ..], ",");
         while (clauses.next()) |clause| {
             const trimmed = std.mem.trim(u8, clause, " ");
-            const rename = "RENAME COLUMN ";
-            if (std.mem.startsWith(u8, trimmed, rename)) {
-                var names = std.mem.splitSequence(u8, trimmed[rename.len..], " TO ");
-                if (std.mem.eql(u8, names.first(), column)) {
-                    const original = definition orelse std.mem.trim(u8, line, " ,");
-                    return try std.mem.replaceOwned(u8, allocator, original, column, names.next() orelse return error.InvalidRename);
-                }
-            }
             if (!std.mem.startsWith(u8, trimmed, "MODIFY ")) continue;
             const modified = trimmed["MODIFY ".len..];
             if (std.mem.eql(u8, std.mem.sliceTo(modified, ' '), column)) definition = modified;

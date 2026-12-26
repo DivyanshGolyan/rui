@@ -32,7 +32,7 @@ const Saved = struct {
     occurrence: u64,
     edge: u8,
     observed_at: u64,
-    retry_due_ms: ?u64,
+    retry_due_at_ms: ?u64,
     payload: ?rsql.Blob(Evidence.encoded_len),
     paired: bool,
     claim_retry: bool,
@@ -50,10 +50,10 @@ const Saved = struct {
         switch (owner) {
             .model => {
                 const edge = std.enums.fromInt(facts.ModelEdge, self.edge) orelse return error.CorruptStore;
-                if (edge == .claim and self.retry_due_ms != null) return error.CorruptStore;
-                if (@import("../../retry_policy.zig").isFinal(self.occurrence) and (self.retry_due_ms != null or self.paired or edge == .claim)) return error.CorruptStore;
+                if (edge == .claim and self.retry_due_at_ms != null) return error.CorruptStore;
+                if (@import("../../retry_policy.zig").isFinal(self.occurrence) and (self.retry_due_at_ms != null or self.paired or edge == .claim)) return error.CorruptStore;
             },
-            .action => if (self.retry_due_ms != null) return error.CorruptStore,
+            .action => if (self.retry_due_at_ms != null) return error.CorruptStore,
         }
         return value;
     }
@@ -66,9 +66,9 @@ const Saved = struct {
 };
 
 const scan_limit = api.Page.capacity + 1;
-const select = "SELECT f.owner_kind,f.owner_id,f.occurrence,f.edge,f.observed_at,f.retry_due_ms," ++
+const select = "SELECT f.owner_kind,f.owner_id,f.occurrence,f.edge,f.observed_at,f.retry_due_at_ms," ++
     "CASE WHEN @octets(f.facts_v1)=64 THEN f.facts_v1 END AS payload," ++
-    "c.edge IS NOT NULL AS paired,c.retry_due_ms IS NOT NULL AS claim_retry,CASE WHEN @octets(c.facts_v1)=64 THEN c.facts_v1 END AS claim," ++
+    "c.edge IS NOT NULL AS paired,c.retry_due_at_ms IS NOT NULL AS claim_retry,CASE WHEN @octets(c.facts_v1)=64 THEN c.facts_v1 END AS claim," ++
     "CASE WHEN f.owner_kind=1 THEN o.operation_id IS NOT NULL " ++
     "ELSE EXISTS(SELECT 1 FROM action_operation a WHERE a.action_id=f.owner_id AND a.session_ref=f.session_ref) END AS present," ++
     facts.rejection_sql ++ " " ++
@@ -98,7 +98,7 @@ fn append(out: *api.Page, row: *const Saved) !void {
     out.rows[out.count] = facts.withRejection(.{
         .subject = subject,
         .observed_at = row.observed_at,
-        .retry_due_ms = row.retry_due_ms,
+        .retry_due_ms = row.retry_due_at_ms,
         .evidence = row.evidence(),
         .claimed = row.paired or (model and row.edge == @backingInt(facts.ModelEdge.claim)),
         .settled = !model or row.edge == @backingInt(facts.ModelEdge.settle),

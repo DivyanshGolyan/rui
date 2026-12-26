@@ -782,13 +782,13 @@ test "settlement after reopen closes only the current call and leaves a later Tu
             try std.testing.expectError(error.StaleAttemptBinding, settleMessagesForTesting(&storage, &tmp, first.binding, 1, false, null));
             try expectOpenCall(&storage, second);
             try storage.settleModelAttemptFailure(second, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state WHERE open_call_id<>0 OR open_turn_id<>0", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state WHERE open_operation_id<>0 OR open_turn_id<>0", .{}));
             try std.testing.expect(!storage.isFenced());
         }
 
         fn expectOpenCall(storage: *Store, binding: AttemptBinding) !void {
             const matches = try store_testing.queryU64(storage, "SELECT count(*) FROM model_call o JOIN session_state s_state ON s_state.session_ref=o.session_ref " ++
-                "WHERE o.operation_id=?1 AND o.turn_id=?2 AND s_state.open_turn_id=o.turn_id AND s_state.open_call_id=o.operation_id " ++
+                "WHERE o.operation_id=?1 AND o.turn_id=?2 AND s_state.open_turn_id=o.turn_id AND s_state.open_operation_id=o.operation_id " ++
                 "AND EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL AND t.operation_id=o.operation_id)", .{ binding.operation_id, binding.turn_id });
             try std.testing.expectEqual(@as(u64, 1), matches);
         }

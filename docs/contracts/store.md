@@ -67,6 +67,10 @@ Some facts are stored although derivable, because they key an index or because t
 - An Action's `authorized` keys the admission index, which cannot see revisions or decisions; a denial is the `denied` Resolution, kept apart from `authorized` by a CHECK.
 - `model_call.auth_refresh_claimed` exists because without it no rule could allow exactly one refresh per Operation after a refreshed 401 and an intervening transient failure.
 
+`session` holds a Session's identity and the facts written by settings, organization, import and obligation changes and is the row other tables point at, `session_state` is rewritten as history is published, and `session_revision` gets one row for each settings revision, which a saved Operation names to read the settings it was admitted under.
+`session.parent_ref` and `parent_birth` repeat the edge in `session_child`, whose keys lead with the parent, so a child reads its parent from its own row.
+They also remain after the parent retires that edge.
+
 A retry allowance derives from `attempt_ordinal`, and an Operation's uncertainty from an absent Resolution with a zero `retry_due_at_ms`; neither has a column.
 Four lifecycle CHECKs are null-total, because SQLite accepts a CHECK that evaluates to NULL.
 
@@ -107,7 +111,8 @@ Four rules govern each Store format step, so a database team applies few stateme
    - otherwise a member of a versioned JSON value on the row that owns it, as `session_state.detail` is, so the next such fact needs no format step;
    - a table only when it repeats, has its own identity or outlives its owner. Never a general name and value table.
 2. Once the Host owns closed sets ([column rules](#store-format-and-upgrades)), a new enum value or command kind is a code change, not a format step.
-3. A drop or rename ships at least one release after the step that added its replacement (expand, then contract): 9 of the 46 steps before schema 97 reversed an earlier design in one breath.
+3. A drop ships at least one release after the step that added its replacement (expand, then contract): 9 of the 46 steps before schema 97 reversed an earlier design in one breath.
+   `RENAME COLUMN` adds no replacement and copies no rows, so it ships in one step.
    No check can judge this; a reader of the step history does.
    Exception: the #2369 table folds before v1 drop their old tables in the step that fills the replacement (Divyansh, 2026-12-08).
 4. On MySQL a column added to a large table is nullable with no CHECK and no foreign key.

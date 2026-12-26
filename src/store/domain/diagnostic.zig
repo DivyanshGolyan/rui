@@ -26,7 +26,7 @@ pub fn settledEvidence(payload: ?Payload, paired: bool, claim: ?Payload) ?Eviden
 const Row = @import("../../diagnostic_read.zig").Row;
 pub const Rejection = rsql.Blob(160);
 
-pub const rejection_sql = "CASE WHEN f.edge=2 AND f.retry_due_ms IS NULL AND f.occurrence=o.attempt_ordinal AND c.edge IS NULL " ++
+pub const rejection_sql = "CASE WHEN f.edge=2 AND f.retry_due_at_ms IS NULL AND f.occurrence=o.attempt_ordinal AND c.edge IS NULL " ++
     "AND o.resolution_code IN ('malformed_provider_output','unsupported_provider_output','unsupported_output_schema','contradictory_provider_output') THEN " ++
     @import("content.zig").Field.boundedBytes("o.resolution_content_id", Rejection.blob_capacity, "private=0 AND form=0") ++ " END AS rejection";
 
@@ -39,7 +39,7 @@ pub fn withRejection(row: Row, rejection: ?Rejection) Row {
 }
 
 pub const interrupted: Evidence = .{ .primary = .{ .cause = .interrupted, .effect = .possible } };
-pub const columns = "INSERT INTO failure_fact(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge,observed_at,retry_due_ms,facts_v1) ";
+pub const columns = "INSERT INTO failure_fact(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge,observed_at,retry_due_at_ms,facts_v1) ";
 
 pub const displaced = rsql.Write(.{
     .sql = columns ++ "SELECT r.session,r.created_seq,1,r.operation_id,r.attempt_ordinal,2,@now,NULL,r.payload FROM @rows(?1) r",
@@ -63,13 +63,13 @@ const record = rsql.Write(.{
         id: u64,
         occurrence: u64,
         edge: u8,
-        retry_due_ms: ?u64,
+        retry_due_at_ms: ?u64,
         facts: [Evidence.encoded_len]u8,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub fn queueModel(r: anytype, session: rsql.SessionHead, created_seq: u64, binding: AttemptBinding, edge: ModelEdge, evidence: Evidence, retry_due_ms: ?u64) void {
+pub fn queueModel(r: anytype, session: rsql.SessionHead, created_seq: u64, binding: AttemptBinding, edge: ModelEdge, evidence: Evidence, retry_due_at_ms: ?u64) void {
     r.write(record, .{
         .session = session,
         .created_seq = created_seq,
@@ -77,7 +77,7 @@ pub fn queueModel(r: anytype, session: rsql.SessionHead, created_seq: u64, bindi
         .id = binding.operation_id,
         .occurrence = binding.attempt_ordinal,
         .edge = @backingInt(edge),
-        .retry_due_ms = retry_due_ms,
+        .retry_due_at_ms = retry_due_at_ms,
         .facts = evidence.encode(),
     });
 }

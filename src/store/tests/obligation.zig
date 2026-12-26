@@ -248,7 +248,7 @@ test "every Session's saved obligation is what the recursive statement derives, 
             try expectOracleAgrees(&storage, &tree, "with work at the Session in the middle");
 
             try store_testing.exec(&storage, "DELETE FROM session_child WHERE child_ref=?1", .{middle.slice()});
-            try store_testing.exec(&storage, "UPDATE session SET parent_ref=NULL,parent_seq=NULL WHERE session_ref=?1", .{middle.slice()});
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=NULL,parent_birth=NULL WHERE session_ref=?1", .{middle.slice()});
             try refreshFrontiersForTesting(&storage, &.{ leaf.slice(), middle.slice(), root.slice() });
             try expectOracleAgrees(&storage, &tree, "after the Session in the middle left the tree");
             try std.testing.expect(!storage.isFenced());

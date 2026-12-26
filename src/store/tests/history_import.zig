@@ -535,7 +535,7 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     try store_testing.settleImportedAnswerForTesting(&storage, &tmp, answer, "import-settle-answer", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(answered.slice(), quiet.import_id, 1));
     try std.testing.expect(try store_testing.turnEndedForTesting(&storage, answer.turn_id, "completed"));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{quiet.import_id}));
-    try std.testing.expectEqual(quiet.import_id, try store_testing.queryU64(&storage, "SELECT s.import_id FROM turn t JOIN session s ON s.session_ref=t.session_ref WHERE t.turn_id=?1 AND t.imported=1", .{answer.turn_id}));
+    try std.testing.expectEqual(quiet.import_id, try store_testing.queryU64(&storage, "SELECT s.import_id FROM turn t JOIN session s ON s.session_ref=t.session_ref WHERE t.turn_id=?1", .{answer.turn_id}));
     try std.testing.expectError(error.StaleAttemptBinding, store_testing.settleImportedAnswerForTesting(&storage, &tmp, answer, "import-settle-again", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(answered.slice(), quiet.import_id, 1)));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{quiet.import_id}));
 
@@ -927,7 +927,7 @@ fn headItemsOpenOneFlooredCompaction(case: *store_testing.Case) !void {
 
     const head = (try storage.openImportedHead(s, stepAt(id, 2), empty, 2, .{})).opened;
     try std.testing.expect(head.turn_id != answer.turn_id);
-    try std.testing.expectEqual(asked, try store_testing.queryU64(&storage, "SELECT first_admission_id FROM turn WHERE turn_id=?1 AND input_cutoff=first_admission_id AND imported=1", .{head.turn_id}));
+    try std.testing.expectEqual(asked, try store_testing.queryU64(&storage, "SELECT first_admission_id FROM turn WHERE turn_id=?1 AND input_cutoff=first_admission_id", .{head.turn_id}));
     try std.testing.expectEqual(answer.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE admission_id=?1", .{asked}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND turn_id=?2", .{ s, head.turn_id }));
 
