@@ -1384,8 +1384,13 @@ const ResultAdmission = struct {
     skills: skills_domain.SavingBound = .{},
 
     fn prepare(self: *ResultAdmission, r: anytype, payload: *const Ending) void {
-        self.message = if (payload.answer) |answer| .{ .length = answer.length, .digest = answer.digest, .private = false } else .ofBytes(payload.text.slice(), false);
-        content_domain.lookup(r, &self.message);
+        if (payload.answer) |answer| {
+            self.message = .{ .length = answer.length, .digest = answer.digest, .private = false };
+            content_domain.lookupRetained(r, &self.message, payload.content_id.?);
+        } else {
+            self.message = .ofBytes(payload.text.slice(), false);
+            content_domain.lookup(r, &self.message);
+        }
     }
 
     fn admit(t: *ResultAdmission, r: anytype, payload: *const Ending, parent: *const target_session.Row, sender: []const u8, key: []const u8, captured: ?*const skills_domain.MessageCapture) !void {
