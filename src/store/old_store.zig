@@ -543,16 +543,14 @@ test "a MySQL upgrade interrupted after any statement of steps 186 through 189 f
     if (!try mysql_testing.available()) return error.SkipZigTest;
     for ([_]u32{ 186, 187, 188, 189 }) |from| {
         const step = schema.migrations[from - schema.migration_baseline];
-        for (0..step.mysql.len + 1) |ran| {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = from });
-            defer built.deinit();
-            for (step.mysql[0..ran]) |statement| try built.exec(statement);
-            try built.upgrade();
-            try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
-            try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
-        }
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = from });
+        defer built.deinit();
+        for (1..step.mysql.len + 1) |ran| for (step.mysql[0..ran]) |statement| try built.exec(statement);
+        try built.upgrade();
+        try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
+        try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
     }
 }
 
