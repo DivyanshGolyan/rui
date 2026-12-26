@@ -166,6 +166,7 @@ const Driver = struct {
         serial.lockUncancelable(storage.io);
         errdefer serial.unlock(storage.io);
         while (heldElsewhere(storage)) freed.waitUncancelable(storage.io, &serial);
+        for (storage.lanes()) |*lane| if (lane.unit != null and !(lane.acceptsClients() and lane.ownsCurrentThread())) return error.StoreFenced;
         const seats = try allocator.alloc(Seat, storage.lanes().len);
         errdefer allocator.free(seats);
         var taken: usize = 0;
