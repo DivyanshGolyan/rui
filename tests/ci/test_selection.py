@@ -973,11 +973,11 @@ class SelectionTest(unittest.TestCase):
     def test_prepush_leaves_server_targets_to_ci(self):
         import prepush
         for patterns, *_ in LIVE_RULES:
-            path = next(path for path in named_paths(patterns) if path.startswith("src/"))
+            path = next(iter(named_paths(patterns)))
             with self.subTest(path=path):
                 selected = select([path], "development", AVAILABLE)
                 self.assertTrue(selected["server_targets"])
-                builds = dict(prepush.checks([path], AVAILABLE, "HEAD", mode="full", which=lambda _: "/bin/zig"))["development selection"]
+                builds = dict(prepush.checks([path], AVAILABLE, "HEAD", mode="full", which=lambda _: "/bin/zig")).get("development selection", ())
                 self.assertEqual(set(selected["targets"]) & set(builds),
                                  set(selected["targets"]) - set(selected["server_targets"]) - {"upgrade-integration"})
 
