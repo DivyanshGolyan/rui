@@ -2170,6 +2170,50 @@ test "MCP replacement keeps disabled state, drops old transport and leaves adjac
     try std.testing.expectError(error.SavedPresence, replaceMcp(init, dir, "sample", null, .present, &failure));
 }
 
+test "Host start @FILE assigns JSON values independently of CLI shorthand" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = root[0..try tmp.dir.realPath(init.io, &root)];
+    const file = try std.fmt.allocPrint(arena.allocator(), "@{s}/value.json", .{dir});
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    var failure: start_report.Failure = .init(.settings_invalid, "");
+    for (hs.leaves) |leaf| {
+        settings.* = .{};
+        defer settings.deinit();
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const path = try concreteLeaf(scratch.allocator(), leaf.pattern);
+        errdefer std.debug.print("@FILE {s}: {s}\n", .{ path, failure.message.slice() });
+        const padded = try std.fmt.allocPrint(scratch.allocator(), " \t{s}\r\n", .{leaf.sample_json});
+        try tmp.dir.writeFile(init.io, .{ .sub_path = "value.json", .data = padded });
+        try input(init, settings, path, file, &failure);
+        const shown = try complete(scratch.allocator(), settings, &failure);
+        try expectJsonEqual(try parse(scratch.allocator(), leaf.sample_json, &failure), lookup(shown, path).?);
+    }
+
+    settings.* = .{};
+    defer settings.deinit();
+    const command = "tools.mcp.child.stdio.command";
+    try input(init, settings, command, "123", &failure);
+    try std.testing.expectEqualStrings("123", settings.tools.mcp.get("child").?.stdio.?.command.slice());
+    try tmp.dir.writeFile(init.io, .{ .sub_path = "value.json", .data = "null\n" });
+    try input(init, settings, "models.catalogUrl", "https://example.test/catalog", &failure);
+    try input(init, settings, "models.catalogUrl", file, &failure);
+    try std.testing.expect(settings.models.catalog_url == null);
+    try input(init, settings, "tools.mcp.child", file, &failure);
+    try std.testing.expect(settings.tools.mcp.get("child") == null);
+    try tmp.dir.writeFile(init.io, .{ .sub_path = "value.json", .data = "123" });
+    try std.testing.expectError(error.SettingsInvalid, input(init, settings, command, file, &failure));
+}
+
 test "Host start saved input is sparse ordered private and JSON files carry OS paths" {
     const gpa = std.testing.allocator;
     var environment: std.process.Environ.Map = .init(gpa);
