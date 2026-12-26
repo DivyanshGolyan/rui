@@ -89,25 +89,11 @@ pub const TurnOutcome = union(enum) {
         };
     }
 
-    pub fn decodeReport(outcome: TurnOutcome, saved: *const SavedReport) error{CorruptStore}!failure_report.Report {
-        const report = failure_report.Report.restore(
-            if (saved.code) |*part| part.slice() else null,
-            saved.code_cut,
-            if (saved.message) |*part| part.slice() else null,
-            saved.message_cut,
-        ) catch return error.CorruptStore;
-        if (!outcome.reports() and !report.isEmpty()) return error.CorruptStore;
-        return report;
+    pub fn decodeReport(outcome: TurnOutcome, saved: ?[]const u8) error{CorruptStore}!failure_report.Report {
+        const text = saved orelse return .empty;
+        if (!outcome.reports()) return error.CorruptStore;
+        return failure_report.json.decode(text) orelse error.CorruptStore;
     }
-};
-
-pub const report_columns = "t.outcome_report_code,t.outcome_report_message,t.outcome_report_code_cut,t.outcome_report_message_cut";
-
-pub const SavedReport = struct {
-    code: ?Bounded(failure_report.max_part_bytes),
-    message: ?Bounded(failure_report.max_stored_bytes),
-    code_cut: bool,
-    message_cut: bool,
 };
 
 pub const stopped_turn = rsql.Read(.{
@@ -125,7 +111,7 @@ pub const stopped_turn = rsql.Read(.{
 fn CloseTurn(comptime otherwise: anyerror) type {
     return rsql.Write(.{
         .sql = "UPDATE turn SET outcome_code=?2,outcome_content_id=?3,outcome_position=?4,outcome_at=@now," ++
-            "outcome_report_code=?6,outcome_report_message=?7,outcome_report_code_cut=?8,outcome_report_message_cut=?9 " ++
+            "outcome_report=?6 " ++
             "WHERE turn_id=?1 AND session_ref=@session(?5) AND outcome_code IS NULL",
         .Args = struct {
             turn_id: u64,
@@ -133,23 +119,20 @@ fn CloseTurn(comptime otherwise: anyerror) type {
             content_id: ?u64,
             position: u64,
             session: rsql.SessionHead,
-            report_code: ?[]const u8,
-            report_message: ?[]const u8,
-            report_code_cut: bool,
-            report_message_cut: bool,
+            report: ?[]const u8,
         },
         .expect = .{ .exact = .{ .rows = 1, .otherwise = otherwise } },
     });
 }
 
 pub fn queueClose(a: anytype, positions: *store_access.Positions, turn_id: u64, outcome: TurnOutcome) !void {
-    return queueCloseOr(a, positions, turn_id, outcome, &failure_report.Report.empty, error.CorruptStore);
+    return queueCloseOr(a, positions, turn_id, outcome, null, error.CorruptStore);
 }
 
-pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64, outcome: TurnOutcome, report: *const failure_report.Report, comptime otherwise: anyerror) !void {
+pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64, outcome: TurnOutcome, report: ?[]const u8, comptime otherwise: anyerror) !void {
     const content_id = outcome.content();
     std.debug.assert(std.meta.activeTag(TurnOutcome.decode(outcome.code(), content_id) catch unreachable) == std.meta.activeTag(outcome));
-    std.debug.assert(outcome.reports() or report.isEmpty());
+    std.debug.assert(outcome.reports() or report == null);
     const position = try positions.take(1);
     a.write(CloseTurn(otherwise), .{
         .turn_id = turn_id,
@@ -157,10 +140,7 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
         .content_id = if (content_id) |id| @intCast(id) else null,
         .position = position,
         .session = positions.head,
-        .report_code = if (report.code.text.len == 0) null else report.code.text.slice(),
-        .report_message = if (report.message.text.len == 0) null else report.message.text.slice(),
-        .report_code_cut = report.code.cut,
-        .report_message_cut = report.message.cut,
+        .report = report,
     });
     try positions.closed(turn_id);
 }

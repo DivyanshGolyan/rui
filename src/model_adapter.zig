@@ -2447,7 +2447,6 @@ fn settleComposedForTesting(
         .answer_length = 0,
         .answer_digest = protocol.contentDigest(""),
         .ending = .whole,
-        .response_id = .{},
         .model_evidence = .{ .len = 7, .bytes = .{1} ++ @as([774]u8, @splat(0)) },
         .request_id = .{},
     }, .{});
@@ -3781,7 +3780,6 @@ fn settleItemsForTesting(setup: *PreparationTestSetup, binding: store.AttemptBin
         .answer_length = 0,
         .answer_digest = protocol.contentDigest(""),
         .ending = .whole,
-        .response_id = .{},
         .model_evidence = .{ .len = 7, .bytes = .{1} ++ @as([774]u8, @splat(0)) },
         .request_id = .{},
     }, .{});
@@ -4611,7 +4609,6 @@ test "compaction preparation appends request only trigger and replays asymmetric
         .answer_length = result.answer_length,
         .answer_digest = result.answer_digest,
         .ending = result.ending,
-        .response_id = result.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = .{},
     }, .{});
@@ -6711,7 +6708,6 @@ test "historical accepted assistant output a database team deleted or moved read
                 .answer_length = validated.answer_length,
                 .answer_digest = validated.answer_digest,
                 .ending = validated.ending,
-                .response_id = validated.evidence.response_id,
                 .model_evidence = testing_absent_model_evidence,
                 .request_id = .{},
             }, .{});

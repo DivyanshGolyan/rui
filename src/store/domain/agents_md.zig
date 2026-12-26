@@ -157,8 +157,8 @@ pub const next_sequence_sql = "coalesce((SELECT max(c.sequence) FROM context_cap
 
 const insert_capture = rsql.Write(.{
     .loop_debt = true,
-    .sql = "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id,recorded_at) " ++
-        "SELECT s.session_ref," ++ next_sequence_sql ++ ",'agents_md',?2,?3,?4,@now FROM session s WHERE s.session_ref=@session(?1)",
+    .sql = "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id) " ++
+        "SELECT s.session_ref," ++ next_sequence_sql ++ ",'agents_md',?2,?3,?4 FROM session s WHERE s.session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, directory: []const u8, directory_digest: [32]u8, content_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

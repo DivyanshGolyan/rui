@@ -4836,7 +4836,6 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *Provi
         .answer_length = validated.answer_length,
         .answer_digest = validated.answer_digest,
         .ending = validated.ending,
-        .response_id = validated.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = answered.request_id,
     };
@@ -6427,7 +6426,7 @@ test "forced refresh captures retire before custody publication across Store cla
             if (kind == .changed) {
                 try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms!=0 AND last_failure_code='provider_http_401'", .{binding.operation_id}));
             } else {
-                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call m JOIN turn t ON t.turn_id=m.turn_id WHERE m.operation_id=?1 AND m.request_id='refused-request' AND t.outcome_report_code='invalid_api_key' AND @octets(t.outcome_report_message)=?2 AND t.outcome_report_message_cut=1", .{ binding.operation_id, @as(u64, failure_report.max_part_bytes) }));
+                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call m JOIN turn t ON t.turn_id=m.turn_id WHERE m.operation_id=?1 AND m.request_id='refused-request' AND t.outcome_report=?2", .{ binding.operation_id, "{\"v\":1,\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes]u8, @splat('x')) ++ "\",\"message_cut\":true}" }));
             }
             if (kind == .accepted or kind == .issuer_unavailable) try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{ .primary = provider_facts.answered(401), .capture = .disabled, .renewal = renewal, .dropped = 1 });
         } else {
@@ -7408,7 +7407,7 @@ test "one admission queues every ready chat without a request start, and a free 
     const workspace = fixture.work.value;
     const preparation = &workspace.lane0.model_preparation;
 
-    try admitLive(run, workspace, .message);
+    try admitLive(run, workspace, lane_zero, .message);
     var queued: usize = 0;
     var walk = run.slots.each(.model_preparing);
     while (walk.next()) |slot| if (slot.model_preparing.queued) {
@@ -8659,7 +8658,7 @@ test "MCP list freshness follows new turns and fences only on Store failure" {
             const run = &host.run;
             const workspace = host.work.value;
             const preparation = &workspace.lane0.model_preparation;
-            try admitLive(run, workspace, kind);
+            try admitLive(run, workspace, lane_zero, kind);
             const slot = oldestLaneModel(run, lane_zero) orelse return error.ExpectedModel;
             const binding = slot.model_preparing.binding;
             if (!slot.model_preparing.queued) preparation.cancel();
@@ -8767,12 +8766,46 @@ test "MCP list freshness follows new turns and fences only on Store failure" {
     Dispatch.ms += std.time.ms_per_min;
     const other = try testing.configureTestSession(storage, "ttl-other");
     try testing.submitTestMessage(storage, &host.tmp, "other", "other", other.slice(), "open");
-    try admitLive(run, host.work.value, .message);
+    try admitLive(run, host.work.value, lane_zero, .message);
     testing.failCommits(storage, true);
     defer testing.failCommits(storage, false);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), run, Dispatch.finished);
     try std.testing.expectEqual(5, server.script.requests.load(.acquire));
     try std.testing.expect(!run.shared.lifecycle.launchAllowed());
+}
+
+test "a turn opened on a second lane asks for a fresh MCP list" {
+    const io = std.testing.io;
+    const testing = store_module.testing;
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const host = mapped.value;
+    try host.initForBurst(true);
+    defer host.deinit();
+    const run = &host.run;
+    const storage = &host.storage;
+    var client: @import("mcp/Transport.zig") = undefined;
+    try client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+    var servers = [_]server_mcp_settings.Server{try .testingHttp(&client, "docs", "http://127.0.0.1:1/mcp", "secret", server_mcp_settings.default_timeout_ms)};
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
+    defer owner.deinit();
+    const slot = &owner.rows[0].slot;
+    slot.begin(0);
+    slot.end(.{ .listed = .{ .stale_at_ms = 0 } }, 0);
+    var served: providers.Providers = .{};
+    try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .none });
+    run.settings.providers = &served;
+    host.execution.relist = &owner;
+    run.lane_count = @intCast(storage.lanes().len);
+    run.scratch_budget = host.budget();
+    run.history_memos = try .reserve(run.slots.capacity(), host.path());
+    defer run.history_memos.deinit(io);
+    const session = try testing.configureTestSessionHomedOn(storage, 1, run.lane_count, "second-lane");
+    try testing.submitTestMessage(storage, &host.tmp, "input", "input", session.slice(), "work");
+    try std.testing.expectEqual(null, slot.wakeAt());
+    try admitLive(run, host.work.value, 1, .message);
+    try std.testing.expectEqual(0, slot.wakeAt());
 }
 
 test "a model reload settles in the pass that asks, and a find_tools search finds the tool once its list lands" {
@@ -9444,8 +9477,8 @@ fn runCoreCall(run: *Run) !void {
     }
 }
 
-fn admitLive(run: *Run, workspace: *Workspace, kind: execution_turn.Kind) !void {
-    var home: Home = .{ .link = .{ .unit = .{ .lane = run.shared.store.bind() } }, .scratch = &workspace.lane0 };
+fn admitLive(run: *Run, workspace: *Workspace, lane: u8, kind: execution_turn.Kind) !void {
+    var home: Home = .{ .link = .{ .unit = .{ .lane = &run.shared.store.lanes()[lane] } }, .scratch = &workspace.lane0 };
     const unit = &home.link.unit;
     unit.attach(run.shared.lifecycle.dispatchSender());
     defer {
@@ -9455,7 +9488,7 @@ fn admitLive(run: *Run, workspace: *Workspace, kind: execution_turn.Kind) !void 
     try LaunchHost.recoverAndSurvey(unit);
     var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = null, .hosted = undefined, .measurement = undefined, .attempts = undefined };
     const preparation = if (kind == .tool_continuation) &home.continuations else &home.messages;
-    while (oldestLaneModel(run, lane_zero) == null) {
+    while (oldestLaneModel(run, lane) == null) {
         if (!unit.lane.current()) try LaunchHost.survey(unit);
         try std.testing.expect(if (preparation.next() == .idle) try home.startAdmission(&native, kind, null) else try unit.submit(.{ .prepare = preparation }));
         try LaunchHost.finish(unit);

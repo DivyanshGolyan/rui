@@ -416,19 +416,15 @@ pub const WorkBound = struct {
 pub const ReadWork = struct {
     storage: *Store = undefined,
     engine: Engine = undefined,
+    write_runs: u64 = 1,
     before: u64 = 0,
-    reconnects: u64 = 0,
     steps: u64 = 0,
 
     pub fn begin(self: *ReadWork, case: *const Case, storage: *Store) !void {
-        self.* = .{ .storage = storage, .engine = case.engine };
+        self.* = .{ .storage = storage, .engine = case.engine, .write_runs = if (case.rerun) 2 else 1 };
         switch (self.engine) {
             .sqlite => sqlite.c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, self),
-            .mysql => {
-                self.reconnects = engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects;
-                try mysql_testing.ActivityTables.warmMetadata(storage);
-                self.before = try mysql_testing.handlerReads(storage);
-            },
+            .mysql => self.before = try mysql_testing.ActivityTables.reads(storage),
         }
     }
 
@@ -438,12 +434,13 @@ pub const ReadWork = struct {
                 self.cancel();
                 break :blk self.steps;
             },
-            .mysql => blk: {
-                const reads = try mysql_testing.handlerReads(self.storage);
-                if (self.reconnects != engineOf(self.storage.testingLane()).mysql.state.testing_shape.reconnects) break :blk reads;
-                break :blk reads - self.before;
-            },
+            .mysql => try mysql_testing.ActivityTables.reads(self.storage) - self.before,
         };
+    }
+
+    pub fn finishWrite(self: *ReadWork) !u64 {
+        const reads = try self.finish();
+        return (reads + self.write_runs - 1) / self.write_runs;
     }
 
     pub fn cancel(self: *ReadWork) void {
@@ -778,8 +775,8 @@ const item_entry_sync = [_][:0]const u8{
     "UPDATE conversation_entry SET " ++ item_entry_set ++ " WHERE entry_kind IN (3,6) AND EXISTS(SELECT 1 FROM model_output_item i WHERE " ++ item_entry_match ++ ")",
     "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
         "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count,call_name_content_id,call_id_content_id,call_arguments_content_id) " ++
-        "SELECT i.session_ref,NULL,i.session_position,6,o.turn_id,i.operation_id,i.item_ordinal,i.message_content_id,1,i.item_kind,i.phase,i.replay_omits_reasoning_text," ++
-        "i.attempt_ordinal,i.extras_content_id,i.part_count,i.name_content_id,i.call_id_content_id,i.arguments_content_id " ++
+        "SELECT i.session_ref,NULL,i.session_position,6,o.turn_id,i.operation_id,i.item_ordinal,i.message_content_id,1,i.item_kind,i.phase,0," ++
+        "i.attempt_ordinal,i.extras_content_id,0,i.name_content_id,i.call_id_content_id,i.arguments_content_id " ++
         "FROM model_output_item i JOIN model_call o ON o.operation_id=i.operation_id WHERE NOT EXISTS(SELECT 1 FROM conversation_entry e " ++
         "WHERE e.session_ref=i.session_ref AND e.session_position=i.session_position)",
     "DELETE FROM conversation_entry WHERE entry_kind=7 AND NOT EXISTS(SELECT 1 FROM model_call o WHERE o.operation_id=conversation_entry.source_operation_id)",
@@ -797,10 +794,9 @@ const group_unplaced = "NOT EXISTS(SELECT 1 " ++ group_calls_from ++ " AND coale
 const item_entry_match = "i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal";
 const item_entry_set = blk: {
     const pairs = [_][2][]const u8{
-        .{ "item_kind", "item_kind" },                                   .{ "item_phase", "phase" },
-        .{ "item_omits_reasoning_text", "replay_omits_reasoning_text" }, .{ "item_attempt_ordinal", "attempt_ordinal" },
-        .{ "item_extras_content_id", "extras_content_id" },              .{ "item_part_count", "part_count" },
-        .{ "call_name_content_id", "name_content_id" },                  .{ "call_id_content_id", "call_id_content_id" },
+        .{ "item_kind", "item_kind" },                            .{ "item_phase", "phase" },
+        .{ "item_attempt_ordinal", "attempt_ordinal" },           .{ "item_extras_content_id", "extras_content_id" },
+        .{ "call_name_content_id", "name_content_id" },           .{ "call_id_content_id", "call_id_content_id" },
         .{ "call_arguments_content_id", "arguments_content_id" },
     };
     var text: []const u8 = "content_id=CASE WHEN entry_kind=6 THEN (SELECT i.message_content_id FROM model_output_item i WHERE " ++ item_entry_match ++ ") ELSE content_id END";
@@ -868,8 +864,8 @@ fn rederiveHeads(storage: *Store) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try rawExec(storage, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,open_action_count,detail) " ++
-        "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,0,?1 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)", .{session_state.detail.idle_text});
+    try rawExec(storage, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,detail) " ++
+        "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,?1 FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)", .{session_state.detail.idle_text});
     const states = try tableRows(storage, arena, "session_state");
     const turns = try tableRows(storage, arena, "turn");
     const admissions = try tableRows(storage, arena, "admission");
@@ -922,20 +918,20 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
     const states = try tableRows(storage, arena, "session_state");
     const state_ref_at = columnIndex(states.names, "session_ref");
     const detail_at = columnIndex(states.names, "detail");
-    const kept_names = [_][]const u8{ "open_turn_id", "open_call_id", "open_action_count", "turn_continues", "queue_first" };
+    const kept_names = [_][]const u8{ "open_turn_id", "open_call_id", "turn_continues", "queue_first" };
     var kept_at: [kept_names.len]usize = undefined;
     for (kept_names, &kept_at) |name, *at| at.* = columnIndex(states.names, name);
     for (states.rows) |state| {
         const ref = state[state_ref_at].?;
         const head = session_state.detail.decode(state[detail_at] orelse continue) orelse continue;
         const open = session_state.openOf(head);
-        const want = [kept_names.len]?u64{ open.turn_id, open.call_id, open.action_count, @intFromBool(open.continues), open.queue_first };
+        const want = [kept_names.len]?u64{ open.turn_id, open.call_id, @intFromBool(open.continues), open.queue_first };
         const same = for (kept_at, want) |at, value| {
             const stored = if (state[at]) |text| try std.fmt.parseInt(u64, text, 10) else null;
             if (stored != value) break false;
         } else true;
         if (same) continue;
-        try rawExec(storage, "UPDATE session_state SET open_turn_id=?1,open_call_id=?2,open_action_count=?3,turn_continues=?4,queue_first=NULLIF(?5,0) WHERE session_ref=?6", .{ want[0].?, want[1].?, want[2].?, want[3].?, want[4] orelse 0, ref });
+        try rawExec(storage, "UPDATE session_state SET open_turn_id=?1,open_call_id=?2,turn_continues=?3,queue_first=NULLIF(?4,0) WHERE session_ref=?5", .{ want[0].?, want[1].?, want[2].?, want[3] orelse 0, ref });
     }
 }
 
@@ -975,6 +971,16 @@ pub fn queryU64(storage: *Store, comptime sql: [:0]const u8, args: anytype) !u64
     return sqliteQueryU64(storage.sqliteDatabase(), sql, args);
 }
 
+pub fn queryText(comptime max: usize, storage: *Store, comptime sql: [:0]const u8, args: anytype) !Bounded(max) {
+    _ = fixtureText(sql);
+    if (storage.kind() == .mysql) return mysql_testing.queryValue(Bounded(max), storage, sql, args);
+    const statement = try sqlite.prepare(storage.sqliteDatabase(), sql);
+    defer _ = sqlite.c.sqlite3_finalize(statement);
+    try bindFixtureArgs(statement, args);
+    if (sqlite.c.sqlite3_step(statement) != sqlite.c.SQLITE_ROW) return error.QueryFailed;
+    return .from(try sqlite.columnText(statement, 0));
+}
+
 pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
     const foreign_keys = try sqlite.pragmaInt(database, "PRAGMA foreign_keys");
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF");
@@ -983,8 +989,8 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
         "instructions_updated,tool_set_id,permission_mode,effort_source_revision) " ++
         "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1',s.model,s.instructions_content_id," ++
         "0,s.tool_set_id,s.permission_mode,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
-    try sqlite.exec(database, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,open_action_count,detail) " ++
-        "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,0,'{\"v\":3}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
+    try sqlite.exec(database, "INSERT INTO session_state(session_ref,next_position,open_turn_id,open_call_id,detail) " ++
+        "SELECT s.session_ref,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,'{\"v\":3}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
     try sqlite.exec(database, "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":3}' AND session_ref IN " ++
         "(SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)");
 }
@@ -2101,7 +2107,6 @@ fn settleAnswerForTesting(
         .answer_length = decoded_length,
         .answer_digest = digest.finalResult(),
         .ending = .whole,
-        .response_id = .{},
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
     };
@@ -2153,7 +2158,6 @@ pub fn settleStreamForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding
         .answer_length = result.answer_length,
         .answer_digest = result.answer_digest,
         .ending = result.ending,
-        .response_id = result.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = .{},
     }, .{});
@@ -2242,7 +2246,6 @@ fn settleSelectedItemsAndUsageForTesting(storage: *Store, tmp: *std.testing.TmpD
         .answer_length = answer.len,
         .answer_digest = protocol.contentDigest(answer),
         .ending = .whole,
-        .response_id = .{},
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
     }, .{});
