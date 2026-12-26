@@ -5370,7 +5370,7 @@ const Wheel = struct {
         _ = try root.draw(draw);
     }
 
-    fn tick(rig: *Rig) !void {
+    fn deliverTick(rig: *Rig) !void {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -5439,21 +5439,21 @@ test "Overview wheel pages both ways with the highlight still at the first chat"
         try Wheel.expectChat(rig, "m00000");
         try Wheel.scroll(rig, .wheel_down, view.max_rows);
         try Wheel.expectChat(rig, "m01023");
-        try Wheel.tick(rig);
+        try Wheel.deliverTick(rig);
         _ = try rig.settle();
         try std.testing.expectEqual(2, Seen.now.lists);
         try Wheel.scroll(rig, .wheel_down, 4);
         try Wheel.expectChat(rig, "m01031");
-        try Wheel.tick(rig);
+        try Wheel.deliverTick(rig);
         try Wheel.scroll(rig, .wheel_up, view.max_rows);
         try Wheel.expectHovered(rig, "m00506");
-        try Wheel.tick(rig);
+        try Wheel.deliverTick(rig);
         _ = try rig.settle();
         try std.testing.expectEqual(3, Seen.now.lists);
         try Wheel.expectHovered(rig, "m00506");
         try Wheel.scroll(rig, .wheel_up, view.max_rows);
         try Wheel.expectChat(rig, "m00001");
-        try Wheel.tick(rig);
+        try Wheel.deliverTick(rig);
         _ = try rig.settle();
         try std.testing.expectEqual(3, Seen.now.lists);
         try std.testing.expectEqualStrings("m00000", &rig.overview.state.selection().session);
@@ -5480,7 +5480,7 @@ test "Overview wheel retires on a tab round trip while the staged roster still c
     _ = try overview.event(.{ .clicked = .{ .target = .archived } });
     _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
     _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = version } } } });
-    try Wheel.tick(rig);
+    try Wheel.deliverTick(rig);
     _ = try rig.settle();
     try std.testing.expectEqual(1, Seen.now.lists);
     try Wheel.scroll(rig, .wheel_up, view.max_rows);
@@ -5494,7 +5494,7 @@ test "Overview wheel on an unpaged list leaves a subsequent restoration intact" 
     const state = &rig.overview.state;
     const saved: view.Snapshot = .{ .selected = .{ .session = shownRow(rig, 1) }, .top = .{ .reference = shownRow(rig, 0), .heading = false } };
     try view.restore(state, saved);
-    try Wheel.tick(rig);
+    try Wheel.deliverTick(rig);
     const kept = view.saveView(state, 0);
     try std.testing.expectEqual(saved.selected, kept.selected);
     try std.testing.expectEqual(saved.top, kept.top);
@@ -5519,7 +5519,7 @@ test "Overview wheel requests more only for the search results it showed" {
             try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{other}, .next = try .from("new-page"), .catching_up = false }));
             try Wheel.expectChat(rig, "New result");
         }
-        try Wheel.tick(rig);
+        try Wheel.deliverTick(rig);
         if (query == .same) {
             const asked = overview.takeSearchWork().?;
             try std.testing.expectEqualStrings("old-page", asked.request.next.slice());
@@ -5528,7 +5528,7 @@ test "Overview wheel requests more only for the search results it showed" {
             more.label = try .from("Second result");
             try std.testing.expect(overview.acceptSearchPage(asked, .{ .rows = &.{more}, .next = try .from("later"), .catching_up = false }));
             try Wheel.expectChat(rig, "Second result");
-            try Wheel.tick(rig);
+            try Wheel.deliverTick(rig);
         }
         try std.testing.expect(overview.takeSearchWork() == null);
     }
@@ -5552,7 +5552,7 @@ test "Overview wheel counts new results past the last drawn match when the index
         try Wheel.scroll(rig, .wheel_down, 1);
         try Wheel.expectChat(rig, "s00000");
         try std.testing.expect(overview.acceptSearchPage(second, .{ .rows = rows[1..][0..count], .next = try .from("third"), .catching_up = count == 4 }));
-        try Wheel.tick(rig);
+        try Wheel.deliverTick(rig);
         const next = overview.takeSearchWork();
         try std.testing.expectEqual(count == 4, next != null);
         if (next) |asked| try std.testing.expectEqualStrings("third", asked.request.next.slice());
@@ -5604,22 +5604,22 @@ test "Overview wheel keeps the drawn chats when a held Archived reply inserts a 
     for ([_][]const u8{ "x00039", "x00079", "x00119", "x00159", "x00199", "x00239" }) |name| {
         try Wheel.scroll(rig, .wheel_down, 40);
         try Wheel.expectChat(rig, name);
-        try Wheel.tick(rig);
+        try Wheel.deliverTick(rig);
         _ = try rig.settle();
     }
     try Wheel.scroll(rig, .wheel_up, 100);
-    try Wheel.tick(rig);
+    try Wheel.deliverTick(rig);
     try overview.dispatch(.all);
     try rig.answered();
     try Wheel.scroll(rig, .wheel_down, 1);
     try Wheel.expectChat(rig, "x00156");
-    try Wheel.tick(rig);
+    try Wheel.deliverTick(rig);
     _ = try rig.settle();
     try Wheel.expectChat(rig, "x00156");
     try std.testing.expectEqual(8, Archive.requests);
     try Wheel.scroll(rig, .wheel_up, 40);
     try Wheel.expectChat(rig, "x00113");
-    try Wheel.tick(rig);
+    try Wheel.deliverTick(rig);
     _ = try rig.settle();
     try std.testing.expectEqual(9, Archive.requests);
 }

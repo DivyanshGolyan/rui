@@ -988,6 +988,7 @@ const Startup = struct {
 };
 
 const WalkEvent = union(enum) {
+    request_band,
     start: host_link.Ticket,
     page_rejected: struct { answered: bool },
     failed,
@@ -1056,6 +1057,10 @@ const Walk = struct {
 
     fn apply(self: *Walk, event: WalkEvent) WalkEffect {
         const effect: WalkEffect = switch (event) {
+            .request_band => blk: {
+                self.from = .page;
+                break :blk .{};
+            },
             .start => |ticket| blk: {
                 std.debug.assert(self.phase == .idle);
                 self.phase = .{ .walking = .{ .since = self.from == .since, .wanted = true, .ticket = ticket } };
@@ -4194,7 +4199,7 @@ fn rosterPages(state: *State, effects: *Effects) void {
 fn requestBand(state: *State, effects: *Effects, next: Slice) void {
     state.band = next;
     state.presentation_revision +%= 1;
-    state.walk.from = .page;
+    _ = state.walked(.request_band, effects);
     state.listSoon(effects);
 }
 
@@ -8783,27 +8788,29 @@ test "SUI-130 Active roster walks commit one complete listing at a time" {
 }
 
 test "the roster walk owner decides every phase and freshness against every event" {
-    const Phase = enum { idle, walking, since_walking, discarding };
+    const Phase = enum { idle, since_idle, walking, since_walking, discarding };
     const Freshness = enum { never, fresh, stale_never, stale_listed };
-    const Happening = enum { start, rejected_page, rejected_answer, failed, answered, restart, host_changed };
+    const Happening = enum { request_band, start, rejected_page, rejected_answer, failed, answered, restart, host_changed };
     const ticket: host_link.Ticket = .{ .slot = .target0, .epoch = 7 };
     const known: Token = testToken(3);
     const good: Token = testToken(9);
     for (std.enums.values(Phase)) |phase| for (std.enums.values(Freshness)) |freshness| for (std.enums.values(Happening)) |happening| for ([_]usize{ 0, max_page_rows }) |shown| {
         const listed_before = freshness == .fresh or freshness == .stale_listed;
         const stale_before = freshness == .stale_never or freshness == .stale_listed;
-        var walk: Walk = .{ .listed = listed_before, .stale = stale_before, .from = if (phase == .since_walking) .{ .since = known } else .initial, .shown = shown };
+        const since = phase == .since_walking or phase == .since_idle;
+        var walk: Walk = .{ .listed = listed_before, .stale = stale_before, .from = if (since) .{ .since = known } else .initial, .shown = shown };
         switch (phase) {
-            .idle => {},
+            .idle, .since_idle => {},
             .walking, .since_walking => walk.phase = .{ .walking = .{ .since = phase == .since_walking, .wanted = true, .ticket = ticket } },
             .discarding => walk.phase = .{ .walking = .{ .since = false, .wanted = false, .ticket = ticket } },
         }
-        const idle = phase == .idle;
-        if (happening != .host_changed and idle != (happening == .start)) continue;
+        const idle = phase == .idle or phase == .since_idle;
+        if (happening != .host_changed and idle != (happening == .start or happening == .request_band)) continue;
         if (happening == .restart and phase != .since_walking) continue;
         errdefer std.debug.print("phase={s} freshness={s} happening={s} shown={d}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening), shown });
 
         const effect = walk.apply(switch (happening) {
+            .request_band => .request_band,
             .start => .{ .start = ticket },
             .rejected_page => .{ .page_rejected = .{ .answered = false } },
             .rejected_answer => .{ .page_rejected = .{ .answered = true } },
@@ -8820,8 +8827,9 @@ test "the roster walk owner decides every phase and freshness against every even
         var wanted = phase != .discarding;
         var stale = stale_before;
         var listed = listed_before;
-        var token: ?Token = if (phase == .since_walking) known else null;
+        var token: ?Token = if (since) known else null;
         switch (happening) {
+            .request_band => token = null,
             .start => started = .{ .since = token, .archive = .active },
             .rejected_page => {
                 wanted = false;
@@ -8857,6 +8865,7 @@ test "the roster walk owner decides every phase and freshness against every even
         if (walk.phase == .walking) try std.testing.expectEqual(wanted, walk.phase.walking.wanted);
         try std.testing.expectEqual(stale, walk.stale);
         try std.testing.expectEqual(listed, walk.listed);
+        try std.testing.expectEqual(happening == .request_band, walk.from == .page);
         try std.testing.expectEqualDeep(token, walk.token());
     };
 }
