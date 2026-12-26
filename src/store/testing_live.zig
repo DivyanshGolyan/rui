@@ -168,6 +168,16 @@ fn noCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig"
 
 pub const no_files: capture.Files = .{ .directories = noDirectories, .capture = noCapture };
 
+fn lockDriver(storage: *Store) void {
+    serial.lockUncancelable(storage.io);
+    while (heldElsewhere(storage)) freed.waitUncancelable(storage.io, &serial);
+}
+
+fn heldElsewhere(storage: *Store) bool {
+    for (storage.lanes()) |*lane| if (linkTo(lane).*) |held| if (held.owner != std.Thread.getCurrentId()) return true;
+    return false;
+}
+
 const Home = struct {
     lane: *Lane,
     loop: mail_round.MailLoop,
@@ -191,7 +201,7 @@ const Homes = struct {
     was_driving: bool,
 
     fn open(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults, rescan: bool) !?Homes {
-        serial.lockUncancelable(storage.io);
+        lockDriver(storage);
         errdefer serial.unlock(storage.io);
         for (storage.lanes()) |*lane| if (lane.unit != null and linkTo(lane).* == null) {
             serial.unlock(storage.io);
@@ -297,7 +307,7 @@ const Driver = struct {
     seats: []Seat,
 
     fn open(allocator: std.mem.Allocator, storage: *Store) !Driver {
-        serial.lockUncancelable(storage.io);
+        lockDriver(storage);
         errdefer serial.unlock(storage.io);
         const seats = try allocator.alloc(Seat, storage.lanes().len);
         errdefer allocator.free(seats);
@@ -305,10 +315,8 @@ const Driver = struct {
         errdefer for (seats[0..taken]) |*seat| leave(seat);
         for (seats, storage.lanes()) |*seat, *lane| {
             seat.unit.init(lane);
-            seat.wake = if (lane.unit == null) try DispatchWake.init() else null;
-            const noticed = lane.mail_notice.load(.acquire);
-            if (seat.wake) |*wake| seat.unit.attach(wake.sender());
-            lane.mail_notice.store(noticed, .release);
+            seat.wake = if (lane.unit == null and !storage.queue().groupedForTesting()) try DispatchWake.init() else null;
+            if (seat.wake) |*wake| lane.attachForTesting(&seat.unit, wake.sender());
             taken += 1;
         }
         return .{ .allocator = allocator, .storage = storage, .seats = seats };
@@ -319,7 +327,6 @@ const Driver = struct {
             seat.unit.stop();
             seat.unit.detach();
             wake.deinit();
-            seat.unit.lane.returnedForTesting();
         }
     }
 
