@@ -7,6 +7,7 @@ const LaneLoan = @import("Store.zig").LaneLoan;
 const DispatchWake = @import("../DispatchWake.zig");
 const action_value = @import("domain/action_value.zig");
 const action_domain = @import("domain/action.zig");
+const tool_record = @import("../tool_record.zig");
 const admission = @import("domain/model_admission.zig");
 const historical = @import("domain/historical.zig");
 const DispatchWork = admission.DispatchWork;
@@ -316,7 +317,7 @@ const Driver = struct {
         errdefer for (seats[0..taken]) |*seat| leave(seat);
         for (seats, storage.lanes()) |*seat, *lane| {
             seat.unit.init(lane);
-            seat.wake = if (lane.unit == null and !storage.queue().groupedForTesting()) try DispatchWake.init() else null;
+            seat.wake = if (lane.unit == null) try DispatchWake.init() else null;
             if (seat.wake) |*wake| lane.attachForTesting(&seat.unit, wake.sender());
             taken += 1;
         }
@@ -365,15 +366,36 @@ pub fn dispatchWork(allocator: std.mem.Allocator, storage: *Store, paused: bool,
     return work;
 }
 
-pub fn pickCore(allocator: std.mem.Allocator, lane: *Lane, capacity: action_domain.Capacity) !?action_domain.CoreWork {
-    const driver = try Driver.open(allocator, lane.host);
+pub fn nextCoreWork(allocator: std.mem.Allocator, storage: *Store, capacity: action_domain.Capacity) !?action_domain.CoreWork {
+    return nextPicked(allocator, storage, .core, capacity);
+}
+
+pub fn nextAction(allocator: std.mem.Allocator, storage: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?action_domain.ReadyAction {
+    return nextPicked(allocator, storage, runner, capacity);
+}
+
+fn nextPicked(allocator: std.mem.Allocator, storage: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?(if (runner == .core) action_domain.CoreWork else action_domain.ReadyAction) {
+    const driver = try Driver.open(allocator, storage);
     defer driver.close();
-    while (true) {
-        try driver.survey(false, capacity);
-        const left = lane.ready.leftOut().count();
-        if (try (try driver.run(lane, .{ .pick_core = capacity })).?.core_pick) |work| return work;
-        if (lane.ready.leftOut().count() == left) return null;
+    const order = storage.turnOrder(switch (runner) {
+        .core => .core,
+        .bash => .bash,
+        else => .action,
+    });
+    for (order.lanes[0..order.len]) |index| {
+        const lane = &storage.lanes()[index];
+        while (true) {
+            try driver.survey(false, capacity);
+            const left = lane.ready.leftOut().count();
+            const picked = if (runner == .core) try (try driver.run(lane, .{ .pick_core = capacity })).?.core_pick else try Store.pickAction(lane, runner, capacity);
+            if (picked) |work| {
+                storage.turnServed(lane);
+                return work;
+            }
+            if (lane.ready.leftOut().count() == left) break;
+        }
     }
+    return null;
 }
 
 pub fn coreWrite(allocator: std.mem.Allocator, lane: *Lane, faults: Faults, input: @FieldType(Unit.CoreWrite, "input")) !void {
