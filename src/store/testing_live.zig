@@ -32,7 +32,7 @@ fn attach(allocator: std.mem.Allocator, lane: *Lane) !*Driven {
     errdefer wake.deinit();
     held.* = .{ .lane = lane, .wake = wake, .owner = std.Thread.getCurrentId(), .unit = try allocator.create(Unit) };
     held.unit.init(lane);
-    lane.attachForTesting(held.unit, held.wake.sender());
+    std.debug.assert(try lane.attachForTesting(held.unit, held.wake.sender()));
     return held;
 }
 
@@ -157,7 +157,7 @@ pub fn publishActionValueFaulted(storage: *Store, handle: []const u8, key: []con
 }
 
 const Driver = struct {
-    const Seat = struct { unit: Unit, wake: ?DispatchWake };
+    const Seat = struct { unit: Unit, wake: DispatchWake, attached: bool };
 
     allocator: std.mem.Allocator,
     storage: *Store,
@@ -174,13 +174,12 @@ const Driver = struct {
         errdefer for (seats[0..taken]) |*seat| leave(seat);
         for (seats, storage.lanes()) |*seat, *lane| {
             seat.unit.init(lane);
-            seat.wake = null;
-            if (lane.unit == null) {
-                seat.wake = try DispatchWake.init();
-                lane.attachForTesting(&seat.unit, seat.wake.?.sender());
-            } else if (!(lane.ownsCurrentThread() and lane.acceptsClients() and lane.available())) return error.StoreFenced;
+            seat.wake = try DispatchWake.init();
+            errdefer seat.wake.deinit();
+            seat.attached = try lane.attachForTesting(&seat.unit, seat.wake.sender());
             taken += 1;
         }
+        driving = true;
         return .{ .allocator = allocator, .storage = storage, .seats = seats };
     }
 
@@ -190,16 +189,17 @@ const Driver = struct {
     }
 
     fn leave(seat: *Seat) void {
-        if (seat.wake) |*wake| {
+        if (seat.attached) {
             seat.unit.stop();
             seat.unit.detach();
-            wake.deinit();
         }
+        seat.wake.deinit();
     }
 
     fn close(d: Driver) void {
         for (d.seats) |*seat| leave(seat);
         d.allocator.free(d.seats);
+        driving = false;
         serial.unlock(d.storage.io);
     }
 
@@ -251,7 +251,7 @@ fn nextPicked(allocator: std.mem.Allocator, storage: *Store, comptime runner: to
         while (true) {
             try driver.survey(false, capacity);
             const left = lane.ready.leftOut().count();
-            const picked = if (runner == .core) try (try driver.run(lane, .{ .pick_core = capacity })).?.core_pick else try Store.pickAction(lane, runner, capacity);
+            const picked = if (runner == .core) try (try driver.run(lane, .{ .pick_core = capacity })).?.core_pick else try Store.nextActionHeld(lane, runner, capacity);
             if (picked) |work| {
                 storage.turnServed(lane);
                 return work;

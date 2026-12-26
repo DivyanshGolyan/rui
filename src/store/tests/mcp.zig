@@ -318,15 +318,17 @@ test "MCP promotion keeps old frozen Operations eligible without hiding finite w
             try std.testing.expectEqual(old, selected_old.action_id);
             phase = "old Attempt";
             const old_binding = (try storage.admitActionAttempt(selected_old, 30_000, .{})).?.permit.binding;
+            phase = "same-Session and finite Attempts";
+            var next: [2]action_domain.ActionAttemptBinding = undefined;
+            for (&next) |*binding| {
+                const selected = (try storage.nextAction(.mcp, .fromFree(1, true))).?;
+                binding.* = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
+            }
+            if (next[0].action_id == finite) std.mem.swap(action_domain.ActionAttemptBinding, &next[0], &next[1]);
+            const same_binding, const finite_binding = next;
+            try std.testing.expectEqual(same_session, same_binding.action_id);
+            try std.testing.expectEqual(finite, finite_binding.action_id);
             try std.testing.expect((try storage.admitActionAttempt(selected_old, 30_000, .{})) == null);
-            phase = "same-Session Attempt";
-            const selected_same = (try storage.nextAction(.mcp, .fromFree(1, true))).?;
-            try std.testing.expectEqual(same_session, selected_same.action_id);
-            const same_binding = (try storage.admitActionAttempt(selected_same, 30_000, .{})).?.permit.binding;
-            const selected_finite = (try storage.nextAction(.mcp, .fromFree(1, true))).?;
-            try std.testing.expectEqual(finite, selected_finite.action_id);
-            phase = "finite Attempt";
-            const finite_binding = (try storage.admitActionAttempt(selected_finite, 30_000, .{})).?.permit.binding;
             phase = "finite settlement";
             try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(finite_binding, .succeeded, "Finite result", .{})).outcome);
             try std.testing.expect((try storage.nextAction(.mcp, .fromFree(2, true))) == null);

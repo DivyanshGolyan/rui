@@ -2796,7 +2796,7 @@ pub const Store = struct {
         return @import("testing_live.zig").nextAction(std.testing.allocator, self, runner, capacity);
     }
 
-    pub fn pickAction(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
+    pub fn nextActionHeld(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         const entry = try enter(lane, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, switch (runner) {
@@ -4498,7 +4498,9 @@ pub const Lane = struct {
     }
 
     pub fn offer(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
-        if (@import("builtin").is_test and dispatch == .direct and !lane.host.queue().groupedForTesting() and try lane.serveForTesting(client, session)) return true;
+        if (@import("builtin").is_test and dispatch == .direct) {
+            if (lane.host.queue().groupedForTesting()) _ = yieldedForTesting(lane) else if (try lane.serveForTesting(client, session)) return true;
+        }
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         try client.wait(lane.host.io);
         return true;
@@ -4552,13 +4554,18 @@ pub const Lane = struct {
     }
 
     pub fn attach(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender) void {
+        std.debug.assert(lane.attachFree(phase, wake));
+    }
+
+    fn attachFree(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender) bool {
         const inbox = &lane.inbox;
         const queue = lane.host.queue();
         queue.hold();
         defer queue.release();
         inbox.mutex.lockUncancelable(lane.host.io);
         defer inbox.mutex.unlock(lane.host.io);
-        std.debug.assert(lane.unit == null and phase.* == .idle);
+        if (lane.unit != null) return false;
+        std.debug.assert(phase.* == .idle);
         if (lane.engine == .mysql) lane.engine.mysql.state.independent = lane.host.launchGate();
         lane.unit = phase;
         lane.ready.orderAdmissions(&inbox.recovery);
@@ -4566,13 +4573,19 @@ pub const Lane = struct {
         inbox.owner = std.Thread.getCurrentId();
         inbox.wake = wake;
         inbox.stopping = false;
+        return true;
     }
 
-    pub fn attachForTesting(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) void {
+    /// Returns false on a lane that this thread's own idle unit already serves.
+    pub fn attachForTesting(lane: *Lane, unit: anytype, wake: DispatchWake.Sender) error{StoreFenced}!bool {
         const noticed = lane.mail_notice.load(.acquire);
-        unit.attach(wake);
+        if (!lane.attachFree(&unit.phase, wake)) {
+            if (lane.ownsCurrentThread() and lane.acceptsClients() and lane.available()) return false;
+            return error.StoreFenced;
+        }
         lane.mail_notice.store(noticed, .release);
         lane.testing_driven = true;
+        return true;
     }
 
     pub fn awaitUngroupedForTesting(lane: *Lane) void {
@@ -4775,8 +4788,8 @@ pub const Lane = struct {
         return switch (request) {
             inline .message, .open_turn_message, .tool_continuation => |kind| lane.ready.oldestModels(lane.admissionGate(), @field(model_admission_domain.ModelAdmissionKind, @tagName(kind)), &one).len != 0,
             .bash => lane.ready.actionsReady(.bash) != 0,
-            .core, .action => lane.ready.coreWorkReady(),
-            .retry => true,
+            .core => lane.ready.coreWorkReady(),
+            .action, .retry => true,
         };
     }
 
@@ -6579,9 +6592,9 @@ test "L1 W2a eligible answers each request from a trusted and current lane's rea
     const lane = storage.bind();
     const session: change_ring.Id = "w2aone".*;
     const cases = [_]struct { row: ?ready_set.Readiness, want: TurnWant }{
-        .{ .row = null, .want = .{ .message = false, .bash = false, .core = false, .action = false, .retry = true } },
-        .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .message = true, .bash = false, .core = false, .action = false, .retry = true } },
-        .{ .row = turnRow(.bash), .want = .{ .message = false, .bash = true, .core = false, .action = false, .retry = true } },
+        .{ .row = null, .want = .{ .message = false, .bash = false, .core = false, .action = true, .retry = true } },
+        .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .message = true, .bash = false, .core = false, .action = true, .retry = true } },
+        .{ .row = turnRow(.bash), .want = .{ .message = false, .bash = true, .core = false, .action = true, .retry = true } },
         .{ .row = turnRow(.core), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
         .{ .row = turnRow(.local), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },
         .{ .row = turnRow(.mcp), .want = .{ .message = false, .bash = false, .core = true, .action = true, .retry = true } },

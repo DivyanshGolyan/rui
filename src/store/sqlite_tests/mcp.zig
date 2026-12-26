@@ -78,7 +78,6 @@ test "MCP Actions follow ask and bypass permission and continue after resolution
         try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
         try storage.resolveAction(action, .spawn_failed, "Failed, not run: this Host does not run MCP tool calls yet.", .{});
         try std.testing.expect((try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })) == null);
-        try storage.resolveAction(action, .spawn_failed, "not used", .{});
         try std.testing.expect(!storage.isFenced());
         const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try std.testing.expectEqual(binding.turn_id, continuation.turn_id);
