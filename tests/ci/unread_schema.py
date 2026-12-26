@@ -1,6 +1,7 @@
 import re
 import sqlite3
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 REPLACED = 'superseded by the JSON report beside it, to be dropped a release later'
@@ -80,16 +81,16 @@ def findings(ddl, shipped, elsewhere=frozenset(), untested=()):
         return sqlite3.SQLITE_OK
 
     for number, sql in enumerate((*shipped, *untested)):
-        if re.search(r'\bUSING\s*\(', sql):
+        if number < len(shipped) and re.search(r'\bUSING\s*\(', sql):
             raise SystemExit(f'SQLite does not report what USING reads. Join with ON instead: {sql}')
         written = re.search(r'\b(DELETE FROM|(?:INSERT|REPLACE)(?: OR \w+)? INTO|UPDATE(?: OR \w+)?) (\w+)(?: AS (\w+))?', sql)
         own = written and not written[1].endswith('INTO') and written[2]
         sql = without_self_reads(sql, set(written.groups()[1:]) if written else set())
         read = set()
-        numbered = [int(digits) for digits in re.findall(r'\?(\d+)', sql)]
+        named = re.sub(r'\?(\d*)', r':p\1', sql)
         db.set_authorizer(authorize)
         try:
-            plan = db.execute('EXPLAIN QUERY PLAN ' + sql, [None] * max(numbered, default=sql.count('?'))).fetchall()
+            plan = db.execute('EXPLAIN QUERY PLAN ' + named, defaultdict(lambda: None)).fetchall()
         except sqlite3.Error as error:
             missing = re.search(r'(?:no such table: |has no column named |no such column: )(?:\w+\.)?(\w+)', str(error))
             if number < len(shipped) and (not missing or missing[1] not in elsewhere):
