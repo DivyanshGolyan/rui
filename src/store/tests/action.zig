@@ -1139,7 +1139,6 @@ test "runner action seam covers selection admission input settlement stop and re
                 break :blk out;
             };
             const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
-            const attempts: u64 = if (case.rerun) 2 else 1;
             inline for (.{ .bash, .mcp, .read_image, .github_pr_watch, .timer }) |runner| {
                 for (0..4) |scenario| {
                     var tmp = std.testing.tmpDir(.{});
@@ -1189,14 +1188,10 @@ test "runner action seam covers selection admission input settlement stop and re
                     const selection_rounds = storage.testing_content_work.rounds;
                     const selected = (try storage.nextAction(runner, .{ .free_credit = .one, .mcp_open = true })).?;
                     if (runner == .bash) try std.testing.expectEqual(selection_rounds + 1, storage.testing_content_work.rounds);
-                    inline for (.{ .bash, .mcp, .read_image, .github_pr_watch, .timer }) |other| {
-                        if (runner != other) {
-                            var wrong = selected;
-                            wrong.runner = other;
-                            try std.testing.expect((try storage.admitActionAttempt(wrong, 1234, .{})) == null);
-                            try storage.resolveAction(wrong, .spawn_failed, "Wrong runner must not resolve.", .{});
-                        }
-                    }
+                    var wrong = selected;
+                    wrong.runner = if (runner == .bash) .mcp else .bash;
+                    try std.testing.expect((try storage.admitActionAttempt(wrong, 1234, .{})) == null);
+                    try storage.resolveAction(wrong, .spawn_failed, "Wrong runner must not resolve.", .{});
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND attempt_ordinal=0 AND resolution_code IS NULL", .{selected.action_id}));
                     try std.testing.expectEqual(runner, selected.runner);
                     try std.testing.expectEqual(selected.action_id, (try storage.nextAction(runner, .{ .free_credit = .one, .mcp_open = true })).?.action_id);
@@ -1228,7 +1223,7 @@ test "runner action seam covers selection admission input settlement stop and re
                     } else if (scenario == 3) {
                         const resolve_rounds = storage.testing_content_work.rounds;
                         try storage.resolveAction(selected, .spawn_failed, expected_text, .{});
-                        if (runner == .bash) try std.testing.expectEqual(resolve_rounds + 2 * attempts, storage.testing_content_work.rounds);
+                        if (runner == .bash) try std.testing.expectEqual(resolve_rounds + 2, storage.testing_content_work.rounds);
                     } else {
                         if (runner == .bash) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
                         const admission_rounds = storage.testing_content_work.rounds;

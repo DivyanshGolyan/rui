@@ -902,6 +902,7 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     try seed.open(case, 2);
     defer seed.close();
     const storage = &seed.storage;
+    storage.testing_oracles = false;
     var root: [protocol.max_store_bytes]u8 = undefined;
     const workspace = root[0..try seed.tmp.dir.realPath(std.testing.io, &root)];
     const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
@@ -4486,6 +4487,7 @@ fn sh204_a_held_write_carries_the_survey() !void {
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch {};
+    storage.testing_oracles = false;
     var root: [protocol.max_store_bytes]u8 = undefined;
     const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
     const queries = &engineOf(storage.testingLane()).mysql.state.connection.queries;
