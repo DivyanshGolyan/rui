@@ -407,6 +407,42 @@ test "measurement Store can force a smaller SQLite cache without changing produc
     );
 }
 
+test "a damaged chat neither stops the Store opening nor hides a healthy chat that sorts after a page of them" {
+    const damages = [_][]const [:0]const u8{
+        &.{"UPDATE session SET workspace_key=0 WHERE session_ref<>?1"},
+        &.{"UPDATE session_state SET effort_override='damaged' WHERE session_ref<>?1"},
+        &.{ "UPDATE session SET session_ref=session_ref||'0' WHERE session_ref<>?1", "UPDATE session_state SET session_ref=session_ref||'0' WHERE session_ref<>?1" },
+        &.{
+            "UPDATE session_state SET session_ref=(SELECT printf('!%05d',session.rowid) FROM session WHERE session.session_ref=session_state.session_ref) WHERE session_ref<>?1",
+            "UPDATE session SET session_ref=printf('!%05d',rowid) WHERE session_ref<>?1",
+        },
+    };
+    for (damages) |damage| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+        var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite3", .{root});
+        var storage: Store = undefined;
+        try opening.openTarget(&storage, std.testing.io, .{ .sqlite = path }, root, .{});
+        var healthy = try store_testing.configureTestSession(&storage, "chat-0");
+        for (1..@import("../domain/head_derivation.zig").Page.capacity + 2) |at| {
+            var key: [8]u8 = undefined;
+            const session = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(&key, "chat-{d}", .{at}));
+            if (std.mem.lessThan(u8, healthy.slice(), session.slice())) healthy = session;
+        }
+        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
+        for (damage) |sql| try store_testing.sqlite_only.withoutForeignKeys(&storage, sql, .{healthy.slice()});
+        try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE session_state SET detail=NULL", .{});
+        try storage.close();
+        try opening.openTarget(&storage, std.testing.io, .{ .sqlite = path }, root, .{ .testing_oracles = false });
+        defer storage.close() catch unreachable;
+        try store_testing.submitTestMessage(&storage, &tmp, "after-damage", "after-damage", healthy.slice(), "Still here");
+        try std.testing.expectEqualStrings(healthy.slice(), &(try storage.admitNextModelAttempt(.{})).?.permit.binding.session);
+    }
+}
+
 test "a negative id, the only one in its table, does not stop the Store opening" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -21,11 +21,9 @@ pub fn decode(comptime T: type, cells: *const [width(T)]Cell, out: *T) error{Cor
         var digits: [max_integer_bytes]u8 = undefined;
         const ref = text(cells[0], &digits);
         if (ref.len != @sizeOf(@FieldType(row_value.SessionHead, "ref"))) return error.CorruptStore;
-        out.* = .{
-            .ref = ref[0..@sizeOf(@FieldType(row_value.SessionHead, "ref"))].*,
-            .workspace_key = try positive(cells[1]),
-            .next_position = try positive(cells[2]),
-        };
+        out.ref = ref[0..@sizeOf(@FieldType(row_value.SessionHead, "ref"))].*;
+        out.workspace_key = try positive(cells[1]);
+        out.next_position = try positive(cells[2]);
         return;
     }
     return value(T, cells[0], out);

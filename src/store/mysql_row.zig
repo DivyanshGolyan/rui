@@ -136,12 +136,11 @@ fn readText(len: ?u32, source: anytype, destination: []u8) ![]const u8 {
 }
 
 fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, out: *rsql.SessionHead) !rsql.HeadsRead.Head {
-    const Ref = @FieldType(rsql.SessionHead, "ref");
-    var ref: Ref = undefined;
+    var ref: @FieldType(rsql.SessionHead, "ref") = undefined;
     if ((try readText(try nextValue(source), source, &ref)).len != ref.len) return error.CorruptStore;
-    const workspace_key = try readPositive(kinds[1], try nextValue(source), source);
-    const next_position = try readPositive(kinds[2], try nextValue(source), source);
-    out.* = .{ .ref = ref, .workspace_key = workspace_key, .next_position = next_position };
+    out.ref = ref;
+    out.workspace_key = try readPositive(kinds[1], try nextValue(source), source);
+    out.next_position = try readPositive(kinds[2], try nextValue(source), source);
     var head: rsql.HeadsRead.Head = .{ .state = try readState(kinds[3], try nextValue(source), source), .provider = undefined, .importing = undefined };
     head.provider = @as(connection.Name, undefined);
     try decodeValue(connection.Name, kinds[4], try nextValue(source), source, &head.provider.?);
@@ -400,6 +399,16 @@ test "a value that breaks its field's type is CorruptStore" {
     try expectCorrupt(Tag, text_column, &testValue("shut"));
     try expectCorrupt(Tag, text_column, &testValue("closed_for_good!"));
     try expectCorrupt(Bounded(2), text_column, &.{.{ .value = null }});
+}
+
+test "a Session head whose numbers are damaged still names its Session" {
+    const Row = struct { head: rsql.SessionHead };
+    const events = testValue("abc123") ++ testValue("0");
+    var script: Script = .{ .events = &events, .split = 1 };
+    const columns: Columns(Row) = .{ .kinds = .{ .other, .integer, .integer, .bytes, .other, .integer } };
+    var row: Row = undefined;
+    try std.testing.expectError(error.CorruptStore, decodeRow(Row, &columns, &script, &row));
+    try std.testing.expectEqualStrings("abc123", &row.head.ref);
 }
 
 test "a result of another column count is CorruptStore" {
