@@ -1,6 +1,7 @@
 import os
 import signal
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
@@ -157,13 +158,32 @@ def set_affinity(pid, cpus):
         seen |= threads
 
 
-def members(group):
-    pids = []
-    for path in Path(group).rglob('cgroup.procs'):
+@contextmanager
+def while_present(group):
+    try:
+        yield
+    except FileNotFoundError:
         try:
-            pids += map(int, path.read_text().split())
-        except OSError:
-            pass
+            group.stat()
+        except FileNotFoundError:
+            return
+        raise
+
+
+def members(group):
+    pids = set()
+    pending = [Path(group)]
+    while pending:
+        current = pending.pop()
+        with while_present(current):
+            path = current / 'cgroup.procs'
+            text = path.read_text()
+            with os.scandir(current) as entries:
+                pending.extend(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
+            try:
+                pids.update(map(int, text.split()))
+            except ValueError as error:
+                raise Refused(f'{path}: {error}') from error
     return pids
 
 
@@ -175,11 +195,27 @@ def kill(pids, sig=signal.SIGKILL):
             pass
 
 
+def systemctl(verb, unit, *options):
+    command = ['systemctl', verb, unit, *options]
+    result = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=60,
+                            env={**os.environ, 'LC_ALL': 'C'})
+    if result.returncode:
+        message = result.stderr.strip()
+        if message.endswith((f'Unit {unit} not loaded.', f'Unit {unit} not found.')):
+            return None
+        raise Refused(f'systemctl {verb} {unit} exited {result.returncode}: {message}')
+    return result.stdout
+
+
 def systemd_oom(unit):
-    shown = subprocess.run(['systemctl', 'show', unit, '-p', 'Result', '--value'], capture_output=True, text=True)
-    return shown.stdout.strip() == 'oom-kill'
-
-
-def systemd_remove(unit):
-    for verb in ('stop', 'reset-failed'):
-        subprocess.run(['systemctl', verb, unit], capture_output=True, timeout=60)
+    shown = systemctl('show', unit, '-p', 'LoadState', '-p', 'Result')
+    if shown is None:
+        return False
+    fields = dict(line.split('=', 1) for line in shown.splitlines())
+    if fields.get('LoadState') == 'not-found':
+        return False
+    if fields.get('LoadState') != 'loaded':
+        raise Refused(f"systemctl show {unit} returned LoadState={fields.get('LoadState')}")
+    if not fields.get('Result'):
+        raise Refused(f'systemctl show {unit} returned no Result')
+    return fields['Result'] == 'oom-kill'

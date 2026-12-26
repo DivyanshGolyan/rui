@@ -11,7 +11,6 @@ const model_capability = @import("../../model_capability.zig");
 const codecs = @import("../../codecs.zig");
 const outcome_code = @import("../../outcome_code.zig");
 const session_report = @import("../../session_report.zig");
-const tool_name = @import("../../tool_name.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
 const tool_defs = @import("../../tool_record.zig");
@@ -144,14 +143,17 @@ pub const recent_messages = rsql.Read(.{
 
 const call_name_columns = content_domain.Field.bytes("call_name") ++ " AS tool_name,call_name.private AS name_private";
 
+const call_offer_join = "LEFT JOIN tool_record offered ON offered.tool_record_id=(" ++
+    action_domain.offeredCallSelectSql("a", "operation", "tool.tool_record_id") ++ ") ";
+
 const background_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at," ++ call_name_columns ++ "," ++
-        action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
+        "offered.owner AS tool_owner,offered.server AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
         "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at," ++ content_domain.Field.columns("value", "latest.content_id") ++ "," ++ content_domain.Field.head("value", latest_head_bytes) ++ " AS latest_head " ++
         "FROM action_operation a @index(action_operation_open) " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id " ++
         "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
-        reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
+        reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++ call_offer_join ++
         "LEFT JOIN action_value latest ON latest.action_id=a.action_id AND latest.ordinal=(SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=a.action_id) " ++
         content_domain.Field.join("value", "latest.content_id") ++
         "WHERE a.resolved_at=0 AND a.session_ref=?1 AND a.background_position IS NOT NULL ORDER BY a.background_position",
@@ -164,7 +166,8 @@ const background_actions = rsql.Read(.{
         attempt_at: ?rsql.Positive,
         tool_name: ?Bounded(tool_defs.max_name_bytes),
         name_private: ?bool,
-        server: ?Bounded(64),
+        tool_owner: ?tool_defs.Owner,
+        server: ?Bounded(tool_defs.max_server_bytes),
         call_tool: ?reads_domain.CallTool,
         call_gone_name: ?[32]u8,
         call_rejection: ?tool_proposal.Rejection,
@@ -186,13 +189,13 @@ const background_actions = rsql.Read(.{
 pub const unresolved_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.permission_revision,a.authorized,revision.permission_mode," ++ call_name_columns ++ "," ++
         content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++ content_domain.Field.textColumns("arguments", "tool_call.arguments_content_id") ++ "," ++
-        action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ " FROM action_operation a @index(action_operation_open) " ++
+        "offered.owner AS tool_owner,offered.server AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ " FROM action_operation a @index(action_operation_open) " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id " ++
         "CROSS JOIN session_revision revision ON revision.session_ref=a.session_ref AND revision.revision=a.permission_revision " ++
         "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
         content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
-        reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
+        reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++ call_offer_join ++
         "WHERE " ++ rules.render(action_domain.unresolved("a")) ++ " AND a.session_ref=?1 ORDER BY a.action_id",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -212,7 +215,8 @@ pub const unresolved_actions = rsql.Read(.{
         arguments_length: ?u64,
         arguments_digest: ?[32]u8,
         arguments_private: ?bool,
-        server: ?Bounded(64),
+        tool_owner: ?tool_defs.Owner,
+        server: ?Bounded(tool_defs.max_server_bytes),
         call_tool: ?reads_domain.CallTool,
         call_gone_name: ?[32]u8,
         call_rejection: ?tool_proposal.Rejection,
@@ -814,9 +818,13 @@ fn reportedTool(row: anytype) ValuesError!struct { name: ?[]const u8, server: ?[
         return .{ .name = null, .server = null, .built_in = tool_defs.storedBuiltIn(&certified) };
     };
     if (row.name_private orelse return error.CorruptStore) return error.CorruptStore;
-    if (server) |name| {
-        if (!tool_name.valid(name) or !tool_name.valid(tool)) return error.CorruptStore;
-        return .{ .name = tool, .server = server, .built_in = null };
+    if (row.tool_owner) |owner| {
+        const record: tool_defs.Record = .{ .name = tool, .owner = owner, .server = server orelse return error.CorruptStore };
+        if (!record.validMetadata()) return error.CorruptStore;
+        if (tool_defs.ownerRunner(owner)) |runner| switch (runner) {
+            .app, .mcp => return .{ .name = tool, .server = if (runner == .mcp) server else null, .built_in = null },
+            else => return error.CorruptStore,
+        };
     }
     const built_in = tool_defs.storedBuiltIn(&content_string.digest(tool));
     return .{ .name = (built_in orelse return error.CorruptStore).name, .server = null, .built_in = built_in };

@@ -40,8 +40,7 @@ pub const ReachedAgentsMd = @import("store/domain/agents_md.zig").Reached;
 pub const AgentsMdCandidate = @import("store/domain/agents_md.zig").Candidate;
 pub const agentsMdDigest = @import("store/domain/agents_md.zig").directoryDigest;
 pub const InitialSkills = @import("store/domain/skills.zig").Initial;
-pub const mysql_schema = store_schema.ddlIn(.mysql, .plain);
-pub const mysqlMigrationFrom = store_schema.mysqlMigrationFrom;
+pub const mysqlSchemaExport = store_schema.mysqlSchemaExport;
 
 pub const SessionObservation = reads_domain.SessionObservation;
 pub const ActionAttemptBinding = action_domain.ActionAttemptBinding;

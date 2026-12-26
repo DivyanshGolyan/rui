@@ -110,14 +110,15 @@ test "archive reports retain pending stops and changed rows outside the full fil
     try std.testing.expect(!storage.isFenced());
 }
 
-test "archive full list filtering precedes pagination and keeps the creation ceiling" {
+test "archive full list filtering precedes pagination and leaves later creations above the first page" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     var references: [19]change_ring.Id = undefined;
-    for (&references, 0..) |*reference, index| {
+    for (0..references.len) |index| {
+        const reference = &references[references.len - 1 - index];
         var key: [40]u8 = undefined;
         const session = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "archive-page-session-{d}", .{index}));
         reference.* = session.slice()[0..protocol.session_id_bytes].*;
@@ -129,8 +130,8 @@ test "archive full list filtering precedes pagination and keeps the creation cei
     for ([_]?protocol.Bounded(protocol.max_workspace_bytes){ null, scope }) |workspace| {
         for ([_]protocol.SessionArchiveFilter{ .active, .archived, .all }) |filter| {
             const expected: []const change_ring.Id = switch (filter) {
-                .active => references[10..],
-                .archived => references[0..10],
+                .active => references[0..9],
+                .archived => references[9..],
                 .all => references[0..],
             };
             var request: protocol.ListSessions = .{ .workspace = workspace, .archive = filter };
@@ -148,17 +149,16 @@ test "archive full list filtering precedes pagination and keeps the creation cei
                 try std.testing.expect(page.next != null);
                 request = page.next.?;
                 request.archive = filter;
-                try std.testing.expectEqual(@as(u64, references.len), request.ceiling);
             }
         }
     }
     const first = try TestingListing.read(&storage, &tmp, .{});
     var continued = first.next.?;
-    try std.testing.expectEqual(@as(u64, references.len), continued.ceiling);
+    try std.testing.expectEqual(@as(u64, 12), continued.before);
     _ = try configureTestSession(&storage, "archive-page-late");
     continued.archive = .active;
     const last = try TestingListing.read(&storage, &tmp, continued);
-    try last.expectReferences(references[18..]);
+    try last.expectReferences(references[8..9]);
     try std.testing.expect(last.next == null);
     try std.testing.expect(!storage.isFenced());
 }

@@ -52,6 +52,7 @@ func TestMalformedRequestRedaction(t *testing.T) {
 }
 
 func TestAuxCalls(t *testing.T) {
+	const route = "/v1/messages?beta=true"
 	aux := []any{
 		map[string]any{"name": "count", "match": map[string]any{"path": "/v1/messages/count_tokens"}, "max_per_agent": 5},
 		map[string]any{"name": "models", "match": map[string]any{"path": "/v1/models"}, "max_per_agent": 1},
@@ -67,17 +68,17 @@ func TestAuxCalls(t *testing.T) {
 		{name: "count", method: "POST", path: "/v1/messages/count_tokens?beta=true", body: call, want: []string{`{"input_tokens":`}, status: 200},
 		{name: "models", method: "GET", path: "/v1/models", want: []string{`"data":[{`, `"id":"model-a"`}, status: 200},
 		{name: "head", method: "HEAD", path: "/", status: 200},
-		{name: "title", method: "POST", path: "/v1/messages", body: call, want: []string{`"text":"A title"`, `"model":"small"`, `"stop_reason":"end_turn"`}, status: 200},
+		{name: "title", method: "POST", path: route, body: call, want: []string{`"text":"A title"`, `"model":"small"`, `"stop_reason":"end_turn"`}, status: 200},
 		{name: "streamed title", method: "POST", path: "/v1/messages", body: `{"stream":true,` + call[1:], want: []string{"event: message_stop", `"text":"A ti"`}, status: 200},
 	}
 	dir := t.TempDir()
 	planDir := writePlan(t, dir, 2, 1, testSleep)
-	prof := writeProfile(t, dir, map[string]any{"wire": "anthropic-messages", "route": "/v1/messages", "aux": aux})
+	prof := writeProfile(t, dir, map[string]any{"wire": "anthropic-messages", "route": route, "aux": aux})
 	out := filepath.Join(dir, "out")
 	s := startSession(t, "--plan", planDir, "--harness", prof, "--out", out, "--cpus", "2")
 	listening := s.expect("listening")
 	client := trusting(t, fmt.Sprint(listening["ca_file"]))
-	base := strings.TrimSuffix(fmt.Sprint(listening["url"]), "/v1/messages")
+	base := strings.TrimSuffix(fmt.Sprint(listening["url"]), route)
 	send := func(method, path, body string) (int, string) {
 		req, err := http.NewRequest(method, base+path, strings.NewReader(body))
 		if err != nil {
@@ -108,7 +109,10 @@ func TestAuxCalls(t *testing.T) {
 	}
 	f := s.expect("failed")
 	reason := fmt.Sprint(f["reason"])
-	for _, want := range []string{"undeclared call POST", "tools 1", fmt.Sprintf("body sha256=%x", sha256.Sum256([]byte(body)))} {
+	for _, want := range []string{
+		fmt.Sprintf("undeclared call POST undeclared path sha256=%x", sha256.Sum256([]byte("/api/SECRET"))),
+		"tools 1", fmt.Sprintf("body sha256=%x", sha256.Sum256([]byte(body))),
+	} {
 		if !strings.Contains(reason, want) {
 			t.Errorf("reason %q lacks %q", reason, want)
 		}
@@ -121,7 +125,7 @@ func TestAuxCalls(t *testing.T) {
 		t.Errorf("run.json calls %d aux %d", r.Calls, r.AuxCalls)
 	}
 	rows, err := os.ReadFile(filepath.Join(out, "aux.ndjson"))
-	if err != nil || strings.Count(string(rows), "\n") != len(cases) {
+	if err != nil || strings.Count(string(rows), "\n") != len(cases) || strings.Contains(string(rows), "?beta") {
 		t.Errorf("aux.ndjson %v: %s", err, rows)
 	}
 }

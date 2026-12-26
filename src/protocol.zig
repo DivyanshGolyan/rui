@@ -869,7 +869,7 @@ pub const LeftOutJson = struct {
 pub const session_list_reply = struct {
     pub const head = .{"{\"version\":\"" ++ wire_version ++ "\",\"type\":\"session_list\",\"sessions\":["};
     const facts = .{ "],\"left_out\":", Hole{ .json = LeftOutJson }, ",\"delta\":\"", Hole{ .tag = ListDelta }, "\",\"since\":\"", Hole{ .text = SinceToken.max_bytes }, "\",\"next\":" };
-    pub const full_tail = facts ++ .{ "{\"after\":\"", Hole.decimal, "\",\"ceiling\":\"", Hole.decimal, "\"}}" };
+    pub const full_tail = facts ++ .{ "{\"before\":\"", Hole.decimal, "\"}}" };
     pub const changed_tail = facts ++ .{ "{\"through\":\"", Hole.decimal, "\",\"after_reference\":", Hole{ .string = session_id_bytes }, "}}" };
     pub const last_tail = facts ++ .{"null}"};
     pub const window_tail = .{ "],\"delta\":\"", Hole{ .tag = ListDelta }, "\",\"since\":\"", Hole{ .text = SinceToken.max_bytes }, "\",\"next\":{\"first\":", Hole.optional_id, ",\"last\":", Hole.optional_id, ",\"more_above\":", Hole.boolean, ",\"more_below\":", Hole.boolean, "}}" };
@@ -1958,7 +1958,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseListSessions(self: *Parser, out: *ListSessions, members: *Members) !void {
-            const Field = enum { workspace, archive, after, ceiling, since, through, after_reference, window, limit };
+            const Field = enum { workspace, archive, before, since, through, after_reference, window, limit };
             var seen: std.enums.EnumSet(Field) = .empty;
             var through: u64 = 0;
             var cursor: ?session_list.ArchivedCursor = null;
@@ -1974,8 +1974,7 @@ fn ParserOf(comptime Custody: type) type {
                     try self.readSmallString(&archive);
                     out.archive = std.meta.stringToEnum(SessionArchiveFilter, archive.slice()) orelse return error.InvalidArchiveFilter;
                 },
-                .after => out.after = try self.readCanonicalU64(),
-                .ceiling => out.ceiling = try self.readCanonicalU64(),
+                .before => out.before = try self.readCanonicalU64(),
                 .since => {
                     var token: Bounded(SinceToken.max_bytes) = .{};
                     try self.readSmallString(&token);
@@ -1995,7 +1994,7 @@ fn ParserOf(comptime Custody: type) type {
             };
             if (seen.contains(.window) != seen.contains(.limit)) return error.InvalidCursor;
             if (cursor) |at| out.window = .{ .cursor = at, .rows = std.math.cast(u8, rows) orelse return error.InvalidCursor };
-            try require(Field, seen, &.{ .workspace, .after, .ceiling });
+            try require(Field, seen, &.{ .workspace, .before });
             if (seen.contains(.through) or seen.contains(.after_reference)) {
                 if (!seen.contains(.through) or !seen.contains(.after_reference) or out.since == null) return error.InvalidCursor;
                 out.changed = .{ .through = through, .after_reference = reference.bytes[0..session_id_bytes].* };
@@ -2707,7 +2706,7 @@ pub const list_sessions_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":", store_hole, ",\"workspace\":", Hole{ .optional_string = max_workspace_bytes } };
     pub const archive = .{ ",\"archive\":\"", Hole{ .tag = SessionArchiveFilter }, "\"" };
     pub const archived_archive = .{",\"archive\":\"archived\""};
-    pub const cursor = .{ ",\"after\":\"", Hole.decimal, "\",\"ceiling\":\"", Hole.decimal, "\"" };
+    pub const cursor = .{ ",\"before\":\"", Hole.decimal, "\"" };
     pub const since = .{ ",\"since\":\"", Hole{ .text = SinceToken.max_bytes }, "\"" };
     pub const through = .{ ",\"through\":\"", Hole.decimal, "\"" };
     pub const after_reference = .{ ",\"after_reference\":", Hole{ .string = session_id_bytes } };
@@ -3564,9 +3563,9 @@ test "every request renders as JSON with all of its optional members and with no
         .{ inspect.head ++ inspect.since ++ inspect.tail, .{ text, text, no_text } },
         .{ inspect.head ++ inspect.profile ++ inspect.tail, .{ text, text } },
         .{ inspect.head ++ inspect.failed_response ++ inspect.tail, .{ text, text, FailedResponsePart.metadata, id, id } },
-        .{ list.all, .{ text, @as(?[]const u8, text), SessionArchiveFilter.archived, id, id, text, id, reference[0..] } },
+        .{ list.all, .{ text, @as(?[]const u8, text), SessionArchiveFilter.archived, id, text, id, reference[0..] } },
         .{ list.head ++ list.tail, .{ text, no_text } },
-        .{ list.head ++ list.archived_archive ++ list.cursor ++ list.window ++ list.tail, .{ text, no_text, id, id, text, id } },
+        .{ list.head ++ list.archived_archive ++ list.cursor ++ list.window ++ list.tail, .{ text, no_text, id, text, id } },
         .{ read_action_request.all, .{ text, text, id, id, id } },
         .{ read_action_request.head ++ read_action_request.tail, .{ text, text, id } },
         .{ read_action_arguments_request, .{ text, text, id } },
@@ -3898,9 +3897,9 @@ test "Session inspection selects a closed report profile or exact failed respons
 }
 
 test "Session listing wire distinguishes all, exact workspace, continuation, since and invalid cursor" {
-    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"after\":\"0\",\"ceiling\":\"0\"";
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"before\":\"0\"";
     const since = ",\"since\":\"abababababababababababababababab.42\"";
-    const Case = struct { json: []const u8, workspace: ?[]const u8 = null, archive: SessionArchiveFilter = .active, after: u64 = 0, ceiling: u64 = 0, since: ?u64 = null, through: ?u64 = null, failure: ?anyerror = null };
+    const Case = struct { json: []const u8, workspace: ?[]const u8 = null, archive: SessionArchiveFilter = .active, before: u64 = 0, since: ?u64 = null, through: ?u64 = null, failure: ?anyerror = null };
     const cases = [_]Case{
         .{ .json = head ++ "}" },
         .{ .json = head ++ ",\"archive\":\"active\"}" },
@@ -3909,13 +3908,12 @@ test "Session listing wire distinguishes all, exact workspace, continuation, sin
         .{ .json = head ++ ",\"archive\":\"archiving\"}", .failure = error.InvalidArchiveFilter },
         .{ .json = head ++ ",\"archive\":null}", .failure = error.InvalidJsonShape },
 
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":\"/a\\u0001b\",\"after\":\"8\",\"ceiling\":\"12\"}", .workspace = "/a\x01b", .after = 8, .ceiling = 12 },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"after\":\"0\",\"ceiling\":\"12\"}", .failure = error.InvalidCursor },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"after\":\"13\",\"ceiling\":\"12\"}", .failure = error.InvalidCursor },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":\"/a\\u0001b\",\"before\":\"12\"}", .workspace = "/a\x01b", .before = 12 },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"before\":\"9223372036854775808\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ since ++ "}", .since = 42 },
         .{ .json = head ++ since ++ ",\"through\":\"48\",\"after_reference\":\"k7m2qx\"}", .since = 42, .through = 48 },
         .{ .json = head ++ since ++ ",\"through\":\"42\",\"after_reference\":\"k7m2qx\"}", .since = 42, .through = 42 },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"after\":\"8\",\"ceiling\":\"12\"" ++ since ++ "}", .failure = error.InvalidCursor },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"before\":\"12\"" ++ since ++ "}", .failure = error.InvalidCursor },
         .{ .json = head ++ since ++ ",\"through\":\"41\",\"after_reference\":\"k7m2qx\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ since ++ ",\"through\":\"48\",\"after_reference\":\"k7m2qX\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ since ++ ",\"through\":\"48\",\"after_reference\":\"k7m2q\"}", .failure = error.InvalidCursor },
@@ -3931,8 +3929,7 @@ test "Session listing wire distinguishes all, exact workspace, continuation, sin
         }
         const request = (try parseForTest(&parser)).list_sessions;
         try std.testing.expectEqual(case.archive, request.archive);
-        try std.testing.expectEqual(case.after, request.after);
-        try std.testing.expectEqual(case.ceiling, request.ceiling);
+        try std.testing.expectEqual(case.before, request.before);
         if (case.workspace) |workspace| try std.testing.expectEqualStrings(workspace, request.workspace.?.slice()) else try std.testing.expect(request.workspace == null);
         try std.testing.expectEqual(case.since, if (request.since) |token| token.generation else null);
         if (request.since) |token| try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0xab)), &token.instance);
@@ -3942,7 +3939,7 @@ test "Session listing wire distinguishes all, exact workspace, continuation, sin
 }
 
 test "Archived window wire: the window and its row limit decode both ways, refuse other combinations, and rows and tails encode" {
-    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"archive\":\"archived\",\"after\":\"0\",\"ceiling\":\"0\"";
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"archive\":\"archived\",\"before\":\"0\"";
     const Case = struct { json: []const u8, window: ?session_list.ArchivedWindow = null, failure: ?anyerror = null };
     const cases = [_]Case{
         .{ .json = head ++ ",\"window\":\"head\",\"limit\":\"12\"}", .window = .{ .cursor = .head, .rows = 12 } },
@@ -3962,9 +3959,9 @@ test "Archived window wire: the window and its row limit decode both ways, refus
         .{ .json = head ++ ",\"window\":\"below:\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ ",\"window\":\"sideways:4\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ ",\"window\":\"above:9223372036854775808\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"archive\":\"active\",\"after\":\"0\",\"ceiling\":\"0\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":\"/a\",\"archive\":\"archived\",\"after\":\"0\",\"ceiling\":\"0\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"archive\":\"archived\",\"after\":\"8\",\"ceiling\":\"12\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"archive\":\"active\",\"before\":\"0\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":\"/a\",\"archive\":\"archived\",\"before\":\"0\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"archive\":\"archived\",\"before\":\"12\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ ",\"since\":\"abababababababababababababababab.42\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
     };
     for (cases) |case| {
@@ -3986,7 +3983,7 @@ test "Archived window wire: the window and its row limit decode both ways, refus
         out.end = 0;
         var text: [session_list.archived_cursor_text_bytes]u8 = undefined;
         try writeShape(&out, list_sessions_request.head ++ list_sessions_request.archive ++ list_sessions_request.cursor ++ list_sessions_request.window ++ list_sessions_request.tail, .{
-            "s", @as(?[]const u8, null), SessionArchiveFilter.archived, @as(u64, 0), @as(u64, 0), session_list.formatArchivedCursor(cursor, &text), @as(u64, rows),
+            "s", @as(?[]const u8, null), SessionArchiveFilter.archived, @as(u64, 0), session_list.formatArchivedCursor(cursor, &text), @as(u64, rows),
         });
         var source: MetadataSource = .{ .input = out.buffered() };
         var parser = Tested.Parser{ .source = &source };
@@ -4028,6 +4025,54 @@ test "a client command cannot take a key Rui keeps for its own commands" {
         var source: MetadataSource = .{ .input = json };
         var parser = Tested.Parser{ .source = &source };
         if (case.failure) |failure| try std.testing.expectError(failure, parseForTest(&parser)) else _ = try parseForTest(&parser);
+    }
+}
+
+test "optional setting replay binds the field even for equal content and clears" {
+    const clear = Tested.ContentField{ .state = .explicit_null };
+    const object = Tested.ContentField{ .state = .value, .length = 2, .digest = contentDigest("{}") };
+    const list = Tested.ContentField{ .state = .value, .length = 2, .digest = contentDigest("[]") };
+    const inputs = [_]Tested.Configuration{
+        .{},
+        .{ .app_tools = clear },
+        .{ .compaction_instructions = clear },
+        .{ .metadata = clear },
+        .{ .app_tools = clear, .metadata = clear },
+        .{ .app_tools = clear, .compaction_instructions = clear },
+        .{ .compaction_instructions = clear, .metadata = clear },
+        .{ .compaction_instructions = object },
+        .{ .metadata = object },
+        .{ .app_tools = list },
+        .{ .compaction_instructions = list },
+    };
+    var identities: [inputs.len]struct { configure: [32]u8, message: [32]u8, preset: [32]u8 } = undefined;
+    for (&inputs, &identities, 0..) |*input, *identity, i| {
+        var configure: Tested.ConfigureCommand = .{ .configuration = input.*, .preset = .{} };
+        try configure.preset.?.set("base");
+        const message: Tested.MessageCommand = .{ .configuration = input.* };
+        identity.* = .{ .configure = configure.semanticDigest(), .message = message.semanticDigest(), .preset = configure.presetRequestDigest() };
+        for (identities[0..i]) |prior| {
+            try std.testing.expect(!std.mem.eql(u8, &prior.configure, &identity.configure));
+            try std.testing.expect(!std.mem.eql(u8, &prior.message, &identity.message));
+            try std.testing.expect(!std.mem.eql(u8, &prior.preset, &identity.preset));
+        }
+    }
+}
+
+test "optional setting replay keeps unambiguous historical bindings" {
+    var configure: Tested.ConfigureCommand = .{};
+    configure.configuration.loaded_tools = try .of(&.{"bash"});
+    try std.testing.expectEqualStrings("8b02372a4df8752f17af4502c50ef12d2dd153cedfaba3d98d98d46a5b4911d7", &std.fmt.bytesToHex(configure.semanticDigest(), .lower));
+    const clear = Tested.ContentField{ .state = .explicit_null };
+    configure.configuration = .{ .app_tools = clear, .compaction_instructions = clear, .metadata = clear };
+    try std.testing.expectEqualStrings("8f252bccf74b92504fb9d7a5d8d02bbc5657562a3965f88ac150aca650ea1f85", &std.fmt.bytesToHex(configure.semanticDigest(), .lower));
+    inline for (.{ "app_tools", "compaction_instructions", "metadata" }) |name| {
+        var pair = configure;
+        @field(pair.configuration, name).state = .omitted;
+        try std.testing.expect(!std.mem.eql(u8, "e31c739b3f31a957bb8e3b17bf07691c405e813ef274f01b4d6d5847d26c32a9", &std.fmt.bytesToHex(pair.semanticDigest(), .lower)));
+        var single: Tested.ConfigureCommand = .{};
+        @field(single.configuration, name) = clear;
+        try std.testing.expect(!std.mem.eql(u8, "a252baeac1b69d43cc8e3064e97176e030ad643cf15e65b7ab055e5feda1b4c0", &std.fmt.bytesToHex(single.semanticDigest(), .lower)));
     }
 }
 

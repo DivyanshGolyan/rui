@@ -401,7 +401,7 @@ pub const Requests = struct {
         var text: [session_list.archived_cursor_text_bytes]u8 = undefined;
         const request = protocol.list_sessions_request;
         try body.appendShape(request.head ++ request.archived_archive ++ request.cursor ++ request.window ++ request.tail, .{
-            paths.store_identity.slice(), @as(?[]const u8, null), @as(u64, 0), @as(u64, 0), session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows),
+            paths.store_identity.slice(), @as(?[]const u8, null), @as(u64, 0), session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows),
         });
         var read = try openRead(self, &paths, "/v1/list-sessions", body.slice(), null);
         defer read.close(self.io);
@@ -2095,7 +2095,7 @@ pub fn listSessionsFiltered(
 fn appendListSessions(body: anytype, store: []const u8, workspace: ?[]const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor) !void {
     const request = protocol.list_sessions_request;
     const first = request.head ++ request.archive ++ request.cursor;
-    const listed = .{ store, workspace, archive, cursor.after, cursor.ceiling };
+    const listed = .{ store, workspace, archive, cursor.before };
     var token: [protocol.SinceToken.max_bytes]u8 = undefined;
     const since = if (cursor.since) |since| since.format(&token) else return body.appendShape(first ++ request.tail, listed);
     if (cursor.changed) |*changed|
@@ -5839,7 +5839,7 @@ test "Session list client renders each cursor's request exactly" {
     const token: protocol.SinceToken = .{ .instance = @splat(0xab), .generation = 42 };
     const cases = .{
         .{ protocol_reply.SessionListCursor{}, "" },
-        .{ protocol_reply.SessionListCursor{ .after = 8, .ceiling = 23 }, "" },
+        .{ protocol_reply.SessionListCursor{ .before = 23 }, "" },
         .{ protocol_reply.SessionListCursor{ .since = token }, ",\"since\":\"abababababababababababababababab.42\"" },
         .{ protocol_reply.SessionListCursor{ .since = token, .changed = .{ .through = 48, .after_reference = "k7m2qx".* } }, ",\"since\":\"abababababababababababababababab.42\",\"through\":\"48\",\"after_reference\":\"k7m2qx\"" },
     };
@@ -5847,7 +5847,7 @@ test "Session list client renders each cursor's request exactly" {
         var body: protocol.RequestBuffer = .{};
         try appendListSessions(&body, "/store", null, archive, case[0]);
         var expected: [512]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"/store\",\"workspace\":null,\"archive\":\"{s}\",\"after\":\"{d}\",\"ceiling\":\"{d}\"{s}}}", .{ @tagName(archive), case[0].after, case[0].ceiling, case[1] }), body.slice());
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"/store\",\"workspace\":null,\"archive\":\"{s}\",\"before\":\"{d}\"{s}}}", .{ @tagName(archive), case[0].before, case[1] }), body.slice());
     };
 }
 

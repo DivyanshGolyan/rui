@@ -324,8 +324,11 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
         account_row => if (draft) |choice| self.openConnections(choice),
         rename_row => {
             self.rename_editor = .initLocked(&self.rename_bytes, .line_refusals_release);
-            _ = self.rename_editor.append(self.read.session.label.slice());
-            self.editing = .renaming;
+            if (self.rename_editor.append(self.read.session.label.slice()) == .refused) {
+                self.note(row, " · couldn't edit name");
+            } else {
+                self.editing = .renaming;
+            }
         },
         archive_row, copy_row => {
             if (row == archive_row) {
@@ -1033,6 +1036,48 @@ test "Chat info read-only rows are skipped by arrows and never activated" {
     }
     try press(&page, &ctx, vaxis.Key.escape);
     try std.testing.expect(!ctx.consume_event);
+}
+
+test "Chat info rename never submits an empty replacement when the saved name cannot load" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    try fixture.session.label.set("\u{301}");
+    var page = fixture.page();
+    page.refresh();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    page.panel.cursor.selected = rename_row;
+    try press(&page, &ctx, vaxis.Key.enter);
+    const first = try dump(&page, arena.allocator(), 46, 12);
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expectEqual(0, fixture.save_calls);
+    try std.testing.expectEqualStrings("\u{301}", page.title());
+    try std.testing.expect(std.mem.indexOf(u8, first, "couldn't edit name") != null);
+}
+
+test "Chat info rename can edit a Unicode name, clear it or start empty" {
+    const Case = struct { saved: []const u8, clear: bool = false, expected: []const u8 };
+    for ([_]Case{
+        .{ .saved = "é", .expected = "éx" },
+        .{ .saved = "é", .clear = true, .expected = "" },
+        .{ .saved = "", .expected = "x" },
+    }) |case| {
+        var fixture: Fixture = .{};
+        fixture.init();
+        try fixture.session.label.set(case.saved);
+        var page = fixture.page();
+        page.refresh();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        page.panel.cursor.selected = rename_row;
+        try press(&page, &ctx, vaxis.Key.enter);
+        if (case.clear) try press(&page, &ctx, vaxis.Key.backspace) else try typeText(&page, &ctx, "x");
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(1, fixture.save_calls);
+        try std.testing.expectEqualStrings(case.expected, fixture.edit.?.label);
+    }
 }
 
 test "Chat info rename edits title saves label and Escape cancels only edit" {

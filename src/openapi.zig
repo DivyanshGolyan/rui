@@ -257,7 +257,7 @@ pub const routes = [_]Route{
     .{
         .path = "/v1/list-sessions",
         .kind = .list_sessions,
-        .summary = "One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; token reads start with zero `after` and `ceiling`. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `after` and `ceiling`.",
+        .summary = "One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; a full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `before`.",
         .variants = &.{
             variant(protocol.list_sessions_request.head ++ .{
                 Optional(protocol.list_sessions_request.archive),
@@ -265,9 +265,9 @@ pub const routes = [_]Route{
                 Optional(protocol.list_sessions_request.since),
                 Optional(protocol.list_sessions_request.through),
                 Optional(protocol.list_sessions_request.after_reference),
-            } ++ protocol.list_sessions_request.tail, .{ .{ 3, "0" }, .{ 4, "0" }, .{ 5, since_example }, .{ 7, "\"aaaaaa\"" } }),
+            } ++ protocol.list_sessions_request.tail, .{ .{ 3, "0" }, .{ 4, since_example }, .{ 6, "\"aaaaaa\"" } }),
             windowVariant(protocol.list_sessions_request.head ++ protocol.list_sessions_request.archived_archive ++
-                protocol.list_sessions_request.cursor ++ protocol.list_sessions_request.window ++ protocol.list_sessions_request.tail, .{ .{ 2, "0" }, .{ 3, "0" }, .{ 4, "below:12" }, .{ 5, "12" } }),
+                protocol.list_sessions_request.cursor ++ protocol.list_sessions_request.window ++ protocol.list_sessions_request.tail, .{ .{ 2, "0" }, .{ 3, "below:12" }, .{ 4, "12" } }),
         },
         .reply = deltaReply(.{
             protocol.session_list_reply.head ++ .{ListOf(protocol.SessionRow)} ++ protocol.session_list_reply.full_tail,

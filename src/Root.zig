@@ -1677,7 +1677,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
         try std.testing.expectEqual(@as(usize, if (choice == .model or pasted) 0 else text.len), fixture.overview_keys);
         try std.testing.expectEqual(choice != .none, page.hasChoice());
         try std.testing.expectEqual(row, page.panel.cursor.selected);
-        try std.testing.expect(!root.input.inPaste() and !page.model_choice.pasting);
+        try std.testing.expect(!root.input.inPaste() and !page.model_choice.inPaste());
         try std.testing.expectEqual(@as(usize, 0), fixture.saves);
         const overview_keys = fixture.overview_keys;
         const selected = if (page.panel.cursor.choice) |open| open.selected else null;

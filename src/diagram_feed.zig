@@ -155,6 +155,7 @@ pub const Request = struct {
             .now_ms = self.gantt_day_ms,
             .monospace = true,
             .readable_labels = true,
+            .mark_missing_glyphs = true,
             .colors = .{
                 .background = paper,
                 .series = diagramSeries(mode),

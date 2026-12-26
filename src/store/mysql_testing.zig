@@ -227,13 +227,37 @@ pub fn target(name: []const u8) !Target {
 fn empty(name: []const u8) !void {
     var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer text.deinit();
-    try text.writer.print("USE {s};SET foreign_key_checks=0;START TRANSACTION;", .{name});
+    try text.writer.print("USE {s};SET foreign_key_checks=0;", .{name});
+    try truncateGrown(&text.writer, name);
+    try text.writer.writeAll("START TRANSACTION;");
     for (comptime schema.objects(.mysql)) |object| {
         if (object.kind == .table) try text.writer.print("DELETE FROM {s};", .{object.name});
     }
     try text.writer.print("DELETE FROM {s}_oracle.touched_oracle;COMMIT;SET foreign_key_checks=1", .{name});
     errdefer run("ROLLBACK;SET foreign_key_checks=1") catch @panic("could not restore the MySQL fixture session");
     try run(text.written());
+}
+
+// MySQL: while it purges the last pages of an index after a DELETE, a read from that end, such as max(id), can miss committed rows.
+// MySQL: a new table's file holds six pages and one for each index. It grows with the table and shrinks only on TRUNCATE.
+fn truncateGrown(text: *std.Io.Writer, name: []const u8) !void {
+    var buffer: [512]u8 = undefined;
+    try root.query(try std.fmt.bufPrint(&buffer, "SELECT substring_index(t.NAME,'/',-1) FROM information_schema.innodb_tables t " ++
+        "JOIN information_schema.innodb_indexes i ON i.TABLE_ID=t.TABLE_ID JOIN information_schema.innodb_tablespaces s ON s.SPACE=t.SPACE " ++
+        "WHERE t.NAME LIKE '{s}/%' GROUP BY t.NAME,s.FILE_SIZE HAVING s.FILE_SIZE>(6+count(*))*@@innodb_page_size", .{name}));
+    errdefer drainAfterFailure();
+    const Row = struct { table: Bounded(64) };
+    var columns: rows.Columns(Row) = undefined;
+    while (!root.isReady()) switch (try root.next()) {
+        .columns => |n| columns = try rows.readColumns(Row, &root, n),
+        .row => {
+            var row: Row = undefined;
+            try rows.decodeRow(Row, &columns, &root, &row);
+            try text.print("TRUNCATE {s};", .{row.table.slice()});
+        },
+        .err => return error.QueryFailed,
+        else => {},
+    };
 }
 
 fn FixtureArgs(comptime T: type) type {
@@ -387,18 +411,24 @@ fn historyTableList() []const u8 {
     return text;
 }
 
-pub fn statisticsSayEmpty(storage: *Store, comptime table: []const u8) !void {
+pub const SaidStatistics = enum { empty, crowded };
+
+pub fn statisticsSay(storage: *Store, comptime table: []const u8, comptime said: SaidStatistics) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
     try run("ALTER TABLE " ++ table ++ frozen_statistics);
     try analyze("ANALYZE TABLE " ++ table);
-    var buffer: [256]u8 = undefined;
+    const table_says, const index_says = comptime switch (said) {
+        .empty => .{ "n_rows=1,clustered_index_size=1,sum_of_other_index_sizes=0", "stat_value=LEAST(stat_value,1)" },
+        .crowded => .{ "n_rows=100000,clustered_index_size=1000,sum_of_other_index_sizes=1000", "stat_value=IF(stat_name LIKE 'n_diff%',1,stat_value)" },
+    };
+    var buffer: [320]u8 = undefined;
     var changed: i64 = 0;
-    try root.query(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_table_stats SET n_rows=1,clustered_index_size=1,sum_of_other_index_sizes=0 WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try root.query(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_table_stats SET " ++ table_says ++ " WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
     try drain(&root, &changed);
     if (changed == 0) return error.StatisticsNotForged;
-    try run(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_index_stats SET stat_value=LEAST(stat_value,1) WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try run(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_index_stats SET " ++ index_says ++ " WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
     try run("FLUSH TABLE " ++ table);
 }
 
@@ -677,6 +707,35 @@ fn refusesGlobal(comptime name: []const u8, bad: []const u8, expected: anyerror)
     try probe.open(.{ .address = .{ .unix_socket = config.socket }, .user = "root", .password = config.password, .database = "mysql" }, &refusal.writer);
     defer probe.close();
     try std.testing.expectError(expected, @import("engine/mysql_open.zig").open(probe, std.testing.io, .{ .database = "mysql" }, "/mysql-refusal-probe"));
+}
+
+test "a reused database leaves no emptied pages for MySQL to purge under the next test" {
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var used: [40]u8 = undefined;
+    const name = filled: {
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{});
+        defer storage.close() catch unreachable;
+        const session = try testing.configureTestSession(&storage, "many-pages");
+        const content = try testing.queryU64(&storage, "SELECT max(content_id) FROM content", .{});
+        try testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
+            "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<1000) " ++
+            "SELECT value,?1,value+1000000,value,?2,value,1,1 FROM sequence", .{ session.slice(), content });
+        break :filled try std.fmt.bufPrint(&used, "{s}", .{database(&storage)});
+    };
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    var full: std.Io.Writer = .fixed(&.{});
+    try std.testing.expectError(error.WriteFailed, truncateGrown(&full, name));
+    for ([_]bool{ true, false }) |found| {
+        var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer text.deinit();
+        try truncateGrown(&text.writer, name);
+        try std.testing.expectEqual(found, std.mem.indexOf(u8, text.written(), "TRUNCATE admission;") != null);
+        if (found) try empty(name) else try std.testing.expectEqualStrings("", text.written());
+    }
 }
 
 test "a refused current-schema fixture copy rolls back its earlier rows and restores foreign key checking" {

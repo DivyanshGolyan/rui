@@ -104,7 +104,11 @@ Fixture scenarios are chosen by the latest user text; they are defined in `scrip
 
 ## Evidence
 
-Everything lives under `$RUN/evidence/`. `$V evidence "$RUN"` exports requests, inspects and a merged `timeline.txt`.
+`$V evidence "$RUN"` exports requests, inspections and a merged `timeline.txt` under `$RUN/evidence/`. It saves a full report in `export/` for each Session registered in `run.json`, including those added after `--no-sessions`.
+
+Check `exports_rc` in `summary.json` for report names and exit codes. Append `.json` to the name, for example `demo-inspect.json`. A name starting with `@` uses the label's UTF-8 bytes in hex to keep filenames distinct and local. Each request has an `inspect_rc` in `captures`.
+
+An empty `sessions` map requests no Session inspections. If startup leaves `run.json` without a `sessions` map, `summary.json` reports `registry_error`. A timed-out command has status `124` and may leave partial output. In either case, `evidence` continues the other exports and exits nonzero, as it does for a failed inspection.
 
 Proof standards:
 - Drive the real `session resume` path. Never use internal setters or test endpoints.
@@ -121,7 +125,11 @@ Proof standards:
 $V cleanup "$RUN"
 ```
 
-Cleanup runs `evidence` first, then stops the private tmux server and the owned processes whose start time still matches, pauses the Host, and archives the Store. It never kills by process name; that is not yet enforced. Run it after failed attempts too. Evidence under `~/.cache/verify-rui/runs/ID/` survives. `$V list` shows runs still `LIVE`.
+Run cleanup after failed attempts too. Cleanup exports evidence, stops the private tmux server and checks Host retirement. It pauses the current instance only if the Host is ready. It stops owned processes whose start times still match and archives the Store even if export fails. Evidence under `~/.cache/verify-rui/runs/ID/` survives. `$V list` shows `LIVE`, `cleaned` or `cleanup failed`.
+
+If export or teardown fails, cleanup exits nonzero and keeps scratch. Check `export`, `retirement`, `teardown` and the action details in `$RUN/cleanup.jsonl`. A Host can acknowledge a pause while it still holds the Store. If retirement is `unconfirmed`, check `$V rui "$RUN" host status --store "$(jq -r .store "$RUN/run.json")"` before retrying.
+
+Copy the original request captures out of the synthetic `home` listed in `$RUN/run.json` before running `$V cleanup "$RUN" --no-export`. This skips export and can remove scratch even when the Host has already stopped.
 
 ## Gotchas
 

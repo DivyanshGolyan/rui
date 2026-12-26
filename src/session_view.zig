@@ -268,13 +268,18 @@ pub fn UserBody(comptime Sink: type) type {
             return self.finishTarget(target);
         }
 
+        fn endsInCode(self: *const Self) bool {
+            const answer = self.markdown orelse return false;
+            return answer.renderer.destination == .viewport and answer.renderer.endsInCode();
+        }
+
         fn finishTarget(self: *Self, target: ?Collapsed) anyerror!bool {
             if (self.received != self.length) return error.ContentLengthMismatch;
             var collapsed = false;
             if (self.whole) {
                 try self.finishText();
                 if (target) |value| {
-                    try Text.writeBody(self.output(), "\n");
+                    if (!self.endsInCode()) try Text.writeBody(self.output(), "\n");
                     try writeCollapsed(self.output(), value, Mark.summary ++ more_lines.mark ++ " show less" ++ Mark.reset);
                     try self.output().feed(Mark.reset);
                     collapsed = true;
@@ -286,11 +291,13 @@ pub fn UserBody(comptime Sink: type) type {
                 if (self.length <= collapse_bytes) try self.scan(self.small[0..self.length]);
                 try self.endLine();
                 try self.finishText();
-                if (self.shown != 0) try Text.writeBody(self.output(), "\n");
+                const code = self.endsInCode();
+                if (self.shown != 0 and !code) try Text.writeBody(self.output(), "\n");
                 var count: [96]u8 = undefined;
                 const hidden = self.nonblank - self.shown;
                 var line: [more_lines.max_marker_bytes]u8 = undefined;
-                const summary = try std.fmt.bufPrint(&count, Mark.summary ++ "{s}" ++ Mark.reset, .{if (hidden == 0) more_lines.mark else more_lines.marker(&line, hidden)});
+                const label = if (code) more_lines.mark ++ " Show full code" else if (hidden == 0) more_lines.mark else more_lines.marker(&line, hidden);
+                const summary = try std.fmt.bufPrint(&count, Mark.summary ++ "{s}" ++ Mark.reset, .{label});
                 if (target) |value| {
                     try writeCollapsed(self.output(), value, summary);
                     try self.output().feed(Mark.reset);
@@ -435,6 +442,37 @@ fn repeat(comptime text: []const u8, comptime count: usize) *const [text.len * c
         const final = result;
         return &final;
     }
+}
+
+test "folded code previews offer expansion and only expanded blocks carry a copy target" {
+    const Sink = struct {
+        out: *std.Io.Writer,
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            try self.out.writeAll(bytes);
+        }
+    };
+    for ([_][]const u8{ "\n", "intro\n" }) |start| for ([_]bool{ false, true }) |whole| {
+        var storage: [256]u8 = undefined;
+        const input = try std.fmt.bufPrint(&storage, "{s}> ```zig\n> first\n>\n> second\n> third\n> ```", .{start});
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var sink: Sink = .{ .out = &output.writer };
+        var answer: Answer(*Sink) = undefined;
+        answer.init(&sink, "", false, .{ .viewport = .wcwidth });
+        var body: UserBody(*Sink) = undefined;
+        try body.init(&sink, input.len, whole);
+        body.markdown = &answer;
+        for (input) |byte| try body.feed(&.{byte});
+        _ = try body.finish();
+        var marker: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&marker);
+        try (Text.CodeHeader{ .line = if (whole) 1 else null, .language = "zig" }).write(&writer);
+        const shown = output.written();
+        try std.testing.expect(std.mem.indexOf(u8, shown, writer.buffered()) != null);
+        try std.testing.expectEqual(!whole, std.mem.indexOf(u8, shown, "Show full code") != null);
+        try std.testing.expectEqual(whole or start.len == 1, std.mem.indexOf(u8, shown, "first") != null);
+        try std.testing.expectEqual(whole, std.mem.indexOf(u8, shown, "third") != null);
+    };
 }
 
 test "shared message Markdown preserves user folds and leaves tool data literal at narrow and wide widths" {
@@ -1350,38 +1388,50 @@ test "answer table columns align in the viewport for every negotiated width and 
     };
 }
 
-test "answer adapters pass NO_COLOR through inline names tables and fenced code" {
+fn testAnswer(out: *std.Io.Writer, destination: Destination, colour: bool) !void {
     const Sink = struct {
         output: *std.Io.Writer,
         pub fn feed(self: *@This(), bytes: []const u8) !void {
             try self.output.writeAll(bytes);
         }
     };
+    var answer: Answer(Sink) = undefined;
+    answer.init(.{ .output = out }, "", colour, destination);
+    for ("`name`\n| A |\n| --- |\n| B |\n```zig\ncode\n\n```\n") |byte| try answer.feed(&.{byte});
+    try answer.finish();
+}
+
+test "answer adapters pass NO_COLOR through inline names tables and fenced code" {
     for ([_]Destination{ .terminal, .{ .viewport = .wcwidth } }) |destination| for ([_]bool{ false, true }) |colour| {
         var output = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer output.deinit();
-        var answer: Answer(Sink) = undefined;
-        answer.init(.{ .output = &output.writer }, "", colour, destination);
-        for ("`name`\n| A |\n| --- |\n| B |\n```zig\ncode\n\n```\n") |byte| try answer.feed(&.{byte});
-        try answer.finish();
-        try std.testing.expectEqual(colour, std.mem.indexOf(u8, output.written(), "\x1b[94m") != null);
-        try std.testing.expectEqual(colour, std.mem.indexOf(u8, output.written(), "\x1b[90m") != null);
-        try std.testing.expectEqual(destination == .viewport and colour, std.mem.indexOf(u8, output.written(), "\x1b[40m") != null);
-        if (!colour) try std.testing.expectEqualStrings(if (destination == .viewport)
-            comptime "name\n" ++ Text.TableMark.left.code() ++ "A" ++ Text.TableMark.row.code() ++ "B\n" ++ Text.full_width_on ++ Text.gutter ++ "code\n" ++ Text.gutter ++ "\n" ++ Text.full_width_off
-        else
-            "name\n  A\n  B\n  code\n  \n", output.written());
-        if (destination == .terminal) {
-            try std.testing.expect(std.mem.indexOf(u8, output.written(), Text.full_width_on) == null);
-            try std.testing.expect(std.mem.indexOf(u8, output.written(), Text.full_width_off) == null);
-        } else {
-            const Viewport = @import("ConversationViewport.zig");
-            var view: Viewport.Sized(512, true) = .{};
-            try view.append(output.written());
-            try view.prepare();
-            try std.testing.expectEqualStrings(if (colour) "name\n\tA\tB\ncode\n\n" else "name\n\tA\tB\n  code\n  \n", view.text());
+        try testAnswer(&output.writer, destination, colour);
+        const bytes = output.written();
+        try std.testing.expectEqual(destination == .terminal and colour, std.mem.indexOf(u8, bytes, "\x1b[94m") != null);
+        try std.testing.expectEqual(colour, std.mem.indexOf(u8, bytes, "\x1b[90m") != null);
+        for ([_][]const u8{ Text.inline_code, Text.CodeTone.plain.code(), Text.full_width_on, Text.full_width_off }) |mark| {
+            try std.testing.expectEqual(destination == .viewport, std.mem.indexOf(u8, bytes, mark) != null);
         }
+        if (!colour and destination == .terminal) try std.testing.expectEqualStrings("name\n  A\n  B\n  code\n  \n", bytes);
     };
+}
+
+test "answer adapters keep a block's source line after a rendered table" {
+    const Viewport = @import("ConversationViewport.zig");
+    for ([_]bool{ false, true }) |colour| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        try testAnswer(&output.writer, .{ .viewport = .wcwidth }, colour);
+        var view: Viewport.Sized(512, true) = .{};
+        try view.append(output.written());
+        try view.prepare();
+        const prefix = "name\n\tA\tB\n";
+        try std.testing.expect(std.mem.startsWith(u8, view.text(), prefix));
+        const header = view.codeHeader(prefix.len).?;
+        try std.testing.expectEqual(4, header.line.?);
+        try std.testing.expectEqualStrings("zig", header.language);
+        try std.testing.expectEqualStrings("code\n\n", view.text()[view.nextLine(prefix.len).?..]);
+    }
 }
 
 fn print(sink: anytype, comptime format: []const u8, args: anytype) !void {
@@ -1564,7 +1614,7 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
             if (!buffered) try stream(reads, &opened, &body);
             if (try body.finishMessage(shown_as.mark(block))) {
                 try sink.feed("\n");
-            } else try Text.writeBody(sink, "\n");
+            } else if (!body.endsInCode()) try Text.writeBody(sink, "\n");
         },
         .unavailable => try sink.feed(unavailable_body),
     }

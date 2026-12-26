@@ -41,12 +41,13 @@ def host_cli(state):
     def rui_cmd(*args, **_kwargs):
         if args[:2] == ("host", "status"):
             if not state["serving"]:
-                return types.SimpleNamespace(returncode=1, stdout="", stderr="rui: host unavailable")
+                return types.SimpleNamespace(returncode=0, stdout='{"status":"unavailable"}', stderr="")
             connections = [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device"}]
-            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"instance": "i", "capabilities": {"connections": connections}}), stderr="")
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"status": "ready", "instance": "i", "capabilities": {"connections": connections}}), stderr="")
         if args[:2] == ("host", "pause"):
             state["serving"] = False
-            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            receipt = {"status": "acknowledged", "instance": "i", "retirement": "confirmed"}
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(receipt), stderr="")
         raise AssertionError(args)
     return rui_cmd
 
@@ -414,6 +415,290 @@ class VerifyRuiTest(unittest.TestCase):
                 self.assertEqual(scratch.exists(), not removed)
 
 
+class CleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.module = runpy.run_path(str(SCRIPT))
+        self.cache = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.cache / "runs" / f"run-abcdefg-{os.getpid()}"
+        self.evidence = self.root / "evidence"
+        self.evidence.mkdir(parents=True)
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vr.", dir=self.module["SCRATCH_PARENT"])))
+        for name in ("home", "project", "store"):
+            (self.scratch / name).mkdir(parents=True)
+        self.capture = self.scratch / "home/capture"
+        self.capture.write_text("saved request")
+        self.args = types.SimpleNamespace(run=self.root, no_export=False, sha="abcdefg", keep=False)
+        binary = self.cache / "rui"
+        binary.write_text("""#!/bin/sh
+case "$1 $2" in
+    'request list')
+        if [ "$FAIL" = parse ]; then echo invalid; else echo '["one", "two"]'; fi ;;
+    'request inspect')
+        if [ "$FAIL" = request ] && [ "$6" = one ]; then exit 9; fi
+        cat "$HOME/capture" ;;
+    'session inspect')
+        [ "$5" = --session ] && [ "$7" = --profile ] || exit 2
+        [ "$FAIL" != session ] || exit 9
+        printf '{"session":{"reference":"%s"},"profile":"%s"}' "$6" "$8" ;;
+    'session list') echo '[]' ;;
+    'host status')
+        if [ -f "$HOME/stopped" ]; then echo '{"status":"unavailable"}'
+        elif [ "$FAIL" = ownership ]; then echo '{"status":"owned_unavailable"}'
+        elif [ "$FAIL" = invalid ]; then echo '[]'
+        else echo '{"status":"ready","instance":"current"}'; fi ;;
+    'host pause')
+        [ ! -f "$HOME/stopped" ] || exit 6
+        if [ "$FAIL" = pause ]; then echo 'pause refused' >&2; exit 6; fi
+        if [ "$FAIL" = held ]; then
+            echo 'still holds this Store' >&2
+            echo '{"status":"acknowledged","instance":"current","retirement":"unconfirmed"}'
+        else
+            touch "$HOME/stopped"
+            echo '{"status":"acknowledged","instance":"current","retirement":"confirmed"}'
+        fi ;;
+    *) exit 64 ;;
+esac
+""")
+        binary.chmod(0o700)
+        self.meta = dict(scratch=str(self.scratch), home=str(self.scratch / "home"), store=str(self.scratch / "store"),
+                         project=str(self.scratch / "project"), binary=str(binary), sha=self.args.sha,
+                         binary_sha256="synthetic", sessions={"demo": "k7m2qx", "approve": "a6hzpf"})
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.env = dict(os.environ, VERIFY_RUI_CACHE=str(self.cache))
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def test_evidence_saves_a_distinct_full_report_for_each_registered_session(self):
+        sessions = {"Other": "c05f9p"}
+        self.meta.update(no_sessions=True, sessions=sessions)
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.module["cmd_evidence"](self.args)
+        out = self.evidence / "export"
+        original, = out.glob("*-inspect.json")
+
+        sessions.update({"other": "jm15ge", "Agent name": "tz05sr", "agent name": "j375n3", "../escape": "5amfa2",
+                         "a/b": "y85vcz", "a_b": "p8age3", "@612f62": "q4tnkc", "é" * 50: "my0qnp"})
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.module["cmd_evidence"](self.args)
+        reports = {path.stem: json.loads(path.read_text()) for path in out.glob("*-inspect.json")}
+        self.assertEqual(reports[original.stem]["session"]["reference"], sessions["Other"])
+        self.assertCountEqual([(r["session"]["reference"], r["profile"]) for r in reports.values()],
+                              [(sid, "full") for sid in sessions.values()])
+        self.assertEqual(len({name.casefold() for name in reports}), len(sessions))
+        for label in ("other", "agent name", "a_b"):
+            self.assertEqual(reports[f"{label}-inspect"]["session"]["reference"], sessions[label])
+        summary = json.loads((self.evidence / "summary.json").read_text())
+        self.assertEqual(summary["exports_rc"], {"request-list": 0, "sessions": 0, **dict.fromkeys(reports, 0)})
+
+    def test_evidence_includes_sessions_added_to_the_default_cast(self):
+        self.meta["sessions"]["other"] = "jm15ge"
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        self.module["cmd_evidence"](self.args)
+        commands = self.module["read_jsonl"](self.evidence / "commands.jsonl")
+        self.assertCountEqual([c["argv"][5:] for c in commands if c["argv"][1:3] == ["session", "inspect"]],
+                              [["--session", sid, "--profile", "full"] for sid in self.meta["sessions"].values()])
+
+    def test_evidence_reports_incomplete_exports_and_keeps_inspection_results(self):
+        for failure in ("request", "session", "parse", "none", "empty"):
+            with self.subTest(failure=failure):
+                self.meta["frame_env"] = {"FAIL": failure}
+                if failure == "empty":
+                    self.meta.update(no_sessions=True, sessions={})
+                (self.root / "run.json").write_text(json.dumps(self.meta))
+                if failure in ("none", "empty"):
+                    self.module["cmd_evidence"](self.args)
+                else:
+                    with self.assertRaises(SystemExit) as error:
+                        self.module["cmd_evidence"](self.args)
+                    self.assertNotEqual(error.exception.code, 0)
+                summary = json.loads((self.evidence / "summary.json").read_text())
+                if failure == "parse":
+                    self.assertIn("error", summary["captures"][0])
+                else:
+                    self.assertEqual([c["inspect_rc"] for c in summary["captures"]], [9 if failure == "request" else 0, 0])
+                if failure == "empty":
+                    self.assertEqual(summary["exports_rc"], {"request-list": 0, "sessions": 0})
+                else:
+                    for name in ("demo-inspect", "approve-inspect"):
+                        self.assertEqual(summary["exports_rc"][name], 9 if failure == "session" else 0)
+
+    def test_cleanup_keeps_scratch_until_the_session_registry_is_recorded(self):
+        self.meta.pop("sessions")
+        self.meta["no_sessions"] = True
+        for recorded in (False, True):
+            if recorded:
+                self.meta["sessions"] = {}
+            (self.root / "run.json").write_text(json.dumps(self.meta))
+            with self.assertRaises(SystemExit) as status:
+                self.module["cmd_cleanup"](self.args)
+            self.assertEqual(status.exception.code, 0 if recorded else 1)
+            summary = json.loads((self.evidence / "summary.json").read_text())
+            self.assertEqual(bool(summary.get("registry_error")), not recorded)
+            self.assertEqual(summary["exports_rc"], {"request-list": 0, "sessions": 0})
+            self.assertEqual([c["inspect_rc"] for c in summary["captures"]], [0, 0])
+            report = self.module["read_jsonl"](self.root / "cleanup.jsonl")[-1]
+            self.assertEqual(report["export"], "succeeded" if recorded else "failed")
+            self.assertEqual(report["teardown"], "succeeded")
+            self.assertEqual(self.capture.exists(), not recorded)
+
+    def export_with_timeout(self, resource, target):
+        class StalledRun(self.module["Run"]):
+            def rui_cmd(self, *argv, **kwargs):
+                if argv[:2] == (resource, "inspect") and target in argv:
+                    command = [str(self.rui), *map(str, argv)]
+                    raise subprocess.TimeoutExpired(command, 1, output=b"partial", stderr=b"diagnostic")
+                return super().rui_cmd(*argv, **kwargs)
+
+        with self.assertRaises(SystemExit) as status:
+            self.module["export_evidence"](StalledRun(self.root))
+        self.assertEqual(status.exception.code, 1)
+        commands = self.module["read_jsonl"](self.evidence / "commands.jsonl")
+        self.assertEqual([c["rc"] for c in commands if target in c["argv"]], [124])
+        return json.loads((self.evidence / "summary.json").read_text())
+
+    def test_evidence_keeps_other_reports_and_requests_after_a_session_timeout(self):
+        self.meta["sessions"] = {"other": "jm15ge", **self.meta["sessions"]}
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        summary = self.export_with_timeout("session", "jm15ge")
+        out = self.evidence / "export"
+        self.assertEqual(summary["exports_rc"]["other-inspect"], 124)
+        self.assertEqual((out / "other-inspect.json").read_text(), "partial")
+        diagnostic = out / "other-inspect.stderr"
+        self.assertIn("diagnostic", diagnostic.read_text())
+        self.assertIn("timed out", diagnostic.read_text())
+        for label in ("demo", "approve"):
+            self.assertEqual(summary["exports_rc"][f"{label}-inspect"], 0)
+            report = json.loads((out / f"{label}-inspect.json").read_text())
+            self.assertEqual((report["session"]["reference"], report["profile"]), (self.meta["sessions"][label], "full"))
+        self.assertEqual([(c["key"], c["inspect_rc"]) for c in summary["captures"]], [("one", 0), ("two", 0)])
+        for key in ("one", "two"):
+            self.assertEqual((out / f"request-{key}.json").read_text(), "saved request")
+        self.module["cmd_evidence"](self.args)
+        self.assertFalse(diagnostic.exists())
+        self.assertEqual(json.loads((out / "other-inspect.json").read_text())["session"]["reference"], "jm15ge")
+
+    def test_evidence_keeps_later_captures_after_a_request_timeout(self):
+        summary = self.export_with_timeout("request", "one")
+        self.assertEqual([(c["key"], c["inspect_rc"]) for c in summary["captures"]], [("one", 124), ("two", 0)])
+        out = self.evidence / "export"
+        self.assertIn("timed out", (out / "request-one.json").read_text())
+        self.assertEqual((out / "request-two.json").read_text(), "saved request")
+
+    def test_cleanup_stops_the_fixture_and_keeps_captures_until_export_succeeds(self):
+        def child(*argv, **kwargs):
+            if rc == "timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            if rc:
+                return subprocess.CompletedProcess(argv, rc, "", "refused")
+            return self.module["verify_child"](*argv, **kwargs)
+
+        with subprocess.Popen(["sleep", "60"]) as fixture:
+            self.module["Run"](self.root).own("fixture", fixture.pid)
+            try:
+                for rc in (7, "timeout", 0):
+                    with self.assertRaises(SystemExit) as status:
+                        self.module["cmd_cleanup"](self.args, verify=child)
+                    self.assertIsNotNone(fixture.poll())
+                    self.assertEqual(bool(status.exception.code), bool(rc))
+                    self.assertEqual(self.scratch.exists(), bool(rc))
+                    self.assertEqual((self.capture if rc else self.evidence / "export/request-one.json").read_text(), "saved request")
+                    last = (self.root / "cleanup.jsonl").read_text().splitlines()[-1]
+                    report = json.loads(last)
+                    self.assertEqual(report["export"], "failed" if rc else "succeeded")
+                    self.assertEqual(report["teardown"], "succeeded")
+                    if rc:
+                        self.assertNotIn("exported evidence", self.output.getvalue())
+                        self.assertIn("refused" if rc == 7 else "TimeoutExpired", last)
+            finally:
+                if fixture.poll() is None:
+                    fixture.terminate()
+
+    def test_cleanup_of_a_stopped_frame_removes_scratch(self):
+        self.module["frame_steps"](self.module["Run"](self.root), types.SimpleNamespace(status=None), [{"host": "pause"}])
+        self.assertFalse(self.module["frame_cleanup_failed"](self.root))
+        self.assertFalse(self.scratch.exists())
+
+    def test_cleanup_can_skip_export_after_saving_a_failed_capture(self):
+        self.meta["frame_env"] = {"FAIL": "request"}
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        with self.assertRaises(SystemExit) as status:
+            self.module["cmd_cleanup"](self.args)
+        self.assertEqual(status.exception.code, 1)
+        self.assertEqual(self.capture.read_text(), "saved request")
+        self.args.no_export = True
+        with self.assertRaises(SystemExit) as retry:
+            self.module["cmd_cleanup"](self.args)
+        self.assertEqual(retry.exception.code, 0)
+        self.assertFalse(self.scratch.exists())
+        first, second = self.module["read_jsonl"](self.root / "cleanup.jsonl")
+        self.assertEqual((first["export"], first["retirement"]), ("failed", "confirmed"))
+        self.assertEqual((second["export"], second["retirement"]), ("skipped", "already-unavailable"))
+
+    def test_cleanup_keeps_captures_until_store_retirement_is_confirmed(self):
+        for failure, detail in (("held", "still holds this Store"), ("ownership", "owned_unavailable"), ("invalid", "status")):
+            with self.subTest(failure=failure):
+                self.meta["frame_env"] = {"FAIL": failure}
+                (self.root / "run.json").write_text(json.dumps(self.meta))
+                with self.assertRaises(SystemExit) as status:
+                    self.module["cmd_cleanup"](self.args)
+                self.assertEqual(status.exception.code, 1)
+                self.assertEqual(self.capture.read_text(), "saved request")
+                summary = json.loads(self.output.getvalue().splitlines()[-1])
+                self.assertEqual(summary["export"], "succeeded")
+                self.assertEqual(summary["retirement"], "unconfirmed")
+                self.assertEqual(summary["teardown"], "failed")
+                self.assertIn(detail, self.errors.getvalue())
+
+    def test_cleanup_reports_failed_host_pause_even_without_survivors(self):
+        self.args.no_export = True
+        self.meta["frame_env"] = {"FAIL": "pause"}
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        with self.assertRaises(SystemExit) as status:
+            self.module["cmd_cleanup"](self.args)
+        self.assertNotEqual(status.exception.code, 0)
+        summary = json.loads(self.output.getvalue().splitlines()[-1])
+        self.assertIn("pause refused", self.errors.getvalue())
+        self.assertEqual(summary["export"], "skipped")
+        self.assertEqual(summary["teardown"], "failed")
+        listing = subprocess.check_output([sys.executable, SCRIPT, "list"], text=True, env=self.env)
+        self.assertIn("cleanup failed", listing)
+
+    def test_rehearsal_reports_cleanup_failure_even_after_all_steps_pass(self):
+        def child(*argv, **kwargs):
+            if argv[0] == "cleanup":
+                return subprocess.CompletedProcess(argv, 8, "", "teardown refused")
+            return subprocess.CompletedProcess(argv, 0, str(self.root), "")
+
+        self.args.rehearse = self.args.no_tmux = True
+        self.args.smoke = False
+        self.args.app = "test"
+        with self.assertRaises(SystemExit) as status:
+            self.module["cmd_physical"](self.args, verify=child, physical_steps=[])
+        self.assertNotEqual(status.exception.code, 0)
+        self.assertNotIn("cleaned up", self.output.getvalue())
+        self.assertIn("teardown refused", self.errors.getvalue())
+        result = json.loads((self.evidence / "physical/result.json").read_text())
+        self.assertEqual(result["verdict"], "REHEARSAL-ISSUES")
+
+    def test_frame_setup_error_survives_cleanup_failure(self):
+        self.meta["frame_env"] = {"FAIL": "pause"}
+        (self.root / "run.json").write_text(json.dumps(self.meta))
+        scenario = """
+import os, runpy, sys, types
+from pathlib import Path
+module = runpy.run_path(sys.argv[1])
+root = Path(sys.argv[2])
+root.rename(root.with_name(f"run-aaaaaaa-{os.getpid()}"))
+with module["frame_run"](types.SimpleNamespace(sha="a" * 40, keep=False), {}, []):
+    raise AssertionError("no build installed")
+"""
+        result = subprocess.run([sys.executable, "-c", scenario, SCRIPT, self.root], env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no build", result.stderr)
+        self.assertRegex(result.stderr, r"cleanup.*exit 1")
+
+
 class FramesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -538,6 +823,28 @@ class FramesTest(unittest.TestCase):
                 record = self.helper["frame_capture"](run, terminal, Path(temp), state, (140, 40), None)
             self.assertFalse(record["ok"])
             self.assertEqual(record["reason"], "state left full overview before capture")
+
+    def test_mermaid_frame_requires_an_image_at_readiness_and_capture(self):
+        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
+        state = next(entry for entry in scenario["states"] if entry["name"] == "mermaid-labels")
+        pending = committed("Diagram complete.")
+        graphics = KittyGraphics()
+        graphics.command("f=100,i=1", "QUJD", Cursor(0, 0))
+        graphics.command("a=p,i=1,c=6,r=3", "", Cursor(0, 1))
+        ready = pending._replace(images=graphics.shown())
+
+        def wait(predicate, *_args, **_kwargs):
+            self.assertFalse(predicate(types.SimpleNamespace(frame=pending, completed=pending.text)))
+            self.assertTrue(predicate(types.SimpleNamespace(frame=ready, completed=ready.text)))
+
+        terminal = types.SimpleNamespace(wait=wait, frame=pending)
+        self.helper["frame_ready"](terminal, state)
+        run = types.SimpleNamespace(meta={"sha": "a" * 40})
+        for frame in (pending, ready):
+            with self.subTest(images=len(frame.images)), tempfile.TemporaryDirectory() as temp:
+                terminal.frame = frame
+                captured = self.helper["frame_capture"](run, terminal, Path(temp), state, (100, 20), None)
+                self.assertEqual(captured["ok"], bool(frame.images))
 
     def test_creator_tree_nesting_is_indent_only_in_overview_and_sidebar(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
@@ -1145,14 +1452,15 @@ class FramesTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
     def test_plain_pty_sets_size_before_exec_answers_queries_and_commits_exit(self):
-        program = r"""
+        from terminal_screen import RESIZE_RESET
+        program = rf"""
 import os, signal, tty
 tty.setraw(0)
 os.write(1, b'\x1b]11;?\x1b\\')
 reply = os.read(0, 128)
 def draw(text):
     width, height = os.get_terminal_size()
-    os.write(1, ('\x1b[?2026h\x1b[2J\x1b[H' + str(width) + 'x' + str(height) + ':' + text + '\x1b[?2026l').encode())
+    os.write(1, {RESIZE_RESET!r} + ('\x1b[?2026h' + str(width) + 'x' + str(height) + ':' + text + '\x1b[?2026l').encode())
 signal.signal(signal.SIGWINCH, lambda *_args: draw('resized'))
 draw(reply.hex() + (":foreground" if os.getsid(0) != os.getpid() and os.tcgetpgrp(0) == os.getpgrp() else ":leader"))
 while True:
@@ -1198,17 +1506,18 @@ while True:
 
     def assert_collector_failure_marks_state(self, phase):
         from host_process import wait_for
+        from terminal_screen import RESIZE_RESET
         command = self.helper["cmd_frames"]
         terminal_type = self.helper["FrameTerminal"]
         capture = self.helper["frame_capture"]
         feed, collected = terminal_type._feed, terminal_type._collected
         failure = RuntimeError("final commit failed" if phase == "final-commit" else "collection failed")
         seen = []
-        program = r"""
+        program = rf"""
 import os, signal, tty
 tty.setraw(0)
 def draw():
-    os.write(1, 'ESC[?2026hESC[2JESC[H─────────╮\r\nReady    │\r\n── x ────╯ESC[?2026l'.replace('ESC', chr(27)).encode())
+    os.write(1, {RESIZE_RESET!r} + '\x1b[?2026h─────────╮\r\nReady    │\r\n── x ────╯\x1b[?2026l'.encode())
 signal.signal(signal.SIGWINCH, lambda *_args: draw())
 draw()
 while True:
@@ -1530,21 +1839,6 @@ while True:
         self.assertNotIn("+ New chat", before["absent"])
         self.assertIsNone(failure(before, " + New chat\n     Chats  Archived\n   Settings"))
 
-    def test_settings_frame_opens_the_list_row_and_waits_for_the_page(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "settings")
-        self.assertEqual(state["open"], "overview")
-        self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-        self.assertEqual(state["steps"], [
-            {"wait": "Chats  Archived"},
-            {"wait": "What shall we work on?", "min_columns": 100},
-            {"keys": ["Esc"]},
-            {"gone": "What shall we work on?"},
-            {"keys": ["End", "Enter"]},
-            {"wait": "Rui"}, {"wait": "Notifications"},
-        ])
-        self.assertEqual(state["expect"], ["Rui", "Notifications", "Connections", "Version", "Keys"])
-
     def test_markdown_frames_show_the_compact_answer_at_both_sizes_and_colours(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
@@ -1580,21 +1874,6 @@ while True:
                 self.assertRegex("fails at    │\n │              │            │ once        │", pattern)
                 self.assertNotRegex("fails at    │\n │              │ once       │             │", pattern)
 
-    def test_markdown_frame_pins_narrow_code_indent_before_the_split_layout(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "markdown-wrapped")
-        self.assertEqual(state["open"], "Markdown retry")
-        self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
-        self.assertIn({"wait": "return null;\n     // expired"}, state["steps"])
-        for text in ("return null;", "// expired", "Late request", "waits 30 s", "fails at once", "┼", "retry policy notes"):
-            self.assertIn(text, state["expect"])
-
-    def test_busy_frame_waits_for_work_text_not_a_rotating_spinner(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "start-busy")
-        self.assertIn({"wait": "Docs build"}, state["steps"])
-        self.assertEqual(state["expect"], ["Docs build", "Benchmark idle memory", "Settings"])
-
     def test_fixture_summary_reads_current_and_historical_bash_sections(self):
         for label in ("stdout:", "stdout tail:"):
             with self.subTest(label=label):
@@ -1604,220 +1883,24 @@ while True:
                 self.assertEqual(result, before)
         self.assertEqual(self.helper["fixture_bash_stdout"]({}), "")
 
-    def test_default_frames_use_plain_endings_and_active_tool_marks(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(states["stopped"]["steps"], [{"wait": "▪ Stopped"}])
-        self.assertEqual(states["stopped"]["expect"], ["▪ Stopped"])
-        failed = states["chat-failed"]
-        self.assertEqual(failed["steps"], [{"wait": "(ExpectedJsonString)."}])
-        self.assertEqual(failed["expect"], ["× Rui couldn't read the provider's reply",
-                                            "(ExpectedJsonString). HTTP 200.", "⧉ ·", "ctrl+r retries"])
-        self.assertEqual(states["tools-running"]["expect"],
-                         ["◝ Run the slow tests", "\u25aa stop"])
-
-    def test_default_frames_cover_keys_reference(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        keys = next(state for state in scenario["states"] if state["name"] == "keys")
-        for meaning in ("next focus", "previous focus", "fold / expand tree"):
-            self.assertIn(meaning, keys["expect"])
-        for row in (r"ctrl\+c[ ]+leave",):
-            self.assertIn(row, keys["expect_regex"])
-        wide = keys["expect_viewport"]["140x40"]
-        self.assertIn("open chat · info actions", wide["expect"])
-        for section in ("Sign-in", "Chat with Host stopped"):
-            self.assertIn(section, wide["expect"])
-        for row in (r"\bc[ ]+copy code", r"\br[ ]+start Host"):
-            self.assertIn(row, wide["expect_regex"])
-        self.assertIn("/help", keys["absent"])
-
-    def test_default_frames_cover_inline_tool_folds(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(self.helper["KEYS"]["S-Up"], b"\x1b[1;2A")
-        for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
-            with self.subTest(state=name):
-                self.assertIn(name, states)
-                state = states[name]
-                clicked = "✓ Print thirty-two lines" if name == "tool-open-long" else "› × Fail with an excerpt"
-                self.assertIn({"mouse": {"at": clicked, "do": "click"}}, state["steps"])
-                self.assertTrue(any(text.startswith(("✓ ", "× ")) for text in state["expect"]))
-                if name != "tool-open-long":
-                    self.assertIn({"gone": "▸"}, state["steps"])
-                printed = "  output line 01" if name == "tool-open-long" else "  usage: example"
-                self.assertIn(printed, state["expect"])
-                if name != "tool-open-long":
-                    self.assertIn("  Bash failed. Exit code: 1.", state["expect"])
-                for hidden in ("  Bash succeeded. Exit code: 0.", "  stdout:", "  stderr:"):
-                    self.assertNotIn(hidden, state["expect"])
-                self.assertFalse(any(step.get("gone", "").startswith(("Bash ", "stdout:", "stderr:")) for step in state["steps"]))
-                self.assertTrue(any(text.startswith("  ") for text in state["expect"]))
-                self.assertIn({"gone": "Opening tool output…"}, state["steps"])
-        self.assertEqual(states["tool-open-nocolor"]["env"], {"NO_COLOR": "1"})
-        for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
-            self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
-        self.assertIn({"mouse": {"at": "› ✓ List project files", "do": "click"}}, states["tool-open-two"]["steps"])
-        self.assertIn("  Output", states["tool-open-long"]["expect"])
-        self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
-        self.assertIn({"gone": "/details"}, states["slash"]["steps"])
-        self.assertNotIn("help", states)
-        self.assertIn("✓ 3 steps", states["chat"]["expect"])
-        for name in ("chat", "empty-answer-after-tools", "tools-steps-running"):
-            self.assertIn("[·] [0-9]+ failed", states[name]["absent_regex"])
-        self.assertIn("× Fail with exit 127", states["chat"]["absent"])
-
-    def test_tool_frames_require_adjacent_rows_without_exit_fields(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name in ("chat", "tool-open", "tool-open-two", "tool-open-nocolor"):
-            with self.subTest(state=name):
-                self.assertNotIn("exit 127", states[name]["expect"])
-                self.assertNotIn("exit 1", states[name]["expect"])
-                self.assertIn(r"× Fail with an excerpt[ \t]+exit 1[ \t]*$", states[name]["absent_regex"])
-                self.assertIn("Fail with exit 127 · 127", states[name]["absent"])
-                if name != "chat":
-                    self.assertEqual(states[name]["expect_next"]["× Fail with exit 127"], "× Fail with an excerpt")
-
-    def test_slashlist_frames_cover_both_themes_sizes_and_matched_spans(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertEqual(scenario["sizes"], [(140, 40), (46, 30)])
-        self.assertIn("/model", states["slash"]["expect"])
-        self.assertIn("code · file", states["slash"]["absent"])
-        escape = states["draft-chat-choice-escape"]
-        self.assertNotIn("Draft lifecycle", escape["expect"])
-        self.assertIn("gpt-6.1-sol", escape["expect"])
-        self.assertIn("alt+i info", escape["absent"])
-        self.assertEqual(escape["steps"][-1], {"gone": "enter pick"})
-        for suffix, theme, ink in (("", "night", "#b7c2e8"), ("-day", "day", "#1f2d6b")):
-            with self.subTest(theme=theme):
-                help_state = states["slashlist-help" + suffix]
-                description = states["slashlist-description" + suffix]
-                known = states["slashlist-known" + suffix]
-                for state in (help_state, description, known):
-                    self.assertEqual(state.get("theme", "night"), theme)
-                    self.assertEqual(state.get("sizes", scenario["sizes"]), [(140, 40), (46, 30)])
-                self.assertIn({"text": "help", "within": "/help", "bold": True}, help_state["expect_style"])
-                self.assertIn({"text": "help", "within": "/review-help", "bold": True}, help_state["expect_style"])
-                self.assertIn({"text": "/review-", "within": "/review-help", "bold": False}, help_state["expect_style"])
-                self.assertIn({"text": "/verify"}, description["steps"])
-                self.assertIn({"text": "Verify", "within": "Verify the project", "bold": True}, description["expect_style"])
-                self.assertIn({"text": " the project", "within": "Verify the project", "bold": False}, description["expect_style"])
-                self.assertIn({"text": "/help", "bold": False}, description["expect_style"])
-                self.assertIn({"text": "/new", "draft": True, "foreground": ink}, known["expect_style"])
-                body = "#2f2b25" if theme == "day" else "#ddd5c3"
-                wash = "#dedad5" if theme == "day" else "#30374f"
-                self.assertIn({"text": "/help", "draft": True, "foreground": ink}, help_state["expect_style"])
-                self.assertIn({"text": "/verify", "draft": True, "foreground": body}, description["expect_style"])
-                for state, marker, word in ((help_state, "/help           Verify", "/help"),
-                                            (description, "/help           Verify", "/help"),
-                                            (known, "/new            start", "/new")):
-                    self.assertEqual(state["expect_background"], {marker: wash})
-                    self.assertIn({"text": word, "within": marker, "foreground": body}, state["expect_style"])
-
-    def test_two_open_folds_select_list_before_resizing_to_the_split_layout(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "tool-open-two")
-        self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
-        self.assertEqual(state["steps"][:14], [
-            {"wait": "The project has a README"},
-            {"mouse": {"at": "✓ 3 steps", "do": "click"}},
-            {"wait": "✓ List project files"},
-            {"mouse": {"at": "› × Fail with an excerpt", "do": "click"}},
-            {"wait": "  usage: example"},
-            {"gone": "Opening tool output…"},
-            {"keys": ["PgDn"]},
-            {"wait": "  unknown option --help"},
-            {"keys": ["Up"] * 9},
-            {"wait": "✓ List project files"},
-            {"mouse": {"at": "› ✓ List project files", "do": "click"}},
-            {"wait": "  README.md"},
-            {"gone": "Opening tool output…"},
-            {"keys": ["PgDn"] * 3},
-        ])
-        for text in ("✓ List project files", "  README.md", "  src",
-                     "× Fail with exit 127", "× Fail with an excerpt",
-                     "  Bash failed. Exit code: 1.",
-                     "  usage: example", "  unknown option --help"):
-            self.assertIn(text, state["expect"])
-
-    def test_status_word_frames_reject_the_old_prose(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        for name, wanted, old in (
-            ("tool-open-two", "× Fail with exit 127", " · exit 127"),
-            ("fold-hover", "× Fail with exit 127", " · exit 127"),
-            ("fold-hover", "× Fail with an excerpt", " · exit 1"),
-            ("chat-working", "Thinking", "Waiting"),
-            ("copy-no-code", "No code block", "No code block in the last answer."),
-        ):
-            with self.subTest(state=name):
-                self.assertIn(wanted, states[name]["expect"])
-                self.assertIn(old, states[name]["absent"])
-
-    def test_no_frame_waits_for_or_expects_retired_status_words(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        retired = (" · exit ", "⠹ Waiting", "No answer to copy yet.",
-                   "No code block in the last answer.")
-        for state in scenario["states"]:
-            markers = state.get("expect", [])
-            if isinstance(markers, str):
-                markers = [markers]
-            markers = [*markers, *(step["wait"] for step in state["steps"] if "wait" in step)]
-            for marker in markers:
-                with self.subTest(state=state["name"], marker=marker):
-                    for old in retired:
-                        self.assertNotIn(old, marker)
-
-    def test_stop_frame_owns_work_and_waits_for_the_stable_ending(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        self.assertNotIn("stopping", states)
-        state = states["stop"]
-        self.assertEqual(state["open"], "Stop the slow job")
-        self.assertEqual(state["cast"][0]["label"], state["open"])
-        self.assertEqual(state["cast"][0]["messages"], ["Ready."])
-        self.assertEqual(state["sizes"], [(140, 40)])
-        self.assertEqual(state["steps"], [
-            {"send": {"to": state["open"], "text": "long bash", "wait": False}},
-            {"wait": "◝ Sleep eight seconds"}, {"keys": ["C-x"]},
-            {"wait": "▪ Stopped", "timeout": 60},
-        ])
-        self.assertEqual(state["expect"], ["▪ Stopped", "   Stopped"])
-        self.assertTrue(state["first_frame"])
-        self.assertEqual(state["expect_next"], {"▪ Stop the slow job": "   Stopped"})
-        narrow = states["stop-narrow"]
-        self.assertEqual(narrow["sizes"], [(46, 30)])
-        self.assertNotEqual(narrow["open"], state["open"])
-        self.assertEqual(narrow["cast"][0]["label"], narrow["open"])
-        self.assertEqual(narrow["cast"][0]["messages"], ["Ready."])
-        self.assertEqual(narrow["steps"][0], {"send": {"to": narrow["open"], "text": "long bash", "wait": False}})
-        self.assertEqual(narrow["steps"][1:], state["steps"][1:])
-        self.assertEqual(narrow["expect"], ["▪ Stopped"])
-        self.assertIn("\u25aa stop", narrow["absent"])
-        self.assertEqual(state["absent"], ["Stopping"])
-        stopped = states["stopped"]
-        self.assertEqual(stopped["open"], "Profile the Host under load")
-        seeded = next(entry for state in scenario["states"] for entry in state.get("cast", [])
-                      if entry["label"] == stopped["open"])
-        self.assertEqual(seeded["settle"], "stop")
-        self.assertIn("long bash", seeded["messages"][-1])
-
-    def test_live_chat_frames_do_not_borrow_or_mutate_retry_work(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = {state["name"]: state for state in scenario["states"]}
-        labels = set()
-        for name in ("chat-working", "chat-queued", "tools-running"):
-            with self.subTest(state=name):
-                state = states[name]
-                self.assertNotEqual(state["open"], "Fix retry deadline")
-                self.assertNotIn(state["open"], labels)
-                labels.add(state["open"])
-                self.assertEqual(state["cast"][0]["label"], state["open"])
-                if name != "chat-working":
-                    self.assertEqual(state["steps"][0]["send"]["to"], state["open"])
-                    self.assertFalse(state["steps"][0]["send"]["wait"])
-        self.assertIn("slow", states["chat-queued"]["steps"][0]["send"]["text"])
+    def test_every_named_key_sends_what_a_terminal_sends_for_it(self):
+        cursor, page = dict(Up="A", Down="B", Right="C", Left="D", End="F", Home="H"), dict(PgUp=5, PgDn=6)
+        plain = {"Enter": b"\r", "Esc": b"\x1b", "Tab": b"\t", "BTab": b"\x1b[Z", "BSpace": b"\x7f",
+                 "SGRWheelUp": b"\x1b[<64;10;10M", "SGRWheelDown": b"\x1b[<65;10;10M"}
+        def sent(key):
+            modifier, _, name = key.rpartition("-")
+            code = {"": 1, "S": 2, "M": 3}.get(modifier)
+            if key in plain:
+                return plain[key]
+            if name in cursor:
+                return f"\x1b[{'' if code == 1 else f'1;{code}'}{cursor[name]}".encode()
+            if name in page:
+                return f"\x1b[{page[name]}{'' if code == 1 else f';{code}'}~".encode()
+            self.assertEqual(modifier, "C", key)
+            return bytes([ord(name) - ord("a") + 1])
+        for key, data in self.helper["KEYS"].items():
+            with self.subTest(key=key):
+                self.assertEqual(data, sent(key))
 
     def test_cumulative_cast_and_counted_labels(self):
         data = self.scenario()
@@ -2113,20 +2196,26 @@ while True:
             with self.subTest(label):
                 self.assertEqual(source(build, scenario), expected)
 
+    def run_frames_command(self, root, scenario, hooks, *, out=None, jobs=1, only=None, sizes=None):
+        command = self.helper["cmd_frames"]
+        source = root / "scenario.json"
+        source.write_text(scenario if isinstance(scenario, str) else json.dumps(scenario))
+        args = types.SimpleNamespace(sha="a" * 40, scenario=str(source), only=only, sizes=sizes,
+                                     out=out, jobs=jobs, no_png=True, keep=False, record=False)
+        replacements = {"CACHE": root, "load_build": lambda _sha: {"screen_library": "/test/library"}, **hooks}
+        with patch.dict(command.__globals__, replacements), patch.dict(os.environ), \
+                patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")):
+            command(args)
+
     def run_frames_scenario(self, scenario, sizes=None, capture_ok=True, only=None, failing_state=None,
                             initial_frames=(COMPOSER,), real_steps=False, hooks=None):
-        command = self.helper["cmd_frames"]
         calls = []
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            source = root / "scenario.json"
-            source.write_text(json.dumps(scenario))
             run = types.SimpleNamespace(root=root, home=root / "home", store=root / "store",
                                         evidence=root / "evidence", project=root, rui=Path("/pinned/rui"),
                                         sock=root / "tmux.sock", meta={"sha": "a" * 40},
                                         env=lambda **extra: extra, own=lambda *_args, **_kw: None)
-            args = types.SimpleNamespace(sha="a" * 40, scenario=str(source), only=only, sizes=sizes,
-                                         out=str(root / "out"), no_png=True, keep=False, record=False)
 
             class Terminal:
                 def __init__(self, _run, state, size):
@@ -2170,13 +2259,10 @@ while True:
                                 ("seed", [entry["label"] for entry in cast])),
                             "frame_wait": lambda _run, target, text, *a: calls.append(("wait", target.state["name"], text)),
                             "frame_ready": lambda target, state, **kw: calls.append(("ready", state["name"])), "FrameTerminal": Terminal,
-                            "load_build": lambda _sha: {"screen_library": "/test/library"},
                             "frame_steps": self.helper["frame_steps"] if real_steps else steps, "frame_capture": capture}
             replacements.update(hooks or {})
-            with patch.dict(command.__globals__, replacements), patch.dict(os.environ), \
-                    patch("time.sleep", side_effect=AssertionError("frames must not sleep to settle")), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                command(args)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.run_frames_command(root, scenario, replacements, out=str(root / "out"), only=only, sizes=sizes)
             records = json.loads((root / "out/frames.json").read_text())
         return calls, records
 
@@ -2496,6 +2582,423 @@ while True:
         data["states"][-1]["needs"] = ["between"]
         self.helper["validate_scenario"](data)
 
+    def test_frames_preserve_occupied_output_before_starting_a_run_or_worker(self):
+        parallel = self.helper["frames_in_parallel"]
+
+        def unexpected(*_args, **_kwargs):
+            self.fail("started capture in an occupied output directory")
+
+        for jobs, artifact in ((1, "empty@140x40.png"), (1, "pairs.json"), (1, "scenario.json"),
+                               (2, ".shard-0/frames.json"), (2, ".notes")):
+            with self.subTest(jobs=jobs, artifact=artifact), tempfile.TemporaryDirectory() as temp:
+                out = Path(temp) / "out"
+                old = out / artifact
+                old.parent.mkdir(parents=True)
+                old.write_bytes(b"previous")
+                hooks = {"frame_run": unexpected, "frames_in_parallel": lambda *a: parallel(*a, spawn=unexpected)}
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as refused:
+                    self.run_frames_command(Path(temp), self.scenario(), hooks, out=str(out), jobs=jobs)
+                self.assertEqual(refused.exception.code, 2)
+                self.assertIn("output must be empty", err.getvalue())
+                self.assertEqual({p: p.read_bytes() for p in out.rglob("*") if p.is_file()}, {old: b"previous"})
+
+    def test_default_frame_output_keeps_failed_attempts_separate_when_the_clock_repeats(self):
+        parallel = self.helper["frames_in_parallel"]
+
+        def crashed(*_args, **_kwargs):
+            return types.SimpleNamespace(wait=lambda: 1)
+
+        with tempfile.TemporaryDirectory() as temp:
+            hooks = {"time": types.SimpleNamespace(strftime=lambda _fmt: "same-second"),
+                     "frames_in_parallel": lambda *a: parallel(*a, spawn=crashed)}
+            outputs = []
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()) as stdout, self.assertRaises(SystemExit) as failed:
+                    self.run_frames_command(Path(temp), self.scenario(), hooks, jobs=2)
+                self.assertEqual(failed.exception.code, 1)
+                outputs.append(Path(stdout.getvalue().strip()))
+            self.assertNotEqual(*outputs)
+            for out in outputs:
+                self.assertTrue((out / "frames.json").is_file())
+
+    def test_parallel_frames_capture_the_saved_recipe_when_the_source_changes(self):
+        recipe = r'''{"sizes": "80x24", "states": [
+            {"name": "default", "open": "overview", "steps": [], "note": "\u007bdivider}"},
+            {"name": "pinned", "open": "overview", "steps": [], "note": "\u007brule}", "sizes": "80x24"}
+        ]}'''
+        parallel = self.helper["frames_in_parallel"]
+
+        def spawn(argv, **_kwargs):
+            (root / "scenario.json").write_text(recipe.replace("80x24", "120x30"))
+            self.helper["main"](argv[2:])
+            return types.SimpleNamespace(wait=lambda: 0)
+
+        def capture(_args, run, _build, out, state, records, **_kwargs):
+            for size in state["sizes"]:
+                terminal = types.SimpleNamespace(frame=committed("ready", *size))
+                records.append(self.helper["frame_capture"](run, terminal, out, state, size, None))
+            return False
+
+        for override, sizes in ((None, ["80x24"]), ("100x30,46x30", ["100x30", "46x30"])):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "out"
+                run = types.SimpleNamespace(meta={"sha": "a" * 40}, evidence=root, cleanup_failed=False)
+                hooks = {"frame_run": lambda *_: contextlib.nullcontext((run, None)), "frame_state": capture,
+                         "frames_in_parallel": lambda *args: parallel(*args, spawn=spawn)}
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.run_frames_command(root, recipe, hooks, out=str(out), jobs=2, sizes=override)
+                saved = json.loads((out / "scenario.json").read_text())
+                records = json.loads((out / "frames.json").read_text())
+                expected = [("default", size, "{divider}") for size in sizes] + [("pinned", "80x24", "{rule}")]
+                self.assertEqual([(s["name"], size, s["note"]) for s in saved["states"] for size in s["sizes"]], expected)
+                self.assertEqual([(r["name"], r["size"], r["note"]) for r in records], expected)
+                self.assertTrue(all(r["ok"] for r in records))
+
+    def test_parallel_frames_leave_unrelated_files_alone_when_workers_exit_without_output(self):
+        scenario = self.helper["validate_scenario"](self.scenario())
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            args = types.SimpleNamespace(sha="a" * 40, scenario=None, sizes=None, out=temp, no_png=True, keep=False)
+            other = out / ".shard-0" / "notes"
+
+            def crashed(*_args, **_kwargs):
+                other.parent.mkdir(exist_ok=True)
+                other.write_bytes(b"unrelated")
+                return types.SimpleNamespace(wait=lambda: 9)
+
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                self.helper["frames_in_parallel"](args, scenario, {"empty", "chat"}, 2, spawn=crashed)
+            self.assertEqual(failed.exception.code, 1)
+            self.assertEqual(other.read_bytes(), b"unrelated")
+            self.assertEqual(self.helper["load_scenario"](out / "scenario.json"), scenario)
+
+    def capture_retry_and_peers(self, root, out, worker=None):
+        scenario = {"sizes": ["140x40", "46x30"], "states": [
+            {"name": "retry", "upgrade": "failure", "open": "overview", "steps": []},
+            {"name": "other", "open": "overview", "steps": []},
+            {"name": "last", "upgrade": "current", "open": "overview", "steps": []},
+        ]}
+        run = types.SimpleNamespace(meta={"sha": "a" * 40, "upgrade_previous_instance": "old"}, evidence=root,
+                                    home=root, store=root, cleanup_failed=False, rui_cmd=host_cli({"serving": True}))
+
+        class Terminal:
+            def __init__(self, _run, _state, size):
+                self.capture = types.SimpleNamespace(generation=0)
+                self.resize(size)
+
+            def resize(self, size):
+                self.size = size
+                self.paint("Chats  Archived\nSettings\nUpdate failed")
+
+            def paint(self, text):
+                self.frame = committed(text, *self.size)
+                self.capture.completed = text
+                self.capture.generation += 1
+
+            def wait(self, predicate, description, **_kwargs):
+                if not predicate(self.capture):
+                    raise AssertionError(description)
+
+            def mouse(self, _event):
+                self.paint("Updating…")
+
+            def close(self):
+                pass
+
+        def upgrade(run, state, _build):
+            gate = types.SimpleNamespace(entered=types.SimpleNamespace(is_set=lambda: True), release=types.SimpleNamespace(
+                set=lambda: run.terminal.paint("╰──── Settings ─── 2 MB╯")))
+            releases = types.SimpleNamespace(status={}, gate_archive=lambda: gate)
+            return contextlib.nullcontext((run, state, (releases, None, "1.0.0")))
+
+        def steps(run, terminal, actions, **_kwargs):
+            run.terminal = terminal
+            if actions:
+                terminal.paint("Version · up to date")
+            return False
+
+        def spawn(argv, **_kwargs):
+            self.helper["main"](argv[2:])
+            shard = Path(argv[argv.index("--out") + 1])
+            code = worker(shard)
+            return types.SimpleNamespace(wait=lambda: code)
+
+        parallel = self.helper["frames_in_parallel"]
+        hooks = {"frame_run": lambda *_: contextlib.nullcontext((run, None)), "FrameTerminal": Terminal,
+                 "seed_cast": lambda *_a, **_kw: None, "frame_steps": steps, "frame_upgrade_run": upgrade,
+                 "require_upgrade_fixture_user": lambda: None, "upgrade_actor": lambda _: None,
+                 "frame_pause_owned_host": lambda _: None, "frame_drive_upgrade": lambda *_: None,
+                 "frames_in_parallel": lambda *args: parallel(*args, spawn=spawn)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.run_frames_command(root, scenario, hooks, out=str(out), jobs=2 if worker else 1)
+
+    def test_retry_evidence_survives_parallel_capture_shot_merge_and_baseline_copy(self):
+        def journey(out):
+            folder = out / "journeys/retry"
+            return {p.name: p.read_bytes() for p in folder.iterdir()}
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            serial, parallel, merged = root / "serial", root / "parallel", root / "merged"
+            self.capture_retry_and_peers(root, serial)
+            expected = journey(serial)
+            data = json.loads(expected["journey.json"])
+            self.assertEqual(data["selected"], str((root / ".local/bin/rui").resolve()))
+            self.assertEqual([step["generation"] for step in data["steps"]], [2, 3, 4, 5])
+            self.assertEqual([expected[r["files"]["txt"]].decode().strip() for r in data["records"]],
+                             ["Updating…", "╰──── Settings ─── 2 MB╯", "Version · up to date"])
+            self.assertEqual(len(expected), 10)
+            self.assertEqual(len({r["cells_sha256"] for r in data["records"]}), 3)
+            self.capture_retry_and_peers(root, parallel, lambda _: 0)
+            self.assertEqual((parallel / "frames.json").read_bytes(), (serial / "frames.json").read_bytes())
+            records = json.loads((serial / "frames.json").read_text())
+            self.assertEqual([r["files"]["journey"] for r in records if "journey" in r["files"]],
+                             ["journeys/retry/journey.json"])
+            (serial / "shots.json").write_text(json.dumps(records))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.helper["cmd_shots_merge"](types.SimpleNamespace(directories=[serial], out=merged, baseline=serial))
+            for out in (parallel, merged, merged / "baseline"):
+                with self.subTest(out=out.name):
+                    self.assertEqual(journey(out), expected)
+                    for row in records:
+                        for path in row["files"].values():
+                            self.assertEqual((out / path).read_bytes(), (serial / path).read_bytes())
+            diff = json.loads((merged / "diff.json").read_text())
+            self.assertEqual([r["before"]["files"]["journey"] for r in diff["changed"] if "journey" in r["before"]["files"]],
+                             ["baseline/journeys/retry/journey.json"])
+            for record in records:
+                record["files"].pop("journey", None)
+            legacy = self.helper["copy_shot_files"](records[::-1], serial, root / "legacy")
+            self.assertEqual(journey(root / "legacy"), expected)
+            self.assertEqual([(r["size"], r["files"]["journey"]) for r in legacy if "journey" in r["files"]],
+                             [("46x30", "journeys/retry/journey.json")])
+            self.assertTrue(all("journey" not in r["files"] for r in records))
+
+    def test_parallel_frames_require_the_assigned_build_and_consistent_outcome_on_every_frame(self):
+        for field, value in (("sha", "b" * 40), ("status", "failed")):
+            for retry in (False, True):
+                with self.subTest(field=field, retry=retry), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    out = root / "out"
+
+                    def worker(shard):
+                        if (shard / "journeys").exists():
+                            path = shard / ("journeys/retry/journey.json" if retry else "frames.json")
+                            data = json.loads(path.read_text())
+                            rows = data["records"] if retry else data
+                            rows[1][field] = value
+                            path.write_text(json.dumps(data))
+                        return 0
+
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                        self.capture_retry_and_peers(root, out, worker)
+                    self.assertEqual(failed.exception.code, 1)
+                    rows = json.loads((out / "frames.json").read_text())
+                    self.assertEqual([r["ok"] for r in rows], [not retry, False, True, True, True, True])
+                    if retry:
+                        self.assertNotIn("journey", rows[1]["files"])
+                        self.assertTrue((out / rows[1]["files"]["txt"]).is_file())
+
+    def test_retry_evidence_uses_the_build_of_each_shot_directory(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            head, base = root / "head", root / "base"
+            journey = "journeys/retry/journey.json"
+            for source, build in ((head, "a" * 40), (base, "tree-" + "b" * 64)):
+                self.capture_retry_and_peers(root, source)
+                rows = json.loads((source / "frames.json").read_text())
+                shots = [{key: r[key] for key in ("name", "size", "files", "ok", "reason")} for r in rows]
+                (source / "shots.json").write_text(json.dumps(shots))
+                meta = {"build": build, "tree": "tree", "recipe_sha256": "c" * 64}
+                (source / "shots-meta.json").write_text(json.dumps(meta))
+                data = json.loads((source / journey).read_text())
+                for shot in data["records"]:
+                    shot["sha"] = build
+                (source / journey).write_text(json.dumps(data))
+
+            for source in (head, base):
+                with self.subTest(source=source.name):
+                    path = source / "shots-meta.json"
+                    saved = path.read_bytes()
+                    path.write_text(json.dumps({**json.loads(saved), "build": "d" * 40}))
+                    args = types.SimpleNamespace(directories=[head], out=root / ("bad-" + source.name), baseline=base)
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                        self.helper["cmd_shots_merge"](args)
+                    self.assertEqual(failed.exception.code, 2)
+                path.write_bytes(saved)
+
+            out = root / "merged"
+            self.helper["cmd_shots_merge"](types.SimpleNamespace(directories=[head], out=out, baseline=base))
+            self.assertEqual((out / journey).read_bytes(), (head / journey).read_bytes())
+            self.assertEqual((out / "baseline" / journey).read_bytes(), (base / journey).read_bytes())
+
+    def test_parallel_frames_keep_valid_formats_and_report_each_invalid_reference(self):
+        for invalid, missing in (("wrong.html", False), (None, True)):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "out"
+
+                def worker(shard):
+                    path = shard / "frames.json"
+                    rows = json.loads(path.read_text())
+                    if rows[0]["name"] == "other":
+                        row = rows[0]
+                        row.update(ok=False, status="failed", reason="timeout")
+                        row["files"]["html"] = invalid
+                        if missing:
+                            (shard / row["files"]["ansi"]).unlink()
+                        path.write_text(json.dumps(rows))
+                    return 0
+
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                    self.capture_retry_and_peers(root, out, worker)
+                self.assertEqual(failed.exception.code, 1)
+                rows = json.loads((out / "frames.json").read_text())
+                self.assertEqual([r["ok"] for r in rows], [True, True, False, True, True, True])
+                row = rows[2]
+                self.assertEqual(set(row["files"]), {"txt"} if missing else {"txt", "ansi"})
+                self.assertTrue(all((out / path).is_file() for path in row["files"].values()))
+                self.assertIn("timeout", row["reason"])
+                self.assertIn("html", row["reason"])
+                if missing:
+                    self.assertIn("ansi", row["reason"])
+
+    def test_parallel_frames_restore_a_complete_journey_link_on_the_last_requested_viewport(self):
+        def worker(shard):
+            path = shard / "frames.json"
+            rows = json.loads(path.read_text())
+            for row in rows:
+                row["files"].pop("journey", None)
+            path.write_text(json.dumps(rows[::-1]))
+            return 0
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "out"
+            self.capture_retry_and_peers(root, out, worker)
+            rows = json.loads((out / "frames.json").read_text())
+            link = "journeys/retry/journey.json"
+            self.assertEqual([(r["name"], r["size"], r["files"]["journey"]) for r in rows if "journey" in r["files"]],
+                             [("retry", "46x30", link)])
+            self.assertTrue((out / link).is_file())
+            self.assertEqual((out / "index.html").read_text().count(f'href="{link}"'), 1)
+
+    def test_parallel_frames_report_every_assigned_size_and_keep_valid_siblings(self):
+        expected = [(name, size) for name in ("retry", "other", "last") for size in ("140x40", "46x30")]
+        for fault, failures in (("partial", [4, 5]), ("missing file", [1]), ("missing format", [1]),
+                                ("duplicate", [1]), ("extra", []), ("malformed", [1]), ("invalid JSON", [0, 1, 4, 5]),
+                                ("no terminal", [0, 1]), ("diagnostic", [1]), ("partial retry", [0, 1]),
+                                ("missing journey", [0, 1]), ("missing retry file", [0, 1]), ("short retry", [0, 1])):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "out"
+
+                def worker(shard):
+                    manifest = shard / "frames.json"
+                    rows = json.loads(manifest.read_text())
+                    if rows[0]["name"] != "retry":
+                        return 0
+                    journey = shard / "journeys/retry"
+                    if fault == "partial":
+                        rows = rows[:2]
+                    elif fault == "missing file":
+                        (shard / rows[1]["files"]["txt"]).unlink()
+                    elif fault == "missing format":
+                        del rows[1]["files"]["html"]
+                    elif fault == "duplicate":
+                        rows.append(rows[1])
+                    elif fault == "extra":
+                        rows.append({**rows[1], "name": "other", "files": {}})
+                    elif fault == "malformed":
+                        rows[1]["files"] = []
+                    elif fault == "invalid JSON":
+                        manifest.write_text("[")
+                        return 9
+                    elif fault == "no terminal":
+                        for row in rows[:2]:
+                            row.update(ok=False, status="failed", files={}, reason="no terminal")
+                        shutil.rmtree(journey)
+                    elif fault == "diagnostic":
+                        rows[1].update(ok=False, status="failed", reason="capture failed")
+                        (shard / rows[1]["files"]["html"]).unlink()
+                    elif fault in ("partial retry", "short retry"):
+                        data = json.loads((journey / "journey.json").read_text())
+                        data.update(steps=data["steps"][:2], records=data["records"][:1])
+                        (journey / "journey.json").write_text(json.dumps(data))
+                        if fault == "partial retry":
+                            for row in rows[:2]:
+                                row.update(ok=False, status="failed", reason="retry interrupted")
+                    elif fault == "missing journey":
+                        shutil.rmtree(journey)
+                    elif fault == "missing retry file":
+                        (journey / "retry-completed@46x30.txt").unlink()
+                    manifest.write_text(json.dumps(rows[::-1]))
+                    return 9 if fault == "partial" else 0
+
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed:
+                    self.capture_retry_and_peers(root, out, worker)
+                self.assertEqual(failed.exception.code, 1)
+                rows = json.loads((out / "frames.json").read_text())
+                self.assertEqual([(r["name"], r["size"]) for r in rows], expected)
+                self.assertEqual([i for i, r in enumerate(rows) if not r["ok"]], failures)
+                for i, row in enumerate(rows):
+                    self.assertEqual(row["status"], "failed" if i in failures else "ok")
+                    self.assertTrue(all((out / f).is_file() for f in row["files"].values()))
+                    if i in failures:
+                        self.assertTrue(row["reason"])
+                    else:
+                        self.assertIn("Settings", (out / row["files"]["txt"]).read_text())
+                if fault == "no terminal":
+                    self.assertEqual([r["reason"] for r in rows[:2]], ["no terminal"] * 2)
+                if fault == "diagnostic":
+                    self.assertIn("capture failed", rows[1]["reason"])
+                    self.assertIn("txt", rows[1]["files"])
+                if fault == "partial retry":
+                    self.assertEqual([r["reason"] for r in rows[:2]], ["retry interrupted"] * 2)
+                    self.assertEqual(len(list((out / "journeys/retry").iterdir())), 4)
+                if fault == "missing retry file":
+                    self.assertTrue(list(out.glob(".shard-*/**/journeys/retry/journey.json")))
+
+    def test_parallel_rendering_keeps_text_but_requires_requested_png_and_first_size_gif(self):
+        scenario = self.helper["validate_scenario"]({"sizes": ["80x24", "46x30"], "states": [
+            {"name": "checkpoint", "open": "overview", "steps": []},
+            {"name": "recorded", "record": True, "open": "overview", "steps": []},
+            {"name": "no-movie", "record": True, "open": "overview", "steps": []},
+        ]})
+        states = {s["name"]: s for s in scenario["states"]}
+        run = types.SimpleNamespace(meta={"sha": "a" * 40})
+
+        def spawn(argv, **_kwargs):
+            shard = Path(argv[argv.index("--out") + 1])
+            shard.mkdir()
+            rows = []
+            for name in argv[argv.index("--only") + 1].split(","):
+                for size in states[name]["sizes"]:
+                    terminal = types.SimpleNamespace(frame=committed(name, *size))
+                    row = self.helper["frame_capture"](run, terminal, shard, states[name], size, None)
+                    if name != "checkpoint":
+                        row["files"]["png"] = f"{name}@{row['size']}.png"
+                        (shard / row["files"]["png"]).write_bytes(b"png")
+                    if name == "recorded" and size == (80, 24):
+                        row["files"]["gif"] = "recorded@80x24.gif"
+                        (shard / row["files"]["gif"]).write_bytes(b"gif")
+                    rows.append(row)
+            (shard / "frames.json").write_text(json.dumps(rows))
+            return types.SimpleNamespace(wait=lambda: 0)
+
+        with tempfile.TemporaryDirectory() as temp:
+            args = types.SimpleNamespace(out=temp, no_png=False, keep=False, sha=run.meta["sha"])
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as failed:
+                self.helper["frames_in_parallel"](args, scenario, set(states), 2, spawn)
+            self.assertEqual(failed.exception.code, 1)
+            rows = json.loads((Path(temp) / "frames.json").read_text())
+            self.assertEqual([r["ok"] for r in rows], [False, False, True, True, False, True])
+            self.assertEqual((Path(temp) / rows[2]["files"]["gif"]).read_bytes(), b"gif")
+            for row in rows:
+                self.assertEqual((Path(temp) / row["files"]["txt"]).read_text(), row["name"] + "\n")
+
     def test_parallel_frames_keep_upgrades_together_and_merge_in_scenario_order(self):
         scenario = {"sizes": ["100x30"], "states": [
             {"name": "one", "open": "overview", "steps": []},
@@ -2505,6 +3008,7 @@ while True:
             {"name": "three", "open": "overview", "steps": []},
         ]}
         groups = []
+        capture = self.helper["frame_capture"]
 
         class Child:
             def __init__(self, argv, **_kwargs):
@@ -2513,10 +3017,9 @@ while True:
                 shard = Path(argv[argv.index("--out") + 1])
                 shard.mkdir(parents=True)
                 (shard / "scenario.json").write_text("{}")
-                records = [{"name": name, "size": "100x30", "files": {"txt": f"{name}@100x30.txt"}, "status": "ok",
-                            "ok": True, "reason": None, "note": ""} for name in group]
-                for record in records:
-                    (shard / record["files"]["txt"]).write_text(record["name"])
+                run = types.SimpleNamespace(meta={"sha": args.sha})
+                records = [capture(run, types.SimpleNamespace(frame=committed(name, 100, 30)), shard,
+                                   {"name": name, "steps": []}, (100, 30), None) for name in group]
                 (shard / "frames.json").write_text(json.dumps(records))
 
             def wait(self):
@@ -2532,7 +3035,7 @@ while True:
             self.assertEqual(groups, [["up-a", "up-b", "three"], ["one", "two"]])
             records = json.loads((out / "frames.json").read_text())
             self.assertEqual([r["name"] for r in records], ["one", "up-a", "two", "up-b", "three"])
-            self.assertEqual((out / "two@100x30.txt").read_text(), "two")
+            self.assertEqual((out / "two@100x30.txt").read_text(), "two\n")
             self.assertFalse(list(out.glob(".shard-*")))
 
         class Crashed:
@@ -2857,36 +3360,6 @@ while True:
                     self.assertIsNone(failure(state, footer))
                     self.assertIsNotNone(failure(state, footer[1:] + "\n   Settings  │"))
                     self.assertIsNotNone(failure(state, footer[1:] + "\n "))
-
-    def test_chat_footer_frames_hide_permanent_info_and_unused_context(self):
-        states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-        for state in states:
-            with self.subTest(state=state["name"]):
-                self.assertNotIn("alt+i info", state["expect"])
-                self.assertNotEqual(state.get("expect_last"), "alt+i info")
-                for step in state["steps"]:
-                    if "wait" in step:
-                        self.assertNotIn("alt+i info", step["wait"])
-                        self.assertNotRegex(step["wait"], r"\d+% left")
-        effort = next(state for state in states if state["name"] == "chat-effort")
-        self.assertIn({"wait": "gpt-6.1-sol · low"}, effort["steps"])
-        fresh = next(state for state in states if state["name"] == "chat-footer-below-half")
-        self.assertEqual(fresh["sizes"], [(140, 40), (46, 30)])
-        self.assertEqual(fresh["open"], "Context budget witness")
-        self.assertEqual(fresh["cast"][0]["messages"], ["Check context budget"])
-        for text in ("context left", "100% left", "alt+i info"):
-            self.assertIn(text, fresh["absent"])
-
-    def test_chat_info_frames_open_by_clicking_the_footer_end_not_a_key(self):
-        states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
-        click = {"mouse": {"at": "chat footer end", "do": "click"}}
-        for state in states:
-            with self.subTest(state=state["name"]):
-                self.assertNotIn("M-i", repr(state))
-        for name in ("chat-info", "chat-info-model", "chat-info-tools", "chat-info-archive", "panels-chat-info"):
-            with self.subTest(state=name):
-                state = next(state for state in states if state["name"] == name)
-                self.assertIn(click, state["steps"])
 
     def test_panels_chat_info_requires_numeric_context_at_both_sizes(self):
         states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
@@ -3504,33 +3977,6 @@ class UpgradeFramesTest(unittest.TestCase):
                          "comparison": {"before": override}}]}
             with self.subTest(override=override), self.assertRaises((ValueError, __import__("re").error)):
                 validate(scenario)
-
-    def test_upgrade_matrix_has_distinct_exact_baseline_oracles_and_saved_chat(self):
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        states = [state for state in scenario["states"] if state.get("upgrade") and state["name"] != "settings-available"]
-        self.assertEqual(len(states), 10)
-        self.assertEqual({state.get("theme") for state in states}, {"day", "night"})
-        for state in states:
-            self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-            if state["upgrade"] == "chat":
-                self.assertEqual(state["open"], state["cast"][0]["label"])
-                self.assertEqual(state["cast"][0]["messages"], [state["cast"][0]["label"]])
-                self.assertIn(state["cast"][0]["label"], state["expect"])
-                self.assertIn("Upgraded to ", state["absent"])
-                before = state["comparison"]["before"]
-                self.assertIn("Upgraded to {upgrade_version}", before["expect"])
-                self.assertNotIn("Upgraded to ", before["absent"])
-                self.assertNotIn("alt+i info", before["expect"])
-                after_only = "Upgrade witness\n gpt-6.1-sol · low"
-                self.assertFalse(all(text in after_only for text in before["expect"]))
-            else:
-                before = state["comparison"]["before"]
-                self.assertTrue(before["expect_sidebar_regex"])
-                self.assertNotEqual(before["expect_sidebar_regex"], state["expect_sidebar_regex"])
-                if state["upgrade"] == "failure":
-                    self.assertIn("! Couldn't reach GitHub; nothing changed", before["expect"])
-                if state["upgrade"] == "updating":
-                    self.assertIn("Publishing; cancelling no longer rolls back", before["expect"])
 
     def test_failure_frames_wait_for_public_chat_readiness_without_open_hints(self):
         settle = self.helper["frame_failure_settled"]

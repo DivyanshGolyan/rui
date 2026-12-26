@@ -49,6 +49,59 @@ pub const leader_on = "\x1b[208m";
 pub const quoted_leader_on = "\x1b[210m";
 pub const leader_off = "\x1b[209m";
 
+pub const quote_leader = quoted_leader_on ++ "│" ++ leader_off ++ " ";
+pub const inline_code = "\x1b[219m";
+
+pub const CodeTone = enum(u2) {
+    plain,
+    keyword,
+    literal,
+    comment,
+
+    pub fn code(tone: CodeTone) []const u8 {
+        return switch (tone) {
+            .plain => "\x1b[215m",
+            .keyword => "\x1b[216m",
+            .literal => "\x1b[217m",
+            .comment => "\x1b[218m",
+        };
+    }
+};
+
+pub const CodeHeader = struct {
+    line: ?u64,
+    language: []const u8,
+
+    const prefix = "rui-code:";
+    pub const action_cells = 6;
+
+    pub fn write(header: CodeHeader, out: *std.Io.Writer) !void {
+        try out.writeAll(link_open ++ prefix);
+        if (header.line) |line| try out.print("{d}", .{line});
+        try out.writeByte(':');
+        try out.writeAll(if (validLanguage(header.language)) header.language else "code");
+        try out.writeAll(link_end ++ link_close ++ quoted_leader_on ++ "\n" ++ leader_off);
+    }
+
+    fn validLanguage(token: []const u8) bool {
+        if (token.len == 0 or token.len > 32) return false;
+        for (token) |byte| switch (byte) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '+', '#', '.', '-' => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    pub fn parse(uri: []const u8) ?CodeHeader {
+        if (!std.mem.startsWith(u8, uri, prefix)) return null;
+        const separator = std.mem.indexOfScalarPos(u8, uri, prefix.len, ':') orelse return null;
+        const line = uri[prefix.len..separator];
+        const language = uri[separator + 1 ..];
+        if (!validLanguage(language)) return null;
+        return .{ .line = if (line.len == 0) null else std.fmt.parseInt(u64, line, 10) catch return null, .language = language };
+    }
+};
+
 pub const gutter = leader_on ++ "  " ++ leader_off;
 
 pub const body_on = "\x1b[200m";

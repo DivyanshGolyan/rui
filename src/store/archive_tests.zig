@@ -317,7 +317,7 @@ fn attachedFamily(storage: *Store, tmp: *std.testing.TmpDir) !Family {
     const listing = try fixtures.TestingListing.read(storage, tmp, .{ .archive = .all });
     try std.testing.expectEqual(@as(usize, 2), listing.count);
     var child: protocol.Bounded(protocol.max_session_bytes) = .{};
-    try child.set(&listing.references[1]);
+    try child.set(&listing.references[0]);
     return .{ .parent = parent, .child = child };
 }
 
@@ -564,8 +564,7 @@ fn configureInWorkspace(storage: *Store, key: []const u8, workspace: []const u8)
 const ListWalk = struct {
     refs: [256][6]u8 = undefined,
     count: usize = 0,
-    after: u64 = 0,
-    ceiling: u64 = 0,
+    before: u64 = 0,
     more: bool = false,
 
     pub fn head(_: *ListWalk) !void {}
@@ -579,8 +578,7 @@ const ListWalk = struct {
         switch (value) {
             .full => |full| {
                 self.more = true;
-                self.after = full.after;
-                self.ceiling = full.ceiling;
+                self.before = full.before;
             },
             .last => self.more = false,
             .changed => return error.TestUnexpectedResult,
@@ -610,8 +608,7 @@ fn walkAll(storage: *Store, archive: session_archive.Filter, workspace: ?[]const
             count += 1;
         }
         if (!walk.more) return count;
-        request.after = walk.after;
-        request.ceiling = walk.ceiling;
+        request.before = walk.before;
     }
 }
 
@@ -698,7 +695,9 @@ test "Session list membership and order equal the state reference for every filt
             for (workspaces) |workspace| for (filters) |filter| {
                 var expected: [64][6]u8 = undefined;
                 var expected_count: usize = 0;
-                for (created[0..created_count], in_other[0..created_count]) |session, is_other| {
+                for (0..created_count) |newest| {
+                    const session = created[created_count - 1 - newest];
+                    const is_other = in_other[created_count - 1 - newest];
                     if (workspace != null and !is_other) continue;
                     const observation = try storage.inspectSessionForTesting(session.slice());
                     try std.testing.expect(observation.found);
@@ -1493,10 +1492,10 @@ test "Session list active page work stays bounded as other open turns and action
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            _ = try testing.configureTestSession(&storage, "active-before");
+            const older = try testing.configureTestSession(&storage, "active-before");
             const fixed = try testing.configureTestSession(&storage, "active-fixed");
             const seq = try testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{fixed.slice()});
-            const request: protocol.ListSessions = .{ .after = seq - 1, .ceiling = seq };
+            const request: protocol.ListSessions = .{ .before = seq + 1 };
             var peers: usize = 0;
             var baseline: u64 = 0;
             for ([_]usize{ 1, 32, 512 }) |count| {
@@ -1513,7 +1512,7 @@ test "Session list active page work stays bounded as other open turns and action
                 defer counter.cancel();
                 const page = try fixtures.TestingListing.read(&storage, &tmp, request);
                 const cost = try counter.finish();
-                try page.expectReferences(&.{fixed.slice()[0..protocol.session_id_bytes].*});
+                try page.expectReferences(&.{ fixed.slice()[0..protocol.session_id_bytes].*, older.slice()[0..protocol.session_id_bytes].* });
                 try std.testing.expect(page.next == null);
                 if (count == 1) baseline = cost;
                 const bound: testing.WorkBound = switch (case.engine) {

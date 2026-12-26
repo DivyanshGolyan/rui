@@ -549,7 +549,7 @@ def stdin_start_contract():
         destinations = {value["context"]["session"] for value in first_admissions}
         assert len(destinations) == 1 and session not in destinations, first_admissions
         second = destinations.pop()
-        assert [row["reference"] for row in fixture.command("session", "list", "--store", store, "--all")["sessions"]] == [session, second]
+        assert [row["reference"] for row in fixture.command("session", "list", "--store", store, "--all")["sessions"]] == [second, session]
         assert fixture.command("session", "inspect", "--store", store, "--session", second)["pending_messages"] == "1"
         reasoning = chat_model(listed=("high", "xhigh"))
         defaults_reply = invoke("defaults", "configure", "--connection", "codex", "--model", reasoning,

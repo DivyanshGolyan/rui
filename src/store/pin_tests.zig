@@ -130,18 +130,18 @@ test "Session pin-only commits appear in changed listing without changing creati
                 id.* = try testing.configureTestSession(&storage, try std.fmt.bufPrint(&key, "pin-page-{d}", .{index}));
             }
             const initial = try fixtures.TestingListing.read(&storage, &tmp, .{});
-            var pin = try command("pin-page-last", ids[ids.len - 1].slice(), true);
+            var pin = try command("pin-page-last", ids[0].slice(), true);
             try expectAccepted(storage.pinSession(&pin, .{}), true, false);
             const next = try fixtures.TestingListing.read(&storage, &tmp, initial.next.?);
-            try next.expectReferences(&.{ids[ids.len - 1].slice()[0..protocol.session_id_bytes].*});
+            try next.expectReferences(&.{ids[0].slice()[0..protocol.session_id_bytes].*});
             const changed = try fixtures.TestingListing.read(&storage, &tmp, .{ .since = initial.since });
             try std.testing.expectEqual(protocol.ListDelta.changed, changed.delta);
-            try changed.expectReferences(&.{ids[ids.len - 1].slice()[0..protocol.session_id_bytes].*});
+            try changed.expectReferences(&.{ids[0].slice()[0..protocol.session_id_bytes].*});
             pin.pinned = false;
             try pin.key.set("pin-page-unpin");
             try expectAccepted(storage.pinSession(&pin, .{}), false, false);
             const unpinned = try fixtures.TestingListing.read(&storage, &tmp, .{ .since = changed.since });
-            try unpinned.expectReferences(&.{ids[ids.len - 1].slice()[0..protocol.session_id_bytes].*});
+            try unpinned.expectReferences(&.{ids[0].slice()[0..protocol.session_id_bytes].*});
         }
     }.run);
 }
