@@ -1408,7 +1408,10 @@ while True:
                   {"label": "Child", "workspace": "code/rui", "mode": "ask", "creator": "Root", "attached": False,
                    "messages": ["child"]}],
             steps=[{"host": "suspend"}, {"host": "resume"}, {"host": "pause"}, {"wait": "x", "empty_composer": True},
-                   {"wait": "x", "min_columns": 140}, {"select_row": "Root"},
+                   {"wait": "x", "min_columns": 140}, {"gone": "x", "min_columns": 140}, 
+                   {"birth": {"label": "New", "creator": "Root", "mode": "ask", "messages": ["x"]}},
+                   {"select_row": "Root"},
+                   {"mouse": {"at": "Root", "do": "click", "button": "middle"}},
                    {"mouse": {"at": [0, 0], "do": "wheel-up", "button": "right"}},
                    {"mouse": {"at": "Settings", "do": "click"}, "repaint": False}],
             expect_viewport={"46x30": {"expect": ["Root"]}}, expect=[], full_overview=True, absent=["Loading"],
@@ -1455,6 +1458,11 @@ while True:
             ({"expect_background": {"a\nb": "#ffffff"}}, "expect_background"),
             ({"expect_style": [{"text": "x"}]}, "expect_style"),
             ({"expect_style": [{"text": "x", "within": "y", "bold": True}]}, "expect_style"),
+            *(({"expect_dim": [{"text": text, "dim": True}]}, "expect_dim") for text in ("", "a\nb")),
+            *(({"expect_style": [{"text": "x", "bold": True, **change}]}, "expect_style") for change in (
+                {"unknown": 1}, {"draft": 1}, {"text": ""}, {"text": "a\nb"})),
+            ({"expect_next": {"label": "a\nb"}}, "expect_next"), ({"expect_last": ""}, "expect_last"),
+            ({"expect_background": {"": "#ffffff"}}, "expect_background"), ({"expect_background": {"x": 1}}, "expect_background"),
             ({"expect_viewport": {"wrong": {"expect": ["x"]}}}, "viewport"),
             (step({"unknown": "x"}), "step"), (step({"text": "x", "keys": ["Enter"]}), "step"),
             (step({"keys": ["NotAKey"]}), "key"), (step({"wait": "x", "timeout": -1}), "timeout"),
@@ -1464,10 +1472,13 @@ while True:
             ({**step({"host": "restart"}), "upgrade": "failure"}, "upgrade"),
             (step({"birth": {"label": "New", "creator": "Fix it", "mode": "ask", "messages": ["x"], "tools": 1}}), "birth"),
             (step({"host": "resume"}), "Host"), (step({"host": "suspend"}, {"host": "suspend"}), "Host"),
-            (step({"host": "suspend"}, {"host": "pause"}), "Host"),
-            (step({"gone": "x", "empty_composer": True}), "empty_composer"),
+            *((step({"host": "suspend"}, {"host": action}), "Host") for action in ("pause", "start")),
+            (step({"gone": "x", "empty_composer": True}), "empty_composer"), (step({"wait": "x", "empty_composer": 1}), "empty_composer"),
+            (step({"wait": "x", "min_columns": 0}), "min_columns"),
             (step({"wait": "x", "min_columns": True}), "min_columns"), (step({"keys": ["Enter"], "min_columns": 140}), "min_columns"),
-            (step({"mouse": "x"}), "mouse"), (step({"mouse": {"at": "x"}}), "mouse"),
+            (step({"mouse": "x"}), "mouse"), (step({"mouse": ["at", "do"]}), "mouse"),
+            *((step({"mouse": {"at": at, "do": "click"}}), "mouse") for at in ("", [0], [0, 0, 0], [0.5, 0])),
+            (step({"mouse": {"at": "x"}}), "mouse"),
             (step({"mouse": {"at": "x", "do": "drag"}}), "mouse"), (step({"mouse": {"at": "a\nb", "do": "click"}}), "mouse"),
             (step({"mouse": {"at": [-1, 0], "do": "click"}}), "mouse"),
             (step({"mouse": {"at": "x", "do": "click", "button": "four"}}), "mouse"),
@@ -1830,8 +1841,9 @@ while True:
                 with patch.dict(command.__globals__, {"load_build": lambda _sha: {"screen_library": library},
                                                       "cmd_new": allocate}), \
                         patch("shutil.which", return_value=None), patch("subprocess.run") as render, \
-                        contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                        contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as refused:
                     command(args)
+                self.assertEqual(refused.exception.code, 2)
                 allocate.assert_not_called()
                 render.assert_not_called()
                 for word in named:
@@ -1844,8 +1856,9 @@ while True:
             with self.subTest(command=name), patch.dict(command.__globals__, {
                     "Run": lambda _path: types.SimpleNamespace(meta={"sha": "a" * 40}),
                     "load_build": lambda _sha: {"screen_library": None}}), \
-                    contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as refused:
                 command(args)
+            self.assertEqual(refused.exception.code, 2)
             self.assertIn("screen library", err.getvalue())
 
     @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
@@ -2193,9 +2206,10 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
                 self.assertEqual(shown, set() if options.get("explicit") else {self.head, self.base})
                 self.assertEqual(data["pairs"][0]["new"], label == "new screen")
                 out_check(label)
-        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as refused:
             self.compare_recipes(recipe("Head"), recipe("Base"), selected="future",
                                  checkout=recipe("Future", "future"))
+        self.assertEqual(refused.exception.code, 2)
         self.assertIn("future", stderr.getvalue())
 
     def compare_recipes(self, head_recipe, base_recipe, *, selected="overview", explicit=False,
