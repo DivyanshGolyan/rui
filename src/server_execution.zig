@@ -8804,6 +8804,7 @@ test "a turn opened on a second lane asks for a fresh MCP list" {
     run.history_memos = try .reserve(run.slots.capacity(), host.path());
     defer run.history_memos.deinit(io);
     try owner.startup(io, storage, null, null);
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, server_mcp_settings.nowMs(io)));
     const session = try testing.configureTestSessionHomedOn(storage, 1, run.lane_count, "second-lane");
     try testing.submitTestMessage(storage, &host.tmp, "input", "input", session.slice(), "work");
     try std.testing.expectEqual(null, owner.wakeAt());
