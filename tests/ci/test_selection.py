@@ -31,7 +31,7 @@ from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BROAD, BUILD_HUB,
                           dependency_entries, documentation, execution_batches, fixture_rows,
                           live_mysql_suites, matches, mysql_provisioning, select, setup_requirements, tooling,
                           tree_fixture_literals, tree_graph, unchanged_self_checks, unit_source, uses_live_mysql)
-from strict_paths import STRICT
+from strict_paths import strict
 from platform_boundary import MAC_PATHS
 from qualification import LONG_GATES, NATIVE, SHARDS_BESIDE_LONG_GATE, qualification, shards
 
@@ -105,10 +105,6 @@ def named_paths(patterns):
     named = {pattern for pattern in included if not any(char in pattern for char in "*?[")}
     named |= {path for path in tracked if matches(path, patterns)}
     return sorted(path for path in named if matches(path, patterns))
-
-
-def sample_path(pattern):
-    return pattern.replace("*", "probe") + ("probe" if pattern.endswith("/") else "")
 
 
 class AssertedTextSelectionTest(unittest.TestCase):
@@ -850,9 +846,8 @@ class SelectionTest(unittest.TestCase):
 
     def test_strict_paths_never_retry(self):
         graph = self.graph({})
-        for pattern in STRICT:
-            with self.subTest(pattern=pattern):
-                path = sample_path(pattern)
+        for path in ("src/store/unnamed_probe.zig", "src/server_probe.zig", *strict(named_paths(("*",)))):
+            with self.subTest(path=path):
                 self.assertFalse(self.select(graph, path)["retry"])
                 self.assertFalse(self.select(graph, "src/unnamed_probe.zig", path)["retry"])
         for path in ("src/unnamed_probe.zig", "src/unnamed_probe.c", "tests/integration/unnamed_probe.py",
@@ -862,7 +857,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_a_mac_path_requires_the_mac_run_on_review_only(self):
         graph = self.graph({})
-        for path in map(sample_path, MAC_PATHS):
+        for path in ("src/unnamed_probe.c", "release/unnamed_probe.sh", *named_paths(MAC_PATHS)):
             for phase in ("review", "development"):
                 with self.subTest(phase=phase, path=path):
                     self.assertEqual(self.select(graph, path, phase=phase)["mac_required"], phase == "review")
