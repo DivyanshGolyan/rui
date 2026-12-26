@@ -2240,10 +2240,9 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         ]
         for label, head, base, options, expected in cases:
             with self.subTest(label):
-                ran, shown, data, out_check = self.compare_recipes(head, base, **options)
-                self.assertEqual(ran, [(sha, "overview", [{"wait": text}], [text])
-                                       for sha, text in zip((self.base, self.head)[-len(expected):], expected)])
-                self.assertEqual(shown, set() if options.get("explicit") else {self.head, self.base})
+                ran, data, out_check = self.compare_recipes(head, base, **options)
+                self.assertEqual(ran, [(side, "overview", [{"wait": text}], [text])
+                                       for side, text in zip(("base", "head")[-len(expected):], expected)])
                 self.assertEqual((data["pairs"][0]["new"], data["pairs"][0]["same"]),
                                  (label == "new screen", expected[0] == expected[-1] and label != "new screen"))
                 out_check(label)
@@ -2259,39 +2258,42 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
-        fake_script = root / "a/b/c/d/verify-rui"
-        fake_script.parent.mkdir(parents=True)
-        head_path = fake_script.with_name("frames.json")
+        scripts = root / "checkout" / SCRIPT.parent.relative_to(SCRIPT.parents[4])
+        scripts.mkdir(parents=True)
+        head_path = scripts / "frames.json"
+
+        def git(*argv):
+            return subprocess.check_output(["git", "-C", str(scripts), "-c", "user.name=t", "-c", "user.email=t@t.invalid",
+                                            *argv], text=True).strip()
+        git("init", "-q", str(root / "checkout"))
+        shas = {}
+        for side, committed_recipe in (("base", base_recipe), ("head", head_recipe)):
+            head_path.write_text(json.dumps(committed_recipe))
+            git("add", "frames.json")
+            git("commit", "-q", "--allow-empty", "-m", side)
+            shas[git("rev-parse", "HEAD")] = side
         head_path.write_text(json.dumps(checkout or head_recipe))
-        ran, shown = [], set()
+        base, head = shas
+        ran = []
 
         def run(args):
-            states = self.helper["load_scenario"](args.scenario or head_path, args.sizes)["states"]
-            state, = [state for state in states if state["name"] in args.only.split(",")]
-            ran.append((args.sha, state["name"], state["steps"], state["expect"]))
-            record = self.capture(Path(args.out), name=state["name"], cells=state["expect"][0], sha=args.sha)
-            failed = args.sha == self.base and fail_before
-            if failed:
-                record.update(ok=False, reason="base readiness failed", status="failed")
-            (Path(args.out) / "frames.json").write_text(json.dumps([record]))
+            states = {state["name"]: state
+                      for state in self.helper["load_scenario"](args.scenario or head_path, args.sizes)["states"]}
+            records, failed = [], fail_before and args.sha == base
+            for name in args.only.split(","):
+                ran.append((shas[args.sha], name, states[name]["steps"], states[name]["expect"]))
+                records.append(self.capture(Path(args.out), name=name, cells=states[name]["expect"][0], sha=args.sha))
+                if failed:
+                    records[-1].update(ok=False, reason="base readiness failed", status="failed")
+            (Path(args.out) / "frames.json").write_text(json.dumps(records))
             if failed:
                 raise SystemExit(1)
 
-        def output(argv, **_kwargs):
-            if argv[1] == "rev-parse":
-                return self.head if argv[-1].startswith(self.head) else self.base
-            committed_recipes = {f"{sha}:.claude/skills/verify-rui/scripts/frames.json": recipe
-                                 for sha, recipe in ((self.head, head_recipe), (self.base, base_recipe))}
-            if argv[-1] not in committed_recipes:
-                raise subprocess.CalledProcessError(128, argv)
-            shown.add(argv[-1].split(":")[0])
-            return json.dumps(committed_recipes[argv[-1]])
-
-        args = types.SimpleNamespace(sha=self.head, before=self.base, out=str(root / "out"), only=selected,
+        args = types.SimpleNamespace(sha=head, before=base, out=str(root / "out"), only=selected,
                                      sizes=None, scenario=str(head_path) if explicit else None, record=False)
-        with patch.dict(command.__globals__, HERE=fake_script, run_frames=run, load_build=lambda sha: {},
+        with patch.dict(command.__globals__, HERE=scripts / "verify-rui", run_frames=run, load_build=lambda sha: {},
                         require_screen=lambda _: None), \
-                patch("subprocess.check_output", side_effect=output), contextlib.redirect_stdout(io.StringIO()):
+                contextlib.chdir(root / "checkout"), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit) if fail_before else contextlib.nullcontext() as stopped:
                 command(args)
             if fail_before:
@@ -2305,7 +2307,7 @@ with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.
             files = self.helper["publication_frames"](root / "out", include_same=True)[3]
             self.assertEqual(any(name.startswith("before/") for name in files), label != "new screen")
 
-        return ran, shown, json.loads((root / "out/pairs.json").read_text()), publishable
+        return ran, json.loads((root / "out/pairs.json").read_text()), publishable
 
 
 class UpgradeFramesTest(unittest.TestCase):
