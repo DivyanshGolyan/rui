@@ -420,18 +420,24 @@ fn value(self: *const Self, row: Row) []const u8 {
     };
 }
 
-fn tail(self: *Self, row: Row, facts: Upgrade) ?[]const u8 {
+fn tail(self: *Self, row: Row, facts: Upgrade, window: upgrade_status.Window) ?[]const u8 {
     if (self.requests.saving == row) return " · saving";
     if (self.failures.get(row)) |failure| return failure;
     if (row != .version) return null;
-    return upgrade_status.versionTail(.{ .running = self.version, .relaunch_held = facts.relaunch_held }, facts.run, facts.release, &self.upgrade_buffer);
+    return upgrade_status.versionTail(window, facts.run, facts.release, &self.upgrade_buffer);
 }
 
 fn bind(self: *Self) void {
+    self.bindWidth(upgrade_status.max_line_bytes);
+}
+
+fn bindWidth(self: *Self, columns: usize) void {
     _ = self.model_choice.validate();
     const custom_choice = if (self.model_choice.isActive()) self.model_choice.field(@backingInt(Row.model)) else null;
     const startup_choice = self.startupModelOpen();
     const facts: Upgrade = if (self.backend) |backend| backend.upgrade_facts(backend.context) else .{};
+    const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
+    const window: upgrade_status.Window = .{ .running = self.version, .relaunch_held = facts.relaunch_held, .columns = columns, .unicode = caps.unicode };
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
@@ -447,11 +453,10 @@ fn bind(self: *Self) void {
         },
         .value = self.value(row),
         .toggle = if (row == .notifications and !self.stored.failed) self.stored.values.notifications else null,
-        .tail = self.tail(row, facts),
+        .tail = self.tail(row, facts, window),
         .selectable = row != .memory,
         .visible = row != .memory and (!startup_choice or row == .model) and (row != .profiling or (self.backend != null and self.backend.?.profiling != null)),
     };
-    const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
     const look: @import("Dialog.zig").Look = .of(caps);
     self.model_choice.present(.{
         .unicode = caps.unicode,
@@ -465,7 +470,7 @@ fn bind(self: *Self) void {
     });
     self.panel.present(.{
         .title = if (startup_choice) self.model_choice.pickProvider().slice() else "Rui",
-        .status = if (startup_choice) null else facts.recoveryNotice(),
+        .status = if (!startup_choice and facts.relaunch_held) upgrade_status.recovery_notice else null,
         .top_rule = false,
         .unicode = caps.unicode,
         .fields = &self.fields,
@@ -1290,9 +1295,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (info.confirm_sign_out) |*confirm| return self.drawSignOut(ctx, &confirm.panel, confirm.target);
         return self.drawInfo(ctx, info);
     }
-    self.bind();
-    if (self.panel.listCursor(@backingInt(Row.effort)) != null) self.showEfforts();
     const size = ctx.max.size();
+    self.bindWidth(Panel.valueWidth(size.width));
+    if (self.panel.listCursor(@backingInt(Row.effort)) != null) self.showEfforts();
     if (size.width == 0 or size.height == 0) return .empty(self.widget());
     const memory = if (self.backend) |backend| (if (backend.memory) |read| read(backend.context) else null) else null;
     const text = try @import("memory_text.zig").fit(ctx.arena, memory, self.panel.props.unicode, Panel.valueWidth(size.width));
@@ -1631,7 +1636,8 @@ test "App settings choices submit typed edits and show saved values after the ba
     page.select(.version);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.upgrades);
-    try std.testing.expectEqualStrings(upgrade_status.fieldTail(.{ .running = page.version }, .checking, &page.upgrade_buffer), page.tail(.version, Fixture.upgradeFacts(&fixture)).?);
+    page.bind();
+    try std.testing.expectEqualStrings(" · checking for updates…", page.fields[@backingInt(Row.version)].tail.?);
 }
 
 test "App settings Enter and click toggle Notifications from a complete displayed value or a fresh read" {
@@ -1909,7 +1915,9 @@ test "opening Settings asks for an update check, and the Version row says what t
     };
     for (cases) |case| {
         fixture.release_shown = case[0];
-        if (case[1]) |words| try std.testing.expectEqualStrings(words, page.tail(.version, Fixture.upgradeFacts(&fixture)).?) else try std.testing.expectEqual(null, page.tail(.version, Fixture.upgradeFacts(&fixture)));
+        page.bind();
+        const shown = page.fields[@backingInt(Row.version)].tail;
+        if (case[1]) |words| try std.testing.expectEqualStrings(words, shown.?) else try std.testing.expectEqual(null, shown);
     }
 }
 
@@ -1929,6 +1937,33 @@ test "Settings Version distinguishes the running client from a different install
         page.bind();
         try std.testing.expectEqualStrings(case[2], page.fields[@backingInt(Row.version)].tail.?);
     }
+}
+
+test "Settings Version distinguishes both releases in a narrow panel" {
+    const installed: upgrade_status.Version = .{ .schema = 191, .patch = 10001 };
+    var fixture: Fixture = .{};
+    var page: Self = .{ .backend = fixture.backend(), .version = "0.190.10000" };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |unicode| for ([_]upgrade_status.Ended{
+        .{ .up_to_date = installed },
+        .{ .upgraded = .{ .version = installed, .restarted = true } },
+        .{ .superseded = installed },
+        .{ .incompatible = installed },
+    }) |ending| {
+        fixture.unicode = unicode;
+        fixture.status = .{ .ended = .{ .how = ending, .outcome = if (ending == .incompatible) .incompatible else .compatible } };
+        const surface = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 20 }, .cell_size = .{} });
+        const body = surface.children[0].surface;
+        var text: std.Io.Writer.Allocating = .init(arena.allocator());
+        for (0..body.size.height) |y| {
+            for (0..body.size.width) |x| try text.writer.writeAll(body.readCell(@intCast(x), @intCast(y)).char.grapheme);
+            try text.writer.writeByte('\n');
+        }
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), "Version         0.190.10000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), if (ending == .incompatible) "restart" else "0.191.10001") != null);
+        _ = arena.reset(.retain_capacity);
+    };
 }
 
 test "App settings page text and ground at 99x20 and 46x20" {

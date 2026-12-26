@@ -7931,7 +7931,7 @@ test "relaunch departure matrix retains the recovery notice through failed and c
         state.upgrade.stand(.{ .ended = .{ .how = ending, .outcome = .unchanged } });
         const shown = backend.upgrade_facts(backend.context);
         try std.testing.expectEqualDeep(ending, shown.run.?.ended.how);
-        try std.testing.expect(shown.recoveryNotice() != null);
+        try std.testing.expect(shown.relaunch_held);
     }
 }
 
@@ -8022,7 +8022,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     overview.leaveForUpgrade(&ctx, outcome);
                     try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), ctx.quit);
                     const held = outcome == .compatible and guidance;
-                    try std.testing.expectEqual(held, overview.state.upgradeFacts().recoveryNotice() != null);
+                    try std.testing.expectEqual(held, overview.state.upgradeFacts().relaunch_held);
                     if (held) try std.testing.expectEqualStrings(upgrade_status.recovery_notice, overview.state.noticeShown().?.text());
                     const request = try overview.finishApp({});
                     try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), request != null);

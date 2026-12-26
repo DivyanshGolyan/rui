@@ -116,7 +116,15 @@ pub const Tone = enum { normal, attention };
 
 pub const Lasts = enum { until_done, notice, persistent };
 
-pub const Line = struct { text: []const u8, tone: Tone, lasts: Lasts };
+pub const Line = struct {
+    text: []const u8,
+    tone: Tone,
+    lasts: Lasts,
+
+    fn finish(writer: *std.Io.Writer, tone: Tone, lasts: Lasts) Line {
+        return .{ .text = writer.buffered(), .tone = tone, .lasts = lasts };
+    }
+};
 
 pub const Script = glyphs.Script;
 
@@ -171,16 +179,16 @@ pub fn line(run: Run, buffer: *[max_line_bytes]u8, script: Script) Line {
     const unicode = script == .unicode;
     const shell = "run rui upgrade in a shell for details";
     var writer = std.Io.Writer.fixed(buffer);
-    const said: struct { Tone, Lasts } = switch (run) {
-        .checking => said: {
+    switch (run) {
+        .checking => {
             writer.writeAll(glyphs.text(unicode, "Checking for updates…")) catch unreachable;
-            break :said .{ .normal, .until_done };
+            return .finish(&writer, .normal, .until_done);
         },
-        .cancelling => said: {
+        .cancelling => {
             writer.writeAll(glyphs.text(unicode, "Cancelling…")) catch unreachable;
-            break :said .{ .normal, .until_done };
+            return .finish(&writer, .normal, .until_done);
         },
-        .installing => |install| said: {
+        .installing => |install| {
             switch (install.step) {
                 .preparing => {
                     writer.print("Preparing Upgrade {s} ", .{dot}) catch unreachable;
@@ -194,41 +202,40 @@ pub fn line(run: Run, buffer: *[max_line_bytes]u8, script: Script) Line {
                 .publishing => writer.writeAll("Publishing; cancelling no longer rolls back") catch unreachable,
                 .restarting => writer.writeAll(glyphs.text(unicode, "Restarting Hosts…")) catch unreachable,
             }
-            break :said .{ .normal, .until_done };
+            return .finish(&writer, .normal, .until_done);
         },
         .ended => |ended| switch (ended.how) {
-            .up_to_date => |version| said: {
+            .up_to_date => |version| {
                 writer.print("Rui is up to date ({f})", .{version}) catch unreachable;
-                break :said .{ .normal, .notice };
+                return .finish(&writer, .normal, .notice);
             },
-            .superseded => said: {
+            .superseded => {
                 writer.writeAll("A newer Rui is already installed; nothing changed") catch unreachable;
-                break :said .{ .normal, .notice };
+                return .finish(&writer, .normal, .notice);
             },
-            .refused => |why| said: {
+            .refused => |why| {
                 writer.print("Can't upgrade here: {s} {s} {s}", .{ refusals.get(why), dot, shell }) catch unreachable;
-                break :said .{ .attention, .notice };
+                return .finish(&writer, .attention, .notice);
             },
-            .cancelled => said: {
+            .cancelled => {
                 writer.writeAll("Upgrade cancelled; nothing changed") catch unreachable;
-                break :said .{ .normal, .notice };
+                return .finish(&writer, .normal, .notice);
             },
-            .failed => |why| said: {
+            .failed => |why| {
                 writer.print("{s}; nothing changed {s} {s}", .{ failure_words.get(why), dot, shell }) catch unreachable;
-                break :said .{ .attention, .notice };
+                return .finish(&writer, .attention, .notice);
             },
-            .upgraded => |done| said: {
+            .upgraded => |done| {
                 writer.print("Upgraded to {f}", .{done.version}) catch unreachable;
                 if (done.restarted) writer.print(" {s} Host restarted", .{dot}) catch unreachable;
-                break :said .{ .normal, .notice };
+                return .finish(&writer, .normal, .notice);
             },
-            .incompatible => |version| said: {
+            .incompatible => |version| {
                 writer.print("Rui {f} installed {s} restart rui to continue {s} your draft is kept until you leave", .{ version, dot, dot }) catch unreachable;
-                break :said .{ .attention, .persistent };
+                return .finish(&writer, .attention, .persistent);
             },
         },
-    };
-    return .{ .text = writer.buffered(), .tone = said[0], .lasts = said[1] };
+    }
 }
 
 const failure_words = std.enums.EnumArray(Failure, []const u8).init(.{
@@ -314,7 +321,27 @@ test "ASCII spells the ellipsis and dot" {
     try std.testing.expectEqualStrings("Preparing Upgrade - restarts every eligible Host (2 found) - esc cancels", line(.{ .installing = .{ .found = .{ .host = .{ .running = 2 } } } }, &buffer, .ascii).text);
 }
 
-pub const Window = struct { running: []const u8, relaunch_held: bool = false };
+pub const Window = struct {
+    running: []const u8,
+    relaunch_held: bool = false,
+    columns: usize = max_line_bytes,
+    unicode: bool = true,
+
+    fn installed(self: Window, version: Version, result: enum { installed, upgraded, incompatible }, buffer: *[max_line_bytes]u8) []const u8 {
+        const reopen = if (self.relaunch_held) "" else " · reopen";
+        const detail = switch (result) {
+            .installed => std.fmt.bufPrint(buffer, " running · {f} installed{s}", .{ version, reopen }),
+            .upgraded => std.fmt.bufPrint(buffer, " running · upgraded to {f}{s}", .{ version, reopen }),
+            .incompatible => std.fmt.bufPrint(buffer, " · {f} installed · restart needed", .{version}),
+        } catch unreachable;
+        const space = self.columns -| self.running.len;
+        if (space >= (std.unicode.utf8CountCodepoints(detail) catch unreachable)) return detail;
+        if (result == .incompatible) return " · restart";
+        const compact = std.fmt.bufPrint(buffer, "{s}{f}", .{ if (self.unicode) " → " else " ->", version }) catch unreachable;
+        if (space >= (std.unicode.utf8CountCodepoints(compact) catch unreachable)) return compact;
+        return if (self.relaunch_held) " · held" else reopen;
+    }
+};
 
 pub fn versionTail(window: Window, run: ?Run, release: Release, buffer: *[max_line_bytes]u8) ?[]const u8 {
     if (run) |shown| return fieldTail(window, shown, buffer);
@@ -344,9 +371,8 @@ test "SH-152 the Version row shows a run's own words while one shows, otherwise 
     };
 }
 
-pub fn fieldTail(window: Window, run: Run, buffer: *[max_line_bytes]u8) []const u8 {
+fn fieldTail(window: Window, run: Run, buffer: *[max_line_bytes]u8) []const u8 {
     var writer = std.Io.Writer.fixed(buffer);
-    const reopen = if (window.relaunch_held) "" else " · reopen";
     const text: []const u8 = switch (run) {
         .checking => " · checking for updates…",
         .cancelling => " · cancelling…",
@@ -357,7 +383,7 @@ pub fn fieldTail(window: Window, run: Run, buffer: *[max_line_bytes]u8) []const 
         },
         .ended => |ended| switch (ended.how) {
             .up_to_date, .superseded => |version| {
-                if (!version.matches(window.running)) return std.fmt.bufPrint(buffer, " running · {f} installed{s}", .{ version, reopen }) catch unreachable;
+                if (!version.matches(window.running)) return window.installed(version, .installed, buffer);
                 return if (ended.how == .up_to_date) " · up to date" else " · newer Rui installed";
             },
             .refused => |why| switch (why) {
@@ -372,14 +398,11 @@ pub fn fieldTail(window: Window, run: Run, buffer: *[max_line_bytes]u8) []const 
                 .release, .other => " · upgrade failed",
             },
             .upgraded => |done| {
-                if (!done.version.matches(window.running)) return std.fmt.bufPrint(buffer, " running · upgraded to {f}{s}", .{ done.version, reopen }) catch unreachable;
+                if (!done.version.matches(window.running)) return window.installed(done.version, .upgraded, buffer);
                 writer.print(" · upgraded to {f}", .{done.version}) catch unreachable;
                 return writer.buffered();
             },
-            .incompatible => |version| {
-                writer.print(" · {f} installed · restart needed", .{version}) catch unreachable;
-                return writer.buffered();
-            },
+            .incompatible => |version| window.installed(version, .incompatible, buffer),
         },
     };
     return text;

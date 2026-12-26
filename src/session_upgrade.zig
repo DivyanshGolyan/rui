@@ -77,10 +77,6 @@ pub const Upgrade = struct {
     after: After = .open,
     relaunch_held: bool = false,
 
-    pub fn recoveryNotice(self: Upgrade) ?[]const u8 {
-        return if (self.relaunch_held) upgrade_status.recovery_notice else null;
-    }
-
     pub fn going(self: Upgrade) bool {
         return if (self.run) |run| run.going() else false;
     }
