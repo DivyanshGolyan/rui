@@ -12,7 +12,6 @@ pub fn hostLanes(mysql: bool) u8 {
 const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const EntryPoint = @import("entry_point.zig").EntryPoint;
-const mail_ready = @import("mail_ready.zig");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
 const store_schema = @import("schema.zig");
