@@ -15,6 +15,8 @@ pub const testing = if (@import("builtin").is_test) struct {
 } else struct {};
 
 pub const test_access = if (@import("builtin").is_test) struct {
+    pub threadlocal var before_wait: ?*const fn (*Client) DriveError!void = null;
+
     pub fn engineOf(client: *Client) *Engine {
         return engine(client);
     }
@@ -291,6 +293,7 @@ pub const Client = extern struct {
     }
 
     pub fn wait(self: *Client, timeout_ms: u32) DriveError!void {
+        if (@import("builtin").is_test) if (test_access.before_wait) |hook| try hook(self);
         return engine(self).wait(timeout_ms);
     }
 
