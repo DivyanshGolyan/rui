@@ -91,5 +91,6 @@ test("only an accepted Session creation can recover a Session by key", async () 
 	for (const reply of [
 		{ ...full, key: "different" }, { ...full, delta: "not_modified" },
 		{ ...full, observation: { ...creation, target: "invalid" } },
+		{ ...full, observation: { ...creation, revision: "0" } },
 	]) await assert.rejects(lookup(reply), { code: "invalid_response" });
 });

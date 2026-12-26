@@ -127,9 +127,13 @@ test("PID-11 a run the storage stopped mid-conversation resumes in the same Sess
 });
 
 test("PID-11 a conflicting spec stops the import until the caller explicitly resumes in the original Session", { skip }, async (t) => {
-	await withHost(t, async ({ rui, session }) => {
+	await withHost(t, async ({ rui, session }, provider) => {
 		const storage = new FakePiStorage({
-			1: [userEntry(1, "first"), assistantEntry(2, reply("one")), userEntry(3, "second"), assistantEntry(4, reply("two")), userEntry(5, "last")],
+			1: [
+				userEntry(1, "first"), assistantEntry(2, reply("one")),
+				userEntry(3, "second"), assistantEntry(4, reply("two")),
+				userEntry(5, "last"), assistantEntry(6, reply("three")),
+			],
 			2: [],
 		}, { conversationId: 1, onCall: 5 });
 		const spec = { ...session, metadata: { project: "maps" } };
@@ -139,7 +143,7 @@ test("PID-11 a conflicting spec stops the import until the caller explicitly res
 		assert.deepEqual(prefix, [["user", "first"], ["assistant", "one"]]);
 
 		await assert.rejects(importConversation(rui, storage, 1, options({ ...session, metadata: { project: "tickets" } })), {
-			code: "idempotency_key_conflict",
+			code: "idempotency_key_conflict", message: /original spec.*Host upgrade.*"existing"/,
 		});
 		const existing = options("existing");
 		await assert.rejects(importConversation(rui, storage, 1, { ...existing, version: "another-release" }), { code: "source_format_changed" });
@@ -148,13 +152,14 @@ test("PID-11 a conflicting spec stops the import until the caller explicitly res
 		const resumed = await importConversation(rui, storage, 1, existing);
 		assert.ok(resumed?.sealed);
 		assert.equal(resumed.session, id);
-		assert.equal(resumed.sent, 2);
-		assert.equal(resumed.landed, 5);
+		assert.equal(resumed.sent, 3);
+		assert.equal(resumed.landed, 6);
 		const repeated = await importAll(rui, storage, existing);
 		assert.deepEqual(repeated.conversations.map(c => [c.session, c.importId, c.sent, c.scan]), [[id, resumed.importId, 0, null]]);
 		assert.deepEqual(repeated.failed.map(f => f.conversationId), [2]);
 		assert.deepEqual((await rui.sessions.list()).map(s => s.id), [id]);
-		assert.deepEqual(await historyOf(rui, id, t), [...prefix, ["user", "second"], ["assistant", "two"], ["user", "last"]]);
+		assert.deepEqual(await historyOf(rui, id, t), [...prefix, ["user", "second"], ["assistant", "two"], ["user", "last"], ["assistant", "three"]]);
+		assert.equal(provider.requests.length, 0);
 	});
 });
 

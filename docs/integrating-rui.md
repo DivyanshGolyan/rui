@@ -113,6 +113,8 @@ Older Hosts recorded `appTools`, `compactionInstructions` and `metadata` in orde
 If a saved configuration included just one or two of them, even a retry with the same values or clears can return `idempotency_key_conflict` after an upgrade.
 The old record cannot reliably identify which fields were present. Configurations with all three or none keep their original identities.
 This also applies to initial Messages and preset requests. Check the original key with `POST /v1/observe-command` before issuing new work.
+For a Session creation, `await rui.sessions.createdBy(key)` returns the Session for an accepted creation and `undefined` for other commands or an absent key.
+For [pi-durable imports](../clients/ts/README.md#import-pi-durable-conversations), pass `session: "existing"` to resume with the saved Session.
 
 ## Connect your application's tools and storage
 

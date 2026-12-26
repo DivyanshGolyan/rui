@@ -1,9 +1,8 @@
 import { pathToFileURL } from "node:url";
 
 import { Rui, type ClientOptions, type HostSettings } from "../client.ts";
-import type { SessionCreate } from "../sessions.ts";
 import type { PiStorage } from "./storage.ts";
-import { importAll, RESUME_GUIDANCE, type PiConversationImport, type PiImportAll } from "./import.ts";
+import { importAll, RESUME_GUIDANCE, type PiConversationImport, type PiImportAll, type PiImportOptions } from "./import.ts";
 import { ENTRY_SKIPS, PART_SKIPS, type PiSkipped } from "./transcript.ts";
 
 /** What a plan module's default export returns: everything one import run needs. */
@@ -15,8 +14,8 @@ export interface PiImportPlan {
 	readonly context: unknown;
 	/** The Host to import into. */
 	readonly settings: HostSettings;
-	/** The spec each imported conversation's Session is created with. */
-	readonly session: SessionCreate;
+	/** The Session spec for this run, or `"existing"` to resume only in Sessions already created. */
+	readonly session: PiImportOptions["session"];
 	/** The pi-durable namespace these conversations belong to. `--namespace` overrides it. */
 	readonly namespace?: string;
 	/** The pi-durable release to record alongside the translation version. Defaults to the installed release. */
