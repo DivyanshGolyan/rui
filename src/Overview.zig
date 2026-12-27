@@ -5782,28 +5782,36 @@ test "Overview wheel takes over an Archived restoration before the saved selecti
     }
 }
 
-test "Overview wheel queued before a tab switch cannot scroll retained Archived chats" {
-    const rig = try Wheel.start(view.max_rows + 8);
-    defer rig.close();
-    const overview = rig.overview;
-    overview.ops.window = WheelArchive.window;
-    WheelArchive.requests = 0;
-    _ = try rig.settle();
-    _ = try overview.event(.{ .clicked = .{ .target = .archived } });
-    _ = try rig.settle();
-    try Wheel.expectChat(rig, "x00000");
-    _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
-    try Wheel.turn(rig, .wheel_down, 40, 4, null);
-    _ = try overview.event(.{ .clicked = .{ .target = .archived } });
-    try Wheel.expectChat(rig, "x00000");
-    try Wheel.deliverTick(rig);
-    _ = try rig.settle();
-    try std.testing.expectEqual(1, WheelArchive.requests);
-    try Wheel.scroll(rig, .wheel_down, 40);
-    try Wheel.expectChat(rig, "x00039");
-    try Wheel.deliverTick(rig);
-    _ = try rig.settle();
-    try std.testing.expectEqual(2, WheelArchive.requests);
+test "Overview wheel before a tab switch cannot scroll retained Archived chats" {
+    for ([_]enum { queued, applied, settled, queued_again }{ .queued, .applied, .settled, .queued_again }) |timing| {
+        errdefer std.debug.print("switch after {s}\n", .{@tagName(timing)});
+        const rig = try Wheel.start(view.max_rows + 8);
+        defer rig.close();
+        const overview = rig.overview;
+        overview.ops.window = WheelArchive.window;
+        WheelArchive.requests = 0;
+        _ = try rig.settle();
+        _ = try overview.event(.{ .clicked = .{ .target = .archived } });
+        _ = try rig.settle();
+        try Wheel.expectChat(rig, "x00000");
+        _ = try overview.event(.{ .clicked = .{ .target = .sessions } });
+        if (timing != .queued) {
+            try Wheel.scroll(rig, .wheel_down, 1);
+            try Wheel.expectChat(rig, "m00003");
+            if (timing != .applied) try Wheel.deliverTick(rig);
+        }
+        if (timing == .queued or timing == .queued_again) try Wheel.turn(rig, .wheel_down, 40, 4, null);
+        _ = try overview.event(.{ .clicked = .{ .target = .archived } });
+        try Wheel.expectChat(rig, "x00000");
+        try Wheel.deliverTick(rig);
+        _ = try rig.settle();
+        try std.testing.expectEqual(1, WheelArchive.requests);
+        try Wheel.scroll(rig, .wheel_down, 40);
+        try Wheel.expectChat(rig, "x00039");
+        try Wheel.deliverTick(rig);
+        _ = try rig.settle();
+        try std.testing.expectEqual(2, WheelArchive.requests);
+    }
 }
 
 test "Overview wheel keeps the drawn chats when a held Archived reply inserts a page above" {
