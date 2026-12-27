@@ -944,9 +944,6 @@ test "format 184 exported drops restore a short group limit and retain descendin
         "ADD UNIQUE INDEX unique_probe(first_admission_id), ADD INDEX functional_probe(outcome_content_id,(outcome_content_id+0))");
     try setup("ALTER TABLE admission ADD INDEX prefix_probe(sender_session_ref(3))");
     try setup("ALTER TABLE conversation_entry " ++
-        "ADD INDEX a_renamed_index_for_conversation_call_arguments(call_arguments_content_id)," ++
-        "ADD INDEX a_renamed_index_for_conversation_call_identifier(call_id_content_id)," ++
-        "ADD INDEX a_renamed_index_for_conversation_call_name(call_name_content_id)," ++
         "ADD INDEX a_renamed_index_for_conversation_catalog(catalog_content_id)," ++
         "ADD INDEX a_renamed_index_for_conversation_content(content_id)");
     try setup("SET @original_limit=@@SESSION.group_concat_max_len, SESSION group_concat_max_len=256");
@@ -1233,8 +1230,9 @@ test "skills schema 56 wire 9 MySQL migration preserves ordinary rows and reache
     try std.testing.expectEqualStrings("\n 1:3", count.written());
     const ordinary_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,e.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,k.chunk_index,HEX(k.bytes) " ++
         "FROM conversation_entry e JOIN content c ON c.content_id=e.content_id LEFT JOIN content_chunk k ON k.content_id=c.content_id ORDER BY e.session_ref,e.entry_ordinal,k.chunk_index";
-    const current_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,e.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,CASE WHEN c.head IS NOT NULL THEN 0 END,HEX(c.head) " ++
-        "FROM conversation_entry e JOIN content c ON c.content_id=e.content_id ORDER BY e.session_ref,e.entry_ordinal";
+    const current_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,c.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,CASE WHEN c.head IS NOT NULL THEN 0 END,HEX(c.head) " ++
+        "FROM conversation_entry e LEFT JOIN model_output_item i ON i.operation_id=e.source_operation_id AND i.item_ordinal=e.source_item_ordinal " ++
+        "JOIN content c ON c.content_id=CASE WHEN e.source_item_ordinal IS NULL THEN e.content_id ELSE i.message_content_id END ORDER BY e.session_ref,e.entry_ordinal";
     var before: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer before.deinit();
     try writeResult(ordinary_rows, &before.writer);
@@ -1303,8 +1301,9 @@ test "skills schema 58 wire 10 MySQL migration preserves archive refusal and ord
     try std.testing.expectEqualStrings("\n 1:3", count.written());
     const ordinary_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,e.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,k.chunk_index,HEX(k.bytes) " ++
         "FROM conversation_entry e JOIN content c ON c.content_id=e.content_id LEFT JOIN content_chunk k ON k.content_id=c.content_id ORDER BY e.session_ref,e.entry_ordinal,k.chunk_index";
-    const current_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,e.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,CASE WHEN c.head IS NOT NULL THEN 0 END,HEX(c.head) " ++
-        "FROM conversation_entry e JOIN content c ON c.content_id=e.content_id ORDER BY e.session_ref,e.entry_ordinal";
+    const current_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,c.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,CASE WHEN c.head IS NOT NULL THEN 0 END,HEX(c.head) " ++
+        "FROM conversation_entry e LEFT JOIN model_output_item i ON i.operation_id=e.source_operation_id AND i.item_ordinal=e.source_item_ordinal " ++
+        "JOIN content c ON c.content_id=CASE WHEN e.source_item_ordinal IS NULL THEN e.content_id ELSE i.message_content_id END ORDER BY e.session_ref,e.entry_ordinal";
     var before: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer before.deinit();
     try writeResult(ordinary_rows, &before.writer);

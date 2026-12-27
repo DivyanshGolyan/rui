@@ -6,15 +6,7 @@ from pathlib import Path
 
 STRICT = 'backs a foreign key of the strict schema, which only tests create'
 PAYLOAD = "MySQL's rendering of @payload reads it, src/store/rsql.zig"
-ITEM_COPY = 'repeats model_output_item, which every reader reads, to be dropped a release later'
 ALLOWED = {
-    'conversation_entry.item_kind': ITEM_COPY,
-    'conversation_entry.item_phase': ITEM_COPY,
-    'conversation_entry.item_attempt_ordinal': ITEM_COPY,
-    'conversation_entry.item_extras_content_id': ITEM_COPY,
-    'conversation_entry.call_name_content_id': ITEM_COPY,
-    'conversation_entry.call_id_content_id': ITEM_COPY,
-    'conversation_entry.call_arguments_content_id': ITEM_COPY,
     'action_operation.tool_kind': STRICT,
     'index content_part_by_part': STRICT,
     'index session_obligation_parent': STRICT,

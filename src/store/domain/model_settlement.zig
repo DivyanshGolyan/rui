@@ -1011,9 +1011,8 @@ const insert_item = rsql.Write(.{
 });
 
 const insert_entry = rsql.Write(.{
-    .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
-        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count,call_name_content_id,call_id_content_id,call_arguments_content_id,item_parts,item_part_bytes) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,?8,@now,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+    .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,recorded_at,item_omits_reasoning_text,item_part_count,item_parts,item_part_bytes) " ++
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,@now,?8,?9,?10,?11)",
     .Args = struct {
         session: rsql.SessionHead,
         ordinal: ?u64,
@@ -1022,16 +1021,8 @@ const insert_entry = rsql.Write(.{
         turn_id: u64,
         operation_id: u64,
         item_ordinal: u64,
-        content_id: ?u64,
-        item_kind: u64,
-        phase: u64,
         omits_reasoning_text: bool,
-        attempt_ordinal: u64,
-        extras_content_id: u64,
         part_count: u64,
-        name_content_id: ?u64,
-        call_id_content_id: ?u64,
-        arguments_content_id: ?u64,
         item_parts: ?EncodedPage,
         item_part_bytes: u64,
     },
@@ -1940,16 +1931,8 @@ const Settlement = struct {
             .turn_id = s.binding.turn_id,
             .operation_id = s.binding.operation_id,
             .item_ordinal = record.ordinal,
-            .content_id = neutral.text,
-            .item_kind = @backingInt(record.kind),
-            .phase = @backingInt(record.phase),
             .omits_reasoning_text = record.omit_reasoning_text,
-            .attempt_ordinal = s.binding.attempt_ordinal,
-            .extras_content_id = neutral.bag,
             .part_count = neutral.part_count,
-            .name_content_id = call_ids[0],
-            .call_id_content_id = call_ids[1],
-            .arguments_content_id = call_ids[2],
             .item_parts = s.pages.first,
             .item_part_bytes = s.pages.bytes,
         });

@@ -1605,10 +1605,10 @@ test "a compaction-only Activity page skips ordinary assistant messages" {
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at) " ++
                 sequence_to_first_argument ++
                 "SELECT value,?2,value,value,value,'completed',?4,?3+3*(value-1)+2,1 FROM sequence", .{ history, session.slice(), start, content });
-            try store_testing.exec(&storage, "UPDATE conversation_entry SET entry_kind=3,entry_ordinal=session_position WHERE entry_kind=6 AND item_kind=2", .{});
+            try store_testing.exec(&storage, "UPDATE conversation_entry SET entry_kind=3,entry_ordinal=session_position WHERE entry_kind=6 AND EXISTS(SELECT 1 FROM model_output_item i WHERE i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal AND i.item_kind=2)", .{});
             try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+3*?1", .{history});
             try store_testing.reloadIdentities(&storage);
-            try std.testing.expectEqual(history, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=3 AND item_kind=2", .{}));
+            try std.testing.expectEqual(history, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id AND i.item_ordinal=e.source_item_ordinal WHERE e.entry_kind=3 AND i.item_kind=2", .{}));
             const request: @import("../../activity_read.zig").ActivityPage = .{ .session = session, .kinds = .initOne(.compacted) };
             var cost: [2]u64 = undefined;
             for (std.enums.values(Stats), &cost) |stats, *sample| {

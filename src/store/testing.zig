@@ -736,11 +736,8 @@ fn editsItems(comptime sql: []const u8) bool {
 const item_entry_sync = [_][:0]const u8{
     "DELETE FROM conversation_entry WHERE entry_kind IN (3,6) AND NOT EXISTS(SELECT 1 FROM model_output_item i WHERE i.operation_id=conversation_entry.source_operation_id " ++
         "AND i.item_ordinal=conversation_entry.source_item_ordinal AND i.session_ref=conversation_entry.session_ref AND i.session_position=conversation_entry.session_position)",
-    "UPDATE conversation_entry SET " ++ item_entry_set ++ " WHERE entry_kind IN (3,6) AND EXISTS(SELECT 1 FROM model_output_item i WHERE " ++ item_entry_match ++ ")",
-    "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
-        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count,call_name_content_id,call_id_content_id,call_arguments_content_id) " ++
-        "SELECT i.session_ref,NULL,i.session_position,6,o.turn_id,i.operation_id,i.item_ordinal,i.message_content_id,1,i.item_kind,i.phase,0," ++
-        "i.attempt_ordinal,i.extras_content_id,0,i.name_content_id,i.call_id_content_id,i.arguments_content_id " ++
+    "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,recorded_at,item_omits_reasoning_text,item_part_count) " ++
+        "SELECT i.session_ref,NULL,i.session_position,6,o.turn_id,i.operation_id,i.item_ordinal,1,0,0 " ++
         "FROM model_output_item i JOIN model_call o ON o.operation_id=i.operation_id WHERE NOT EXISTS(SELECT 1 FROM conversation_entry e " ++
         "WHERE e.session_ref=i.session_ref AND e.session_position=i.session_position)",
     "DELETE FROM conversation_entry WHERE entry_kind=7 AND NOT EXISTS(SELECT 1 FROM model_call o WHERE o.operation_id=conversation_entry.source_operation_id)",
@@ -754,19 +751,6 @@ const item_entry_sync = [_][:0]const u8{
 const group_calls_from = "FROM model_output_item c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal WHERE c.operation_id=o.operation_id AND c.item_kind=3";
 const group_position = "(SELECT max(coalesce(c.acceptance_position,a.background_position,a.acceptance_position)) " ++ group_calls_from ++ ")";
 const group_unplaced = "NOT EXISTS(SELECT 1 " ++ group_calls_from ++ " AND coalesce(c.acceptance_position,a.background_position,a.acceptance_position) IS NULL)";
-
-const item_entry_match = "i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal";
-const item_entry_set = blk: {
-    const pairs = [_][2][]const u8{
-        .{ "item_kind", "item_kind" },                            .{ "item_phase", "phase" },
-        .{ "item_attempt_ordinal", "attempt_ordinal" },           .{ "item_extras_content_id", "extras_content_id" },
-        .{ "call_name_content_id", "name_content_id" },           .{ "call_id_content_id", "call_id_content_id" },
-        .{ "call_arguments_content_id", "arguments_content_id" },
-    };
-    var text: []const u8 = "content_id=CASE WHEN entry_kind=6 THEN (SELECT i.message_content_id FROM model_output_item i WHERE " ++ item_entry_match ++ ") ELSE content_id END";
-    for (pairs) |pair| text = text ++ "," ++ pair[0] ++ "=(SELECT i." ++ pair[1] ++ " FROM model_output_item i WHERE " ++ item_entry_match ++ ")";
-    break :blk text;
-};
 
 pub fn syncItemEntries(storage: *Store) !void {
     inline for (item_entry_sync) |sql| {
@@ -2064,7 +2048,9 @@ fn settleAnswerForTesting(
 pub fn setHistoryFloorForTesting(storage: *Store, operation: u64, text: []const u8, level: u64) !void {
     if (!@import("builtin").is_test) @compileError("test-only Store fixture");
     const digest = protocol.contentDigest(text);
-    try exec(storage, "UPDATE model_call SET history_floor=(SELECT e.session_position FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
+    try exec(storage, "UPDATE model_call SET history_floor=(SELECT e.session_position FROM conversation_entry e " ++
+        "LEFT JOIN model_output_item i ON i.operation_id=e.source_operation_id AND i.item_ordinal=e.source_item_ordinal " ++
+        "JOIN content c ON c.content_id=" ++ @import("domain/content.zig").entryContentSql("e", "i") ++ " " ++
         "WHERE e.session_ref=model_call.session_ref AND c.digest=?2 AND c.private=0),history_level=?3,history_dropped=0 WHERE operation_id=?1", .{ operation, Blob{ .bytes = &digest }, level });
 }
 

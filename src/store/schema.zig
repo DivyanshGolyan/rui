@@ -1644,7 +1644,7 @@ const references_without_lookup = [_]struct { table: []const u8, keys: []const [
     .{ .table = "admission", .keys = &.{ "content_id", "sender_session_ref" } },
     .{ .table = "command", .keys = &.{ "primary_content_id", "secondary_content_id" } },
     .{ .table = "context_capture", .keys = &.{"content_id"} },
-    .{ .table = "conversation_entry", .keys = &.{ "call_arguments_content_id", "call_id_content_id", "call_name_content_id", "catalog_content_id", "content_id", "item_extras_content_id", "source_admission_id,source_kind", "turn_id" } },
+    .{ .table = "conversation_entry", .keys = &.{ "catalog_content_id", "content_id", "source_admission_id,source_kind", "turn_id" } },
     .{ .table = "model_call", .keys = &.{ "resolution_content_id", "session_ref,settings_revision", "tool_set_id" } },
     .{ .table = "model_output_item", .keys = &.{ "arguments_content_id", "call_id_content_id", "extras_content_id", "hosted_pattern_content_id", "message_content_id", "name_content_id", "operation_id,session_ref", "rejection_content_id" } },
     .{ .table = "pending_child_result", .keys = &.{"frame_content_id"} },
@@ -1695,7 +1695,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "turn", .step = 193 },
     .{ .name = "session", .step = 190 },
     .{ .name = "session_revision", .step = 195 },
-    .{ .name = "conversation_entry", .step = 182 },
+    .{ .name = "conversation_entry", .step = 196 },
     .{ .name = "model_call", .step = 193 },
     .{ .name = "model_output_item", .step = 182 },
     .{ .name = "action_operation", .step = 193 },
@@ -2114,6 +2114,10 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
             const labelled = try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"label\"", "\"call_label\"");
             defer std.testing.allocator.free(labelled);
             break :columns try std.mem.replaceOwned(u8, std.testing.allocator, labelled, "\"subject\"", "\"call_subject\"");
+        } else if (comptime std.mem.eql(u8, name, "conversation_entry")) columns: {
+            try std.testing.expect(std.mem.indexOf(u8, kept, ",\"content_id\",") != null);
+            break :columns try std.mem.replaceOwned(u8, std.testing.allocator, kept, ",\"content_id\",", ",CASE WHEN source_item_ordinal IS NULL THEN content_id ELSE (SELECT i.message_content_id FROM model_output_item i " ++
+                "WHERE i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal) END,");
         } else try std.testing.allocator.dupe(u8, kept);
         defer std.testing.allocator.free(current_columns);
         const current_table = if (comptime std.mem.eql(u8, name, "model_tool_call")) "model_output_item WHERE call_ordinal IS NOT NULL" else if (comptime std.mem.eql(u8, name, "conversation_entry")) "conversation_entry WHERE entry_kind<>6" else name;

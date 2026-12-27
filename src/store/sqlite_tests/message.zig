@@ -124,7 +124,8 @@ test "a message's text is stored once and its parts replay as lengths of it" {
     var page: [packed_parts.max_bytes]u8 = undefined;
     try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=3 AND item_parts=?1", .{try packed_parts.encode(0, &expected, &page)}));
     try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_page", .{}));
-    try std.testing.expectEqual(try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM conversation_entry WHERE entry_kind=3", .{}), try store_testing.sqlite_only.queryU64(&storage, "SELECT message_content_id FROM model_output_item WHERE item_kind=2", .{}));
+    try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id AND i.item_ordinal=e.source_item_ordinal " ++
+        "JOIN content c ON c.content_id=i.message_content_id WHERE e.entry_kind=3 AND e.content_id IS NULL AND i.item_kind=2 AND c.payload=CAST('one tw\u{f6}' AS BLOB)", .{}));
     for ([_]struct { ConstraintProbe, [:0]const u8 }{
         .{ .check_violation, "UPDATE model_output_item SET message_content_id=NULL WHERE item_kind=2" },
         .{ .check_violation, "UPDATE model_output_item SET item_kind=1,phase=0 WHERE item_kind=2" },
