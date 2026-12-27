@@ -4822,15 +4822,17 @@ fn installReveal(self: *Self, accepted: Asks.Acceptance) !void {
         return;
     }
     if (!reader_policy.answerShows(accepted.read.request, self.pageAsked())) return self.failReveal(accepted);
-    const key = self.job.result.landed.?;
-    if (self.job.result.near and key.order(asked) != .lt) return self.failReveal(accepted);
+    const landed = self.job.result.landed.?;
+    const near = self.job.result.near;
+    if (near and landed.order(asked) != .lt) return self.failReveal(accepted);
     self.showStaged() catch |err| switch (err) {
         error.ActivityTargetMissing => return self.failReveal(accepted),
         else => return err,
     };
+    const key = if (near) self.screen.anchor.anchor.at.key else landed;
     if (self.screen.feed.indexOf(key) == null) return self.failReveal(accepted);
     if (self.installReadingPosition()) return;
-    self.landOn(key, self.job.result.near);
+    self.landOn(key, near);
     _ = self.asks.update(.{ .installed = accepted });
 }
 
@@ -4955,7 +4957,6 @@ fn showStaged(self: *Self) !void {
             self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
         };
     }
-    if (stage.revealed()) |key| self.screen.anchor.apply(.{ .pin = .{ .key = key } });
     if (stage.start == .opening) _ = self.installReadingPosition();
     if (stage.backward) {
         self.screen.anchor.prepend(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
@@ -5308,6 +5309,8 @@ test "Activity reveal follows a merged predecessor but requires an exact hit to 
         try std.testing.expectEqual(if (near) Landing.ready else Landing.unavailable, landing(self, .{ .position = target.position, .ordinal = 0 }));
         if (!near) continue;
         try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = first }, self.app_content.selectedSpot().?);
+        var ctx = held.context();
+        self.presentState(&ctx);
         try std.testing.expect(try rowWith(held, "That item has no row in the chat") != null);
         try fixture.longPage(.fill_above, 1);
         try fixture.longPage(.fill_below, 27);
