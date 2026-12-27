@@ -1,7 +1,6 @@
-import json
 from pathlib import Path
 
-from dependency_manifest import dependency_entries, field_spans, string_field
+from dependency_manifest import dependency_entries, field_spans, quoted_string
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = (ROOT / "build.zig.zon").read_text()
@@ -25,7 +24,7 @@ def with_entry(text, path, value):
 def repin(manifest, package, *keys):
     entry = dependency_entries(manifest)[package]
     for key in keys:
-        value = json.dumps(string_field(entry, key) + "-edited")
+        value = entry[key][:-1] + '-edited"'
         edited = with_entry(manifest, ("dependencies", package, key), value)
         if edited == manifest:
             raise AssertionError(f"unchanged {package}.{key}")
@@ -34,10 +33,10 @@ def repin(manifest, package, *keys):
 
 
 def change_version(manifest):
-    version = manifest[field_spans(manifest)["version"]]
-    return with_entry(manifest, ("version",), '"0.0.1"' if version == '"0.0.0"' else '"0.0.0"')
+    version = quoted_string(manifest[field_spans(manifest)["version"]])
+    return with_entry(manifest, ("version",), '"0.0.1"' if version == "0.0.0" else '"0.0.0"')
 
 
-def sqlite_bump():
+def sqlite_bump(manifest=MANIFEST):
     path = ("dependencies", "sqlite")
-    return with_entry(MANIFEST, path, SQLITE_BEFORE), with_entry(MANIFEST, path, SQLITE_AFTER)
+    return with_entry(manifest, path, SQLITE_BEFORE), with_entry(manifest, path, SQLITE_AFTER)
