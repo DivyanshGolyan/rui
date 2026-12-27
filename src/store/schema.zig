@@ -153,12 +153,21 @@ pub fn formatWrite(buffer: []u8, format: u32) ![:0]const u8 {
     return std.fmt.bufPrintSentinel(buffer, store_meta_format_write, .{format}, 0);
 }
 
+const legacy_approval_times = "WITH unframed(action_id,session_ref) AS (" ++
+    "SELECT source_id,source_ref FROM session_inbox WHERE kind='approval' AND frame_content_id IS NULL AND (position IS NOT NULL OR applied_at=0) " ++
+    "UNION ALL SELECT o.cause_position,o.origin_ref FROM session_outbox o " ++
+    "LEFT JOIN session_inbox i ON i.target_ref=o.target_ref AND i.kind=o.kind AND i.source_id=o.cause_position AND i.source_ref=o.origin_ref " ++
+    "WHERE o.kind='approval' AND o.answer IS NULL AND i.position IS NULL) " ++
+    "UPDATE action_operation AS a SET created_at=(SELECT m.resolved_at FROM model_call m " ++
+    "WHERE m.operation_id=a.parent_operation_id AND m.session_ref=a.session_ref AND m.resolved_at>0) " ++
+    "WHERE a.created_at IS NULL AND a.approval_position IS NOT NULL AND (a.action_id,a.session_ref) IN (SELECT action_id,session_ref FROM unframed)";
+
 fn mysqlPreflight(comptime from: u32) []const u8 {
     if (from != 175) return "";
     return "CREATE TEMPORARY TABLE upgrade_mail_identity(failure VARCHAR(64) PRIMARY KEY) AS " ++
         "SELECT 'MissingStoreForPendingMail' AS failure UNION ALL SELECT 'MissingStoreForPendingMail' " ++
         "WHERE NOT EXISTS(SELECT 1 FROM store WHERE slot=1) AND EXISTS(SELECT 1 FROM session_outbox WHERE answer IS NULL);\n" ++
-        "DROP TEMPORARY TABLE upgrade_mail_identity;\n";
+        "DROP TEMPORARY TABLE upgrade_mail_identity;\n" ++ legacy_approval_times ++ ";\n";
 }
 
 fn mysqlFormatSave(comptime format: u32) []const u8 {
@@ -1179,7 +1188,10 @@ pub fn applySqliteStep(database: *c.sqlite3, step: Migration) !void {
         for (step.sqlite) |statement| try sqlite.exec(database, statement);
         return;
     }
-    if (step.from == 175) try sqlite.migrationHash(database, true);
+    if (step.from == 175) {
+        try sqlite.exec(database, legacy_approval_times);
+        try sqlite.migrationHash(database, true);
+    }
     defer if (step.from == 175) sqlite.migrationHash(database, false) catch unreachable;
     const strict = try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='tool_set' AND instr(sql,'CHECK(')>0") != 0;
     if (strict) {
