@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const store_destination = @import("store_destination.zig");
 const protocol = @import("protocol.zig");
 const named_scratch = @import("named_scratch.zig");
@@ -46,6 +47,9 @@ pub const Paths = struct {
 };
 
 const stop_record_name = "host.stopped";
+
+fn noRefusedHook() void {}
+var refused_hook: if (builtin.is_test) *const fn () void else void = if (builtin.is_test) noRefusedHook else {};
 
 pub const StoreLease = struct {
     io: std.Io,
@@ -132,6 +136,7 @@ pub const StoreLease = struct {
                 .permissions = .fromMode(0o600),
             }) catch |err| switch (err) {
                 error.WouldBlock => {
+                    if (builtin.is_test) refused_hook();
                     if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - started >= patience.nanoseconds) return error.StoreAlreadyOwned;
                     try std.Io.sleep(io, .fromMilliseconds(5), .awake);
                     continue;
@@ -1014,17 +1019,21 @@ test "a Store lock is waited for while its last Host dies, and refused while a H
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const held = try StoreLease.lockStore(io, tmp.dir, .zero);
-    try std.testing.expectError(error.StoreAlreadyOwned, StoreLease.lockStore(io, tmp.dir, .zero));
-    try std.testing.expectError(error.StoreAlreadyOwned, StoreLease.lockStore(io, tmp.dir, .fromMilliseconds(20)));
-    const dying = try std.Thread.spawn(.{}, struct {
-        fn close(file: std.Io.File) void {
-            std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch unreachable;
+    const Dying = struct {
+        var host: ?std.Io.File = null;
+        fn exit() void {
+            const file = host orelse return;
+            host = null;
             file.close(std.testing.io);
         }
-    }.close, .{held});
-    defer dying.join();
+    };
+    const held = try StoreLease.lockStore(io, tmp.dir, .zero);
+    try std.testing.expectError(error.StoreAlreadyOwned, StoreLease.lockStore(io, tmp.dir, .fromMilliseconds(20)));
+    Dying.host = held;
+    refused_hook = Dying.exit;
+    defer refused_hook = noRefusedHook;
     const next = try StoreLease.lockStore(io, tmp.dir, .fromSeconds(60));
+    try std.testing.expectEqual(null, Dying.host);
     next.close(io);
 }
 
