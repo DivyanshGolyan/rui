@@ -1733,9 +1733,10 @@ const entry_consistent_sql = "(e.catalog_content_id IS NULL OR " ++ skills_domai
 const Paging = enum { scan, seek };
 
 const entry_from = "FROM model_call current JOIN conversation_entry e ON e.session_ref=current.session_ref LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id ";
+const kept_item_sql = "(SELECT 1 FROM model_output_item kept WHERE kept.operation_id=e.source_operation_id AND kept.item_ordinal=e.source_item_ordinal) IS NOT NULL";
 const entry_where = "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<current.admission_position " ++
     "AND ((e.entry_kind IN (1,2,4,5) AND (e.entry_kind IN (2,5) OR e.session_position>?3 OR e.session_position=?4" ++
-    " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ")) OR (e.entry_kind IN (3,6) AND " ++ servedItemSql("?3", "?5") ++ ") " ++
+    " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ")) OR (e.entry_kind IN (3,6) AND " ++ servedItemSql("?3", "?5") ++ " AND " ++ kept_item_sql ++ ") " ++
     "OR (e.entry_kind=7 AND owner.admission_position>?3)) ";
 const entry_columns_joins = "LEFT JOIN turn owner_turn ON owner_turn.turn_id=owner.turn_id " ++
     "LEFT JOIN session_revision r ON e.entry_kind IN (3,6) AND r.session_ref=owner.session_ref AND r.revision=owner.settings_revision " ++
@@ -1795,7 +1796,7 @@ const result_keys_where = "JOIN model_call source ON source.operation_id=e.sourc
     "ORDER BY e.session_position,item.source_item_ordinal " ++ std.fmt.comptimePrint("LIMIT {d}", .{result_batch});
 
 const result_rows_sql = std.fmt.comptimePrint("SELECT page_result.result_position,{d},", .{result_entry_kind}) ++ content_domain.Field.columns("content", output_reference) ++
-    ",NULL,NULL,NULL,coalesce(tool_call.item_kind,3)," ++ served_consistent_sql ++ nullColumns(7) ++ "," ++ pageBytesSql("content", "bytes") ++ ",source.operation_id,NULL,item.source_item_ordinal" ++
+    ",NULL,NULL,NULL,tool_call.item_kind," ++ served_consistent_sql ++ nullColumns(7) ++ "," ++ pageBytesSql("content", "bytes") ++ ",source.operation_id,NULL,item.source_item_ordinal" ++
     nullColumns(6 + 6 * 2) ++ "," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ nullColumns(6 * 3) ++
     ",tool_call.call_ordinal,source.output_item_count,action.action_id IS NULL " ++
     "FROM page_results page_result CROSS JOIN model_call current ON current.operation_id=?1 " ++
@@ -2784,7 +2785,7 @@ fn groupResultJoins(comptime output: []const u8) []const u8 {
 
 const group_results = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT item.source_item_ordinal AS item_ordinal,coalesce(tool_call.item_kind,3)=3 AS is_call,source.output_item_count AS items,tool_call.call_ordinal," ++
+    .sql = "SELECT item.source_item_ordinal AS item_ordinal,coalesce(tool_call.item_kind=3,0) AS is_call,source.output_item_count AS items,tool_call.call_ordinal," ++
         served_consistent_sql ++ " AS served_consistent," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
         content_domain.Field.columns("output", output_reference) ++ "," ++ pageBytesSql("output", "output_bytes") ++ ",action.action_id IS NULL AS action_gone " ++
         "FROM model_call current " ++

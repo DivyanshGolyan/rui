@@ -4343,7 +4343,7 @@ test "cold replay omits a deleted update and its effort together" {
         defer setup.close();
         _ = try compactWithEffort(&setup, .@"openai-responses/2", .low, automaticCompactionForTesting("high"));
         if (payload)
-            try store.testing.handDelete(&setup.storage, "DELETE FROM content WHERE content_id=(SELECT item_extras_content_id FROM conversation_entry WHERE item_kind=10)", .{})
+            try store.testing.handDelete(&setup.storage, "DELETE FROM content WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_kind=10)", .{})
         else
             try store.testing.handDelete(&setup.storage, "DELETE FROM conversation_entry WHERE item_kind=10", .{});
         const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -6628,7 +6628,7 @@ test "historical accepted assistant output a database team deleted or moved read
     const sqlite = store.testingSqlite;
     const OutputMetadataWriter = output_format.OutputMetadataWriter;
     const Incompatibility = enum { none, model };
-    for ([_]struct { fault: ?[:0]const u8 = null, incompatible: Incompatibility = .none, tied_owners: bool = false, failure: ?anyerror = error.SessionDamaged }{
+    for ([_]struct { fault: ?[:0]const u8 = null, incompatible: Incompatibility = .none, tied_owners: bool = false, entries_stay: bool = false, failure: ?anyerror = error.SessionDamaged }{
         .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
         .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
         .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
@@ -6644,6 +6644,10 @@ test "historical accepted assistant output a database team deleted or moved read
         .{ .fault = "UPDATE conversation_entry SET source_item_ordinal=source_item_ordinal+10 WHERE entry_kind IN (3,6); " ++
             "UPDATE conversation_entry SET source_item_ordinal=11-source_item_ordinal WHERE entry_kind IN (3,6)" },
         .{ .fault = "DELETE FROM model_output_item", .failure = null },
+        .{ .fault = "DELETE FROM model_output_item", .entries_stay = true, .failure = null },
+        .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=0", .entries_stay = true, .failure = null },
+        .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .entries_stay = true, .failure = null },
+        .{ .fault = "UPDATE conversation_entry SET item_kind=1,item_attempt_ordinal=item_attempt_ordinal+1,item_extras_content_id=NULL WHERE entry_kind IN (3,6)", .failure = null },
         .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .failure = null },
         .{ .fault = "UPDATE model_output_item SET item_ordinal=9 WHERE item_ordinal=1" },
         .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal=1; " ++
@@ -6729,7 +6733,7 @@ test "historical accepted assistant output a database team deleted or moved read
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
         if (case.fault) |fault| {
             try sqlite.exec(database.sqliteDatabase(), fault);
-            if (std.mem.indexOf(u8, fault, "conversation_entry") == null) try store.testing.syncItemEntries(&database);
+            if (!case.entries_stay and std.mem.indexOf(u8, fault, "conversation_entry") == null) try store.testing.syncItemEntries(&database);
         }
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA foreign_keys=ON");
