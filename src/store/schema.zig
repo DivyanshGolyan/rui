@@ -329,7 +329,7 @@ pub const marks_at_rows = blk: {
 
 const upsert_lane_zero = blk: {
     var assignments: []const u8 = "commit_seq=0";
-    for (issued_identities) |issued| assignments = assignments ++ "," ++ issued.mark() ++ "=fresh." ++ issued.mark();
+    for (issued_identities) |issued| assignments = assignments ++ "," ++ issued.mark() ++ "=GREATEST(store_lane." ++ issued.mark() ++ ",fresh." ++ issued.mark() ++ ")";
     break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") SELECT * FROM (SELECT 0 AS lane,0 AS commit_seq," ++ marks_at_rows ++ ") AS fresh ON DUPLICATE KEY UPDATE " ++ assignments ++ ";";
 };
 

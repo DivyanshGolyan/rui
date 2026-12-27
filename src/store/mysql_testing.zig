@@ -1029,7 +1029,8 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     defer mutex.unlock(std.testing.io);
     var buffer: [128]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
-    try run("DELETE FROM store;UPDATE store_lane SET commit_seq=41 WHERE lane=0;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
+    try run("DELETE FROM store;UPDATE store_lane SET commit_seq=41,content_id_mark=900 WHERE lane=0;" ++
+        "INSERT INTO provider_model_fact(provider,model_id,generation,efforts) VALUES('openai','old-model',7,0);CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
     {
         defer run("DROP TRIGGER refuse_owner_update") catch @panic("cannot restore ownership updates");
         try refusesMetadata(name, name, error.StatementFailed);
@@ -1047,9 +1048,13 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     try root.query("SELECT count(*) FROM store_lane WHERE lane=0 AND commit_seq<41");
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     inline for (schema.issued_identities) |issued| {
-        try root.query("SELECT " ++ comptime issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");
+        try root.query("SELECT " ++ comptime issued.mark() ++ ">=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");
         try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     }
+    try root.query("SELECT content_id_mark FROM store_lane WHERE lane=0");
+    try std.testing.expectEqual(@as(u64, 900), try readU64(&root));
+    try root.query("SELECT generation FROM provider_model_fact WHERE model_id='old-model'");
+    try std.testing.expectEqual(@as(u64, 0), try readU64(&root));
     try root.query("SELECT count(*) FROM session_publication WHERE last_seq>=(SELECT coalesce(max(created_seq),0) FROM session)");
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     var reopened = try admitMetadata(name, name);
