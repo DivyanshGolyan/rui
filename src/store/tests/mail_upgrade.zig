@@ -153,23 +153,62 @@ test "mail upgrade seeds wake debt bottom up and preserves positioned input" {
     }.run);
 }
 
-test "mail upgrade freezes pending approvals without admitting them" {
+fn approvalTrace(case: *testing.Case, start: *const old_store.Start, pending: u64, times: [2]u64) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    {
+        try old_store.openAt(case, &db, &tmp, std.testing.io, start);
+        defer db.close() catch unreachable;
+        try equal(pending, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='approval'", .{}));
+        try settle(&db);
+    }
+    try old_store.reopen(case, &db, &tmp, std.testing.io);
+    defer db.close() catch unreachable;
+    try equal(0, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='approval'", .{}));
+    try equal(2, try count(&db, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND position IS NOT NULL AND frame_content_id IS NOT NULL", .{}));
+    try equal(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref='rhvzwc'", .{}));
+
+    const activity = @import("../Store.zig").activityPageForTesting;
+    var request: @import("../../protocol.zig").ActivityPage = .{ .kinds = .initOne(.approval_requested) };
+    try request.session.set("brhkcj");
+    const child = try activity(&db, request);
+    try request.session.set("rhvzwc");
+    const parent = try activity(&db, request);
+    try equal(2, child.count);
+    try equal(2, parent.count);
+    for (times, 0..) |at, i| {
+        const original = child.items[i];
+        const forwarded = parent.items[i];
+        try equal(i + 1, original.value.approval_requested.action);
+        try equal(1793781730, original.at);
+        try testing.expectApproval(original.value.approval_requested, forwarded.value.approval_requested);
+        try equal(at, forwarded.at);
+    }
+    try testing.exec(&db, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,frame_content_id) SELECT 900,target_ref,'v948er',kind,9999,900,frame_content_id FROM session_inbox WHERE kind='approval' ORDER BY inbox_id LIMIT 1", .{});
+    try equal(1, try count(&db, "SELECT count(*) FROM session_inbox WHERE source_ref='v948er'", .{}));
+}
+
+test "mail upgrade freezes pending and positioned approval times without admitting a Message" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var db: Store = undefined;
-            try open(case, &db, &tmp, .neutral("UPDATE session SET parent_ref='rhvzwc',parent_seq=3 WHERE session_ref='brhkcj';" ++
-                "UPDATE action_operation SET created_at=1793781720;" ++
+            const origin = "UPDATE session SET parent_ref='rhvzwc' WHERE session_ref='brhkcj';" ++
+                "UPDATE model_call SET resolved_at=1793781730 WHERE operation_id=2;" ++
+                "UPDATE action_operation SET decided_at=1793781740 WHERE action_id=1;";
+            try approvalTrace(case, &.{ .format = 123, .sql = .neutral(origin ++
+                "INSERT INTO session_link(link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) VALUES" ++
+                "(500,'rhvzwc','brhkcj',1,1,2,0,1793781735),(501,'rhvzwc','brhkcj',1,2,NULL,0,NULL);" ++
+                "UPDATE session SET next_position=3 WHERE session_ref='rhvzwc';") }, 1, .{ 1793781730, 1793781730 });
+
+            const stamped = origin ++ "UPDATE session SET parent_seq=3 WHERE session_ref='brhkcj';" ++
+                "UPDATE action_operation SET created_at=1793781731 WHERE action_id=1;";
+            try approvalTrace(case, &.{ .format = 175, .sql = .neutral(stamped ++
                 "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id) VALUES(500,'rhvzwc','brhkcj','approval',1);" ++
-                outbox ++ "('brhkcj',2,'rhvzwc',3,50,'brhkcj',2,2,'approval');"));
-            defer db.close() catch unreachable;
-            try equal(2, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='approval'", .{}));
-            try settle(&db);
-            try equal(2, try count(&db, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND position IS NOT NULL AND frame_content_id IS NOT NULL", .{}));
-            try equal(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref='rhvzwc'", .{}));
-            try testing.exec(&db, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,frame_content_id) SELECT 900,target_ref,'v948er',kind,9999,900,frame_content_id FROM session_inbox WHERE kind='approval' ORDER BY inbox_id LIMIT 1", .{});
-            try equal(1, try count(&db, "SELECT count(*) FROM session_inbox WHERE source_ref='v948er'", .{}));
+                outbox ++ "('brhkcj',2,'rhvzwc',3,501,'brhkcj',2,2,'approval');") }, 2, .{ 1793781731, 1793781730 });
+            try approvalTrace(case, &.{ .format = 175, .sql = .neutral(stamped ++
+                "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,applied_at,outcome) VALUES" ++
+                "(500,'rhvzwc','brhkcj','approval',1,2,1793781735,'applied'),(501,'rhvzwc','brhkcj','approval',2,3,1793781736,'applied');" ++
+                "UPDATE session_state SET next_position=4 WHERE session_ref='rhvzwc';") }, 0, .{ 1793781731, 1793781730 });
         }
     }.run);
 }
