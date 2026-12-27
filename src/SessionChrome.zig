@@ -9,6 +9,7 @@ const ActivityBlock = @import("ActivityBlock.zig");
 const StatusRow = @import("StatusRow.zig");
 const Chip = @import("Chip.zig");
 const Hover = @import("widgets/Hover.zig");
+const SubmissionView = @import("submission_core.zig").View;
 const session_notice = @import("session_notice.zig");
 const lit = @import("widgets/lit.zig");
 const Footer = @import("widgets/Footer.zig");
@@ -50,6 +51,7 @@ pub const Identity = struct {
 };
 
 pub const Recovery = struct {
+    original: SubmissionView,
     action: session_notice.Key,
     placement: enum { normal, promoted, queued } = .normal,
 };
@@ -132,6 +134,12 @@ fn feedInset(list_visible: bool) u16 {
     return if (list_visible) 2 else 1;
 }
 
+pub fn recoveryFor(self: *const Self, original: SubmissionView, action: session_notice.Key) ?*const [36]u8 {
+    const drawn = if (self.offer) |*drawn| drawn else return null;
+    if (drawn.action != action or !std.meta.eql(drawn.original, original)) return null;
+    return &drawn.original.key;
+}
+
 pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea.zig"), view: View) void {
     const caps = view.caps;
     const quiet = widget_style.of(caps, .{ .colour = .quiet });
@@ -162,9 +170,14 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
         .width = view.width,
         .method = self.status.method,
     });
+    const changed = if (view.recovery) |next| self.recoveryFor(next.original, next.action) == null else self.offer != null;
+    if (changed) {
+        self.status.key.cancelPress();
+        self.details.cancelPress();
+    }
     self.offer = view.recovery;
     if (view.recovery) |offer| {
-        const label = if (view.needs != null or offer.placement != .normal) session_notice.keyWords(offer.action) else "";
+        const label = if (view.needs != null or offer.placement != .normal) offer.action.words(.full) else "";
         self.status.key.offer(label, self.recovery.get(offer.action));
     } else self.status.key.offer("", self.recovery.get(.status));
     self.facts.identity = view.facts;
@@ -292,7 +305,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const notice = if (promoted or repair_details) null else self.status.bar.notice;
     const queued = notice != null and offer != null and offer.?.placement == .queued;
     var lead = if (promoted) "" else if (notice) |text|
-        try chrome.noticeLine(ctx.arena, if (queued) withoutKey(text, session_notice.keyWords(offer.?.action)) else text, self.facts.script)
+        try chrome.noticeLine(ctx.arena, if (queued) withoutKey(text, offer.?.action.words(.full)) else text, self.facts.script)
     else
         background;
     const separator = glyphs.get(self.facts.script).separator;
@@ -301,8 +314,8 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const size = ctx.max.size();
     if (show_recovery) {
         const action = offer.?.action;
-        recovery.label = session_notice.keyWords(action);
-        if (promoted or recovery.width() + 2 > size.width) recovery.label = action.compact();
+        recovery.label = action.words(.full);
+        if (promoted or recovery.width() + 2 > size.width) recovery.label = action.words(.compact);
         if (ctx.stringWidth(lead) + ctx.stringWidth(separator) + recovery.width() + 2 > size.width) lead = "";
     }
     const key_room = if (lead.len == 0) edge_room else edge_room -| (ctx.stringWidth(lead) + ctx.stringWidth(separator));
@@ -429,6 +442,18 @@ fn footerChip(chip: *Chip, quiet: vaxis.Style, open: bool, method: vaxis.gwidth.
     return .{ .origin = .{ .col = col, .row = 0 }, .surface = try chip.widget().draw(ctx.withConstraints(.{}, .{ .width = width, .height = 1 })) };
 }
 
+fn sampleRecovery(action: session_notice.Key, placement: @FieldType(Recovery, "placement")) Recovery {
+    return .{
+        .original = .{ .kind = .message, .key = @splat('K'), .state = switch (action) {
+            .retry => .unconfirmed,
+            .discard => .rejected,
+            .status => .not_started,
+        }, .last_error = null },
+        .action = action,
+        .placement = placement,
+    };
+}
+
 const Recorder = struct {
     const Action = enum { retry, discard, status, stop, back, latest, status_page, model, effort, pick, close };
     clicked: std.enums.EnumArray(Action, usize) = .initFill(0),
@@ -501,7 +526,7 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
         .caps = .{ .width = .unicode },
         .activity = .{ .work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 12 } }, .live = .{ .total = 5 } },
         .needs = .attention("Not confirmed · ctrl+r retries original"),
-        .recovery = .{ .action = .retry },
+        .recovery = sampleRecovery(.retry, .normal),
         .stoppable = true,
         .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(62) } },
         .width = 80,
@@ -567,7 +592,7 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
             .browsing = browsing,
             .new_entries = 3,
             .needs = .attention("Not confirmed · ctrl+r retries original"),
-            .recovery = .{ .action = .retry },
+            .recovery = sampleRecovery(.retry, .normal),
             .stoppable = true,
             .details = true,
             .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(62) } },
@@ -643,10 +668,10 @@ test "SessionChrome puts notices in Footer without a state row and preserves nee
 
     self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80 });
     try std.testing.expect(input.panel == null);
-    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .needs = .attention("Not confirmed · ctrl+r retries original"), .recovery = .{ .action = .retry } });
+    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .needs = .attention("Not confirmed · ctrl+r retries original"), .recovery = sampleRecovery(.retry, .normal) });
     try std.testing.expectEqualStrings("Not confirmed · ctrl+r retries original", self.status.bar.left.words);
     try std.testing.expectEqualStrings("! ", self.status.bar.left.sign());
-    try std.testing.expectEqualStrings(session_notice.keyWords(.retry), self.status.key.label);
+    try std.testing.expectEqualStrings(session_notice.Key.retry.words(.full), self.status.key.label);
     try std.testing.expectEqualStrings("! Not confirmed", self.state.text);
 }
 
@@ -665,7 +690,7 @@ test "SessionChrome queued recovery keeps the retry notice and a clickable detai
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]bool{ true, false }) |unicode| for ([_]bool{ false, true }) |available| {
         const caps: Caps = .{ .unicode = unicode, .width = .unicode };
-        self.place(&screen, &input, .{ .caps = caps, .width = 80, .details = available, .recovery = .{ .action = .retry, .placement = .queued }, .notice = chrome.Say.quiet("Not confirmed · ctrl+r retries original"), .facts = .{ .current = .{ .model = "model", .background = 3 } } });
+        self.place(&screen, &input, .{ .caps = caps, .width = 80, .details = available, .recovery = sampleRecovery(.retry, .queued), .notice = chrome.Say.quiet("Not confirmed · ctrl+r retries original"), .facts = .{ .current = .{ .model = "model", .background = 3 } } });
         for ([_]u16{ 80, 15, 46, 80 }) |width| {
             const footer = try input.facts.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
             var text: std.Io.Writer.Allocating = .init(arena.allocator());
@@ -696,10 +721,10 @@ test "SUI-162 recovery notice priority follows the current view" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 1 }, .cell_size = .{} };
-    var view: View = .{ .caps = .{ .width = .unicode }, .width = 80, .recovery = .{ .action = .status }, .details = true, .notice = chrome.Say.quiet("ctrl+r retries") };
+    var view: View = .{ .caps = .{ .width = .unicode }, .width = 80, .recovery = sampleRecovery(.status, .normal), .details = true, .notice = chrome.Say.quiet("ctrl+r retries") };
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]bool{ false, true, false }) |recovery| {
-        view.recovery = if (recovery) .{ .action = .retry, .placement = .promoted } else .{ .action = .status };
+        view.recovery = if (recovery) sampleRecovery(.retry, .promoted) else sampleRecovery(.status, .normal);
         self.place(&screen, &input, view);
         const footer = try input.facts.draw(ctx);
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
@@ -720,7 +745,7 @@ test "SUI-162 recovery notice priority follows the current view" {
     const labels: Footer = .{ .left = "Chat", .right = "esc ", .left_inset = 2, .style = widget_style.of(view.caps, .{ .colour = .quiet }) };
     view.info_footer = labels.widget();
     for ([_]bool{ false, true }) |keyboard| for ([_]bool{ true, false }) |recovery| {
-        view.recovery = if (recovery) .{ .action = .retry, .placement = .promoted } else null;
+        view.recovery = if (recovery) sampleRecovery(.retry, .promoted) else null;
         view.keyboard = keyboard;
         self.place(&screen, &input, view);
         try std.testing.expect(input.status == null);
@@ -846,7 +871,7 @@ test "SUI-248 SessionChrome recovery footer drops whole controls to fit beside t
     defer arena.deinit();
     for ([_]bool{ true, false }) |unicode| for ([_]bool{ false, true }) |stoppable| for ([_]bool{ false, true }) |list_visible| for ([_]u64{ 0, 3 }) |background| for ([_]u16{ 26, 30, 36, 84 }) |width| {
         const caps: Caps = .{ .unicode = unicode, .width = .unicode };
-        self.place(&screen, &input, .{ .caps = caps, .width = width, .recovery = .{ .action = .status }, .details = true, .notice = chrome.Say.quiet("ctrl+r retries"), .facts = .{ .current = .{ .model = "model", .effort = .high, .background = background } }, .list_visible = list_visible, .stoppable = stoppable });
+        self.place(&screen, &input, .{ .caps = caps, .width = width, .recovery = sampleRecovery(.status, .normal), .details = true, .notice = chrome.Say.quiet("ctrl+r retries"), .facts = .{ .current = .{ .model = "model", .effort = .high, .background = background } }, .list_visible = list_visible, .stoppable = stoppable });
         const footer = try input.facts.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
