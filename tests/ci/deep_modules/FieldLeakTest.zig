@@ -219,9 +219,11 @@ const inner_text = "pub const Inner = struct {\n    n: u8,\n    pub fn peek(self
 const Path = struct { text: []const u8, field: []const u8 };
 const paths = [_]Path{
     .{ .text = "x.inner", .field = "q.Q.inner" },
+    .{ .text = "((x.inner))", .field = "q.Q.inner" },
     .{ .text = "x.maybe.?", .field = "q.Q.maybe" },
     .{ .text = "x.ptr.*", .field = "q.Q.ptr" },
     .{ .text = "x.outer.inner", .field = "q.Q.outer" },
+    .{ .text = "(x.outer).inner", .field = "q.Q.outer" },
 };
 
 fn callKeys(arena: Allocator, receiver: []const u8, method: []const u8) ![]const []const u8 {
