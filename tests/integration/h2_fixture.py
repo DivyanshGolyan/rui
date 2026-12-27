@@ -75,7 +75,7 @@ class DeltaWave:
         return 0
 
 
-class Endpoint(socketserver.ThreadingTCPServer):
+class Endpoint(host_process.ServerThread, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
