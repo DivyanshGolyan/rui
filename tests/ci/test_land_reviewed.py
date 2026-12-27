@@ -5,7 +5,7 @@ import unittest
 import land_reviewed
 import open_pr
 from pr_timeline import REPO
-from test_merge_review import summary
+from test_merge_review import pull_page, summary
 
 HEAD = "e" * 40
 NEXT = "f" * 40
@@ -30,6 +30,7 @@ class LandReviewedTest(unittest.TestCase):
         self.comments = [summary(HEAD)]
         self.review_reads = 0
         self.threads = []
+        self.thread_reads = 0
         self.wakeups = []
 
     def api(self, method, path, fields=()):
@@ -52,9 +53,9 @@ class LandReviewedTest(unittest.TestCase):
                 thread["isResolved"] = True
                 return {"data": {"resolveReviewThread": {"thread": thread}}}
             if "reviewThreads" in dict(fields)["query"]:
-                pr = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": NEXT,
-                      "reviewThreads": {"totalCount": len(self.threads), "nodes": self.threads}, "timelineItems": {"nodes": []}}
-                return {"data": {"repository": {"pullRequest": pr}}}
+                self.thread_reads += 1
+                pr = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": NEXT}
+                return pull_page(fields, pr, self.threads)
             self.assertIn("disablePullRequestAutoMerge", dict(fields)["query"])
             self.writes.append(dict(fields)["id"])
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
@@ -98,6 +99,51 @@ class LandReviewedTest(unittest.TestCase):
         open_pr.resolve(self.api, REPO, self.pr, HEAD, ["first", "last"])
         self.assertIn("merged", self.wakeups[-1])
         self.assertEqual(self.writes, [{"sha": HEAD, "merge_method": "squash"}])
+
+    def test_resolving_the_last_open_thread_allows_landing_across_page_boundaries(self):
+        for count, pages in ((100, 1), (101, 2), (201, 3)):
+            with self.subTest(count=count):
+                self.setUp()
+                self.threads = [{"id": str(i), "isResolved": i != count} for i in range(1, count + 1)]
+                self.assertIn("unresolved", land_reviewed.attempt(self.api, 7))
+                reads = self.thread_reads
+                open_pr.resolve(self.api, REPO, self.pr, HEAD, ["1", str(count), str(count)])
+                self.assertIn("merged", self.wakeups[-1])
+                self.assertEqual(self.writes, [{"sha": HEAD, "merge_method": "squash"}])
+                self.assertEqual(reads, pages)
+
+    def test_both_commands_refuse_incomplete_or_inconsistent_thread_pages_before_writing(self):
+        def broken(method, path, fields=()):
+            if method != "GET" and (path != "graphql" or "reviewThreads" not in dict(fields)["query"]):
+                self.fail(f"Unexpected write to {path}")
+            result = self.api(method, path, fields)
+            if path != "graphql":
+                return result
+            pull = result["data"]["repository"]["pullRequest"]
+            page = pull["reviewThreads"]
+            if page["nodes"][0]["id"] != "101":
+                return result
+            if section == "transport":
+                raise OSError("offline")
+            target = {"reply": result, "pr": pull, "threads": page, "info": page["pageInfo"], "node": page["nodes"][0]}
+            target[section][key] = value
+            return result
+
+        for section, key, value in (
+            ("transport", None, None), ("reply", "errors", ["partial"]),
+            ("pr", "headRefOid", NEXT), ("pr", "baseRefOid", HEAD), ("pr", "baseRefName", "parent"),
+            ("pr", "state", "CLOSED"), ("pr", "isDraft", True),
+            ("pr", "timelineItems", {"nodes": [{"createdAt": "2026-11-25T09:55:00Z"}]}),
+            ("threads", "totalCount", 202), ("threads", "nodes", []), ("node", "id", "1"),
+            ("node", "isResolved", 1), ("info", "hasNextPage", False), ("info", "endCursor", None),
+            ("info", "endCursor", "cursor/100"),
+        ):
+            with self.subTest(section=section, key=key, value=value):
+                self.threads = [{"id": str(i), "isResolved": True} for i in range(1, 202)]
+                self.assertTrue(land_reviewed.attempt(broken, 7))
+                self.threads[0]["isResolved"] = False
+                with self.assertRaises((OSError, ValueError)):
+                    open_pr.resolve(broken, REPO, self.pr, HEAD, ["1"])
 
     def test_resolving_first_still_waits_for_the_final_check_or_review(self):
         for pending in ("admission", "review"):
