@@ -197,7 +197,7 @@ pub fn checkingExit(self: *const Self, now: Timestamp) bool {
     return self.process == .grace and groupCheck(self.process) != .none and !deadline.reached(now, self.process.grace.kill_at);
 }
 
-test "only the outstanding exit check inside grace can defer a background receipt" {
+test "only the outstanding exit check inside grace defers a receipt for an unconfirmed group" {
     const now = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
     var command = start(now, 60_000);
     try std.testing.expect(!command.checkingExit(now));

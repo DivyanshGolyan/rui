@@ -902,6 +902,7 @@ pub const Execution = struct {
     }
 
     pub fn defersBackground(self: *const Execution, now: std.Io.Clock.Timestamp) bool {
+        if (self.lifecycle.view().phase == .gone) return true;
         if (self.lifecycle.checkingExit(now)) return true;
         if (!self.awaitsEvents()) return false;
         return (self.peekLeader() catch return false) != null;

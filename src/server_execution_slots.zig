@@ -123,7 +123,7 @@ pub fn finishingBash(self: *const Slots, index: usize, observed: std.Io.Clock.Ti
     const entries = self.table.entries();
     if (index >= entries.len) return false;
     const slot = &entries[index].slot;
-    return slot.* == .bash and (slot.bash.completed != null or slot.bash.execution.defersBackground(observed));
+    return slot.* == .bash and slot.bash.execution.defersBackground(observed);
 }
 
 pub fn take(self: *Slots) ?execution.CustodyToken {
