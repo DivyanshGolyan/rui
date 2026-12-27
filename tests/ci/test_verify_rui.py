@@ -1754,14 +1754,52 @@ while True:
                     self.assertIsNotNone(failure(state, f" ○ 9xt4vy  now {divider} chat"))
                     self.assertIsNone(failure(state, f" ○ New chat  now {divider} chat"))
 
-    def test_read_image_raw_id_guard_uses_shared_divider_glyphs(self):
+    def test_approval_guards_reject_raw_ids_in_file_and_revision_recipes(self):
         from terminal_screen import DIVIDER_GLYPHS
-        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
-        state = next(state for state in scenario["states"] if state["name"] == "read-image-approval")
-        for divider in DIVIDER_GLYPHS:
-            with self.subTest(divider=divider):
-                self.assertIsNotNone(self.helper["frame_row_failure"](state, f" ○ 9xt4vy  2s {divider} chat"))
-                self.assertIsNone(self.helper["frame_row_failure"](state, f" ○ Named session  2s {divider} chat"))
+        failure = self.helper["frame_row_failure"]
+        path = SCRIPT.with_name("frames.json")
+        with patch("subprocess.check_output", return_value=path.read_bytes()):
+            revision = self.helper["revision_scenario"]("a" * 40, None)
+        for source, scenario in (("file", self.helper["load_scenario"](path)), ("revision", revision)):
+            states = {s["name"]: s for s in scenario["states"]}
+            for name in ("timer-approval", "read-image-approval"):
+                for suffix in ("", *(f" {glyph} chat" for glyph in DIVIDER_GLYPHS)):
+                    with self.subTest(source=source, name=name, suffix=suffix):
+                        self.assertIsNotNone(failure(states[name], f" ○ 9xt4vy  2s{suffix}"))
+                        self.assertIsNone(failure(states[name], f" ○ Named session  2s{suffix}"))
+
+    def test_recipe_glyphs_expand_once_and_json_escapes_stay_literal_in_captures(self):
+        recipe = r"""{"sizes": "80x24", "states": [{
+            "name": "example", "open": "overview", "steps": [],
+            "expect_regex": ["^{rule}+{divider}$", "^\u007bdivider}$", "^{r\u0075le}$"]
+        }]}"""
+        head, base = "a" * 40, "b" * 40
+        main = self.helper["main"]
+
+        def capture(_args, run, _build, out, state, records, **_kwargs):
+            size, = state["sizes"]
+            frame = committed("──│\n{divider}\n{rule}", *size)
+            records.append(self.helper["frame_capture"](run, frame, out, state, size, None))
+            return not records[-1]["ok"]
+
+        def git(argv, **kwargs):
+            if argv[1] == "rev-parse":
+                return argv[-1].split("^")[0]
+            return recipe if kwargs.get("text") else recipe.encode()
+
+        for command in (["frames", head], ["frames", head, "--before", base], ["shots", head]):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "out"
+                run = types.SimpleNamespace(meta={"sha": head}, evidence=root, cleanup_failed=False)
+                hooks = {"frame_run": lambda *_: contextlib.nullcontext((run, None)), "frame_state": capture,
+                         "load_build": lambda _: {"screen_library": "/test/library", "tree": "tree", "source": temp}}
+                with patch.dict(main.__globals__, hooks), patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()), \
+                        patch("subprocess.check_output", side_effect=git):
+                    main([*command, "--out", str(out), "--no-png"])
+                for folder in (out / "before", out / "after") if "--before" in command else (out,):
+                    record, = json.loads((folder / "frames.json").read_text())
+                    self.assertTrue(record["ok"], record["reason"])
 
     def test_empty_chat_roundtrips_and_current_chat_labels_exclude_raw_ids(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))

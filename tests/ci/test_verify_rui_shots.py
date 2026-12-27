@@ -114,7 +114,7 @@ class ShotsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             trusted_recipe = root / 'trusted.json'
-            trusted_recipe.write_text(json.dumps(scenario))
+            trusted_recipe.write_bytes((json.dumps(scenario) + '\r\n').encode())
             args = argparse.Namespace(build='tree-build', only=None, shard='2/2', out=str(root / 'out'),
                                       no_png=True, baseline=None, scenario=str(trusted_recipe))
             with patch.dict(self.globals, {'load_build': lambda _: {'source': '/untrusted', 'tree': 'tree123'}}), \
