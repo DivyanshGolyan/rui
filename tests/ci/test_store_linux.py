@@ -25,6 +25,9 @@ class StoreLinuxTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 linux.revisions(head, base, '', 'real')
             self.assertEqual(linux.revisions(head, '', 'admission', 'bench'), {'head': head})
+            for workload in linux.mixed_workload.TIMED:
+                with self.subTest(workload=workload), self.assertRaisesRegex(ValueError, 'base SHA'):
+                    linux.revisions(head, '', 'admission', workload)
             for args in ((head, base, 'test'), (head, '', ' '), ('main', base, ''), (head, '--help', ''), (base, head, '')):
                 with self.subTest(args=args), self.assertRaises(ValueError):
                     linux.revisions(*args, 'bench')
