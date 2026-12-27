@@ -330,8 +330,13 @@ fn wakesImmediately(armed: http.Client.Armed) !bool {
 }
 
 fn driveThroughIdleDeadline(harness: *Harness) !void {
+    for (harness.peer.connections.items) |connection| if (!connection.closed) try Peer.awaitSocketDelivery(connection.socket);
+    try harness.client.drive(&harness.receiver);
     const waiting = harness.client.armWait(std.math.maxInt(u32));
-    try std.testing.expect(!try wakesImmediately(waiting));
+    if (try wakesImmediately(waiting)) {
+        std.debug.print("idle deadline: the client was not waiting, it still had socket work\n", .{});
+        return error.ClientNotWaiting;
+    }
     const elapsed = @as(u64, waiting.timeout_ms) * ns_per_ms;
     try std.testing.expectEqual(std.time.ns_per_s, elapsed);
     TestClock.advance(elapsed);
