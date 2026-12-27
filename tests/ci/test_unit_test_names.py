@@ -93,11 +93,14 @@ class CompilerProbe(unittest.TestCase):
         zig = shutil.which("zig")
         with tempfile.TemporaryDirectory(prefix="unit metadata ") as directory:
             root = Path(directory)
-            (root / "nested").mkdir()
-            (root / "aggregate.zig").write_text('test { _ = @import("alpha.zig"); _ = @import("nested/beta.zig"); }\ntest "root named" {}\n')
-            (root / "alpha.zig").write_text('test "mentions nested.beta.test. prefix" { _ = @import("hidden.zig"); }\nconst Inner = struct { test "nested" {} };\ntest { _ = Inner; }\n')
+            (root / "store/nested").mkdir(parents=True)
+            aggregate = root / "aggregate.zig"
+            aggregate.write_text('test { _ = @import("alpha.zig"); _ = @import("store/nested/beta.zig"); }\ntest "root named" {}\n')
+            (root / "alpha.zig").write_text(
+                'test "mentions store.nested.beta.test. prefix" { _ = @import("hidden.zig"); }\n'
+                'const Inner = struct { test "nested" {} };\ntest { _ = Inner; }\n')
             (root / "hidden.zig").write_text('test "discovered from named body" {}\n')
-            (root / "nested/beta.zig").write_text('test "beta named" {}\ntest {}\n')
+            (root / "store/nested/beta.zig").write_text('test "beta named" {}\ntest {}\n')
             environment = subprocess.check_output([zig, "env"], timeout=300).decode()
             if environment.lstrip().startswith(".{"):
                 lib = json.loads(re.search(r'\.lib_dir = ("(?:[^"\\]|\\.)*")', environment).group(1))
@@ -107,28 +110,35 @@ class CompilerProbe(unittest.TestCase):
             generator = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(generator)
             (root / "runner.zig").write_text(generator.generate((Path(lib) / "compiler/test_runner.zig").read_text()))
-            (root / "partition.zig").write_text('const std = @import("std"); pub const Timing = struct { name: []const u8, seconds: f64 }; pub const Root = enum { aggregate, alpha, beta }; pub fn owner(n: []const u8) Root { if (std.mem.startsWith(u8,n,"alpha.")) return .alpha; if (std.mem.startsWith(u8,n,"nested.beta.")) return .beta; return .aggregate; }')
             baseline = root / "before"
-            subprocess.run([zig, "test", str(root / "aggregate.zig"), "--test-no-exec", "-fno-llvm", f"-femit-bin={baseline}"], check=True, timeout=300)
-            aggregate = root / "aggregate.zig"
-            aggregate.write_text(aggregate.read_text().replace(
-                '_ = @import("nested/beta.zig");',
-                '_ = @import("nested/beta.zig"); _ = @import("hidden.zig");'))
+            subprocess.run([zig, "test", str(aggregate), "--test-no-exec", "-fno-llvm", f"-femit-bin={baseline}"], check=True, timeout=300)
+            with aggregate.open("a") as source:
+                source.write('comptime { _ = @import("hidden.zig"); }\n')
+            groups = (
+                ("native", "aggregate. hidden.", ("aggregate.test.", "hidden.test.")),
+                ("native", "alpha.", ("alpha.test.", "alpha.Inner.test.")),
+                ("store", None, ("store.nested.beta.test.",)),
+            )
+            base_env = {key: value for key, value in os.environ.items() if not key.startswith("RUI_UNIT_")}
             after = []
-            for index, prefixes in enumerate((("aggregate.test.", "hidden.test."), ("alpha.test.", "alpha.Inner.test."), ("nested.beta.test.",))):
+            for index, (partition, only, prefixes) in enumerate(groups):
                 options = root / f"options{index}.zig"
-                options.write_text(f"pub const root: usize = {index}; pub const reach_prefix = \"\";")
+                options.write_text(f'pub const root: usize = @backingInt(@import("unit_test_partition").Root.{partition});\n'
+                                   'pub const reach_prefix = "";\n')
                 binary = root / f"after{index}"
                 filters = [argument for prefix in prefixes for argument in ("--test-filter", prefix)]
                 subprocess.run([zig, "test", "--test-no-exec", "-fno-llvm", *filters,
                                 "--test-runner", str(root / "runner.zig"), "--dep", "unit_test_partition", "--dep", "unit_test_options",
-                                f"-Mroot={root / 'aggregate.zig'}", f"-Munit_test_partition={root / 'partition.zig'}",
-                                f"-Munit_test_options={options}", f"-femit-bin={binary}"], check=True, timeout=300)
-                inventory = names.query(binary)
+                                f"-Mroot={aggregate}", f"-Munit_test_partition={ROOT / 'src/unit_test_partition.zig'}",
+                                "--dep", "unit_test_partition", f"-Munit_test_options={options}", f"-femit-bin={binary}"],
+                               check=True, timeout=300)
+                env = dict(base_env, RUI_UNIT_ONLY=only) if only else base_env
+                inventory = names.query(binary, environ=env)
                 self.assertTrue(any(re.search(r"\.test_\d+$", name) for name in inventory), inventory)
                 after.extend(inventory)
                 requests = message(4, b"") + b"".join(message(5, struct.pack("<I", i)) for i in range(len(inventory))) + message(0, b"")
-                executed = subprocess.run([str(binary), "--listen=-"], input=requests, capture_output=True, timeout=300, check=True)
+                executed = subprocess.run([str(binary), "--listen=-"], input=requests, env=env,
+                                          capture_output=True, timeout=300, check=True)
                 position, results = 0, []
                 while position < len(executed.stdout):
                     tag, size = struct.unpack_from("<II", executed.stdout, position)
