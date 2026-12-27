@@ -243,9 +243,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const tail_rows = if (self.props.tail) |tail| @min(tail.rows, size.height) else 0;
     const room = size.height - tail_rows;
     self.inner.group_spacing = if (room > 6) 1 else 0;
-    if (room != 0 and size.width != 0) if (self.props.view_state) |state| if (overview_view.takeRestoredTop(state)) |top| {
-        self.inner.list.scroll = .{ .top = top };
-        self.inner.anchor = .{ .index = top, .row = 0 };
+    if (room != 0 and size.width != 0) if (self.props.view_state) |state| {
+        const top = overview_view.takeRestoredTop(state) orelse if (self.inner.anchor == null and self.inner.wheel_row == null) overview_view.wheelTop(state) else null;
+        if (top) |line| {
+            self.inner.list.scroll = .{ .top = line };
+            self.inner.anchor = .{ .index = line, .row = 0 };
+        }
     };
     const tail = if (self.props.tail) |pinned| try pinned.widget.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = tail_rows })) else null;
     const frame = try self.inner.drawWithScroll(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }));

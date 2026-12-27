@@ -2179,14 +2179,25 @@ fn reconcileView(state: *State, complete: bool) void {
     state.presentation_revision +%= 1;
 }
 
+fn topLine(state: *const State, top: ListTop) ?u32 {
+    const at = position(state, top.reference) orelse return null;
+    const line = Lines.lineOf(state, at);
+    const heading = top.heading and (if (at == 0) line != 0 else Lines.lineOf(state, at - 1) + 1 < line);
+    return @intCast(line - @intFromBool(heading));
+}
+
 pub fn takeRestoredTop(state: *State) ?u32 {
     const top = state.restoring_top orelse return null;
     if (state.searchPresentation() != null or !state.walk.listed) return null;
-    const at = position(state, top.reference) orelse return null;
-    const line = Lines.lineOf(state, at);
+    const line = topLine(state, top) orelse return null;
     if (state.archived.inflight == null and state.walk.phase == .idle) state.restoring_top = null;
-    const heading = top.heading and (if (at == 0) line != 0 else Lines.lineOf(state, at - 1) + 1 < line);
-    return @intCast(line - @intFromBool(heading));
+    return line;
+}
+
+pub fn wheelTop(state: *const State) ?u32 {
+    if (state.viewport == null and state.pending_wheel == null) return null;
+    if (state.searchPresentation() != null) return null;
+    return topLine(state, state.drawn_top orelse return null);
 }
 
 pub const State = struct {
