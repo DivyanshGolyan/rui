@@ -513,49 +513,69 @@ def launch(binary, arguments, timeout, mode, environ, output, *, proof, scratch=
     return status
 
 
-def command_parser(*, validate):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
-                                     exit_on_error=validate)
-    parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
-    parser.add_argument("binary")
-    parser.add_argument("--timeout", type=process_timeout if validate else None, default=1800)
-    parser.add_argument("--output", default="tests/ci/unit_test_times.json")
-    return parser
+class CommandParser(argparse.ArgumentParser):
+    def __init__(self, *, recover=False):
+        super().__init__(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                         add_help=not recover)
+        self.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
+        self.add_argument("binary")
+        nargs = "?" if recover else None
+        self.add_argument("--timeout", nargs=nargs, action="append")
+        self.add_argument("--output", nargs=nargs, default="tests/ci/unit_test_times.json")
 
+    def error(self, message):
+        raise argparse.ArgumentError(None, message)
 
-def identify_command(argv):
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("mode", nargs="?")
-    parser.add_argument("binary", nargs="?")
-    parser.add_argument("--timeout", "--output", nargs="?")
-    parser.add_argument("-h", "--help", nargs="?", const=True)
-    command, _ = parser.parse_known_args(argv)
-    if command.help is not None:
+    def reject(self, error):
+        super().error(str(error))
+
+    def parse_command(self, argv):
         try:
-            command_parser(validate=False).parse_known_args(argv)
+            command, arguments = self.parse_known_args(argv)
         except argparse.ArgumentError as error:
-            return command, error
-    return command, None
+            try:
+                command, _ = CommandParser(recover=True).parse_known_args(recovery_tokens(argv))
+            except argparse.ArgumentError:
+                self.reject(error)
+            return command, [], error
+        return command, arguments, None
+
+
+def recovery_tokens(argv):
+    tokens = iter(argv)
+    for token in tokens:
+        if token == "--":
+            yield token
+            yield from tokens
+            return
+        name, assignment, _ = token.partition("=")
+        if assignment and name and any(flag.startswith(name) for flag in ("-h", "--help")):
+            yield "--help"
+        else:
+            yield token
 
 
 def main(argv=None, *, mysql_only=None, shard_count=None):
-    argv = sys.argv[1:] if argv is None else list(argv)
-    command, syntax_error = identify_command(argv)
-    parser = command_parser(validate=True)
+    parser = CommandParser()
+    args, arguments, syntax_error = parser.parse_command(sys.argv[1:] if argv is None else list(argv))
     environ = os.environ
     try:
-        proof = begin_launch(command.mode, environ) if command.binary is not None else None
+        proof = begin_launch(args.mode, environ)
         if syntax_error:
-            parser.error(str(syntax_error))
-        args, arguments = parser.parse_known_args(argv)
+            parser.reject(syntax_error)
+        timeout = 1800
+        for value in args.timeout or ():
+            timeout = process_timeout(value)
         if args.mode == "measure" and "mysql" not in environ.get(live_engines.REQUIRE, "").split(","):
-            parser.error("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
+            parser.reject("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
         if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
             environ = dict(environ, **{MYSQL_ONLY: mysql_only})
-        return launch(args.binary, arguments, args.timeout, args.mode, environ, args.output,
+        return launch(args.binary, arguments, timeout, args.mode, environ, args.output,
                       proof=proof, shard_count=shard_count)
+    except argparse.ArgumentTypeError as error:
+        parser.reject(f"argument --timeout: {error}")
     except (OSError, ValueError) as error:
-        print(f"unit root gate failed: {Path(command.binary).name}: {error}", file=sys.stderr)
+        print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
         return 1
 
 
