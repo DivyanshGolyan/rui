@@ -4946,7 +4946,7 @@ test "FeedView samples copy and quote presses only on a current frame" {
 
 test "FeedView samples a moved endpoint again and keeps only displayed text at a stationary release" {
     const t = std.testing;
-    const Case = enum { before_drag, moved_release, stationary_release, replaced, interior, redrawn };
+    const Case = enum { before_drag, moved_release, stationary_release, replaced, shortened, interior, redrawn };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case={s}\n", .{@tagName(case)});
         const window = try testWindow();
@@ -4967,7 +4967,7 @@ test "FeedView samples a moved endpoint again and keeps only displayed text at a
         try expectTextAt(frame, 0, 0, "first");
         try expectTextAt(frame, 1, 0, "middle");
         try expectTextAt(frame, 2, 0, "last");
-        try quoteReport(&view, &ctx, "\x1b[<0;1;1M");
+        try quoteReport(&view, &ctx, if (case == .shortened) "\x1b[<0;4;1M" else "\x1b[<0;1;1M");
         const older: resident.Entry = .{ .key = .{ .position = 1 }, .text = .{ .bytes = "older\n" } };
         if (case == .before_drag) try window.prepend(&.{older});
         try quoteReport(&view, &ctx, if (case == .moved_release) "\x1b[<32;2;3M" else "\x1b[<32;4;3M");
@@ -4975,12 +4975,13 @@ test "FeedView samples a moved endpoint again and keeps only displayed text at a
             .before_drag => {},
             .moved_release, .stationary_release => try window.prepend(&.{older}),
             .replaced => try window.replace(.{ .position = 4 }, .{ .bytes = "next\n" }),
+            .shortened => try window.replace(.{ .position = 2 }, .{ .bytes = "x\n" }),
             .interior, .redrawn => try window.replace(.{ .position = 3 }, .{ .bytes = "edited\n" }),
         }
         if (case == .redrawn) try expectTextAt(try testFrame(&view, ctx.alloc, 16, 3), 1, 0, "edited");
         try quoteReport(&view, &ctx, "\x1b[<0;4;3m");
         const expected: ?[]const u8 = switch (case) {
-            .before_drag, .moved_release, .replaced, .interior => null,
+            .before_drag, .moved_release, .replaced, .shortened, .interior => null,
             .stationary_release => "first\nmiddle\nlast",
             .redrawn => "first\nedited\nlast",
         };
